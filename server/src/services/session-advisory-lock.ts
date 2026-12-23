@@ -1,6 +1,9 @@
 import { withDedicatedDbConnection, type Db, type DedicatedDbConnectionOptions } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+
+type ReservedSql = Awaited<ReturnType<Db["$client"]["reserve"]>>;
 
 const TRANSACTION_POOLER_HOST = /pooler|pgbouncer/i;
 
@@ -21,6 +24,7 @@ export function isTransactionPooledDb(db: Pick<Db, "$client"> | HostOptionsShape
 
 export interface SessionAdvisoryLockTracker {
   readonly db: Db;
+  readonly dedicated: Db;
   readonly pid: number;
   readonly keys: Set<string>;
   acquire(key: string, options?: { tryOnly?: boolean }): Promise<boolean>;
@@ -43,22 +47,119 @@ export function unregisterSessionAdvisoryLockTracker(handle: object): void {
   sessionLockTrackers.delete(handle);
 }
 
+/**
+ * Wraps a reserved postgres.js connection in a Drizzle Db handle whose
+ * `.transaction()` executes BEGIN/COMMIT/ROLLBACK (and SAVEPOINTs for nested
+ * transactions) on that exact reserved physical connection.
+ *
+ * Holding `dedicated.$client.reserve()` pins the physical backend socket in
+ * postgres.js so neither `idle_timeout` nor `max_lifetime` can close or recycle
+ * the session while advisory locks are held, and a dropped socket rejects
+ * immediately instead of silently reconnecting to a new backend.
+ */
+function createReservedSessionDb(dedicated: Db, reserved: ReservedSql): Db {
+  if (!("options" in reserved) || !(reserved as { options?: unknown }).options) {
+    Object.defineProperty(reserved, "options", {
+      value: dedicated.$client.options,
+      configurable: true,
+    });
+  }
+  const fullSchema = (dedicated as unknown as { _?: { fullSchema?: Record<string, unknown> } })._?.fullSchema;
+  const reservedDb = (fullSchema
+    ? drizzle(reserved as unknown as typeof dedicated.$client, { schema: fullSchema })
+    : drizzle(reserved as unknown as typeof dedicated.$client)) as unknown as Db;
+
+  let savepointDepth = 0;
+  const runInTransaction = async <T>(
+    fn: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>,
+  ): Promise<T> => {
+    const depth = savepointDepth;
+    savepointDepth += 1;
+    const isOuter = depth === 0;
+    const savepointName = `paperclip_sp_${depth}`;
+    if (isOuter) {
+      await reserved`begin`;
+    } else {
+      await reserved.unsafe(`savepoint ${savepointName}`);
+    }
+    try {
+      const result = await fn(reservedDb as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0]);
+      if (isOuter) {
+        await reserved`commit`;
+      } else {
+        await reserved.unsafe(`release savepoint ${savepointName}`);
+      }
+      return result;
+    } catch (error) {
+      try {
+        if (isOuter) {
+          await reserved`rollback`;
+        } else {
+          await reserved.unsafe(`rollback to savepoint ${savepointName}`);
+        }
+      } catch {
+        // Ignore rollback failure on a broken connection; original error wins.
+      }
+      throw error;
+    } finally {
+      savepointDepth -= 1;
+    }
+  };
+
+  (reservedDb as unknown as { transaction: typeof runInTransaction }).transaction = runInTransaction;
+  return reservedDb;
+}
+
+export async function withReservedSessionConnection<T>(
+  db: Db,
+  action: (context: { dedicated: Db; sessionDb: Db; markDirty: () => void }) => Promise<T>,
+  dedicatedOptions?: DedicatedDbConnectionOptions,
+): Promise<T> {
+  return withDedicatedDbConnection(
+    db,
+    async (dedicated) => {
+      const reserved = await dedicated.$client.reserve();
+      const sessionDb = createReservedSessionDb(dedicated, reserved);
+      let dirty = false;
+      const markDirty = () => {
+        dirty = true;
+      };
+      try {
+        return await action({ dedicated, sessionDb, markDirty });
+      } catch (error) {
+        dirty = true;
+        throw error;
+      } finally {
+        try {
+          reserved.release();
+        } catch {
+          dirty = true;
+        }
+        if (dirty) {
+          await dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
+        }
+      }
+    },
+    dedicatedOptions,
+  );
+}
+
 export async function unlockSessionAdvisoryKeys(
-  dedicated: Db,
+  sessionDb: Db,
   expectedPid: number,
   keys: readonly string[],
 ): Promise<boolean> {
   if (keys.length === 0) return true;
   try {
     if (keys.length === 1) {
-      const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
+      const rows = await sessionDb.execute(sql`select pg_backend_pid() as pid,
         pg_advisory_unlock(hashtextextended(${keys[0]!}, 0)) as unlocked`);
       const row = rows[0] as { pid?: unknown; unlocked?: unknown } | undefined;
       return Number(row?.pid) === expectedPid && row?.unlocked === true;
     }
     const ordered = [...keys].reverse();
     const keyArray = sql`array[${sql.join(ordered.map((key) => sql`${key}`), sql`, `)}]::text[]`;
-    const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
+    const rows = await sessionDb.execute(sql`select pg_backend_pid() as pid,
       bool_and(pg_advisory_unlock(hashtextextended(k, 0))) as unlocked
       from unnest(${keyArray}) as k`);
     const row = rows[0] as { pid?: unknown; unlocked?: unknown } | undefined;
@@ -69,34 +170,34 @@ export async function unlockSessionAdvisoryKeys(
 }
 
 export function createSessionAdvisoryLockTracker(
+  sessionDb: Db,
   dedicated: Db,
   pid: number,
   initialKeys: readonly string[] = [],
 ): SessionAdvisoryLockTracker {
   const keys = new Set<string>(initialKeys);
   return {
-    db: dedicated,
+    db: sessionDb,
+    dedicated,
     pid,
     keys,
     async acquire(key: string, options?: { tryOnly?: boolean }): Promise<boolean> {
       if (keys.has(key)) return true;
       if (options?.tryOnly) {
-        const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
+        const rows = await sessionDb.execute(sql`select pg_backend_pid() as pid,
           pg_try_advisory_lock(hashtextextended(${key}, 0)) as acquired`);
         const row = rows[0] as { pid?: unknown; acquired?: unknown } | undefined;
         if (Number(row?.pid) !== pid) {
-          await dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
           throw new Error("advisory_lock_session_lost");
         }
         if (row?.acquired !== true) return false;
         keys.add(key);
         return true;
       }
-      const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
+      const rows = await sessionDb.execute(sql`select pg_backend_pid() as pid,
         pg_advisory_lock(hashtextextended(${key}, 0))`);
       const row = rows[0] as { pid?: unknown } | undefined;
       if (Number(row?.pid) !== pid) {
-        await dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
         throw new Error("advisory_lock_session_lost");
       }
       keys.add(key);
@@ -105,21 +206,21 @@ export function createSessionAdvisoryLockTracker(
     async unlockKeys(targetKeys: readonly string[]): Promise<boolean> {
       const held = targetKeys.filter((key) => keys.has(key));
       for (const key of held) keys.delete(key);
-      return unlockSessionAdvisoryKeys(dedicated, pid, held);
+      return unlockSessionAdvisoryKeys(sessionDb, pid, held);
     },
     async unlockAll(): Promise<boolean> {
       const held = [...keys];
       keys.clear();
-      return unlockSessionAdvisoryKeys(dedicated, pid, held);
+      return unlockSessionAdvisoryKeys(sessionDb, pid, held);
     },
     async assertHeld(key?: string): Promise<boolean> {
       const checkKeys = key !== undefined ? [key] : [...keys];
       if (checkKeys.length === 0) {
-        const rows = await dedicated.execute(sql`select (pg_backend_pid() = ${pid}) as held`);
+        const rows = await sessionDb.execute(sql`select (pg_backend_pid() = ${pid}) as held`);
         return (rows[0] as { held?: unknown } | undefined)?.held === true;
       }
       const keyArray = sql`array[${sql.join(checkKeys.map((k) => sql`${k}`), sql`, `)}]::text[]`;
-      const rows = await dedicated.execute(sql`select (
+      const rows = await sessionDb.execute(sql`select (
         pg_backend_pid() = ${pid}
         and (
           select bool_and(exists (
@@ -217,13 +318,13 @@ export async function withSingleAdvisoryLock<T>(
     );
   }
 
-  return withDedicatedDbConnection(
+  return withReservedSessionConnection(
     db,
-    async (dedicated) => {
+    async ({ dedicated, sessionDb, markDirty }) => {
       const lockExpr = options.tryOnly
         ? sql`pg_try_advisory_lock(hashtextextended(${key}, 0))`
         : sql`pg_advisory_lock(hashtextextended(${key}, 0))`;
-      const rows = await dedicated.execute(sql`select ${lockExpr} as acquired,
+      const rows = await sessionDb.execute(sql`select ${lockExpr} as acquired,
         pg_backend_pid() as pid,
         coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms`);
       const row = rows[0] as { acquired?: unknown; pid?: unknown; idle_timeout_ms?: unknown } | undefined;
@@ -233,21 +334,19 @@ export async function withSingleAdvisoryLock<T>(
       }
       const pid = Number(row?.pid);
       const idleTimeoutMs = Number(row?.idle_timeout_ms);
-      const tracker = createSessionAdvisoryLockTracker(dedicated, pid, [key]);
-      registerSessionAdvisoryLockTracker(dedicated, tracker);
+      const tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid, [key]);
+      registerSessionAdvisoryLockTracker(sessionDb, tracker);
       try {
-        return await withWorkspaceLockKeepalive(dedicated, idleTimeoutMs, () =>
+        return await withWorkspaceLockKeepalive(sessionDb, idleTimeoutMs, () =>
           action({
-            lock: dedicated,
+            lock: sessionDb,
             assertHeld: () => tracker.assertHeld(),
           }),
         );
       } finally {
-        unregisterSessionAdvisoryLockTracker(dedicated);
+        unregisterSessionAdvisoryLockTracker(sessionDb);
         const clean = await tracker.unlockAll();
-        if (!clean) {
-          await dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
-        }
+        if (!clean) markDirty();
       }
     },
     options.dedicatedOptions,

@@ -307,6 +307,32 @@ describePostgres("session advisory locks on direct Postgres", () => {
     expect(await inspectAdvisoryLockHolder(key)).toHaveLength(0);
   });
 
+  it("pins the physical connection across driver idle_timeout and max_lifetime while holding a session lock", async () => {
+    const shortIdleDb = createDb(database.connectionString, {
+      maxConnections: 2,
+      idleTimeoutSeconds: 1,
+      maxLifetimeSeconds: 1,
+    });
+    const key = `session-lock-pinned:${randomUUID()}`;
+    try {
+      const result = await withSingleAdvisoryLock(shortIdleDb, key, {}, async ({ assertHeld }) => {
+        const before = await inspectAdvisoryLockHolder(key);
+        expect(before).toHaveLength(1);
+        await delay(1400);
+        const after = await inspectAdvisoryLockHolder(key);
+        expect(after).toHaveLength(1);
+        expect(after[0]!.pid).toBe(before[0]!.pid);
+        expect(after[0]!.state).toBe("idle");
+        expect(await assertHeld()).toBe(true);
+        return "survived";
+      });
+      expect(result).toBe("survived");
+      expect(await inspectAdvisoryLockHolder(key)).toHaveLength(0);
+    } finally {
+      await shortIdleDb.$client.end({ timeout: 1 });
+    }
+  });
+
   it("falls back to transaction-scoped pg_advisory_xact_lock when the Db host is transaction-pooled", async () => {
     const pooledDb = createDb(database.connectionString, { maxConnections: 2 });
     const originalHost = pooledDb.$client.options.host;

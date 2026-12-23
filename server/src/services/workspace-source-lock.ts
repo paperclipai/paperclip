@@ -11,6 +11,7 @@ import {
   isTransactionPooledDb,
   registerSessionAdvisoryLockTracker,
   unregisterSessionAdvisoryLockTracker,
+  withReservedSessionConnection,
   type SessionAdvisoryLockTracker,
 } from "./session-advisory-lock.js";
 import { WORKSPACE_SOURCE_KEY_LIMIT } from "./workspace-source-key-limit.js";
@@ -190,7 +191,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
         if (newlyAcquired.length > 0) {
           for (const key of newlyAcquired) scope.keys.delete(key);
           const clean = await scope.tracker.unlockKeys(newlyAcquired);
-          if (!clean) await scope.tracker.db.$client.end({ timeout: 1 }).catch(() => undefined);
+          if (!clean) await scope.tracker.dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
         }
         throw error;
       }
@@ -240,59 +241,56 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
       }
     }));
   }
-  return withDedicatedDbConnection(db, async dedicated => {
-    const lockHandle = dedicated as unknown as SourceTransaction;
+  return withReservedSessionConnection(db, async ({ dedicated, sessionDb, markDirty }) => {
+    const lockHandle = sessionDb as unknown as SourceTransaction;
     let tracker: SessionAdvisoryLockTracker | undefined;
-    let lockTimeoutDirty = false;
     const scope: SourceLockScope = { db, companyId: input.companyId, transaction: lockHandle, keys: new Set<string>(), active: true };
     try {
       let idleTimeoutMs: number;
       if (wait) {
-        const [settings] = await dedicated.execute(sql`select current_setting('lock_timeout') as lock_timeout,
+        const [settings] = await sessionDb.execute(sql`select current_setting('lock_timeout') as lock_timeout,
           pg_backend_pid() as pid,
           backend_start::text as backend_start,
           coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms
           from pg_stat_activity where pid = pg_backend_pid()`);
         const pid = Number(settings?.pid);
         idleTimeoutMs = Number(settings?.idle_timeout_ms);
-        tracker = createSessionAdvisoryLockTracker(dedicated, pid);
+        tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid);
         scope.tracker = tracker;
-        registerSessionAdvisoryLockTracker(dedicated, tracker);
-        const queued = await acquireQueuedSourceLocksOnSession(db, dedicated, tracker, scope, keys, wait, {
+        registerSessionAdvisoryLockTracker(sessionDb, tracker);
+        const queued = await acquireQueuedSourceLocksOnSession(db, sessionDb, tracker, scope, keys, wait, {
           lock_timeout: String(settings?.lock_timeout ?? "0"),
           pid,
           backend_start: String(settings?.backend_start ?? ""),
         });
-        lockTimeoutDirty = queued.lockTimeoutDirty;
+        if (queued.lockTimeoutDirty) markDirty();
       } else if (!tryOnly && keys.length === 1) {
-        const rows = await dedicated.execute(sql`select pg_advisory_lock(hashtextextended(${keys[0]!}, 0)),
+        const rows = await sessionDb.execute(sql`select pg_advisory_lock(hashtextextended(${keys[0]!}, 0)),
           pg_backend_pid() as pid,
           coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms`);
         const pid = Number((rows[0] as { pid?: unknown } | undefined)?.pid);
         idleTimeoutMs = Number((rows[0] as { idle_timeout_ms?: unknown } | undefined)?.idle_timeout_ms);
-        tracker = createSessionAdvisoryLockTracker(dedicated, pid, [keys[0]!]);
+        tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid, [keys[0]!]);
         scope.tracker = tracker;
         scope.keys.add(keys[0]!);
-        registerSessionAdvisoryLockTracker(dedicated, tracker);
+        registerSessionAdvisoryLockTracker(sessionDb, tracker);
       } else {
-        const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
+        const rows = await sessionDb.execute(sql`select pg_backend_pid() as pid,
           coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms`);
         const pid = Number((rows[0] as { pid?: unknown } | undefined)?.pid);
         idleTimeoutMs = Number((rows[0] as { idle_timeout_ms?: unknown } | undefined)?.idle_timeout_ms);
-        tracker = createSessionAdvisoryLockTracker(dedicated, pid);
+        tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid);
         scope.tracker = tracker;
-        registerSessionAdvisoryLockTracker(dedicated, tracker);
+        registerSessionAdvisoryLockTracker(sessionDb, tracker);
         await acquire(scope, tryOnly);
       }
-      return await withWorkspaceLockKeepalive(dedicated, idleTimeoutMs,
+      return await withWorkspaceLockKeepalive(sessionDb, idleTimeoutMs,
         () => sourceLocks.run(scope, () => action(lockHandle)));
     } finally {
       scope.active = false;
-      unregisterSessionAdvisoryLockTracker(dedicated);
+      unregisterSessionAdvisoryLockTracker(sessionDb);
       const clean = tracker ? await tracker.unlockAll() : true;
-      if (!clean || lockTimeoutDirty) {
-        await dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
-      }
+      if (!clean) markDirty();
     }
   });
 }

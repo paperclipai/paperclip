@@ -181,25 +181,32 @@ const support = await getEmbeddedPostgresTestSupport();
     const recordedSql: string[] = [];
     let restoreDedicated: (() => void) | undefined;
     await withDedicatedDbConnection(db, async (dedicated) => {
-      const origTransaction = dedicated.transaction.bind(dedicated);
-      dedicated.transaction = ((fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
-        origTransaction(async (tx) => {
-          const origExecute = tx.execute.bind(tx);
-          const wrappedTx = new Proxy(tx, {
-            get(txTarget, txProp, txReceiver) {
-              if (txProp === "execute") {
-                return (query: Parameters<typeof tx.execute>[0]) => {
-                  recordedSql.push(extractSqlText(query));
-                  return origExecute(query);
-                };
-              }
-              return Reflect.get(txTarget, txProp, txReceiver);
-            },
-          });
-          return fn(wrappedTx);
-        }, config as Parameters<typeof origTransaction>[1])) as typeof dedicated.transaction;
+      const origReserve = dedicated.$client.reserve.bind(dedicated.$client);
+      dedicated.$client.reserve = (async () => {
+        const reserved = await origReserve();
+        const origUnsafe = reserved.unsafe.bind(reserved);
+        const wrappedReserved = new Proxy(reserved, {
+          apply(target, thisArg, argArray) {
+            const firstArg = argArray[0];
+            if (Array.isArray(firstArg)) {
+              recordedSql.push(firstArg.join(" "));
+            }
+            return Reflect.apply(target, thisArg, argArray);
+          },
+          get(target, prop, receiver) {
+            if (prop === "unsafe") {
+              return (query: string, ...rest: unknown[]) => {
+                recordedSql.push(query);
+                return origUnsafe(query, ...(rest as Parameters<typeof origUnsafe> extends [string, ...infer R] ? R : never));
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        return wrappedReserved;
+      }) as typeof dedicated.$client.reserve;
       restoreDedicated = () => {
-        dedicated.transaction = origTransaction;
+        dedicated.$client.reserve = origReserve;
       };
     });
 
@@ -207,9 +214,10 @@ const support = await getEmbeddedPostgresTestSupport();
       recordedSql.length = 0;
       const lifecycleResult = await withExecutionWorkspaceLifecycleLock(db, first.id, async () => "locked");
       expect(lifecycleResult).toBe("locked");
-      expect(recordedSql).toHaveLength(1);
-      expect(recordedSql[0]).toContain("pg_advisory_xact_lock");
-      expect(recordedSql[0]).toContain("idle_in_transaction_session_timeout");
+      expect(recordedSql).toHaveLength(2);
+      expect(recordedSql[0]).toContain("pg_advisory_lock");
+      expect(recordedSql[0]).toContain("idle_session_timeout");
+      expect(recordedSql[1]).toContain("pg_advisory_unlock");
 
       recordedSql.length = 0;
       const sourceResult = await withWorkspaceSourceLocks(
@@ -218,9 +226,10 @@ const support = await getEmbeddedPostgresTestSupport();
         async () => "source-locked",
       );
       expect(sourceResult).toBe("source-locked");
-      expect(recordedSql).toHaveLength(1);
-      expect(recordedSql[0]).toContain("pg_advisory_xact_lock");
-      expect(recordedSql[0]).toContain("idle_in_transaction_session_timeout");
+      expect(recordedSql).toHaveLength(2);
+      expect(recordedSql[0]).toContain("pg_advisory_lock");
+      expect(recordedSql[0]).toContain("idle_session_timeout");
+      expect(recordedSql[1]).toContain("pg_advisory_unlock");
     } finally {
       restoreDedicated?.();
     }
