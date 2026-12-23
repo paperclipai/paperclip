@@ -8730,21 +8730,35 @@ export async function restoreRemoteBootstrapCheckpointForRecovery(input: {
  * A session.open timeout leaves an indeterminate root: the runner may have
  * opened a provider session after the controller stopped waiting. A same-run
  * bootstrap retry may start only from an empty root (or, on a remote runner,
- * a controller root whose journal proves no turn or event was ever committed
- * so the retry can admit and stop any stale remote runner before restarting).
- * A local root that proves no turn began (the restart-recovery proof) is
- * quarantined; a remote controller root is preserved for retry admission; any
- * other root keeps the run fail-closed.
+ * a controller root or external checkpoint whose journal proves no turn or
+ * event was ever committed so the retry can admit and stop any stale remote
+ * runner before restarting). A local root that proves no turn began (the
+ * restart-recovery proof) is quarantined; a remote controller root or external
+ * marker is preserved for retry admission; any other root keeps the run
+ * fail-closed.
  */
-export function prepareNativeSessionOpenTimeoutRetry(execution: NativeExecutionInput, localRunner: boolean): boolean {
+export async function prepareNativeSessionOpenTimeoutRetry(
+  execution: NativeExecutionInput,
+  localRunner: boolean,
+  db?: Pick<Db, "select">,
+): Promise<boolean> {
   const root = scopedRunnerdStateRoot(execution);
   if (!lstatSync(root, { throwIfNoEntry: false })) return true;
   if (!isSafeNativeStateDirectory(root)) return false;
   const identity = readRunnerdDurableIdentity(root);
-  if (!identity || identity.runId !== execution.binding.runId) return false;
-  if (!runnerdStateProvesIncompleteBootstrap(root, { localProcesses: localRunner })) return false;
-  if (localRunner) quarantineRunnerdStateRoot(root, "identity_indeterminate");
-  return true;
+  if (identity) {
+    if (identity.runId !== execution.binding.runId) return false;
+    if (!runnerdStateProvesIncompleteBootstrap(root, { localProcesses: localRunner })) return false;
+    if (localRunner) quarantineRunnerdStateRoot(root, "identity_indeterminate");
+    return true;
+  }
+  if (localRunner || !db) return false;
+  const externalIdentity = readRunnerdDurableIdentity(root, true);
+  if (!durableIdentityMatchesSession(externalIdentity, execution) || externalIdentity.runId !== execution.binding.runId) {
+    return false;
+  }
+  const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(db, execution.binding, nativeSessionKey(execution));
+  return evidence?.proof === "bootstrap_incomplete" && evidence.runnerInstanceId === externalIdentity.runnerInstanceId;
 }
 
 /**
@@ -17867,7 +17881,11 @@ async function executePaperclipNativeSessionAttempt(
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
-        !prepareNativeSessionOpenTimeoutRetry(input.execution, input.runnerExecutionTarget?.kind !== "remote")
+        !(await prepareNativeSessionOpenTimeoutRetry(
+          input.execution,
+          input.runnerExecutionTarget?.kind !== "remote",
+          input.db,
+        ))
         ? "native_session_interrupted" as const
         : startupClassifiedFailureCode;
       // The previous attempt's saved failure survives the retry claim; a

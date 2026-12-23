@@ -18340,7 +18340,7 @@ describe("native session bounded recovery", () => {
     try {
       await mkdir(join(scoped, "control-plane"), { recursive: true, mode: 0o700 });
       await writeFile(controlPlanePath, JSON.stringify(baseState));
-      expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).toBe(true);
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).resolves.toBe(true);
       expect(existsSync(controlPlanePath)).toBe(true);
 
       const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
@@ -18387,7 +18387,7 @@ describe("native session bounded recovery", () => {
         { ...baseState, identity: { ...baseState.identity, runId: "other-run" } },
       ]) {
         await writeFile(controlPlanePath, JSON.stringify(unsafeState));
-        expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).toBe(false);
+        await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).resolves.toBe(false);
       }
 
       // End-to-end fail-closed check when committed events exist in the local controller root.
@@ -18425,6 +18425,115 @@ describe("native session bounded recovery", () => {
         failClosedService.mockRestore();
       }
     } finally {
+      if (previousStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDir;
+      await rm(stateBase, { recursive: true, force: true });
+    }
+  });
+  it("admits remote session.open timeout bootstrap_retry using checkpoint proof when controller state is an external marker", async () => {
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-remote-open-timeout-checkpoint-"));
+    const previousStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateBase;
+    const runId = `remote-open-timeout-cp-${randomUUID()}`;
+    const remoteExecution: NativeExecutionInput = {
+      ...execution,
+      binding: { ...execution.binding, runId },
+      session: { ...execution.session, normalizedSessionId: `session-${runId}` },
+    };
+    const scoped = scopedRunnerdStateRoot(remoteExecution);
+    const controlPlanePath = join(scoped, "control-plane", "control-plane-state.json");
+    const remoteTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: "/workspace",
+      environmentId: "env-1",
+      leaseId: "lease-1",
+    };
+    let controller: DurablePrpControlPlane | undefined;
+    const evidenceSpy = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRemoteBootstrapEvidence");
+    try {
+      const identity = {
+        runnerInstanceId: "runner-1",
+        environmentLeaseId: remoteExecution.binding.executionWorkspaceId,
+        runId: remoteExecution.binding.runId,
+        normalizedSessionId: `session-${runId}`,
+        turnId: `turn-${runId}`,
+        itemId: `item-${runId}`,
+      };
+      controller = new DurablePrpControlPlane({
+        stateDirectory: join(scoped, "control-plane"),
+        identity,
+        expectedRunnerVersion: "bootstrap-fixture",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      controller.queueCommand("run.prepare", {});
+      controller.queueCommand("session.open", { reuse: "same_session" });
+      controller.setCheckpointPersistence(async () => undefined);
+      await controller.flushCheckpoint();
+      await controller.stop();
+      controller = undefined;
+
+      const markerBefore = JSON.parse(await readFile(controlPlanePath, "utf8")) as Record<string, unknown>;
+      expect(markerBefore.schema).toBe("paperclip.runner.external-control-plane-state.v1");
+
+      const db = leaseDb(remoteExecution);
+      evidenceSpy.mockResolvedValue({ proof: "bootstrap_incomplete", runnerInstanceId: "runner-1" });
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(true);
+      expect(evidenceSpy).toHaveBeenCalledWith(db, remoteExecution.binding, `session-${runId}`);
+      expect(JSON.parse(await readFile(controlPlanePath, "utf8"))).toEqual(markerBefore);
+
+      // Local runners never admit external-control-plane-state markers.
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, true, db)).resolves.toBe(false);
+
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const failure = new Error("runner_ingress_unavailable: PRP command session.open timed out (runner connected; pending ahead 0; last runner event none)");
+      state.execute.mockReset().mockRejectedValueOnce(failure);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(remoteExecution, {}, {}, updates),
+          execution: remoteExecution,
+          runnerInstanceId: "runner-1",
+          runnerExecutionTarget: remoteTarget,
+        })).rejects.toBe(failure);
+        const finalizationUpdate = updates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "retryable_failure",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            originalFailureCode: "provider_session_open_timeout",
+            recoveryMode: "bootstrap_retry",
+            recoverable: true,
+          },
+        });
+        expect(finalizationUpdate?.nextAttemptAt).toBeInstanceOf(Date);
+        expect(updateIssue).not.toHaveBeenCalled();
+        expect(JSON.parse(await readFile(controlPlanePath, "utf8"))).toEqual(markerBefore);
+      } finally {
+        service.mockRestore();
+      }
+
+      // Fail-closed negative cases with external marker: session already opened, runner mismatch, missing checkpoint, or mismatched marker identity.
+      evidenceSpy.mockResolvedValueOnce({ proof: "session_opened_without_turn", runnerInstanceId: "runner-1" });
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+      evidenceSpy.mockResolvedValueOnce({ proof: "bootstrap_incomplete", runnerInstanceId: "other-runner" });
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+      evidenceSpy.mockResolvedValueOnce(null);
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+
+      evidenceSpy.mockResolvedValue({ proof: "bootstrap_incomplete", runnerInstanceId: "runner-1" });
+      await writeFile(controlPlanePath, JSON.stringify({
+        schema: "paperclip.runner.external-control-plane-state.v1",
+        identity: { ...identity, runId: "other-run" },
+      }));
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+    } finally {
+      evidenceSpy.mockRestore();
+      await controller?.stop();
       if (previousStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
       else process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDir;
       await rm(stateBase, { recursive: true, force: true });
