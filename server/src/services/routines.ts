@@ -29,6 +29,7 @@ import {
   issues,
   pluginManagedResources,
   plugins,
+  projectAccessMembers,
   projects,
   responsibilities,
   responsibilityLinks,
@@ -40,6 +41,7 @@ import {
   routineTriggerEventBuffer,
   routineTriggers,
   routineWebhookTestReceipts,
+  teams,
   userWorkspacePreferences,
 } from "@paperclipai/db";
 import type {
@@ -100,6 +102,12 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { actorHasTeamMembershipSql, getActorTeamIds } from "./authorization-read-scope.js";
+
+export type RoutineVisibilityActor = {
+  subjectType: "user" | "agent";
+  subjectId: string;
+} | null;
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -1224,6 +1232,92 @@ export function routineService(
     if (folder.kind !== "routine") throw unprocessable("Folder kind must match routine");
   }
 
+  async function assertOwnerTeam(companyId: string, ownerTeamId: string | null | undefined) {
+    if (!ownerTeamId) return;
+    const team = await db
+      .select({ id: teams.id, companyId: teams.companyId, archivedAt: teams.archivedAt })
+      .from(teams)
+      .where(eq(teams.id, ownerTeamId))
+      .then((rows) => rows[0] ?? null);
+    if (!team) throw notFound("Team not found");
+    if (team.companyId !== companyId) throw unprocessable("Team must belong to same company");
+    if (team.archivedAt) throw unprocessable("Cannot assign routine to an archived team");
+  }
+
+  async function isActorInTeam(
+    companyId: string,
+    teamId: string,
+    actor: RoutineVisibilityActor,
+  ): Promise<boolean> {
+    if (!actor) return false;
+    const teamIds = await getActorTeamIds(db, companyId, actor.subjectType, actor.subjectId);
+    return teamIds.includes(teamId);
+  }
+
+  async function canActorAccessRoutine(
+    routine: Pick<
+      RoutineRow,
+      | "companyId"
+      | "visibility"
+      | "ownerTeamId"
+      | "projectId"
+      | "responsibleUserId"
+      | "createdByUserId"
+      | "assigneeAgentId"
+      | "createdByAgentId"
+    >,
+    actor: RoutineVisibilityActor,
+  ): Promise<boolean> {
+    if (routine.visibility === "private") {
+      if (!actor) return false;
+      if (routine.ownerTeamId) {
+        const isMember = await isActorInTeam(routine.companyId, routine.ownerTeamId, actor);
+        if (!isMember) return false;
+      } else {
+        const isDirectOwner = actor.subjectType === "user"
+          ? routine.responsibleUserId === actor.subjectId || routine.createdByUserId === actor.subjectId
+          : routine.assigneeAgentId === actor.subjectId || routine.createdByAgentId === actor.subjectId;
+        if (!isDirectOwner) return false;
+      }
+    }
+
+    if (routine.projectId) {
+      const project = await db
+        .select({
+          id: projects.id,
+          visibility: projects.visibility,
+          ownerTeamId: projects.ownerTeamId,
+        })
+        .from(projects)
+        .where(and(eq(projects.id, routine.projectId), eq(projects.companyId, routine.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (project && project.visibility === "private") {
+        if (!actor) return false;
+        const inProjectTeam = project.ownerTeamId
+          ? await isActorInTeam(routine.companyId, project.ownerTeamId, actor)
+          : false;
+        if (!inProjectTeam) {
+          const member = await db
+            .select({ id: projectAccessMembers.id })
+            .from(projectAccessMembers)
+            .where(
+              and(
+                eq(projectAccessMembers.companyId, routine.companyId),
+                eq(projectAccessMembers.projectId, project.id),
+                eq(projectAccessMembers.subjectType, actor.subjectType),
+                eq(projectAccessMembers.subjectId, actor.subjectId),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+          if (!member) return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
   function toRoutineDate(value: Date | string): Date {
     return value instanceof Date ? value : new Date(value);
   }
@@ -2110,6 +2204,7 @@ export function routineService(
 
   type RoutineListFilters = {
     projectId?: string | null;
+    ownerTeamId?: string | null;
     query?: string;
     status?: string;
     assigneeAgentId?: string;
@@ -2118,11 +2213,13 @@ export function routineService(
     ownerUserId?: string;
     unfiled?: boolean;
     view?: "list";
+    visibilityActor?: RoutineVisibilityActor;
   };
 
   function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
     const conditions: SQL[] = [eq(routines.companyId, companyId)];
     if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+    if (filters?.ownerTeamId) conditions.push(eq(routines.ownerTeamId, filters.ownerTeamId));
     if (filters?.query) {
       const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))];
       for (const term of terms) {
@@ -2140,11 +2237,70 @@ export function routineService(
         and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
     if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
     if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
+    if (filters?.visibilityActor !== undefined) {
+      const actor = filters.visibilityActor;
+      if (!actor) {
+        conditions.push(eq(routines.visibility, "open"));
+        conditions.push(sql`(
+          ${routines.projectId} is null
+          or not exists (
+            select 1 from ${projects} vp
+            where vp.id = ${routines.projectId}
+              and vp.company_id = ${routines.companyId}
+              and vp.visibility = 'private'
+          )
+        )`);
+      } else {
+        const routineTeamMember = actorHasTeamMembershipSql({
+          companyIdColumn: routines.companyId,
+          teamIdColumn: routines.ownerTeamId,
+          subjectType: actor.subjectType,
+          subjectId: actor.subjectId,
+        });
+        const routineDirectOwner = actor.subjectType === "user"
+          ? sql<boolean>`(${routines.responsibleUserId} = ${actor.subjectId} or ${routines.createdByUserId} = ${actor.subjectId})`
+          : sql<boolean>`(${routines.assigneeAgentId} = ${actor.subjectId}::uuid or ${routines.createdByAgentId} = ${actor.subjectId}::uuid)`;
+        conditions.push(sql`(
+          ${routines.visibility} <> 'private'
+          or (${routines.ownerTeamId} is not null and ${routineTeamMember})
+          or (${routines.ownerTeamId} is null and coalesce(${routineDirectOwner}, false))
+        )`);
+
+        const projectTeamMember = actorHasTeamMembershipSql({
+          companyIdColumn: sql`vp.company_id`,
+          teamIdColumn: sql`vp.owner_team_id`,
+          subjectType: actor.subjectType,
+          subjectId: actor.subjectId,
+        });
+        const projectAccessMember = sql<boolean>`exists (
+          select 1 from ${projectAccessMembers} pam
+          where pam.company_id = vp.company_id
+            and pam.project_id = vp.id
+            and pam.subject_type = ${actor.subjectType}
+            and pam.subject_id = ${actor.subjectId}
+        )`;
+        conditions.push(sql`(
+          ${routines.projectId} is null
+          or not exists (
+            select 1 from ${projects} vp
+            where vp.id = ${routines.projectId}
+              and vp.company_id = ${routines.companyId}
+              and vp.visibility = 'private'
+              and not (
+                ${projectAccessMember}
+                or (vp.owner_team_id is not null and ${projectTeamMember})
+              )
+          )
+        )`);
+      }
+    }
     return conditions;
   }
 
   return {
     evaluateActivityGate,
+    canActorAccessRoutine,
+    isActorInTeam,
     get: getRoutineById,
     getTrigger: getTriggerById,
 
@@ -2187,6 +2343,8 @@ export function routineService(
         id: string;
         company_id: string;
         project_id: string | null;
+        owner_team_id: string | null;
+        visibility: string;
         folder_id: string | null;
         goal_id: string | null;
         parent_issue_id: string | null;
@@ -2261,6 +2419,8 @@ export function routineService(
             id,
             company_id,
             project_id,
+            owner_team_id,
+            visibility,
             folder_id,
             goal_id,
             parent_issue_id,
@@ -2405,6 +2565,8 @@ export function routineService(
           r.id,
           r.company_id,
           r.project_id,
+          r.owner_team_id,
+          r.visibility,
           r.folder_id,
           r.goal_id,
           r.parent_issue_id,
@@ -2580,6 +2742,8 @@ export function routineService(
           id: row.id,
           companyId: row.company_id,
           projectId: row.project_id,
+          ownerTeamId: row.owner_team_id,
+          visibility: row.visibility as "open" | "private",
           folderId: row.folder_id,
           goalId: row.goal_id,
           parentIssueId: row.parent_issue_id,
@@ -2824,6 +2988,7 @@ export function routineService(
       options: { origin?: { kind: string; id: string } } = {},
     ): Promise<Routine> => {
       await assertProject(companyId, input.projectId ?? null);
+      await assertOwnerTeam(companyId, input.ownerTeamId ?? null);
       await assertRoutineFolder(companyId, input.folderId ?? null);
       await assertAssignableAgent(db, companyId, input.assigneeAgentId ?? null, { kind: "routine" });
       if (input.goalId) await assertGoal(companyId, input.goalId);
@@ -2878,6 +3043,8 @@ export function routineService(
           .values({
             companyId,
             projectId: input.projectId ?? null,
+            ownerTeamId: input.ownerTeamId ?? null,
+            visibility: input.visibility ?? "open",
             folderId: input.folderId ?? null,
             goalId: input.goalId ?? null,
             parentIssueId: input.parentIssueId ?? null,
@@ -2930,6 +3097,8 @@ export function routineService(
       const existing = await getRoutineById(id);
       if (!existing) return null;
       const nextProjectId = patch.projectId === undefined ? existing.projectId : patch.projectId;
+      const nextOwnerTeamId = patch.ownerTeamId === undefined ? existing.ownerTeamId : patch.ownerTeamId;
+      const nextVisibility = patch.visibility === undefined ? existing.visibility : patch.visibility;
       const nextFolderId = patch.folderId === undefined ? existing.folderId : patch.folderId;
       const nextAssigneeAgentId = patch.assigneeAgentId === undefined ? existing.assigneeAgentId : patch.assigneeAgentId;
       const nextTitle = patch.title ?? existing.title;
@@ -2954,6 +3123,7 @@ export function routineService(
         patch.variables === undefined ? existing.variables : sanitizeRoutineVariableInputs(patch.variables),
       );
       if (patch.projectId !== undefined) await assertProject(existing.companyId, nextProjectId);
+      if (patch.ownerTeamId !== undefined) await assertOwnerTeam(existing.companyId, nextOwnerTeamId);
       if (patch.folderId !== undefined) await assertRoutineFolder(existing.companyId, nextFolderId);
       if (patch.assigneeAgentId !== undefined || patch.status === "active") {
         await assertAssignableAgent(db, existing.companyId, nextAssigneeAgentId, { kind: "routine" });
@@ -3035,6 +3205,8 @@ export function routineService(
         const candidate: RoutineRow = {
           ...locked,
           projectId: nextProjectId,
+          ownerTeamId: nextOwnerTeamId,
+          visibility: nextVisibility,
           folderId: nextFolderId,
           goalId: patch.goalId === undefined ? locked.goalId : patch.goalId,
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
@@ -3059,8 +3231,11 @@ export function routineService(
         const scheduleChanged = patch.schedule !== undefined && await replaceSchedule(txDb, candidate, patch.schedule, actor);
         const fieldsMatch = routineCurrentFieldsMatch(locked, candidate);
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
+        const teamOrVisibilityChanged =
+          (patch.ownerTeamId !== undefined && locked.ownerTeamId !== candidate.ownerTeamId) ||
+          (patch.visibility !== undefined && locked.visibility !== candidate.visibility);
         if (locked.latestRevisionId && fieldsMatch && !scheduleChanged) {
-          if (!folderChanged) {
+          if (!folderChanged && !teamOrVisibilityChanged) {
             return {
               ...locked,
               previousRevisionId: locked.latestRevisionId,
@@ -3071,6 +3246,8 @@ export function routineService(
             .update(routines)
             .set({
               folderId: candidate.folderId,
+              ownerTeamId: candidate.ownerTeamId,
+              visibility: candidate.visibility,
               updatedByAgentId: actor.agentId ?? null,
               updatedByUserId: actor.userId ?? null,
               updatedAt: new Date(),
@@ -3118,6 +3295,8 @@ export function routineService(
           .update(routines)
           .set({
             projectId: candidate.projectId,
+            ownerTeamId: candidate.ownerTeamId,
+            visibility: candidate.visibility,
             folderId: candidate.folderId,
             goalId: candidate.goalId,
             parentIssueId: candidate.parentIssueId,

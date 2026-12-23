@@ -40,6 +40,8 @@ import {
   principalPermissionGrants,
   projectAccessMembers,
   projects,
+  teamMembers,
+  teams,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
 import type {
@@ -62,7 +64,9 @@ import {
 import { isLowTrustQuarantined } from "./source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
+  isAgentLowTrustPreset,
   isIssueWithinLowTrustBoundary,
+  loadTeamDerivedLowTrustBoundary,
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
@@ -708,10 +712,33 @@ function singleActorPrivacyBinding(actor: AuthorizationActor): {
 }
 
 function projectPrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalSpec | null): SQL<boolean> {
-  return sql<boolean>`(${projects.visibility} = 'open' or ${principal ? sql`exists (
-    select 1 from ${projectAccessMembers} m where m.company_id = "projects"."company_id"
-      and m.project_id = "projects"."id" and m.subject_type = ${principal.type}
-      and m.subject_id = ${privacyTextExpr(principal.id)})` : sql`false`})`;
+  return sql<boolean>`(${projects.visibility} = 'open' or ${principal ? sql`(
+    exists (
+      select 1 from ${projectAccessMembers} m where m.company_id = "projects"."company_id"
+        and m.project_id = "projects"."id" and m.subject_type = ${principal.type}
+        and m.subject_id = ${privacyTextExpr(principal.id)})
+    or (
+      "projects"."owner_team_id" is not null
+      and exists (
+        select 1 from ${teamMembers} tm
+        join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+        where tm.company_id = "projects"."company_id"
+          and tm.team_id = "projects"."owner_team_id"
+          and tm.subject_type = ${principal.type}
+          and tm.subject_id = ${privacyTextExpr(principal.id)}
+          and t.archived_at is null)
+    )
+    or exists (
+      select 1 from ${projectAccessMembers} m
+      join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id::text = m.subject_id
+      join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+      where m.company_id = "projects"."company_id"
+        and m.project_id = "projects"."id"
+        and m.subject_type = 'team'
+        and tm.subject_type = ${principal.type}
+        and tm.subject_id = ${privacyTextExpr(principal.id)}
+        and t.archived_at is null)
+  )` : sql`false`})`;
 }
 
 function projectPrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
@@ -782,16 +809,54 @@ function issuePrivacyPrincipalConditionForPrincipal(
     assigneeUserId: sql`n.assignee_user_id`,
     assigneeAgentId: sql`n.assignee_agent_id`,
   }, principal);
-  const grant = principal ? sql`exists (
+  const grant = principal ? sql`(exists (
     select 1 from ${issueAccessGrants} g where g.issue_id = n.id
       and g.subject_type = ${principal.type} and g.subject_id = ${privacyTextExpr(principal.id)}
       and g.revoked_at is null
-  )` : sql`false`;
+  ) or exists (
+    select 1 from ${issueAccessGrants} g
+    join ${teamMembers} tm on tm.company_id = n.company_id and tm.team_id::text = g.subject_id
+    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+    where g.issue_id = n.id
+      and g.subject_type = 'team'
+      and g.revoked_at is null
+      and tm.subject_type = ${principal.type}
+      and tm.subject_id = ${privacyTextExpr(principal.id)}
+      and t.archived_at is null
+  ))` : sql`false`;
   const projectMember = principal ? sql`exists (
-    select 1 from ${projectAccessMembers} m
-    join ${projects} p on p.id = m.project_id and p.company_id = m.company_id
+    select 1 from ${projects} p
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
-      and m.subject_type = ${principal.type} and m.subject_id = ${privacyTextExpr(principal.id)}
+      and (
+        exists (
+          select 1 from ${projectAccessMembers} m
+          where m.company_id = p.company_id and m.project_id = p.id
+            and m.subject_type = ${principal.type} and m.subject_id = ${privacyTextExpr(principal.id)}
+        )
+        or (
+          p.owner_team_id is not null
+          and exists (
+            select 1 from ${teamMembers} tm
+            join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+            where tm.company_id = p.company_id
+              and tm.team_id = p.owner_team_id
+              and tm.subject_type = ${principal.type}
+              and tm.subject_id = ${privacyTextExpr(principal.id)}
+              and t.archived_at is null
+          )
+        )
+        or exists (
+          select 1 from ${projectAccessMembers} m
+          join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id::text = m.subject_id
+          join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where m.company_id = p.company_id
+            and m.project_id = p.id
+            and m.subject_type = 'team'
+            and tm.subject_type = ${principal.type}
+            and tm.subject_id = ${privacyTextExpr(principal.id)}
+            and t.archived_at is null
+        )
+      )
   )` : sql`false`;
   const issueChannelMember = principal ? sql`exists (
     select 1 from ${channels} ch
@@ -801,6 +866,28 @@ function issuePrivacyPrincipalConditionForPrincipal(
         or exists (
           select 1 from ${channelAccessMembers} cm
           where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${privacyTextExpr(principal.id)}
+        )
+        or (
+          ch.owner_team_id is not null
+          and exists (
+            select 1 from ${teamMembers} tm
+            join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+            where tm.company_id = ch.company_id
+              and tm.team_id = ch.owner_team_id
+              and tm.subject_type = ${principal.type}
+              and tm.subject_id = ${privacyTextExpr(principal.id)}
+              and t.archived_at is null
+          )
+        )
+        or exists (
+          select 1 from ${channelAccessMembers} cm
+          join ${teamMembers} tm on tm.company_id = cm.company_id and tm.team_id::text = cm.subject_id
+          join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where cm.channel_id = ch.id
+            and cm.subject_type = 'team'
+            and tm.subject_type = ${principal.type}
+            and tm.subject_id = ${privacyTextExpr(principal.id)}
+            and t.archived_at is null
         )
       )
   )` : sql`false`;
@@ -2352,12 +2439,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
       : input.resource);
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id, input.actor);
+    const teamBoundary = isAgentLowTrustPreset(input.companyId, input.actorAgent.permissions)
+      ? await loadTeamDerivedLowTrustBoundary(db, {
+          companyId: input.companyId,
+          agentId: input.actorAgent.id,
+        })
+      : null;
     const resolution = resolveCoreTrustPreset({
       companyId: input.companyId,
       agent: input.actorAgent,
       project,
       issue,
       run,
+      teamBoundary,
     });
     if (!input.actor.runId || resolution.kind !== "low_trust_review") return resolution;
     return withHumanDirectedWork(db, resolution, {
@@ -4324,7 +4418,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const agent = await loadAgent(actor.agentId, actor);
     if (!agent || agent.companyId !== companyId) return [];
     const run = await loadRunPolicy(actor.runId, companyId, agent.id, actor);
-    const resolution = resolveCoreTrustPreset({ companyId, agent, run });
+    const teamBoundary = isAgentLowTrustPreset(companyId, agent.permissions)
+      ? await loadTeamDerivedLowTrustBoundary(db, { companyId, agentId: agent.id })
+      : null;
+    const resolution = resolveCoreTrustPreset({ companyId, agent, run, teamBoundary });
     // A project can supply a missing boundary; never prefilter that case.
     if (resolution.kind !== "low_trust_review") return null;
     const ids = new Set(resolution.boundary.projectIds ?? []);

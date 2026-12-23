@@ -4,13 +4,13 @@ import type { Request, RequestHandler, Response } from "express";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { type Db, toolConnections, toolProfiles, toolProfileEntries, toolProfileBindings,
   toolMcpGateways, toolMcpGatewayTokens, chatEndpoints, chatConversations, connectionGrants, connectionGrantDelegations, agents, issues,
-  toolConnectionInstalls, heartbeatRuns, toolPolicies, toolRuntimeSlots, toolCatalogEntries, chatSlackManagerGrants, adapterAuthSessions, companySecrets, companies, companyMemberships } from "@paperclipai/db";
+  toolConnectionInstalls, heartbeatRuns, toolPolicies, toolRuntimeSlots, toolCatalogEntries, chatSlackManagerGrants, adapterAuthSessions, companySecrets, companies, companyMemberships, teamMembers } from "@paperclipai/db";
 import { readCachedToolApplicationById } from "../services/tool-access-read-cache.js";
 import { badRequest, forbidden, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess, getActorInfo } from "./authz.js";
 import { connectionManagementService, responsibleConnectionUser, type ConnectionManagementContext } from "../services/connection-management.js";
 import { createConcurrencyLimiter } from "../services/attention-summary-enrichment.js";
-import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
+import { getActorTeamIds, withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "../services/connection-management-policy.js";
 
 const contexts = new WeakMap<Request, ConnectionManagementContext>();
@@ -175,6 +175,14 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         const [secret] = await lookup(`secret:${String(ref.secretId)}`, () => db.select().from(companySecrets).where(eq(companySecrets.id, uuid(ref.secretId))));
         bindCompany(secret);
         if (secret.deletedAt || secret.status !== "active" || (secret.scope === "user" && secret.ownerUserId !== userId)) throw forbidden("Credential binding is unavailable to the responsible user");
+        if (secret.scope === "team" && secret.ownerTeamId) {
+          const userTeams = userId ? await getActorTeamIds(db, secret.companyId, "user", userId) : [];
+          if (!userTeams.includes(secret.ownerTeamId)) throw forbidden("Credential binding is unavailable to the responsible user");
+          if (req.actor.type === "agent" && req.actor.agentId) {
+            const agentTeams = await getActorTeamIds(db, secret.companyId, "agent", req.actor.agentId);
+            if (!agentTeams.includes(secret.ownerTeamId)) throw forbidden("Credential binding is unavailable to this agent");
+          }
+        }
       }
       if (options.slackManagerGrant) {
         const [grant] = await db.select().from(chatSlackManagerGrants).where(eq(chatSlackManagerGrants.id, uuid(req.params.grantId ?? body.grantId)));
@@ -184,6 +192,22 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
       if (!options.slackManagerGrant && (req.params.grantId || body.grantId)) {
         const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, uuid(req.params.grantId ?? body.grantId)));
         bindCompany(grant);
+        if (grant.kind === "team" && grant.subjectTeamId) {
+          if (req.actor.type === "agent" && req.actor.agentId) {
+            const [agentTeams, userTeams] = await Promise.all([
+              getActorTeamIds(db, grant.companyId, "agent", req.actor.agentId),
+              userId ? getActorTeamIds(db, grant.companyId, "user", userId) : Promise.resolve([] as string[]),
+            ]);
+            if (!agentTeams.includes(grant.subjectTeamId) || (userId && !userTeams.includes(grant.subjectTeamId))) {
+              throw notFound("Connection grant not found");
+            }
+          } else {
+            const userTeams = userId ? await getActorTeamIds(db, grant.companyId, "user", userId) : [];
+            if (!userTeams.includes(grant.subjectTeamId)) {
+              throw notFound("Connection grant not found");
+            }
+          }
+        }
         if (connectionId && connectionId !== grant.connectionId) throw forbidden("Grant does not belong to this connection");
         connectionId = grant.connectionId;
         if (grant.subjectAgentId) targets.add(grant.subjectAgentId);
@@ -241,7 +265,17 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
       }
       if (req.params.endpointId) {
         const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, uuid(req.params.endpointId)));
-        bindCompany(endpoint); connectionId = endpoint.connectionId; resource.provider = endpoint.provider;
+        bindCompany(endpoint);
+        if (endpoint.ownerTeamId) {
+          if (req.actor.type === "agent" && req.actor.agentId) {
+            const agentTeams = await getActorTeamIds(db, endpoint.companyId, "agent", req.actor.agentId);
+            if (!agentTeams.includes(endpoint.ownerTeamId)) throw notFound("Chat endpoint not found");
+          } else {
+            const userTeams = userId ? await getActorTeamIds(db, endpoint.companyId, "user", userId) : [];
+            if (!userTeams.includes(endpoint.ownerTeamId)) throw notFound("Chat endpoint not found");
+          }
+        }
+        connectionId = endpoint.connectionId; resource.provider = endpoint.provider;
         targets.add(endpoint.assignedAgentId);
       }
       if (connectionId) {
@@ -367,6 +401,17 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
           if (text(id)) targets.add(String(id));
         }
         if (selected.targetType === "agent" && text(selected.targetId)) targets.add(String(selected.targetId));
+        if (selected.targetType === "team" && text(selected.targetId)) {
+          const teamAgentRows = await db
+            .select({ subjectId: teamMembers.subjectId })
+            .from(teamMembers)
+            .where(and(
+              eq(teamMembers.companyId, companyId),
+              eq(teamMembers.teamId, uuid(selected.targetId)),
+              eq(teamMembers.subjectType, "agent"),
+            ));
+          teamAgentRows.forEach(row => targets.add(row.subjectId));
+        }
         if (selected.targetType === "company") {
           if (text(selected.targetId) && selected.targetId !== companyId) throw forbidden("Target company does not match");
           const rows = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));

@@ -8,6 +8,7 @@ import {
   issueLabels,
   issues,
   labels,
+  teams,
 } from "@paperclipai/db";
 import {
   channelQueueConfigSchema,
@@ -20,7 +21,7 @@ import {
   type ChannelVisibility,
   type CreateChannelInput,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, notFound } from "../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   logActivity,
   type ActivityPublication,
@@ -347,6 +348,7 @@ export interface EnsureChannelInput {
   path: string;
   description?: string | null;
   visibility?: ChannelVisibility;
+  ownerTeamId?: string | null;
   defaultProjectId?: string | null;
   queueConfig?: ChannelQueueConfig;
 }
@@ -446,6 +448,28 @@ export async function ensureChannel(
     });
   }
 
+  let resolvedOwnerTeamId: string | null | undefined = input.ownerTeamId;
+  if (resolvedOwnerTeamId) {
+    const [ownerTeam] = await dbOrTx
+      .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+      .from(teams)
+      .where(
+        and(
+          eq(teams.companyId, companyId),
+          eq(teams.id, resolvedOwnerTeamId),
+          isNull(teams.archivedAt),
+        ),
+      )
+      .limit(1);
+    if (!ownerTeam) {
+      throw unprocessable("Owner team must be an active team in this company");
+    }
+    if (visibility === undefined && !hasPrivateAncestor) {
+      visibility =
+        ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
+    }
+  }
+
   if (hasPrivateAncestor) {
     if (visibility === "open") {
       throw forbidden("Cannot create or expose an open channel under a private ancestor", {
@@ -483,6 +507,7 @@ export async function ensureChannel(
         path: normalized.path,
         description: input.description ?? null,
         visibility: visibility ?? "open",
+        ownerTeamId: resolvedOwnerTeamId ?? null,
         defaultProjectId: resolvedDefaultProjectId ?? null,
         queueConfig: validatedQueueConfig ?? {},
         createdByAgentId: actor.agentId,
@@ -498,7 +523,7 @@ export async function ensureChannel(
       .returning();
 
     if (inserted) {
-      if (inserted.visibility === "private") {
+      if (inserted.visibility === "private" && !inserted.ownerTeamId) {
         await addChannelCreatorMembership(dbOrTx, companyId, inserted.id, actor);
       }
       if (opts.publications) {
@@ -553,6 +578,9 @@ export async function ensureChannel(
   }
   if (input.visibility !== undefined && input.visibility !== existing.visibility) {
     updates.visibility = input.visibility;
+  }
+  if (resolvedOwnerTeamId !== undefined && resolvedOwnerTeamId !== existing.ownerTeamId) {
+    updates.ownerTeamId = resolvedOwnerTeamId;
   }
   if (
     resolvedDefaultProjectId !== undefined &&

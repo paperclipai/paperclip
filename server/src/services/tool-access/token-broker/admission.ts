@@ -6,6 +6,7 @@ import { connectionTokenIssuances, companyMemberships, heartbeatRuns, toolConnec
 import type { ConnectionTokenIssuancePath } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../../../errors.js";
 import { narrowestScopeBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
+import { getActorTeamIds } from "../../authorization-read-scope.js";
 
 import { CONNECTION_TOKEN_MINT_TOOL_NAME, tokenBrokerConfig } from "./configuration.js";
 function asRecord(value: unknown): Record<string, unknown> {
@@ -192,15 +193,21 @@ export function createTokenBrokerAdmission(db: Db, now: () => Date) {
     projectId: string | null;
     routineId: string | null;
   }) {
-    const bindings = await db
-      .select()
-      .from(toolProfileBindings)
-      .where(eq(toolProfileBindings.companyId, input.companyId));
+    const [bindings, agentTeamIds] = await Promise.all([
+      db
+        .select()
+        .from(toolProfileBindings)
+        .where(eq(toolProfileBindings.companyId, input.companyId)),
+      getActorTeamIds(db, input.companyId, "agent", input.agentId),
+    ]);
+    const agentTeamIdSet = new Set(agentTeamIds);
     const matchingBindings = bindings.filter((binding) => {
       if (binding.targetType === "company")
         return binding.targetId === input.companyId;
       if (binding.targetType === "agent")
         return binding.targetId === input.agentId;
+      if (binding.targetType === "team")
+        return agentTeamIdSet.has(binding.targetId);
       if (binding.targetType === "issue")
         return Boolean(input.issueId && binding.targetId === input.issueId);
       if (binding.targetType === "project")

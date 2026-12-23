@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
   companyMemberships,
   recordDatabasePermissions,
   recordDatabases,
+  teams,
   type Db,
   type RecordColumnRow,
   type RecordDatabasePermissionRow,
@@ -36,8 +37,11 @@ import {
   type RecordStatusOption,
   type RecordView,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, unprocessable } from "../../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
+import { getActorTeamIds } from "../authorization-read-scope.js";
+import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../team-break-glass.js";
+import { teamService } from "../teams.js";
 import {
   buildAgentRecordServiceActor,
   evaluateLowTrustRecordDatabasePermissions,
@@ -57,6 +61,9 @@ export interface RecordServiceActor {
   isInstanceAdmin?: boolean;
   membershipRole?: string | null;
   agentRole?: string | null;
+  actorTeamIds?: readonly string[];
+  responsibleUserTeamIds?: readonly string[];
+  breakGlass?: boolean;
   authActor?: AuthorizationActor;
   trustPreset?: "standard" | "low_trust_review";
   isPositivelyLowTrust?: boolean;
@@ -550,6 +557,7 @@ export function mapDatabaseRow(
     useTitleInNaturalKey: row.useTitleInNaturalKey,
     naturalKeyColumnIds: Array.isArray(row.naturalKeyColumnIds) ? row.naturalKeyColumnIds : [],
     accessMode: row.accessMode,
+    ownerTeamId: row.ownerTeamId ?? null,
     schemaVersion: row.schemaVersion,
     createdByUserId: row.createdByUserId ?? null,
     createdByAgentId: row.createdByAgentId ?? null,
@@ -628,6 +636,11 @@ export async function resolveRecordServiceActorFromAuthorizationActor(
     }
   }
 
+  const actorTeamIds =
+    userId && !isLocalImplicit
+      ? await getActorTeamIds(db, companyId, "user", userId)
+      : [];
+
   return {
     actorType: "user",
     actorId: userId ?? "board",
@@ -637,6 +650,7 @@ export async function resolveRecordServiceActorFromAuthorizationActor(
     isLocalImplicit,
     isInstanceAdmin,
     membershipRole,
+    actorTeamIds,
     authActor,
   };
 }
@@ -672,6 +686,9 @@ export async function resolveRecordServiceActor(
         reason: scopeDecision.reason,
       },
     );
+  }
+  if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+    resolved.breakGlass = true;
   }
   return resolved;
 }
@@ -729,7 +746,7 @@ const NO_PERMS: Record<RecordPermissionAction, boolean> = {
 
 export function evaluateEffectivePermissions(
   actor: RecordServiceActor | undefined,
-  database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId">,
+  database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId"> & { ownerTeamId?: string | null },
   permissionRows: readonly EvaluableRecordDatabasePermission[],
 ): Record<RecordPermissionAction, boolean> {
   if (!actor) return { ...ALL_PERMS };
@@ -738,15 +755,40 @@ export function evaluateEffectivePermissions(
   }
 
   if (isLowTrustRecordActor(actor)) {
-    return evaluateLowTrustRecordDatabasePermissions(actor, permissionRows);
+    return evaluateLowTrustRecordDatabasePermissions(actor, permissionRows, database);
+  }
+
+  const isTeamOwnedRestricted = Boolean(database.ownerTeamId) && database.accessMode === "restricted";
+  const actorTeamIds = actor.actorTeamIds ?? [];
+  const responsibleUserId =
+    actor.actorType === "agent" && actor.authActor?.type === "agent"
+      ? (actor.authActor.onBehalfOfUserId ?? actor.authActor.authorizingUserId ?? null)
+      : null;
+  const responsibleUserTeamIds = actor.responsibleUserTeamIds ?? [];
+
+  // Anti-confused-deputy (agent ∩ responsibleUser) on restricted/team-private DBs:
+  if (database.accessMode === "restricted" && responsibleUserId) {
+    const respInOwnerTeam = Boolean(
+      database.ownerTeamId && responsibleUserTeamIds.includes(database.ownerTeamId),
+    );
+    const respHasRow = permissionRows.some(
+      (row) =>
+        (row.principalType === "user" && row.principalId === responsibleUserId && row.canRead) ||
+        (row.principalType === "team" && responsibleUserTeamIds.includes(row.principalId) && row.canRead),
+    );
+    const respIsCreator = !isTeamOwnedRestricted && database.createdByUserId === responsibleUserId;
+    if (!respInOwnerTeam && !respHasRow && !respIsCreator) {
+      return { ...NO_PERMS };
+    }
   }
 
   const isPrivilegedBoardOwner =
     actor.actorType === "user" &&
     (Boolean(actor.isLocalImplicit) ||
       Boolean(actor.isInstanceAdmin) ||
-      actor.membershipRole === "owner" ||
-      Boolean(actor.userId && database.createdByUserId === actor.userId));
+      (!isTeamOwnedRestricted &&
+        (actor.membershipRole === "owner" ||
+          Boolean(actor.userId && database.createdByUserId === actor.userId))));
 
   if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
     return applyViewerReadOnlyCap(actor, { ...ALL_PERMS });
@@ -764,6 +806,26 @@ export function evaluateEffectivePermissions(
 
   if (directRow) {
     return applyViewerReadOnlyCap(actor, rowToFlags(directRow));
+  }
+
+  if (database.ownerTeamId && actorTeamIds.includes(database.ownerTeamId)) {
+    return applyViewerReadOnlyCap(actor, { ...ALL_PERMS });
+  }
+
+  const teamRows =
+    actorTeamIds.length > 0
+      ? permissionRows.filter(
+          (row) => row.principalType === "team" && actorTeamIds.includes(row.principalId),
+        )
+      : [];
+  if (teamRows.length > 0) {
+    return applyViewerReadOnlyCap(actor, {
+      read: teamRows.some((r) => r.canRead),
+      create: teamRows.some((r) => r.canCreate),
+      update: teamRows.some((r) => r.canUpdate),
+      delete: teamRows.some((r) => r.canDelete),
+      manage_schema: teamRows.some((r) => r.canManageSchema),
+    });
   }
 
   const candidateRoles = new Set<string>(["*"]);
@@ -874,6 +936,24 @@ export async function assertDatabasePermission(
     preloadedRows ?? (await loadDatabasePermissionRows(tx, database.companyId, database.id));
   const effective = evaluateEffectivePermissions(actor, database, rows);
   if (!effective[action]) {
+    if (
+      action === "read" &&
+      actor?.breakGlass &&
+      actor.authActor &&
+      database.accessMode === "restricted"
+    ) {
+      await authorizeAndAuditTeamBreakGlass(tx as Db, {
+        companyId: database.companyId,
+        teamId: database.ownerTeamId ?? null,
+        actor: actor.authActor,
+        resourceType: "record_database",
+        resourceId: database.id,
+      });
+      return { ...effective, read: true };
+    }
+    if (database.ownerTeamId && database.accessMode === "restricted" && !effective.read) {
+      throw notFound(`Record database "${database.path}" not found`);
+    }
     throw forbidden(
       `Permission denied: missing "${action}" permission on record database "${database.path}"`,
       {
@@ -914,13 +994,38 @@ export async function putPermissionsForDatabase(
 
     const seenPrincipals = new Set<string>();
     for (const grant of input.permissions) {
-      const key = `${grant.principalType}:${grant.principalId.trim()}`;
+      const principalId = grant.principalId.trim();
+      const key = `${grant.principalType}:${principalId}`;
       if (seenPrincipals.has(key)) {
         throw badRequest(
           `Duplicate permission grant for ${grant.principalType} "${grant.principalId}"`,
         );
       }
       seenPrincipals.add(key);
+      if (grant.principalType === "team") {
+        const [teamRow] = await tx
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, database.companyId),
+              eq(teams.id, principalId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!teamRow) {
+          throw unprocessable(`Active team "${principalId}" not found in this company`);
+        }
+        if (actor) {
+          await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+            companyId: database.companyId,
+            teamId: principalId,
+            actor: toAuthorizationActorForRecords(actor, database.companyId),
+            target: { resourceType: "record_database", resourceId: database.id },
+          });
+        }
+      }
     }
 
     const now = new Date();

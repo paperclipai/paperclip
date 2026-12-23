@@ -17,6 +17,7 @@ import {
   pluginManagedResources,
   plugins,
   projectWorkspaces,
+  teams,
   workspaceRuntimeServices,
   costEvents,
   financeEvents,
@@ -108,7 +109,7 @@ export async function ensureProjectAccessMember(
   input: {
     companyId: string;
     projectId: string;
-    subjectType: "user" | "agent";
+    subjectType: "user" | "agent" | "team";
     subjectId: string;
   },
 ) {
@@ -668,6 +669,27 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
     if (ids && ids.length > 0) await assertGoalsBelongToCompany(db, companyId, ids);
 
+    if (projectData.ownerTeamId) {
+      const [ownerTeam] = await db
+        .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, projectData.ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (projectData.visibility === undefined) {
+        projectData.visibility =
+          ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
+      }
+    }
+
     // Note: color is intentionally NOT auto-assigned. New projects default to
     // `color = null` (neutral gray) unless an explicit color is supplied. See PAP-68.
 
@@ -1068,6 +1090,23 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       }
       if (ids && ids.length > 0) {
         await assertGoalsBelongToCompany(db, existingProject.companyId, ids);
+      }
+
+      if (projectData.ownerTeamId) {
+        const [ownerTeam] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, existingProject.companyId),
+              eq(teams.id, projectData.ownerTeamId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!ownerTeam) {
+          throw unprocessable("Owner team must be an active team in this company");
+        }
       }
 
       if (projectData.name !== undefined) {

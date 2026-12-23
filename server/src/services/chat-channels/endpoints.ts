@@ -34,6 +34,7 @@ import type { Db } from "@paperclipai/db";
 import {
   agents,
   chatEndpoints,
+  teams,
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
@@ -110,6 +111,18 @@ export function createChatEndpoints(db: Db, options: ChatEndpointsOptions) {
 
 function iso(value: Date | null | undefined): string | null {
   return value ? value.toISOString() : null;
+}
+
+async function assertOwnerTeam(companyId: string, ownerTeamId: string | null | undefined) {
+  if (!ownerTeamId) return;
+  const team = await db
+    .select({ id: teams.id, companyId: teams.companyId, archivedAt: teams.archivedAt })
+    .from(teams)
+    .where(eq(teams.id, ownerTeamId))
+    .then((rows) => rows[0] ?? null);
+  if (!team) throw notFound("Team not found");
+  if (team.companyId !== companyId) throw unprocessable("Team must belong to same company");
+  if (team.archivedAt) throw unprocessable("Cannot assign chat endpoint to an archived team");
 }
 
 function providerSetupState(
@@ -198,6 +211,7 @@ function providerSetupState(
       assignedAgentId: endpoint.assignedAgentId,
       assignedAgentName: row.assignedAgentName,
       sponsorUserId: endpoint.sponsorUserId,
+      ownerTeamId: endpoint.ownerTeamId ?? null,
       providerAccountId: endpoint.providerAccountId,
       providerAccountLabel: endpoint.providerAccountLabel,
       botExternalId: endpoint.botExternalId,
@@ -266,6 +280,7 @@ function providerSetupState(
     await managementContext?.reauthorize();
     if ((input.provider as string) === "agentmail") throw badRequest("Use the email inbox setup API for AgentMail");
     if ((input.slackApp || input.slackSetupMethod) && input.provider !== "slack") throw unprocessable("Slack app details only apply to Slack connections");
+    await assertOwnerTeam(companyId, input.ownerTeamId ?? null);
     const defaultSlackMethod = input.provider === "slack"
       ? await options.slackRegistration.managerGrants.defaultMethod(companyId)
       : undefined;
@@ -371,6 +386,7 @@ function providerSetupState(
         publicId,
         assignedAgentId: agent.id,
         sponsorUserId: actorUserId ?? null,
+        ownerTeamId: input.ownerTeamId ?? null,
         // Group chat is a broad Teams reach grant rather than a discovered
         // destination toggle. Keep it closed until the operator explicitly
         // enables that surface, even when this process is running against a
@@ -413,6 +429,9 @@ function providerSetupState(
     const initial = await endpointRecord(endpointId);
     if (!initial) throw notFound("Chat endpoint not found");
     if (initial.endpoint.provider === "agentmail" && Object.keys(input).some((key) => key !== "executionDefaults")) throw badRequest("Use the email inbox API for AgentMail");
+    if (input.ownerTeamId !== undefined) {
+      await assertOwnerTeam(initial.endpoint.companyId, input.ownerTeamId);
+    }
     await withCredentialMutationLease(
       initial.endpoint,
       async (credentialLease) => {
@@ -471,6 +490,8 @@ function providerSetupState(
           values.allowGroupChats = input.allowGroupChats;
         if (input.allowUnlinkedPeople !== undefined)
           values.allowUnlinkedPeople = input.allowUnlinkedPeople;
+        if (input.ownerTeamId !== undefined)
+          values.ownerTeamId = input.ownerTeamId;
         await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);

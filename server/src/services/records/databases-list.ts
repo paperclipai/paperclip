@@ -156,19 +156,18 @@ function buildEligibleDatabaseConditions(
     ...(includeArchived ? [] : [isNull(recordDatabases.archivedAt)]),
   ];
 
+  const actorTeamIds = actor?.actorTeamIds ?? [];
   const isCompanyWidePrivilegedUser =
     !actor ||
     (actor.actorType === "user" &&
-      (Boolean(actor.isLocalImplicit) ||
-        Boolean(actor.isInstanceAdmin) ||
-        actor.membershipRole === "owner"));
+      (Boolean(actor.isLocalImplicit) || Boolean(actor.isInstanceAdmin)));
 
   if (isLowTrustRecordActor(actor)) {
     if (!actor?.agentId || actor.trustDeniedDetail) {
       conditions.push(sql`false`);
       return conditions;
     }
-    conditions.push(
+    const lowTrustOr = [
       exists(
         db
           .select({ id: recordDatabasePermissions.id })
@@ -183,7 +182,27 @@ function buildEligibleDatabaseConditions(
             ),
           ),
       ),
-    );
+    ];
+    if (actorTeamIds.length > 0) {
+      lowTrustOr.push(inArray(recordDatabases.ownerTeamId, [...actorTeamIds]));
+      lowTrustOr.push(
+        exists(
+          db
+            .select({ id: recordDatabasePermissions.id })
+            .from(recordDatabasePermissions)
+            .where(
+              and(
+                eq(recordDatabasePermissions.companyId, companyId),
+                eq(recordDatabasePermissions.databaseId, recordDatabases.id),
+                eq(recordDatabasePermissions.principalType, "team"),
+                inArray(recordDatabasePermissions.principalId, [...actorTeamIds]),
+                eq(recordDatabasePermissions.canRead, true),
+              ),
+            ),
+        ),
+      );
+    }
+    conditions.push(or(...lowTrustOr)!);
     return conditions;
   }
 
@@ -203,8 +222,12 @@ function buildEligibleDatabaseConditions(
     const eligibleOr = [
       eq(recordDatabases.accessMode, "company_open"),
       restrictedReadableGrant,
+      ...(actorTeamIds.length > 0 ? [inArray(recordDatabases.ownerTeamId, [...actorTeamIds])] : []),
       ...(actor.actorType === "user" && actor.userId
         ? [eq(recordDatabases.createdByUserId, actor.userId)]
+        : []),
+      ...(actor.actorType === "user" && actor.membershipRole === "owner"
+        ? [isNull(recordDatabases.ownerTeamId)]
         : []),
     ];
     conditions.push(or(...eligibleOr)!);

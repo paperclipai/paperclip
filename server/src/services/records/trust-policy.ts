@@ -19,12 +19,17 @@ import {
 } from "@paperclipai/shared";
 import { readObject } from "../../lib/objects.js";
 import type { AuthorizationActor } from "../authorization.js";
+import { getActorTeamIds } from "../authorization-read-scope.js";
 import {
   buildLowTrustSourceTrust,
   isLowTrustQuarantined,
   LOW_TRUST_QUARANTINED_BODY,
 } from "../source-trust.js";
-import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import {
+  isAgentLowTrustPreset,
+  loadTeamDerivedLowTrustBoundary,
+  resolveCoreTrustPreset,
+} from "../trust-preset-resolver.js";
 import type {
   DbOrTx,
   EvaluableRecordDatabasePermission,
@@ -128,6 +133,11 @@ export async function resolveAgentTrustForRecords(
         .then((rows) => rows[0] ?? null)
     : null;
 
+  const teamBoundary =
+    agentId && agent && isAgentLowTrustPreset(companyId, agent.permissions)
+      ? await loadTeamDerivedLowTrustBoundary(db, { companyId, agentId })
+      : null;
+
   const resolution = resolveCoreTrustPreset({
     companyId,
     agent,
@@ -139,6 +149,7 @@ export async function resolveAgentTrustForRecords(
           executionPolicy: runExecutionPolicy,
         }
       : null,
+    teamBoundary,
   });
 
   if (resolution.kind === "denied") {
@@ -202,21 +213,67 @@ export function isLowTrustRecordScopeAllowed(
 export function evaluateLowTrustRecordDatabasePermissions(
   actor: RecordServiceActor,
   permissionRows: readonly EvaluableRecordDatabasePermission[],
+  database?: { ownerTeamId?: string | null },
 ): Record<RecordPermissionAction, boolean> {
   if (actor.trustDeniedDetail || !actor.agentId) {
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
+  const actorTeamIds = actor.actorTeamIds ?? [];
+  const responsibleUserId =
+    actor.authActor?.type === "agent"
+      ? (actor.authActor.onBehalfOfUserId ?? actor.authActor.authorizingUserId ?? null)
+      : null;
+  const responsibleUserTeamIds = actor.responsibleUserTeamIds ?? [];
+
+  const ownedByActorTeam = Boolean(
+    database?.ownerTeamId && actorTeamIds.includes(database.ownerTeamId),
+  );
   const directAgentRow = permissionRows.find(
     (row) => row.principalType === "agent" && row.principalId === actor.agentId,
   );
-  if (!directAgentRow) {
+  const teamRows =
+    actorTeamIds.length > 0
+      ? permissionRows.filter(
+          (row) => row.principalType === "team" && actorTeamIds.includes(row.principalId),
+        )
+      : [];
+
+  if (!directAgentRow && !ownedByActorTeam && teamRows.length === 0) {
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
+
+  // Enforce agent ∩ responsibleUser intersection when a team-private DB is accessed on behalf of a human.
+  if (responsibleUserId && (ownedByActorTeam || teamRows.length > 0)) {
+    const respInOwnerTeam = Boolean(
+      database?.ownerTeamId && responsibleUserTeamIds.includes(database.ownerTeamId),
+    );
+    const respHasDirectOrTeamRow = permissionRows.some(
+      (row) =>
+        (row.principalType === "user" && row.principalId === responsibleUserId && row.canRead) ||
+        (row.principalType === "team" && responsibleUserTeamIds.includes(row.principalId) && row.canRead),
+    );
+    if (!respInOwnerTeam && !respHasDirectOrTeamRow) {
+      return { read: false, create: false, update: false, delete: false, manage_schema: false };
+    }
+  }
+
   return {
-    read: directAgentRow.canRead,
-    create: directAgentRow.canCreate,
-    update: directAgentRow.canUpdate,
-    delete: directAgentRow.canDelete,
+    read:
+      Boolean(directAgentRow?.canRead) ||
+      ownedByActorTeam ||
+      teamRows.some((r) => r.canRead),
+    create:
+      Boolean(directAgentRow?.canCreate) ||
+      ownedByActorTeam ||
+      teamRows.some((r) => r.canCreate),
+    update:
+      Boolean(directAgentRow?.canUpdate) ||
+      ownedByActorTeam ||
+      teamRows.some((r) => r.canUpdate),
+    delete:
+      Boolean(directAgentRow?.canDelete) ||
+      ownedByActorTeam ||
+      teamRows.some((r) => r.canDelete),
     manage_schema: false,
   };
 }
@@ -227,7 +284,17 @@ export async function buildAgentRecordServiceActor(
   companyId: string,
 ): Promise<RecordServiceActor> {
   const agentId = authActor.type === "agent" ? (authActor.agentId ?? null) : null;
-  const trust = await resolveAgentTrustForRecords(db, authActor, companyId);
+  const responsibleUserId =
+    authActor.type === "agent"
+      ? (authActor.onBehalfOfUserId ?? authActor.authorizingUserId ?? null)
+      : null;
+  const [trust, actorTeamIds, responsibleUserTeamIds] = await Promise.all([
+    resolveAgentTrustForRecords(db, authActor, companyId),
+    agentId ? getActorTeamIds(db, companyId, "agent", agentId) : Promise.resolve([]),
+    responsibleUserId
+      ? getActorTeamIds(db, companyId, "user", responsibleUserId)
+      : Promise.resolve([]),
+  ]);
   return {
     actorType: "agent",
     actorId: agentId ?? "unknown-agent",
@@ -235,6 +302,8 @@ export async function buildAgentRecordServiceActor(
     agentId,
     runId: authActor.type === "agent" ? (authActor.runId ?? null) : null,
     agentRole: trust.agentRole,
+    actorTeamIds,
+    responsibleUserTeamIds,
     authActor,
     trustPreset: trust.trustPreset,
     isPositivelyLowTrust: trust.isPositivelyLowTrust,

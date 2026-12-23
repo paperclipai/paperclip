@@ -14,11 +14,13 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, type LogActivityInput } from "./activity-log.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 
 export type SkillPolicyPrincipal = {
   type: "agent" | "board";
   id: string;
   role: string | null;
+  teamIds?: string[];
 };
 
 const OPEN_DEFAULT_POLICY: EffectiveSkillPolicy = {
@@ -46,6 +48,10 @@ function subjectMatches(rule: SkillPolicyRule, principal: SkillPolicyPrincipal) 
   if (rule.subject.type === "all_agents") return principal.type === "agent";
   if (rule.subject.type === "agents") {
     return principal.type === "agent" && rule.subject.agentIds.includes(principal.id);
+  }
+  if (rule.subject.type === "teams") {
+    const teamIds = principal.teamIds ?? [];
+    return teamIds.length > 0 && rule.subject.teamIds.some((teamId) => teamIds.includes(teamId));
   }
   const role = normalizeRole(principal.role);
   return Boolean(role && rule.subject.roles.some((candidate) => normalizeRole(candidate) === role));
@@ -164,10 +170,22 @@ export function companySkillPolicyService(db: Db) {
       return decision(true, input.action, "no_policy_default", policy.revision);
     }
     const resource = input.resource ?? {};
+    let principal = input.principal;
+    if (
+      principal.teamIds === undefined
+      && policy.rules.some((rule) => rule.subject.type === "teams")
+    ) {
+      const teamIds = principal.type === "agent"
+        ? await getActorTeamIds(db, input.companyId, "agent", principal.id)
+        : principal.id && principal.id !== "board"
+          ? await getActorTeamIds(db, input.companyId, "user", principal.id)
+          : [];
+      principal = { ...principal, teamIds };
+    }
     const matchingRule = [...policy.rules]
       .sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id))
       .find((rule) => rule.actions.includes(input.action)
-        && subjectMatches(rule, input.principal)
+        && subjectMatches(rule, principal)
         && resourceMatches(rule, resource));
     if (matchingRule) {
       return decision(

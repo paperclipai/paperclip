@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
+import { getActorTeamIds } from "../../authorization-read-scope.js";
 import { readConnectionAccessBoundaries } from "../connection-access-boundary.js";
 import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveConnectionsCatalogColumns, profileEffectiveSummaryCatalogColumns, profileSummaryEntryColumns, projectEffectiveToolProfileConnections, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type EffectiveConnectionSummary, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
@@ -104,24 +105,28 @@ function resolveCatalogAccess(
 
 export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry }: ProfileAssignmentDependencies) {
   async function readEffectiveProfileState(companyId: string, agentId: string) {
-    const [, matchingBindings] = await Promise.all([
+    const [, agentTeamIds] = await Promise.all([
       assertOptionalAgent(
         companyId,
         agentId,
         "Tool profile effective agent",
       ),
-      db
-        .select()
-        .from(toolProfileBindings)
-        .where(and(eq(toolProfileBindings.companyId, companyId), or(
-          and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
-          and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
-        )))
-        .orderBy(
-          asc(toolProfileBindings.priority),
-          asc(toolProfileBindings.createdAt),
-        ),
+      getActorTeamIds(db, companyId, "agent", agentId),
     ]);
+    const matchingBindings = await db
+      .select()
+      .from(toolProfileBindings)
+      .where(and(eq(toolProfileBindings.companyId, companyId), or(
+        and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
+        and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+        ...(agentTeamIds.length > 0
+          ? [and(eq(toolProfileBindings.targetType, "team"), inArray(toolProfileBindings.targetId, agentTeamIds))]
+          : []),
+      )))
+      .orderBy(
+        asc(toolProfileBindings.priority),
+        asc(toolProfileBindings.createdAt),
+      );
     const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
     if (candidateProfileIds.length === 0) return { bindings: [], activeProfiles: [] };
     const candidateProfiles = await db
@@ -410,41 +415,45 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     );
     installedConnectionsPromise.catch(() => undefined);
     try {
-      const [, joinedRows] = await Promise.all([
+      const [, agentTeamIds] = await Promise.all([
         assertOptionalAgent(
           companyId,
           agentId,
           "Tool profile effective agent",
         ),
-        db
-          .select({
-            profileId: toolProfileBindings.profileId,
-            targetType: toolProfileBindings.targetType,
-            targetId: toolProfileBindings.targetId,
-            priority: toolProfileBindings.priority,
-            createdAt: toolProfileBindings.createdAt,
-            profileKey: toolProfiles.profileKey,
-            metadata: toolProfiles.metadata,
-            status: toolProfiles.status,
-            defaultAction: toolProfiles.defaultAction,
-          })
-          .from(toolProfileBindings)
-          .innerJoin(
-            toolProfiles,
-            and(
-              eq(toolProfiles.id, toolProfileBindings.profileId),
-              eq(toolProfiles.companyId, companyId),
-            ),
-          )
-          .where(and(eq(toolProfileBindings.companyId, companyId), or(
-            and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
-            and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
-          )))
-          .orderBy(
-            asc(toolProfileBindings.priority),
-            asc(toolProfileBindings.createdAt),
-          ),
+        getActorTeamIds(db, companyId, "agent", agentId),
       ]);
+      const joinedRows = await db
+        .select({
+          profileId: toolProfileBindings.profileId,
+          targetType: toolProfileBindings.targetType,
+          targetId: toolProfileBindings.targetId,
+          priority: toolProfileBindings.priority,
+          createdAt: toolProfileBindings.createdAt,
+          profileKey: toolProfiles.profileKey,
+          metadata: toolProfiles.metadata,
+          status: toolProfiles.status,
+          defaultAction: toolProfiles.defaultAction,
+        })
+        .from(toolProfileBindings)
+        .innerJoin(
+          toolProfiles,
+          and(
+            eq(toolProfiles.id, toolProfileBindings.profileId),
+            eq(toolProfiles.companyId, companyId),
+          ),
+        )
+        .where(and(eq(toolProfileBindings.companyId, companyId), or(
+          and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
+          and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+          ...(agentTeamIds.length > 0
+            ? [and(eq(toolProfileBindings.targetType, "team"), inArray(toolProfileBindings.targetId, agentTeamIds))]
+            : []),
+        )))
+        .orderBy(
+          asc(toolProfileBindings.priority),
+          asc(toolProfileBindings.createdAt),
+        );
       if (joinedRows.length === 0) {
         return { activeProfiles: [], installedConnectionsPromise };
       }

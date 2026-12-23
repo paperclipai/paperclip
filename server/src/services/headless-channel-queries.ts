@@ -26,6 +26,7 @@ interface ChannelListQueryRow {
   path: string | null;
   description: string | null;
   visibility: string | null;
+  ownerTeamId?: string | null;
   defaultProjectId: string | null;
   queueConfig: ChannelQueueConfig | string | null;
   lastActivityAt: Date | string | null;
@@ -144,6 +145,55 @@ function buildChannelCountsCtesSql(
   `;
 }
 
+function buildPrincipalPrivateChannelCondition(
+  companyId: string,
+  subjectType: "user" | "agent",
+  subjectId: string,
+): SQL {
+  const creatorBranch =
+    subjectType === "agent"
+      ? sql`c.created_by_agent_id = ${subjectId}::uuid`
+      : sql`c.created_by_user_id = ${subjectId}`;
+  return sql`(
+    ${creatorBranch}
+    OR EXISTS (
+      SELECT 1
+      FROM channel_access_members cam
+      WHERE cam.company_id = ${companyId}::uuid
+        AND cam.channel_id = c.id
+        AND cam.subject_type = ${subjectType}
+        AND cam.subject_id = ${subjectId}
+    )
+    OR (
+      c.owner_team_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM team_members tm
+        INNER JOIN teams t ON t.id = tm.team_id AND t.company_id = tm.company_id
+        WHERE tm.company_id = ${companyId}::uuid
+          AND tm.team_id = c.owner_team_id
+          AND tm.subject_type = ${subjectType}
+          AND tm.subject_id = ${subjectId}
+          AND t.archived_at IS NULL
+      )
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM channel_access_members cam
+      INNER JOIN team_members tm
+        ON tm.company_id = cam.company_id
+        AND tm.team_id::text = cam.subject_id
+      INNER JOIN teams t ON t.id = tm.team_id AND t.company_id = tm.company_id
+      WHERE cam.company_id = ${companyId}::uuid
+        AND cam.channel_id = c.id
+        AND cam.subject_type = 'team'
+        AND tm.subject_type = ${subjectType}
+        AND tm.subject_id = ${subjectId}
+        AND t.archived_at IS NULL
+    )
+  )`;
+}
+
 function buildChannelPrivacySqlCondition(
   companyId: string,
   actor: HeadlessActorContext,
@@ -153,34 +203,19 @@ function buildChannelPrivacySqlCondition(
   }
   const branches: SQL[] = [sql`c.visibility <> 'private'`];
   if (actor.agentId) {
-    branches.push(sql`c.created_by_agent_id = ${actor.agentId}::uuid`);
-  }
-  if (actor.userId) {
-    branches.push(sql`c.created_by_user_id = ${actor.userId}`);
-  }
-  const subjectBranches: SQL[] = [];
-  if (actor.agentId) {
-    subjectBranches.push(
-      sql`(cam.subject_type = 'agent' AND cam.subject_id = ${actor.agentId})`,
-    );
-  }
-  if (actor.userId) {
-    subjectBranches.push(
-      sql`(cam.subject_type = 'user' AND cam.subject_id = ${actor.userId})`,
-    );
-  }
-  if (subjectBranches.length > 0) {
-    const subjectCondition =
-      subjectBranches.length === 1
-        ? subjectBranches[0]!
-        : sql`(${sql.join(subjectBranches, sql` OR `)})`;
-    branches.push(sql`EXISTS (
-      SELECT 1
-      FROM channel_access_members cam
-      WHERE cam.company_id = ${companyId}::uuid
-        AND cam.channel_id = c.id
-        AND ${subjectCondition}
-    )`);
+    const agentCond = buildPrincipalPrivateChannelCondition(companyId, "agent", actor.agentId);
+    if (actor.responsibleUserId) {
+      const respCond = buildPrincipalPrivateChannelCondition(
+        companyId,
+        "user",
+        actor.responsibleUserId,
+      );
+      branches.push(sql`(${agentCond} AND ${respCond})`);
+    } else {
+      branches.push(agentCond);
+    }
+  } else if (actor.userId) {
+    branches.push(buildPrincipalPrivateChannelCondition(companyId, "user", actor.userId));
   }
   return sql`(${sql.join(branches, sql` OR `)})`;
 }
@@ -332,6 +367,7 @@ export async function buildChannelViewsQuery(
       path: ch.path,
       description: ch.description ?? null,
       visibility: ch.visibility,
+      ownerTeamId: ch.ownerTeamId ?? null,
       defaultProjectId: ch.defaultProjectId ?? null,
       queueConfig: (ch.queueConfig ?? {}) as ChannelQueueConfig,
       threadCount: c.threadCount,
@@ -414,6 +450,7 @@ export async function listChannelViewsQuery(
             c.path,
             c.description,
             c.visibility,
+            c.owner_team_id,
             c.default_project_id,
             c.queue_config,
             c.last_activity_at,
@@ -432,6 +469,7 @@ export async function listChannelViewsQuery(
             c.path,
             c.description,
             c.visibility,
+            c.owner_team_id,
             c.default_project_id,
             c.queue_config,
             c.last_activity_at,
@@ -455,6 +493,7 @@ export async function listChannelViewsQuery(
       c.path,
       c.description,
       c.visibility,
+      c.owner_team_id AS "ownerTeamId",
       c.default_project_id AS "defaultProjectId",
       c.queue_config AS "queueConfig",
       c.last_activity_at AS "lastActivityAt",
@@ -508,6 +547,7 @@ export async function listChannelViewsQuery(
     path: row.path,
     description: row.description ?? null,
     visibility: row.visibility as ChannelView["visibility"],
+    ownerTeamId: row.ownerTeamId ?? null,
     defaultProjectId: row.defaultProjectId ?? null,
     queueConfig: parseQueueConfig(row.queueConfig),
     threadCount: Number(row.threadCount ?? 0),

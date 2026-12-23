@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
-import { activityLog, companyMemberships, companySkills, companySkillSources, heartbeatRuns, projectSkillSources, projects, type Db } from '@paperclipai/db';
+import { activityLog, companyMemberships, companySkills, companySkillSources, heartbeatRuns, projectSkillSources, projects, teamMembers, teams, teamSkillSources, type Db } from '@paperclipai/db';
 import { isUuidLike, type CompanySkill } from '@paperclipai/shared';
 import { inUuidArray, textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
+import { getActorTeamIds } from './authorization-read-scope.js';
 import { notFound } from '../errors.js';
 
 // Carries the authenticated identity through shared services, including native API dispatch.
@@ -125,28 +126,64 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const allowed = new Set(ids.filter((_, index) => decisions[index]?.allowed));
     return bindings.filter(binding => allowed.has(binding.projectId));
   }
+  async function teamIds(companyId: string, sourceId?: string) {
+    const bindings = await db
+      .select({ sourceId: teamSkillSources.skillSourceId, teamId: teamSkillSources.teamId })
+      .from(teamSkillSources)
+      .innerJoin(teams, and(eq(teams.id, teamSkillSources.teamId), eq(teams.companyId, teamSkillSources.companyId)))
+      .where(and(
+        eq(teamSkillSources.companyId, companyId),
+        isNull(teams.archivedAt),
+        ...(sourceId ? [eq(teamSkillSources.skillSourceId, sourceId)] : []),
+      ));
+    if (!actor) return bindings;
+    const actorTeams = actor.type === 'agent' && actor.agentId
+      ? new Set(await getActorTeamIds(db, companyId, 'agent', actor.agentId))
+      : actor.type === 'board' && actor.userId
+        ? new Set(await getActorTeamIds(db, companyId, 'user', actor.userId))
+        : new Set<string>();
+    return bindings.filter(binding => actorTeams.has(binding.teamId));
+  }
   async function loadVisibleSourceIds(companyId: string) {
     if (!canReadCompany(companyId)) return [];
     if (!actor) return null;
-    // One read returns every source with the projects bound to it, so a library
-    // with project-scoped sources needs no separate binding query.
+    // One read returns every source with the projects or teams bound to it, so a library
+    // with project- or team-scoped sources needs no separate binding query.
     const sources = await db.select({
       id: companySkillSources.id,
       scope: companySkillSources.accessScope,
       // The outer column is qualified explicitly: a single-table select renders it unqualified.
-      projectIds: sql<string[] | null>`case when ${companySkillSources.accessScope} = 'company' then null else (
+      projectIds: sql<string[] | null>`case when ${companySkillSources.accessScope} = 'projects' then (
         select json_agg(distinct ${projectSkillSources.projectId}) from ${projectSkillSources}
-        where ${sourceBindingRule(companyId)} and ${projectSkillSources.sourceId} = "company_skill_sources"."id") end`,
+        where ${sourceBindingRule(companyId)} and ${projectSkillSources.sourceId} = "company_skill_sources"."id") else null end`,
+      teamIds: sql<string[] | null>`case when ${companySkillSources.accessScope} = 'teams' then (
+        select json_agg(distinct ${teamSkillSources.teamId}) from ${teamSkillSources}
+        where ${teamSkillSources.companyId} = ${companyId} and ${teamSkillSources.skillSourceId} = "company_skill_sources"."id") else null end`,
     }).from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
-    const boundProjectIds = [...new Set(sources.flatMap(source => source.scope === 'company' ? [] : source.projectIds ?? []))];
-    if (!boundProjectIds.length) {
-      return sources.filter(source => source.scope === 'company').map(source => source.id);
-    }
-    const decisions = await authorizationService(db).decideReads(actor,
-      boundProjectIds.map(projectId => ({ type: 'project', companyId, projectId })));
-    const readable = new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed));
-    return sources.filter(source => source.scope === 'company'
-      || (source.projectIds ?? []).some(projectId => readable.has(projectId))).map(source => source.id);
+    const boundProjectIds = [...new Set(sources.flatMap(source => source.scope === 'projects' ? source.projectIds ?? [] : []))];
+    const hasTeamScopedSources = sources.some(source => source.scope === 'teams' && (source.teamIds?.length ?? 0) > 0);
+    const [readableProjects, actorTeams] = await Promise.all([
+      boundProjectIds.length > 0
+        ? authorizationService(db)
+            .decideReads(actor, boundProjectIds.map(projectId => ({ type: 'project' as const, companyId, projectId })))
+            .then(decisions => new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed)))
+        : Promise.resolve(new Set<string>()),
+      hasTeamScopedSources
+        ? (actor.type === 'agent' && actor.agentId
+            ? getActorTeamIds(db, companyId, 'agent', actor.agentId)
+            : actor.type === 'board' && actor.userId
+              ? getActorTeamIds(db, companyId, 'user', actor.userId)
+              : Promise.resolve([] as string[])
+          ).then(ids => new Set(ids))
+        : Promise.resolve(new Set<string>()),
+    ]);
+    return sources
+      .filter(source =>
+        source.scope === 'company'
+        || (source.scope === 'projects' && (source.projectIds ?? []).some(projectId => readableProjects.has(projectId)))
+        || (source.scope === 'teams' && (source.teamIds ?? []).some(teamId => actorTeams.has(teamId))),
+      )
+      .map(source => source.id);
   }
   async function visibleSourceIds(companyId: string) {
     const store = contexts.getStore();
@@ -367,6 +404,53 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
       }
     }
 
+    const teamScopedSourceIds = [
+      ...new Set(skillRows.filter(row => row.accessSourceId && row.accessScope === 'teams').map(row => row.accessSourceId!)),
+    ];
+    const teamBindings = teamScopedSourceIds.length > 0
+      ? await db
+          .select({
+            sourceId: teamSkillSources.skillSourceId,
+            teamId: teamSkillSources.teamId,
+          })
+          .from(teamSkillSources)
+          .where(and(eq(teamSkillSources.companyId, companyId), inUuidArray(teamSkillSources.skillSourceId, teamScopedSourceIds)))
+      : [];
+    const teamIdsBySourceId = new Map<string, string[]>();
+    for (const binding of teamBindings) {
+      let list = teamIdsBySourceId.get(binding.sourceId);
+      if (!list) {
+        list = [];
+        teamIdsBySourceId.set(binding.sourceId, list);
+      }
+      list.push(binding.teamId);
+    }
+    const readableTeamsByUserId = new Map<string, Set<string>>();
+    if (teamBindings.length > 0) {
+      const orderedUserIds = [...verifiedUserIds];
+      const memberships = await db
+        .select({
+          userId: teamMembers.subjectId,
+          teamId: teamMembers.teamId,
+        })
+        .from(teamMembers)
+        .innerJoin(teams, and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)))
+        .where(and(
+          eq(teamMembers.companyId, companyId),
+          eq(teamMembers.subjectType, 'user'),
+          isNull(teams.archivedAt),
+          sql`${teamMembers.subjectId} = any(${sql.param(orderedUserIds)}::text[])`,
+        ));
+      for (const row of memberships) {
+        let set = readableTeamsByUserId.get(row.userId);
+        if (!set) {
+          set = new Set();
+          readableTeamsByUserId.set(row.userId, set);
+        }
+        set.add(row.teamId);
+      }
+    }
+
     const authorized: string[] = [];
     for (const row of skillRows) {
       const invokers = [...(invokingUserIdsBySkillId.get(row.id) ?? [])].filter(id => verifiedUserIds.has(id));
@@ -375,20 +459,30 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
         authorized.push(row.id);
         continue;
       }
-      if (row.accessScope !== 'projects') continue;
-      const sourceProjectIds = bindingsBySourceId.get(row.accessSourceId) ?? [];
-      const readableByInvoker = invokers.some(userId => {
-        const readableProjects = readableProjectsByUserId.get(userId);
-        return Boolean(readableProjects && sourceProjectIds.some(projectId => readableProjects.has(projectId)));
-      });
-      if (readableByInvoker) authorized.push(row.id);
+      if (row.accessScope === 'projects') {
+        const sourceProjectIds = bindingsBySourceId.get(row.accessSourceId) ?? [];
+        const readableByInvoker = invokers.some(userId => {
+          const readableProjects = readableProjectsByUserId.get(userId);
+          return Boolean(readableProjects && sourceProjectIds.some(projectId => readableProjects.has(projectId)));
+        });
+        if (readableByInvoker) authorized.push(row.id);
+        continue;
+      }
+      if (row.accessScope === 'teams') {
+        const sourceTeamIds = teamIdsBySourceId.get(row.accessSourceId) ?? [];
+        const readableByInvoker = invokers.some(userId => {
+          const readableTeams = readableTeamsByUserId.get(userId);
+          return Boolean(readableTeams && sourceTeamIds.some(teamId => readableTeams.has(teamId)));
+        });
+        if (readableByInvoker) authorized.push(row.id);
+      }
     }
     return authorized;
   }
-  return { canReadCompany, condition, projectIds, visibleSourceIds, runAuthorizedSkillIds, filterUserReadableSkillIds, assertSkill, assertSource, activityCondition };
+  return { canReadCompany, condition, projectIds, teamIds, visibleSourceIds, runAuthorizedSkillIds, filterUserReadableSkillIds, assertSkill, assertSource, activityCondition };
 }
 
-/** Independent editable forks retain the originating project set at creation.
+/** Independent editable forks retain the originating project or team set at creation.
  * Membership/visibility remain dynamic; later repository attachments grant no access.
  */
 export async function retainProjectSkillAccess(db: Db, companyId: string, sourceId: string | null | undefined) {
@@ -396,18 +490,27 @@ export async function retainProjectSkillAccess(db: Db, companyId: string, source
   return db.transaction(async tx => {
     const [source] = await tx.select().from(companySkillSources).where(and(
       eq(companySkillSources.companyId, companyId), eq(companySkillSources.id, sourceId)));
-    if (!source || source.removedAt || source.accessScope !== 'projects') return sourceId;
-    const origins = await tx.select({ projectId: projectSkillSources.projectId }).from(projectSkillSources)
-      .where(and(eq(projectSkillSources.companyId, companyId), eq(projectSkillSources.sourceId, sourceId)));
+    if (!source || source.removedAt || (source.accessScope !== 'projects' && source.accessScope !== 'teams')) return sourceId;
     const id = randomUUID();
     await tx.insert(companySkillSources).values({ id, companyId, repositoryId: source.repositoryId,
       repositoryUrl: source.repositoryUrl, fullName: source.fullName, trackingRef: source.trackingRef,
-      accessScope: 'projects', removedAt: new Date(), enabled: false, automaticUpdates: false });
-    const projectIds = [...new Set(origins.map(origin => origin.projectId))];
-    if (projectIds.length) await tx.insert(projectSkillSources).values(projectIds.map(projectId => ({
-      companyId, projectId, sourceId: id, repositoryUrl: source.repositoryUrl, trackingRef: source.trackingRef,
-      active: false, status: 'ready' as const,
-    })));
+      accessScope: source.accessScope, removedAt: new Date(), enabled: false, automaticUpdates: false });
+    if (source.accessScope === 'projects') {
+      const origins = await tx.select({ projectId: projectSkillSources.projectId }).from(projectSkillSources)
+        .where(and(eq(projectSkillSources.companyId, companyId), eq(projectSkillSources.sourceId, sourceId)));
+      const projectIds = [...new Set(origins.map(origin => origin.projectId))];
+      if (projectIds.length) await tx.insert(projectSkillSources).values(projectIds.map(projectId => ({
+        companyId, projectId, sourceId: id, repositoryUrl: source.repositoryUrl, trackingRef: source.trackingRef,
+        active: false, status: 'ready' as const,
+      })));
+    } else if (source.accessScope === 'teams') {
+      const origins = await tx.select({ teamId: teamSkillSources.teamId }).from(teamSkillSources)
+        .where(and(eq(teamSkillSources.companyId, companyId), eq(teamSkillSources.skillSourceId, sourceId)));
+      const teamIds = [...new Set(origins.map(origin => origin.teamId))];
+      if (teamIds.length) await tx.insert(teamSkillSources).values(teamIds.map(teamId => ({
+        companyId, teamId, skillSourceId: id,
+      })));
+    }
     return id;
   });
 }
