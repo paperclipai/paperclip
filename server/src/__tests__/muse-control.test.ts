@@ -1647,6 +1647,45 @@ describe("personal Muse control plane",()=>{
     for(const request of reads)await expect(f.broker.inspect(f.subject,request)).rejects.toThrow();
     expect((await f.broker.inspect(f.subject,{version:1,query:"task.list"}) as {tasks:unknown[]}).tasks).toEqual([]);
   });
+  it("keeps the OAuth idle task read within its database wait budget", async () => {
+    const f = await oauthFixture(true);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Proactive Muse read" }).returning();
+    const url = externalDatabaseUrl ?? temporary!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      const app = express();
+      app.use(museTransportRoutes(client, oauthOrigin), errorHandler);
+      const read = () => request(app).post("/api/muse/v1/queries")
+        .set("Authorization", `Bearer ${f.tokens!.access_token}`)
+        .send({ version: 1, query: "task.read", issueId: issue.id }).expect(200);
+      expect((await read()).body.task).toMatchObject({ id: issue.id, title: issue.title });
+      const before = meter.read();
+      const response = await read();
+      const after = meter.read();
+      expect(response.body.task).toMatchObject({ id: issue.id, title: issue.title });
+      const counts = { statements: after.statements - before.statements, waits: after.waits - before.waits };
+      if (process.env.PAPERCLIP_MUSE_REVERSE_READ_BENCHMARK === "1") {
+        const samples: number[] = [];
+        for (let wave = 0; wave < 10; wave++) {
+          const started = performance.now();
+          await Promise.all(Array.from({ length: 3 }, async () => {
+            const response = await read();
+            samples.push(performance.now() - started);
+            expect(response.body.task.id).toBe(issue.id);
+          }));
+        }
+        samples.sort((a, b) => a - b);
+        const percentile = (p: number) => Number(samples[Math.ceil(p * samples.length) - 1].toFixed(2));
+        console.log("Muse warm loopback OAuth task.read", { ...counts, n: samples.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95), maxMs: percentile(1) });
+      }
+      expect(counts.statements).toBeLessThanOrEqual(21);
+      expect(counts.waits).toBeLessThanOrEqual(20);
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 2 });
+    }
+  });
   it("creates visible idle tasks with supported creation authority and a stable mutation receipt",async()=>{
     const f=await fixture(),command={version:1 as const,command:"task.create" as const,requestId:randomUUID(),title:"Idle intake",description:"Ordinary task intake"};
     const result=await f.broker.act(f.subject,command);
