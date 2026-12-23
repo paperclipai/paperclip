@@ -35,7 +35,9 @@ import {
   settleOwnableKind,
 } from "../services/recovery/ownership-invariant-report.js";
 
-const sshHost = vi.hoisted(() => ({ stopVerified: vi.fn(async () => true) }));
+const sshHost = vi.hoisted(() => ({
+  stopVerified: vi.fn<typeof import("@paperclipai/adapter-utils/ssh").stopAndVerifySshRun>(async () => true),
+}));
 vi.mock("@paperclipai/adapter-utils/ssh", async importOriginal => ({
   ...(await importOriginal<typeof import("@paperclipai/adapter-utils/ssh")>()),
   stopAndVerifySshRun: sshHost.stopVerified,
