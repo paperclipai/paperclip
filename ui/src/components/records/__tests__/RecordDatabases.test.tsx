@@ -123,6 +123,7 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
 }));
 
 vi.mock("@/components/CompanyHomeRedirect", () => ({
