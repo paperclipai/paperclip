@@ -10,6 +10,18 @@ type GrokAssignment = {
   [key: string]: unknown;
 };
 
+const GROK_DIRECT_CHAT_TOOLS = new Set([
+  "get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
+]);
+
+export function previewGrokDirectChatTools<T extends { operationId: string }>(tools: readonly T[]) {
+  const immediateTools = tools.filter(tool => GROK_DIRECT_CHAT_TOOLS.has(tool.operationId));
+  if (immediateTools.length === tools.length ||
+    new Set(immediateTools.map(tool => tool.operationId)).size !== GROK_DIRECT_CHAT_TOOLS.size) return undefined;
+  const deferredToolIds = tools.filter(tool => !GROK_DIRECT_CHAT_TOOLS.has(tool.operationId)).map(tool => tool.operationId);
+  return { tools: immediateTools, deferredToolIds };
+}
+
 async function readCurrentOffer(
   assignmentId: string,
   readAssignment: (id: string) => Promise<GrokAssignment>,
