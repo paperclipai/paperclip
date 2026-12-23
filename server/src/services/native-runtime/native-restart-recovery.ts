@@ -2051,7 +2051,7 @@ export async function claimNativeRestartRecoveries(input: {
         && !settledFailure?.successorRunId
         && bootstrapRestartWatermark !== null
         && providerEvents.length === 0
-        && (!hasCheckpoint || (continuedSessionOnly && Boolean(row.run.sessionIdBefore)
+        && (!hasCheckpoint || (continuedSessionOnly && admissionCheckpointOnly && Boolean(row.run.sessionIdBefore)
           && await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId)))
         && (inheritedRunnerIdentity || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt))
         && (!row.run.sessionIdBefore || continuedSessionOnly) && !row.run.sessionIdAfter

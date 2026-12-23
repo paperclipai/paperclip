@@ -3476,6 +3476,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     { label: "restarts a prior same_session_resume busy deferral of", mode: "legacy_same_session_resume" },
     { label: "restarts across repeated busy deferrals of", mode: "repeated_deferral" },
     { label: "keeps a carried active turn held on", mode: "active_turn" },
+    { label: "keeps a non-empty cursor held on", mode: "cursor_present" },
     { label: "keeps a projected provider turn event held on", mode: "turn_event" },
     { label: "keeps a post-claim runner launch request held on", mode: "process_start_requested" },
     { label: "keeps a runner identity recorded during the wait held on", mode: "identity_recorded" },
@@ -3518,6 +3519,8 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       }).where(eq(nativeRunFinalizations.runId, fixture.runId));
     } else if (mode === "active_turn") {
       await reboundFollowUpCheckpoint(fixture, { activeTurnId: "turn-in-flight" }, false);
+    } else if (mode === "cursor_present") {
+      await reboundFollowUpCheckpoint(fixture, { cursor: { offset: 1 } }, false);
     } else if (mode === "turn_event" || mode === "process_start_requested" || mode === "identity_recorded") {
       await fixture.db.insert(heartbeatRunEvents).values({
         companyId,
@@ -3536,7 +3539,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
 
     const [resumed] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
       restartKind: "hard", runIds: [fixture.runId], now: retryAt });
-    if (mode === "active_turn" || mode === "turn_event" || mode === "process_start_requested" || mode === "identity_recorded") {
+    if (mode === "active_turn" || mode === "cursor_present" || mode === "turn_event" || mode === "process_start_requested" || mode === "identity_recorded") {
       expect(resumed).toMatchObject({ kind: "reattach_remote_runner", runId: fixture.runId, providerAttempt: 0,
         controllerGeneration: 3 });
       const [heldCoordinator] = await fixture.db.select().from(nativeRunFinalizations)
