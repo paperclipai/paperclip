@@ -13,7 +13,9 @@ const state = vi.hoisted(() => ({
   companyId: "company-1",
   userId: "user-1",
   agents: [] as Agent[],
+  agentsIsSuccess: true,
   chats: [] as Issue[],
+  lastUnreadMessageCounts: undefined as Map<string, number> | undefined,
   getAgent: vi.fn(),
   usePreloadTaskChats: vi.fn(),
   startIssueChatBootstrap: vi.fn(),
@@ -59,7 +61,14 @@ vi.mock("@/hooks/useAgentChatNavigation", () => ({
   useAgentChatNavigation: () => ({
     companyId: state.companyId,
     userId: state.userId,
-    agents: { data: state.agents, isSuccess: true, isPending: false, isError: false, error: null, refetch: vi.fn() },
+    agents: {
+      data: state.agents,
+      isSuccess: state.agentsIsSuccess,
+      isPending: !state.agentsIsSuccess,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    },
     chats: { data: state.chats, isSuccess: true, isPending: false, isError: false, error: null, refetch: vi.fn() },
     session: { data: { user: { id: state.userId } }, isSuccess: true, isPending: false, isError: false, error: null, refetch: vi.fn() },
   }),
@@ -90,26 +99,31 @@ vi.mock("@/lib/issueDetailCache", () => ({
 vi.mock("./AgentConversationSidebar", () => ({
   AgentConversationSidebar: ({
     agents,
+    unreadMessageCounts,
     onSelect,
   }: {
     agents: Agent[];
+    unreadMessageCounts?: Map<string, number>;
     onSelect: (agent: Agent) => void;
-  }) => (
-    <nav data-testid="mock-conversation-sidebar">
-      {agents.map((agent) => (
-        <a
-          key={agent.id}
-          href={`/ISS/chats/${encodeURIComponent(agent.urlKey)}`}
-          onClick={(event) => {
-            event.preventDefault();
-            onSelect(agent);
-          }}
-        >
-          {agent.name}
-        </a>
-      ))}
-    </nav>
-  ),
+  }) => {
+    state.lastUnreadMessageCounts = unreadMessageCounts;
+    return (
+      <nav data-testid="mock-conversation-sidebar">
+        {agents.map((agent) => (
+          <a
+            key={agent.id}
+            href={`/ISS/chats/${encodeURIComponent(agent.urlKey)}`}
+            onClick={(event) => {
+              event.preventDefault();
+              onSelect(agent);
+            }}
+          >
+            {agent.name}
+          </a>
+        ))}
+      </nav>
+    );
+  },
 }));
 
 function makeAgent(overrides: Partial<Agent> & { id: string; name: string; urlKey: string }): Agent {
@@ -125,12 +139,13 @@ function makeAgent(overrides: Partial<Agent> & { id: string; name: string; urlKe
   } as Agent;
 }
 
-function makeChat(id: string, identifier: string, agentId: string): Issue {
+function makeChat(id: string, identifier: string, agentId: string, unreadMessageCount = 0): Issue {
   return {
     id,
     identifier,
     companyId: state.companyId,
     conversationAgentId: agentId,
+    unreadMessageCount,
     title: `Chat ${identifier}`,
     status: "todo",
   } as unknown as Issue;
@@ -145,7 +160,9 @@ describe("AgentConversationsSidebar preload gating", () => {
     vi.clearAllMocks();
     state.pathname = "/ISS/dashboard";
     state.agents = [makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie" })];
+    state.agentsIsSuccess = true;
     state.chats = [makeChat("issue-1", "ISS-1", "agent-1")];
+    state.lastUnreadMessageCounts = undefined;
     queryClient = new QueryClient({
       defaultOptions: {
         queries: { retry: false },
@@ -241,5 +258,47 @@ describe("AgentConversationsSidebar preload gating", () => {
       true,
       { cooldownScope: "agent-conversations" },
     ]);
+  });
+
+  it("omits unread counts for history agents whose lookup fails and gates preloads until the roster succeeds", async () => {
+    const activeAgent = makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie", status: "active" });
+
+    state.pathname = "/ISS/chats/codie";
+    state.agents = [];
+    state.agentsIsSuccess = false;
+    state.chats = [
+      makeChat("issue-3", "ISS-3", "agent-missing", 4),
+      makeChat("issue-1", "ISS-1", activeAgent.id, 2),
+    ];
+
+    await renderSidebar();
+
+    expect(state.lastUnreadMessageCounts?.size).toBe(0);
+    expect(state.usePreloadTaskChats).toHaveBeenLastCalledWith(
+      "company-1",
+      [],
+      false,
+      { cooldownScope: "agent-conversations" },
+    );
+
+    state.agents = [activeAgent];
+    state.agentsIsSuccess = true;
+    state.getAgent.mockRejectedValueOnce(new Error("agent fetch failed"));
+
+    await renderSidebar();
+    await vi.waitFor(() => {
+      expect(state.getAgent).toHaveBeenCalledWith("agent-missing", "company-1", expect.anything());
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(state.lastUnreadMessageCounts).toEqual(new Map([[activeAgent.id, 2]]));
+    expect(state.usePreloadTaskChats).toHaveBeenLastCalledWith(
+      "company-1",
+      [{ id: "issue-1", identifier: "ISS-1" }],
+      true,
+      { cooldownScope: "agent-conversations" },
+    );
   });
 });
