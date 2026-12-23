@@ -2103,6 +2103,8 @@ describe("durable Dot Runner integration", () => {
         throw error;
       });
     try {
+      const context = await call("paperclip_grok_tool", { assignmentId, requestId: randomUUID(), name: "get_task_context", arguments: {} });
+      expect(context).toMatchObject({ status: "completed", isError: false, result: { activeTask: { id: issueId } } });
       const summary = "Thirteen plus twenty-nine is forty-two.";
       const report = { assignmentId, requestId, name: "paperclip_finish", arguments: {
         reportedWorkDisposition: "completed", summary, completionClaim: {
@@ -2124,8 +2126,6 @@ describe("durable Dot Runner integration", () => {
       ]);
       expect(reported).toMatchObject({ status: "completed", isError: false,
         result: { accepted: true, completionReport: { summary } } });
-      const context = await call("paperclip_grok_tool", { assignmentId, requestId: randomUUID(), name: "get_task_context", arguments: {} });
-      expect(context).toMatchObject({ status: "completed", isError: false, result: { activeTask: { id: issueId } } });
       expect(await db.select({ pending: dotRunnerOperations.pendingReturnedAt, observed: dotRunnerOperations.observedAt })
         .from(dotRunnerOperations).where(and(eq(dotRunnerOperations.assignmentId, assignmentId),
           eq(dotRunnerOperations.requestId, requestId)))).toEqual([{ pending: null, observed: expect.any(Date) }]);
