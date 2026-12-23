@@ -1,12 +1,20 @@
 import { and, eq } from "drizzle-orm";
 import { toolInvocationResultArtifacts, toolInvocations, type Db } from "@paperclipai/db";
-import { redactedToolValueText, TOOL_VALUE_SUMMARY_MAX_CHARS } from "./tool-content-guards.js";
+import { redactEventPayload } from "../redaction.js";
+import { TOOL_VALUE_SUMMARY_MAX_CHARS } from "./tool-content-guards.js";
+
+// Leaf-level redaction keeps the stored text valid JSON. Text-level scans can
+// swallow closing quotes, so the audit-text form is not a safe round-trip format.
+function redactedJsonText(value: unknown): string {
+  const wrapped = redactEventPayload({ value });
+  return JSON.stringify(wrapped?.value) ?? "null";
+}
 
 export async function saveToolInvocationResultArtifact(
   db: Db,
   input: { companyId: string; invocationId: string; value: unknown },
 ): Promise<string | null> {
-  const { redactedText } = redactedToolValueText(input.value);
+  const redactedText = redactedJsonText(input.value);
   if (redactedText.length <= TOOL_VALUE_SUMMARY_MAX_CHARS) return null;
   const [artifact] = await db
     .insert(toolInvocationResultArtifacts)
