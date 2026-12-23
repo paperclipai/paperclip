@@ -572,10 +572,62 @@ export function useTakeoverScrollScrub({
     };
 
     const bodyEl = bodyRef.current;
-    const onBodyFocusIn = () => {
+    let pointerPressActive = false;
+    let pendingFocusExpand = false;
+    let focusExpandTimer: number | null = null;
+
+    const clearFocusExpandTimer = () => {
+      if (focusExpandTimer !== null) {
+        window.clearTimeout(focusExpandTimer);
+        focusExpandTimer = null;
+      }
+    };
+
+    const expandBodyFromFocus = () => {
       if (progressRef.current > 0.001 && !optsRef.current.manualCollapsed) {
         pinnedExpandedRef.current = true;
         applyProgress(0);
+      }
+    };
+
+    const onBodyPointerDown = () => {
+      if (!pointerPressActive) {
+        pointerPressActive = true;
+        pendingFocusExpand = false;
+      }
+      clearFocusExpandTimer();
+    };
+
+    const onBodyFocusIn = () => {
+      if (progressRef.current > 0.001 && !optsRef.current.manualCollapsed) {
+        if (pointerPressActive) {
+          pendingFocusExpand = true;
+        } else {
+          expandBodyFromFocus();
+        }
+      }
+    };
+
+    const onBodyClick = () => {
+      pointerPressActive = false;
+      if (pendingFocusExpand) {
+        pendingFocusExpand = false;
+        clearFocusExpandTimer();
+        expandBodyFromFocus();
+      }
+    };
+
+    const onWindowPointerEnd = () => {
+      if (!pointerPressActive) return;
+      pointerPressActive = false;
+      if (pendingFocusExpand) {
+        clearFocusExpandTimer();
+        focusExpandTimer = window.setTimeout(() => {
+          focusExpandTimer = null;
+          if (!pendingFocusExpand) return;
+          pendingFocusExpand = false;
+          expandBodyFromFocus();
+        }, 0);
       }
     };
 
@@ -589,11 +641,18 @@ export function useTakeoverScrollScrub({
     takeoverEl.addEventListener("touchmove", onTouchMove, { passive: false });
     takeoverEl.addEventListener("touchend", onTouchEnd, { passive: true });
     takeoverEl.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    bodyEl?.addEventListener("pointerdown", onBodyPointerDown);
+    bodyEl?.addEventListener("mousedown", onBodyPointerDown);
     bodyEl?.addEventListener("focusin", onBodyFocusIn);
+    bodyEl?.addEventListener("click", onBodyClick);
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("mouseup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
 
     syncFromScroll(0);
 
     return () => {
+      clearFocusExpandTimer();
       resizeObserver?.disconnect();
       scroller.removeEventListener("scroll", onScroll);
       takeoverEl.removeEventListener("wheel", onWheel);
@@ -601,7 +660,13 @@ export function useTakeoverScrollScrub({
       takeoverEl.removeEventListener("touchmove", onTouchMove);
       takeoverEl.removeEventListener("touchend", onTouchEnd);
       takeoverEl.removeEventListener("touchcancel", onTouchEnd);
+      bodyEl?.removeEventListener("pointerdown", onBodyPointerDown);
+      bodyEl?.removeEventListener("mousedown", onBodyPointerDown);
       bodyEl?.removeEventListener("focusin", onBodyFocusIn);
+      bodyEl?.removeEventListener("click", onBodyClick);
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("mouseup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
       releaseLayout?.();
       delete thread.dataset.takeoverScrollScrub;
       if (uiRefresh) takeoverEl.style.removeProperty("--tc-takeover-room");
