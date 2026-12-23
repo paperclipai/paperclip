@@ -1112,6 +1112,12 @@ function resolveBundledSkillReleasesRoot() {
   ];
 }
 
+function matchesRequestedSkill(relativeSkillPath: string, requestedSkillSlug: string | null) {
+  if (!requestedSkillSlug) return true;
+  const skillDir = path.posix.dirname(relativeSkillPath);
+  return normalizeSkillSlug(path.posix.basename(skillDir)) === requestedSkillSlug;
+}
+
 function deriveImportedSkillSlug(frontmatter: Record<string, unknown>, fallback: string) {
   return normalizeSkillSlug(asString(frontmatter.slug))
     ?? normalizeSkillSlug(asString(frontmatter.name))
@@ -1634,6 +1640,7 @@ async function readLocalSkillImports(
 async function readUrlSkillImports(
   companyId: string,
   sourceUrl: string,
+  requestedSkillSlug: string | null = null,
 ): Promise<{ skills: ImportedSkill[]; warnings: string[] }> {
   const url = sourceUrl.trim();
   const warnings: string[] = [];
@@ -1679,6 +1686,9 @@ async function readUrlSkillImports(
         parsedMarkdown.frontmatter,
         isPlainRecord(parsedMarkdown.frontmatter.metadata) ? parsedMarkdown.frontmatter.metadata : null,
       );
+      if (requestedSkillSlug && !matchesRequestedSkill(relativeSkillPath, requestedSkillSlug) && slug !== requestedSkillSlug) {
+        continue;
+      }
       const metadata = {
         ...(skillKey ? { skillKey } : {}),
         sourceKind: "github",
@@ -1720,7 +1730,11 @@ async function readUrlSkillImports(
       });
     }
     if (skills.length === 0) {
-      throw unprocessable("No SKILL.md files were found in the provided GitHub source.");
+      throw unprocessable(
+        requestedSkillSlug
+          ? `Skill ${requestedSkillSlug} was not found in the provided GitHub source.`
+          : "No SKILL.md files were found in the provided GitHub source.",
+      );
     }
     return { skills, warnings };
   }
