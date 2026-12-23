@@ -2051,18 +2051,23 @@ const aiCatalogEntries = [
   { slug: "anthropic", name: "Claude", provider: "anthropic", subscription: true, envKey: "ANTHROPIC_API_KEY" },
   { slug: "openai", name: "OpenAI", provider: "openai", subscription: true, envKey: "OPENAI_API_KEY", url: "https://api.openai.com/*" },
   { slug: "openrouter", name: "OpenRouter", provider: "openrouter", envKey: "OPENROUTER_API_KEY", url: "https://openrouter.ai/api/*" },
+  { slug: "boundless", name: "Boundless", provider: "openai", envKey: "BOUNDLESS_API_KEY", url: "https://api.inference.boundless.network/*", description: "Run open and frontier models through Boundless with Zero Data Retention and one API key." },
   { slug: "xai", name: "Grok", provider: "xai", subscription: true, envKey: "XAI_API_KEY", url: "https://api.x.ai/*" },
   { slug: "bedrock", name: "Amazon Bedrock", provider: "anthropic", envKey: "AWS_BEARER_TOKEN_BEDROCK", description: "Use Claude through Amazon Bedrock with a Bedrock API key and AWS region." },
   { slug: "responses-api", name: "Responses API", provider: "openai", envKey: "OPENAI_API_KEY", description: "Connect any compatible harness to an OpenAI Responses-compatible provider or gateway, including Emissary." },
   { slug: "messages-api", name: "Messages API", provider: "anthropic", envKey: "ANTHROPIC_API_KEY", description: "Connect any compatible harness to an Anthropic Messages-compatible provider or gateway." },
   { slug: "chat-completions-api", name: "Chat Completions API", provider: "openai", envKey: "OPENAI_API_KEY", description: "Connect any compatible harness to a Chat Completions-compatible provider or gateway." },
+  { slug: "youcom-inference", name: "You.com Inference Router", provider: "openai", envKey: "YDC_API_KEY", url: "https://api.you.com/v1/*", description: "Run models available to your You.com account through the Inference Router." },
+  { slug: "microsoft-foundry", name: "Microsoft Foundry", provider: "openai", envKey: "PAPERCLIP_AI_PROVIDER_KEY", url: "https://*.services.ai.azure.com/*", description: "Connect an Azure Microsoft Foundry project for model inference, hosted agent sandboxes (BYO AKS), and discovering deployed Foundry agents.", experimentalFeatureKey: "enableAzureFoundry" },
   { slug: "local", name: "Local endpoint", provider: "openai", envKey: "OPENAI_API_KEY", description: "Use a local model server in the agent’s execution environment." },
 ];
-for (const { slug, name, provider, subscription, envKey, url, description } of aiCatalogEntries) {
+for (const { slug, name, provider, subscription, envKey, url, description, experimentalFeatureKey } of aiCatalogEntries) {
   let app = apps.find(a => a.slug === slug);
   if (!app) {
-    app = { schemaVersion: 1, slug, name, description: description ?? `Connect ${name} accounts for your agents.`, categories: ["ai"], branding: brandingFor(slug), urlPatterns: url ? [url] : [], methods: [] };
+    app = { schemaVersion: 1, ...(experimentalFeatureKey ? { experimentalFeatureKey } : {}), slug, name, description: description ?? `Connect ${name} accounts for your agents.`, categories: ["ai"], branding: brandingFor(slug), urlPatterns: url ? [url] : [], methods: [] };
     apps.push(app);
+  } else if (experimentalFeatureKey) {
+    app.experimentalFeatureKey = experimentalFeatureKey;
   }
   app.tags = [...new Set([...(app.tags ?? []), "model-provider"])];
   const methods = (subscription ? ["subscription", "api_key"] : ["api_key"]).map(authMethod => ({

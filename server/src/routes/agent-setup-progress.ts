@@ -9,6 +9,7 @@ import {
   createAgentSetupProgressSchema,
   finishAgentSetupSchema,
   setAgentSetupChecklistSchema,
+  submitAgentSetupGitHubAppSchema,
   submitAgentSetupOAuthClientSchema,
   updateAgentSetupItemSchema,
   type CreateAgentSetupProgress,
@@ -53,6 +54,10 @@ export function agentSetupProgressAgentRoutes(db: Db) {
   router.post("/api/agent-setup-progress/:id/oauth-client", validate(submitAgentSetupOAuthClientSchema), async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json(await service.submitOAuthClient(progressId(req), req.header("authorization"), req.body));
+  });
+  router.post("/api/agent-setup-progress/:id/github-app", validate(submitAgentSetupGitHubAppSchema), async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await service.submitGitHubApp(progressId(req), req.header("authorization"), req.body));
   });
   return router;
 }
@@ -137,6 +142,30 @@ export function agentSetupProgressBoardRoutes(db: Db) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
     res.json({ clientId: oauthClient.clientId, clientSecret: oauthClient.clientSecret });
+  });
+  router.get("/agent-setup-progress/:id/github-app", async (req, res) => {
+    assertBoard(req);
+    const id = idSchema.safeParse(req.params.id);
+    const githubApp = await getAccessibleResource(
+      req,
+      res,
+      id.success ? service.getGitHubApp(id.data) : null,
+      "Setup progress GitHub App not found",
+    );
+    if (!githubApp) return;
+    const { actorId } = getActorInfo(req);
+    const unrestricted = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin;
+    if (!unrestricted && githubApp.createdByUserId !== actorId) {
+      res.status(404).json({ error: "Setup progress GitHub App not found" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.json({
+      appId: githubApp.appId,
+      installationId: githubApp.installationId,
+      privateKey: githubApp.privateKey,
+    });
   });
   return router;
 }

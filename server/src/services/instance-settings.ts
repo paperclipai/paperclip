@@ -3,7 +3,6 @@ import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-re
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
-import { notifySkillVersionRetentionReconstruction } from "./skill-version-retention-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyMuseContactVerification, notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
@@ -58,8 +57,11 @@ import { eq } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
+import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import { isDatabaseTransaction } from "./membership-read-cache.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
 const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
@@ -263,6 +265,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enablePublicMcp: true,
       // The AWS connector graduated from Experimental; ignore historical off values.
       enableAwsConnector: true,
+      enableAzureFoundry: parsed.data.enableAzureFoundry ?? false,
       enableOpenAiDot: parsed.data.enableOpenAiDot ?? false,
       enableMuse: parsed.data.enableMuse ?? false,
       enableGrokBot: parsed.data.enableGrokBot ?? false,
@@ -292,6 +295,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableRecords: parsed.data.enableRecords ?? false,
       enableDecisions: parsed.data.enableDecisions ?? false,
       enableFastResponses: parsed.data.enableFastResponses ?? false,
+      enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
       enableServerInfoDebugView: parsed.data.enableServerInfoDebugView ?? false,
       enablePaperclipDeveloperMode: parsed.data.enablePaperclipDeveloperMode ?? false,
@@ -342,6 +346,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableDreamdataConnector: false,
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
+    enableAzureFoundry: false,
     enableAgentChat: true,
     enableCombinedInboxTasks: false,
     enableArtifactsV1: true,
@@ -360,6 +365,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableRecords: false,
     enableDecisions: false,
     enableFastResponses: false,
+    enableDecisionPrioritization: false,
     enableGoalsSidebarLink: false,
     enableServerInfoDebugView: false,
     enablePaperclipDeveloperMode: false,
@@ -518,20 +524,28 @@ export function stripCloudCatalogDefaultEchoes(
 export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
-  const managedConfig = getManagedInstanceConfig(options.runtimeEnv ?? process.env);
-  const staging = isCloudStagingInstance(options.runtimeEnv ?? process.env);
-  const enforcedManagedConfig = staging && managedConfig
+  const runtimeEnv = options.runtimeEnv ?? process.env;
+  const managedConfig = getManagedInstanceConfig(runtimeEnv);
+  const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
+  const stagingFallback = !explicitVisible.configured && isCloudStagingInstance(runtimeEnv);
+  const hasVisibleExperimentalOverrides = explicitVisible.configured
+    ? explicitVisible.keys.size > 0
+    : stagingFallback;
+  const isVisibleExperimentalSetting = explicitVisible.configured
+    ? (key: string) => explicitVisible.keys.has(key)
+    : isCloudStagingExperimentalSetting;
+  const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
     ? {
       ...managedConfig,
       features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !isCloudStagingExperimentalSetting(key))),
+        .filter(([key, enabled]) => enabled || !isVisibleExperimentalSetting(key))),
     }
     : managedConfig;
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per
   // read, never persisted (see applyOperatorGeneralDefaults) — including on
   // the write path, where a full-GET echo of the overlaid value is stripped
   // back to the schema default (see stripOperatorGeneralEchoes).
-  const operatorDefaults = getOperatorSettingDefaults(options.runtimeEnv ?? process.env);
+  const operatorDefaults = getOperatorSettingDefaults(runtimeEnv);
 
   function toGeneralView(raw: unknown): InstanceGeneralSettings {
     return applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
@@ -539,7 +553,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
 
   function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-    const defaults = staging ? { ...managedConfig?.features, ...stored } : raw;
+    const defaults = hasVisibleExperimentalOverrides ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
       applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
       enforcedManagedConfig,
@@ -686,20 +700,43 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         }
       }
       const current = await getOrCreateRow();
-      // Guarded Cloud flags stay absent from the row unless chosen, so the
-      // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
-      const nextExperimental = staging
-        ? applyExperimentalSettingsPatch(toExperimentalView(current.experimental), patch, options)
+      const effectivePatch: PatchInstanceExperimentalSettings = { ...patch };
+      if (enforcedManagedConfig) {
+        for (const [key, managedValue] of Object.entries(enforcedManagedConfig.features) as Array<
+          [ManagedExperimentalFeatureKey, boolean]
+        >) {
+          if (
+            Object.prototype.hasOwnProperty.call(effectivePatch, key)
+            && effectivePatch[key] === managedValue
+          ) {
+            delete effectivePatch[key];
+          }
+        }
+      }
+      // Build from the raw stored record so enforced managed overlays never
+      // overwrite unrelated saved choices. Guarded Cloud flags stay absent from
+      // the row unless chosen, so the read-time catalog default keeps applying
+      // (see stripCloudCatalogDefaultEchoes).
+      const patchedExperimental = applyExperimentalSettingsPatch(
+        current.experimental,
+        effectivePatch,
+        options,
+      );
+      const nextExperimental: Partial<InstanceExperimentalSettings> = hasVisibleExperimentalOverrides
+        ? { ...patchedExperimental }
         : stripCloudCatalogDefaultEchoes(
           current.experimental,
-          patch,
-          applyExperimentalSettingsPatch(current.experimental, patch, options),
+          effectivePatch,
+          patchedExperimental,
           managedConfig,
         );
-      if (staging) {
-        const stored = current.experimental as Record<string, unknown> | null;
+      if (hasVisibleExperimentalOverrides) {
+        const stored =
+          current.experimental && typeof current.experimental === "object" && !Array.isArray(current.experimental)
+            ? (current.experimental as Record<string, unknown>)
+            : null;
         for (const key of Object.keys(INSTANCE_FEATURE_CATALOG) as ManagedExperimentalFeatureKey[]) {
-          if (typeof stored?.[key] !== "boolean" && !Object.prototype.hasOwnProperty.call(patch, key)) {
+          if (typeof stored?.[key] !== "boolean" && !Object.prototype.hasOwnProperty.call(effectivePatch, key)) {
             delete nextExperimental[key];
           }
         }
@@ -728,7 +765,6 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           await notifyExternalAgentSettlement(tx);
           await notifyInstructionCommit(tx);
           await notifyDirectoryCleanup(tx);
-          await notifySkillVersionRetentionReconstruction(tx);
           await notifyInstructionCollection(tx);
           await notifyCancelledWorkspacePreservation(tx);
           await notifyExternalConversationSettlement(tx);
@@ -751,10 +787,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toInstanceSettings(updated ?? current);
     },
 
-    listCompanyIds: async (): Promise<string[]> =>
-      db
+    listCompanyIds: async (): Promise<string[]> => {
+      const read = () => db
         .select({ id: companies.id })
         .from(companies)
-        .then((rows) => rows.map((row) => row.id)),
+        .then((rows) => rows.map((row) => row.id));
+      return isDatabaseTransaction(db) ? read() : retryIdempotentDatabaseOperation(read);
+    },
   };
 }

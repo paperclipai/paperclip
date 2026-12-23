@@ -33,6 +33,7 @@ import {
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { loadConfig } from "../../config.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { HttpError } from "../../errors.js";
 import { voiceSessionStore, type VoiceTransaction } from "../voice/voice-session-store.js";
 import { issueService } from "../issues.js";
@@ -678,6 +679,19 @@ export function isBoundChatAuthorizationDenial(error: unknown): boolean {
   return error instanceof Error && boundChatAuthorizationDenials.has(error.message);
 }
 
+/** Classifies only attachment-source denials that occur before file bytes are
+ * read or a reused attachment is prepared. Bound-chat policy denials delegate
+ * to the existing classifier above; run authority failures, malformed input,
+ * contention, scope closure, and ambiguous errors are not denials. */
+export function isChatAttachmentPreDispatchDenial(error: unknown): boolean {
+  return isBoundChatAuthorizationDenial(error) || (
+    error instanceof Error && [
+      "paperclip_runner_chat_attachment_source_denied",
+      "paperclip_runner_chat_attachment_read_not_authorized",
+    ].includes(error.message)
+  );
+}
+
 function parseDirectBoundRunRequest(
   context: Record<string, unknown>,
 ): { provider: string; commentIds: string[] } | null {
@@ -1024,16 +1038,7 @@ function prepareBatchedBoundRunAuth(tx: Db) {
 type BatchedBoundRunAuthQuery = ReturnType<typeof prepareBatchedBoundRunAuth>;
 type BatchedBoundRunAuthRow = Awaited<ReturnType<BatchedBoundRunAuthQuery["execute"]>>[number];
 
-const batchedBoundRunAuthTemplates = new WeakMap<Db, BatchedBoundRunAuthQuery>();
-
-function batchedBoundRunAuthTemplate(tx: Db): BatchedBoundRunAuthQuery {
-  let template = batchedBoundRunAuthTemplates.get(tx);
-  if (!template) {
-    template = prepareBatchedBoundRunAuth(tx);
-    batchedBoundRunAuthTemplates.set(tx, template);
-  }
-  return template;
-}
+const batchedBoundRunAuthTemplate = preparedStatement(prepareBatchedBoundRunAuth);
 
 function toBatchedAuthorizationEndpoint(
   companyId: string,
@@ -2253,6 +2258,75 @@ async function putStorageObjectWithin(
   }
 }
 
+export interface StagedReusedChatAttachmentUpload {
+  readonly stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  readonly byteSize: number;
+  readonly sourceSha256: string;
+  readonly sourceContentType: string;
+  readonly sourceFilename: string;
+  readonly cleanup: () => Promise<void>;
+}
+
+export async function stageReusedChatAttachment(input: {
+  binding: Pick<ChatReuseBinding, "companyId" | "issueId">;
+  source: ChatAttachmentReuseSource;
+  storage?: StorageService;
+  storageTimeoutMs?: number;
+}): Promise<StagedReusedChatAttachmentUpload> {
+  const storage = input.storage ?? getStorageService();
+  const storageTimeoutMs =
+    typeof input.storageTimeoutMs === "number" &&
+    Number.isFinite(input.storageTimeoutMs) &&
+    input.storageTimeoutMs > 0
+      ? input.storageTimeoutMs
+      : DEFAULT_STORAGE_TIMEOUT_MS;
+  const body = await readSourceBytes(
+    storage,
+    input.binding.companyId,
+    input.source,
+    storageTimeoutMs,
+  );
+  const stored = await putStorageObjectWithin(
+    storage,
+    {
+      companyId: input.binding.companyId,
+      namespace: `issues/${input.binding.issueId}`,
+      originalFilename: input.source.filename,
+      contentType: input.source.contentType,
+      body,
+    },
+    storageTimeoutMs,
+  );
+  if (
+    stored.byteSize !== body.length ||
+    stored.sha256.toLowerCase() !== input.source.sha256.toLowerCase() ||
+    stored.contentType !== input.source.contentType
+  ) {
+    await deleteStorageObjectWithin(
+      storage,
+      input.binding.companyId,
+      stored.objectKey,
+      storageTimeoutMs,
+    );
+    throw new Error("paperclip_runner_chat_attachment_storage_mismatch");
+  }
+  return {
+    stored,
+    byteSize: body.length,
+    sourceSha256: input.source.sha256,
+    sourceContentType: input.source.contentType,
+    sourceFilename: input.source.filename,
+    cleanup: async () => {
+      await deleteStorageObjectWithin(
+        storage,
+        input.binding.companyId,
+        stored.objectKey,
+        storageTimeoutMs,
+      );
+    },
+  };
+}
+
 export async function prepareReusedChatAttachment(input: {
   db: Db;
   binding: ChatReuseBinding;
@@ -2260,6 +2334,7 @@ export async function prepareReusedChatAttachment(input: {
   title: string;
   storage?: StorageService;
   storageTimeoutMs?: number;
+  stagedUpload?: StagedReusedChatAttachmentUpload;
 }): Promise<PreparedReusedChatAttachment> {
   const [issue] = await input.db
     .select({ statusVersion: issues.statusVersion })
@@ -2286,33 +2361,53 @@ export async function prepareReusedChatAttachment(input: {
     .limit(1);
   if (!issue)
     throw new Error("paperclip_runner_chat_attachment_binding_denied");
-  const storage = input.storage ?? getStorageService();
-  const storageTimeoutMs =
-    typeof input.storageTimeoutMs === "number" &&
-    Number.isFinite(input.storageTimeoutMs) &&
-    input.storageTimeoutMs > 0
-      ? input.storageTimeoutMs
-      : DEFAULT_STORAGE_TIMEOUT_MS;
-  const body = await readSourceBytes(
-    storage,
-    input.binding.companyId,
-    input.source,
-    storageTimeoutMs,
-  );
-  const stored = await putStorageObjectWithin(
-    storage,
-    {
-      companyId: input.binding.companyId,
-      namespace: `issues/${input.binding.issueId}`,
-      originalFilename: input.source.filename,
-      contentType: input.source.contentType,
-      body,
-    },
-    storageTimeoutMs,
-  );
+  const callerOwnsStagedUpload = Boolean(input.stagedUpload);
+  let storage: StorageService | null = null;
+  let storageTimeoutMs = DEFAULT_STORAGE_TIMEOUT_MS;
+  let stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  let byteSize: number;
+  if (input.stagedUpload) {
+    if (
+      input.stagedUpload.byteSize !== input.source.byteSize ||
+      input.stagedUpload.sourceSha256.toLowerCase() !==
+        input.source.sha256.toLowerCase() ||
+      input.stagedUpload.sourceContentType !== input.source.contentType ||
+      input.stagedUpload.sourceFilename !== input.source.filename
+    ) {
+      throw new Error("paperclip_runner_chat_attachment_storage_mismatch");
+    }
+    stored = input.stagedUpload.stored;
+    byteSize = input.stagedUpload.byteSize;
+  } else {
+    storage = input.storage ?? getStorageService();
+    storageTimeoutMs =
+      typeof input.storageTimeoutMs === "number" &&
+      Number.isFinite(input.storageTimeoutMs) &&
+      input.storageTimeoutMs > 0
+        ? input.storageTimeoutMs
+        : DEFAULT_STORAGE_TIMEOUT_MS;
+    const body = await readSourceBytes(
+      storage,
+      input.binding.companyId,
+      input.source,
+      storageTimeoutMs,
+    );
+    stored = await putStorageObjectWithin(
+      storage,
+      {
+        companyId: input.binding.companyId,
+        namespace: `issues/${input.binding.issueId}`,
+        originalFilename: input.source.filename,
+        contentType: input.source.contentType,
+        body,
+      },
+      storageTimeoutMs,
+    );
+    byteSize = body.length;
+  }
   try {
     if (
-      stored.byteSize !== body.length ||
+      stored.byteSize !== byteSize ||
       stored.sha256.toLowerCase() !== input.source.sha256.toLowerCase() ||
       stored.contentType !== input.source.contentType
     ) {
@@ -2406,26 +2501,30 @@ export async function prepareReusedChatAttachment(input: {
           workProductId: attachment.artifactWorkProductId,
           commentId: comment.id,
           filename: input.source.filename,
-          byteSize: body.length,
+          byteSize,
           sha256: attachment.sha256,
         },
       },
-      rollbackDefinitePreCommitFailure: async () => {
-        await deleteStorageObjectWithin(
-          storage,
-          input.binding.companyId,
-          stored.objectKey,
-          storageTimeoutMs,
-        );
-      },
+      rollbackDefinitePreCommitFailure: callerOwnsStagedUpload
+        ? null
+        : async () => {
+            await deleteStorageObjectWithin(
+              storage!,
+              input.binding.companyId,
+              stored.objectKey,
+              storageTimeoutMs,
+            );
+          },
     };
   } catch (error) {
-    await deleteStorageObjectWithin(
-      storage,
-      input.binding.companyId,
-      stored.objectKey,
-      storageTimeoutMs,
-    );
+    if (!callerOwnsStagedUpload && storage) {
+      await deleteStorageObjectWithin(
+        storage,
+        input.binding.companyId,
+        stored.objectKey,
+        storageTimeoutMs,
+      );
+    }
     throw error;
   }
 }

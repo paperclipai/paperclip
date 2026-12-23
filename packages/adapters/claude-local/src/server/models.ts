@@ -16,6 +16,9 @@ const ANTHROPIC_API_VERSION = "2023-06-01";
 const BEDROCK_MODELS: AdapterModel[] = [
   // Anthropic documents Fable 5.2 on Bedrock only by its global inference profile ID.
   { id: "global.anthropic.claude-fable-5-2", label: "Bedrock Fable 5.2" },
+  // Opus 5.6 and Sonnet 5.6 are served on bedrock-runtime by their global inference profile IDs.
+  { id: "global.anthropic.claude-opus-5-6", label: "Bedrock Opus 5.6" },
+  { id: "global.anthropic.claude-sonnet-5-6", label: "Bedrock Sonnet 5.6" },
   // Fable 5.1's documented geo inference ID carries no -v1 suffix, unlike earlier entries.
   { id: "us.anthropic.claude-fable-5-1", label: "Bedrock Fable 5.1" },
   { id: "us.anthropic.claude-opus-5-5", label: "Bedrock Opus 5.5" },

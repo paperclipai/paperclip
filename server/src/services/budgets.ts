@@ -247,15 +247,15 @@ function normalizeScopeName(scopeType: BudgetScopeType, name: string) {
   return name.trim().length > 0 ? name : scopeType;
 }
 
-const companyScopeFields = {
+export const companyScopeFields = {
   companyId: companies.id, name: companies.name, status: companies.status,
   pauseReason: companies.pauseReason, pausedAt: companies.pausedAt,
 };
-const agentScopeFields = {
+export const agentScopeFields = {
   companyId: agents.companyId, name: agents.name, status: agents.status,
   pauseReason: agents.pauseReason, lifecycleHolds: agents.lifecycleHolds,
 };
-const projectScopeFields = {
+export const projectScopeFields = {
   companyId: projects.companyId, name: projects.name,
   pauseReason: projects.pauseReason, pausedAt: projects.pausedAt,
 };
@@ -357,6 +357,12 @@ export function budgetPoliciesForRun(companyId: string, agentId: string | null, 
   );
 }
 
+export type RetainedBudgetScopeRows = {
+  company?: Parameters<typeof companyScopeRecord>[0];
+  agent?: Parameters<typeof agentScopeRecord>[0] & { id: string; lifecycleState?: string };
+  project?: Parameters<typeof projectScopeRecord>[0] & { id: string };
+};
+
 /** `runId` names the run being admitted, so its own pending accounting never holds it. */
 type AdmissionContext = { issueId?: string | null; projectId?: string | null; runId?: string | null;
   /** The caller continues work that was already admitted: a validated
@@ -364,17 +370,17 @@ type AdmissionContext = { issueId?: string | null; projectId?: string | null; ru
    * original reservation, so other runs' holds filling the budget never
    * refuse it. Hard stops and pauses still apply. */
   admittedRecovery?: boolean;
-  /** Company and agent rows the caller read in this request, so admission does not re-read them. */
-  retainedScopeRows?: {
-    company?: Parameters<typeof companyScopeRecord>[0];
-    agent?: Parameters<typeof agentScopeRecord>[0] & { id: string };
-  } };
+  /** Company, agent, and project rows the caller read under lock in this transaction, so admission does not re-read them. */
+  retainedScopeRows?: RetainedBudgetScopeRows };
 
 function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: BudgetScopeType; scopeId: string },
   retained: AdmissionContext["retainedScopeRows"]): Promise<ScopeRecord> | ScopeRecord {
   if (scope.scopeType === "company" && retained?.company?.companyId === scope.scopeId) return companyScopeRecord(retained.company);
   if (scope.scopeType === "agent" && retained?.agent?.id === scope.scopeId && retained.agent.companyId === companyId) {
     return agentScopeRecord(retained.agent);
+  }
+  if (scope.scopeType === "project" && retained?.project?.id === scope.scopeId && retained.project.companyId === companyId) {
+    return projectScopeRecord(retained.project);
   }
   return resolveScopeRecord(db, scope.scopeType, scope.scopeId);
 }
@@ -430,9 +436,44 @@ export async function policyBlocks(db: Db, policy: PolicyRow) {
  * Read only: the caller can hold issue/run ownership, so this must never take
  * the company lock, reconcile holds, or deliver effects. A later concurrent
  * charge targets already-admitted work through the normal durable Stop path. */
+/** Load active hard-stop billed_cents budget policies for a held reservation's
+ * company, agent, and project in one query so callers holding the run lock can
+ * pipeline it alongside scope validation. */
+export function loadActiveHardStopBudgetPoliciesForReservation(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string; reservationId: string },
+) {
+  return db.select().from(budgetPolicies).where(and(
+    eq(budgetPolicies.companyId, input.companyId),
+    eq(budgetPolicies.isActive, true),
+    eq(budgetPolicies.hardStopEnabled, true),
+    eq(budgetPolicies.metric, "billed_cents"),
+    sql`${budgetPolicies.amount} > 0`,
+    or(
+      and(eq(budgetPolicies.scopeType, "company"), eq(budgetPolicies.scopeId, input.companyId)),
+      and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, input.agentId)),
+      and(
+        eq(budgetPolicies.scopeType, "project"),
+        sql`${budgetPolicies.scopeId} = (
+          select ${budgetReservations.projectId}
+          from ${budgetReservations}
+          where ${budgetReservations.id} = ${input.reservationId}
+            and ${budgetReservations.companyId} = ${input.companyId}
+            and ${budgetReservations.runId} = ${input.runId}
+            and ${budgetReservations.agentId} = ${input.agentId}
+            and ${budgetReservations.state} = 'held'
+          limit 1
+        )`,
+      ),
+    ),
+  ));
+}
+
 export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
   companyId: string; agentId: string; runId: string; projectId: string | null; reservationId: string;
   reservationAmountCents?: typeof budgetReservations.$inferSelect["amountCents"];
+  /** Pre-fetched active hard-stop policies from the same transaction snapshot. */
+  preloadedPolicies?: PolicyRow[];
   /** See AdmissionContext.admittedRecovery. */
   admittedRecovery?: boolean;
 }): Promise<string | null> {
@@ -444,7 +485,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
     let reservationAmountCents = input.reservationAmountCents;
     let policies: PolicyRow[];
     if (reservationAmountCents !== undefined) {
-      policies = await policiesQuery();
+      policies = input.preloadedPolicies ?? await policiesQuery();
     } else {
       const [[reservation], loadedPolicies] = await Promise.all([
         db.select({ amountCents: budgetReservations.amountCents }).from(budgetReservations).where(and(
@@ -453,7 +494,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
           sql`${budgetReservations.projectId} is not distinct from ${input.projectId}::uuid`,
           eq(budgetReservations.state, "held"),
         )),
-        policiesQuery(),
+        input.preloadedPolicies ? Promise.resolve(input.preloadedPolicies) : policiesQuery(),
       ]);
       if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
       reservationAmountCents = reservation.amountCents;

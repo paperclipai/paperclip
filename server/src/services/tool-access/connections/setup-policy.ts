@@ -1,12 +1,12 @@
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { isMemoryConnectorId } from "@paperclipai/shared";
 import { instanceSettingsService } from "../../instance-settings.js";
-import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { toolApplications, toolConnections } from "@paperclipai/db";
+import { toolConnections } from "@paperclipai/db";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../../../errors.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
+import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 
 export function assertSupportedConnection(connection: typeof toolConnections.$inferSelect) {
   if (isRetiredComposioConnection(connection)) {
@@ -35,10 +35,11 @@ export function createConnectionSetupPolicy(db: Db) {
   async function assertConnectorConnectionSetupEnabled(connection: { config?: Record<string, unknown>; transportConfig?: Record<string, unknown>; applicationId?: string; companyId?: string; status?: string }, applicationKey?: unknown) {
     let resolvedApplicationKey = applicationKey;
     if (resolvedApplicationKey == null && connection.applicationId && connection.companyId) {
-      const [application] = await db.select({ applicationKey: toolApplications.applicationKey })
-        .from(toolApplications).where(and(eq(toolApplications.id, connection.applicationId),
-          eq(toolApplications.companyId, connection.companyId))).limit(1);
-      resolvedApplicationKey = application?.applicationKey;
+      const application = await readCachedToolApplicationById(db, connection.applicationId);
+      resolvedApplicationKey =
+        application && application.companyId === connection.companyId
+          ? application.applicationKey
+          : undefined;
     }
     const marker = connection.config?.sourceTemplateKey ?? connection.transportConfig?.sourceTemplateKey;
     const app = connectionSetupApp(resolvedApplicationKey, marker);

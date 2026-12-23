@@ -4,7 +4,7 @@ import type { AppDefinition, ConnectionMethodDef, FieldDef } from "./types/app-d
 import type { ToolConnectionOwnership } from "./types/tool-access.js";
 
 export const CONNECTABLE_APP_SLUGS = new Set([
-  "anthropic", "openai", "openrouter", "xai", "antigravity", "bedrock",
+  "anthropic", "openai", "openrouter", "boundless", "youcom-inference", "microsoft-foundry", "xai", "antigravity", "bedrock",
   "responses-api", "messages-api", "chat-completions-api", "local",
   "agentmail",
   "browser-use-cloud",
@@ -268,6 +268,19 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "marketstack",
   "lovable",
   "greptile",
+  "gamma",
+  "tinyfish",
+  "vidiq",
+  "replit",
+  "descript",
+  "creative-claw",
+  "magicpath",
+  "suno",
+  "adspirer",
+  "adobe-creative-cloud",
+  "hightouch",
+  "activecampaign",
+  "supermetrics",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>

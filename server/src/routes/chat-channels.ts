@@ -202,10 +202,13 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       const companyId = req.params.companyId as string;
       await assertConnectionManager(req, companyId);
       assertChatProviderEnabledForCreate(req.body.provider, await instanceSettingsService(db).getExperimental());
-      if (req.body.provider === "slack" && !req.body.slackSetupMethod) {
-        req.body.slackSetupMethod = service.slackRegistration.managerGrants.defaultMethod();
+      if (req.body.provider === "slack") {
+        const defaultSlackMethod = await service.slackRegistration.managerGrants.defaultMethod(companyId);
+        if (!req.body.slackSetupMethod) {
+          req.body.slackSetupMethod = defaultSlackMethod;
+        }
+        if (req.body.slackSetupMethod === "managed" && defaultSlackMethod !== "managed") throw forbidden("Managed Slack setup is unavailable");
       }
-      if (req.body.slackSetupMethod === "managed" && service.slackRegistration.managerGrants.defaultMethod() !== "managed") throw forbidden("Managed Slack setup is unavailable");
       res
         .status(201)
         .json(await service.create(companyId, req.body, actorUserId(req), connectionRequestContext(req)));
@@ -747,7 +750,8 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (issueId !== issueId.trim() || !isUuidLike(issueId)) {
       throw badRequest("Task ID must be a UUID");
     }
-    const resourceContext = connectionRequestContext(req)!.resource;
+    const requestContext = connectionRequestContext(req)!;
+    const resourceContext = requestContext.resource;
     let binding: Awaited<ReturnType<ChatChannelService["getIssueBinding"]>>;
     let endpointPromise: Promise<{ companyId: string; connectionId: string; assignedAgentId: string } | null> | null = null;
     if (typeof service.getIssueBindingWithEndpointAuth === "function") {
@@ -769,9 +773,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (binding && endpointPromise) {
       const endpoint = await getAccessibleResource(req, res, endpointPromise, "Issue not found");
       if (!endpoint) return;
-      await connectionManagementService(db).authorize(req.actor, "connections:read", {
-        ...resourceContext, connectionId: endpoint.connectionId, targetAgentId: endpoint.assignedAgentId,
-      }, { mutation: false });
+      await connectionManagementService(db).authorize(
+        req.actor,
+        "connections:read",
+        {
+          ...resourceContext,
+          connectionId: endpoint.connectionId,
+          targetAgentId: endpoint.assignedAgentId,
+        },
+        { mutation: false, readContext: requestContext },
+      );
     }
     res.json(binding);
   });

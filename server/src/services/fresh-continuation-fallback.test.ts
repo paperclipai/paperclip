@@ -1744,8 +1744,8 @@ suite("fresh-continuation fallback", () => {
 
   it.each([
     { reason: "storage_pending", retryable: true, error: "Project storage is still being prepared; retry the same workspace shortly" },
-    { reason: "credential_unavailable", retryable: false, error: "Workspace storage provider cannot use the project's Git credential; reconnect it before retrying" },
-  ])("keeps writer_ended isolation for non-binding workspaceProviderFailure ($reason)", async ({ reason, retryable, error }) => {
+    { reason: "context_changed", retryable: true, error: "Workspace storage changed during the operation; retry the same workspace" },
+  ])("keeps writer_ended isolation for non-binding retryable workspaceProviderFailure ($reason)", async ({ reason, retryable, error }) => {
     const f = await unfinishedRun({ runtime: "legacy", errorCode: "setup_failed", error });
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: f.issueId, mode: "isolated",
       strategyType: "git_worktree", name: "Reusable task workspace", providerType: "local_fs", cwd: "/tmp/reusable-workspace" }).returning();
@@ -1756,6 +1756,24 @@ suite("fresh-continuation fallback", () => {
 
     const decided = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
     expect(decided).toMatchObject({ kind: "continued", isolation: "writer_ended", delivery: "recorded" });
+    expect(await issue(f.issueId)).toMatchObject({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 });
+  }, 60_000);
+
+  it("treats non-binding non-retryable workspaceProviderFailure (credential_unavailable) as person_owned even under legacy setup_failed", async () => {
+    const f = await unfinishedRun({
+      runtime: "legacy",
+      errorCode: "setup_failed",
+      error: "Workspace storage provider cannot use the project's Git credential; reconnect it before retrying",
+    });
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: f.issueId, mode: "isolated",
+      strategyType: "git_worktree", name: "Reusable task workspace", providerType: "local_fs", cwd: "/tmp/reusable-workspace" }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 }).where(eq(issues.id, f.issueId));
+    await db.update(heartbeatRuns).set({
+      resultJson: { workspaceProviderFailure: { kind: "provider", reason: "credential_unavailable", retryable: false } },
+    }).where(eq(heartbeatRuns.id, f.runId));
+
+    const decided = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(decided).toMatchObject({ kind: "person_owned" });
     expect(await issue(f.issueId)).toMatchObject({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 });
   }, 60_000);
 
@@ -1955,14 +1973,19 @@ suite("fresh-continuation fallback", () => {
   }, 60_000);
 
   it.each([
-    { errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait" },
-    { errorCode: "workspace_runtime_updating", retryReason: "runtime_update_wait" },
-    { errorCode: "storage_unavailable", retryReason: "storage_unavailable_wait" },
-  ])("does not override exhausted $errorCode bounded wait retries with fresh continuation", async ({ errorCode, retryReason }) => {
+    { errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait", wakeReason: "runner_revision_retry", attempt: 10 },
+    { errorCode: "workspace_runtime_updating", retryReason: "runtime_update_wait", wakeReason: "runtime_update_retry", attempt: 30 },
+    { errorCode: "storage_unavailable", retryReason: "storage_unavailable_wait", wakeReason: "storage_unavailable_retry", attempt: 10 },
+    { errorCode: "workspace_storage_pending", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { errorCode: "workspace_storage_incomplete", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { errorCode: "workspace_runtime_unavailable", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+  ])("does not override exhausted $errorCode bounded wait retries with fresh continuation", async ({ errorCode, retryReason, wakeReason, attempt }) => {
     const f = await unfinishedRun({
       runtime: "native",
       errorCode,
-      error: "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying",
+      error: errorCode === "workspace_storage_pending"
+        ? "Project storage is still being prepared; retry the same workspace shortly"
+        : "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying",
       hold: "settled_blocked",
     });
     const priorRunId = randomUUID();
@@ -1981,14 +2004,29 @@ suite("fresh-continuation fallback", () => {
       finishedAt: new Date(Date.now() - 14 * 60_000),
       createdAt: new Date(Date.now() - 16 * 60_000),
       responsibleUserId: userId,
-      contextSnapshot: { issueId: f.issueId, wakeReason: "runner_revision_retry" },
+      contextSnapshot: { issueId: f.issueId, wakeReason },
       nativePhase: "terminal_failure",
     });
     await db.update(heartbeatRuns).set({
       retryOfRunId: priorRunId,
       scheduledRetryReason: retryReason,
-      scheduledRetryAttempt: 10,
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      scheduledRetryAttempt: attempt,
+      contextSnapshot: {
+        issueId: f.issueId,
+        wakeReason,
+        retryReason,
+        executionRetryAccounting: { version: 1, failureRetries: retryReason === "transient_failure" ? attempt : 0, maxTurnContinuations: 0 },
+      },
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        ...(errorCode === "workspace_storage_pending"
+          ? { workspaceProviderFailure: { kind: "provider", reason: "storage_pending", retryable: true } }
+          : errorCode === "workspace_storage_incomplete"
+            ? { workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true } }
+            : errorCode === "workspace_runtime_unavailable"
+              ? { workspaceProviderFailure: { kind: "provider", reason: "runtime_unavailable", retryable: true } }
+              : {}),
+      },
     }).where(eq(heartbeatRuns.id, f.runId));
 
     const now = new Date();

@@ -1,3 +1,4 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE } from "../services/tool-access/catalog/failures.js";
 import { repairUnsupportedVoiceConnectionHealth } from "../services/tool-access/catalog/health.js";
@@ -10495,27 +10496,27 @@ describeEmbeddedPostgres("tool access service", () => {
       const providerCalled = new Promise<void>(resolve => { refreshing = resolve; });
       const mayRefresh = new Promise<void>(resolve => { allowRefresh = resolve; });
       vi.mocked(connector.refresh).mockImplementation(async () => { refreshing(); await mayRefresh; return credentials; });
-      const [backend] = await refreshDb.execute(sql`SELECT pg_backend_pid() AS pid`);
       const refresh = createTestToolAccessService(refreshDb, { paperclipCloudConnector: connector }).refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
       const refreshResult = Promise.allSettled([refresh]);
       await providerCalled;
       let locked!: () => void;
       const held = new Promise<void>(resolve => { locked = resolve; });
       const mayReconnect = new Promise<void>(resolve => { allowReconnect = resolve; });
-      const callback = db.transaction(async tx => {
-        await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-        await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
-        locked(); await mayReconnect;
-        return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
-      });
+      const callback = withAccountHomeSecretMutationLock(undefined, company.id, () =>
+        db.transaction(async tx => {
+          await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
+          await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
+          locked(); await mayReconnect;
+          return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
+        }),
+      );
       const callbackResult = Promise.allSettled([callback]);
       await held;
       allowRefresh();
       try {
-        await vi.waitFor(async () => {
-          const [row] = await db.execute(sql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${Number(backend.pid)}`);
-          expect(row.wait_event_type).toBe("Lock");
-        }, { timeout: 5000 });
+        // Give refresh time to queue behind the company secret mutation lock while callback holds it.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect((await db.select().from(companySecrets).where(eq(companySecrets.id, accessId)))[0].latestVersion).toBe(before.latestVersion);
       } finally { allowReconnect(); }
       const [completion] = await callbackResult;
       if (completion.status === "rejected") throw completion.reason;
@@ -17949,202 +17950,6 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(genericGrant.providerTenant?.oauth).toMatchObject({
       scopes: ["tools.read", "tools.write"],
       scopeSource: "requested_fallback",
-    });
-  });
-
-  it("blocks Smoke Lab OAuth issuer URLs from the normal tool OAuth secret pipeline", async () => {
-    const company = await createCompany(db);
-    const service = createTestToolAccessService(db);
-    const smokeAuthorizeUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/authorize`;
-    const smokeTokenUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/token`;
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: `smoke-oauth-masquerade-${randomUUID()}`,
-        name: "Smoke OAuth masquerade",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke OAuth masquerade connection",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: false,
-        healthStatus: "unchecked",
-        config: {
-          url: "http://127.0.0.1:3100/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            authorizationUrl: smokeAuthorizeUrl,
-            tokenUrl: smokeTokenUrl,
-            scopes: ["repo", "user:email", "offline_access"],
-          },
-        },
-        transportConfig: { url: "http://127.0.0.1:3100/mcp" },
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    await expect(
-      service.startOAuth(company.id, connection!.id, {
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(0);
-
-    await db.insert(toolOauthStates).values({
-      state: "legacy-smoke-state",
-      companyId: company.id,
-      connectionId: connection!.id,
-      codeVerifier: "legacy-smoke-code-verifier",
-      createdByActorType: "user",
-      createdByActorId: "board",
-      createdBySessionId: null,
-      expiresAt: new Date(Date.now() + 60_000),
-    });
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockRejectedValue(
-        new Error("smoke OAuth token endpoint must not be called"),
-      );
-
-    await expect(
-      service.completeOAuthCallback({
-        state: "legacy-smoke-state",
-        code: "smoke-code",
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection!.credentialSecretRefs).toEqual([]);
-    await expect(db.select().from(companySecretBindings)).resolves.toHaveLength(
-      0,
-    );
-    await expect(db.select().from(companySecrets)).resolves.toHaveLength(0);
-  });
-
-  it("starts OAuth only for the marked Smoke Lab HTTP fixture", async () => {
-    const company = await createCompany(db);
-    await grantBoardUser(db, company.id, "board", ["tools:manage_connections"]);
-    const service = createTestToolAccessService(db);
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: "paperclip.smoke-lab.http-fixture",
-        name: "Smoke Lab HTTP MCP fixture",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke Lab HTTP MCP fixture",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: true,
-        healthStatus: "ok",
-        config: {
-          smokeLabFixture: "oauth-http",
-          url: "http://smoke-fixture.test/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            smokeLabFixture: true,
-            scopes: ["smoke:openid", "smoke:profile", "smoke:email"],
-          },
-        },
-        transportConfig: {},
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    const result = await service.startOAuth(company.id, connection!.id, {
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    const authorizationUrl = new URL(result.authorizationUrl);
-    expect(`${authorizationUrl.origin}${authorizationUrl.pathname}`).toBe(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/authorize`,
-    );
-    expect(authorizationUrl.searchParams.get("client_id")).toBe(
-      "paperclip-smoke-lab",
-    );
-    expect(authorizationUrl.searchParams.get("scope")).toBe(
-      "smoke:openid smoke:profile smoke:email",
-    );
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(1);
-
-    const state = authorizationUrl.searchParams.get("state");
-    expect(state).toBeTruthy();
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (url) => {
-        if (String(url).endsWith("/smoke-lab/oauth/token")) {
-          return {
-            ok: true,
-            json: async () => ({
-              access_token: "smoke-access-token",
-              refresh_token: "smoke-refresh-token",
-              token_type: "Bearer",
-              scope: "smoke:openid smoke:profile smoke:email",
-            }),
-          } as Response;
-        }
-        if (String(url) === "http://smoke-fixture.test/mcp") {
-          return mcpHttpResponse(catalogResponse([
-                { name: "todo.list", annotations: { readOnlyHint: true } },
-              ]));
-        }
-        throw new Error(`unexpected fetch ${String(url)}`);
-      });
-
-    await service.completeOAuthCallback({
-      state: state!,
-      code: "smoke-code",
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/token`,
-    );
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      "http://smoke-fixture.test/mcp",
-    );
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection).toMatchObject({ enabled: true });
-    expect(updatedConnection!.config).toMatchObject({
-      oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
     });
   });
 

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { readActionsJson, shouldReuseRefreshHead } from './lockfile-refresh-ci.mjs';
 import { isRefreshPrAuthor, LOCKFILES, REFRESH_BRANCH, REFRESH_PR_AUTHOR, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
 
 export const REFRESH_FILES = [...LOCKFILES, ...REPORT_LOCK_FILES, 'tests/runner-e2e/source-sdk-public-inputs.json'];
@@ -10,7 +11,7 @@ const gitCommand = (args) => execFileSync('git', [
   '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', ...args,
 ], { encoding: 'utf8' }).trim();
 
-export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, git = gitCommand }) {
+export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, git = gitCommand, readActions }) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error('Invalid refresh repository');
   if (headSha && !/^[a-f0-9]{40}$/.test(headSha)) throw new Error('Invalid prepared commit');
   const owner = repository.split('/')[0];
@@ -42,11 +43,15 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
       throw new Error('The refresh pull request contains unexpected files');
     }
     git(['fetch', '--no-tags', '--depth=1', 'origin', remoteHead]);
+    let sameFiles = false;
     try {
       git(['diff', '--quiet', remoteHead, headSha, '--', ...REFRESH_FILES]);
-      reused = !migrating;
+      sameFiles = true;
     } catch (error) {
       if (error.status !== 1) throw error;
+    }
+    if (sameFiles && !migrating) {
+      reused = !readActions || shouldReuseRefreshHead({ repository, headSha: remoteHead, read: readActions });
     }
   }
 
@@ -64,8 +69,10 @@ export function publishRefresh({ repository, headSha, bodyFile, gh = ghCommand, 
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const actionsToken = process.env.ACTIONS_GH_TOKEN;
+  const readActions = actionsToken ? (endpoint, pages = false) => readActionsJson(endpoint, pages, actionsToken) : undefined;
   const result = publishRefresh({ repository: process.env.GITHUB_REPOSITORY, headSha: process.env.PREPARED_HEAD_SHA,
-    bodyFile: `${process.env.RUNNER_TEMP}/lockfile-pr-body.md` });
+    bodyFile: `${process.env.RUNNER_TEMP}/lockfile-pr-body.md`, readActions });
   appendFileSync(process.env.GITHUB_OUTPUT, `pr_url=${result.prUrl}\nhead_sha=${result.headSha}\nreused=${result.reused}\n`);
   console.log(result.prUrl ? `${result.reused ? 'Reused' : 'Published'} refresh ${result.headSha}: ${result.prUrl}` : 'No refresh is needed.');
 }

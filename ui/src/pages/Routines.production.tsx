@@ -3,6 +3,7 @@ import { routineFilterKeys } from "../lib/routine-list-view";
 import { buildRoutineFilterOptions, selectRoutineRows } from "../lib/routine-list-data";
 import { RoutineTable, RoutineTableGroup } from "../components/RoutineTable";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { useUpdateIssueMutation } from "@/hooks/useUpdateIssueMutation";
 import { startTransition, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,10 +11,13 @@ import { Link, useNavigate, useSearchParams } from "@/lib/router";
 import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
-import { agentsApi } from "../api/agents";
-import { accessApi } from "../api/access";
-import { issuesApi } from "../api/issues";
-import { heartbeatsApi } from "../api/heartbeats";
+import {
+  routineFoldersQueryOptions,
+  routineListQueryOptions,
+  routineLiveRunsQueryOptions,
+  routineRecentRunsQueryOptions,
+  routineUserDirectoryQueryOptions,
+} from "../components/routine-page/routine-query-options";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
@@ -210,20 +214,17 @@ export function Routines() {
   }, [setBreadcrumbs]);
 
   const routinesQuery = useQuery({
-    queryKey: queryKeys.routines.list(selectedCompanyId!),
-    queryFn: () => routinesApi.list(selectedCompanyId!),
+    ...routineListQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: routines, isLoading } = routinesQuery;
   const routinesView = useQueryView(routinesQuery);
   const { data: routineFolders, isLoading: foldersLoading } = useQuery({
-    queryKey: queryKeys.folders.list(selectedCompanyId!, "routine"),
-    queryFn: () => foldersApi.list(selectedCompanyId!, "routine"),
+    ...routineFoldersQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId && activeTab === "routines",
   });
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: projects } = useQuery({
@@ -231,15 +232,13 @@ export function Routines() {
     enabled: !!selectedCompanyId,
   });
   const companyMembersQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
+    ...routineUserDirectoryQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: companyMembers } = companyMembersQuery;
   const companyMembersView = useQueryView(companyMembersQuery);
   const recentRunsQuery = useQuery({
-    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "routine-executions"],
-    queryFn: () => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }),
+    ...routineRecentRunsQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId && activeTab === "runs",
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;
@@ -255,8 +254,7 @@ export function Routines() {
     leaderOnly: true,
   });
   const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    ...routineLiveRunsQueryOptions(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
     refetchInterval: sharedLiveRuns.refetchInterval,
   });

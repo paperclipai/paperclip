@@ -1,5 +1,10 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
 import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
+import {
+  MAX_ENVELOPE_CANONICAL_JSON_DEPTH,
+  MAX_SEMANTIC_INPUT_JSON_DEPTH as MAX_CANONICAL_JSON_DEPTH,
+  MAX_SEMANTIC_INPUT_JSON_NODES as MAX_RUNNER_INPUT_JSON_NODES,
+} from "../contracts/semantic-input-bounds.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
 import { spawn } from "node:child_process";
@@ -15,22 +20,23 @@ import {
   chmodSync,
   closeSync,
   constants,
-  fchmodSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { dirname, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { withStagedPrivateWrite } from "./staged-private-write.js";
+import {
+  atomicPrivateWrite,
+  atomicPrivateWriteAsync,
+  syncParentDirectoryAsync,
+  withStagedPrivateWrite,
+} from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
@@ -54,6 +60,7 @@ import {
   type DurableWarmRunTransition,
 } from "./prp-transport-types.js";
 import { crashPoint } from "../crash-point.js";
+import { interruptedToolCallbackOutcome, toolCallbackOwnedByThisProcess } from "./orphaned-tool-callback.js";
 import { runnerVersionCanResume } from "../contracts/runner-version.js";
 
 const protocol = "paperclip.runner";
@@ -1052,7 +1059,7 @@ export function inspectUnclaimedBootstrapCheckpoint(
   } catch { return null; }
 }
 
-function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+function isUnauthenticatedControlPlaneBase(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
   const history = state.bootstrapHistory;
   const matches = (candidate: DurableRecoveryIdentity | undefined) => candidate !== undefined
     && (Object.keys(expected) as Array<keyof DurableRecoveryIdentity>).every(key => candidate[key] === expected[key]);
@@ -1067,9 +1074,23 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
       || state.replayDeliveries !== 0 || state.duplicateCommandResults !== 0
-      || state.commands.length < 2 || state.commands[0]?.type !== "run.prepare"
-      || state.commands[1]?.type !== "session.open"
+      || Object.keys(state.commandDeliveryCounts).length !== 0
       || state.commands.some(command => command.status !== "pending" || command.result !== null));
+}
+
+function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+  return isUnauthenticatedControlPlaneBase(state, expected)
+    && state.commands.length >= 2 && state.commands[0]?.type === "run.prepare"
+    && state.commands[1]?.type === "session.open";
+}
+
+function isUnauthenticatedContinuationState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+  return isUnauthenticatedControlPlaneBase(state, expected)
+    && (state.commands.length === 0
+      || (state.commands.length === 1 && state.commands[0]?.type === "run.attach")
+      || (state.commands.length === 2
+        && state.commands[0]?.type === "run.prepare"
+        && state.commands[1]?.type === "session.open"));
 }
 
 export function inspectUnauthenticatedBootstrapCheckpoint(
@@ -1078,6 +1099,15 @@ export function inspectUnauthenticatedBootstrapCheckpoint(
   try {
     if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
     return isUnauthenticatedBootstrapState(checkpointState(records).state, expected);
+  } catch { return false; }
+}
+
+export function inspectUnauthenticatedContinuationCheckpoint(
+  records: ReadonlyMap<string, string>, expected: Partial<DurableRecoveryIdentity>,
+): boolean {
+  try {
+    if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
+    return isUnauthenticatedContinuationState(checkpointState(records).state, expected);
   } catch { return false; }
 }
 
@@ -1175,8 +1205,6 @@ function credentialMaterial(token: string): {
   };
 }
 
-const MAX_CANONICAL_JSON_DEPTH = 64;
-const MAX_RUNNER_INPUT_JSON_NODES = 10_000;
 const MAX_CONTROLLER_JSON_NODES = maxCommandBytes;
 
 function canonicalJson(
@@ -1184,10 +1212,11 @@ function canonicalJson(
   ancestors = new WeakSet<object>(),
   state = { nodes: 0, maxNodes: MAX_RUNNER_INPUT_JSON_NODES },
   depth = 0,
+  maxDepth = MAX_CANONICAL_JSON_DEPTH,
 ): string {
   state.nodes += 1;
   if (
-    depth > MAX_CANONICAL_JSON_DEPTH ||
+    depth > maxDepth ||
     state.nodes > state.maxNodes
   ) {
     throw new Error("durable_prp_canonical_json_too_large");
@@ -1223,7 +1252,7 @@ function canonicalJson(
         if (!Object.hasOwn(value, index)) {
           throw new Error("durable_prp_canonical_json_invalid");
         }
-        entries.push(canonicalJson(value[index], ancestors, state, depth + 1));
+        entries.push(canonicalJson(value[index], ancestors, state, depth + 1, maxDepth));
       }
       return `[${entries.join(",")}]`;
     }
@@ -1232,7 +1261,7 @@ function canonicalJson(
       .sort()
       .map(
         (key) =>
-          `${JSON.stringify(key)}:${canonicalJson(object[key], ancestors, state, depth + 1)}`,
+          `${JSON.stringify(key)}:${canonicalJson(object[key], ancestors, state, depth + 1, maxDepth)}`,
       )
       .join(",")}}`;
   } finally {
@@ -1254,6 +1283,16 @@ function canonicalDigest(value: unknown): string {
 
 function controllerJson(value: unknown): string {
   return canonicalJson(value, new WeakSet<object>(), { nodes: 0, maxNodes: MAX_CONTROLLER_JSON_NODES });
+}
+
+function envelopeJson(value: unknown): string {
+  return canonicalJson(
+    value,
+    new WeakSet<object>(),
+    { nodes: 0, maxNodes: MAX_CONTROLLER_JSON_NODES },
+    0,
+    MAX_ENVELOPE_CANONICAL_JSON_DEPTH,
+  );
 }
 
 function controllerDigest(value: unknown): string {
@@ -2438,58 +2477,7 @@ export function readPrivateFile(path: string): string | null {
   }
 }
 
-function syncParentDirectory(path: string): void {
-  if (process.platform === "win32") return;
-  const descriptor = openSync(
-    dirname(path),
-    constants.O_RDONLY |
-      (constants.O_DIRECTORY ?? 0) |
-      (constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-export function atomicPrivateWrite(path: string, contents: string): void {
-  const temporary = resolve(
-    dirname(path),
-    `.${path.split(/[\\/]/).at(-1)}.${randomUUID()}.tmp`,
-  );
-  let descriptor: number | null = null;
-  let created = false;
-  try {
-    descriptor = openSync(
-      temporary,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    created = true;
-    if (process.platform !== "win32") fchmodSync(descriptor, 0o600);
-    verifyPrivateRegularFile(fstatSync(descriptor), temporary);
-    writeFileSync(descriptor, contents, "utf8");
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = null;
-    renameSync(temporary, path);
-    created = false;
-    syncParentDirectory(path);
-  } finally {
-    if (descriptor !== null) closeSync(descriptor);
-    if (created) {
-      try {
-        unlinkSync(temporary);
-      } catch (error) {
-        if (!isNodeError(error, "ENOENT")) throw error;
-      }
-    }
-  }
-}
+export { atomicPrivateWrite };
 
 class DurableCoreStore {
   readonly path: string;
@@ -2497,6 +2485,9 @@ class DurableCoreStore {
   #writeIndeterminate = false;
   #writeRevision = 0;
   #externallyPersisted = false;
+  #externalMarkerWritten = false;
+  #externalMarkerWrite: Promise<void> | null = null;
+  #activeRenamedSync: Promise<void> | null = null;
   #headerDirty = true;
   #commandsDirty = true;
   #eventsFullRebuild = true;
@@ -2509,6 +2500,7 @@ class DurableCoreStore {
     buildCandidate: (state: StoredCoreState) => { state: StoredCoreState; delta: StoreEventDelta } | null;
     isCurrentOwner: () => boolean;
     committed: boolean;
+    renamed: boolean;
   } | null = null;
 
   constructor(directory: string, identity: DurableRecoveryIdentity) {
@@ -2615,19 +2607,19 @@ class DurableCoreStore {
     return result;
   }
 
-  useExternalPersistence(): void {
-    this.assertWritable();
-    this.#pendingEvent = null;
-    ++this.#writeRevision;
-    try {
-      atomicPrivateWrite(this.path, JSON.stringify({
-        schema: externalCoreStateSchema,
-        identity: this.#state.identity,
-      }));
-    } catch (error) {
-      this.#writeIndeterminate = true;
-      throw error;
+  #absorbRenamedPendingIntoState(): void {
+    const pending = this.#pendingEvent;
+    if (!pending || pending.committed || !pending.renamed) return;
+    const built = pending.buildCandidate(this.#state);
+    if (built !== null) {
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      this.#recordEventDelta(built.delta);
+      pending.committed = true;
     }
+  }
+
+  #activateExternalPersistenceState(): void {
     this.#state.checkpointEventPolicy = "control-v1";
     this.#externallyPersisted = true;
     this.#headerDirty = true;
@@ -2638,6 +2630,62 @@ class DurableCoreStore {
     this.onChange?.();
   }
 
+  enableExternalPersistenceDeferredMarker(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    this.#activateExternalPersistenceState();
+  }
+
+  async ensureExternalMarkerWrittenAsync(): Promise<void> {
+    this.assertWritable();
+    if (this.#externalMarkerWritten) return;
+    if (this.#externalMarkerWrite === null) {
+      const payload = JSON.stringify({
+        schema: externalCoreStateSchema,
+        identity: this.#state.identity,
+      });
+      const write = atomicPrivateWriteAsync(this.path, payload)
+        .then(
+          () => {
+            this.#externalMarkerWritten = true;
+          },
+          (error) => {
+            this.#writeIndeterminate = true;
+            throw error;
+          },
+        )
+        .finally(() => {
+          if (this.#externalMarkerWrite === write) {
+            this.#externalMarkerWrite = null;
+          }
+        });
+      this.#externalMarkerWrite = write;
+    }
+    await this.#externalMarkerWrite;
+  }
+
+  useExternalPersistence(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    if (!this.#externalMarkerWritten) {
+      try {
+        atomicPrivateWrite(this.path, JSON.stringify({
+          schema: externalCoreStateSchema,
+          identity: this.#state.identity,
+        }));
+        this.#externalMarkerWritten = true;
+      } catch (error) {
+        this.#writeIndeterminate = true;
+        throw error;
+      }
+    }
+    this.#activateExternalPersistenceState();
+  }
+
   save(options?: { eventsUnchanged?: boolean; commandsUnchanged?: boolean; headerUnchanged?: boolean }): void {
     this.assertWritable();
     ++this.#writeRevision;
@@ -2646,7 +2694,7 @@ class DurableCoreStore {
         this.#invalidateCommittedEventIndex();
       }
       const pending = this.#pendingEvent;
-      const withEvent = pending && !pending.committed && pending.isCurrentOwner()
+      const withEvent = pending && !pending.committed && (pending.renamed || pending.isCurrentOwner())
         ? pending.buildCandidate(this.#state) : null;
       const candidate = withEvent?.state ?? this.#state;
       if (!this.#externallyPersisted) {
@@ -2676,9 +2724,13 @@ class DurableCoreStore {
     isCurrentOwner: () => boolean,
     checkpointRequired: boolean,
   ): Promise<boolean> {
+    while (this.#activeRenamedSync !== null) {
+      await this.#activeRenamedSync.catch(() => undefined);
+    }
     if (!isCurrentOwner()) return false;
-    const pending = { buildCandidate, isCurrentOwner, committed: false };
+    const pending = { buildCandidate, isCurrentOwner, committed: false, renamed: false };
     this.#pendingEvent = pending;
+    let releaseRenamedSync: (() => void) | null = null;
     try {
       this.assertWritable();
       const revision = this.#writeRevision;
@@ -2695,23 +2747,34 @@ class DurableCoreStore {
       }
       await withStagedPrivateWrite(this.path, `${JSON.stringify(built.state)}\n`, (temporary) => {
         this.assertWritable();
-        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return;
+        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision || this.#externallyPersisted) return;
         renameSync(temporary, this.path);
-        syncParentDirectory(this.path);
-        this.#state = built.state;
-        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
-        ++this.#writeRevision;
-        pending.committed = true;
-        this.#recordEventDelta(built.delta);
-        if (checkpointRequired) this.revision += 1;
-        this.onChange?.();
+        pending.renamed = true;
+        this.#activeRenamedSync = new Promise<void>((resolveSync) => {
+          releaseRenamedSync = resolveSync;
+        });
       });
+      if (!pending.renamed) return pending.committed;
+      await syncParentDirectoryAsync(this.path);
+      this.assertWritable();
+      if (pending.committed || this.#writeRevision !== revision || this.#externallyPersisted) return pending.committed;
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      ++this.#writeRevision;
+      pending.committed = true;
+      this.#recordEventDelta(built.delta);
+      if (checkpointRequired) this.revision += 1;
+      this.onChange?.();
       return pending.committed;
     } catch (error) {
       this.#writeIndeterminate = true;
       throw error;
     } finally {
       if (this.#pendingEvent === pending) this.#pendingEvent = null;
+      if (releaseRenamedSync !== null) {
+        this.#activeRenamedSync = null;
+        (releaseRenamedSync as () => void)();
+      }
     }
   }
 
@@ -2724,32 +2787,42 @@ class DurableCoreStore {
 
   commit(candidate: StoredCoreState, checkpointRequired = true, eventDelta?: StoreEventDelta): void {
     this.assertWritable();
+    const pending = this.#pendingEvent;
+    const absorbed = pending && !pending.committed && pending.renamed
+      && canonicalJson(candidate.identity) === canonicalJson(this.#state.identity)
+      ? pending.buildCandidate(candidate)
+      : null;
+    const nextCandidate = absorbed?.state ?? candidate;
+    if (absorbed) pending!.committed = true;
     this.#pendingEvent = null;
     ++this.#writeRevision;
     const previous = this.#state;
-    candidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
+    nextCandidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
     try {
       if (!this.#externallyPersisted) {
-        atomicPrivateWrite(this.path, `${JSON.stringify(candidate)}\n`);
+        atomicPrivateWrite(this.path, `${JSON.stringify(nextCandidate)}\n`);
       }
-      this.#state = candidate;
-      this.#syncCommittedEventIndex(candidate.committedEvents, eventDelta);
+      this.#state = nextCandidate;
+      this.#syncCommittedEventIndex(nextCandidate.committedEvents, absorbed ? undefined : eventDelta);
       if (eventDelta !== undefined) {
         this.#recordEventDelta(eventDelta);
       } else {
-        if (candidate === previous || !sameHeaderMetadata(previous, candidate)) this.#headerDirty = true;
-        if (candidate === previous || candidate.commands !== previous.commands) this.#commandsDirty = true;
-        if (candidate === previous) {
+        if (nextCandidate === previous || !sameHeaderMetadata(previous, nextCandidate)) this.#headerDirty = true;
+        if (nextCandidate === previous || nextCandidate.commands !== previous.commands) this.#commandsDirty = true;
+        if (nextCandidate === previous) {
           this.#eventsFullRebuild = true;
           this.#eventDeltas = [];
-        } else if (candidate.committedEvents !== previous.committedEvents) {
-          const detected = detectEventArrayDelta(previous.committedEvents, candidate.committedEvents);
+        } else if (nextCandidate.committedEvents !== previous.committedEvents) {
+          const detected = detectEventArrayDelta(previous.committedEvents, nextCandidate.committedEvents);
           if (detected) this.#recordEventDelta(detected);
           else {
             this.#eventsFullRebuild = true;
             this.#eventDeltas = [];
           }
         }
+      }
+      if (absorbed) {
+        this.#recordEventDelta(absorbed.delta);
       }
       if (checkpointRequired) this.revision += 1;
       this.onChange?.();
@@ -3066,6 +3139,9 @@ export class DurablePrpControlPlane {
   #sendQueues = new Map<AuthorityConnection, Promise<void>>();
   #recoveredCursor: { runId: string; sourceSeq: number } | null = null;
   #readableStateListeners = new Set<() => void>();
+  /** Tool inputs already journaled by an earlier controller when this one started. */
+  readonly #restoredToolInputEventIds: ReadonlySet<string>;
+  #settlingOrphanedSourceInput = false;
 
   constructor(options: DurablePrpControlPlaneOptions) {
     if (
@@ -3087,6 +3163,9 @@ export class DurablePrpControlPlane {
       options.identity,
     );
     this.#store.onChange = () => this.#readableStateChanged();
+    this.#restoredToolInputEventIds = new Set(this.#store.state.committedEvents
+      .filter((event) => event.eventType === "semantic_tool.input" || event.eventType === "mcp_app.tool_input")
+      .map((event) => event.sourceEventId));
     if (this.#store.state.checkpointEventPolicy === "control-v1") {
       this.#recoveredCursor = { runId: options.identity.runId, sourceSeq: this.#store.state.ackedSourceSeq };
     }
@@ -3533,7 +3612,7 @@ export class DurablePrpControlPlane {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
-    this.#store.useExternalPersistence();
+    this.#store.enableExternalPersistenceDeferredMarker();
     this.#persistCheckpoint = persist;
     this.#publishedState = this.#capturePublishedState(this.#captureIncrementalCheckpoint());
     const core = this;
@@ -3566,6 +3645,7 @@ export class DurablePrpControlPlane {
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
       try {
         await persist(checkpoint);
+        await this.#store.ensureExternalMarkerWrittenAsync();
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
         this.#persistedRevision = revision;
@@ -3660,6 +3740,65 @@ export class DurablePrpControlPlane {
       if (this.#semanticRecoveryPass === pass) this.#semanticRecoveryPass = null;
     }).catch(() => undefined);
     return pass;
+  }
+
+  /**
+   * While a follow-up run retains its source run's inputs, settle each source
+   * tool input whose owner is provably gone, as restart recovery does for the
+   * run that owns it (`orphaned-tool-callback.ts`). An input qualifies only
+   * when an earlier controller journaled it before this controller started,
+   * the provider turn that issued it has closed, and this process does not run
+   * or own its callback. It settles as interrupted with an unknown outcome and
+   * is never executed or replayed under any run's authority. Every other
+   * unanswered source input keeps blocking attachment. Returns the queued
+   * result command IDs.
+   */
+  async settleOrphanedSourceToolInputs(): Promise<string[]> {
+    if (!this.#retainsSourceInputs() || this.#semanticCallbacksRetired) return [];
+    const identity = this.#identity;
+    const events = this.#store.state.committedEvents;
+    const lastTurnStart = events.findLastIndex((event) => event.eventType === "turn.started");
+    const lastTurnEnd = events.findLastIndex((event) =>
+      ["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType));
+    if (lastTurnEnd < 0 || lastTurnStart > lastTurnEnd) return [];
+    // Select every eligible input from a snapshot before queuing any result:
+    // queuing can compact a full command journal and splice settled events out
+    // of the live array, which would shift later inputs past a live iterator.
+    const correlation = canonicalJson({ runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
+      turnId: identity.turnId, itemId: identity.itemId });
+    const candidates: Array<{ event: PrpEvent; semantic: Record<string, unknown> & { callId: string; operationId: string } }> = [];
+    for (const saved of events.slice(0, lastTurnEnd + 1)) {
+      if (!this.#restoredToolInputEventIds.has(saved.sourceEventId)) continue;
+      if (!unsettledSemanticInput(saved, this.#store.state)) continue;
+      const event = saved.envelope.payload as PrpEvent;
+      const semantic = (event.payload as Record<string, unknown>).semantic_tool as Record<string, unknown> | undefined;
+      if (!semantic || event.runId !== identity.runId || event.normalizedSessionId !== identity.normalizedSessionId) continue;
+      if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string") continue;
+      if (canonicalJson(semantic.correlation) !== correlation) continue;
+      candidates.push({ event, semantic: semantic as Record<string, unknown> & { callId: string; operationId: string } });
+    }
+    const queued: string[] = [];
+    for (const { event, semantic } of candidates) {
+      const commandId = semanticToolCommandId(identity.runId, semantic.callId);
+      if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
+      if (toolCallbackOwnedByThisProcess(identity.runId, semantic.callId)) continue;
+      const outcome = interruptedToolCallbackOutcome();
+      this.#settlingOrphanedSourceInput = true;
+      try {
+        this.queueCommand("semantic_tool.result", {
+          callId: semantic.callId, operationId: semantic.operationId,
+          sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
+          correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
+            turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
+          inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
+        }, commandId, true);
+      } finally {
+        this.#settlingOrphanedSourceInput = false;
+      }
+      queued.push(commandId);
+    }
+    if (queued.length > 0) await this.flushCheckpoint();
+    return queued;
   }
 
   async #recoverPendingSemanticInputsOnce(): Promise<void> {
@@ -4000,6 +4139,94 @@ export class DurablePrpControlPlane {
     this.#store.save();
   }
 
+  #assertCommandWithinJournalLimit(command: DurableRecoveryCoreCommand): void {
+    const commandBytes = Buffer.byteLength(JSON.stringify(command));
+    if (commandBytes <= maxCommandBytes) return;
+    const error = new CommandJournalLimitError("command_payload_too_large");
+    const catalog = command.payload.authorizedTools;
+    if (
+      command.controllerSeq === 1 &&
+      command.type === "run.prepare" &&
+      isRecord(catalog) &&
+      typeof catalog.catalogDigest === "string"
+    ) {
+      const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
+      initialCatalogRejections.set(error, {
+        runId,
+        runnerInstanceId,
+        normalizedSessionId,
+        commandId: command.commandId,
+        catalogDigest: catalog.catalogDigest,
+        requiredReduction: commandBytes - maxCommandBytes,
+      });
+    }
+    throw error;
+  }
+
+  replaceUnclaimedBootstrapAttachTemplate(
+    runAttachTemplate: Record<string, unknown>,
+    preparedLaunchConfiguration?: { identity: DurableRecoveryIdentity; configurationId: string },
+  ): void {
+    this.#store.assertWritable();
+    if (!isRecord(runAttachTemplate.provider)) {
+      throw new Error("Durable PRP run attachment template is invalid.");
+    }
+    if (preparedLaunchConfiguration !== undefined) {
+      const { identity, configurationId } = preparedLaunchConfiguration;
+      if (
+        !exactIdentity(identity) ||
+        typeof configurationId !== "string" ||
+        !configurationId.trim() ||
+        configurationId.length > 1024
+      ) {
+        throw new Error("runner_prepared_launch_configuration_invalid");
+      }
+      if (canonicalJson(identity) !== canonicalJson(this.#identity)) {
+        throw new Error("runner_prepared_launch_configuration_changed");
+      }
+    }
+    if (
+      this.activeRunnerConnectionCount() !== 0 ||
+      !isUnclaimedBootstrapState(this.#store.state, this.#identity)
+    ) {
+      throw new Error("Durable PRP run attachment template conflicts.");
+    }
+    const prepareCommand = this.#store.state.commands[0];
+    if (prepareCommand?.type !== "run.prepare") {
+      throw new Error("Durable PRP run attachment template conflicts.");
+    }
+    const existing = this.#store.state.runAttachTemplate;
+    const configurationUnchanged =
+      preparedLaunchConfiguration === undefined ||
+      this.preparedLaunchConfigurationId(preparedLaunchConfiguration.identity) === preparedLaunchConfiguration.configurationId;
+    if (
+      existing !== undefined &&
+      existing !== null &&
+      controllerJson(existing) === controllerJson(runAttachTemplate) &&
+      controllerJson(prepareCommand.payload) === controllerJson(runAttachTemplate) &&
+      configurationUnchanged
+    ) {
+      return;
+    }
+    const nextTemplate = structuredClone(runAttachTemplate);
+    const nextCommand: DurableRecoveryCoreCommand = {
+      ...prepareCommand,
+      payload: structuredClone(nextTemplate),
+    };
+    this.#assertCommandWithinJournalLimit(nextCommand);
+    this.#store.state.runAttachTemplate = nextTemplate;
+    this.#store.state.commands[0] = nextCommand;
+    if (preparedLaunchConfiguration !== undefined) {
+      this.#store.state.preparedLaunchConfigurations = [
+        {
+          identity: structuredClone(preparedLaunchConfiguration.identity),
+          configurationId: preparedLaunchConfiguration.configurationId,
+        },
+      ];
+    }
+    this.#store.save({ eventsUnchanged: true });
+  }
+
   preparedLaunchConfigurationId(identity: DurableRecoveryIdentity): string | undefined {
     return this.#store.state.preparedLaunchConfigurations?.find(binding =>
       canonicalJson(binding.identity) === canonicalJson(identity))?.configurationId;
@@ -4013,8 +4240,8 @@ export class DurablePrpControlPlane {
     }
     const existing = this.preparedLaunchConfigurationId(identity);
     if (existing !== undefined) {
-      if (existing !== configurationId) throw new Error("runner_prepared_launch_configuration_changed");
-      return;
+      if (existing === configurationId) return;
+      throw new Error("runner_prepared_launch_configuration_changed");
     }
     const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
       canonicalJson(binding.identity) === canonicalJson(this.#identity)) ?? [];
@@ -4257,6 +4484,7 @@ export class DurablePrpControlPlane {
     const prior = commandId ? this.#getCommand(commandId) : undefined;
     if (authorityRunId !== undefined && retainedSource !== authorityRunId
       && !isRunnerRecoveryMaintenanceCommand(type)
+      && !(this.#settlingOrphanedSourceInput && type === "semantic_tool.result")
       && !(type === "run.attach" && isRecord(payload.paperclipNextAuthority)
         && isRecord(payload.paperclipNextAuthority.identity)
         && payload.paperclipNextAuthority.identity.runId === authorityRunId)
@@ -4359,17 +4587,7 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    const commandBytes = Buffer.byteLength(JSON.stringify(command));
-    if (commandBytes > maxCommandBytes) {
-      const error = new CommandJournalLimitError("command_payload_too_large");
-      const catalog = command.payload.authorizedTools;
-      if (controllerSeq === 1 && type === "run.prepare" && isRecord(catalog) && typeof catalog.catalogDigest === "string") {
-        const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
-        initialCatalogRejections.set(error, { runId, runnerInstanceId, normalizedSessionId,
-          commandId: command.commandId, catalogDigest: catalog.catalogDigest, requiredReduction: commandBytes - maxCommandBytes });
-      }
-      throw error;
-    }
+    this.#assertCommandWithinJournalLimit(command);
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"
@@ -5955,7 +6173,7 @@ export class DurablePrpControlPlane {
       return;
     }
     if (existing !== undefined) {
-      if (canonicalJson(existing.envelope) !== canonicalJson(envelope)) {
+      if (envelopeJson(existing.envelope) !== envelopeJson(envelope)) {
         this.#failProtocolIntegrity(
           connection,
           new NativeSessionProtocolIntegrityError(
@@ -6235,6 +6453,14 @@ const runnerExplicitProviderEnvironmentKeys = [
   "AWS_CONTAINER_CREDENTIALS_FULL_URI",
   "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
   "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+  "AZURE_FOUNDRY_BEARER_TOKEN",
+  "AZURE_FOUNDRY_AUTH_MODE",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+  "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
+  "PAPERCLIP_FOUNDRY_MCP_URL",
+  "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
+  "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",
   "PAPERCLIP_OPENCODE_PERMISSION_MODE",
   "PAPERCLIP_OPENCODE_RUNTIME_DIR",
   "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",

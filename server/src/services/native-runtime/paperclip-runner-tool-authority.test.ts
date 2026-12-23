@@ -52,6 +52,7 @@ import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
 import { CHILD_TASK_READ_EVENT } from "./native-child-completion-delivery.js";
+import { seedBoundChatAuthorization } from "../../__tests__/helpers/bound-chat-authorization.js";
 
 describe("PaperclipRunnerToolAuthority", () => {
   const credentialDocumentBody = "Use a secret manager for credential handling.\nAuthorization: Bearer intentional-document-credential";
@@ -121,6 +122,101 @@ describe("PaperclipRunnerToolAuthority", () => {
     await temporary?.cleanup();
   });
 
+
+  it("settles missing external chat attachment sources before read or reuse side effects", async () => {
+    const f = await seedBoundChatAuthorization(db, { issuePrefix: "RNTX" });
+    const contextSnapshot = {
+      ...f.context,
+      issueId: f.issueId,
+      paperclipWake: {
+        checkedOutByHarness: true,
+        externalChatProvider: "slack",
+        issue: { id: f.issueId, workMode: "standard" },
+        commentIds: [f.commentId],
+      },
+    };
+    await db.insert(heartbeatRuns).values({
+      id: f.runId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: f.issueId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      contextSnapshot,
+    });
+    await db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      ...f.binding,
+      firstPartyOnly: true,
+      chatAttachmentReadScope: new NativeChatAttachmentReadScope({
+        db, binding: f.binding, workspaceRoot: "/workspace", executionTargetKind: "local",
+      }),
+    });
+    const missingAttachmentId = randomUUID();
+    await expect(authority.execute({
+      tool: READ_CHAT_ATTACHMENT_TOOL_NAME,
+      callId: randomUUID(),
+      arguments: { sourceCommentId: f.commentId, attachmentId: missingAttachmentId },
+    })).resolves.toMatchObject({
+      outcome: "failed", code: "grok_attachment_scope_unavailable",
+    });
+    await expect(authority.execute({
+      tool: "reuse_chat_attachment",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: randomUUID(), sourceCommentId: f.commentId,
+        attachmentId: missingAttachmentId, title: "Missing file",
+      },
+    })).resolves.toMatchObject({
+      outcome: "failed", code: "grok_attachment_scope_unavailable",
+    });
+    expect(await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+      .toHaveLength(1);
+  });
+
+  it("keeps script discovery without a preview when the attach budget is exhausted", () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, codeModeEnabled: true, runAttachReservedBytes: Number.MAX_SAFE_INTEGER,
+    });
+    const tools = authority.definitions();
+    expect(tools.some(tool => tool.name === "get_identity")).toBe(true);
+    const description = tools.find(tool => tool.name === "run_paperclip_script")?.description;
+    expect(description).toContain("paperclip.tools()");
+    expect(description).not.toContain("get_identity");
+  });
+
+  it("explains unavailable script calls and lets the caller discover a bound alternative", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, codeModeEnabled: true, apiToolsEnabled: false,
+    });
+    const script = (code: string) => authority.execute({
+      tool: "run_paperclip_script", callId: randomUUID(), arguments: { code },
+    });
+    await expect(script('return paperclip.review_missing({ private: "never-print" })')).rejects.toMatchObject({
+      code: "paperclip_runner_tool_not_advertised",
+      message: expect.stringMatching(/review_missing.*paperclip\.tools\(\)/),
+    });
+    const malformed = await script('return paperclip.call("bad\\nname", { private: "never-print" })')
+      .catch((error: unknown) => error);
+    if (!(malformed instanceof Error)) throw new Error("Expected the malformed call to fail");
+    expect(malformed).toMatchObject({ code: "paperclip_runner_tool_not_advertised" });
+    expect(malformed.message).toContain("paperclip.tools()");
+    expect(malformed.message).not.toMatch(/bad|never-print|search_api|\n/);
+    const description = authority.definitions().find(tool => tool.name === "run_paperclip_script")?.description;
+    expect(description).toContain("get_identity");
+    expect(description).not.toMatch(/call_api|paperclip_finish|paperclip_block/);
+    await expect(script(`
+      try { await paperclip.call("call_api", { private: "never-print" }); }
+      catch (error) {
+        const tool = paperclip.tools().find(t => t.name === "get_identity");
+        return [error.code, error.message, (await paperclip.call(tool.name, {})).agent.id];
+      }
+    `)).resolves.toMatchObject({
+      result: ["paperclip_runner_tool_not_advertised", expect.stringMatching(/call_api.*paperclip\.tools\(\)/), agentId],
+    });
+  });
 
   it("routes call_api through the private controller instead of the public callback origin", async () => {
     const privateRequests: Array<{ path: string | undefined; authenticated: boolean }> = [];
@@ -244,6 +340,78 @@ describe("PaperclipRunnerToolAuthority", () => {
     const on = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, responsibilitiesEnabled: true });
     expect(on.definitions()).toHaveLength(off.definitions().length + tools.length);
     expect(on.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining(tools));
+  });
+
+  it("gates request_human_input decision_view behind interactiveDecisionViewsEnabled", async () => {
+    const off = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const offDef = off.definitions().find((tool) => tool.name === "request_human_input")!;
+    const offEnum = ((offDef.inputSchema as { properties?: { interactionKind?: { enum?: string[] } } }).properties?.interactionKind?.enum) ?? [];
+    expect(offEnum).not.toContain("decision_view");
+    expect(String(offDef.description)).not.toContain("decision_view");
+
+    await expect(
+      off.execute({
+        tool: "request_human_input",
+        callId: randomUUID(),
+        arguments: {
+          idempotencyKey: "dv-off-1",
+          interactionKind: "decision_view",
+          title: "Review replies",
+          prompt: "Review drafted customer replies",
+          continuationPolicy: "wake_assignee",
+          payload: { html: "<div>Hello</div>" },
+        },
+      }),
+    ).rejects.toMatchObject({
+      status: 404,
+      message: "Interactive decision views are not enabled on this instance",
+    });
+
+    const on = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+      interactiveDecisionViewsEnabled: true,
+    });
+    const onDef = on.definitions().find((tool) => tool.name === "request_human_input")!;
+    const onEnum = ((onDef.inputSchema as { properties?: { interactionKind?: { enum?: string[] } } }).properties?.interactionKind?.enum) ?? [];
+    expect(onEnum).toContain("decision_view");
+    expect(String(onDef.description)).toContain("decision_view");
+
+    const result = await on.execute({
+      tool: "request_human_input",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: "dv-on-1",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          html: "<div class='pv-list'>Draft reply</div>",
+          data: { count: 2 },
+          submitLabel: "Send approved",
+        },
+      },
+    }) as { disposition: string; interaction: { id: string; kind: string; title: string; payload: Record<string, unknown> } };
+
+    expect(result.disposition).toBe("applied");
+    expect(result.interaction).toMatchObject({
+      kind: "request_decision_view",
+      title: "Review replies",
+      payload: {
+        version: 1,
+        prompt: "Review drafted customer replies",
+        html: "<div class='pv-list'>Draft reply</div>",
+        data: { count: 2 },
+        submitLabel: "Send approved",
+      },
+    });
+    // Clean up the created interaction and activity row so sibling tests sharing `issueId` start cleanly.
+    await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, result.interaction.id));
+    await db.delete(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.thread_interaction_created")));
   });
 
   it("advertises only real bindings and reads the bound task", async () => {

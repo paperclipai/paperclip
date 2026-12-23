@@ -282,8 +282,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
     });
   }
 
-  it("renders inline mobile tabs on Agent Detail, opens drawer to global Workspace nav, and layers drawer backdrop above hidden MobileBottomNav", () => {
-    renderAt("/PAP/agents/codexcoder/overview");
+  it("renders inline mobile tabs on Agent Detail, opens drawer to global Workspace nav, and layers drawer backdrop above hidden MobileBottomNav", async () => {
+    await act(async () => {
+      renderAt("/PAP/agents/codexcoder/overview");
+    });
 
     expect(container.querySelector('[data-testid="agent-contextual-mobile-nav"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
@@ -293,7 +295,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
     const buttons = Array.from(switcher!.querySelectorAll("button"));
     expect(buttons.map((b) => b.textContent)).toEqual(["Workspace", "Agent"]);
 
-    flushSync(() => {
+    await act(async () => {
       buttons[1]!.click();
     });
     expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).not.toBeNull();
@@ -332,8 +334,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
   });
 
-  it("opens the mobile drawer to the contextual setup sidebar on /apps/chat/connect where no inline bar is rendered", () => {
-    renderAt("/PAP/apps/chat/connect?provider=slack");
+  it("opens the mobile drawer to the contextual setup sidebar on /apps/chat/connect where no inline bar is rendered", async () => {
+    await act(async () => {
+      renderAt("/PAP/apps/chat/connect?provider=slack");
+    });
 
     expect(container.querySelector('[data-testid="apps-mobile-nav"]')).toBeNull();
     expect(container.querySelector('[data-testid="apps-sidebar"]')).not.toBeNull();
@@ -525,7 +529,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
 
     // Switch mobile drawer to contextual pane -> Sidebar stays mounted, hidden + inert + aria-hidden
     const buttons = Array.from(container.querySelectorAll('[data-slot="mobile-drawer-switcher"] button')) as HTMLButtonElement[];
-    flushSync(() => {
+    await act(async () => {
       buttons[1]!.click();
     });
     expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).not.toBeNull();
