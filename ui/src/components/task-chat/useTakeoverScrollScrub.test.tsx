@@ -182,31 +182,54 @@ describe("useTakeoverScrollScrub", () => {
   });
 
   it.each([
-    { uiRefresh: true, mobile: false },
-    { uiRefresh: true, mobile: true },
-    { uiRefresh: false, mobile: false },
-    { uiRefresh: false, mobile: true },
+    { uiRefresh: true, mobile: false, bodyH: 340, cardH: 420 },
+    { uiRefresh: true, mobile: true, bodyH: 340, cardH: 420 },
+    { uiRefresh: true, mobile: false, bodyH: 800, cardH: 400 },
+    { uiRefresh: false, mobile: false, bodyH: 340, cardH: 420 },
+    { uiRefresh: false, mobile: true, bodyH: 340, cardH: 420 },
   ])(
-    "folds 1:1 without ever covering bottom text on scroll up or down (uiRefresh=$uiRefresh, mobile=$mobile)",
-    ({ uiRefresh, mobile }) => {
+    "folds 1:1 from visible card height without covering bottom text (uiRefresh=$uiRefresh, mobile=$mobile, bodyH=$bodyH, cardH=$cardH)",
+    ({ uiRefresh, mobile, bodyH, cardH }) => {
       flags.uiRefresh = uiRefresh;
       const { scroller, takeover, body } = mountWithGeometry({ mobile });
-      const naturalH = 340;
+      const header = takeover.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]')!;
+      const headerH = 24;
+      mockGeometry(header, { height: headerH });
+      mockGeometry(takeover, { height: cardH });
+      mockGeometry(body, { clientHeight: bodyH, scrollHeight: bodyH, height: bodyH });
 
-      for (const dist of [0, 30, 90, 170, 260, 340, 420, 340, 260, 170, 90, 30, 0]) {
+      const compactH = mobile ? 66 : headerH;
+      const shrinkRange = cardH - compactH;
+      const viewportBottom = 760;
+      const composerH = 100;
+      const threadGap = 40;
+
+      for (const dist of [0, 30, 90, 170, 260, shrinkRange, shrinkRange + 20, shrinkRange, 260, 170, 90, 30, 0]) {
         act(() => {
           scroller!.scrollTop = 1200 - dist;
           scroller!.dispatchEvent(new Event("scroll"));
         });
-        const expectedBodyMax = Math.max(0, naturalH - dist);
-        const currentBodyH = body.style.maxHeight === "" ? naturalH : Number.parseInt(body.style.maxHeight, 10);
-        expect(currentBodyH).toBe(expectedBodyMax);
-        expect(takeover.dataset.scrubbedCompact).toBe(dist >= naturalH * 0.95 ? "true" : "false");
+        const p = Math.min(1, Math.max(0, dist / shrinkRange));
+        const liveCardH = p >= 0.99
+          ? compactH
+          : p <= 0.001
+            ? cardH
+            : Number.parseInt(takeover.style.maxHeight, 10);
+        const cardTop = viewportBottom - composerH - liveCardH;
+        const lastMsgBottom = viewportBottom - composerH - cardH - threadGap + dist;
+
+        expect(liveCardH).toBe(Math.max(compactH, cardH - dist));
+        expect(lastMsgBottom).toBeLessThanOrEqual(cardTop);
+        if (body.style.opacity === "0") {
+          expect(body.inert).toBe(true);
+          expect(body.style.pointerEvents).toBe("none");
+        }
+        expect(takeover.dataset.scrubbedCompact).toBe(p >= 0.99 ? "true" : "false");
       }
     },
   );
 
-  it("adjusts the resting space as accessories arrive and leave while folded", () => {
+  it("adjusts resting space and live dock height as accessories arrive/leave while folded or manually collapsed", () => {
     flags.uiRefresh = true;
     let resize!: () => void;
     vi.stubGlobal("ResizeObserver", class {
@@ -225,8 +248,10 @@ describe("useTakeoverScrollScrub", () => {
       return new DOMRect(0, top, 400, 520 - top);
     };
     const spacer = () => thread!.style.getPropertyValue("--task-takeover-resting-dock-height");
+    const liveDock = () => thread!.style.getPropertyValue("--task-composer-dock-height");
     resize();
     expect(spacer()).toBe("520px");
+    expect(liveDock()).toBe("520px");
     act(() => {
       scroller!.scrollTop = 500;
       scroller!.dispatchEvent(new Event("scroll"));
@@ -235,14 +260,17 @@ describe("useTakeoverScrollScrub", () => {
     accessories = 136;
     resize();
     expect(spacer()).toBe("656px");
+    expect(liveDock()).toBe("282px");
     accessories = 0;
     resize();
     expect(spacer()).toBe("520px");
+    expect(liveDock()).toBe("146px");
     act(() => {
       scroller!.scrollTop = 1200;
       scroller!.dispatchEvent(new Event("scroll"));
     });
     expect(body.inert).toBe(false);
+    expect(liveDock()).toBe("520px");
   });
 
   it("lets tall scrollable desktop takeover cards scroll internally before forwarding wheel to the thread", () => {

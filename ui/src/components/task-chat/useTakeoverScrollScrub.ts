@@ -2,7 +2,8 @@ import { bindScrubLayout } from "@/lib/layout-flag";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { uiRefresh } from "@/lib/ui-refresh";
 
-const COMPACT_THRESHOLD = 0.95;
+const COMPACT_THRESHOLD = 0.99;
+const MOBILE_COMPACT_MIN_HEIGHT_PX = 66;
 const REDUCED_MOTION_COLLAPSE_PX = 24;
 const REDUCED_MOTION_RESTORE_PX = 12;
 const UNPIN_SCROLL_DELTA_PX = -4;
@@ -18,6 +19,7 @@ interface ScrubSpacingTokens {
   padXCompact: number;
   headerMbExpanded: number;
   headerIsAbsolute: boolean;
+  borderY: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -46,6 +48,7 @@ function readScrubSpacingTokens(takeoverEl: HTMLElement, headerEl: HTMLElement |
   const headerIsAbsolute = headerStyle?.position === "absolute";
   const computedPadY = Number.parseFloat(cardStyle.paddingTop) || 0;
   const computedPadX = Number.parseFloat(cardStyle.paddingLeft) || 0;
+  const borderY = (Number.parseFloat(cardStyle.borderTopWidth) || 0) + (Number.parseFloat(cardStyle.borderBottomWidth) || 0);
   const computedHeaderMb = headerStyle && !headerIsAbsolute
     ? Number.parseFloat(headerStyle.marginBottom) || 0
     : 0;
@@ -65,6 +68,7 @@ function readScrubSpacingTokens(takeoverEl: HTMLElement, headerEl: HTMLElement |
     padXCompact,
     headerMbExpanded,
     headerIsAbsolute,
+    borderY,
   };
 }
 
@@ -147,6 +151,8 @@ export function useTakeoverScrollScrub({
 
   const pinnedExpandedRef = useRef(false);
   const scrubbedCompactRef = useRef(false);
+  const expandedCardHeightRef = useRef(0);
+  const compactCardHeightRef = useRef(0);
   const naturalBodyHeightRef = useRef(0);
   const shrinkRangeRef = useRef(0);
   const restingDockHeightRef = useRef(0);
@@ -165,6 +171,8 @@ export function useTakeoverScrollScrub({
     const bodyEl = bodyRef.current;
     if (takeoverEl) {
       takeoverEl.style.padding = "";
+      takeoverEl.style.maxHeight = "";
+      takeoverEl.style.overflow = "";
     }
     if (headerEl) {
       headerEl.style.marginBottom = "";
@@ -178,11 +186,45 @@ export function useTakeoverScrollScrub({
     }
   }, [takeoverRef, headerRef, bodyRef]);
 
-  const computeShrinkRange = useCallback((bodyH: number, tokens: ScrubSpacingTokens | null): number => {
-    const padDelta = tokens
-      ? 2 * Math.max(0, tokens.padYExpanded - tokens.padYCompact) + (tokens.headerIsAbsolute ? 0 : tokens.headerMbExpanded)
-      : 0;
-    return Math.max(1, bodyH + padDelta);
+  const measureCardRange = useCallback((
+    takeoverEl: HTMLElement,
+    headerEl: HTMLElement | null,
+    bodyEl: HTMLElement | null,
+    tokens: ScrubSpacingTokens | null,
+  ) => {
+    const cardH = Math.round(takeoverEl.getBoundingClientRect().height);
+    const bodyRenderedH = bodyEl ? Math.round(bodyEl.getBoundingClientRect().height) : 0;
+    const bodyH = bodyRenderedH > 0 ? bodyRenderedH : (bodyEl?.scrollHeight ?? 0);
+    const headerH = headerEl ? Math.round(headerEl.getBoundingClientRect().height) : 0;
+    const padYCompact = tokens?.padYCompact ?? 0;
+    const borderY = tokens?.borderY ?? 0;
+
+    let compactH = headerH > 0
+      ? Math.round(headerH + 2 * padYCompact + borderY)
+      : cardH > 0 && bodyH > 0 && cardH > bodyH
+        ? Math.max(0, cardH - bodyH)
+        : 0;
+    if (optsRef.current.mobile && compactH > 0) {
+      compactH = Math.max(compactH, MOBILE_COMPACT_MIN_HEIGHT_PX);
+    }
+
+    if (cardH > 0) {
+      expandedCardHeightRef.current = cardH;
+      compactCardHeightRef.current = Math.min(compactH, cardH);
+    }
+    if (bodyH > 0) {
+      naturalBodyHeightRef.current = bodyH;
+    }
+
+    const cardDelta = expandedCardHeightRef.current - compactCardHeightRef.current;
+    if (cardDelta > 0) {
+      shrinkRangeRef.current = cardDelta;
+    } else if (bodyH > 0) {
+      const padDelta = tokens
+        ? 2 * Math.max(0, tokens.padYExpanded - tokens.padYCompact) + (tokens.headerIsAbsolute ? 0 : tokens.headerMbExpanded)
+        : 0;
+      shrinkRangeRef.current = Math.max(1, bodyH + padDelta);
+    }
   }, []);
 
   const applyProgress = useCallback(
@@ -202,27 +244,47 @@ export function useTakeoverScrollScrub({
           scrubbedCompactRef.current = false;
           setScrubbedCompact(false);
         }
-        if (thread && restingDockHeightRef.current > 0) {
-          thread.style.setProperty("--task-composer-dock-height", `${restingDockHeightRef.current}px`);
+        if (thread) {
+          const liveDockH = optsRef.current.manualCollapsed
+            ? Math.round(dockRef.current?.getBoundingClientRect().height ?? 0)
+            : restingDockHeightRef.current;
+          if (liveDockH > 0) {
+            thread.style.setProperty("--task-composer-dock-height", `${liveDockH}px`);
+          }
         }
         return;
       }
 
-      if (naturalBodyHeightRef.current <= 0) {
-        const renderedH = Math.round(bodyEl.getBoundingClientRect().height);
-        naturalBodyHeightRef.current = renderedH > 0 ? renderedH : bodyEl.scrollHeight;
-        shrinkRangeRef.current = computeShrinkRange(naturalBodyHeightRef.current, spacingTokensRef.current);
+      if (shrinkRangeRef.current <= 0) {
+        measureCardRange(takeoverEl, headerEl, bodyEl, spacingTokensRef.current);
       }
-      const naturalH = naturalBodyHeightRef.current;
-      if (naturalH <= 0) return;
+      const shrinkRange = shrinkRangeRef.current;
+      if (shrinkRange <= 0) return;
 
-      const bodyMax = Math.round(naturalH * (1 - p));
-      const bodyOpacity = clamp(1 - p * 1.4, 0, 1);
       const nextCompact = p >= COMPACT_THRESHOLD;
+      const bodyOpacity = nextCompact ? 0 : clamp(1 - p * 1.4, 0, 1);
+      const bodyInert = nextCompact || bodyOpacity <= 0.01;
+      const expandedCardH = expandedCardHeightRef.current;
+      const compactCardH = compactCardHeightRef.current;
+      const targetCardH = expandedCardH > 0
+        ? Math.round(lerp(expandedCardH, compactCardH, p))
+        : 0;
 
-      if (optsRef.current.mobile && nextCompact) {
-        takeoverEl.style.padding = "";
-        if (headerEl) headerEl.style.marginBottom = "";
+      if (nextCompact) {
+        takeoverEl.style.maxHeight = "";
+        takeoverEl.style.overflow = "";
+        if (optsRef.current.mobile) {
+          takeoverEl.style.padding = "";
+          if (headerEl) headerEl.style.marginBottom = "";
+        } else {
+          const tokens = spacingTokensRef.current ?? readScrubSpacingTokens(takeoverEl, headerEl);
+          spacingTokensRef.current = tokens;
+          takeoverEl.style.padding = `${Math.round(tokens.padYCompact)}px ${Math.round(tokens.padXCompact)}px`;
+          if (headerEl && !tokens.headerIsAbsolute) {
+            headerEl.style.marginBottom = "0px";
+          }
+        }
+        bodyEl.style.maxHeight = "0px";
       } else {
         const tokens = spacingTokensRef.current ?? readScrubSpacingTokens(takeoverEl, headerEl);
         spacingTokensRef.current = tokens;
@@ -230,26 +292,34 @@ export function useTakeoverScrollScrub({
         const padX = Math.round(lerp(tokens.padXExpanded, tokens.padXCompact, p));
         const headerMb = Math.round(lerp(tokens.headerMbExpanded, 0, p));
         takeoverEl.style.padding = `${padY}px ${padX}px`;
+        if (targetCardH > 0) {
+          takeoverEl.style.maxHeight = `${targetCardH}px`;
+          takeoverEl.style.overflow = "hidden";
+        }
         if (headerEl && !tokens.headerIsAbsolute) {
           headerEl.style.marginBottom = `${headerMb}px`;
         }
+        const remainingBodyMax = targetCardH > 0
+          ? Math.max(0, targetCardH - compactCardH)
+          : Math.round(naturalBodyHeightRef.current * (1 - p));
+        bodyEl.style.maxHeight = `${remainingBodyMax}px`;
       }
-      bodyEl.style.maxHeight = `${bodyMax}px`;
+
       bodyEl.style.opacity = `${bodyOpacity}`;
       bodyEl.style.overflow = "hidden";
-      bodyEl.style.pointerEvents = nextCompact ? "none" : "auto";
-      bodyEl.inert = nextCompact;
+      bodyEl.style.pointerEvents = bodyInert ? "none" : "auto";
+      bodyEl.inert = bodyInert;
 
       if (nextCompact !== scrubbedCompactRef.current) {
         scrubbedCompactRef.current = nextCompact;
         setScrubbedCompact(nextCompact);
       }
       if (thread && restingDockHeightRef.current > 0) {
-        const liveDockH = Math.max(0, restingDockHeightRef.current - Math.round(p * shrinkRangeRef.current));
+        const liveDockH = Math.max(0, restingDockHeightRef.current - Math.round(p * shrinkRange));
         thread.style.setProperty("--task-composer-dock-height", `${liveDockH}px`);
       }
     },
-    [takeoverRef, headerRef, bodyRef, clearInlineScrubStyles, computeShrinkRange],
+    [takeoverRef, headerRef, bodyRef, clearInlineScrubStyles, measureCardRange],
   );
 
   useEffect(() => {
@@ -259,12 +329,20 @@ export function useTakeoverScrollScrub({
         scrubbedCompactRef.current = false;
         setScrubbedCompact(false);
       }
+      if (active && manualCollapsed && threadRef.current && dockRef.current) {
+        const dockH = Math.round(dockRef.current.getBoundingClientRect().height);
+        if (dockH > 0) {
+          threadRef.current.style.setProperty("--task-composer-dock-height", `${dockH}px`);
+        }
+      }
     }
   }, [active, manualCollapsed, clearInlineScrubStyles]);
 
   useLayoutEffect(() => {
     pinnedExpandedRef.current = false;
     scrubbedCompactRef.current = false;
+    expandedCardHeightRef.current = 0;
+    compactCardHeightRef.current = 0;
     naturalBodyHeightRef.current = 0;
     shrinkRangeRef.current = 0;
     restingDockHeightRef.current = 0;
@@ -287,15 +365,23 @@ export function useTakeoverScrollScrub({
     scrollerRef.current = scroller;
     spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
 
-    let expandedCardHeight = 0;
     let lastOtherHeight = -1;
     let availableRoom: number | undefined;
     const measureResting = () => {
       const expanded = !optsRef.current.manualCollapsed && progressRef.current <= 0.001;
+      const cardHeight = takeoverEl.getBoundingClientRect().height;
+      const dockHeight = dock.getBoundingClientRect().height;
+      const otherHeight = Math.round(dockHeight - cardHeight);
+
+      if (optsRef.current.manualCollapsed) {
+        const liveDockH = Math.round(dockHeight);
+        if (liveDockH > 0) {
+          thread.style.setProperty("--task-composer-dock-height", `${liveDockH}px`);
+        }
+        return;
+      }
 
       if (uiRefresh) {
-        const cardHeight = takeoverEl.getBoundingClientRect().height;
-        const otherHeight = Math.round(dock.getBoundingClientRect().height - cardHeight);
         if (!expanded && otherHeight === lastOtherHeight) return;
         lastOtherHeight = otherHeight;
 
@@ -306,41 +392,48 @@ export function useTakeoverScrollScrub({
           takeoverEl.style.setProperty("--tc-takeover-room", `${room}px`);
         }
         const liveHeight = roomChanged ? takeoverEl.getBoundingClientRect().height : cardHeight;
-        if (expanded) expandedCardHeight = Math.round(liveHeight);
-        const spacer = expandedCardHeight + otherHeight;
+        if (expanded) {
+          measureCardRange(takeoverEl, headerRef.current, bodyRef.current, spacingTokensRef.current);
+          if (Math.round(liveHeight) > 0) {
+            expandedCardHeightRef.current = Math.round(liveHeight);
+            const delta = expandedCardHeightRef.current - compactCardHeightRef.current;
+            if (delta > 0) shrinkRangeRef.current = delta;
+          }
+        }
+        const spacer = expandedCardHeightRef.current + otherHeight;
         if (spacer > 0 && spacer !== restingDockHeightRef.current) {
           const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
           restingDockHeightRef.current = spacer;
           thread.style.setProperty("--task-takeover-resting-dock-height", `${spacer}px`);
-          if (expanded) {
-            thread.style.setProperty("--task-composer-dock-height", `${spacer}px`);
-          }
           if (pinned) scroller.scrollTop = scroller.scrollHeight;
         }
-        if (!expanded) return;
-      } else if (!expanded) {
+        const liveDockH = Math.round(liveHeight) + otherHeight;
+        if (liveDockH > 0) {
+          thread.style.setProperty("--task-composer-dock-height", `${liveDockH}px`);
+        }
         return;
       }
 
-      const bodyEl = bodyRef.current;
-      if (bodyEl) {
-        const renderedH = Math.round(bodyEl.getBoundingClientRect().height);
-        const bodyH = renderedH > 0 ? renderedH : bodyEl.scrollHeight;
-        if (bodyH > 0) {
-          naturalBodyHeightRef.current = bodyH;
-          shrinkRangeRef.current = computeShrinkRange(bodyH, spacingTokensRef.current);
+      if (!expanded) {
+        if (otherHeight !== lastOtherHeight) {
+          lastOtherHeight = otherHeight;
+          const liveDockH = Math.round(dockHeight);
+          if (liveDockH > 0) {
+            thread.style.setProperty("--task-composer-dock-height", `${liveDockH}px`);
+          }
         }
+        return;
       }
 
-      if (!uiRefresh) {
-        const dockH = Math.round(dock.getBoundingClientRect().height);
-        if (dockH > 0 && dockH !== restingDockHeightRef.current) {
-          const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
-          restingDockHeightRef.current = dockH;
-          thread.style.setProperty("--task-takeover-resting-dock-height", `${dockH}px`);
-          thread.style.setProperty("--task-composer-dock-height", `${dockH}px`);
-          if (pinned) scroller.scrollTop = scroller.scrollHeight;
-        }
+      lastOtherHeight = otherHeight;
+      measureCardRange(takeoverEl, headerRef.current, bodyRef.current, spacingTokensRef.current);
+      const dockH = Math.round(dockHeight);
+      if (dockH > 0 && dockH !== restingDockHeightRef.current) {
+        const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
+        restingDockHeightRef.current = dockH;
+        thread.style.setProperty("--task-takeover-resting-dock-height", `${dockH}px`);
+        thread.style.setProperty("--task-composer-dock-height", `${dockH}px`);
+        if (pinned) scroller.scrollTop = scroller.scrollHeight;
       }
     };
 
@@ -376,15 +469,7 @@ export function useTakeoverScrollScrub({
       }
 
       if (shrinkRangeRef.current <= 0) {
-        const bodyEl = bodyRef.current;
-        if (bodyEl) {
-          const renderedH = Math.round(bodyEl.getBoundingClientRect().height);
-          const bodyH = renderedH > 0 ? renderedH : bodyEl.scrollHeight;
-          if (bodyH > 0) {
-            naturalBodyHeightRef.current = bodyH;
-            shrinkRangeRef.current = computeShrinkRange(bodyH, spacingTokensRef.current);
-          }
-        }
+        measureCardRange(takeoverEl, headerRef.current, bodyRef.current, spacingTokensRef.current);
       }
       const range = shrinkRangeRef.current > 0 ? shrinkRangeRef.current : 1;
       applyProgress(dist / range);
@@ -511,7 +596,7 @@ export function useTakeoverScrollScrub({
       dockRef.current = null;
       scrollerRef.current = null;
     };
-  }, [active, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, computeShrinkRange]);
+  }, [active, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, measureCardRange]);
 
   const expandFromScrub = useCallback(() => {
     pinnedExpandedRef.current = true;
