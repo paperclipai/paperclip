@@ -9,7 +9,6 @@ export function questionEvidencePasses(input: {
   const run = runs[0];
   const execution = run?.runnerProfileJson?.nativeExecutionInput;
   const provider = execution?.provider;
-  // Ask applies to the dispatched turn. Completion resets the task for the next turn.
   return issue.companyId === input.companyId && execution?.task?.workMode === "ask"
     && issue.workMode === "standard" && issue.status === "done"
     && issue.assigneeAgentId === input.agentId && runs.length === 1

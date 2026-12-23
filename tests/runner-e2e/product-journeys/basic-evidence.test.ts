@@ -10,7 +10,7 @@ function evidence() {
     comments: [{ authorAgentId: "agent", body: "answer" }] };
 }
 describe("attached basic journey oracle", () => {
-  it("accepts the bound saved answer and rejects plausible false passes", () => {
+  it("requires an Ask run, a reset to standard mode, and the bound saved answer", () => {
     expect(questionEvidencePasses(evidence())).toBe(true);
     const changes = [
       (e: ReturnType<typeof evidence>) => { e.issue.companyId = "other"; },
