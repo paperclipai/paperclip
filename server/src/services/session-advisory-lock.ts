@@ -1,4 +1,4 @@
-import { withDedicatedDbConnection, type Db, type DedicatedDbConnectionOptions } from "@paperclipai/db";
+import { recordDatabaseStatement, withDedicatedDbConnection, type Db, type DedicatedDbConnectionOptions } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
@@ -47,17 +47,25 @@ export function unregisterSessionAdvisoryLockTracker(handle: object): void {
   sessionLockTrackers.delete(handle);
 }
 
+const reservedStatementLogger = {
+  logQuery(): void {
+    recordDatabaseStatement();
+  },
+};
+
 /**
  * Wraps a reserved postgres.js connection in a Drizzle Db handle whose
- * `.transaction()` executes BEGIN/COMMIT/ROLLBACK (and SAVEPOINTs for nested
- * transactions) on that exact reserved physical connection.
+ * `.transaction()` delegates to the owning `db.transaction(...)` so shared
+ * database work signals (`signalDatabaseWork` / `subscribeDatabaseWork`),
+ * `afterTransactionCommit`, response capture, and statement counting remain
+ * intact while the session advisory lock stays pinned on the reserved backend.
  *
  * Holding `dedicated.$client.reserve()` pins the physical backend socket in
  * postgres.js so neither `idle_timeout` nor `max_lifetime` can close or recycle
  * the session while advisory locks are held, and a dropped socket rejects
  * immediately instead of silently reconnecting to a new backend.
  */
-function createReservedSessionDb(dedicated: Db, reserved: ReservedSql): Db {
+function createReservedSessionDb(ownerDb: Db, dedicated: Db, reserved: ReservedSql): Db {
   if (!("options" in reserved) || !(reserved as { options?: unknown }).options) {
     Object.defineProperty(reserved, "options", {
       value: dedicated.$client.options,
@@ -66,47 +74,10 @@ function createReservedSessionDb(dedicated: Db, reserved: ReservedSql): Db {
   }
   const fullSchema = (dedicated as unknown as { _?: { fullSchema?: Record<string, unknown> } })._?.fullSchema;
   const reservedDb = (fullSchema
-    ? drizzle(reserved as unknown as typeof dedicated.$client, { schema: fullSchema })
-    : drizzle(reserved as unknown as typeof dedicated.$client)) as unknown as Db;
+    ? drizzle(reserved as unknown as typeof dedicated.$client, { schema: fullSchema, logger: reservedStatementLogger })
+    : drizzle(reserved as unknown as typeof dedicated.$client, { logger: reservedStatementLogger })) as unknown as Db;
 
-  let savepointDepth = 0;
-  const runInTransaction = async <T>(
-    fn: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>,
-  ): Promise<T> => {
-    const depth = savepointDepth;
-    savepointDepth += 1;
-    const isOuter = depth === 0;
-    const savepointName = `paperclip_sp_${depth}`;
-    if (isOuter) {
-      await reserved`begin`;
-    } else {
-      await reserved.unsafe(`savepoint ${savepointName}`);
-    }
-    try {
-      const result = await fn(reservedDb as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0]);
-      if (isOuter) {
-        await reserved`commit`;
-      } else {
-        await reserved.unsafe(`release savepoint ${savepointName}`);
-      }
-      return result;
-    } catch (error) {
-      try {
-        if (isOuter) {
-          await reserved`rollback`;
-        } else {
-          await reserved.unsafe(`rollback to savepoint ${savepointName}`);
-        }
-      } catch {
-        // Ignore rollback failure on a broken connection; original error wins.
-      }
-      throw error;
-    } finally {
-      savepointDepth -= 1;
-    }
-  };
-
-  (reservedDb as unknown as { transaction: typeof runInTransaction }).transaction = runInTransaction;
+  reservedDb.transaction = ownerDb.transaction.bind(ownerDb);
   return reservedDb;
 }
 
@@ -119,7 +90,7 @@ export async function withReservedSessionConnection<T>(
     db,
     async (dedicated) => {
       const reserved = await dedicated.$client.reserve();
-      const sessionDb = createReservedSessionDb(dedicated, reserved);
+      const sessionDb = createReservedSessionDb(db, dedicated, reserved);
       let dirty = false;
       const markDirty = () => {
         dirty = true;

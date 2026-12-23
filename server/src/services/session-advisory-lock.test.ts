@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb } from "@paperclipai/db";
+import { createDb, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import {
   isTransactionPooledDb,
@@ -318,7 +318,7 @@ describePostgres("session advisory locks on direct Postgres", () => {
       const result = await withSingleAdvisoryLock(shortIdleDb, key, {}, async ({ assertHeld }) => {
         const before = await inspectAdvisoryLockHolder(key);
         expect(before).toHaveLength(1);
-        await delay(1400);
+        await delay(1400); // test-budget:allow-sleep: Exercise real driver idle_timeout and max_lifetime beyond their one-second limits.
         const after = await inspectAdvisoryLockHolder(key);
         expect(after).toHaveLength(1);
         expect(after[0]!.pid).toBe(before[0]!.pid);
@@ -330,6 +330,28 @@ describePostgres("session advisory locks on direct Postgres", () => {
       expect(await inspectAdvisoryLockHolder(key)).toHaveLength(0);
     } finally {
       await shortIdleDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("preserves database work signals for inner transactions opened through a session lock handle", async () => {
+    const workspaceId = randomUUID();
+    const topic = `session-lock-signal:${workspaceId}`;
+    const events: Array<{ event: string; hints?: string[] }> = [];
+    const unsubscribe = subscribeDatabaseWork(db, topic, (event, hints) => {
+      events.push({ event, hints: hints ? [...hints] : undefined });
+    });
+    try {
+      await withExecutionWorkspaceLifecycleLock(db, workspaceId, (lock) =>
+        lock.transaction(async (tx) => {
+          await signalDatabaseWork(tx, topic, `workspace:${workspaceId}`);
+        }),
+      );
+      expect(events).toEqual([
+        { event: "intent", hints: [`workspace:${workspaceId}`] },
+        { event: "settled", hints: [`workspace:${workspaceId}`] },
+      ]);
+    } finally {
+      unsubscribe();
     }
   });
 

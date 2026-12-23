@@ -13,6 +13,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "../../__tests__/helpers/database-statement-meter.js";
 import { createPluginWorkspaceFixture } from "../../__tests__/helpers/plugin-workspaces.js";
 import { requireWorkspaceProviderWorker } from "../project-workspace-provider.js";
 import { preparePluginWorkspace } from "../plugin-workspaces.js";
@@ -24,10 +25,12 @@ const support = await getEmbeddedPostgresTestSupport();
 
 (support.supported ? describe : describe.skip)("warm workspace preparation performance", () => {
   let db: ReturnType<typeof createDb>;
+  let databaseUrl = "";
   let stopDb: (() => Promise<void>) | undefined;
 
   beforeAll(async () => {
     const started = await startEmbeddedPostgresTestDatabase("warm-workspace-prep-perf");
+    databaseUrl = started.connectionString;
     db = createDb(started.connectionString, { maxConnections: 4 });
     stopDb = started.cleanup;
   });
@@ -163,75 +166,35 @@ const support = await getEmbeddedPostgresTestSupport();
     const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, first.id));
     expect(row).toBeTruthy();
 
-    const extractSqlText = (query: unknown): string => {
-      if (typeof query === "string") return query;
-      if (query && typeof query === "object" && "queryChunks" in query) {
-        return (query as { queryChunks: unknown[] }).queryChunks
-          .map((chunk) => {
-            if (chunk && typeof chunk === "object" && "value" in chunk && Array.isArray((chunk as { value: unknown }).value)) {
-              return (chunk as { value: string[] }).value.join("");
-            }
-            return "";
-          })
-          .join("");
-      }
-      return "";
-    };
-
-    const recordedSql: string[] = [];
-    let restoreDedicated: (() => void) | undefined;
+    let meter: ReturnType<typeof meterDatabaseStatements> | undefined;
     await withDedicatedDbConnection(db, async (dedicated) => {
-      const origReserve = dedicated.$client.reserve.bind(dedicated.$client);
-      dedicated.$client.reserve = (async () => {
-        const reserved = await origReserve();
-        const origUnsafe = reserved.unsafe.bind(reserved);
-        const wrappedReserved = new Proxy(reserved, {
-          apply(target, thisArg, argArray) {
-            const firstArg = argArray[0];
-            if (Array.isArray(firstArg)) {
-              recordedSql.push(firstArg.join(" "));
-            }
-            return Reflect.apply(target, thisArg, argArray);
-          },
-          get(target, prop, receiver) {
-            if (prop === "unsafe") {
-              return (query: string, ...rest: unknown[]) => {
-                recordedSql.push(query);
-                return origUnsafe(query, ...(rest as Parameters<typeof origUnsafe> extends [string, ...infer R] ? R : never));
-              };
-            }
-            return Reflect.get(target, prop, receiver);
-          },
-        });
-        return wrappedReserved;
-      }) as typeof dedicated.$client.reserve;
-      restoreDedicated = () => {
-        dedicated.$client.reserve = origReserve;
-      };
+      meter = meterDatabaseStatements(dedicated, databaseUrl);
     });
 
     try {
-      recordedSql.length = 0;
+      meter!.startLog();
       const lifecycleResult = await withExecutionWorkspaceLifecycleLock(db, first.id, async () => "locked");
+      const lifecycleSql = meter!.stopLog().map((entry) => entry.sql);
       expect(lifecycleResult).toBe("locked");
-      expect(recordedSql).toHaveLength(2);
-      expect(recordedSql[0]).toContain("pg_advisory_lock");
-      expect(recordedSql[0]).toContain("idle_session_timeout");
-      expect(recordedSql[1]).toContain("pg_advisory_unlock");
+      expect(lifecycleSql).toHaveLength(2);
+      expect(lifecycleSql[0]).toContain("pg_advisory_lock");
+      expect(lifecycleSql[0]).toContain("idle_session_timeout");
+      expect(lifecycleSql[1]).toContain("pg_advisory_unlock");
 
-      recordedSql.length = 0;
+      meter!.startLog();
       const sourceResult = await withWorkspaceSourceLocks(
         db,
         { companyId: f.companyId, issueIds: [f.issueId] },
         async () => "source-locked",
       );
+      const sourceSql = meter!.stopLog().map((entry) => entry.sql);
       expect(sourceResult).toBe("source-locked");
-      expect(recordedSql).toHaveLength(2);
-      expect(recordedSql[0]).toContain("pg_advisory_lock");
-      expect(recordedSql[0]).toContain("idle_session_timeout");
-      expect(recordedSql[1]).toContain("pg_advisory_unlock");
+      expect(sourceSql).toHaveLength(2);
+      expect(sourceSql[0]).toContain("pg_advisory_lock");
+      expect(sourceSql[0]).toContain("idle_session_timeout");
+      expect(sourceSql[1]).toContain("pg_advisory_unlock");
     } finally {
-      restoreDedicated?.();
+      meter?.uninstall();
     }
   });
 });
