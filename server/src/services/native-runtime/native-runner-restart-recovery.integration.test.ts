@@ -35,6 +35,7 @@ import {
   heartbeatRunEvents,
   issueRecoveryActions,
   issues,
+  issueTreeHolds,
   nativeRunFinalizations,
   nativeRunResults,
   nativeRunnerCheckpoints,
@@ -55,7 +56,7 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
-import { admitPreProviderRemoteBootstrapRetry } from "./native-bootstrap-retry.js";
+import { admitPreProviderRemoteBootstrapRetry, hasScheduledRemoteBootstrapRetryProofInDb } from "./native-bootstrap-retry.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeExecutionWithCheckpoint, findNativeSessionResumeRun, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -5192,7 +5193,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       hasSessionCheckpoint?: boolean;
       recoveryMode?: "bootstrap_retry" | "exact_checkpoint_resume";
     } = {}) {
-      const fixture = await seedRun(`REMOTE-BOOTSTRAP-RETRY-MIGRATE-${label}`);
+      const fixture = await seedRun(`REMOTE-BOOTSTRAP-RETRY-MIGRATE-${label}-${randomUUID().slice(0, 8)}`);
       const execution = buildNativeExecutionInput({
         companyId,
         agentId,
@@ -5254,6 +5255,15 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
         expectedRunnerVersion: "0.3.0",
         expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
       });
+      core.setCheckpointPersistence(nativeRunnerCheckpointWriter(fixture.db, {
+        companyId,
+        issueId: fixture.issueId,
+        runId: fixture.runId,
+        authorityRunId: fixture.runId,
+        bootId,
+        leaseOwner: attempt2LeaseOwner,
+        generation: 1,
+      }));
       try {
         const template = { provider: { provider: "opencode", command: "fixture" }, authorizedTools: {} };
         core.persistRunAttachTemplate(template);
@@ -5276,15 +5286,6 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
         if (options.hasTurnCommand) {
           core.queueCommand("turn.start", { prompt: "Prior turn work must remain protected." });
         }
-        core.setCheckpointPersistence(nativeRunnerCheckpointWriter(fixture.db, {
-          companyId,
-          issueId: fixture.issueId,
-          runId: fixture.runId,
-          authorityRunId: fixture.runId,
-          bootId,
-          leaseOwner: attempt2LeaseOwner,
-          generation: 1,
-        }));
         await core.flushCheckpoint();
       } finally {
         await core.stop();
@@ -5396,6 +5397,80 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       } finally {
         await rm(scoped, { recursive: true, force: true });
       }
+    });
+
+    it("rejects hasScheduledRemoteBootstrapRetryProofInDb when flushed checkpoint has turn.start and accepts pre-turn checkpoint", async () => {
+      const preTurn = await seedTicketedRemoteBootstrapRetry("DB-PROOF-PRETURN", { connectedPreTurn: true });
+      expect(preTurn.claim).not.toBeNull();
+      try {
+        await expect(hasScheduledRemoteBootstrapRetryProofInDb({
+          db: preTurn.fixture.db,
+          execution: preTurn.execution,
+          leaseOwner: preTurn.claim!.leaseOwner,
+        })).resolves.toBe(true);
+      } finally {
+        await rm(preTurn.scoped, { recursive: true, force: true });
+      }
+
+      const withTurn = await seedTicketedRemoteBootstrapRetry("DB-PROOF-TURN", { hasTurnCommand: true });
+      expect(withTurn.claim).not.toBeNull();
+      try {
+        const cpRows = await withTurn.fixture.db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
+          .where(eq(nativeRunnerCheckpoints.runId, withTurn.fixture.runId));
+        expect(cpRows.length).toBeGreaterThan(0);
+        await expect(hasScheduledRemoteBootstrapRetryProofInDb({
+          db: withTurn.fixture.db,
+          execution: withTurn.execution,
+          leaseOwner: withTurn.claim!.leaseOwner,
+        })).resolves.toBe(false);
+      } finally {
+        await rm(withTurn.scoped, { recursive: true, force: true });
+      }
+    });
+
+    it("defers a scheduled local bootstrap_incomplete retryable_failure claim when an active pause hold exists", async () => {
+      const fixture = await seedRun(`PAUSE-HOLD-BOOTSTRAP-RETRY-${randomUUID().slice(0, 8)}`);
+      const now = new Date();
+      await fixture.db.update(nativeRunFinalizations).set({
+        attempt: 1,
+        phase: "retryable_failure",
+        recoveryState: "bootstrap_incomplete",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: new Date(now.getTime() - 1_000),
+        failureCode: "native_agent_directory_busy_wait",
+        failureDetail: {
+          recoveryMode: "bootstrap_retry",
+          recoverable: true,
+          providerSessionEstablished: false,
+          providerEventsExist: false,
+          checkpointExists: false,
+        },
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(heartbeatRuns).set({
+        status: "failed",
+        finishedAt: now,
+        errorCode: "native_agent_directory_busy_wait",
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      await fixture.db.insert(issueTreeHolds).values({
+        companyId,
+        rootIssueId: fixture.issueId,
+        mode: "pause",
+      });
+      const dispositions = await claimNativeRestartRecoveries({
+        db: fixture.db,
+        controller: successor,
+        restartKind: "hard",
+        runIds: [fixture.runId],
+        now,
+      });
+      expect(dispositions).toEqual([
+        expect.objectContaining({
+          kind: "blocked",
+          runId: fixture.runId,
+          reason: "native_retry_admission_ineligible",
+        }),
+      ]);
     });
 
     it.each([

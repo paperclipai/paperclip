@@ -25758,6 +25758,7 @@ describe("runnerd provider runtime wiring", () => {
       dbHasSessionCheckpoint?: boolean;
       sandboxProviderState?: Record<string, unknown>;
       sandboxProviderStateMissing?: boolean;
+      sandboxRunnerStateMissing?: boolean;
       sandboxProbeForceUnavailable?: boolean;
       seedPriorMigrationStopProof?: boolean;
       sandboxRunnerLifecycle?: string;
@@ -25927,10 +25928,17 @@ describe("runnerd provider runtime wiring", () => {
             : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
         }
         if (script.includes("provider-state") && script.includes("runner-state")) {
-          if (!options.sandboxProviderState || options.sandboxProbeForceUnavailable) {
+          if (!options.sandboxProviderState || options.sandboxRunnerStateMissing || options.sandboxProbeForceUnavailable) {
             return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
           }
           return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(sandboxRunnerState)).toString("base64") };
+        }
+        if (tag === "paperclip-runner-unlaunched-bootstrap") {
+          const hasProviderState = !options.sandboxProviderStateMissing && options.sandboxProviderState !== undefined;
+          const hasRunnerState = !options.sandboxRunnerStateMissing;
+          return hasRunnerState || hasProviderState
+            ? { exitCode: 1, timedOut: false, stderr: "", stdout: "" }
+            : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
         }
         if (script.includes("provider-state")) {
           if (options.sandboxProviderStateMissing) {
@@ -25952,6 +25960,9 @@ describe("runnerd provider runtime wiring", () => {
           };
         }
         if (script.includes("base64")) {
+          if (options.sandboxRunnerStateMissing) {
+            return { exitCode: 1, timedOut: false, stderr: "missing runner-state", stdout: "" };
+          }
           return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(sandboxRunnerState)).toString("base64") };
         }
         if (tag === "paperclip-runner-bootstrap-restart") {
@@ -26085,6 +26096,20 @@ describe("runnerd provider runtime wiring", () => {
             c2: { commandId: "c2", commandType: "session.open", status: "completed" },
           },
           sandboxOutbox: [{ eventType: "session.started", sourceSeq: 1 }],
+          sandboxProviderState: {
+            schema: "paperclip.runner.codex-provider-state.v1",
+            lifecycle: "session_open",
+            threadId: "opened-thread-1",
+            providerSessionId: "sess-1",
+            activeProviderTurnId: null,
+          },
+        },
+      },
+      {
+        label: "runner-state missing while provider-state has opened thread",
+        options: {
+          seedPriorMigrationStopProof: true,
+          sandboxRunnerStateMissing: true,
           sandboxProviderState: {
             schema: "paperclip.runner.codex-provider-state.v1",
             lifecycle: "session_open",

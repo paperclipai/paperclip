@@ -186,15 +186,8 @@ export async function hasScheduledRemoteBootstrapRetryProofInDb(input: NativeBoo
     )).limit(1);
     if (checkpointRows.length > 0) {
       const { run } = verified;
-      const neverAuthenticated = await nativeRunnerNeverAuthenticated(tx as unknown as Db, binding, {
-        runId: binding.runId,
-        normalizedSessionId: run.nativeSessionId!,
-        runnerInstanceId: run.runnerInstanceId!,
-      });
-      if (!neverAuthenticated) {
-        const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(tx as unknown as Db, binding, run.nativeSessionId!);
-        if (!evidence || evidence.runnerInstanceId !== run.runnerInstanceId) return false;
-      }
+      const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(tx as unknown as Db, binding, run.nativeSessionId!);
+      if (!evidence || evidence.runnerInstanceId !== run.runnerInstanceId) return false;
     }
     return true;
   });

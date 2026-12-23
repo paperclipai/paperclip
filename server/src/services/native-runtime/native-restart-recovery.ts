@@ -2058,9 +2058,8 @@ export async function claimNativeRestartRecoveries(input: {
         && Boolean(row.run.nativeSessionId && row.run.runnerInstanceId)
         && !(await nativeExecutionStartedSince(tx, row.run.id, bootstrapRestartWatermark))
         && !(await hasNativeRunEvent(tx, row.run, PROCESS_IDENTITY_RECORDED));
-      if ((remoteRunnerNeverLaunched || remoteRunnerExitedBeforeProviderWork || remoteFollowUpNeverAttached
-        || remoteBootstrapRestartDeferredBeforeLaunch)
-        && row.coordinator.phase === "retryable_failure" && !admission.exhausted
+      if (row.coordinator.phase === "retryable_failure" && !admission.exhausted && !stopCleanup
+        && !(needsResumptionAdmission && resumptionAgent)
         && !await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })) {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
         if (deferred) return deferred;
