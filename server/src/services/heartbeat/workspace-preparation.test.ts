@@ -1545,14 +1545,12 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(firstWorkspace.cwd).toBe(`/workspaces/${firstWorkspace.id}`);
     expect(firstWorkspace.metadata?.runnerTaskFreshWorkspace).toMatchObject({ attemptId: firstWorkspace.id });
 
-    // Switch the assignee's environment to a different driver in the same plugin and wake for an ordinary follow-up.
     await reuse(input, firstWorkspace);
     input.task.freshWorkspace = null;
     input.agent = { ...input.agent, defaultEnvironmentId: secondEnv.id };
     input.environment.selectedEnvironmentId = secondEnv.id;
     input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(secondEnv.id);
 
-    // Different agent in the switched environment must still be rejected.
     const [otherAgent] = await db.insert(agents).values({
       companyId: issue.companyId, name: "Other Agent", adapterType: "paperclip_runner", status: "active",
       defaultEnvironmentId: secondEnv.id,

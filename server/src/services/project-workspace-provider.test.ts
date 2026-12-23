@@ -22,27 +22,47 @@ function makeEnvironment(overrides?: {
   };
 }
 
-describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
-  it("detaches and replaces a projectless fresh task directory when the same agent switches plugin environments", () => {
-    const agentId = randomUUID();
-    const issueId = randomUUID();
-    const workspaceId = randomUUID();
-    const previousEnvId = randomUUID();
-    const nextEnvId = randomUUID();
+function makeFreshWorkspaceFixture(overrides?: {
+  agentId?: string;
+  issueId?: string;
+  workspaceId?: string;
+  previousEnvId?: string;
+  cwd?: string;
+  projectId?: string | null;
+  runnerTaskFreshWorkspace?: unknown;
+}) {
+  const agentId = overrides?.agentId ?? randomUUID();
+  const issueId = overrides?.issueId ?? randomUUID();
+  const workspaceId = overrides?.workspaceId ?? randomUUID();
+  const previousEnvId = overrides?.previousEnvId ?? randomUUID();
+  const runnerTaskFreshWorkspace =
+    overrides && "runnerTaskFreshWorkspace" in overrides
+      ? overrides.runnerTaskFreshWorkspace
+      : {
+          attemptId: workspaceId,
+          sourceRunId: randomUUID(),
+          previousWorkspaceId: null,
+          recoverySnapshots: [],
+        };
 
-    const makeFreshWorkspace = (freshValue: unknown, cwd = `/workspaces/${workspaceId}`) => ({
+  return {
+    agentId,
+    issueId,
+    workspaceId,
+    previousEnvId,
+    workspace: {
       id: workspaceId,
       providerType: "adapter_managed",
       sourceIssueId: issueId,
       status: "active",
-      projectId: null,
+      projectId: overrides?.projectId ?? null,
       projectWorkspaceId: null,
       repoUrl: null,
       branchName: null,
       strategyType: "project_primary",
-      cwd,
+      cwd: overrides?.cwd ?? `/workspaces/${workspaceId}`,
       metadata: {
-        runnerTaskFreshWorkspace: freshValue,
+        ...(runnerTaskFreshWorkspace !== undefined ? { runnerTaskFreshWorkspace } : {}),
         runnerTaskWorkspaceOwner: {
           agentId,
           environmentId: previousEnvId,
@@ -50,35 +70,21 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
           driverKey: "first",
         },
       },
-    });
+    },
+  };
+}
 
+describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
+  it("detaches and replaces a projectless fresh task directory when the same agent switches plugin environments", () => {
+    const { agentId, issueId, workspaceId, workspace } = makeFreshWorkspaceFixture();
     const nextEnvironment = makeEnvironment({
-      id: nextEnvId,
       pluginKey: "test.sandbox",
       driverKey: "second",
     });
 
     expect(
       evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: makeFreshWorkspace(true),
-        agentId,
-        adapterType: "paperclip_runner",
-        environment: nextEnvironment,
-        allowDetachOnReassignment: true,
-        canReplaceTaskDirectory: true,
-        issueId,
-        issueExecutionWorkspaceId: workspaceId,
-      }),
-    ).toBe("detach_and_replace");
-
-    expect(
-      evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: makeFreshWorkspace({
-          attemptId: workspaceId,
-          sourceRunId: randomUUID(),
-          previousWorkspaceId: null,
-          recoverySnapshots: [],
-        }),
+        workspace,
         agentId,
         adapterType: "paperclip_runner",
         environment: nextEnvironment,
@@ -90,46 +96,17 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
     ).toBe("detach_and_replace");
   });
 
-  it("still rejects with mismatch when a different agent runs in a different environment or when explicit selection / recovery / project scope blocks replacement", () => {
-    const ownerAgentId = randomUUID();
+  it("rejects with mismatch when a different agent runs in a different environment", () => {
+    const { issueId, workspaceId, workspace } = makeFreshWorkspaceFixture();
     const otherAgentId = randomUUID();
-    const issueId = randomUUID();
-    const workspaceId = randomUUID();
-    const previousEnvId = randomUUID();
-    const nextEnvId = randomUUID();
-
-    const baseWorkspace = {
-      id: workspaceId,
-      providerType: "adapter_managed",
-      sourceIssueId: issueId,
-      status: "active",
-      projectId: null,
-      projectWorkspaceId: null,
-      repoUrl: null,
-      branchName: null,
-      strategyType: "project_primary",
-      cwd: `/workspaces/${workspaceId}`,
-      metadata: {
-        runnerTaskFreshWorkspace: true,
-        runnerTaskWorkspaceOwner: {
-          agentId: ownerAgentId,
-          environmentId: previousEnvId,
-          pluginKey: "test.sandbox",
-          driverKey: "first",
-        },
-      },
-    };
-
     const nextEnvironment = makeEnvironment({
-      id: nextEnvId,
       pluginKey: "test.sandbox",
       driverKey: "second",
     });
 
-    // Different agent in a different environment must still be rejected.
     expect(
       evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: baseWorkspace,
+        workspace,
         agentId: otherAgentId,
         adapterType: "paperclip_runner",
         environment: nextEnvironment,
@@ -139,15 +116,17 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
         issueExecutionWorkspaceId: workspaceId,
       }),
     ).toBe("mismatch");
+  });
 
-    // Different pluginKey must still be rejected.
+  it("rejects with mismatch when the target environment uses a different plugin", () => {
+    const { agentId, issueId, workspaceId, workspace } = makeFreshWorkspaceFixture();
+
     expect(
       evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: baseWorkspace,
-        agentId: ownerAgentId,
+        workspace,
+        agentId,
         adapterType: "paperclip_runner",
         environment: makeEnvironment({
-          id: nextEnvId,
           pluginKey: "other.plugin",
           driverKey: "second",
         }),
@@ -157,12 +136,19 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
         issueExecutionWorkspaceId: workspaceId,
       }),
     ).toBe("mismatch");
+  });
 
-    // Disallowed replacement (e.g. explicit workspaceSelection) or immutable recovery must still be rejected.
+  it("rejects with mismatch when replacement is disallowed, reassignment detach is disabled, or workspace is project-scoped", () => {
+    const { agentId, issueId, workspaceId, workspace } = makeFreshWorkspaceFixture();
+    const nextEnvironment = makeEnvironment({
+      pluginKey: "test.sandbox",
+      driverKey: "second",
+    });
+
     expect(
       evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: baseWorkspace,
-        agentId: ownerAgentId,
+        workspace,
+        agentId,
         adapterType: "paperclip_runner",
         environment: nextEnvironment,
         allowDetachOnReassignment: true,
@@ -174,8 +160,8 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
 
     expect(
       evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: baseWorkspace,
-        agentId: ownerAgentId,
+        workspace,
+        agentId,
         adapterType: "paperclip_runner",
         environment: nextEnvironment,
         allowDetachOnReassignment: false,
@@ -185,11 +171,10 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
       }),
     ).toBe("mismatch");
 
-    // Project-scoped fresh workspace must still be rejected.
     expect(
       evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: { ...baseWorkspace, projectId: randomUUID() },
-        agentId: ownerAgentId,
+        workspace: { ...workspace, projectId: randomUUID() },
+        agentId,
         adapterType: "paperclip_runner",
         environment: nextEnvironment,
         allowDetachOnReassignment: true,
@@ -198,31 +183,37 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
         issueExecutionWorkspaceId: workspaceId,
       }),
     ).toBe("mismatch");
+  });
 
-    // Stale fresh attemptId or mismatched cwd must still be rejected.
+  it("rejects with mismatch when fresh metadata is malformed, stale, or cwd does not match the fresh workspace path", () => {
+    const nextEnvironment = makeEnvironment({
+      pluginKey: "test.sandbox",
+      driverKey: "second",
+    });
+
+    for (const badFresh of [true, null, false, "", { attemptId: randomUUID() }]) {
+      const { agentId, issueId, workspaceId, workspace } = makeFreshWorkspaceFixture({
+        runnerTaskFreshWorkspace: badFresh,
+      });
+      expect(
+        evaluateRetainedPluginTaskWorkspaceOwnership({
+          workspace,
+          agentId,
+          adapterType: "paperclip_runner",
+          environment: nextEnvironment,
+          allowDetachOnReassignment: true,
+          canReplaceTaskDirectory: true,
+          issueId,
+          issueExecutionWorkspaceId: workspaceId,
+        }),
+      ).toBe("mismatch");
+    }
+
+    const { agentId, issueId, workspaceId, workspace } = makeFreshWorkspaceFixture();
     expect(
       evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: {
-          ...baseWorkspace,
-          metadata: {
-            ...baseWorkspace.metadata,
-            runnerTaskFreshWorkspace: { attemptId: randomUUID() },
-          },
-        },
-        agentId: ownerAgentId,
-        adapterType: "paperclip_runner",
-        environment: nextEnvironment,
-        allowDetachOnReassignment: true,
-        canReplaceTaskDirectory: true,
-        issueId,
-        issueExecutionWorkspaceId: workspaceId,
-      }),
-    ).toBe("mismatch");
-
-    expect(
-      evaluateRetainedPluginTaskWorkspaceOwnership({
-        workspace: { ...baseWorkspace, cwd: `/workspaces/${issueId}` },
-        agentId: ownerAgentId,
+        workspace: { ...workspace, cwd: `/workspaces/${issueId}` },
+        agentId,
         adapterType: "paperclip_runner",
         environment: nextEnvironment,
         allowDetachOnReassignment: true,
