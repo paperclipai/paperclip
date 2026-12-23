@@ -112,15 +112,19 @@ export async function explainGenericPlanTree(
     throw new Error(`Refusing to prepare plan-inspection utility statement: ${captured.query.slice(0, 80)}`);
   }
   const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-  const reserved = await planDb.$client.reserve();
+  const client = planDb.$client as typeof planDb.$client & {
+    reserve?: () => Promise<typeof planDb.$client & { release: () => void }>;
+  };
+  const reserved = typeof client.reserve === "function" ? await client.reserve() : null;
+  const conn = reserved ?? client;
   try {
     if (options?.disableSeqScan) {
-      await reserved.unsafe("SET enable_seqscan = off");
+      await conn.unsafe("SET enable_seqscan = off");
     }
-    await reserved.unsafe("SET plan_cache_mode = force_generic_plan");
+    await conn.unsafe("SET plan_cache_mode = force_generic_plan");
     try {
-      await reserved.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
-      const [meta] = await reserved`
+      await conn.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
+      const [meta] = await conn`
         select parameter_types::text[] as parameter_types
         from pg_prepared_statements
         where name = ${stmtName}
@@ -138,17 +142,17 @@ export async function explainGenericPlanTree(
         })
         .join(", ");
       const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-      const [explained] = await reserved.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+      const [explained] = await conn.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
       return (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
     } finally {
-      await reserved.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
-      await reserved.unsafe("RESET plan_cache_mode").catch(() => {});
+      await conn.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+      await conn.unsafe("RESET plan_cache_mode").catch(() => {});
       if (options?.disableSeqScan) {
-        await reserved.unsafe("RESET enable_seqscan").catch(() => {});
+        await conn.unsafe("RESET enable_seqscan").catch(() => {});
       }
     }
   } finally {
-    reserved.release();
+    reserved?.release();
   }
 }
 
