@@ -605,11 +605,16 @@ export function createGooglePendingRevocation(db: Db, deps: {
   return { drain, nextDeadline };
 }
 
-export async function revokeGoogleAccessForRemovedInstance(
+export interface RemovedInstanceRevocationResult {
+  queued: number;
+  failedSecretDeletions: number;
+}
+
+export async function revokeGoogleAccessForRemovedInstanceDetailed(
   db: Db,
   removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>,
   scope: RemovedInstanceRevocationScope = {},
-) {
+): Promise<RemovedInstanceRevocationResult> {
   const queued = await db.transaction(async (tx) => {
     const connectionWhere = scope.companyId
       ? and(eq(toolConnections.authKind, "oauth"), eq(toolConnections.companyId, scope.companyId))
@@ -631,14 +636,47 @@ export async function revokeGoogleAccessForRemovedInstance(
     const connections = await tx.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
       .from(toolConnections)
       .where(connectionWhere);
-    for (const connection of connections) {
-      if (!isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)) continue;
-      if (scope.brokerIds) {
-        const grants = await tx.select({
+    const managedConnections = connections.filter((connection) =>
+      isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy),
+    );
+    const grantsByConnection = new Map<
+      string,
+      Array<{
+        status: string;
+        providerTenant: (typeof connectionGrants.$inferSelect)["providerTenant"];
+      }>
+    >();
+    if (scope.brokerIds && managedConnections.length > 0) {
+      const connectionIds = managedConnections.map((connection) => connection.id);
+      const grantRows = await tx
+        .select({
+          companyId: connectionGrants.companyId,
+          connectionId: connectionGrants.connectionId,
           status: connectionGrants.status,
           providerTenant: connectionGrants.providerTenant,
-        }).from(connectionGrants)
-          .where(and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)));
+        })
+        .from(connectionGrants)
+        .where(
+          scope.companyId
+            ? and(
+                eq(connectionGrants.companyId, scope.companyId),
+                inArray(connectionGrants.connectionId, connectionIds),
+              )
+            : inArray(connectionGrants.connectionId, connectionIds),
+        );
+      for (const row of grantRows) {
+        const key = `${row.companyId}:${row.connectionId}`;
+        let list = grantsByConnection.get(key);
+        if (!list) {
+          list = [];
+          grantsByConnection.set(key, list);
+        }
+        list.push({ status: row.status, providerTenant: row.providerTenant });
+      }
+    }
+    for (const connection of managedConnections) {
+      if (scope.brokerIds) {
+        const grants = grantsByConnection.get(`${connection.companyId}:${connection.id}`) ?? [];
         const grantBrokerId = (grant: { providerTenant?: { oauth?: { brokerId?: unknown } | null } | null }) => {
           const raw = grant.providerTenant?.oauth?.brokerId;
           return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
@@ -658,15 +696,26 @@ export async function revokeGoogleAccessForRemovedInstance(
     }
     return all;
   });
+  let failedSecretDeletions = 0;
   for (const { companyId, secretId, version } of queued) {
     try {
       await removeSecret(secretId, version);
     } catch (error) {
+      failedSecretDeletions += 1;
       logger.warn(
         { companyId, errorName: error instanceof Error ? error.name : typeof error },
         "Could not delete a Google refresh token after Paperclip Cloud removed this instance",
       );
     }
   }
-  return queued.length;
+  return { queued: queued.length, failedSecretDeletions };
+}
+
+export async function revokeGoogleAccessForRemovedInstance(
+  db: Db,
+  removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>,
+  scope: RemovedInstanceRevocationScope = {},
+) {
+  const result = await revokeGoogleAccessForRemovedInstanceDetailed(db, removeSecret, scope);
+  return result.queued;
 }

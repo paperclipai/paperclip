@@ -39,7 +39,7 @@ import type {
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { secretService } from "./secrets.js";
-import { revokeGoogleAccessForRemovedInstance } from "./tool-access/connections/google-pending-revocation.js";
+import { revokeGoogleAccessForRemovedInstanceDetailed } from "./tool-access/connections/google-pending-revocation.js";
 
 const DEFAULT_BROKER_RPC_TIMEOUT_MS = 15_000;
 const STATUS_RPC_TIMEOUT_MS = 10_000;
@@ -109,9 +109,9 @@ interface AuthorizedBrokerPlugin {
 const inFlightConfirmedRemovals = new WeakMap<Db, Map<string, Promise<void>>>();
 const completedConfirmedRemovals = new WeakMap<Db, Set<string>>();
 
-function confirmedRemovalScopeKey(pluginKey: string, managed: boolean, companyId?: string): string {
+function confirmedRemovalScopeKey(pluginKey: string, companyId?: string): string {
   const brokerId = pluginOAuthBrokerId(pluginKey);
-  return managed ? brokerId : `${brokerId}:${companyId ?? ""}`;
+  return `${brokerId}:${companyId ?? "*"}`;
 }
 
 async function handleBrokerStatusObservation(
@@ -124,7 +124,7 @@ async function handleBrokerStatusObservation(
   },
 ): Promise<void> {
   const { pluginKey, companyId, managed, status } = input;
-  const scopeKey = confirmedRemovalScopeKey(pluginKey, managed, companyId);
+  const scopeKey = confirmedRemovalScopeKey(pluginKey, companyId);
 
   if (status.status === "active") {
     completedConfirmedRemovals.get(db)?.delete(scopeKey);
@@ -149,9 +149,12 @@ async function handleBrokerStatusObservation(
   }
 
   const brokerId = pluginOAuthBrokerId(pluginKey);
-  const scope = managed
-    ? { brokerIds: [brokerId, LEGACY_OAUTH_BROKER_ID] as const }
-    : { companyId: companyId!, brokerIds: [brokerId] as const };
+  const scope = {
+    ...(companyId ? { companyId } : {}),
+    brokerIds: managed
+      ? ([brokerId, LEGACY_OAUTH_BROKER_ID] as const)
+      : ([brokerId] as const),
+  };
 
   let dbInFlight = inFlightConfirmedRemovals.get(db);
   if (!dbInFlight) {
@@ -160,11 +163,22 @@ async function handleBrokerStatusObservation(
   }
   const work = (async () => {
     try {
-      await revokeGoogleAccessForRemovedInstance(
+      const result = await revokeGoogleAccessForRemovedInstanceDetailed(
         db,
         (secretId, expectedVersion) => secretService(db).remove(secretId, { expectedVersion }),
         scope,
       );
+      if (result.failedSecretDeletions > 0) {
+        logger.warn(
+          {
+            pluginKey,
+            ...(companyId ? { companyId } : {}),
+            failedSecretDeletions: result.failedSecretDeletions,
+          },
+          "Some Google refresh token secrets could not be deleted after OAuth broker plugin confirmed removal; will retry",
+        );
+        return;
+      }
       let completed = completedConfirmedRemovals.get(db);
       if (!completed) {
         completed = new Set();
@@ -175,7 +189,7 @@ async function handleBrokerStatusObservation(
       logger.warn(
         {
           pluginKey,
-          ...(managed ? {} : { companyId }),
+          ...(companyId ? { companyId } : {}),
           errorName: error instanceof Error ? error.name : typeof error,
         },
         "Could not queue ending Google access after OAuth broker plugin confirmed instance removal",

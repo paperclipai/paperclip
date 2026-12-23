@@ -488,6 +488,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       } });
         await server.settled(); expect(requests).toEqual([]);
         const company = await server.api<{ id: string }>("POST", "/companies", { name: "GitHub event ingress" });
+        await server.enableQualificationConnector(company.id);
         const [application] = await fixture.insert(toolApplications).values({ companyId: company.id, applicationKey: randomUUID(), name: "GitHub", type: "mcp_http", status: "active" }).returning();
         const [connection] = await fixture.insert(toolConnections).values({ companyId: company.id, applicationId: application!.id,
           uid: randomUUID(), name: "GitHub", status: "active", enabled: false, transport: "mcp_remote", authKind: "oauth", credentialPolicy: "per_user",

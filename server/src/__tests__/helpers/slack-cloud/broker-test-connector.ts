@@ -176,24 +176,118 @@ export function createSlackCloudTestBrokerConnector(config?: CloudStackAuthConfi
   return connector;
 }
 
-export function installSlackCloudTestBrokerConnector(getConfig: () => CloudStackAuthConfig | null = () => cloudStackAuthConfigFromEnv()) {
-  const pluginRef = { pluginId: "test-slack-cloud-broker-plugin", pluginKey: "test.slack-cloud-broker", managed: true } as never;
+export function readSlackCloudTestBrokerConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): CloudStackAuthConfig | null {
+  if (
+    env.PAPERCLIP_CLOUD_CONNECTOR_BASE_URL !== undefined
+    && env.PAPERCLIP_CLOUD_CONNECTOR_BASE_URL.trim() === ""
+  ) {
+    return null;
+  }
+  try {
+    return cloudStackAuthConfigFromEnv(env);
+  } catch {
+    return null;
+  }
+}
+
+export function installSlackCloudTestBrokerConnector(
+  getConfig: () => CloudStackAuthConfig | null = () => readSlackCloudTestBrokerConfig(),
+) {
+  const safeGetConfig = (): CloudStackAuthConfig | null => {
+    try {
+      return getConfig();
+    } catch {
+      return null;
+    }
+  };
+  const processTokensByConfigKey = new Map<string, symbol>();
+  const tokenForConfig = (config: CloudStackAuthConfig): symbol => {
+    const key = [
+      config.baseUrl,
+      config.instanceId,
+      config.environment,
+      config.signPrivateKey,
+      config.sealPrivateKey,
+    ].join("\0");
+    let token = processTokensByConfigKey.get(key);
+    if (!token) {
+      token = Symbol(`test-slack-cloud-broker:${config.instanceId}`);
+      processTokensByConfigKey.set(key, token);
+    }
+    return token;
+  };
+  const currentPluginRef = (): webhookBrokerPlugin.AuthorizedWebhookBrokerPlugin | null => {
+    const config = safeGetConfig();
+    if (!config) return null;
+    const processToken = tokenForConfig(config);
+    const workerManager = {
+      isRunning: (id: string) => id === "test-slack-cloud-broker-plugin" && Boolean(safeGetConfig()),
+      getWorker: (id: string) =>
+        id === "test-slack-cloud-broker-plugin"
+          ? {
+              processToken,
+              supportedMethods: [
+                "setWebhookBinding",
+                "leaseBrokerEvents",
+                "acknowledgeBrokerEvents",
+                "runChannelBrokerOperation",
+              ],
+            }
+          : undefined,
+    };
+    return {
+      pluginId: "test-slack-cloud-broker-plugin",
+      pluginKey: "test.slack-cloud-broker",
+      managed: true,
+      processToken,
+      workerManager,
+      manifest: {
+        id: "test.slack-cloud-broker",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Test Slack Cloud Broker",
+        description: "Test broker",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["webhooks.broker.provide"],
+        webhookBroker: {
+          channels: ["slack-events", "slack-forms", "github-app", "photon-receiver"],
+        },
+        entrypoints: { worker: "dist/worker.js" },
+      },
+    } as unknown as webhookBrokerPlugin.AuthorizedWebhookBrokerPlugin;
+  };
   const resolve = async () => {
-    const config = getConfig();
+    const config = safeGetConfig();
     return config ? createSlackCloudTestBrokerConnector(config) : null;
   };
   vi.spyOn(webhookBrokerPlugin, "hasRegisteredWebhookBrokerManager").mockReturnValue(true);
+  vi.spyOn(webhookBrokerPlugin, "workerSupportsMethod").mockReturnValue(true);
+  vi.spyOn(webhookBrokerPlugin, "listManagedWebhookBrokerPlugins").mockImplementation(async () => {
+    const plugin = currentPluginRef();
+    return plugin ? [plugin] : [];
+  });
+  vi.spyOn(webhookBrokerPlugin, "listCompanyScopedWebhookBrokerPlugins").mockImplementation(async () => []);
+  vi.spyOn(webhookBrokerPlugin, "createWebhookBrokerConnectorFromPlugin").mockImplementation(() => {
+    const config = safeGetConfig();
+    if (!config) {
+      throw new PaperclipCloudConnectorError("Test broker unavailable", "CONNECTOR_UNAVAILABLE", 503);
+    }
+    return createSlackCloudTestBrokerConnector(config);
+  });
   vi.spyOn(webhookBrokerPlugin, "resolveAuthorizedWebhookBrokerPlugin").mockImplementation(async () =>
-    getConfig() ? pluginRef : null,
+    currentPluginRef(),
   );
   vi.spyOn(webhookBrokerPlugin, "resolveAuthorizedWebhookBrokersForCompanies").mockImplementation(async (_db, companyIds) => {
-    const config = getConfig();
-    return new Map(config ? companyIds.map((id) => [id, pluginRef]) : []);
+    const plugin = currentPluginRef();
+    return new Map(plugin ? companyIds.map((id) => [id, plugin]) : []);
   });
   vi.spyOn(webhookBrokerPlugin, "resolveCompanyWebhookBrokerConnector").mockImplementation(resolve);
   vi.spyOn(webhookBrokerPlugin, "resolveInstanceWebhookBrokerConnector").mockImplementation(resolve);
   vi.spyOn(webhookBrokerPlugin, "probeWebhookBrokerPluginIdentityStatus").mockImplementation(async () => {
-    const config = getConfig();
+    const config = safeGetConfig();
     if (!config) return { identity: null, transientFailure: false };
     try {
       const connector = createSlackCloudTestBrokerConnector(config);

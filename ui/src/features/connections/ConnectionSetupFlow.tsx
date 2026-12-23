@@ -3046,6 +3046,7 @@ function StandardConnectionSetupFlow({
             onOpenChange={setConnectorFallbackOpen}
             onSelectMethod={changeConnectionMethod}
           />
+          {connectionDefaults}
           <div className="mt-6 flex items-center justify-between gap-3">
             <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
             <Button

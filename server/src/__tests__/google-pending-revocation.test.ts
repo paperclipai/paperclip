@@ -45,7 +45,8 @@ import {
   queueGoogleRevocationFromSecret,
   revokeGoogleAccessForRemovedInstance,
 } from "../services/tool-access/connections/google-pending-revocation.js";
-import { secretService } from "../services/secrets.js";
+import * as secretsModule from "../services/secrets.js";
+const { secretService } = secretsModule;
 import { deleteCompany } from "../services/company-deletion.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
 import { accessService } from "../services/access.js";
@@ -871,12 +872,64 @@ describeEmbeddedPostgres("retrying an unconfirmed Google access removal", () => 
     expect(deletionEventsAfter).toHaveLength(1);
   });
 
-  it("cleans up both plugin-pinned and legacy-pinned Google connections across companies when a managed OAuth broker plugin confirms instance removal", async () => {
+  it("scopes managed OAuth broker confirmed removal to the observed company while covering plugin-pinned and legacy-pinned grants", async () => {
     const fixturePlugin = await connectManagedGmail();
-    const fixtureLegacy = await connectManagedGmail();
-    const fixtureOther = await connectManagedGmail();
+    const fixtureOtherCompany = await connectManagedGmail();
+    const fixtureOtherBroker = await connectManagedGmail();
     const catalogKey = "cloud-connectors";
     const managedPluginKey = `paperclip-cloud.plugin-cloud-connectors-${randomUUID().slice(0, 8)}`;
+
+    // Add a legacy-pinned Gmail connection inside Company A alongside the plugin-pinned one.
+    const secrets = secretService(db);
+    const [legacyApp] = await db.insert(toolApplications).values({
+      companyId: fixturePlugin.company.id,
+      name: "Gmail Legacy",
+      type: "mcp_http",
+      metadata: { sourceTemplateKey: "gmail" },
+    }).returning();
+    const legacyConnId = randomUUID();
+    const legacyRefreshDef = await db.insert(userSecretDefinitions).values({
+      companyId: fixturePlugin.company.id,
+      key: `tool_oauth.${legacyConnId}.refresh`,
+      name: "Legacy refresh",
+      provider: "local_encrypted",
+    }).returning().then((r) => r[0]!);
+    const legacyRefreshSecret = await secrets.createCurrentUserSecretValue(fixturePlugin.company.id, fixturePlugin.userId, {
+      definitionId: legacyRefreshDef.id,
+      value: `legacy-refresh-${randomUUID()}`,
+    });
+    const legacyConfig = {
+      sourceTemplateKey: "gmail",
+      oauth: { strategy: "paperclip_cloud_connector", connectorProfile: "gmail.draft" },
+    };
+    const [legacyConn] = await db.insert(toolConnections).values({
+      id: legacyConnId,
+      companyId: fixturePlugin.company.id,
+      applicationId: legacyApp!.id,
+      name: "Gmail Legacy",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      authKind: "oauth",
+      status: "active",
+      enabled: true,
+      config: legacyConfig,
+      transportConfig: legacyConfig,
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: fixturePlugin.company.id,
+      connectionId: legacyConn!.id,
+      kind: "user",
+      subjectUserId: fixturePlugin.userId,
+      status: "active",
+      isDefault: false,
+      credentialSecretRefs: [
+        { secretId: legacyRefreshSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh" },
+      ] as never,
+      providerTenant: {
+        externalId: fixturePlugin.userId,
+        oauth: { strategy: "paperclip_cloud_connector" },
+      },
+    });
 
     await db.update(connectionGrants).set({
       providerTenant: {
@@ -887,10 +940,10 @@ describeEmbeddedPostgres("retrying an unconfirmed Google access removal", () => 
 
     await db.update(connectionGrants).set({
       providerTenant: {
-        externalId: fixtureOther.userId,
+        externalId: fixtureOtherBroker.userId,
         oauth: { strategy: "paperclip_cloud_connector", brokerId: pluginOAuthBrokerId("third-party.separate-broker") },
       },
-    }).where(eq(connectionGrants.id, fixtureOther.grant.id));
+    }).where(eq(connectionGrants.id, fixtureOtherBroker.grant.id));
 
     const [pluginRow] = await db.insert(plugins).values({
       pluginKey: managedPluginKey,
@@ -948,34 +1001,138 @@ describeEmbeddedPostgres("retrying an unconfirmed Google access removal", () => 
         })),
       } as unknown as PluginWorkerManager;
 
+      const managedEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
+        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "2026.720.0",
+          features: {},
+          plugins: {
+            autoInstall: [catalogKey],
+            enabledCompanies: { [catalogKey]: [fixturePlugin.company.id, fixtureOtherCompany.company.id] },
+          },
+        }),
+      };
+
+      // Confirming removal while probing Company A cleans up BOTH plugin-pinned and legacy-pinned
+      // connections in Company A, without crossing into Company B or unrelated third-party brokers.
       await resolveOAuthBrokerAvailability(db, {
         companyId: fixturePlugin.company.id,
         pluginWorkerManager: workerManager,
-        env: {
-          [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
-          PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
-            v: 1,
-            mode: "cloud",
-            catalogVersion: "2026.720.0",
-            features: {},
-            plugins: {
-              autoInstall: [catalogKey],
-              enabledCompanies: { [catalogKey]: [fixturePlugin.company.id, fixtureLegacy.company.id] },
-            },
-          }),
-        },
+        env: managedEnv,
       });
 
-      const pending = await db.select().from(googlePendingRevocations);
-      expect(pending.map((row) => row.companyId).sort()).toEqual(
-        [fixturePlugin.company.id, fixtureLegacy.company.id].sort(),
-      );
-      expect(pending.every((row) => row.reason === "instance_removed")).toBe(true);
+      const pendingAfterA = await db.select().from(googlePendingRevocations);
+      expect(pendingAfterA).toHaveLength(2);
+      expect(pendingAfterA.every((row) => row.companyId === fixturePlugin.company.id && row.reason === "instance_removed")).toBe(true);
       expect(await liveSecretCount(fixturePlugin.company.id)).toBe(1);
-      expect(await liveSecretCount(fixtureLegacy.company.id)).toBe(1);
-      expect(await liveSecretCount(fixtureOther.company.id)).toBe(2);
+      expect(await liveSecretCount(fixtureOtherCompany.company.id)).toBe(2);
+      expect(await liveSecretCount(fixtureOtherBroker.company.id)).toBe(2);
+
+      // Probing Company B subsequently cleans up Company B while still leaving the third-party broker untouched.
+      await resolveOAuthBrokerAvailability(db, {
+        companyId: fixtureOtherCompany.company.id,
+        pluginWorkerManager: workerManager,
+        env: managedEnv,
+      });
+
+      const pendingAfterB = await db.select().from(googlePendingRevocations);
+      expect(pendingAfterB).toHaveLength(3);
+      expect(pendingAfterB.some((row) => row.companyId === fixtureOtherCompany.company.id)).toBe(true);
+      expect(await liveSecretCount(fixtureOtherCompany.company.id)).toBe(1);
+      expect(await liveSecretCount(fixtureOtherBroker.company.id)).toBe(2);
     } finally {
       await rm(catalogRoot, { recursive: true, force: true });
     }
+  });
+
+  it("retries local refresh-token deletion on subsequent confirmed-removal probes when a transient vault failure occurs", async () => {
+    const fixture = await connectManagedGmail();
+    const pluginKey = `third-party.retry-secret-${randomUUID().slice(0, 8)}`;
+
+    await db.update(connectionGrants).set({
+      providerTenant: {
+        externalId: fixture.userId,
+        oauth: { strategy: "paperclip_cloud_connector", brokerId: pluginOAuthBrokerId(pluginKey) },
+      },
+    }).where(eq(connectionGrants.id, fixture.grant.id));
+
+    const [pluginRow] = await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Retry broker",
+        description: "Test broker",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["oauth.broker.provide"],
+        entrypoints: { worker: "dist/worker.js" },
+      },
+    }).returning();
+
+    await db.insert(pluginConfig).values({
+      pluginId: pluginRow!.id,
+      companyId: fixture.company.id,
+      configJson: {},
+    });
+
+    const workerManager = {
+      isRunning: (id: string) => id === pluginRow!.id,
+      getWorker: (id: string) => (id === pluginRow!.id ? { supportedMethods: ["getOAuthBrokerStatus"] } : undefined),
+      call: vi.fn(async () => ({
+        configured: true,
+        status: "removed",
+        confirmed: true,
+        transientFailure: false,
+        brokerBaseUrl: "https://broker.example",
+        capabilities: [],
+        instanceIdentity: { instanceId: "inst-retry-secret", environment: "production" },
+      })),
+    } as unknown as PluginWorkerManager;
+
+    const realSecrets = secretService(db);
+    let failFirstRemove = true;
+    const removeSpy = vi.fn(async (secretId: string, opts?: { expectedVersion?: number }) => {
+      if (failFirstRemove) {
+        failFirstRemove = false;
+        throw new Error("transient vault deletion error");
+      }
+      return realSecrets.remove(secretId, opts);
+    });
+    vi.spyOn(secretsModule, "secretService").mockImplementation((targetDb) => {
+      const svc = realSecrets;
+      if (targetDb !== db) return svc;
+      return { ...svc, remove: removeSpy } as unknown as ReturnType<typeof secretService>;
+    });
+
+    // First probe queues pending revocation, fails local secret deletion, and must NOT latch completion.
+    await resolveOAuthBrokerAvailability(db, {
+      companyId: fixture.company.id,
+      pluginWorkerManager: workerManager,
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+    expect(await db.select().from(googlePendingRevocations)).toHaveLength(1);
+    expect(await liveSecretCount(fixture.company.id)).toBe(2);
+
+    // Second probe retries local secret deletion and succeeds, latching completion afterward.
+    await resolveOAuthBrokerAvailability(db, {
+      companyId: fixture.company.id,
+      pluginWorkerManager: workerManager,
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(2);
+    expect(await liveSecretCount(fixture.company.id)).toBe(1);
+
+    // Third probe is now a no-op because completion latched cleanly once deletion succeeded.
+    await resolveOAuthBrokerAvailability(db, {
+      companyId: fixture.company.id,
+      pluginWorkerManager: workerManager,
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(2);
   });
 });

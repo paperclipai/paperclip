@@ -95,6 +95,10 @@ try {
         const { prepareGitHubConfiguration, settleGitHubConfiguration } = await import("./github-configuration-producer.js");
         const input = message.github;
         if (!input) throw new Error("Missing GitHub fixture identity");
+        const bundledPluginsStartup = (app.locals as { bundledPluginsStartup?: Promise<void> }).bundledPluginsStartup;
+        if (message.command === "settleGitHub" && bundledPluginsStartup) {
+          await bundledPluginsStartup;
+        }
         const result = message.command === "prepareGitHub"
           ? await prepareGitHubConfiguration(app.locals.paperclipDb, input.companyId!)
           : await settleGitHubConfiguration(app.locals.paperclipDb, { connectionId: input.connectionId!, grantId: input.grantId! });
