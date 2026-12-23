@@ -104,6 +104,7 @@ describe("InstanceExperimentalSettings", () => {
     expect(container.querySelectorAll("h1")).toHaveLength(1);
     expect(container.querySelector("#experimental-enableStreamlinedUi")).toBeNull();
     expect(container.querySelector("#experimental-enableEnvironments")).toBeNull();
+    expect(container.querySelector("#experimental-enableCloudTrialInference")).toBeNull();
     expect(Array.from(container.querySelectorAll("h2"), (heading) => heading.textContent))
       .not.toContain("Experimental features");
   });
