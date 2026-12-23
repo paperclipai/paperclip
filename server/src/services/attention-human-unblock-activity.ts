@@ -1,4 +1,4 @@
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, ne, sql } from "drizzle-orm";
 import { activityLog, type Db } from "@paperclipai/db";
 import type { BlockedAttentionIssue } from "./attention-source-lanes.js";
 import { canonicalIssueActivityLogFilter } from "./issue-participation-candidates.js";
@@ -44,6 +44,7 @@ export async function loadHumanUnblockActivityAt(
         canonicalIssueActivityLogFilter(companyId),
         sql`${activityLog.entityId} = any(${sql.param(batch.map((ask) => ask.issueId))}::text[])`,
         eq(activityLog.actorType, "user"),
+        ne(activityLog.action, "issue.tree_control_previewed"),
         gte(activityLog.createdAt, episodeStart),
       ))
       .groupBy(activityLog.entityId, activityLog.actorId);

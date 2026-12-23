@@ -296,6 +296,28 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${issueId}:${transitionAt.toISOString()}`)).toBe(false);
   });
 
+  it("ignores a tree-control preview as the activity time of a board-owned unblock card", async () => {
+    const { companyId } = await seedCompany("ATP");
+    const transitionAt = new Date("2026-12-01T12:00:00.000Z");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATP-1",
+      title: "Needs board action",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    await db.insert(activityLog).values([
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.comment_added", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-05T09:00:00.000Z") },
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.tree_control_previewed", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-15T10:00:00.000Z") },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const item = feed.items.find((row) => row.dedupKey === `blocked-owner:${issueId}:${transitionAt.toISOString()}`);
+
+    expect(item).toMatchObject({ activityAt: "2026-12-05T09:00:00.000Z" });
+  });
+
   it("uses the latest human action on a board-owned unblock card as its activity time", async () => {
     const { companyId } = await seedCompany("ATH");
     const transitionAt = new Date("2026-12-01T12:00:00.000Z");
