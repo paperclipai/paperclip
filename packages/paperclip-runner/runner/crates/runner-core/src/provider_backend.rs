@@ -421,6 +421,17 @@ fn semantic_input_event(
     })
 }
 
+fn expired_tool_calls_diagnostic_payload(expired: &[ToolResult]) -> Value {
+    json!({
+        "code": EXPIRED_RESULT_CODE,
+        "severity": "warning",
+        "calls": expired.iter().map(|call| json!({
+            "callId": call.call_id,
+            "operationId": call.operation_id,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn semantic_result_event(
     identity: &ProviderEventIdentity,
     result: &ToolResult,
@@ -4300,63 +4311,35 @@ impl CodexCommandExecutor {
             ));
         }
         self.restore_provider_if_needed()?;
-        if reasoning_mode.is_some()
-            && self
-                .state
-                .as_ref()
-                .is_none_or(|state| state.config.provider != "opencode")
-        {
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| DurableRunnerError::invalid("Codex provider is not prepared"))?;
+        if reasoning_mode.is_some() && state.config.provider != "opencode" {
             return Err(DurableRunnerError::invalid(
                 "turn.reasoningMode requires OpenCode",
             ));
         }
-        if self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.lifecycle == "closed")
-        {
+        if state.lifecycle == "closed" {
             return Err(DurableRunnerError::invalid(
                 "Codex provider session is closed",
             ));
         }
-        if self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.active_provider_turn_id.is_some())
-        {
+        if state.active_provider_turn_id.is_some() {
             return Err(DurableRunnerError::invalid(
                 "Codex already has an active provider turn",
             ));
         }
-        if self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.ambiguous_turn_start_pending)
-        {
+        if state.ambiguous_turn_start_pending {
             return Err(DurableRunnerError::invalid(
                 "Codex has an unresolved ambiguous provider turn start",
             ));
         }
-        if self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.queued_events.len() >= MAX_REGULAR_QUEUED_PROVIDER_EVENTS)
-        {
+        if state.queued_events.len() >= MAX_REGULAR_QUEUED_PROVIDER_EVENTS {
             return Err(DurableRunnerError::invalid(
                 "cannot start a new Codex turn until terminal events are acknowledged",
             ));
         }
-        self.state
-            .as_mut()
-            .expect("Codex state remains available before turn receipt preparation")
-            .tool_bridge
-            .prepare_turn()
-            .map_err(|error| {
-                DurableRunnerError::invalid(format!(
-                    "Codex semantic tool receipts could not prepare the next turn: {error}"
-                ))
-            })?;
-        self.rollover_provider_identity_epochs_if_needed()?;
         let text = if compact {
             ""
         } else {
@@ -4365,32 +4348,67 @@ impl CodexCommandExecutor {
                 .and_then(Value::as_str)
                 .ok_or_else(|| DurableRunnerError::invalid("turn.start payload.text is required"))?
         };
-        if compact
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.config.provider != "codex")
-        {
+        if compact && state.config.provider != "codex" {
             return Err(DurableRunnerError::invalid(
                 "on-demand context compaction requires Codex",
             ));
         }
-        let cwd = self
-            .state
-            .as_ref()
-            .ok_or_else(|| DurableRunnerError::invalid("Codex provider is not prepared"))?
-            .config
-            .cwd
-            .clone();
-        if !skills.is_empty()
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.config.provider != "codex")
-        {
+        let cwd = state.config.cwd.clone();
+        if !skills.is_empty() && state.config.provider != "codex" {
             return Err(DurableRunnerError::invalid("explicit skills require Codex"));
         }
+        let provider_has_live_work = self
+            .provider
+            .as_ref()
+            .is_some_and(|provider| !provider.run_attachment_live_work().is_empty());
+        let mut rollback_tool_bridge = (!provider_has_live_work
+            && state.tool_bridge.turn_closed()
+            && state.tool_bridge.pending_calls().next().is_some())
+        .then(|| state.tool_bridge.clone());
+        let expired_tool_calls = {
+            let state = self
+                .state
+                .as_mut()
+                .expect("Codex state remains available before turn receipt preparation");
+            let expired = if !provider_has_live_work {
+                state
+                    .tool_bridge
+                    .expire_closed_turn_calls()
+                    .map_err(|error| {
+                        DurableRunnerError::invalid(format!(
+                            "Codex semantic tool receipts could not settle closed-turn calls: {error}"
+                        ))
+                    })?
+            } else {
+                Vec::new()
+            };
+            if let Err(error) = state.tool_bridge.prepare_turn() {
+                if let Some(previous_bridge) = rollback_tool_bridge.take() {
+                    state.tool_bridge = previous_bridge;
+                }
+                return Err(DurableRunnerError::invalid(format!(
+                    "Codex semantic tool receipts could not prepare the next turn: {error}"
+                )));
+            }
+            expired
+        };
+        if let Err(error) = self.rollover_provider_identity_epochs_if_needed() {
+            if let Some(previous_bridge) = rollback_tool_bridge.take() {
+                if let Some(state) = self
+                    .state
+                    .as_mut()
+                    .filter(|state| state.lifecycle != "closed")
+                {
+                    state.tool_bridge = previous_bridge;
+                }
+            }
+            return Err(error);
+        }
+        // Rollover persists state when it rotates epochs; after that point,
+        // disk already reflects the prepared tool bridge.
+        rollback_tool_bridge = None;
         self.ensure_provider()?;
+        let _ = rollback_tool_bridge;
         {
             let state = self
                 .state
@@ -4460,6 +4478,13 @@ impl CodexCommandExecutor {
                 state.clear_terminal_tool_rejection();
                 state.last_agent_message = None;
             }
+            if !expired_tool_calls.is_empty() {
+                state.push_terminal_event(NormalizedProviderEvent {
+                    event_type: "harness.diagnostic".to_owned(),
+                    priority: EventPriority::P0,
+                    payload: expired_tool_calls_diagnostic_payload(&expired_tool_calls),
+                })?;
+            }
             self.save_state()?;
             return Err(DurableRunnerError::invalid(format!(
                 "Codex turn/start failed: {error}"
@@ -4502,13 +4527,22 @@ impl CodexCommandExecutor {
         state.lifecycle = "turn_active".to_owned();
         let provider_label = state.config.provider.clone();
         self.save_state()?;
+        let mut events = Vec::new();
+        if !expired_tool_calls.is_empty() {
+            events.push((
+                "harness.diagnostic".to_owned(),
+                EventPriority::P0,
+                expired_tool_calls_diagnostic_payload(&expired_tool_calls),
+            ));
+        }
+        events.push((
+            "turn.accepted".to_owned(),
+            EventPriority::P0,
+            json!({"provider": provider_label, "providerSessionId": thread_id, "providerTurnId": provider_turn_id}),
+        ));
         Ok(CommandExecution {
             result: json!({"status": "accepted", "providerTurnId": provider_turn_id}),
-            events: vec![(
-                "turn.accepted".to_owned(),
-                EventPriority::P0,
-                json!({"provider": provider_label, "providerSessionId": thread_id, "providerTurnId": provider_turn_id}),
-            )],
+            events,
         })
     }
 
@@ -6445,12 +6479,7 @@ impl CommandExecutor for CodexCommandExecutor {
                         execution.events.push((
                             "harness.diagnostic".to_owned(),
                             EventPriority::P0,
-                            json!({
-                                "code": EXPIRED_RESULT_CODE, "severity": "warning",
-                                "calls": expired.iter().map(|call| json!({
-                                    "callId": call.call_id, "operationId": call.operation_id,
-                                })).collect::<Vec<_>>(),
-                            }),
+                            expired_tool_calls_diagnostic_payload(&expired),
                         ));
                     }
                     let provider = self
@@ -10324,6 +10353,153 @@ done
                 "missing numeric {field}: {timing}"
             );
         }
+        if let Some(mut provider) = executor.provider.take() {
+            let _ = provider.shutdown();
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn start_turn_keeps_blocking_unclosed_pending_tool_calls() {
+        let operation = crate::provider_bridge::AuthorizedTool {
+            operation_id: "get_task_context".to_owned(),
+            version: 1,
+            description: "Read the active task context.".to_owned(),
+            input_schema: json!({"type": "object"}),
+            response_schema: json!({"type": "object"}),
+        };
+        let mut bridge = ProviderToolBridge::default();
+        bridge
+            .prepare(AuthorizedToolSet {
+                schema: TOOL_SET_SCHEMA.to_owned(),
+                schema_version: 1,
+                catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                    .unwrap(),
+                operations: vec![operation],
+            })
+            .unwrap();
+        bridge
+            .begin_call(
+                "unclosed-call".to_owned(),
+                "get_task_context".to_owned(),
+                json!({}),
+            )
+            .unwrap();
+        assert!(!bridge.turn_closed());
+
+        let mut config = opencode_result_state().config;
+        config.provider = "codex".to_owned();
+        config.driver = "codex_app_server".to_owned();
+        let state = CodexProviderState::new(config, None, bridge);
+        let mut executor = CodexCommandExecutor::new(PathBuf::from("unused-test-state"));
+        executor.state = Some(state);
+        executor.restore_checked = true;
+
+        let error = executor
+            .start_turn(&json!({"text": "Must not start while turn_closed is false."}))
+            .expect_err("an active unclosed pending tool call must still block start_turn");
+        assert!(error
+            .to_string()
+            .contains("Codex semantic tool receipts could not prepare the next turn"));
+        assert_eq!(
+            executor
+                .state
+                .as_ref()
+                .unwrap()
+                .tool_bridge
+                .pending_calls()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_turn_expires_closed_turn_calls_and_preserves_accounting() {
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-codex-start-turn-expire-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread-expire"}}}' ;;
+    *'"method":"thread/goal/get"'*) printf '%s\n' '{"id":3,"result":{"goal":null}}' ;;
+    *'"method":"turn/start"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"id":%s,"result":{"turn":{"id":"turn-2","status":"inProgress"}}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let operation = crate::provider_bridge::AuthorizedTool {
+            operation_id: "get_task_context".to_owned(),
+            version: 1,
+            description: "Read the active task context.".to_owned(),
+            input_schema: json!({"type": "object"}),
+            response_schema: json!({"type": "object"}),
+        };
+        let mut bridge = ProviderToolBridge::default();
+        bridge
+            .prepare(AuthorizedToolSet {
+                schema: TOOL_SET_SCHEMA.to_owned(),
+                schema_version: 1,
+                catalog_digest: authorized_tool_catalog_digest(std::slice::from_ref(&operation))
+                    .unwrap(),
+                operations: vec![operation],
+            })
+            .unwrap();
+        bridge
+            .begin_call(
+                "closed-turn-call".to_owned(),
+                "get_task_context".to_owned(),
+                json!({}),
+            )
+            .unwrap();
+        bridge.settle_turn("provider_turn_terminated").unwrap();
+
+        let mut config = opencode_result_state().config;
+        config.provider = "codex".to_owned();
+        config.driver = "codex_app_server".to_owned();
+        config.command = PathBuf::from("/bin/sh");
+        config.args = vec!["-c".to_owned(), script.to_owned()];
+        config.model = None;
+        let state = CodexProviderState::new(config, None, bridge);
+        let mut executor = CodexCommandExecutor::new(&directory);
+        executor.state = Some(state);
+        executor.restore_checked = true;
+
+        let started = executor
+            .start_turn(&json!({"text": "Continue after closed turn."}))
+            .expect("closed-turn pending call expires cleanly before next turn");
+        assert_eq!(started.result["status"], "accepted");
+        let diagnostic = started
+            .events
+            .iter()
+            .find(|(event_type, _, payload)| {
+                event_type == "harness.diagnostic" && payload["code"] == EXPIRED_RESULT_CODE
+            })
+            .map(|(_, _, payload)| payload.clone())
+            .expect("diagnostic emitted");
+        assert_eq!(
+            diagnostic["calls"],
+            json!([{"callId": "closed-turn-call", "operationId": "get_task_context"}])
+        );
+        let bridge = &mut executor.state.as_mut().unwrap().tool_bridge;
+        assert_eq!(bridge.pending_calls().count(), 0);
+        assert!(!bridge.turn_closed());
+        assert_eq!(bridge.retained_result_bytes_for_test(), 0);
+        assert!(bridge.has_completed_call("closed-turn-call"));
+        assert!(bridge
+            .begin_call(
+                "closed-turn-call".to_owned(),
+                "get_task_context".to_owned(),
+                json!({}),
+            )
+            .is_err());
+
         if let Some(mut provider) = executor.provider.take() {
             let _ = provider.shutdown();
         }
