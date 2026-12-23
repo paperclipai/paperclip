@@ -1565,20 +1565,15 @@ function runnerSuspensionProofRefutation(state: Record<string, unknown>, expecte
 
 type RemoteRunnerCloseOptions = Pick<
   CapabilityRunnerdCodexTransportOptions,
-  "adoptExistingRunner" | "prepareLaunch" | "runnerFilesystemRoot" | "runnerProcessLauncher"
+  "externallySandboxed" | "runnerFilesystemRoot"
 >;
 
 function hasRemoteRunnerCloseOptions(options: RemoteRunnerCloseOptions): boolean {
-  return (
-    options.adoptExistingRunner !== undefined ||
-    options.prepareLaunch !== undefined ||
-    options.runnerFilesystemRoot !== undefined ||
-    options.runnerProcessLauncher !== undefined
-  );
+  return options.runnerFilesystemRoot !== undefined || options.externallySandboxed === true;
 }
 
 function runnerCloseGraceMs(
-  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs" | "readRunnerState"> &
+  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs"> &
     RemoteRunnerCloseOptions,
 ): number {
   // Native Pi retirement allows thirty seconds for snapshot cleanup and five
@@ -6544,6 +6539,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       preStartupConnectedFailure,
       drainCapMs,
     } = this.#resolveCloseBudget(closeStartedAt, initialBudget);
+    const semanticWaitDeadline = hasRemoteRunnerCloseOptions(this.options)
+      ? Math.max(closeStartedAt, preparationDeadline - drainCapMs)
+      : preparationDeadline;
     onCloseDeadline?.(closeDeadline);
     this.#turnStartAdmission?.resolve(false);
     const adoptedRunner = this.options.adoptExistingRunner;
@@ -6629,12 +6627,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           cleanupProviderStopConfirmed = await stopProvider();
         }
         // Let an already-admitted tool result reach its original provider
-        // before turn.stop can retire that tool-call identity. This shares the
-        // close preparation deadline; a stuck callback never stalls cleanup.
+        // before turn.stop can retire that tool-call identity, while reserving
+        // the remote drain budget and suspension reserve when closing remotely.
         while (
           !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
-          Date.now() < preparationDeadline
+          Date.now() < semanticWaitDeadline
         ) {
           this.#pumpEventsSafely();
           await new Promise((resolveWait) => setTimeout(resolveWait, 5));

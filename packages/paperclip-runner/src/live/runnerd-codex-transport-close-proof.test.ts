@@ -479,6 +479,7 @@ it("gives a pre-startup connected failure with remote options the 30s close grac
       codexCommand: fakeCodex,
       codexArgs: fakeCodexArgs(stateDirectory),
       stateDirectory,
+      externallySandboxed: true,
       runnerProcessLauncher: (spec) => {
         const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
         return {
@@ -629,6 +630,7 @@ it("keeps the 30s remote close grace when close starts while startup is in fligh
       codexCommand: fakeCodex,
       codexArgs: fakeCodexArgs(stateDirectory),
       stateDirectory,
+      externallySandboxed: true,
       runnerProcessLauncher: (spec) => {
         const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
         return {
@@ -679,12 +681,12 @@ it("keeps the 30s remote close grace when close starts while startup is in fligh
   }
 }, 40_000);
 
-it("uses a remote close grace default when remote or adopted options are present", () => {
+it("uses a remote close grace default when remote options are present", () => {
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({ provider: "codex" })).toBe(10_000);
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({ provider: "acpx", acpxAgent: "pi" })).toBe(45_000);
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({
     provider: "codex",
-    adoptExistingRunner: { pid: null, processGroupId: null, startedAt: null, isAlive: async () => true },
+    externallySandboxed: true,
   })).toBe(30_000);
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({
     provider: "codex",
@@ -692,11 +694,11 @@ it("uses a remote close grace default when remote or adopted options are present
   })).toBe(30_000);
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({
     provider: "codex",
-    readRunnerState: async () => ({}),
+    externallySandboxed: false,
   })).toBe(10_000);
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({
     provider: "codex",
-    readRunnerState: async () => ({}),
+    externallySandboxed: true,
     closeGraceMs: 6_000,
   })).toBe(6_000);
 });

@@ -724,6 +724,7 @@ it.skipIf(process.platform === "win32")(
         controlPlaneRegistration: registration,
         releaseResume: { ...pair, releasedSource: identity },
         readRunnerState,
+        externallySandboxed: true,
         runnerProcessLauncher: () => { throw new Error("unexpected relaunch during adoption"); },
         prepareLaunch,
         adoptExistingRunner: {
