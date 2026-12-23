@@ -718,7 +718,9 @@ export class PaperclipRunnerToolAuthority {
           description:
             descriptor.operationId === "register_deliverable"
               ? "Prepare one verified workspace file for Paperclip's final task or external-chat response. This records the attachment, work product, and explicit same-run selection; it does not confirm provider delivery."
-              : descriptor.description,
+              : this.binding.museRuntime && descriptor.operationId === "request_human_input"
+                ? `Use this tool for a durable confirmation or review, or to save the human request for a blocker you will report now with paperclip_block. To ask a question and continue this Muse assignment after the answer, send the dedicated request_user_input command. ${descriptor.description}`
+                : descriptor.description,
           inputSchema:
             descriptor.operationId === "register_deliverable"
               ? {

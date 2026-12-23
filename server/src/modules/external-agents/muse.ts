@@ -5,7 +5,9 @@ import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } fr
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { isCanonicalUuid } from "../../database-id-filter.js";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { agents, companies, projects, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations, agentWakeupRequests,
   museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museRunnerOperations as operations,
@@ -99,6 +101,30 @@ const museStopBindingRevisionStatement = preparedStatement((db) =>
     .prepare("muse_stop_binding_revision"),
 );
 
+function committedCompletionProposalReceipt(db: Pick<Db, "select">, prior: typeof mailbox.$inferSelect, agentId: string) {
+  const { requestId } = prior.references;
+  if (!prior.assignmentId || prior.references.assignmentId !== prior.assignmentId ||
+      typeof requestId !== "string" || !isCanonicalUuid(requestId)) return sql<boolean>`false`;
+  const finish = alias(operations, "committed_finish");
+  const proposal = db.select({ id: operations.id }).from(operations)
+    .innerJoin(assignments, and(eq(assignments.id, operations.assignmentId), eq(assignments.companyId, operations.companyId)))
+    .innerJoin(finish, and(eq(finish.assignmentId, assignments.id), eq(finish.companyId, assignments.companyId),
+      eq(finish.status, "settled"), sql`${finish.command}->>'action' = 'finish' and ${finish.outcome}->>'status' = 'completed'
+        and ${finish.command} #> '{input,result}' = ${operations.outcome} #> '{result,completionReport}'`))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, assignments.runId), eq(heartbeatRuns.companyId, assignments.companyId),
+      eq(heartbeatRuns.agentId, assignments.agentId), eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.finishedAt)))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.phase, "committed")))
+    .where(and(eq(operations.companyId, prior.companyId), eq(operations.assignmentId, prior.assignmentId),
+      eq(operations.sourceEventId, prior.sourceEventId), eq(operations.requestId, requestId), eq(operations.status, "settled"),
+      eq(assignments.agentId, agentId), eq(assignments.bindingId, prior.bindingId), eq(assignments.bindingGeneration, prior.bindingGeneration),
+      eq(assignments.status, "settled"), isNotNull(assignments.acceptedResultAt),
+      sql`${operations.command}->>'action' = 'tool' and ${operations.command}->'input'->>'name' = 'paperclip_finish'`,
+      sql`${operations.outcome}->>'status' = 'completed' and ${operations.outcome}->'isError' = 'false'::jsonb
+        and ${operations.outcome} #>> '{result,completionReport,schema}' = 'paperclip.run_result.v1'`));
+  return sql<boolean>`exists (${proposal})`;
+}
+
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
 type Execution = {binding:{companyId:string;agentId:string;runId:string;issueId?:string};provider:{binding:MuseBindingSnapshot}};
 const iso=(value:Date|null)=>value?.toISOString()??null;
@@ -160,7 +186,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     throw unprocessable("Task collection exceeds its read limit. Use task.search with a narrower query.");
   }
   const { projection: taskProjection, ...assignmentState } = getTableColumns(assignments);
-  async function authorizeAssignment(s:AgentConnectionSubject,id:string,access:"projection"|"operation"|"receipt"="operation") {
+  async function authorizeAssignment(s:AgentConnectionSubject,id:string,access:"projection"|"operation"|"receipt"="operation", prior?: typeof mailbox.$inferSelect) {
     const b=await subjectBinding(s);
     // Read ownership in one snapshot. Omit the task/tool catalog on the two
     // authority checks for each command and on subsequent receipt queries.
@@ -182,7 +208,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       .innerJoin(agents, and(eq(agents.id, assignments.agentId), eq(agents.companyId, assignments.companyId)))
       .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, assignments.runId),
         eq(nativeRunFinalizations.companyId, assignments.companyId)))
-      .where(and(eq(assignments.id,id),eq(assignments.companyId,s.companyId),eq(assignments.agentId,s.agentId),eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation)));
+      .where(and(eq(assignments.id,id),eq(assignments.companyId,s.companyId),eq(assignments.agentId,s.agentId),eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation),
+        prior ? committedCompletionProposalReceipt(db, prior, s.agentId) : undefined));
     if(!current || current.a.status==="fenced" || (access!=="receipt" && (current.a.status==="settled" || current.a.expiresAt<=new Date()))) throw forbidden("Assignment authority expired or was fenced.");
     const { a, run, owner, projection } = current;
     if(a.status==="settled" && access==="receipt") {
@@ -223,6 +250,9 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       // The installed client reads this field. Keep the durable Runner
       // projection intact and add current reply context only on read.
       instructions: [
+        ...(direct ? [] : [
+          "For a question that resumes this assignment, send the dedicated request_user_input command. Keep the turn open until input_available. Run answer, verify the request and turn, apply the answer and save the continuation, then run consume-input. Check the consumed receipt and finish under the same live lease. Reserve request_human_input for a handoff such as a blocker.",
+        ]),
         ...(typeof projection.instructions === "string" ? [projection.instructions] : []),
         ...(direct ? [DIRECT_CHAT_INSTRUCTIONS,
           "For a short answer put the exact reply in the paperclip_finish summary. Finish with the accepted completionReport. Do not send a separate comment or progress message for that answer."] : []),
@@ -233,7 +263,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     };
   }
 
-  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect) {
+  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect, prior?: typeof mailbox.$inferSelect) {
     const ref = item.references;
     if (item.kind !== "assignment" || !item.assignmentId || item.companyId !== s.companyId ||
         item.bindingId !== s.bindingId || item.bindingGeneration !== s.generation ||
@@ -241,7 +271,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     // The mailbox also serves stop-only readers. Recheck full assignment authority
     // after releasing the cursor lock, exactly as a standalone read would.
     try {
-      const current = await authorizeAssignment(s, item.assignmentId, "projection");
+      const current = await authorizeAssignment(s, item.assignmentId, "projection", prior);
       const { a } = current;
       if (a.status !== "offered" || a.claimedAt || a.nativeAcceptedAt || a.acceptBy <= new Date() ||
           a.runId !== ref.runId || a.revision !== ref.revision) return;
@@ -637,10 +667,13 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const item = page.items.findLast(row => row.kind === "assignment");
         if (!item) return page;
         recordMuseHandoff("mailbox", item.references.runId, item.createdAt, item.signalAttempt);
-        if (!q.includeOffer || page.items.length !== 1) return page;
-        const offer = await pickupOffer(s, item);
+        if (!q.includeOffer || page.items.length > 2 || page.nextCursor !== item.id) return page;
+        const prior = page.items.length === 2 ? page.items[0] : undefined;
+        if (prior && (prior.kind !== "operation_result" || prior.companyId !== s.companyId ||
+            prior.bindingId !== s.bindingId || prior.bindingGeneration !== s.generation || prior.assignmentId === item.assignmentId)) return page;
+        const offer = await pickupOffer(s, item, prior);
         if (!offer) return page;
-        const result = { ...page, offer };
+        const result = { ...page, items: [item], offer };
         // Leave room for the installed client's bounded JSON reader. A large
         // projection can still be read separately without stranding the cursor.
         if (Buffer.byteLength(JSON.stringify(result)) > 2_000_000) return page;
