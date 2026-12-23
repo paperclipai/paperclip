@@ -463,10 +463,24 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
-export function evictionCandidate(state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">): number {
+export interface EvictionCandidateContext {
+  readonly activeSemanticCommandIds?: ReadonlySet<string>;
+  readonly activeSemanticCallKeys?: ReadonlySet<string>;
+}
+
+export function evictionCandidate(
+  state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">,
+  context?: EvictionCandidateContext,
+): number {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
   for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
+  const expired = expiredSemanticCallMap(state.committedEvents, state.identity);
+  return state.committedEvents.findIndex(
+    event =>
+      latest.get(event.eventType) !== event &&
+      !unsettledSemanticInput(event, state, expired) &&
+      !isActiveExpiredSemanticAnchor(event, state, expired, context),
+  );
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -1587,9 +1601,133 @@ function commandEvictionPlan(
   };
 }
 
+function expiredSemanticCallKey(callId: string, operationId: string): string {
+  return `${callId}\0${operationId}`;
+}
+
+function expiredCallsFromDiagnostic(
+  event: DurableRecoveryCommittedEvent,
+  identity: DurableRecoveryIdentity,
+): Array<{ callId: string; operationId: string }> {
+  if (event.eventType !== "harness.diagnostic") return [];
+  const envelope = event.envelope;
+  const header = envelope.payload;
+  if (!isRecord(header) || !isRecord(header.payload)) return [];
+  if (
+    (header.runId !== undefined && header.runId !== identity.runId) ||
+    (header.normalizedSessionId !== undefined && header.normalizedSessionId !== identity.normalizedSessionId)
+  ) {
+    return [];
+  }
+  const body = header.payload;
+  if (body.code !== "semantic_tool_result_expired" || !Array.isArray(body.calls)) return [];
+  const calls: Array<{ callId: string; operationId: string }> = [];
+  for (const entry of body.calls) {
+    if (isRecord(entry) && typeof entry.callId === "string" && typeof entry.operationId === "string") {
+      calls.push({ callId: entry.callId, operationId: entry.operationId });
+    }
+  }
+  return calls;
+}
+
+function expiredSemanticCallMap(
+  committedEvents: readonly DurableRecoveryCommittedEvent[],
+  identity: DurableRecoveryIdentity,
+): Map<string, number> {
+  const expired = new Map<string, number>();
+  for (const event of committedEvents) {
+    for (const call of expiredCallsFromDiagnostic(event, identity)) {
+      const key = expiredSemanticCallKey(call.callId, call.operationId);
+      const previous = expired.get(key) ?? -1;
+      if (event.sourceSeq > previous) expired.set(key, event.sourceSeq);
+    }
+  }
+  return expired;
+}
+
+function isActiveExpiredSemanticAnchor(
+  event: DurableRecoveryCommittedEvent,
+  state: Pick<StoredCoreState, "identity" | "commands" | "committedEvents">,
+  expiredCalls: ReadonlyMap<string, number>,
+  context?: EvictionCandidateContext,
+): boolean {
+  const expiredEntries = expiredCallsFromDiagnostic(event, state.identity);
+  if (expiredEntries.length === 0) return false;
+  const expiredKeys = new Set(expiredEntries.map((entry) => expiredSemanticCallKey(entry.callId, entry.operationId)));
+  if (
+    context?.activeSemanticCallKeys &&
+    expiredEntries.some((entry) =>
+      context.activeSemanticCallKeys!.has(expiredSemanticCallKey(entry.callId, entry.operationId)),
+    )
+  ) {
+    return true;
+  }
+  if (
+    context?.activeSemanticCommandIds &&
+    expiredEntries.some((entry) =>
+      context.activeSemanticCommandIds!.has(semanticToolCommandId(state.identity.runId, entry.callId)),
+    )
+  ) {
+    return true;
+  }
+  for (const candidate of state.committedEvents) {
+    if (candidate.sourceSeq >= event.sourceSeq) continue;
+    if (candidate.eventType !== "semantic_tool.input" && candidate.eventType !== "mcp_app.tool_input") continue;
+    const body = isRecord(candidate.envelope.payload) && isRecord(candidate.envelope.payload.payload)
+      ? candidate.envelope.payload.payload
+      : {};
+    const semantic = isRecord(body.semantic_tool) ? body.semantic_tool : {};
+    if (typeof semantic.callId === "string" && typeof semantic.operationId === "string") {
+      if (expiredKeys.has(expiredSemanticCallKey(semantic.callId, semantic.operationId))) return true;
+    }
+  }
+  return state.commands.some(
+    (command) =>
+      command.type === "semantic_tool.result" &&
+      command.status !== "completed" &&
+      typeof command.payload.callId === "string" &&
+      typeof command.payload.operationId === "string" &&
+      expiredKeys.has(expiredSemanticCallKey(command.payload.callId, command.payload.operationId)) &&
+      isExpiredSemanticCommand(command, state, expiredCalls),
+  );
+}
+
+function isExpiredSemanticCommand(
+  command: DurableRecoveryCoreCommand,
+  state: Pick<StoredCoreState, "identity" | "committedEvents">,
+  expiredCalls: ReadonlyMap<string, number>,
+): boolean {
+  if (command.type !== "semantic_tool.result" || command.status === "completed") return false;
+  const callId = command.payload.callId;
+  const operationId = command.payload.operationId;
+  if (typeof callId !== "string" || typeof operationId !== "string") return false;
+  const expiredSeq = expiredCalls.get(expiredSemanticCallKey(callId, operationId));
+  if (expiredSeq === undefined) return false;
+  try {
+    const expectedCorrelation = {
+      runId: state.identity.runId,
+      normalizedSessionId: state.identity.normalizedSessionId,
+      turnId: state.identity.turnId,
+      itemId: state.identity.itemId,
+    };
+    if (canonicalJson(command.payload.correlation) !== canonicalJson(expectedCorrelation)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  const sourceEventId = command.payload.sourceEventId;
+  if (typeof sourceEventId === "string") {
+    const inputEvent = state.committedEvents.find((candidate) => candidate.sourceEventId === sourceEventId);
+    if (inputEvent && inputEvent.sourceSeq >= expiredSeq) return false;
+  }
+  return true;
+}
+
 function unsettledSemanticInput(
   event: DurableRecoveryCommittedEvent,
-  state: Pick<StoredCoreState, "identity" | "commands">,
+  state: Pick<StoredCoreState, "identity" | "commands"> & { committedEvents?: readonly DurableRecoveryCommittedEvent[] },
+  expiredCalls?: ReadonlyMap<string, number>,
 ): boolean {
   if (
     event.eventType !== "semantic_tool.input" &&
@@ -1616,6 +1754,9 @@ function unsettledSemanticInput(
       canonicalJson(correlation) !== canonicalJson(expectedCorrelation)
     )
       return true;
+    const expired = expiredCalls ?? expiredSemanticCallMap(state.committedEvents ?? [], state.identity);
+    const expiredSeq = expired.get(expiredSemanticCallKey(semantic.callId, semantic.operationId));
+    if (expiredSeq !== undefined && expiredSeq > event.sourceSeq) return false;
     const commandId = semanticToolCommandId(state.identity.runId, semantic.callId);
     const command = state.commands.find(
       (candidate) => candidate.commandId === commandId,
@@ -3099,6 +3240,7 @@ export class DurablePrpControlPlane {
   #inboundFrameSettledAt = 0;
   #eventCommittedAt: number | null = null;
   #semanticResultPersistenceFailed = false;
+  #unresolvedSemanticFailures = new Map<string, { runId: string; callId: string; operationId: string; sourceSeq: number }>();
   #semanticResultFailures: Array<{
     callId: string;
     operationId: string;
@@ -3792,6 +3934,7 @@ export class DurablePrpControlPlane {
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
           inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
         }, commandId, true);
+        this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(semantic.callId, semantic.operationId));
       } finally {
         this.#settlingOrphanedSourceInput = false;
       }
@@ -3825,9 +3968,21 @@ export class DurablePrpControlPlane {
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
+        const expired = expiredSemanticCallMap(this.#store.state.committedEvents, identity);
+        const expiredSeq = expired.get(expiredSemanticCallKey(call.callId, call.operationId));
+        if (expiredSeq !== undefined && expiredSeq > saved.sourceSeq) continue;
         const { input, ...metadata } = call;
-        this.queueCommand("semantic_tool.result", { ...metadata, inputDigest: canonicalDigest(input),
-          result: outcome.result, isError: outcome.isError === true }, commandId, true);
+        try {
+          this.queueCommand("semantic_tool.result", { ...metadata, inputDigest: canonicalDigest(input),
+            result: outcome.result, isError: outcome.isError === true }, commandId, true);
+          this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(call.callId, call.operationId));
+        } catch (error) {
+          if (error instanceof CommandJournalLimitError) {
+            this.#recordSemanticFailure(identity.runId, call, "persist_result", error.code, saved.sourceSeq);
+            continue;
+          }
+          throw error;
+        }
         await this.flushCheckpoint();
       } finally {
         this.#pendingSemanticCalls.delete(commandId);
@@ -3935,26 +4090,103 @@ export class DurablePrpControlPlane {
     return Math.max(0, now - this.#runnerDisconnectedAt);
   }
 
+  #recordSemanticFailure(
+    runId: string,
+    call: { callId: string; operationId: string },
+    stage: "persist_result" | "dispatch",
+    code: string,
+    sourceSeq: number,
+  ): void {
+    this.#semanticResultPersistenceFailed = true;
+    const key = expiredSemanticCallKey(call.callId, call.operationId);
+    const previous = this.#unresolvedSemanticFailures.get(key);
+    this.#unresolvedSemanticFailures.set(key, {
+      runId,
+      callId: call.callId,
+      operationId: call.operationId,
+      sourceSeq: previous?.runId === runId ? Math.max(previous.sourceSeq, sourceSeq) : sourceSeq,
+    });
+    this.#semanticResultFailures.push({
+      callId: call.callId,
+      operationId: call.operationId,
+      stage,
+      code,
+    });
+    this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+  }
+
+  #resetRunScopedSemanticTracking(): void {
+    this.#unresolvedSemanticFailures.clear();
+    this.#semanticResultPersistenceFailed = false;
+    this.#semanticResultFailures = [];
+    this.#pendingSemanticCalls.clear();
+    this.#liveDispatchedSemanticCalls.clear();
+  }
+
+  #evictionContext(stateIdentity: DurableRecoveryIdentity): EvictionCandidateContext | undefined {
+    if (stateIdentity.runId !== this.#identity.runId) return undefined;
+    const activeFailureKeys = new Set<string>();
+    for (const [key, failure] of this.#unresolvedSemanticFailures.entries()) {
+      if (failure.runId === stateIdentity.runId) activeFailureKeys.add(key);
+    }
+    if (this.#pendingSemanticCalls.size === 0 && activeFailureKeys.size === 0) {
+      return undefined;
+    }
+    return {
+      activeSemanticCommandIds: this.#pendingSemanticCalls,
+      activeSemanticCallKeys: activeFailureKeys,
+    };
+  }
+
   /** A reusable close requires every admitted callback's exact durable result. */
   semanticToolResultsSettled(): boolean {
+    const expired = expiredSemanticCallMap(
+      this.#store.state.committedEvents,
+      this.#store.state.identity,
+    );
+    const currentRunId = this.#store.state.identity.runId;
+    const hasUnexpiredPersistenceFailure = [...this.#unresolvedSemanticFailures.entries()].some(
+      ([key, failure]) => {
+        if (failure.runId !== currentRunId) return false;
+        const expiredSeq = expired.get(key);
+        return expiredSeq === undefined || expiredSeq <= failure.sourceSeq;
+      },
+    );
+    let expiredCommandIds: Set<string> | null = null;
+    const isExpiredPendingCommandId = (commandId: string): boolean => {
+      if (expired.size === 0) return false;
+      if (expiredCommandIds === null) {
+        expiredCommandIds = new Set();
+        for (const key of expired.keys()) {
+          const callId = key.slice(0, key.indexOf("\0"));
+          expiredCommandIds.add(semanticToolCommandId(this.#store.state.identity.runId, callId));
+        }
+      }
+      return expiredCommandIds.has(commandId);
+    };
     return (
-      !this.#semanticResultPersistenceFailed &&
-      this.#pendingSemanticCalls.size === 0 &&
+      !hasUnexpiredPersistenceFailure &&
+      [...this.#pendingSemanticCalls].every(isExpiredPendingCommandId) &&
       !this.#store.state.commands.some(
         (command) =>
           command.type === "semantic_tool.result" &&
-          command.status !== "completed",
+          command.status !== "completed" &&
+          !isExpiredSemanticCommand(command, this.#store.state, expired),
       ) &&
       !this.#store.state.committedEvents.some((event) =>
-        unsettledSemanticInput(event, this.#store.state),
+        unsettledSemanticInput(event, this.#store.state, expired),
       )
     );
   }
 
   /** Safe run-log evidence: identities and delivery state, never tool contents. */
   semanticToolSettlementDiagnostics(): Record<string, unknown> {
+    const expired = expiredSemanticCallMap(
+      this.#store.state.committedEvents,
+      this.#store.state.identity,
+    );
     const pending = this.#store.state.committedEvents.filter((event) =>
-      unsettledSemanticInput(event, this.#store.state),
+      unsettledSemanticInput(event, this.#store.state, expired),
     );
     return {
       persistenceFailed: this.#semanticResultPersistenceFailed,
@@ -3971,7 +4203,12 @@ export class DurablePrpControlPlane {
         };
       }),
       deliveries: this.#store.state.commands
-        .filter((command) => command.type === "semantic_tool.result" && command.status !== "completed")
+        .filter(
+          (command) =>
+            command.type === "semantic_tool.result" &&
+            command.status !== "completed" &&
+            !isExpiredSemanticCommand(command, this.#store.state, expired),
+        )
         .map((command) => ({
           commandId: command.commandId,
           callId: command.payload.callId,
@@ -4083,6 +4320,7 @@ export class DurablePrpControlPlane {
     });
     delete this.#store.state.compactedThroughControllerSeq;
     this.#identity = structuredClone(identity);
+    this.#resetRunScopedSemanticTracking();
     this.#store.save();
   }
 
@@ -5572,6 +5810,7 @@ export class DurablePrpControlPlane {
         candidate.runAttachTemplate = structuredClone(runAttachTemplate);
         this.#store.commit(candidate);
         this.#identity = structuredClone(candidate.identity);
+        this.#resetRunScopedSemanticTracking();
         lease = this.#store.state.leases[lease.credentialId]!;
       }
     }
@@ -6190,7 +6429,10 @@ export class DurablePrpControlPlane {
     const eventToEvict =
       existing === undefined &&
       this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? evictionCandidate(this.#store.state)
+        ? evictionCandidate(
+            this.#store.state,
+            this.#evictionContext(this.#store.state.identity),
+          )
         : null;
     if (eventToEvict === -1) {
       connection.close();
@@ -6245,7 +6487,7 @@ export class DurablePrpControlPlane {
       const committedEvents = [...state.committedEvents];
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
-        const currentEviction = evictionCandidate(state);
+        const currentEviction = evictionCandidate(state, this.#evictionContext(state.identity));
         if (currentEviction < 0) return null;
         evicted = committedEvents.splice(currentEviction, 1)[0];
       }
@@ -6329,19 +6571,18 @@ export class DurablePrpControlPlane {
         const call = liveCall;
         const commandId = liveCommandId;
         const recordFailure = (stage: "persist_result" | "dispatch", error: unknown) => {
-          this.#semanticResultPersistenceFailed = true;
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           // Keep diagnostics bounded and content-free. Exception messages can
           // contain tool bodies or credentials; retain only known error codes.
           const storageCode = error && typeof error === "object" && "code" in error ? error.code : null;
           const code = error instanceof CommandJournalLimitError ? error.code
             : typeof storageCode === "string" && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS"].includes(storageCode)
               ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
-          this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
-          this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+          this.#recordSemanticFailure(identity.runId, call, stage, code, sourceSeq);
           this.disconnectActiveRunner();
         };
         const queueResult = (result: unknown, isError: boolean): void => {
-          if (this.#semanticCallbacksRetired) return;
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           try {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
@@ -6355,6 +6596,7 @@ export class DurablePrpControlPlane {
             );
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
+            this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(call.callId, call.operationId));
           } catch (error) {
             // A result that cannot fit the bounded durable journal cannot be
             // acknowledged as a usable tool response. Force a reconnect so
@@ -6383,7 +6625,9 @@ export class DurablePrpControlPlane {
             // rolled back. Do not fabricate a final failure or retry the write.
             recordFailure("dispatch", error);
           })
-          .finally(() => this.#pendingSemanticCalls.delete(commandId));
+          .finally(() => {
+            if (this.#identity === identity) this.#pendingSemanticCalls.delete(commandId);
+          });
       }
       this.#sendJson(connection,
         this.#controlEnvelope(
