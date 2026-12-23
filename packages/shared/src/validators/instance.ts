@@ -82,6 +82,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableDreamdataConnector: z.boolean().default(false),
   enableGoogleWorkspaceSelfManagedConnector: z.boolean().default(true),
   enableAwsConnector: z.boolean().default(true),
+  enableAzureFoundry: z.boolean().default(false),
   enableAgentChat: z.boolean().default(true),
   enableCombinedInboxTasks: z.boolean().default(false),
   enableArtifactsV1: z.boolean().default(true),

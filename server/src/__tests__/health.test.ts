@@ -780,4 +780,41 @@ describe("GET /health", () => {
     expect(anonNoDbRes.body.processRole).toBeUndefined();
     expect(anonNoDbRes.body.pid).toBeUndefined();
   });
+
+  it("exposes features.interactiveDecisionViewsEnabled only when enabled on the instance", async () => {
+    const makeDb = (enableInteractiveDecisionViews: boolean): Db => {
+      const rows = [
+        {
+          id: "inst-1",
+          singletonKey: "default",
+          general: {},
+          experimental: { enableInteractiveDecisionViews },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ];
+      const queryResult = Object.assign(Promise.resolve(rows), {
+        limit: vi.fn().mockResolvedValue(rows),
+      });
+      const from = vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue(queryResult),
+        limit: vi.fn().mockResolvedValue(rows),
+      });
+      return {
+        execute: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+        select: vi.fn().mockReturnValue({ from }),
+      } as unknown as Db;
+    };
+
+    const disabledRes = await request(createApp(makeDb(false))).get("/health");
+    expect(disabledRes.status).toBe(200);
+    expect(disabledRes.body.features).toEqual({ companyDeletionEnabled: true });
+
+    const enabledRes = await request(createApp(makeDb(true))).get("/health");
+    expect(enabledRes.status).toBe(200);
+    expect(enabledRes.body.features).toEqual({
+      companyDeletionEnabled: true,
+      interactiveDecisionViewsEnabled: true,
+    });
+  });
 });

@@ -38,10 +38,24 @@ const personalConversationKinds = sql.join(
   sql`, `,
 );
 
-export function dashboardConversationCondition(actor: AuthorizationActor) {
+export function dashboardConversationConditionForBoard(
+  userId: string | ReturnType<typeof sql.placeholder> | null,
+  cloudSupportSession: boolean,
+) {
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
-  const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null}`
-    : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
+  const allowed = sql`${owner} = ${userId}`;
+  // Strictly true or false: callers like approvalReadSqlCondition and
+  // executionWorkspaceReadSqlCondition negate issueReadSqlCondition.
+  const personal = sql<boolean>`coalesce(${issues.originKind} not in (${personalConversationKinds}) or (${owner} is not null and ${allowed}), false)`;
+  return cloudSupportSession ? sql<boolean>`(${personal} and ${issues.originKind} is distinct from 'skill_test')` : personal;
+}
+
+export function dashboardConversationCondition(actor: AuthorizationActor) {
+  if (actor.type === "board") {
+    return dashboardConversationConditionForBoard(actor.userId ?? null, isCloudSupportSession(actor));
+  }
+  const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
+  const allowed = actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
       and ${actor.onBehalfOfUserId ? sql`${owner} = ${actor.onBehalfOfUserId}` : sql`true`}
       and ${actor.authorizingUserId ? sql`${owner} = ${actor.authorizingUserId}` : sql`true`}` : sql`false`;
   // Strictly true or false: callers like approvalReadSqlCondition and

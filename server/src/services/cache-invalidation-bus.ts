@@ -8,10 +8,12 @@ export const CACHE_INVALIDATION_SCOPES = [
   "instance_user_roles",
   "principal_permission_grants",
   "auth_users",
+  "auth_sessions",
   "assigned_mcp_tools",
   "company_secrets",
   "tool_applications",
   "tool_connections",
+  "tool_profile_entries",
   "decisions",
 ] as const;
 

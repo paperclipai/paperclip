@@ -26,6 +26,7 @@ import { usePaperclipRunnerTaskCommentPresentation } from "@/adapters/paperclip-
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
+import { useRoutineEditItems } from "@/hooks/useRoutineEditItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -152,6 +153,7 @@ import {
   shouldHideInteractionCard,
 } from "@/lib/issue-thread-interactions";
 import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
+import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -160,11 +162,18 @@ import type {
 } from "@paperclipai/shared";
 import {
   getResolvedTaskChatProtocolCard,
+  getResolvedTaskChatRecordActivityCard,
+  getResolvedTaskChatRoutineEditCard,
   loadTaskChatProtocolCard,
+  loadTaskChatRecordActivityCard,
+  loadTaskChatRoutineEditCard,
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
-import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
+import {
+  TaskChatComposer,
+  type TaskChatComposerPendingItem,
+} from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import {
   RunnerGoalWidget,
@@ -544,6 +553,148 @@ function durableInputLabel(
   return interaction.title ?? "Confirmation";
 }
 
+function truncatePreviewSnippet(value: string): string {
+  return value.length > 44 ? `${value.slice(0, 43).trimEnd()}…` : value;
+}
+
+export function extractToolActionPreviewSnippets(
+  previewMarkdown: string,
+  toolDisplayName: string,
+): { meta: string | null; body: string | null } {
+  const paragraphs = previewMarkdown
+    .split(/\n\s*\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (paragraphs.length === 0) return { meta: null, body: null };
+  const first = paragraphs[0]!;
+  const metaIndex = first.indexOf(" · ");
+  const metaRaw =
+    metaIndex >= 0
+      ? markdownToPlainText(first.slice(metaIndex + 3)).replace(/\s+/g, " ").trim()
+      : "";
+  const meta = metaRaw ? truncatePreviewSnippet(metaRaw) : null;
+
+  const bodyParts = paragraphs
+    .slice(1)
+    .filter((part) => !/^\*\*[^*\n]+:\*\*$/.test(part));
+  if (bodyParts.length > 0) {
+    const bodyRaw = markdownToPlainText(bodyParts.join(" ")).replace(/\s+/g, " ").trim();
+    if (bodyRaw) return { meta, body: truncatePreviewSnippet(bodyRaw) };
+  }
+
+  if (!meta) {
+    const firstPlain = markdownToPlainText(first).replace(/\s+/g, " ").trim();
+    const normalizedName = toolDisplayName.trim();
+    if (
+      firstPlain &&
+      firstPlain !== normalizedName &&
+      firstPlain !== `${normalizedName}. This can permanently change or remove data.`
+    ) {
+      return { meta: null, body: truncatePreviewSnippet(firstPlain) };
+    }
+  }
+  return { meta, body: null };
+}
+
+export function extractToolActionPreviewSnippet(previewMarkdown: string, toolDisplayName: string): string | null {
+  const { meta, body } = extractToolActionPreviewSnippets(previewMarkdown, toolDisplayName);
+  return meta ?? body;
+}
+
+export interface DisambiguatedQueueCandidate {
+  id: string;
+  baseLabel: string;
+  active: boolean;
+  toolAction?: {
+    previewMarkdown: string;
+    toolDisplayName: string;
+  } | null;
+}
+
+export function disambiguateToolActionQueueItems(
+  entries: readonly DisambiguatedQueueCandidate[],
+): TaskChatComposerPendingItem[] {
+  const baseCounts = new Map<string, number>();
+  for (const entry of entries) {
+    baseCounts.set(entry.baseLabel, (baseCounts.get(entry.baseLabel) ?? 0) + 1);
+  }
+
+  const extracted = entries.map((entry) => {
+    if ((baseCounts.get(entry.baseLabel) ?? 0) <= 1 || !entry.toolAction) {
+      return { snippets: null, primary: null as string | null };
+    }
+    const snippets = extractToolActionPreviewSnippets(
+      entry.toolAction.previewMarkdown,
+      entry.toolAction.toolDisplayName,
+    );
+    return { snippets, primary: snippets.meta ?? snippets.body };
+  });
+
+  const primaryCounts = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    const primary = extracted[index]!.primary;
+    if (!primary) return;
+    const key = `${entry.baseLabel}\0${primary}`;
+    primaryCounts.set(key, (primaryCounts.get(key) ?? 0) + 1);
+  });
+
+  return entries.map((entry, index) => {
+    const { snippets, primary } = extracted[index]!;
+    if (!primary) {
+      return { id: entry.id, label: entry.baseLabel, active: entry.active };
+    }
+    const key = `${entry.baseLabel}\0${primary}`;
+    const collidesOnPrimary = (primaryCounts.get(key) ?? 0) > 1;
+    const detail =
+      collidesOnPrimary && snippets?.body && snippets.body !== primary
+        ? snippets.body
+        : primary;
+    return {
+      id: entry.id,
+      label: entry.baseLabel,
+      ...(detail ? { detail } : {}),
+      active: entry.active,
+    };
+  });
+}
+
+function pendingQueueItemBaseLabel(input: PendingComposerInput): string {
+  if (
+    input.kind === "durable" &&
+    input.interaction.kind === "request_confirmation" &&
+    input.interaction.payload.toolAction
+  ) {
+    const { appDisplayName, toolDisplayName } = input.interaction.payload.toolAction;
+    const customTitle =
+      input.interaction.title && input.interaction.title !== "Approve tool action"
+        ? input.interaction.title
+        : null;
+    if (customTitle) return customTitle;
+    if (appDisplayName && toolDisplayName) return `${appDisplayName} · ${toolDisplayName}`;
+    return toolDisplayName || appDisplayName || "Approve tool action";
+  }
+  return input.label;
+}
+
+function buildPendingQueueItems(
+  inputs: readonly PendingComposerInput[],
+  activeKey: string,
+): TaskChatComposerPendingItem[] {
+  return disambiguateToolActionQueueItems(
+    inputs.map((input) => ({
+      id: input.key,
+      baseLabel: pendingQueueItemBaseLabel(input),
+      active: input.key === activeKey,
+      toolAction:
+        input.kind === "durable" &&
+        input.interaction.kind === "request_confirmation" &&
+        input.interaction.payload.toolAction
+          ? input.interaction.payload.toolAction
+          : null,
+    })),
+  );
+}
+
 /**
  * Chat-style task thread — the default task detail experience.
  *
@@ -719,6 +870,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
   const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
+  const routineEditItems = useRoutineEditItems(props.creationActivity ?? [], companyId);
   const createdTaskItems = useMemo(() => {
     const representedTaskIds = new Set(taskHandoffs.handoffs.map((handoff) => handoff.issueId));
     for (const interaction of interactions ?? []) {
@@ -1667,6 +1819,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const item of recordActivityItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
     }
+    for (const item of routineEditItems) {
+      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
+    }
     for (const item of createdTaskItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 3 });
     }
@@ -1698,6 +1853,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     createdProjectItems,
     createdSkillItems,
     recordActivityItems,
+    routineEditItems,
     createdTaskItems,
     browsers,
     hasOlderComments,
@@ -2841,11 +2997,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
-  const queueWaitAction = conversationMode && tailStatus === "queued"
+  const grokAwaitingPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
+  const waitAction = (grokAwaitingPickup || (conversationMode && tailStatus === "queued"))
     && tailAgent?.adapterType === "paperclip_runner" && tailAgent.adapterConfig?.provider === "grok_bot"
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-        Check Grok Bot connection
+        {grokAwaitingPickup ? "View Grok Bot connection" : "Check Grok Bot connection"}
       </Link>
     : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
@@ -3084,6 +3241,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     setTakeoverMode("open");
   }, [pendingReminderInputs, selectedPendingInput]);
+  const selectedPendingReminderIndex = selectedPendingInput
+    ? pendingReminderInputs.findIndex((input) => input.key === selectedPendingInput.key)
+    : -1;
+  const showPreviousPendingInput = useCallback(() => {
+    if (pendingReminderInputs.length < 2) return;
+    inputSelectionVersionRef.current += 1;
+    const currentIndex = pendingReminderInputs.findIndex(
+      (input) => input.key === selectedPendingInput?.key,
+    );
+    const prevIndex = currentIndex <= 0 ? pendingReminderInputs.length - 1 : currentIndex - 1;
+    setSelectedPendingKey(pendingReminderInputs[prevIndex]?.key ?? null);
+  }, [pendingReminderInputs, selectedPendingInput?.key]);
   const showNextPendingInput = useCallback(() => {
     if (pendingReminderInputs.length < 2) return;
     inputSelectionVersionRef.current += 1;
@@ -3095,6 +3264,40 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ?.key ?? null,
     );
   }, [pendingReminderInputs, selectedPendingInput?.key]);
+  const selectPendingInput = useCallback((key: string) => {
+    if (!pendingReminderInputs.some((input) => input.key === key)) return;
+    inputSelectionVersionRef.current += 1;
+    setSelectedPendingKey(key);
+    setTakeoverMode("open");
+  }, [pendingReminderInputs]);
+  const advanceAfterPendingResolution = useCallback((resolvedInteractionId: string, selectionVersion: number) => {
+    if (inputSelectionVersionRef.current !== selectionVersion) return;
+    const resolvedKey = `interaction:${resolvedInteractionId}`;
+    const currentIndex = pendingReminderInputs.findIndex((input) => input.key === resolvedKey);
+    if (currentIndex === -1) return;
+    const remaining = pendingReminderInputs.filter((input) => input.key !== resolvedKey);
+    if (remaining.length === 0) return;
+    const nextInput = remaining[Math.min(currentIndex, remaining.length - 1)]!;
+    inputSelectionVersionRef.current += 1;
+    setSelectedPendingKey(nextInput.key);
+    setTakeoverMode("open");
+  }, [pendingReminderInputs]);
+  const handleTakeoverAcceptInteraction = useMemo(() => {
+    if (!onAcceptInteraction) return undefined;
+    return async (...args: Parameters<NonNullable<typeof onAcceptInteraction>>) => {
+      const selectionVersion = inputSelectionVersionRef.current;
+      await onAcceptInteraction(...args);
+      advanceAfterPendingResolution(args[0].id, selectionVersion);
+    };
+  }, [onAcceptInteraction, advanceAfterPendingResolution]);
+  const handleTakeoverRejectInteraction = useMemo(() => {
+    if (!onRejectInteraction) return undefined;
+    return async (...args: Parameters<NonNullable<typeof onRejectInteraction>>) => {
+      const selectionVersion = inputSelectionVersionRef.current;
+      await onRejectInteraction(...args);
+      advanceAfterPendingResolution(args[0].id, selectionVersion);
+    };
+  }, [onRejectInteraction, advanceAfterPendingResolution]);
   const skipPendingInput = useCallback(
     async (input: PendingComposerInput) => {
       inputSelectionVersionRef.current += 1;
@@ -3253,6 +3456,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [protocolCardLoaded, setProtocolCardLoaded] = useState(() =>
     Boolean(getResolvedTaskChatProtocolCard()),
   );
+  const [recordActivityCardLoaded, setRecordActivityCardLoaded] = useState(() =>
+    Boolean(getResolvedTaskChatRecordActivityCard()),
+  );
+  const [routineEditCardLoaded, setRoutineEditCardLoaded] = useState(() =>
+    Boolean(getResolvedTaskChatRoutineEditCard()),
+  );
   const InteractionCardComponent = resolvedTaskChatInteractionCard ?? LazyTaskChatInteractionCard;
   const ProtocolCardComponent = getResolvedTaskChatProtocolCard() ?? LazyTaskChatProtocolCard;
   const renderInteraction = useCallback(
@@ -3361,8 +3570,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
-          onAcceptInteraction={onAcceptInteraction}
-          onRejectInteraction={onRejectInteraction}
+          onAcceptInteraction={handleTakeoverAcceptInteraction}
+          onRejectInteraction={handleTakeoverRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
           onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
           onSubmitInteractionDecision={onSubmitInteractionDecision}
@@ -3387,6 +3596,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             selectedPendingInput.interaction.kind === "request_confirmation" &&
             Boolean(selectedPendingInput.interaction.payload.toolAction),
           pendingCount: Math.max(1, pendingReminderInputs.length),
+          pendingIndex: selectedPendingReminderIndex >= 0 ? selectedPendingReminderIndex : undefined,
+          pendingItems:
+            pendingReminderInputs.length > 1 && selectedPendingReminderIndex >= 0
+              ? buildPendingQueueItems(pendingReminderInputs, selectedPendingInput.key)
+              : undefined,
           content: takeoverContent,
           onDismiss: () => {
             inputSelectionVersionRef.current += 1;
@@ -3410,7 +3624,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             })();
           },
           onSkip: () => skipPendingInput(selectedPendingInput),
+          onShowPrevious: showPreviousPendingInput,
           onShowNext: showNextPendingInput,
+          onSelectPending: selectPendingInput,
           inlineSkip: isQuestion || (
             selectedPendingInput.kind === "durable" &&
             selectedPendingInput.interaction.kind === "request_item_verdicts"
@@ -3514,6 +3730,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const hasVisibleProtocolCards =
     selectedPendingInput?.kind === "runtime" ||
     displayedItems.some((item) => item.kind === "protocol");
+  const hasVisibleRecordActivityCards = displayedItems.some(
+    (item) => item.kind === "record_activity",
+  );
+  const hasVisibleRoutineEditCards = displayedItems.some(
+    (item) => item.kind === "routine_edit",
+  );
   useEffect(() => {
     if (!hasVisibleInteractionCards || interactionCardLoaded) return;
     let cancelled = false;
@@ -3542,9 +3764,39 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       cancelled = true;
     };
   }, [hasVisibleProtocolCards, protocolCardLoaded]);
+  useEffect(() => {
+    if (!hasVisibleRecordActivityCards || recordActivityCardLoaded) return;
+    let cancelled = false;
+    void loadTaskChatRecordActivityCard()
+      .then(() => {
+        if (!cancelled) setRecordActivityCardLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) setRecordActivityCardLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasVisibleRecordActivityCards, recordActivityCardLoaded]);
+  useEffect(() => {
+    if (!hasVisibleRoutineEditCards || routineEditCardLoaded) return;
+    let cancelled = false;
+    void loadTaskChatRoutineEditCard()
+      .then(() => {
+        if (!cancelled) setRoutineEditCardLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) setRoutineEditCardLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasVisibleRoutineEditCards, routineEditCardLoaded]);
   const deferredCardChunkPending =
     (hasVisibleInteractionCards && !interactionCardLoaded) ||
-    (hasVisibleProtocolCards && !protocolCardLoaded);
+    (hasVisibleProtocolCards && !protocolCardLoaded) ||
+    (hasVisibleRecordActivityCards && !recordActivityCardLoaded) ||
+    (hasVisibleRoutineEditCards && !routineEditCardLoaded);
 
   const coreHistoryPending =
     initialHistoryPending || planLoading || transcriptHistoryPending || deferredCardChunkPending;
@@ -3930,7 +4182,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                     status={optimisticRunnerStartup ? "queued" : tailStatus}
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
-                                    queueWaitAction={queueWaitAction}
+                                    waitAction={waitAction}
                                     startedAtMs={tailStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}
                                     continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
@@ -3959,7 +4211,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       } : undefined}
                                       items={tailItems}
                                       preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
-                                      queueWaitAction={queueWaitAction}
+                                      waitAction={waitAction}
                                       startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
                                       allowSummaryFallback={!paperclipRunnerTail ||

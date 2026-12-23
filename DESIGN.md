@@ -1106,8 +1106,18 @@ status picker with its monospaced task ID, project and people. The title remains
 editable and the existing task-actions menu stays at the upper right. Typography
 and spacing use the shared tokens; toggling off restores the ordinary header.
 
-Task breadcrumbs link the immediate parent before the current task. Each task
-title displays at most 48 Unicode code points, including an ellipsis; saved
+In the refreshed desktop Tasks view, the collection heading keeps its position
+and typography when it becomes the link back to the list. A fresh selection
+opens at the editable title. Message links and restored reading positions take
+precedence. As the thread scrolls, the title scales into the bar, the status
+picker moves to its left, and the ID and any Live badge appear on the right.
+The compact title uses the available width. Titles that cannot fit on one
+line switch in place. Opening a task uses the slow pane reveal and returning
+to the list uses the base duration. Reduced motion skips both transitions
+and switches the title in place.
+
+Task breadcrumbs link the immediate parent before the current task. Other task
+titles display at most 48 Unicode code points, including an ellipsis; saved
 titles, hover text and accessible names retain the full title. The parent uses
 at most 40% of the breadcrumb row, and both titles truncate when space runs out.
 Parent breadcrumbs show only the task title, with no identifier, at every width.

@@ -15,6 +15,7 @@ const BOTTOM_RESET_PX = 12;
 const TOUCH_DRAG_SLOP_PX = 4;
 const FOLD_AFTER_PX = 78;
 const BODY_FADE_FRACTION = 0.7;
+const BOUNDARY_MOMENTUM_COOLDOWN_MS = 400;
 
 function lastRowEnters(scroller: HTMLElement, dockTop: number): boolean {
   let row = scroller.querySelector(":scope > .paperclip-mobile-thread")?.lastElementChild;
@@ -88,28 +89,37 @@ function wheelDeltaPx(event: WheelEvent, scroller: HTMLElement): number {
   return event.deltaY * unit;
 }
 
-/**
- * Finds the nearest scrollable element from `start` up through and including
- * `boundary` that can still scroll in `deltaY`'s direction. Including
- * `boundary` ensures tall desktop takeover cards (`overflow-y-auto` on the
- * takeover section itself) scroll internally before forwarding to the thread.
- */
+type ScrollAbsorption = "descendant-scroll" | "descendant-boundary" | "boundary" | null;
+
+function isVerticallyScrollable(node: HTMLElement): boolean {
+  const style = window.getComputedStyle(node);
+  return (
+    (style.overflowY === "auto" || style.overflowY === "scroll") &&
+    node.scrollHeight > node.clientHeight + 1
+  );
+}
+
 function findAbsorbingScroller(
   start: EventTarget | null,
   boundary: HTMLElement,
   deltaY: number,
-): HTMLElement | null {
-  let node = start instanceof HTMLElement ? start : null;
+): ScrollAbsorption {
+  let node: HTMLElement | null =
+    start instanceof HTMLElement
+      ? start
+      : start instanceof Node
+        ? start.parentElement
+        : null;
   while (node) {
-    const style = window.getComputedStyle(node);
-    const canScrollY =
-      (style.overflowY === "auto" || style.overflowY === "scroll") &&
-      node.scrollHeight > node.clientHeight + 1;
-    if (canScrollY) {
+    if (isVerticallyScrollable(node)) {
       const atTop = node.scrollTop <= 0;
       const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
-      if ((deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom)) {
-        return node;
+      const canScrollInDirection = (deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom);
+      if (node !== boundary) {
+        return canScrollInDirection ? "descendant-scroll" : "descendant-boundary";
+      }
+      if (canScrollInDirection) {
+        return "boundary";
       }
     }
     if (node === boundary) break;
@@ -501,11 +511,34 @@ export function useTakeoverScrollScrub({
       });
     };
 
+    let lastBoundaryScroll: { direction: -1 | 1; at: number } | null = null;
+
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.defaultPrevented) return;
       const deltaPx = wheelDeltaPx(event, scroller);
       if (deltaPx === 0) return;
-      if (findAbsorbingScroller(event.target, takeoverEl, deltaPx)) return;
+      const direction: -1 | 1 = deltaPx < 0 ? -1 : 1;
+      const absorbing = findAbsorbingScroller(event.target, takeoverEl, deltaPx);
+      if (absorbing === "descendant-boundary") {
+        event.preventDefault();
+        return;
+      }
+      if (absorbing) {
+        if (absorbing === "boundary") {
+          lastBoundaryScroll = { direction, at: Date.now() };
+        }
+        return;
+      }
+      if (
+        isVerticallyScrollable(takeoverEl) &&
+        lastBoundaryScroll &&
+        lastBoundaryScroll.direction === direction &&
+        Date.now() - lastBoundaryScroll.at < BOUNDARY_MOMENTUM_COOLDOWN_MS
+      ) {
+        lastBoundaryScroll.at = Date.now();
+        return;
+      }
+      lastBoundaryScroll = null;
       event.preventDefault();
       scroller.scrollTop += deltaPx;
     };

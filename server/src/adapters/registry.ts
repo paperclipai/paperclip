@@ -649,8 +649,28 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
           `opencode-ai@${QUALIFIED_OPENCODE_RUNNER_VERSION}`,
         )
       : buildNpmRuntimeCommandSpec(config, "codex", "@openai/codex@0.177.4"),
-  agentConfigurationDoc:
-    "# Paperclip Runner\n\nAdapter: paperclip_runner\n\nRuns Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A user creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.\n",
+  agentConfigurationDoc: [
+    "# Paperclip Runner",
+    "",
+    "Adapter: paperclip_runner",
+    "",
+    "Runs Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A user creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.",
+    "",
+    "## AI Connection (`runtimeConfig.aiConnection`)",
+    "",
+    "Discover saved AI connections via `GET /api/companies/{companyId}/ai-connections` and set `runtimeConfig.aiConnection` using one of these modes:",
+    '- `mode: "shared"` — bind a single saved company AI connection. Required fields: `mode: "shared"`, `connectionId`, `grantId`, `provider`, `method`.',
+    '- `mode: "responsible_user"` — use the responsible user\'s personal default AI connection. Required fields: `mode: "responsible_user"`, `provider`, `method`.',
+    '- `mode: "delegated"` — bind an explicit personal AI connection grant. Required fields: `mode: "delegated"`, `connectionId`, `grantId`, `provider`, `method`.',
+    '- `mode: "router"` — experimental AI connection-pool routing ONLY (`mode: "router"`, `connectionId` set to an enabled pool ID). Never use `mode: "router"` for a single saved connection.',
+    "",
+    "## Models & Readiness Verification",
+    "",
+    "- Discover available models via `GET /api/companies/{companyId}/adapters/paperclip_runner/models` (pass `provider` and optional `acpxAgent` query params; use `GET /api/companies/{companyId}/adapters/opencode_local/models` for routed providers such as `openrouter` or `boundless`).",
+    "- Validate configuration before or after hiring with `POST /api/companies/{companyId}/adapters/paperclip_runner/test-environment`.",
+    "- Verify the hired agent's `lifecycleState` reaches `ready` — a `201` response from `POST /api/companies/{companyId}/agent-hires` alone does not guarantee the runtime is ready.",
+    "",
+  ].join("\n"),
   getConfigSchema: () => ({
     fields: [
       {
@@ -1087,6 +1107,10 @@ registerBuiltInAdapters();
 export function adapterStartsNoHostProcess(type: string): boolean {
   const adapter = findActiveServerAdapter(type);
   return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;
+}
+
+export function isShippedServerAdapter(adapter: ServerAdapterModule): boolean {
+  return shippedAdapters.has(adapter);
 }
 
 export function adapterNeedsNoManagedSandbox(type: string): boolean {

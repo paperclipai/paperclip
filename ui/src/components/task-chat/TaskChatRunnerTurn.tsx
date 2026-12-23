@@ -90,12 +90,14 @@ function RunnerTurnStatus({
   finishedAtMs,
   continuedAfterSteering = false,
   waitingLabel,
+  waitingForProvider,
 }: {
   status: string;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   continuedAfterSteering?: boolean;
   waitingLabel?: string | null;
+  waitingForProvider: boolean;
 }) {
   const terminal = isTerminalRunStatus(status);
   useSecondTick(!terminal && startedAtMs != null);
@@ -113,6 +115,7 @@ function RunnerTurnStatus({
   const suffix = terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
+  const statusVisibility = waitingForProvider ? undefined : "group-has-[[data-work-disclosure]]/runner:hidden";
 
   return (
     <span
@@ -122,8 +125,8 @@ function RunnerTurnStatus({
       aria-live="polite"
       aria-atomic="true"
     >
-      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className="group-has-[[data-work-disclosure]]/runner:hidden"> · </span></span> : null}
-      <span className="group-has-[[data-work-disclosure]]/runner:hidden">{label}<span data-conversation-meta="">{suffix}</span></span>
+      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
+      <span className={statusVisibility}>{label}<span data-conversation-meta="">{suffix}</span></span>
     </span>
   );
 }
@@ -183,19 +186,26 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 }
 
 /** One identity stays mounted while admission discovers the run's renderer. */
-export function TaskChatRunnerHeader({ statusContent, queueWaitAction, ...props }: RunnerHeaderProps & {
+export function TaskChatRunnerHeader({ statusContent, waitAction, ...props }: RunnerHeaderProps & {
   statusContent?: ReactNode;
-  queueWaitAction?: ReactNode;
+  waitAction?: ReactNode;
 }) {
   const waitingToStart = useRunnerWaitingToStart(props);
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
-  const waitingAction = waitingToStart && waitingLabel === WAITING_TO_START_LABEL && !statusContent && !agentQueue
-    ? queueWaitAction : null;
-  return <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
+  const waitingForProvider = props.status === "running" && props.execution?.phase === "waiting_for_provider";
+  const grokPickupWait = waitingForProvider && Boolean(waitAction);
+  const offeredAtMs = grokPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
+  const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
+  const providerPickupDelayed = useWaitingToStart(pickupStartedAtMs !== null, pickupStartedAtMs);
+  const showWaitAction = !statusContent && !agentQueue &&
+    (providerPickupDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL));
+  const waitingAction = showWaitAction ? waitAction : null;
+  return <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
     {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-    {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
-      continuedAfterSteering={props.continuedAfterSteering} waitingLabel={waitingLabel} />}
+    {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={grokPickupWait ? pickupStartedAtMs : props.startedAtMs}
+      finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
+      waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
     {waitingAction}
   </div>;
 }
@@ -251,7 +261,7 @@ export function TaskChatRunnerTurn({
   status,
   execution,
   preparationLabel,
-  queueWaitAction,
+  waitAction,
   startupStage = null,
   startupSessionResumed = false,
   startedAtMs,
@@ -277,7 +287,7 @@ export function TaskChatRunnerTurn({
   execution?: ExecutionProjection | null;
   /** Presentation only while Send/Retry admission has no run yet. */
   preparationLabel?: string;
-  queueWaitAction?: ReactNode;
+  waitAction?: ReactNode;
   /** The claimed run's current startup step, until its agent turn starts. */
   startupStage?: RunStartupStage | null;
   startupSessionResumed?: boolean;
@@ -394,7 +404,7 @@ export function TaskChatRunnerTurn({
       data-phase={status === "queued" ? "startup" : undefined}
     >
       {showHeader && !appendToFastReply ? <TaskChatRunnerHeader runId={runId} agentName={fastReplyText ? null : agentName} agentIcon={agentIcon} agent={agent}
-        status={status} execution={execution} preparationLabel={preparationLabel} queueWaitAction={queueWaitAction} startedAtMs={startedAtMs}
+        status={status} execution={execution} preparationLabel={preparationLabel} waitAction={waitAction} startedAtMs={startedAtMs}
         finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null}
       <TaskChatRunHealthBanner failures={mcpStartupFailures} />
       {activityUnavailable ? (
@@ -417,7 +427,8 @@ export function TaskChatRunnerTurn({
       <Suspense fallback={null}>
         <LazyPluginChatTurnEmbeds runId={runId} />
       </Suspense>
-      {!final && currentActivityItems.length === 0 && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
+      {!final && currentActivityItems.length === 0 && execution?.phase !== "waiting_for_provider"
+        && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
           startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>

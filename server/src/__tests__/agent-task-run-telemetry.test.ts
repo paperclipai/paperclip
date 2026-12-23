@@ -503,6 +503,7 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     const [shutdown] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "interrupted", errorCode: "server_shutdown_interrupted" }).returning();
     const [diskFull] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "sandbox_disk_full" }).returning();
     const [payloadTooLarge] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "native_run_payload_too_large" }).returning();
+    const [logUnproven] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "native_log_source_coverage_unproven" }).returning();
     const [done] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", errorCode: null }).returning();
 
     await emitAgentTaskRun(db, quota);
@@ -510,6 +511,7 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     await emitAgentTaskRunById(db, { companyId, runId: shutdown.id });
     await emitAgentTaskRunById(db, { companyId, runId: diskFull.id });
     await emitAgentTaskRunById(db, { companyId, runId: payloadTooLarge.id });
+    await emitAgentTaskRunById(db, { companyId, runId: logUnproven.id });
     await emitAgentTaskRun(db, done);
 
     const sent = mockTrackAgentTaskRun.mock.calls.map((call) => call[1]);
@@ -518,7 +520,8 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     expect(sent[2].failureCause).toBe("task_changed");
     expect(sent[3].failureCause).toBe("platform_error");
     expect(sent[4].failureCause).toBe("platform_error");
-    expect(sent[5]).not.toHaveProperty("failureCause");
+    expect(sent[5].failureCause).toBe("platform_error");
+    expect(sent[6]).not.toHaveProperty("failureCause");
     expect(JSON.stringify(sent)).not.toContain("secret detail");
   });
 
@@ -673,7 +676,6 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "runner_ingress_startup_failed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_controller_journal_behind_runner", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_runtime_missing", providerFailureCategory: null }, "platform_error"],
-    [{ errorCode: "native_provider_state_incompatible", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_session_closed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_adopted_runner_authentication_timeout", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_predecessor_retirement_unproven", providerFailureCategory: null }, "platform_error"],
@@ -714,6 +716,8 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "setup_failed", providerFailureCategory: "rate_limit" }, "platform_error"],
     [{ errorCode: "paperclip_runner_attachment_staging_not_authorized", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "paperclip_runner_attachment_staging_count_denied", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_log_source_coverage_unproven", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "runner_remote_process_identity_unavailable", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "timeout", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "some_future_code", providerFailureCategory: null }, "unknown"],
@@ -772,6 +776,7 @@ describe("Paperclip runner adapter_type coverage", () => {
       opencode: "opencode_local",
       claude_managed: "claude_managed",
       aws_agentcore: "aws_agentcore",
+      azure_foundry: "azure_foundry",
       grok_bot: "grok_bot",
       muse: "muse",
       openai_dot: "openai_dot",
