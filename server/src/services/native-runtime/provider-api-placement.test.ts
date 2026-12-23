@@ -74,6 +74,13 @@ describe("provider API controller placement", () => {
 
   it("derives and restores Microsoft Foundry API placement while refusing host authority overrides", () => {
     expect(resolveProviderApiPlacement({ agent: foundryAgent })).toEqual(foundryPlacement);
+    // Regression: configs saved by earlier normalizePaperclipRunnerAdapterConfig versions carry codexPermissionMode: "never".
+    expect(resolveProviderApiPlacement({
+      agent: { ...foundryAgent, adapterConfig: { ...foundryAgent.adapterConfig, codexPermissionMode: "never", lifecycleMode: "per_turn" } },
+    })).toEqual(foundryPlacement);
+    expect(() => resolveProviderApiPlacement({
+      agent: { ...foundryAgent, adapterConfig: { ...foundryAgent.adapterConfig, codexPermissionMode: "on-request" } },
+    })).toThrow();
     for (const key of ["command", "extraArgs", "cwd", "workspaceStrategy", "workspaceRuntime", "executionPlacement", "providerApiPlacement", "controllerPlacement", "apiOnly"]) {
       expect(() => resolveProviderApiPlacement({
         agent: { ...foundryAgent, adapterConfig: { ...foundryAgent.adapterConfig, [key]: key === "extraArgs" ? ["--execute"] : "injected" } },

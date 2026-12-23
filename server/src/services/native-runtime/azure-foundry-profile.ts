@@ -81,6 +81,7 @@ export function parseAzureFoundryProviderProfile(
     "workspaceStrategy",
   ].filter(
     (key) =>
+      !(key === "codexPermissionMode" && config[key] === "never") &&
       config[key] !== undefined &&
       config[key] !== "" &&
       !(Array.isArray(config[key]) && config[key].length === 0),
