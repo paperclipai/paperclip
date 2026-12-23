@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -35,6 +36,8 @@ import { useToastActions } from "../../context/ToastContext";
 import { queryKeys } from "../../lib/queryKeys";
 import { skillStudioRoute } from "../../lib/company-skill-routes";
 import { Button } from "@/components/ui/button";
+import { InlineBanner } from "@/components/InlineBanner";
+import { RECOMMENDED_MAX_PINNED_SKILLS } from "../agent-skills/AgentSkillsTab";
 import {
   Dialog,
   DialogContent,
@@ -246,7 +249,7 @@ function CandidateStatusBadge({
       return (
         <Badge
           variant="outline"
-          className="gap-1 px-1.5 py-0 font-normal text-amber-600 border-amber-500/40 dark:text-amber-400"
+          className={`gap-1 px-1.5 py-0 font-normal ${uiStyle("text-amber-600 border-amber-500/40 dark:text-amber-400", "text-warning border-warning/30")}`}
         >
           <AlertTriangle className="h-3 w-3" /> Conflict
         </Badge>
@@ -265,7 +268,7 @@ function CandidateStatusBadge({
       return (
         <Badge
           variant="outline"
-          className="gap-1 px-1.5 py-0 font-normal text-emerald-600 border-emerald-500/40 dark:text-emerald-400"
+          className={`gap-1 px-1.5 py-0 font-normal ${uiStyle("text-emerald-600 border-emerald-500/40 dark:text-emerald-400", "text-success border-success/30")}`}
         >
           <CheckCircle2 className="h-3 w-3" /> New
         </Badge>
@@ -1057,6 +1060,13 @@ function SelectStep({
           />
         </div>
       </div>
+      {selection.size > RECOMMENDED_MAX_PINNED_SKILLS && (
+        <div className="shrink-0 border-b border-border/60 px-5 py-2.5">
+          <InlineBanner tone="warning" compact>
+            {selection.size} skills selected. Imported skills stay in the company library (discoverable on demand by supported Paperclip Runner agents) — keep always-on skills per agent to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
+          </InlineBanner>
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {groups.length === 0 ? (
           <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
@@ -1125,7 +1135,7 @@ function SelectStep({
                                 className={cn(
                                   "mt-0.5 text-(length:--text-micro)",
                                   candidate.status === "conflict"
-                                    ? "text-amber-600 dark:text-amber-400"
+                                    ? uiStyle("text-amber-600 dark:text-amber-400", "text-warning")
                                     : "text-muted-foreground",
                                 )}
                               >
@@ -1192,8 +1202,8 @@ function ResultStep({ result }: ResultStepProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="border-b border-border/60 px-5 py-4" data-testid="result-summary">
-        <div className="flex items-start gap-3 rounded-md border border-emerald-500/30 bg-emerald-500/5 p-3">
-          <Link2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <div className={`flex items-start gap-3 rounded-md border ${uiStyle("border-emerald-500/30 bg-emerald-500/5", "border-success/30 bg-success-surface")} p-3`}>
+          <Link2 className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400", "mt-0.5 h-4 w-4 shrink-0 text-success")} />
           <div className="text-xs leading-relaxed text-muted-foreground">
             <span className="font-medium text-foreground">No files were copied.</span> These skills
             reference the files in the project workspace — editing them in Skill Studio saves
@@ -1201,7 +1211,7 @@ function ResultStep({ result }: ResultStepProps) {
           </div>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-          <span className="text-emerald-600 dark:text-emerald-400">
+          <span className={uiStyle("text-emerald-600 dark:text-emerald-400", "text-success")}>
             ✓ {result.imported.length} imported
           </span>
           {result.updated.length > 0 && <span>↻ {result.updated.length} updated</span>}
@@ -1270,7 +1280,7 @@ function ResultStep({ result }: ResultStepProps) {
             <ul className="divide-y divide-border/60" data-testid="result-warnings">
               {result.warnings.map((warning, index) => (
                 <li key={index} className="flex items-start gap-2 px-5 py-2.5 text-xs">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  <AlertTriangle className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
                   <span className="text-muted-foreground">{warning}</span>
                 </li>
               ))}

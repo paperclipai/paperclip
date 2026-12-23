@@ -29,6 +29,14 @@ updates:
       - dependency-name: "@types/node"
         update-types:
           - "version-update:semver-major"
+      # @github/copilot-* packages are pinned to the qualified runner release
+      # (1.0.88), which feeds QUALIFIED_ACPX_PROFILES.copilot.commandDigest,
+      # the app.js message-identity patch, and platform hash verification.
+      # Dependabot bumps (for example #16006, #23838, #26550) fail CI, and
+      # 1.0.118+ moved ACP message code into native runtime.node with an
+      # archive larger than the 256 MiB runner limit. Upgrade Copilot by hand
+      # with a new profile and qualification (see rules/acpx-profile-identity.mdc).
+      - dependency-name: "@github/copilot-*"
 
   # Sandbox providers (packages/plugins/sandbox-providers/*). pnpm-workspace.yaml
   # keeps them out of the root workspace on purpose, so the "/" entry above never
@@ -49,12 +57,9 @@ updates:
   #
   # Dependabot does not expand a workspace glob that starts with ../, so that
   # workspace lists each provider by its full path. A test checks the list.
-  #
-  # Providers are published libraries, so Dependabot's default versioning
-  # strategy keeps a range when a new version fits it. It widens the range when a
-  # release falls outside it, for example zod 3 to zod 4.
   - package-ecosystem: npm
     directory: "/scripts/typecheck-sandbox-providers"
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly
       day: monday

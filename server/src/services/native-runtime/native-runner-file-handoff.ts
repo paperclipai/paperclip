@@ -38,6 +38,10 @@ import { readProcessStartedAt } from "../hot-restart.js";
 import { issueService } from "../issues.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-staged-attachment-diagnostics.js";
 
 export type RemoteWorkspaceFileReader = (input: Pick<NativeRunnerFileHandoffInput, "contentRef" | "byteSize" | "sha256">) => Promise<Buffer>;
 
@@ -321,6 +325,19 @@ function sameFileIdentity(left: Stats, right: Stats): boolean {
   );
 }
 
+/**
+ * Execution hosts report refused or failed reads in their own words, which
+ * the agent never sees. Give every such failure a stable code it can act on.
+ * Hosts may refuse paths through hidden directories, the common failure.
+ */
+function remoteReadFailure(error: unknown, contentRef: string): Error {
+  if (error instanceof Error && /^paperclip_runner_file_handoff_[a-z_]+(?::|$)/u.test(error.message)) return error;
+  if (path.posix.normalize(contentRef).split("/").some(segment => segment.length > 1 && segment.startsWith(".") && segment !== "..")) {
+    return new Error("paperclip_runner_file_handoff_hidden_path_unreadable: The execution host could not read this file. Its path includes a hidden directory or file name starting with '.'. Copy the file to a visible workspace directory, for example deliverables/, and retry with that contentRef.", { cause: error });
+  }
+  return new Error("paperclip_runner_file_handoff_remote_read_failed: The execution host could not read this file. Check that contentRef names an existing regular file in the task workspace, then retry.", { cause: error });
+}
+
 export async function readVerifiedWorkspaceFile(
   binding: NativeRunnerFileHandoffBinding,
   input: NativeRunnerFileHandoffInput,
@@ -359,7 +376,8 @@ export async function readVerifiedWorkspaceFile(
       || path.posix.normalize(contentRef).startsWith("../")) {
       throw new Error("paperclip_runner_file_handoff_path_denied");
     }
-    const body = await readFile({ contentRef, byteSize: input.byteSize, sha256: expectedSha256 });
+    const body = await readFile({ contentRef, byteSize: input.byteSize, sha256: expectedSha256 })
+      .catch((error: unknown) => { throw remoteReadFailure(error, contentRef); });
     if (body.length !== input.byteSize) throw new Error("paperclip_runner_file_handoff_size_denied");
     if (createHash("sha256").update(body).digest("hex") !== expectedSha256) throw new Error("paperclip_runner_file_handoff_hash_mismatch");
     return { body, contentType, filename, sha256: expectedSha256, title };
@@ -882,7 +900,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       run.agentStatus,
     )
   ) {
-    throw new Error("paperclip_runner_attachment_staging_not_authorized");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED);
   }
   const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
   const nativeReview = reviewContext
@@ -894,12 +912,12 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       })
     : null;
   if (run.assigneeAgentId !== input.binding.agentId && !nativeReview) {
-    throw new Error("paperclip_runner_attachment_staging_not_authorized");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED);
   }
   const selections: Array<{ readonly id: string; readonly commentId: string | null }> =
     wakeAttachmentSelections(run.contextSnapshot);
   if (selections.length > MAX_NATIVE_STAGED_ATTACHMENTS) {
-    throw new Error("paperclip_runner_attachment_staging_count_denied");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED);
   }
   // Files a person attached to the task itself (usually description
   // screenshots) are part of every turn's assignment, but no wake comment

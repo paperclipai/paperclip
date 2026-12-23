@@ -9,7 +9,7 @@ import { tryLockNativeWorkspaceFinalization } from "./native-runtime/native-work
 type Candidate = typeof workspaceOperations.$inferSelect;
 type Held = { operationId: string; reason: string };
 type ReconciliationInput = { mode: "offline" | "online"; writersStopped: boolean; signal: AbortSignal; companyId?: string };
-const unresolved = () => inArray(workspaceOperations.status, ["running", "pending"]);
+const unresolved = () => sql`${workspaceOperations.status} in ('running', 'pending')`;
 const localMigrationSource = () => and(isNotNull(executionWorkspaces.cwd),
   inArray(executionWorkspaces.providerType, ["local_fs", "git_worktree"]),
   sql`coalesce(${executionWorkspaces.metadata}->'remoteWorkspace'->>'schema', '') <> 'paperclip.remote-workspace.v1'`);

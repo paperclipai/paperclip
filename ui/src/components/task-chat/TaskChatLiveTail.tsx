@@ -1,14 +1,19 @@
+import { lazy, Suspense, type ReactElement } from "react";
 import { groupImageResources } from "./image-resources";
-import type { ReactElement } from "react";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import type { TaskChatItem, TaskChatRuntimeRequestDecision, TaskChatRuntimeRequestItem } from "./task-chat-model";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatThinking } from "./TaskChatThinking";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { buildTurnTimelineRows } from "./transcript-adapter";
 import { visibleTranscriptPlaceholder } from "./TaskChatShimmer";
+
+const LazyTaskChatProtocolCard = lazy(() =>
+  import("./TaskChatProtocolCard").then((m) => ({
+    default: m.TaskChatProtocolCard,
+  })),
+);
 
 /**
  * Live body for legacy runner transcripts. The adapter drops debug plumbing;
@@ -63,7 +68,7 @@ function renderTailRow(
   switch (item.kind) {
     case "message": {
       if (!item.text.trim()) return null;
-      return <TaskChatMessageBody key={item.id} item={item} testId="task-chat-live-text" />;
+      return <TaskChatMessageBody key={item.id} item={item} testId="task-chat-live-text" replayPartial />;
     }
     case "tool":
       return (
@@ -87,7 +92,11 @@ function renderTailRow(
         />
       );
     case "protocol":
-      return <TaskChatProtocolCard key={item.id} item={item} onRuntimeRequestDecision={onRuntimeRequestDecision} />;
+      return (
+        <Suspense key={item.id} fallback={null}>
+          <LazyTaskChatProtocolCard item={item} onRuntimeRequestDecision={onRuntimeRequestDecision} />
+        </Suspense>
+      );
     // Markers, interactions, briefs, statuses, turns, and dropped debug kinds
     // cannot appear as direct live-tail rows.
     default:

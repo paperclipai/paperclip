@@ -31,19 +31,22 @@ export async function ensureRuntimeAccountingBaseline(tx: Db, companyId: string,
 export async function readRuntimeAccountingTotals(db: Db, companyId: string, agentId: string) {
   const [totals] = await db.execute<{
     totalCostCents: string; totalInputTokens: string; totalCachedInputTokens: string; totalOutputTokens: string;
-  }>(sql`with ledger as (
-    select coalesce(sum(e.cost_cents), 0) as cents, coalesce(sum(e.input_tokens), 0) as input,
-      coalesce(sum(e.cached_input_tokens), 0) as cached, coalesce(sum(e.output_tokens), 0) as output
-    from cost_events e join heartbeat_runs r on r.id = e.heartbeat_run_id and r.company_id = e.company_id
-    where r.company_id = ${companyId}::uuid and r.agent_id = ${agentId}::uuid
-      and r.cost_accounted_at is not null and r.accounting_projection_version in ('v2')
-  ) select
-    (case when b.agent_id is null then coalesce(a.total_cost_cents, 0) else b.cost_cents + l.cents end)::text as "totalCostCents",
-    (case when b.agent_id is null then coalesce(a.total_input_tokens, 0) else b.input_tokens + l.input end)::text as "totalInputTokens",
-    (case when b.agent_id is null then coalesce(a.total_cached_input_tokens, 0) else b.cached_input_tokens + l.cached end)::text as "totalCachedInputTokens",
-    (case when b.agent_id is null then coalesce(a.total_output_tokens, 0) else b.output_tokens + l.output end)::text as "totalOutputTokens"
-    from ledger l left join accounting_runtime_baselines b on b.agent_id = ${agentId}::uuid and b.company_id = ${companyId}::uuid
-    left join agent_runtime_state a on a.agent_id = ${agentId}::uuid and a.company_id = ${companyId}::uuid`);
+  }>(sql`select
+    (case when b.agent_id is null then coalesce(a.total_cost_cents, 0) else b.cost_cents + coalesce(l.cents, 0) end)::text as "totalCostCents",
+    (case when b.agent_id is null then coalesce(a.total_input_tokens, 0) else b.input_tokens + coalesce(l.input, 0) end)::text as "totalInputTokens",
+    (case when b.agent_id is null then coalesce(a.total_cached_input_tokens, 0) else b.cached_input_tokens + coalesce(l.cached, 0) end)::text as "totalCachedInputTokens",
+    (case when b.agent_id is null then coalesce(a.total_output_tokens, 0) else b.output_tokens + coalesce(l.output, 0) end)::text as "totalOutputTokens"
+    from (select 1) seed
+    left join accounting_runtime_baselines b on b.agent_id = ${agentId}::uuid and b.company_id = ${companyId}::uuid
+    left join agent_runtime_state a on a.agent_id = ${agentId}::uuid and a.company_id = ${companyId}::uuid
+    left join lateral (
+      select coalesce(sum(e.cost_cents), 0) as cents, coalesce(sum(e.input_tokens), 0) as input,
+        coalesce(sum(e.cached_input_tokens), 0) as cached, coalesce(sum(e.output_tokens), 0) as output
+      from cost_events e join heartbeat_runs r on r.id = e.heartbeat_run_id and r.company_id = e.company_id
+      where b.agent_id is not null
+        and r.company_id = ${companyId}::uuid and r.agent_id = ${agentId}::uuid
+        and r.cost_accounted_at is not null and r.accounting_projection_version in ('v2')
+    ) l on b.agent_id is not null`);
   return {
     totalCostCents: Number(totals.totalCostCents), totalInputTokens: Number(totals.totalInputTokens),
     totalCachedInputTokens: Number(totals.totalCachedInputTokens), totalOutputTokens: Number(totals.totalOutputTokens),

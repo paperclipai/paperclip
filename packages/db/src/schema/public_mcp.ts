@@ -176,6 +176,10 @@ export const mcpEventDeliveries = pgTable("mcp_event_deliveries", {
   uniqueIndex("mcp_event_deliveries_mailbox_uq").on(t.subscriptionId, t.mailboxItemId),
   uniqueIndex("mcp_event_deliveries_activity_uq").on(t.subscriptionId, t.activityId),
   index("mcp_event_deliveries_due_idx").on(t.nextAttemptAt),
+  index("mcp_event_deliveries_unfinished_due_idx")
+    .on(t.nextAttemptAt, t.subscriptionId)
+    .where(sql`${t.finishedAt} IS NULL`)
+    .concurrently(),
 ]);
 
 // Upload identities outlive their short-lived tickets so retries cannot duplicate files.
@@ -222,10 +226,11 @@ export const mcpOauthClientMirrorState = pgTable("mcp_oauth_client_mirror_state"
   id: text("id").primaryKey(),
   enabled:boolean("enabled").notNull().default(false),
   remoteResponsibility:boolean("remote_responsibility").notNull().default(false),
+  dotDeviceCutover:jsonb("dot_device_cutover").$type<{version:1;profile:"hosted-dot-v1";stackId:string;instanceId:string;origin:string}>(),
   deviceCutoverStackId:text("device_cutover_stack_id"),
   deviceCutoverAt:timestamp("device_cutover_at",{withTimezone:true}),
   revision: integer("revision").notNull().default(0),
-  receipt: jsonb("receipt").$type<{ version: 1; instanceId: string; origin: string; revision: number; enabled:boolean; frontDoor?:"tenant-personal-v1";authorizationOrigin?:string; deviceStatus?:{keyId:string;generation:string;count:number}; generation: string }>(),
+  receipt: jsonb("receipt").$type<{ version: 1; instanceId: string; origin: string; revision: number; enabled:boolean; frontDoor?:"tenant-personal-v1";dotProfile?:"hosted-dot-v1";authorizationOrigin?:string; deviceStatus?:{keyId:string;generation:string;count:number}; generation: string }>(),
 }, t => [check("mcp_client_mirror_singleton",sql`${t.id} = 'public'`),check("mcp_client_mirror_revision",sql`${t.revision} >= 0`),check("mcp_device_cutover_identity",sql`(${t.deviceCutoverAt} IS NULL AND ${t.deviceCutoverStackId} IS NULL) OR (${t.deviceCutoverAt} IS NOT NULL AND ${t.deviceCutoverStackId} IS NOT NULL)`)]);
 export const mcpOauthClientChanges = pgTable("mcp_oauth_client_changes", {
   clientId: text("client_id").primaryKey(),

@@ -14,6 +14,7 @@
 
 import {
   isRetryableUpstreamFailure,
+  isTransientUpstreamHttpStatus,
   isUpstreamBadGatewayFailureCode,
 } from "@paperclipai/shared";
 import { CancelledError } from "@tanstack/react-query";
@@ -174,6 +175,11 @@ export function errorCodes(err: unknown): string[] {
   return [...new Set(codes.filter((code): code is string => code !== null))];
 }
 
+/** Read a string field from `error.body.details`, if present. */
+export function errorDetail(err: unknown, key: string): string | null {
+  return stringField(record(record(record(err)?.body)?.details)?.[key]);
+}
+
 function structuredApplicationCodes(err: unknown): string[] {
   const body = record(record(err)?.body);
   if (!body) return [];
@@ -200,6 +206,16 @@ function isRetryableUpstreamBadGateway(err: unknown): boolean {
     providerError: stringField(details?.providerError),
     status: upstreamStatus,
   });
+}
+
+const REMOTE_MCP_APP_CONNECTION_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 405]);
+
+export function isExpectedRemoteMcpAppError(err: unknown): boolean {
+  if (!isStructuredUpstreamBadGateway(err)) return false;
+  if (!structuredApplicationCodes(err).includes("mcp_remote_http_error")) return false;
+  const status = record(record(record(err)?.body)?.details)?.status;
+  return typeof status === "number"
+    && (isTransientUpstreamHttpStatus(status) || REMOTE_MCP_APP_CONNECTION_STATUSES.has(status));
 }
 
 /**

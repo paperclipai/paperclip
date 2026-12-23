@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronRight, Loader2, Lock } from "lucide-react";
@@ -8,7 +9,7 @@ import type {
   ToolConnection,
   ToolConnectionCredentialPolicy,
 } from "@paperclipai/shared";
-import { connectionCredentialConfigPath, credentialConfigPath, getAvailableConnectionMethod, humanizeConnectionDisplayName, isGoogleWorkspaceConnectionConfig } from "@paperclipai/shared";
+import { connectionCredentialConfigPath, credentialConfigPath, getAvailableConnectionMethod, humanizeConnectionDisplayName, isGoogleWorkspaceConnectionConfig, isRetiredReconnectableConnectionMethod } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
 import { Button } from "@/components/ui/button";
 import {
@@ -112,7 +113,8 @@ function connectionMethodUnavailable(connection: ToolConnection, galleryEntry: A
     && methodKey.length > 0
     && !!galleryEntry
     && Array.isArray(galleryEntry.methods)
-    && !getAvailableConnectionMethod(galleryEntry, methodKey);
+    && !getAvailableConnectionMethod(galleryEntry, methodKey)
+    && !isRetiredReconnectableConnectionMethod(galleryEntry.slug, methodKey);
 }
 
 function KeySection({
@@ -251,14 +253,14 @@ export function ReconnectCard({
   const methodUnavailable = connectionMethodUnavailable(connection, galleryEntry);
 
   return (
-    <div className="flex flex-col gap-4 rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-3">
+    <div className={`flex flex-col gap-4 rounded-lg border ${uiStyle("border-amber-500/50 bg-amber-500/10", "border-warning/30 bg-warning-surface")} px-4 py-3`}>
       {authorization.fallback}
       {workspaceGate.dialog}
       <div className="min-w-0">
-        <h2 className="text-sm font-semibold text-amber-900 dark:text-amber-100">
+        <h2 className={uiStyle("text-sm font-semibold text-amber-900 dark:text-amber-100", "text-sm font-semibold text-warning")}>
           {methodUnavailable ? "Connection no longer supported" : oauth ? "Reconnect required" : "This app needs reconnecting"}
         </h2>
-        <p className="mt-0.5 text-sm text-amber-800 dark:text-amber-200">
+        <p className={uiStyle("mt-0.5 text-sm text-amber-800 dark:text-amber-200", "mt-0.5 text-sm text-warning")}>
           {startError
             ?? (methodUnavailable
               ? "Add a supported connection from Connectors, then remove this connection."
@@ -269,7 +271,7 @@ export function ReconnectCard({
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {!canReconnect ? (
-          <p className="text-sm text-amber-800 dark:text-amber-200">
+          <p className={uiStyle("text-sm text-amber-800 dark:text-amber-200", "text-sm text-warning")}>
             {reconnectUnavailableMessage ?? "You don't have permission to reconnect this identity."}
           </p>
         ) : methodUnavailable ? (

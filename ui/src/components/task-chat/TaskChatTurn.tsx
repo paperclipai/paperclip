@@ -14,6 +14,7 @@ import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn"
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
+  hideHeader?: boolean;
   renderChild: (child: TaskChatTurnChildItem) => ReactNode;
   /**
    * When the settled turn is attached to its reply bubble (round 9), the
@@ -75,18 +76,22 @@ export function TaskChatTurn({
   item,
   renderChild,
   timestampPrefix,
+  hideHeader,
   leading,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
   if (item.standaloneHeader) {
+    const continuation = Boolean(item.finalResponse?.fastReplyText);
     const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
+    const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed}
+      history={item.workHistory} renderChild={renderChild} />;
     return (
       <div
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        {item.agentName || !item.historical ? <div
+        {!hideHeader && !continuation && (item.agentName || !item.historical) ? <div
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
         >
@@ -107,9 +112,8 @@ export function TaskChatTurn({
           />
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed}
-          history={item.workHistory} renderChild={renderChild} />
-        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} />}
+        {!continuation && timeline}
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} afterBody={continuation ? timeline : undefined} />}
       </div>
     );
   }
