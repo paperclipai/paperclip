@@ -165,6 +165,9 @@ export function registerRunLineageSampling(
     retryMs: 3_000,
     coalesceMs: sampleIntervalMs,
     runDuringDrain: true,
+    // A descendant missed between samples stays missed, so sampling must not
+    // queue behind slow sweeps. It reads procfs only, not the database pool.
+    bypassConcurrencyLimit: true,
     run: () => sampleTrackedRuns(),
     hasPending: async () => false,
     nextRunAt: () => (trackedRuns.size > 0 ? Date.now() + sampleIntervalMs : null),

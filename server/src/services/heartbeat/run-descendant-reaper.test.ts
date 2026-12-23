@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import {
   forgetTrackedRunLineageForTests,
   reapRunDescendants,
@@ -56,9 +57,9 @@ describe.skipIf(process.platform !== "linux")("run lineage file", () => {
     worker: ReturnType<typeof registerRunLineageSampling>;
   } | null = null;
 
-  async function startSampling() {
+  async function startSampling(options: { maxConcurrentRuns?: number } = {}) {
     const db = createDb("postgres://127.0.0.1:1/unused");
-    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: () => undefined });
+    const coordinator = createDeliveryWorkCoordinator({ ...options, owner: db, canRun: () => true, onError: () => undefined });
     const worker = registerRunLineageSampling(coordinator);
     sampling = { db, coordinator, worker };
     await worker.ready;
@@ -160,6 +161,38 @@ describe.skipIf(process.platform !== "linux")("run lineage file", () => {
 
     expect(setIntervalSpy).not.toHaveBeenCalled();
     await reapRunDescendants({ runId: laterRunId, graceMs: 200, reason: "test" });
+  });
+
+  it("keeps sampling while slow sweeps hold every shared delivery slot", async () => {
+    const runId = "lineage-busy-scheduler-run";
+    setRunLineageSampleIntervalForTests(20);
+    const { coordinator } = await startSampling({ maxConcurrentRuns: 1 });
+    let releaseSweep = () => {};
+    const sweep = new Promise<void>((resolve) => {
+      releaseSweep = resolve;
+    });
+    let sweepStarted = false;
+    coordinator.register(DELIVERY_QUEUES.agentTimers, {
+      retryMs: 60_000,
+      run: () => {
+        sweepStarted = true;
+        return sweep;
+      },
+      hasPending: async () => false,
+    });
+    try {
+      expect(await waitFor(() => sweepStarted)).toBe(true);
+      // The shell starts its child only when told to, after the first sample
+      // taken by tracking itself, so only the shared sampler can record it.
+      const shell = spawn("sh", ["-c", "read go; sleep 30 & wait"], { stdio: ["pipe", "ignore", "ignore"] });
+      children.push(shell);
+      await trackRunDescendants({ runId, rootPid: shell.pid! });
+      shell.stdin!.write("go\n");
+      expect(await waitFor(async () => savedPids(runId).then((pids) => pids.length === 2, () => false))).toBe(true);
+    } finally {
+      releaseSweep();
+      await reapRunDescendants({ runId, graceMs: 200, reason: "test" });
+    }
   });
 
   it("writes one run's saves one at a time, each from its own temporary file", async () => {
