@@ -1,4 +1,4 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   toolConnectionInstalls,
@@ -6,18 +6,44 @@ import {
   toolProfileBindings,
   toolProfiles,
 } from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isConnectionAccessProfile } from "../tool-profile-binding-precedence.js";
 
 type ReadDb = Pick<Db, "select">;
 
 export type ConnectionAccessBoundary = {
   installedForAgent: boolean;
+  installedDirectlyForAgent: boolean;
   hasAnyInstalls: boolean;
   agentAccessConfigured: boolean;
   hasManagedProfile: boolean;
   hasUnboundManagedProfile: boolean;
   requiresInstall: boolean;
 };
+
+/**
+ * Mirrors `permissionsImplyLowTrust` in SQL so connection-install queries can
+ * exclude company-wide default installs for low-trust agents without an extra
+ * round-trip.
+ */
+export function agentLowTrustPermissionsSql(permissionsColumn: AnyColumn) {
+  return sql<boolean>`(
+    ${permissionsColumn}->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
+    or ${permissionsColumn}->'authorizationPolicy'->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
+    or ${permissionsColumn}->'reviewPreset'->>'id' = ${LOW_TRUST_REVIEW_PRESET}
+    or ${permissionsColumn}->'authorizationPolicy'->'reviewPreset'->>'id' = ${LOW_TRUST_REVIEW_PRESET}
+    or jsonb_typeof(${permissionsColumn}->'authorizationPolicy'->'trustBoundary') = 'object'
+  )`;
+}
+
+export function isConnectionBlockedForAgent(
+  boundary: ConnectionAccessBoundary | null | undefined,
+  lowTrust = false,
+): boolean {
+  if (!boundary) return false;
+  if (lowTrust) return !boundary.installedDirectlyForAgent;
+  return boundary.requiresInstall && !boundary.installedForAgent;
+}
 
 export type KnownConnectionAccessMeta = {
   transport: string | null;
@@ -157,11 +183,16 @@ export async function readConnectionAccessBoundaries(
     const meta = metaByConnectionId.get(connectionId);
     const installs = installsByConnectionId.get(connectionId) ?? [];
     const hasAnyInstalls = installs.length > 0;
-    const installedForAgent = Boolean(
+    const installedDirectlyForAgent = Boolean(
       input.agentId && installs.some((install) =>
-        (install.targetType === "company" && install.targetId === input.companyId)
-        || (install.targetType === "agent" && install.targetId === input.agentId),
+        install.targetType === "agent" && install.targetId === input.agentId,
       ),
+    );
+    const installedForAgent = Boolean(
+      installedDirectlyForAgent
+      || (input.agentId && installs.some((install) =>
+        install.targetType === "company" && install.targetId === input.companyId,
+      )),
     );
     const agentAccessConfigured = Boolean(meta?.agentAccessConfigured);
     const managed = managedByConnectionId.get(connectionId) ?? [];
@@ -175,6 +206,7 @@ export async function readConnectionAccessBoundaries(
     });
     result.set(connectionId, {
       installedForAgent,
+      installedDirectlyForAgent,
       hasAnyInstalls,
       agentAccessConfigured,
       hasManagedProfile,

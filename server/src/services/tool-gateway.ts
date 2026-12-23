@@ -279,6 +279,7 @@ import {
   projectedConnectionToolArguments,
   projectedConnectionToolInputSchema,
 } from "./tool-access.js";
+import { agentLowTrustPermissionsSql } from "./tool-access/connection-access-boundary.js";
 import { assertGoogleChatToolArgumentsSupported, googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { assertGmailArchiveToolArgumentsSupported, gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
 import { parseRemoteHttpEndpoint } from "./remote-http-endpoint-guard.js";
@@ -1867,7 +1868,16 @@ export function createToolGatewayService(
         sql`${toolConnections.config}->>'legacyPluginTools' = 'true'`,
         sql`${toolConnections.config}->>'sourceTemplateKey' = ${pluginAppSlug(toolName.slice(0, separator), "default")}`,
         or(
-          and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+          and(
+            eq(toolConnectionInstalls.targetType, "company"),
+            eq(toolConnectionInstalls.targetId, companyId),
+            sql`not exists (
+              select 1 from ${agents}
+              where ${agents.id} = ${agentId}
+                and ${agents.companyId} = ${companyId}
+                and ${agentLowTrustPermissionsSql(agents.permissions)}
+            )`,
+          ),
           and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, agentId)),
         ),
       ))
@@ -2134,7 +2144,16 @@ export function createToolGatewayService(
         eq(toolConnections.enabled, true),
         sql`${toolConnections.config}->>'legacyPluginTools' = 'true'`,
         or(
-          and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+          and(
+            eq(toolConnectionInstalls.targetType, "company"),
+            eq(toolConnectionInstalls.targetId, companyId),
+            sql`not exists (
+              select 1 from ${agents}
+              where ${agents.id} = ${agentId}
+                and ${agents.companyId} = ${companyId}
+                and ${agentLowTrustPermissionsSql(agents.permissions)}
+            )`,
+          ),
           and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, agentId)),
         ),
       ));
