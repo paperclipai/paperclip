@@ -62,7 +62,7 @@
   },
   "pnpm": {
     "overrides": {
-      "@daytonaio/sdk>tar": "8.1.7"
+      "@daytonaio/sdk>tar": "8.1.10"
     }
   }
 }

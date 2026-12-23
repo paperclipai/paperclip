@@ -1501,6 +1501,19 @@ describe("agent test-environment route", () => {
       expect(testEnvironmentSpy).not.toHaveBeenCalled();
     });
 
+    it("checks the plugin driver against the resolved Runner adapter when inheriting the instance default plugin environment", async () => {
+      mockInstanceSettingsService.get.mockResolvedValueOnce({ defaultEnvironmentId: pluginEnvironment.id });
+      mockResolveNewAgentRunnerForCompany.mockResolvedValueOnce({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude" } });
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/companies/company-1/adapters/claude_local/test-environment")
+        .send({ adapterConfig: {} });
+      expect(mockResolveNewAgentRunnerForCompany).toHaveBeenCalledWith(expect.anything(), "company-1",
+        expect.objectContaining({ adapterType: "claude_local", defaultEnvironmentId: pluginEnvironment.id }));
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.adapterType).toBe("paperclip_runner");
+    });
+
     it("checks the plugin driver against the resolved Runner adapter, not the requested harness", async () => {
       mockResolveNewAgentRunnerForCompany.mockResolvedValueOnce({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude" } });
       const app = await createApp();
@@ -1743,6 +1756,222 @@ describe("agent test-environment route", () => {
       expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
       expect(testEnvironmentSpy).toHaveBeenCalledTimes(1);
       expect(testEnvironmentSpy.mock.calls[0]?.[0]?.executionTarget ?? null).toBeNull();
+    });
+
+    it("tests hermes_gateway without acquiring a sandbox lease when Paperclip Sandbox is the instance default", async () => {
+      const paperclipSandbox = {
+        id: "55555555-5555-4555-8555-555555555555",
+        companyId: null,
+        name: "Paperclip Sandbox",
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "fake-plugin" },
+      };
+      mockInstanceSettingsService.get.mockResolvedValue({
+        defaultEnvironmentId: paperclipSandbox.id,
+      });
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableManagedSandboxOnly: true,
+      });
+      mockEnvironmentService.getById.mockResolvedValue(paperclipSandbox);
+      const { getServerAdapter } = await import("../adapters/index.js");
+      const hermesSpy = vi.spyOn(getServerAdapter("hermes_gateway")!, "testEnvironment").mockResolvedValueOnce({
+        adapterType: "hermes_gateway",
+        status: "pass",
+        checks: [{ code: "hermes_gateway_health_ok", level: "info", message: "Reachable" }],
+        testedAt: new Date(0).toISOString(),
+      });
+      try {
+        const app = await createApp();
+        const res = await request(app)
+          .post("/api/companies/company-1/adapters/hermes_gateway/test-environment")
+          .send({
+            adapterConfig: { apiBaseUrl: "https://hermes.example.com" },
+            testCredentials: { API_SERVER_KEY: "gateway-probe-key" },
+          });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(res.body.status, JSON.stringify(res.body)).toBe("pass");
+        expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+        expect(hermesSpy).toHaveBeenCalledTimes(1);
+        expect(hermesSpy.mock.calls[0]?.[0]?.executionTarget ?? null).toBeNull();
+      } finally {
+        hermesSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      ["sandbox", "Paperclip Sandbox", { provider: "fake-plugin" }],
+      ["plugin", "Paperclip Computer", { pluginKey: "acme.computers", driverKey: "tasks", driverConfig: {} }],
+    ] as const)(
+      "tests hermes_gateway directly when an explicit %s environment is passed, without leasing it",
+      async (driver, name, config) => {
+        const env = {
+          id: "66666666-6666-4666-8666-666666666666",
+          companyId: null,
+          name,
+          driver,
+          status: "active",
+          config,
+        };
+        mockEnvironmentService.getById.mockResolvedValue(env);
+        const { getServerAdapter } = await import("../adapters/index.js");
+        const hermesSpy = vi.spyOn(getServerAdapter("hermes_gateway")!, "testEnvironment").mockResolvedValueOnce({
+          adapterType: "hermes_gateway",
+          status: "pass",
+          checks: [{ code: "hermes_gateway_health_ok", level: "info", message: "Reachable" }],
+          testedAt: new Date(0).toISOString(),
+        });
+        try {
+          const app = await createApp();
+          const res = await request(app)
+            .post("/api/companies/company-1/adapters/hermes_gateway/test-environment")
+            .send({
+              adapterConfig: { apiBaseUrl: "https://hermes.example.com" },
+              environmentId: env.id,
+            });
+
+          expect(res.status, JSON.stringify(res.body)).toBe(200);
+          expect(res.body.status, JSON.stringify(res.body)).toBe("pass");
+          expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+          expect(hermesSpy).toHaveBeenCalledTimes(1);
+          expect(hermesSpy.mock.calls[0]?.[0]?.executionTarget ?? null).toBeNull();
+        } finally {
+          hermesSpy.mockRestore();
+        }
+      },
+    );
+
+    it("merges environment envVars and reports missing secret bindings for hermes_gateway without leasing a sandbox", async () => {
+      const paperclipSandbox = {
+        id: "88888888-8888-4888-8888-888888888888",
+        companyId: null,
+        name: "Paperclip Sandbox",
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "fake-plugin" },
+        envVars: {
+          MISSING_TOKEN: { type: "secret_ref", secretId: "secret-gone" },
+          GOOD: { type: "plain", value: "ok" },
+        },
+      };
+      mockInstanceSettingsService.get.mockResolvedValue({
+        defaultEnvironmentId: paperclipSandbox.id,
+      });
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableManagedSandboxOnly: true,
+      });
+      mockEnvironmentService.getById.mockResolvedValue(paperclipSandbox);
+      mockSecretService.collectMissingRuntimeBindings.mockResolvedValueOnce([
+        {
+          consumerType: "environment",
+          consumerId: paperclipSandbox.id,
+          configPath: "env.MISSING_TOKEN",
+          envKey: "MISSING_TOKEN",
+          secretId: "secret-gone",
+          secretName: "Gone",
+        },
+      ]);
+      mockSecretService.resolveEnvBindings.mockResolvedValueOnce({
+        env: { GOOD: "ok" },
+        secretKeys: new Set<string>(),
+        manifest: [],
+      });
+      const { getServerAdapter } = await import("../adapters/index.js");
+      const hermesSpy = vi.spyOn(getServerAdapter("hermes_gateway")!, "testEnvironment").mockResolvedValueOnce({
+        adapterType: "hermes_gateway",
+        status: "pass",
+        checks: [{ code: "hermes_gateway_health_ok", level: "info", message: "Reachable" }],
+        testedAt: new Date(0).toISOString(),
+      });
+      try {
+        const app = await createApp();
+        const res = await request(app)
+          .post("/api/companies/company-1/adapters/hermes_gateway/test-environment")
+          .send({
+            adapterConfig: { apiBaseUrl: "https://hermes.example.com" },
+          });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+        expect(hermesSpy).toHaveBeenCalledTimes(1);
+        expect(hermesSpy.mock.calls[0]?.[0]?.executionTarget ?? null).toBeNull();
+        expect(hermesSpy.mock.calls[0]?.[0]?.config?.env).toEqual({ GOOD: "ok" });
+        expect(res.body.status).toBe("fail");
+        expect(res.body.checks).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              code: "environment_env_binding_missing",
+              level: "error",
+              message: expect.stringContaining("MISSING_TOKEN"),
+            }),
+          ]),
+        );
+      } finally {
+        hermesSpy.mockRestore();
+      }
+    });
+
+    it("tests hermes_gateway when managed-sandbox-only is enabled and no managed sandbox exists", async () => {
+      mockInstanceSettingsService.get.mockResolvedValue({
+        defaultEnvironmentId: null,
+      });
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableManagedSandboxOnly: true,
+      });
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(null);
+      const { getServerAdapter } = await import("../adapters/index.js");
+      const hermesSpy = vi.spyOn(getServerAdapter("hermes_gateway")!, "testEnvironment").mockResolvedValueOnce({
+        adapterType: "hermes_gateway",
+        status: "pass",
+        checks: [{ code: "hermes_gateway_health_ok", level: "info", message: "Reachable" }],
+        testedAt: new Date(0).toISOString(),
+      });
+      try {
+        const app = await createApp();
+        const res = await request(app)
+          .post("/api/companies/company-1/adapters/hermes_gateway/test-environment")
+          .send({
+            adapterConfig: { apiBaseUrl: "https://hermes.example.com" },
+          });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(res.body.status, JSON.stringify(res.body)).toBe("pass");
+        expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+        expect(hermesSpy).toHaveBeenCalledTimes(1);
+        expect(hermesSpy.mock.calls[0]?.[0]?.executionTarget ?? null).toBeNull();
+      } finally {
+        hermesSpy.mockRestore();
+      }
+    });
+
+    it("still rejects a foreign company environment for hermes_gateway before probing", async () => {
+      const foreignEnv = {
+        id: "77777777-7777-4777-8777-777777777777",
+        companyId: "company-other",
+        name: "Other Sandbox",
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "fake-plugin" },
+      };
+      mockEnvironmentService.getById.mockResolvedValue(foreignEnv);
+      mockEnvironmentService.listBoundCompanyIds.mockResolvedValue(["company-other"]);
+      const { getServerAdapter } = await import("../adapters/index.js");
+      const hermesSpy = vi.spyOn(getServerAdapter("hermes_gateway")!, "testEnvironment");
+      try {
+        const app = await createApp();
+        const res = await request(app)
+          .post("/api/companies/company-1/adapters/hermes_gateway/test-environment")
+          .send({
+            adapterConfig: { apiBaseUrl: "https://hermes.example.com" },
+            environmentId: foreignEnv.id,
+          });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(403);
+        expect(hermesSpy).not.toHaveBeenCalled();
+      } finally {
+        hermesSpy.mockRestore();
+      }
     });
   });
 });

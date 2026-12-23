@@ -20,22 +20,23 @@ import {
   chmodSync,
   closeSync,
   constants,
-  fchmodSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { dirname, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { withStagedPrivateWrite } from "./staged-private-write.js";
+import {
+  atomicPrivateWrite,
+  atomicPrivateWriteAsync,
+  syncParentDirectoryAsync,
+  withStagedPrivateWrite,
+} from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
@@ -2476,58 +2477,7 @@ export function readPrivateFile(path: string): string | null {
   }
 }
 
-function syncParentDirectory(path: string): void {
-  if (process.platform === "win32") return;
-  const descriptor = openSync(
-    dirname(path),
-    constants.O_RDONLY |
-      (constants.O_DIRECTORY ?? 0) |
-      (constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-export function atomicPrivateWrite(path: string, contents: string): void {
-  const temporary = resolve(
-    dirname(path),
-    `.${path.split(/[\\/]/).at(-1)}.${randomUUID()}.tmp`,
-  );
-  let descriptor: number | null = null;
-  let created = false;
-  try {
-    descriptor = openSync(
-      temporary,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    created = true;
-    if (process.platform !== "win32") fchmodSync(descriptor, 0o600);
-    verifyPrivateRegularFile(fstatSync(descriptor), temporary);
-    writeFileSync(descriptor, contents, "utf8");
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = null;
-    renameSync(temporary, path);
-    created = false;
-    syncParentDirectory(path);
-  } finally {
-    if (descriptor !== null) closeSync(descriptor);
-    if (created) {
-      try {
-        unlinkSync(temporary);
-      } catch (error) {
-        if (!isNodeError(error, "ENOENT")) throw error;
-      }
-    }
-  }
-}
+export { atomicPrivateWrite };
 
 class DurableCoreStore {
   readonly path: string;
@@ -2535,6 +2485,9 @@ class DurableCoreStore {
   #writeIndeterminate = false;
   #writeRevision = 0;
   #externallyPersisted = false;
+  #externalMarkerWritten = false;
+  #externalMarkerWrite: Promise<void> | null = null;
+  #activeRenamedSync: Promise<void> | null = null;
   #headerDirty = true;
   #commandsDirty = true;
   #eventsFullRebuild = true;
@@ -2547,6 +2500,7 @@ class DurableCoreStore {
     buildCandidate: (state: StoredCoreState) => { state: StoredCoreState; delta: StoreEventDelta } | null;
     isCurrentOwner: () => boolean;
     committed: boolean;
+    renamed: boolean;
   } | null = null;
 
   constructor(directory: string, identity: DurableRecoveryIdentity) {
@@ -2653,19 +2607,19 @@ class DurableCoreStore {
     return result;
   }
 
-  useExternalPersistence(): void {
-    this.assertWritable();
-    this.#pendingEvent = null;
-    ++this.#writeRevision;
-    try {
-      atomicPrivateWrite(this.path, JSON.stringify({
-        schema: externalCoreStateSchema,
-        identity: this.#state.identity,
-      }));
-    } catch (error) {
-      this.#writeIndeterminate = true;
-      throw error;
+  #absorbRenamedPendingIntoState(): void {
+    const pending = this.#pendingEvent;
+    if (!pending || pending.committed || !pending.renamed) return;
+    const built = pending.buildCandidate(this.#state);
+    if (built !== null) {
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      this.#recordEventDelta(built.delta);
+      pending.committed = true;
     }
+  }
+
+  #activateExternalPersistenceState(): void {
     this.#state.checkpointEventPolicy = "control-v1";
     this.#externallyPersisted = true;
     this.#headerDirty = true;
@@ -2676,6 +2630,62 @@ class DurableCoreStore {
     this.onChange?.();
   }
 
+  enableExternalPersistenceDeferredMarker(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    this.#activateExternalPersistenceState();
+  }
+
+  async ensureExternalMarkerWrittenAsync(): Promise<void> {
+    this.assertWritable();
+    if (this.#externalMarkerWritten) return;
+    if (this.#externalMarkerWrite === null) {
+      const payload = JSON.stringify({
+        schema: externalCoreStateSchema,
+        identity: this.#state.identity,
+      });
+      const write = atomicPrivateWriteAsync(this.path, payload)
+        .then(
+          () => {
+            this.#externalMarkerWritten = true;
+          },
+          (error) => {
+            this.#writeIndeterminate = true;
+            throw error;
+          },
+        )
+        .finally(() => {
+          if (this.#externalMarkerWrite === write) {
+            this.#externalMarkerWrite = null;
+          }
+        });
+      this.#externalMarkerWrite = write;
+    }
+    await this.#externalMarkerWrite;
+  }
+
+  useExternalPersistence(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    if (!this.#externalMarkerWritten) {
+      try {
+        atomicPrivateWrite(this.path, JSON.stringify({
+          schema: externalCoreStateSchema,
+          identity: this.#state.identity,
+        }));
+        this.#externalMarkerWritten = true;
+      } catch (error) {
+        this.#writeIndeterminate = true;
+        throw error;
+      }
+    }
+    this.#activateExternalPersistenceState();
+  }
+
   save(options?: { eventsUnchanged?: boolean; commandsUnchanged?: boolean; headerUnchanged?: boolean }): void {
     this.assertWritable();
     ++this.#writeRevision;
@@ -2684,7 +2694,7 @@ class DurableCoreStore {
         this.#invalidateCommittedEventIndex();
       }
       const pending = this.#pendingEvent;
-      const withEvent = pending && !pending.committed && pending.isCurrentOwner()
+      const withEvent = pending && !pending.committed && (pending.renamed || pending.isCurrentOwner())
         ? pending.buildCandidate(this.#state) : null;
       const candidate = withEvent?.state ?? this.#state;
       if (!this.#externallyPersisted) {
@@ -2714,9 +2724,13 @@ class DurableCoreStore {
     isCurrentOwner: () => boolean,
     checkpointRequired: boolean,
   ): Promise<boolean> {
+    while (this.#activeRenamedSync !== null) {
+      await this.#activeRenamedSync.catch(() => undefined);
+    }
     if (!isCurrentOwner()) return false;
-    const pending = { buildCandidate, isCurrentOwner, committed: false };
+    const pending = { buildCandidate, isCurrentOwner, committed: false, renamed: false };
     this.#pendingEvent = pending;
+    let releaseRenamedSync: (() => void) | null = null;
     try {
       this.assertWritable();
       const revision = this.#writeRevision;
@@ -2733,23 +2747,34 @@ class DurableCoreStore {
       }
       await withStagedPrivateWrite(this.path, `${JSON.stringify(built.state)}\n`, (temporary) => {
         this.assertWritable();
-        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return;
+        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision || this.#externallyPersisted) return;
         renameSync(temporary, this.path);
-        syncParentDirectory(this.path);
-        this.#state = built.state;
-        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
-        ++this.#writeRevision;
-        pending.committed = true;
-        this.#recordEventDelta(built.delta);
-        if (checkpointRequired) this.revision += 1;
-        this.onChange?.();
+        pending.renamed = true;
+        this.#activeRenamedSync = new Promise<void>((resolveSync) => {
+          releaseRenamedSync = resolveSync;
+        });
       });
+      if (!pending.renamed) return pending.committed;
+      await syncParentDirectoryAsync(this.path);
+      this.assertWritable();
+      if (pending.committed || this.#writeRevision !== revision || this.#externallyPersisted) return pending.committed;
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      ++this.#writeRevision;
+      pending.committed = true;
+      this.#recordEventDelta(built.delta);
+      if (checkpointRequired) this.revision += 1;
+      this.onChange?.();
       return pending.committed;
     } catch (error) {
       this.#writeIndeterminate = true;
       throw error;
     } finally {
       if (this.#pendingEvent === pending) this.#pendingEvent = null;
+      if (releaseRenamedSync !== null) {
+        this.#activeRenamedSync = null;
+        (releaseRenamedSync as () => void)();
+      }
     }
   }
 
@@ -2762,32 +2787,42 @@ class DurableCoreStore {
 
   commit(candidate: StoredCoreState, checkpointRequired = true, eventDelta?: StoreEventDelta): void {
     this.assertWritable();
+    const pending = this.#pendingEvent;
+    const absorbed = pending && !pending.committed && pending.renamed
+      && canonicalJson(candidate.identity) === canonicalJson(this.#state.identity)
+      ? pending.buildCandidate(candidate)
+      : null;
+    const nextCandidate = absorbed?.state ?? candidate;
+    if (absorbed) pending!.committed = true;
     this.#pendingEvent = null;
     ++this.#writeRevision;
     const previous = this.#state;
-    candidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
+    nextCandidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
     try {
       if (!this.#externallyPersisted) {
-        atomicPrivateWrite(this.path, `${JSON.stringify(candidate)}\n`);
+        atomicPrivateWrite(this.path, `${JSON.stringify(nextCandidate)}\n`);
       }
-      this.#state = candidate;
-      this.#syncCommittedEventIndex(candidate.committedEvents, eventDelta);
+      this.#state = nextCandidate;
+      this.#syncCommittedEventIndex(nextCandidate.committedEvents, absorbed ? undefined : eventDelta);
       if (eventDelta !== undefined) {
         this.#recordEventDelta(eventDelta);
       } else {
-        if (candidate === previous || !sameHeaderMetadata(previous, candidate)) this.#headerDirty = true;
-        if (candidate === previous || candidate.commands !== previous.commands) this.#commandsDirty = true;
-        if (candidate === previous) {
+        if (nextCandidate === previous || !sameHeaderMetadata(previous, nextCandidate)) this.#headerDirty = true;
+        if (nextCandidate === previous || nextCandidate.commands !== previous.commands) this.#commandsDirty = true;
+        if (nextCandidate === previous) {
           this.#eventsFullRebuild = true;
           this.#eventDeltas = [];
-        } else if (candidate.committedEvents !== previous.committedEvents) {
-          const detected = detectEventArrayDelta(previous.committedEvents, candidate.committedEvents);
+        } else if (nextCandidate.committedEvents !== previous.committedEvents) {
+          const detected = detectEventArrayDelta(previous.committedEvents, nextCandidate.committedEvents);
           if (detected) this.#recordEventDelta(detected);
           else {
             this.#eventsFullRebuild = true;
             this.#eventDeltas = [];
           }
         }
+      }
+      if (absorbed) {
+        this.#recordEventDelta(absorbed.delta);
       }
       if (checkpointRequired) this.revision += 1;
       this.onChange?.();
@@ -3577,7 +3612,7 @@ export class DurablePrpControlPlane {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
-    this.#store.useExternalPersistence();
+    this.#store.enableExternalPersistenceDeferredMarker();
     this.#persistCheckpoint = persist;
     this.#publishedState = this.#capturePublishedState(this.#captureIncrementalCheckpoint());
     const core = this;
@@ -3610,6 +3645,7 @@ export class DurablePrpControlPlane {
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
       try {
         await persist(checkpoint);
+        await this.#store.ensureExternalMarkerWrittenAsync();
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
         this.#persistedRevision = revision;
@@ -6417,6 +6453,14 @@ const runnerExplicitProviderEnvironmentKeys = [
   "AWS_CONTAINER_CREDENTIALS_FULL_URI",
   "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
   "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+  "AZURE_FOUNDRY_BEARER_TOKEN",
+  "AZURE_FOUNDRY_AUTH_MODE",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+  "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
+  "PAPERCLIP_FOUNDRY_MCP_URL",
+  "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
+  "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",
   "PAPERCLIP_OPENCODE_PERMISSION_MODE",
   "PAPERCLIP_OPENCODE_RUNTIME_DIR",
   "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",

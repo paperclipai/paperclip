@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
 import { accountSessionQueryOptions } from "@/api/companies-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { DOCUMENT_TITLE_SEPARATOR, useOptionalBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
@@ -116,6 +117,19 @@ export function AgentChat() {
   const effectiveCompanyId = resolvedCompanyId ?? validEarlyPayload?.companyId ?? null;
   const effectiveUserId = session.isFetched ? userId : (validEarlyPayload?.userId ?? userId);
   const effectiveAgent = agent ?? validEarlyPayload?.agent;
+  const breadcrumbs = useOptionalBreadcrumbs();
+  const setBreadcrumbs = breadcrumbs?.setBreadcrumbs;
+  const effectiveAgentName = effectiveAgent?.name?.trim();
+  useEffect(() => {
+    setBreadcrumbs?.([
+      {
+        label: "Chat",
+        documentTitle: effectiveAgentName
+          ? `${effectiveAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat`
+          : undefined,
+      },
+    ]);
+  }, [effectiveAgentName, setBreadcrumbs]);
   // Start resolving the chat by route ref immediately in parallel with the
   // agent roster and session reads so cold opens avoid a serial waterfall.
   // Keep the in-flight response alive if agent + session settle mid-flight so
@@ -342,11 +356,32 @@ export function AgentChat() {
     });
     return () => { cancelled = true; cancelPaint(); };
   }, [enabled, agent?.id, selectedCompanyId, userId, session.isSuccess, readyIssueId, chat.data?.id, chat.data?.originKind, greetingAttempt, client]);
+  const chatTargetKey = effectiveAgent?.id
+    ? `${effectiveCompanyId ?? ""}:${effectiveUserId ?? ""}:${effectiveAgent.id}`
+    : null;
+  const [engagedChatKey, setEngagedChatKey] = useState<string | null>(null);
+  useEffect(() => {
+    setEngagedChatKey((current) => (current === chatTargetKey ? current : null));
+  }, [chatTargetKey]);
+  const composerEngaged = chatTargetKey !== null && engagedChatKey === chatTargetKey;
+  const handleComposerEngage = useCallback((event: SyntheticEvent) => {
+    if (!chatTargetKey || engagedChatKey === chatTargetKey) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (
+      target.matches("textarea, [contenteditable='true'], [role='textbox']") ||
+      Boolean(target.closest("[contenteditable='true'], [role='textbox']"))
+    ) {
+      setEngagedChatKey(chatTargetKey);
+    }
+  }, [chatTargetKey, engagedChatKey]);
   useAgentPrewarm({
     agentId: effectiveAgent?.id,
     companyId: effectiveCompanyId,
     projectId: effectiveChat?.projectId ?? null,
+    issueId: effectiveChat?.id ?? null,
     source: "composer",
+    mode: composerEngaged ? "full" : "memory_only",
     enabled: enabled && Boolean(effectiveAgent?.id),
   });
   useEffect(() => {
@@ -422,16 +457,22 @@ export function AgentChat() {
         revealingChoices: revealingChoicesFor === welcomeIssueId,
         completeChoices,
       } : null}>
-        <TaskDetailSurface
-          key={`${effectiveAgent.id}:${effectiveUserId}`}
-          conversation={{
-            agent: effectiveAgent,
-            issue: effectiveChat ?? null,
-            userId: effectiveUserId,
-            ensureIssue,
-            onReady,
-          }}
-        />
+        <div
+          className="contents"
+          onFocusCapture={handleComposerEngage}
+          onKeyDownCapture={handleComposerEngage}
+        >
+          <TaskDetailSurface
+            key={`${effectiveAgent.id}:${effectiveUserId}`}
+            conversation={{
+              agent: effectiveAgent,
+              issue: effectiveChat ?? null,
+              userId: effectiveUserId,
+              ensureIssue,
+              onReady,
+            }}
+          />
+        </div>
       </OnboardingWelcomeContext.Provider>
     </>
   );

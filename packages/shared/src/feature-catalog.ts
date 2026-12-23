@@ -212,6 +212,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
+  enableAzureFoundry: {
+    title: "Azure Foundry",
+    description:
+      "Show Microsoft Foundry project connections in Onboarding and Connectors, allow hiring custom Foundry agents, and enable Azure Foundry Hosted Agents and BYO AKS sandbox environments.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableMcpAggregators: {
     title: "MCP aggregators (compatibility)",
     description: "Deprecated compatibility key. MCP aggregators are always enabled; stored and managed values are ignored.",
@@ -372,7 +380,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Personalized Decisions Prioritization",
     description:
       "Prioritize /decisions for each user using a daily learned preference profile and the company Decision Model. Requires a Decision Model in Settings → Connections.",
-    tier: "preference",
+    tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
   },

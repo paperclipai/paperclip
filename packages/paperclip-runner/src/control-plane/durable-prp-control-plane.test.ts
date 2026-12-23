@@ -3731,6 +3731,47 @@ it.each([undefined, {}, {
   } finally { vi.unstubAllEnvs(); }
 });
 
+it.each([undefined, {}, {
+  AZURE_FOUNDRY_BEARER_TOKEN: "explicit-foundry-bearer",
+  AZURE_FOUNDRY_AUTH_MODE: "entra_service_principal",
+  AZURE_FOUNDRY_TOKEN_REFRESH_URL: "https://relay.example.test/api/mcp/foundry-runs/11111111-1111-4111-8111-111111111111",
+  AZURE_FOUNDRY_TOKEN_REFRESH_BEARER: "explicit-foundry-refresh-token",
+  AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX: "1800000000",
+  PAPERCLIP_FOUNDRY_MCP_URL: "https://relay.example.test/api/mcp/foundry-runs/token-1",
+  PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN: "explicit-foundry-mcp-token",
+  PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "1",
+  AZURE_FOUNDRY_UNRELATED_SECRET: "must-not-cross",
+}])("forwards only explicitly supplied Azure Foundry launch bindings at the runner boundary (%j)", (environment: NodeJS.ProcessEnv | undefined) => {
+  const names = [
+    "AZURE_FOUNDRY_BEARER_TOKEN",
+    "AZURE_FOUNDRY_AUTH_MODE",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+    "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
+    "PAPERCLIP_FOUNDRY_MCP_URL",
+    "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
+    "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",
+  ] as const;
+  for (const name of names) vi.stubEnv(name, "ambient-must-not-cross");
+  const launches: RunnerProcessLaunchSpec[] = [];
+  try {
+    spawnRunner({
+      connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+      stateDirectory: "/tmp/paperclip-runner-test", identity, ticket: "bootstrap-ticket",
+      maxOutboxBytes: 256 * 1024, p0ReserveBytes: 64 * 1024,
+      runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest, environment,
+      processLauncher: spec => {
+        launches.push(spec);
+        return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true },
+          completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+      },
+    });
+    expect(launches).toHaveLength(1);
+    for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
+    expect(launches[0]!.environment.AZURE_FOUNDRY_UNRELATED_SECRET).toBeUndefined();
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it("preserves only bounded GitHub credential projection at the runner spawn boundary", () => {
   const launches: RunnerProcessLaunchSpec[] = [];
   spawnRunner({

@@ -357,6 +357,67 @@ describe("useTakeoverScrollScrub", () => {
     expect(scroller!.scrollTop).toBe(1140);
   });
 
+  it("does not forward wheel events to the thread when hovering over an inner scrollable text container at its top", () => {
+    const { scroller, body } = mountWithGeometry();
+    const preview = document.createElement("div");
+    preview.style.overflowY = "auto";
+    mockGeometry(preview, { clientHeight: 160, scrollHeight: 420, height: 160 });
+    preview.scrollTop = 0;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    preview.appendChild(svg);
+    body.appendChild(preview);
+
+    const wheelAtTop = new WheelEvent("wheel", { deltaY: -80, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      preview.dispatchEvent(wheelAtTop);
+    });
+    expect(wheelAtTop.defaultPrevented).toBe(true);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    const wheelOnSvg = new WheelEvent("wheel", { deltaY: -80, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      svg.dispatchEvent(wheelOnSvg);
+    });
+    expect(wheelOnSvg.defaultPrevented).toBe(true);
+    expect(scroller!.scrollTop).toBe(1200);
+  });
+
+  it("absorbs same-direction momentum at the top of a scrollable takeover card instead of collapsing it", () => {
+    vi.useFakeTimers();
+    const { scroller, takeover } = mountWithGeometry();
+    takeover.style.overflowY = "auto";
+    mockGeometry(takeover, { clientHeight: 300, scrollHeight: 520, height: 300 });
+    takeover.scrollTop = 20;
+
+    const wheelInnerUp = new WheelEvent("wheel", { deltaY: -40, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      takeover.dispatchEvent(wheelInnerUp);
+    });
+    expect(wheelInnerUp.defaultPrevented).toBe(false);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    takeover.scrollTop = 0;
+    act(() => {
+      vi.advanceTimersByTime(16);
+    });
+    const wheelMomentumUp = new WheelEvent("wheel", { deltaY: -90, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      takeover.dispatchEvent(wheelMomentumUp);
+    });
+    expect(wheelMomentumUp.defaultPrevented).toBe(false);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    const wheelFreshUp = new WheelEvent("wheel", { deltaY: -60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      takeover.dispatchEvent(wheelFreshUp);
+    });
+    expect(wheelFreshUp.defaultPrevented).toBe(true);
+    expect(scroller!.scrollTop).toBe(1140);
+  });
+
   it("preserves scrubbed compact state when a new takeover mounts while already scrolled up", () => {
     function SwitchTakeoverHarness() {
       const [key, setKey] = useState("takeover-a");

@@ -447,6 +447,20 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
         warmAttachState: { ...fixture.input.warmAttachState, codeModeEnabled: true },
       }),
     ).toBe("code_mode_mismatch");
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...fixture.input,
+        currentInteractiveDecisionViewsEnabled: true,
+        warmAttachState: { ...fixture.input.warmAttachState, interactiveDecisionViewsEnabled: false },
+      }),
+    ).toBe("decision_views_mismatch");
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...fixture.input,
+        currentInteractiveDecisionViewsEnabled: false,
+        warmAttachState: { ...fixture.input.warmAttachState, interactiveDecisionViewsEnabled: true },
+      }),
+    ).toBe("decision_views_mismatch");
     fixture.release();
     expect(canFastPathWarmSessionAttach(fixture.input)).toBe(false);
   });

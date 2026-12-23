@@ -97,7 +97,8 @@ export type CapabilityInteractionKind =
   | "checkbox"
   | "questions"
   | "suggest_tasks"
-  | "item_verdicts";
+  | "item_verdicts"
+  | "decision_view";
 
 export interface CapabilityFixtureInteraction {
   id: string;

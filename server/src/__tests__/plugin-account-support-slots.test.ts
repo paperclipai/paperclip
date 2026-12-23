@@ -8,6 +8,7 @@ describe("account and support UI action slots", () => {
     "sidebarFooterAction",
     "sidebarAccountMenuAction",
     "sidebarAccountMenuHeaderMeta",
+    "onboardingStepBanner",
   ] as const;
 
   for (const slotType of slotTypes) {

@@ -1,4 +1,4 @@
-import { uiStyle } from "@/lib/ui-refresh";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -585,6 +585,19 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     main.addEventListener("scroll", recordScroll, { passive: true });
     return () => main.removeEventListener("scroll", recordScroll);
   }, []);
+
+  const taskPage = !isMobile && uiRefresh && streamlinedUiEnabled && companyPathSegments[0] === "issues"
+    ? (isTaskDetailRoute ? "detail" : "list")
+    : null;
+  const previousTaskPage = useRef(taskPage);
+  useLayoutEffect(() => {
+    const previous = previousTaskPage.current;
+    previousTaskPage.current = taskPage;
+    const main = mainContentRef.current;
+    if (!main || !previous || !taskPage || previous === taskPage) return;
+    main.dataset.taskTransition = taskPage === "detail" ? "open" : "return";
+    return () => { delete main.dataset.taskTransition; };
+  }, [taskPage, location.pathname]);
 
   useLayoutEffect(() => {
     const main = mainContentRef.current;

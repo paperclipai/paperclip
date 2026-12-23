@@ -1115,6 +1115,12 @@ export function redactAgentAdapterConfig(
 
 function redactSensitiveTextCore(input: string): string {
   let result = input;
+  if (result.includes("/api/mcp/foundry-runs/")) {
+    result = result.replace(
+      /(\/api\/mcp\/foundry-runs\/)[A-Za-z0-9_-]{16,}/g,
+      `$1${REDACTED_EVENT_VALUE}`,
+    );
+  }
   if (AUTHORIZATION_WORD_HINT_RE.test(result)) {
     result = redactAuthorizationCredentials(result);
   }

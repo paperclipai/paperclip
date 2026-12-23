@@ -4,9 +4,9 @@ import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice, AiConnectionBinding } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
-import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
+import { blocksAgentCreate, resolveOnboardingRunner, resolveOnboardingUpdateRunner, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
-import { agentHarnessType, agentRunner, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
+import { agentHarnessType, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { useAgentPrewarm } from "../hooks/useAgentPrewarm";
@@ -33,7 +33,7 @@ import {
   useManagedAiHarnessChoices,
   useOnboardingAutoAssignManagedHarness,
 } from "./new-agent/ManagedAiHarnessTiles";
-import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
+import { OnboardingCloudProviderSetup, OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
 import { OnboardingManagedHarnessStep } from "./onboarding/OnboardingManagedHarnessStep";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@paperclipai/shared";
@@ -125,6 +125,7 @@ import {
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
 import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
+import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
 import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { FooterNav } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
@@ -997,6 +998,7 @@ function OnboardingWizardInner({
       setStartingCloudTrial(false);
     }
   }
+  const adapterNeedsNoManagedSandbox = getCapabilities(adapterType).needsNoManagedSandbox === true;
   const loginEnvironmentResolution = useMemo(() => {
     try {
       return { environmentId: resolveAdapterTestEnvironmentId({
@@ -1006,6 +1008,7 @@ function OnboardingWizardInner({
         managedSandboxOnly: experimentalSettingsForLogin?.enableManagedSandboxOnly === true,
         managedSandboxEnvironmentId: resolveManagedSandboxEnvironmentId(loginEnvironmentList),
         visibleEnvironmentIds: loginEnvironmentList.map((environment) => environment.id),
+        needsNoManagedSandbox: adapterNeedsNoManagedSandbox,
       }), error: null };
     } catch (error) {
       return { environmentId: null, error: error instanceof Error ? error.message : "Could not resolve the execution environment." };
@@ -1015,6 +1018,7 @@ function OnboardingWizardInner({
     instanceSettingsForLogin?.defaultEnvironmentId,
     loginEnvironmentList,
     experimentalSettingsForLogin?.enableManagedSandboxOnly,
+    adapterNeedsNoManagedSandbox,
   ]);
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
   const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
@@ -1858,8 +1862,6 @@ function OnboardingWizardInner({
     }
     const selection = adapterSetupSelectionRef.current;
     const savedAgent = existingAgent ?? restoredSetup;
-    const testRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
-      ? agentRunner(existingAgent.adapterType) : runner;
     const selectionIsCurrent = () => isCurrent() && adapterSetupSelectionRef.current === selection;
     adapterEnvErrorSelectionRef.current = null;
     setAdapterEnvLoading(true);
@@ -1914,6 +1916,7 @@ function OnboardingWizardInner({
           // Pass the visible ids so the resolver redirects that stale local
           // default to the managed sandbox instead of sending the hidden local id.
           visibleEnvironmentIds: environmentList.map((environment) => environment.id),
+          needsNoManagedSandbox: getCapabilities(adapterType).needsNoManagedSandbox === true,
         });
         if (!testIsCurrent()) return null;
         const selectedEnvironment = environmentList.find(environment => environment.id === environmentId);
@@ -2001,6 +2004,12 @@ function OnboardingWizardInner({
           }
           testedConfig = { ...testedConfig, model: resolvedAntigravityModel };
         }
+        const testRunner = resolveOnboardingRunner({
+          runner,
+          existingAgent,
+          adapterType,
+          environmentDriver: selectedEnvironment?.driver,
+        });
         const automaticSubscription = credentialMode === "subscription"
           && isOnboardingAdapterType(adapterType);
         const tested = await selectOnboardingModel({
@@ -2130,8 +2139,23 @@ function OnboardingWizardInner({
       const managedBinding = managedBindingForStep(incomingConnection);
       const existingAgent = createdAgentId ? await agentsApi.get(createdAgentId, createdCompanyId) : undefined;
       if (!isCurrent()) return;
-      const existingRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
-        ? agentRunner(existingAgent.adapterType) : undefined;
+      const saveEnvironment =
+        (existingAgent?.defaultEnvironmentId
+          ? loginEnvironmentList.find((environment) => environment.id === existingAgent.defaultEnvironmentId)
+          : undefined) ?? resolvedLoginEnvironment;
+      const saveRunner = resolveOnboardingRunner({
+        runner,
+        existingAgent,
+        adapterType,
+        environmentDriver: saveEnvironment?.driver,
+      });
+      const existingRunner = saveRunner === "auto" ? undefined : saveRunner;
+      const updateRunner = resolveOnboardingUpdateRunner({
+        runner,
+        existingAgent,
+        adapterType,
+        environmentDriver: saveEnvironment?.driver,
+      });
       const baseAdapterConfig = buildAdapterConfig(existingRunner, existingAgent, managedBinding);
       let storedClaudeLogin: ClaudeOAuthTokenStatusResponse | null = null;
       if (
@@ -2193,7 +2217,7 @@ function OnboardingWizardInner({
         await agentsApi.update(createdAgentId, {
           adapterType: requestAdapterType,
           adapterConfig: hireAdapterConfig,
-          ...(["codex_local", "claude_local"].includes(adapterType) && (runner !== "auto" || existingRunner) ? { runner: existingRunner ?? runner } : {}),
+          ...(updateRunner ? { runner: updateRunner } : {}),
           runtimeConfig: buildSetupRuntimeConfig(existingAgent, managedBinding),
         }, createdCompanyId);
         if (!isCurrent()) return;
@@ -2878,17 +2902,33 @@ function OnboardingWizardInner({
                       </div>
                     </div>
                   )}
-                  {mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination && (
-                    <MobileDesktopNudge
-                      key={createdCompanyId}
-                      destination={desktopOnboardingDestination}
-                      companyId={createdCompanyId}
-                      onDismiss={() => {
-                        setDesktopNudgeDismissedFor(createdCompanyId);
-                        modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
-                      }}
-                    />
-                  )}
+                  <OnboardingStepBannerSlot
+                    step={step}
+                    companyId={createdCompanyId}
+                    companyPrefix={createdCompanyPrefix}
+                    isMobile={mobileOnboardingViewport}
+                    hasSelectedSource={sourcePicked}
+                    hasSetupAgent={Boolean(setupAgentId)}
+                    hasCreatedAgent={Boolean(createdAgentId)}
+                    dismissed={Boolean(createdCompanyId && desktopNudgeDismissedFor === createdCompanyId)}
+                    onDismiss={() => {
+                      if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
+                      modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                    }}
+                    fallback={
+                      mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination ? (
+                        <MobileDesktopNudge
+                          key={createdCompanyId}
+                          destination={desktopOnboardingDestination}
+                          companyId={createdCompanyId}
+                          onDismiss={() => {
+                            setDesktopNudgeDismissedFor(createdCompanyId);
+                            modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                          }}
+                        />
+                      ) : null
+                    }
+                  />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
                       label="Model source"
@@ -2966,6 +3006,34 @@ function OnboardingWizardInner({
                         Claude, Codex, Grok, and Antigravity are unavailable on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
+                    )}
+
+                    {!sourceSelected && createdCompanyId && (
+                      <OnboardingCloudProviderSetup
+                        companyId={createdCompanyId}
+                        agentId={setupAgentId ?? undefined}
+                        environmentId={resolvedLoginEnvironmentId ?? undefined}
+                        disabled={loading || adapterEnvLoading}
+                        onComplete={(binding) => {
+                          const targetAdapter: ProviderAuthAdapterType =
+                            binding.provider === "anthropic" ? "claude_local" : "codex_local";
+                          setSelectedManagedHarnessKey(null);
+                          setAdapterType(targetAdapter);
+                          setRunner("auto");
+                          setCredentialMode("api");
+                          setSourcePicked(true);
+                          setConnectPhase("ready");
+                          setGatewayConnection({
+                            companyId: createdCompanyId,
+                            adapterType: targetAdapter,
+                            binding,
+                          });
+                          setModel("");
+                          setError(null);
+                          setAdapterEnvResult(null);
+                          setAdapterEnvError(null);
+                        }}
+                      />
                     )}
                   </div>
 
@@ -3139,7 +3207,7 @@ function OnboardingWizardInner({
                                 allowDefault={false}
                                 required
                                 groupByProvider={false}
-                                creatable={connectionModels.models.length === 0}
+                                creatable
                                 presentation="native"
                               />
                             )}

@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
@@ -26,6 +26,7 @@ import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
@@ -110,7 +111,15 @@ const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db
     .groupBy(heartbeatRuns.agentId)
     .prepare("execution_projection_running_agent_counts"),
 );
-type WaitingExternalProvider = "muse" | "openai_dot";
+const externalProviderLabels = {
+  muse: "Muse",
+  openai_dot: "Dot",
+  grok_bot: "Grok Bot",
+} as const;
+type WaitingExternalProvider = {
+  provider: keyof typeof externalProviderLabels;
+  offeredAt?: Date;
+};
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
   "cause" | "nextAction"
@@ -193,7 +202,9 @@ export async function executionProjectionsForRuns(
     ? nativeRunIds
     : (nativeRunIds.length ? nativeRunIds : uniqueRunIds);
   const museRunIds = externalRunIds("muse_external");
-  const dotRunIds = externalRunIds("openai_dot_mcp");
+  const dotJournalProviderByRun = new Map<string, typeof dotAgentBindings.$inferSelect.providerKind>();
+  for (const id of externalRunIds("openai_dot_mcp")) dotJournalProviderByRun.set(id, "openai_dot");
+  for (const id of externalRunIds("grok_bot_mcp")) dotJournalProviderByRun.set(id, "grok_bot");
   const queuedRuns = runs.filter((run) => run.status === "queued");
   const unstartedQueuedRuns = queuedRuns.filter((run) => !run.startedAt);
   const unstartedAgentIds = [...new Set(unstartedQueuedRuns.map((run) => run.agentId))];
@@ -221,7 +232,7 @@ export async function executionProjectionsForRuns(
     pending,
     recovery,
     museOffered,
-    dotOffered,
+    dotJournalOffered,
     unstartedAgentRows,
     runningAgentRows,
     routineHolders,
@@ -301,9 +312,13 @@ export async function executionProjectionsForRuns(
           isNull(museRunnerAssignments.nativeAcceptedAt),
         )))
       : Promise.resolve([]),
-    dotRunIds.length
+    dotJournalProviderByRun.size
       ? read(async () => db
-        .select({ runId: dotRunnerAssignments.runId })
+        .select({
+          runId: dotRunnerAssignments.runId,
+          provider: dotAgentBindings.providerKind,
+          offeredAt: dotRunnerAssignments.createdAt,
+        })
         .from(dotRunnerAssignments)
         .innerJoin(dotAgentBindings, and(
           eq(dotAgentBindings.id, dotRunnerAssignments.bindingId),
@@ -314,7 +329,7 @@ export async function executionProjectionsForRuns(
         ))
         .where(and(
           eq(dotRunnerAssignments.companyId, companyId),
-          inUuidArray(dotRunnerAssignments.runId, dotRunIds),
+          inUuidArray(dotRunnerAssignments.runId, [...dotJournalProviderByRun.keys()]),
           sql`${dotRunnerAssignments.status} = 'offered'`,
           isNull(dotRunnerAssignments.acceptedAt),
         )))
@@ -438,8 +453,12 @@ export async function executionProjectionsForRuns(
   ]));
 
   const waitingByRun = new Map<string, WaitingExternalProvider>();
-  for (const row of museOffered) waitingByRun.set(row.runId, "muse");
-  for (const row of dotOffered) waitingByRun.set(row.runId, "openai_dot");
+  for (const { runId } of museOffered) waitingByRun.set(runId, { provider: "muse" });
+  for (const { runId, provider, offeredAt } of dotJournalOffered) {
+    if (dotJournalProviderByRun.get(runId) === provider) {
+      waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
+    }
+  }
 
   const setupByAgent = new Map(unstartedAgentRows.map((agent) => {
     const op = agent.lifecycleOperation && typeof agent.lifecycleOperation === "object" && !Array.isArray(agent.lifecycleOperation)
@@ -471,9 +490,21 @@ export async function executionProjectionsForRuns(
     ].filter((id): id is string => !!id && id !== run.id))]);
   }
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
+  const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
+  const revisionWaitParentRuns = runs.filter((run) => {
+    if (run.status !== "failed") return false;
+    const coordinator = coordinatorByRun.get(run.id);
+    if (text(coordinator?.failureDetail?.successorRunId)) return false;
+    return (
+      run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
+      coordinator?.failureCode === RUNNER_REVISION_MISMATCH_CODE
+    );
+  });
+  const revisionWaitParentIds = revisionWaitParentRuns.map((run) => run.id);
+  const revisionWaitAgentIds = [...new Set(revisionWaitParentRuns.map((run) => run.agentId))];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -485,7 +516,32 @@ export async function executionProjectionsForRuns(
     distinctPredecessors.length > 0 && distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
       ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
       : Promise.resolve(new Set<string>()),
+    revisionWaitParentIds.length
+      ? read(async () => db
+        .select({
+          id: heartbeatRuns.id,
+          retryOfRunId: heartbeatRuns.retryOfRunId,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            inUuidArray(heartbeatRuns.agentId, revisionWaitAgentIds),
+            inUuidArray(heartbeatRuns.retryOfRunId, revisionWaitParentIds),
+            isNotNull(heartbeatRuns.retryOfRunId),
+            sql`${heartbeatRuns.scheduledRetryReason} = 'runner_revision_wait'`,
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
+      : Promise.resolve([]),
   ]);
+
+  const revisionWaitSuccessorByRun = new Map<string, string>();
+  for (const row of revisionWaitSuccessors) {
+    if (row.retryOfRunId && !revisionWaitSuccessorByRun.has(row.retryOfRunId)) {
+      revisionWaitSuccessorByRun.set(row.retryOfRunId, row.id);
+    }
+  }
 
   const settlingPredecessorKeys = new Set<string>();
   const cleanupRequiredKeys = new Set<string>();
@@ -503,7 +559,6 @@ export async function executionProjectionsForRuns(
     }
   }
 
-  const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
   const responseWaitIssueById = new Map(lookedUpIssues.map((row) => [row.id, row]));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
@@ -535,6 +590,7 @@ export async function executionProjectionsForRuns(
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
         cleanupRequiredKeys.has(run.id),
+        revisionWaitSuccessorByRun.get(run.id) ?? null,
       ),
     );
   }
@@ -566,9 +622,10 @@ export function projectExecution(
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
   predecessorCleanupRequired = false,
+  retrySuccessorRunId: string | null = null,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
-  const successorRunId = text(detail.successorRunId);
+  const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
   const projection: ExecutionProjection = {
     // A live run is always stoppable by the board (POST /heartbeat-runs/:id/cancel);
     // a failed native run is stoppable only while its retry is still pending.
@@ -786,7 +843,8 @@ export function projectExecution(
     }
     if (leaseConfirmed && waitingForProvider) {
       projection.nextAction = "The assignment is offered. Waiting for the external agent to accept it.";
-      return set("waiting_for_provider", `Waiting for ${waitingForProvider === "muse" ? "Muse" : "Dot"}`);
+      if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
+      return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }
     return leaseConfirmed || processConfirmed
       ? set("working", "Working")

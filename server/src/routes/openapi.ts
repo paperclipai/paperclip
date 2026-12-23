@@ -40,6 +40,11 @@ import {
   gitHubRepositoryPageQuerySchema,
   toggleAllGitHubRepositoriesSchema,
   createAiConnectionSchema,
+  microsoftFoundryPreflightRequestSchema,
+  microsoftFoundryPreflightResultSchema,
+  microsoftFoundryConnectionSummarySchema,
+  microsoftFoundryDiscoveredModelSchema,
+  microsoftFoundryDiscoveredAgentSchema,
   updateDecisionModelSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
@@ -1432,6 +1437,7 @@ const RUNTIME_TOOLS_OPERATIONS = new Set([
   "POST /mcp/runtime-tools",
   "POST /runtime-tools/connections/search",
   "POST /runtime-tools/connections/request",
+  "POST /api/mcp/foundry-runs/{runId}",
 ]);
 
 /** A person's own agent reports setup progress with the checklist's bearer token, not a Paperclip sign-in (routes/agent-setup-progress.ts). */
@@ -3866,6 +3872,67 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
+const AI_CONNECTION_MODE_DESCRIPTIONS: Record<string, string> = {
+  shared:
+    "Bind a single saved company AI connection. Requires connectionId, grantId, provider, and method from GET /api/companies/{companyId}/ai-connections.",
+  responsible_user:
+    "Use the responsible user's personal default AI connection for the given provider and method.",
+  delegated:
+    "Bind an explicit personal AI connection grant. Requires connectionId, grantId, provider, and method.",
+  router:
+    "Experimental AI connection-pool routing only (connectionId must be an enabled pool ID). Never use mode 'router' for a single saved connection.",
+};
+
+function annotateAiConnectionSchema(node: JsonSchema): JsonSchema {
+  if (Array.isArray(node.oneOf)) {
+    return {
+      ...node,
+      oneOf: (node.oneOf as JsonSchema[]).map(annotateAiConnectionSchema),
+    };
+  }
+  const properties = node.properties as Record<string, JsonSchema> | undefined;
+  const modeEnum = properties?.mode?.enum as unknown[] | undefined;
+  const mode = typeof modeEnum?.[0] === "string" ? modeEnum[0] : undefined;
+  const modeDescription = mode ? AI_CONNECTION_MODE_DESCRIPTIONS[mode] : undefined;
+  if (!modeDescription || !properties) return node;
+  return {
+    ...node,
+    description: modeDescription,
+    properties: {
+      ...properties,
+      mode: { ...properties.mode, description: modeDescription },
+    },
+  };
+}
+
+function withAiConnectionDescriptions(schema: z.ZodTypeAny): JsonSchema {
+  const jsonSchema = zodToOpenApiSchema(schema);
+  const properties = jsonSchema.properties as Record<string, JsonSchema> | undefined;
+  const runtimeConfig = properties?.runtimeConfig;
+  const runtimeProperties = runtimeConfig?.properties as Record<string, JsonSchema> | undefined;
+  const aiConnection = runtimeProperties?.aiConnection;
+  if (!properties || !runtimeConfig || !runtimeProperties || !aiConnection) {
+    return jsonSchema;
+  }
+  return {
+    ...jsonSchema,
+    properties: {
+      ...properties,
+      runtimeConfig: {
+        ...runtimeConfig,
+        properties: {
+          ...runtimeProperties,
+          aiConnection: {
+            ...annotateAiConnectionSchema(aiConnection),
+            description:
+              "AI connection binding for paperclip_runner agents. Discover saved connections via GET /api/companies/{companyId}/ai-connections. Use mode 'shared' (connectionId, grantId, provider, method) for a single saved company connection, or mode 'responsible_user' (provider, method) for the user's personal default. Never use mode 'router' for a single saved connection — 'router' is only for experimental AI connection pools.",
+          },
+        },
+      },
+    },
+  };
+}
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/agents",
@@ -3873,7 +3940,10 @@ registry.registerPath({
   summary: "Create an agent",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createAgentSchema),
+    body: {
+      content: { "application/json": { schema: withAiConnectionDescriptions(createAgentSchema) } },
+      required: true as const,
+    },
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
@@ -3883,9 +3953,14 @@ registry.registerPath({
   path: "/api/companies/{companyId}/agent-hires",
   tags: ["agents"],
   summary: "Hire an agent",
+  description:
+    "Hire an agent in the company (returns 201; check that lifecycleState reaches 'ready' and validate with POST /api/companies/{companyId}/adapters/paperclip_runner/test-environment). For paperclip_runner agents, discover saved AI connections via GET /api/companies/{companyId}/ai-connections and set runtimeConfig.aiConnection to mode 'shared' (connectionId, grantId, provider, method) for a single saved company connection or mode 'responsible_user' (provider, method) for the user's personal default. Never use mode 'router' for a single saved connection — 'router' is only for experimental AI connection pools. Discover models via GET /api/companies/{companyId}/adapters/paperclip_runner/models (or opencode_local for routed providers).",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createAgentHireSchema),
+    body: {
+      content: { "application/json": { schema: withAiConnectionDescriptions(createAgentHireSchema) } },
+      required: true as const,
+    },
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
@@ -4478,8 +4553,10 @@ registry.registerPath({
       z
         .object({
           source: z.enum(["composer", "onboarding"]).optional(),
+          mode: z.enum(["memory_only", "full"]).optional(),
           previousAgentId: z.string().uuid().optional(),
           projectId: z.string().uuid().nullable().optional(),
+          issueId: z.string().uuid().nullable().optional(),
           mentionedSkillKeys: z
             .array(z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/))
             .max(20)
@@ -4494,6 +4571,23 @@ registry.registerPath({
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/prewarm-stats",
+  tags: ["agents"],
+  summary: "Get process-local prewarm standby lease stats for a company",
+  description:
+    "Returns company-scoped standby lease counters, active count, hit rate, claimed and wasted standby seconds, and active standby guardrail configuration for the serving server process.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+  },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
   },
 });
 
@@ -12492,6 +12586,11 @@ registerCurrentRoute({
 for (const route of [
   ["get", "/api/routines/{id}/revisions", "List routine revisions"],
   [
+    "get",
+    "/api/routines/{id}/revisions/{revisionId}/diff",
+    "Get routine revision diff and lookups",
+  ],
+  [
     "post",
     "/api/routines/{id}/revisions/{revisionId}/restore",
     "Restore a routine revision",
@@ -12847,6 +12946,97 @@ registerCurrentRoute({
   tags: ["ai-connections"],
   summary: "List active runs attributed to an AI connection",
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections",
+  tags: ["ai-connections"],
+  summary: "List Microsoft Foundry project connections visible to the responsible user",
+  responses: {
+    200: r.ok(z.object({
+      connections: z.array(microsoftFoundryConnectionSummarySchema.extend({ enabled: z.boolean() })),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/preflight",
+  tags: ["ai-connections"],
+  summary: "Validate a Microsoft Foundry project connection and discover deployed models and agents",
+  body: microsoftFoundryPreflightRequestSchema,
+  responses: {
+    200: r.ok(microsoftFoundryPreflightResultSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/models",
+  tags: ["ai-connections"],
+  summary: "Discover model deployments on a saved Microsoft Foundry project connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      projectEndpoint: z.string(),
+      openAiBaseUrl: z.string(),
+      models: z.array(microsoftFoundryDiscoveredModelSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/agents",
+  tags: ["ai-connections"],
+  summary: "Discover deployed Hosted Agents on a saved Microsoft Foundry project connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      projectEndpoint: z.string(),
+      portalUrl: z.string(),
+      agents: z.array(microsoftFoundryDiscoveredAgentSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/mcp/foundry-runs/{runId}",
+  tags: ["tool-gateway"],
+  summary: "Handle run-scoped Streamable HTTP MCP JSON-RPC calls from a hired Microsoft Foundry agent",
+  description:
+    "Authenticated exclusively with a run-scoped HMAC bearer token (`Authorization: Bearer <token>`) bound to `{runId}` and verified against the active `heartbeat_runs` row. Path contains only the run UUID, never secret material.",
+  body: z.record(z.string(), z.unknown()),
+  responses: {
+    200: r.ok(),
+    202: r.ok(),
+    401: r.unauthorized,
+  },
 });
 
 registerCurrentRoute({
