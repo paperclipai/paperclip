@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Agent } from "@paperclipai/shared";
 import { createCloudHarnessPolicy } from "./cloud-harness-policy";
 import { sampleHarnesses } from "@/test-support/harness-availability";
-import { bulkAgentDisabledReason, mapBulkAgents, sameBinding } from "./bulk-agent-settings";
+import { bulkAgentDisabledReason, groupBulkProblems, mapBulkAgents, sameBinding } from "./bulk-agent-settings";
 
 it("withholds Cloud bulk model edits for unsupported saved native profiles", () => {
   const agent = { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" }, runtimeConfig: {}, status: "idle" } as unknown as Agent;
@@ -35,5 +35,16 @@ describe("bulk agent writes", () => {
   it("compares binding identity independently of JSON field order", () => {
     expect(sameBinding({ provider: "openai", method: "api_key", mode: "responsible_user" }, { mode: "responsible_user", method: "api_key", provider: "openai" })).toBe(true);
     expect(sameBinding(undefined, { mode: "responsible_user", method: "api_key", provider: "openai" })).toBe(false);
+  });
+});
+
+describe("groupBulkProblems", () => {
+  it("says a problem shared by every agent once, without names", () => {
+    expect(groupBulkProblems([{ name: "Ada", message: "Choose a model." }, { name: "Lena", message: "Choose a model." }], 2))
+      .toEqual([{ names: [], message: "Choose a model." }]);
+  });
+  it("lists the agents a problem applies to when it is not all of them", () => {
+    expect(groupBulkProblems([{ name: "Ada", message: "A" }, { name: "Lena", message: "B" }, { name: "Marta", message: "A" }], 3))
+      .toEqual([{ names: ["Ada", "Marta"], message: "A" }, { names: ["Lena"], message: "B" }]);
   });
 });

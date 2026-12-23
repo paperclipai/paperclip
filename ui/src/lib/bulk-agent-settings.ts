@@ -29,6 +29,12 @@ export function bulkConnectionName(binding: AiRuntimeConnectionBinding | undefin
   return accounts?.connections.find(c => c.id === binding.connectionId && c.grantId === binding.grantId)?.name ?? "Assigned connection";
 }
 
+export function groupBulkProblems(problems: { name: string; message: string }[], total: number) {
+  const groups = new Map<string, string[]>();
+  for (const problem of problems) groups.set(problem.message, [...(groups.get(problem.message) ?? []), problem.name]);
+  return [...groups].map(([message, names]) => ({ names: names.length === total ? [] : names, message }));
+}
+
 /** Bound probes and mutations; failures belong to individual agents. */
 export async function mapBulkAgents<T, R>(items: T[], fn: (item: T) => Promise<R>, concurrency = 4): Promise<PromiseSettledResult<R>[]> {
   const results: PromiseSettledResult<R>[] = new Array(items.length);
