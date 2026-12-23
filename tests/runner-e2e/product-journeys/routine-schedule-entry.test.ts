@@ -37,8 +37,6 @@ async function fixture(fault: "body" | "document-author" | "revision-run" | "cre
   const reads: string[] = [];
   const visited: string[] = [];
   let instructions = "", pastes = 0, triggerCreated = false, responseResolver: ((value: unknown) => void) | undefined;
-  // Model the lazy editor upgrading between the textarea probe and Playwright's
-  // next locator action. A plain fill on the rich editor escapes code fences.
   let fallback = true;
   const routine = () => ({ id: "routine", companyId: "company", title: `Journey QA scheduled routine ${campaignId}`,
     projectId: fault === "creation-project" ? "foreign-project" : project.id, assigneeAgentId: agent.id,

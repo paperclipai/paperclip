@@ -7,9 +7,6 @@ import { build } from "esbuild";
 import { chromium } from "@playwright/test";
 import { fillRoutineCreateForm, enableRoutineScheduleTrigger, setRoutineScheduleEnabled } from "./routine-schedule-ui.ts";
 
-// Render the production form, entity pickers, schedule rows and Radix primitives.
-// Only unrelated display/editor boundaries are replaced. No app, provider or QA
-// credential is needed. The full journey retains independent API readback/grades.
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const uiRoot = path.join(root, "ui");
 const uiRequire = createRequire(path.join(uiRoot, "package.json"));
