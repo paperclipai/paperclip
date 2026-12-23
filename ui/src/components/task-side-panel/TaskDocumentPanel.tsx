@@ -14,6 +14,7 @@ import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { Link, useLocation } from "@/lib/router";
 
 type HeadingNode = { type: string; value?: string; children?: HeadingNode[] };
+type PanelDocument = { document: IssueDocument; historicalPreview: boolean };
 
 function headingText(node: HeadingNode): string {
   if (node.type === "text" || node.type === "inlineCode") return node.value ?? "";
@@ -58,26 +59,27 @@ export function TaskDocumentPanel({
 }) {
   const location = useLocation();
   const [annotationPanelOpen, setAnnotationPanelOpen] = useState(false);
-  const query = useQuery<IssueDocument | null>({
-    queryKey: [...queryKeys.issues.documents(issueId), documentKey, ...(revisionId ? ["revision", revisionId] : []), ...(documentIssueId && companyId ? ["company", companyId] : [])],
+  const query = useQuery<PanelDocument | null>({
+    queryKey: [...queryKeys.issues.documents(issueId), "panel", documentKey, ...(revisionId ? ["revision", revisionId] : []), ...(documentIssueId && companyId ? ["company", companyId] : [])],
     queryFn: async () => {
       try {
         const current = await issuesApi.getDocument(issueId, documentKey);
         if (companyId && current.companyId !== companyId) return null;
-        if (!revisionId) return current;
+        if (!revisionId || revisionId === current.latestRevisionId) return { document: current, historicalPreview: false };
         const revision = await issuesApi.getDocumentRevision(issueId, documentKey, revisionId);
-        return { ...current, title: revision.title, body: revision.body, format: revision.format,
-          latestRevisionId: revision.id, latestRevisionNumber: revision.revisionNumber, updatedAt: revision.createdAt };
+        return { historicalPreview: true, document: { ...current, title: revision.title, body: revision.body, format: revision.format,
+          latestRevisionId: revision.id, latestRevisionNumber: revision.revisionNumber, updatedAt: revision.createdAt } };
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) return null;
         throw error;
       }
     },
-    initialData: revisionId ? undefined : initialDocument,
+    initialData: !revisionId && initialDocument ? { document: initialDocument, historicalPreview: false } : undefined,
   });
 
   const view = useQueryView(query);
-  const document = query.data;
+  const document = query.data?.document;
+  const historicalPreview = query.data?.historicalPreview ?? false;
   const title = document ? documentDisplayTitle(document) : "";
   const body = document?.body ?? "";
   const hasMatchingHeading = useMemo(() => startsWithMatchingHeading(body, title), [body, title]);
@@ -119,7 +121,7 @@ export function TaskDocumentPanel({
           <span>{`Revision ${document.latestRevisionNumber ?? 1}`}</span>
           <span aria-hidden>·</span>
           <span>{`Updated ${new Date(document.updatedAt).toLocaleString()}`}</span>
-          {!revisionId ? <DocumentAnnotationsCountChip
+          {!historicalPreview ? <DocumentAnnotationsCountChip
             issueId={issueId}
             docKey={document.key}
             panelOpen={annotationPanelOpen}
@@ -134,7 +136,7 @@ export function TaskDocumentPanel({
           bodyMarkdown={document.body}
           draftDirty={false}
           draftConflicted={false}
-          historicalPreview={!!revisionId}
+          historicalPreview={historicalPreview}
           locationHash={location.hash}
           panelOpen={annotationPanelOpen}
           onPanelOpenChange={setAnnotationPanelOpen}
