@@ -18,12 +18,13 @@ import { getStartupTracer } from "../instrumentation.js";
 import { logger } from "../middleware/logger.js";
 import { getPaperclipScriptWorkerPoolStats } from "./native-runtime/run-paperclip-script-worker-pool.js";
 import { activeServerMetrics, readLinuxMainThreadCpuMs } from "./server-metrics.js";
-import { isIdleTaskDrainActive } from "./task-admission.js";
+import { isIdleTaskDrainActive, trackIdleWork } from "./task-admission.js";
 
 export const RUNTIME_PERF_SCHEMA = "paperclip.runtime-perf.v1";
 export const RUNTIME_PERF_INTERVAL_ENV = "PAPERCLIP_RUNTIME_PERF_INTERVAL_MS";
 export const DEFAULT_RUNTIME_PERF_INTERVAL_MS = 30_000;
 export const MIN_RUNTIME_PERF_INTERVAL_MS = 5_000;
+export const MAX_RUNTIME_PERF_INTERVAL_MS = 3_600_000;
 export const DEFAULT_RUNTIME_PERF_IDLE_WINDOW_MS = 60_000;
 export const DEFAULT_RUNTIME_PERF_CACHE_TTL_MS = 5_000;
 const EVENT_LOOP_DELAY_RESOLUTION_MS = 20;
@@ -204,6 +205,7 @@ export interface RawPgRuntimeRow {
 }
 
 export interface RawPgTableStatRow {
+  schema_name?: string;
   table_name: string;
   seq_scan: string | number;
   seq_tup_read: string | number;
@@ -241,6 +243,7 @@ export interface RuntimePerfProbes {
   };
   dedicatedConnections: () => DedicatedDbConnectionStats | null;
   isIdleTaskDrainActive: () => boolean;
+  trackIdleWork: <T>(work: () => Promise<T>) => Promise<T>;
   getOtlpEndpoint: () => string | undefined;
   getTracer: () => RuntimePerfTracerLike;
   queryPgRuntime: () => Promise<RawPgRuntimeRow | null>;
@@ -320,12 +323,18 @@ export function normalizeApplicationName(raw: string | null | undefined): string
   return trimmed.replace(UUID_RE, "<uuid>").slice(0, 128);
 }
 
+function formatTableLabel(schemaName: string | undefined, tableName: string): string {
+  const normalizedSchema = (schemaName ?? "public").trim();
+  if (!normalizedSchema || normalizedSchema === "public") return tableName;
+  return `${normalizeApplicationName(normalizedSchema)}.${tableName}`;
+}
+
 export function resolveRuntimePerfIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env[RUNTIME_PERF_INTERVAL_ENV]?.trim();
   if (!raw) return DEFAULT_RUNTIME_PERF_INTERVAL_MS;
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_RUNTIME_PERF_INTERVAL_MS;
-  return Math.max(MIN_RUNTIME_PERF_INTERVAL_MS, Math.trunc(parsed));
+  return Math.min(MAX_RUNTIME_PERF_INTERVAL_MS, Math.max(MIN_RUNTIME_PERF_INTERVAL_MS, Math.trunc(parsed)));
 }
 
 async function defaultQueryPgRuntime(db: Db): Promise<RawPgRuntimeRow | null> {
@@ -348,7 +357,12 @@ async function defaultQueryPgRuntime(db: Db): Promise<RawPgRuntimeRow | null> {
           a.backend_type,
           a.wait_event_type,
           a.wait_event,
-          COALESCE(a.application_name, '') AS application_name,
+          regexp_replace(
+            COALESCE(a.application_name, ''),
+            '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+            '<uuid>',
+            'gi'
+          ) AS application_name,
           GREATEST(0, EXTRACT(EPOCH FROM (now() - COALESCE(a.state_change, a.xact_start, a.query_start, now()))))::double precision AS state_age_sec,
           GREATEST(0, EXTRACT(EPOCH FROM (now() - COALESCE(a.query_start, a.xact_start, a.backend_start, now()))))::double precision AS query_age_sec
         FROM pg_stat_activity a
@@ -435,6 +449,7 @@ async function defaultQueryPgTableStats(db: Db): Promise<RawPgTableStatRow[]> {
   return asRows<RawPgTableStatRow>(
     await db.execute(sql`
       SELECT
+        schemaname::text AS schema_name,
         relname::text AS table_name,
         COALESCE(seq_scan, 0)::text AS seq_scan,
         COALESCE(seq_tup_read, 0)::text AS seq_tup_read,
@@ -445,7 +460,7 @@ async function defaultQueryPgTableStats(db: Db): Promise<RawPgTableStatRow[]> {
         COALESCE(n_tup_del, 0)::text AS n_tup_del,
         COALESCE(n_dead_tup, 0)::text AS n_dead_tup
       FROM pg_stat_user_tables
-      ORDER BY relname ASC
+      ORDER BY schemaname ASC, relname ASC
     `),
   );
 }
@@ -512,13 +527,15 @@ export class RuntimePerfTelemetry {
   private readonly intervalMs: number;
   private readonly idleWindowMs: number;
   private readonly cacheTtlMs: number;
-  private readonly eventLoopDelay: IntervalHistogram | null;
+  private readonly periodicEventLoopDelay: IntervalHistogram | null;
+  private readonly diagnosticsEventLoopDelay: IntervalHistogram | null;
   private readonly gcObserver: PerformanceObserver | null;
 
   private gcTotalPauseMs = 0;
   private gcTotalCount = 0;
   private lastActivityAtMs = 0;
   private lastObservedStatementCount: number;
+  private excludedStatementDelta = 0;
   private periodicCursor: SampleCursor;
   private diagnosticsCursor: SampleCursor;
 
@@ -554,6 +571,7 @@ export class RuntimePerfTelemetry {
       },
       dedicatedConnections: () => (db ? dedicatedDbConnectionStats(db) : null),
       isIdleTaskDrainActive,
+      trackIdleWork: (work) => trackIdleWork(work()),
       getOtlpEndpoint: () => process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() || undefined,
       getTracer: () => getStartupTracer("paperclip.runtime_perf"),
       queryPgRuntime: () => (db ? defaultQueryPgRuntime(db) : Promise.resolve(null)),
@@ -568,10 +586,13 @@ export class RuntimePerfTelemetry {
     this.lastObservedStatementCount = this.probes.statementCount();
 
     if (options.monitorEventLoop !== false) {
-      this.eventLoopDelay = monitorEventLoopDelay({ resolution: EVENT_LOOP_DELAY_RESOLUTION_MS });
-      this.eventLoopDelay.enable();
+      this.periodicEventLoopDelay = monitorEventLoopDelay({ resolution: EVENT_LOOP_DELAY_RESOLUTION_MS });
+      this.periodicEventLoopDelay.enable();
+      this.diagnosticsEventLoopDelay = monitorEventLoopDelay({ resolution: EVENT_LOOP_DELAY_RESOLUTION_MS });
+      this.diagnosticsEventLoopDelay.enable();
     } else {
-      this.eventLoopDelay = null;
+      this.periodicEventLoopDelay = null;
+      this.diagnosticsEventLoopDelay = null;
     }
 
     if (options.observeGc !== false) {
@@ -633,10 +654,20 @@ export class RuntimePerfTelemetry {
     this.lastActivityAtMs = this.probes.wallNow();
   }
 
-  private sampleEventLoopDelayP99Ms(resetHistogram: boolean): number {
-    if (this.eventLoopDelay) {
-      const p99Ns = this.eventLoopDelay.percentile(99);
-      if (resetHistogram) this.eventLoopDelay.reset();
+  /**
+   * Exclude DB statements executed by probes (e.g. `/api/health`) or rejected/unauthenticated
+   * requests so they do not keep the sleep-aware telemetry gate open.
+   */
+  recordExcludedStatements(count: number): void {
+    if (count > 0 && Number.isFinite(count)) {
+      this.excludedStatementDelta += Math.trunc(count);
+    }
+  }
+
+  private sampleEventLoopDelayP99Ms(histogram: IntervalHistogram | null): number {
+    if (histogram) {
+      const p99Ns = histogram.percentile(99);
+      histogram.reset();
       if (p99Ns > 0) return round(p99Ns / 1e6, 3);
     }
     const serverMetrics = activeServerMetrics();
@@ -646,9 +677,16 @@ export class RuntimePerfTelemetry {
     return 0;
   }
 
+  private resetIdlePeriodicBaseline(): void {
+    this.periodicCursor.node = this.captureNodeBaseline();
+    this.periodicCursor.pgDb = null;
+    this.periodicCursor.pgTables = null;
+    this.periodicEventLoopDelay?.reset();
+  }
+
   private async collectSnapshotForCursor(
     cursor: SampleCursor,
-    resetDelayHistogram: boolean,
+    histogram: IntervalHistogram | null,
   ): Promise<RuntimePerfDiagnosticsSnapshot> {
     const [pgRuntimeRow, pgTableRows] = await Promise.all([
       this.probes.queryPgRuntime(),
@@ -672,7 +710,7 @@ export class RuntimePerfTelemetry {
     const deltaStatements = Math.max(0, nowNode.statements - prevNode.statements);
 
     const node: RuntimePerfNodeMetrics = {
-      eventLoopDelayP99Ms: this.sampleEventLoopDelayP99Ms(resetDelayHistogram),
+      eventLoopDelayP99Ms: this.sampleEventLoopDelayP99Ms(histogram),
       eventLoopUtilization: round(this.probes.eventLoopUtilization(nowNode.elu, prevNode.elu).utilization, 4),
       processCpu: round(Math.max(0, nowNode.processCpuMicros - prevNode.processCpuMicros) / 1000 / windowMs, 4),
       mainThreadCpu:
@@ -750,7 +788,9 @@ export class RuntimePerfTelemetry {
     const nextPgTables = new Map<string, PgTableCounters>();
     const tableDeltas: RuntimePerfTableScanMetrics[] = [];
     for (const row of pgTableRows) {
-      const table = row.table_name;
+      const schemaName = (row.schema_name ?? "public").trim() || "public";
+      const tableKey = `${schemaName}\0${row.table_name}`;
+      const tableLabel = formatTableLabel(schemaName, row.table_name);
       const current: PgTableCounters = {
         seqScan: toNonNegNumber(row.seq_scan),
         seqTupRead: toNonNegNumber(row.seq_tup_read),
@@ -760,8 +800,8 @@ export class RuntimePerfTelemetry {
         nTupUpd: toNonNegNumber(row.n_tup_upd),
         nTupDel: toNonNegNumber(row.n_tup_del),
       };
-      nextPgTables.set(table, current);
-      const prev = cursor.pgTables?.get(table);
+      nextPgTables.set(tableKey, current);
+      const prev = cursor.pgTables?.get(tableKey);
       const seqScans = prev ? Math.max(0, current.seqScan - prev.seqScan) : 0;
       const seqTupRead = prev ? Math.max(0, current.seqTupRead - prev.seqTupRead) : 0;
       const idxScans = prev ? Math.max(0, current.idxScan - prev.idxScan) : 0;
@@ -771,7 +811,7 @@ export class RuntimePerfTelemetry {
       const nTupDel = prev ? Math.max(0, current.nTupDel - prev.nTupDel) : 0;
       const nDeadTup = toNonNegNumber(row.n_dead_tup);
       tableDeltas.push({
-        table,
+        table: tableLabel,
         seqScans,
         seqTupRead,
         seqTupReadPerSec: round(seqTupRead / windowSec, 2),
@@ -822,7 +862,10 @@ export class RuntimePerfTelemetry {
 
     const promise = (async () => {
       try {
-        const snapshot = await this.collectSnapshotForCursor(this.diagnosticsCursor, false);
+        const snapshot = await this.collectSnapshotForCursor(
+          this.diagnosticsCursor,
+          this.diagnosticsEventLoopDelay,
+        );
         this.cachedDiagnostics = {
           value: snapshot,
           expiresAtMs: this.probes.wallNow() + this.cacheTtlMs,
@@ -830,6 +873,7 @@ export class RuntimePerfTelemetry {
         return snapshot;
       } finally {
         this.lastObservedStatementCount = this.probes.statementCount();
+        this.excludedStatementDelta = 0;
         this.inFlightDiagnostics = null;
       }
     })();
@@ -845,23 +889,33 @@ export class RuntimePerfTelemetry {
   async runPeriodicTick(): Promise<boolean> {
     if (this.stopped || this.tickInFlight) return false;
     if (!this.isOtlpEndpointConfigured()) return false;
-    if (this.probes.isIdleTaskDrainActive()) return false;
 
     const nowWallMs = this.probes.wallNow();
     const currentStatements = this.probes.statementCount();
-    if (currentStatements > this.lastObservedStatementCount) {
+    const rawStatementDelta = Math.max(0, currentStatements - this.lastObservedStatementCount);
+    const netExternalStatements = Math.max(0, rawStatementDelta - this.excludedStatementDelta);
+    this.excludedStatementDelta = 0;
+    this.lastObservedStatementCount = currentStatements;
+
+    if (netExternalStatements > 0) {
       this.lastActivityAtMs = nowWallMs;
-      this.lastObservedStatementCount = currentStatements;
     }
 
-    if (this.lastActivityAtMs === 0 || nowWallMs - this.lastActivityAtMs > this.idleWindowMs) {
+    if (
+      this.probes.isIdleTaskDrainActive() ||
+      this.lastActivityAtMs === 0 ||
+      nowWallMs - this.lastActivityAtMs > this.idleWindowMs
+    ) {
+      this.resetIdlePeriodicBaseline();
       return false;
     }
 
     this.tickInFlight = true;
     try {
-      const snapshot = await this.collectSnapshotForCursor(this.periodicCursor, true);
-      if (this.stopped) return false;
+      const snapshot = await this.probes.trackIdleWork(() =>
+        this.collectSnapshotForCursor(this.periodicCursor, this.periodicEventLoopDelay),
+      );
+      if (this.stopped || this.probes.isIdleTaskDrainActive()) return false;
       this.emitSpans(snapshot);
       return true;
     } catch (err) {
@@ -869,6 +923,7 @@ export class RuntimePerfTelemetry {
       return false;
     } finally {
       this.lastObservedStatementCount = this.probes.statementCount();
+      this.excludedStatementDelta = 0;
       this.tickInFlight = false;
     }
   }
@@ -951,7 +1006,8 @@ export class RuntimePerfTelemetry {
       this.intervalTimer = null;
     }
     this.gcObserver?.disconnect();
-    this.eventLoopDelay?.disable();
+    this.periodicEventLoopDelay?.disable();
+    this.diagnosticsEventLoopDelay?.disable();
     this.cachedDiagnostics = null;
   }
 }
@@ -967,12 +1023,29 @@ export function stopRuntimePerfTelemetry(telemetry: RuntimePerfTelemetry): void 
   telemetry.stop();
 }
 
+/**
+ * Track authenticated API activity for the sleep-aware telemetry gate while excluding
+ * health/drain probes and unauthenticated/rejected requests (and their DB statements).
+ */
 export function runtimePerfActivityMiddleware(telemetry: RuntimePerfTelemetry): RequestHandler {
-  return (req, _res, next) => {
+  return (req, res, next) => {
     const normalizedPath = req.path.replace(/\/$/, "");
-    if (!PROBE_PATHS.has(normalizedPath)) {
+    const isProbe = PROBE_PATHS.has(normalizedPath);
+    const statementsBefore = databaseStatementCount();
+    let recorded = false;
+    const finalize = () => {
+      if (recorded) return;
+      recorded = true;
+      const authenticated = Boolean(req.actor && req.actor.type !== "none");
+      const rejected = res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 404;
+      if (isProbe || !authenticated || rejected) {
+        telemetry.recordExcludedStatements(Math.max(0, databaseStatementCount() - statementsBefore));
+        return;
+      }
       telemetry.recordActivity();
-    }
+    };
+    res.once("finish", finalize);
+    res.once("close", finalize);
     next();
   };
 }

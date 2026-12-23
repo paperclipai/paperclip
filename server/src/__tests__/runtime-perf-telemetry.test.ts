@@ -11,17 +11,20 @@ import {
   companies,
   companyMemberships,
   createDb,
-  databaseStatementCount,
   instanceUserRoles,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import {
+  MAX_RUNTIME_PERF_INTERVAL_MS,
+  MIN_RUNTIME_PERF_INTERVAL_MS,
   RUNTIME_PERF_LOCK_CONTENTION_ALLOWLIST,
   RUNTIME_PERF_SCHEMA,
   RUNTIME_PERF_SNAPSHOT_ALLOWLIST,
   RUNTIME_PERF_TABLE_SCAN_ALLOWLIST,
   RuntimePerfTelemetry,
   normalizeApplicationName,
+  resolveRuntimePerfIntervalMs,
+  runtimePerfActivityMiddleware,
   type RawPgRuntimeRow,
   type RawPgTableStatRow,
   type RuntimePerfTracerLike,
@@ -420,6 +423,271 @@ describe("runtime-perf-telemetry unit", () => {
       telemetry.stop();
     }
   });
+
+  it("clamps PAPERCLIP_RUNTIME_PERF_INTERVAL_MS between min and max to prevent setInterval overflow", () => {
+    expect(resolveRuntimePerfIntervalMs({})).toBe(30_000);
+    expect(resolveRuntimePerfIntervalMs({ PAPERCLIP_RUNTIME_PERF_INTERVAL_MS: "100" })).toBe(
+      MIN_RUNTIME_PERF_INTERVAL_MS,
+    );
+    expect(resolveRuntimePerfIntervalMs({ PAPERCLIP_RUNTIME_PERF_INTERVAL_MS: "3000000000" })).toBe(
+      MAX_RUNTIME_PERF_INTERVAL_MS,
+    );
+    expect(resolveRuntimePerfIntervalMs({ PAPERCLIP_RUNTIME_PERF_INTERVAL_MS: "45000" })).toBe(45_000);
+  });
+
+  it("excludes probe SQL from activity accounting, tracks idle work, and skips export if drain starts mid-query", async () => {
+    let monoMs = 1_000;
+    let wallMs = 1_700_000_000_000;
+    let statements = 100;
+    let drainActive = false;
+    let trackedCalls = 0;
+    let queryCalls = 0;
+    const { tracer, spans } = createFakeTracer();
+
+    const telemetry = new RuntimePerfTelemetry(null, {
+      startInterval: false,
+      monitorEventLoop: false,
+      observeGc: false,
+      idleWindowMs: 60_000,
+      probes: {
+        now: () => monoMs,
+        wallNow: () => wallMs,
+        statementCount: () => statements,
+        isIdleTaskDrainActive: () => drainActive,
+        trackIdleWork: async (work) => {
+          trackedCalls += 1;
+          return work();
+        },
+        getOtlpEndpoint: () => "http://127.0.0.1:4318",
+        getTracer: () => tracer,
+        queryPgRuntime: async () => {
+          queryCalls += 1;
+          // Simulate idle drain starting while the DB query is in flight.
+          drainActive = true;
+          return null;
+        },
+        queryPgTableStats: async () => [],
+      },
+    });
+
+    try {
+      // Health probe runs SELECT 1 and excludes it: tick stays idle (0 queries, 0 spans).
+      statements += 1;
+      telemetry.recordExcludedStatements(1);
+      expect(await telemetry.runPeriodicTick()).toBe(false);
+      expect(queryCalls).toBe(0);
+      expect(spans).toHaveLength(0);
+
+      // Authenticated activity triggers tick, wrapped in trackIdleWork; drain starts mid-query -> 0 spans exported.
+      telemetry.recordActivity();
+      monoMs += 30_000;
+      wallMs += 30_000;
+      expect(await telemetry.runPeriodicTick()).toBe(false);
+      expect(trackedCalls).toBe(1);
+      expect(queryCalls).toBe(1);
+      expect(spans).toHaveLength(0);
+    } finally {
+      telemetry.stop();
+    }
+  });
+
+  it("resets periodic baseline across idle gaps and keys table deltas by schema + table name", async () => {
+    let monoMs = 10_000;
+    let wallMs = 1_700_000_000_000;
+    let tableRows: RawPgTableStatRow[] = [
+      {
+        schema_name: "public",
+        table_name: "issues",
+        seq_scan: "10",
+        seq_tup_read: "100",
+        idx_scan: "10",
+        idx_tup_fetch: "100",
+        n_tup_ins: "0",
+        n_tup_upd: "0",
+        n_tup_del: "0",
+        n_dead_tup: "0",
+      },
+      {
+        schema_name: "plugin_550e8400-e29b-41d4-a716-446655440000",
+        table_name: "issues",
+        seq_scan: "2",
+        seq_tup_read: "50",
+        idx_scan: "5",
+        idx_tup_fetch: "50",
+        n_tup_ins: "0",
+        n_tup_upd: "0",
+        n_tup_del: "0",
+        n_dead_tup: "0",
+      },
+    ];
+    const { tracer, spans } = createFakeTracer();
+    const telemetry = new RuntimePerfTelemetry(null, {
+      startInterval: false,
+      monitorEventLoop: false,
+      observeGc: false,
+      idleWindowMs: 60_000,
+      probes: {
+        now: () => monoMs,
+        wallNow: () => wallMs,
+        statementCount: () => 0,
+        isIdleTaskDrainActive: () => false,
+        trackIdleWork: (work) => work(),
+        getOtlpEndpoint: () => "http://127.0.0.1:4318",
+        getTracer: () => tracer,
+        queryPgRuntime: async () => null,
+        queryPgTableStats: async () => tableRows,
+      },
+    });
+
+    try {
+      // Idle for 10 minutes: idle tick resets baseline.
+      monoMs += 600_000;
+      wallMs += 600_000;
+      expect(await telemetry.runPeriodicTick()).toBe(false);
+
+      // Resume activity for 30s -> first active tick establishes baseline with ~30s window.
+      telemetry.recordActivity();
+      monoMs += 30_000;
+      wallMs += 30_000;
+      expect(await telemetry.runPeriodicTick()).toBe(true);
+      spans.length = 0;
+
+      // Second active tick with distinct deltas across public.issues and plugin_<uuid>.issues.
+      telemetry.recordActivity();
+      monoMs += 30_000;
+      wallMs += 30_000;
+      tableRows = [
+        {
+          schema_name: "public",
+          table_name: "issues",
+          seq_scan: "15",
+          seq_tup_read: "2100",
+          idx_scan: "20",
+          idx_tup_fetch: "200",
+          n_tup_ins: "1",
+          n_tup_upd: "2",
+          n_tup_del: "0",
+          n_dead_tup: "10",
+        },
+        {
+          schema_name: "plugin_550e8400-e29b-41d4-a716-446655440000",
+          table_name: "issues",
+          seq_scan: "12",
+          seq_tup_read: "1550",
+          idx_scan: "10",
+          idx_tup_fetch: "150",
+          n_tup_ins: "3",
+          n_tup_upd: "4",
+          n_tup_del: "1",
+          n_dead_tup: "20",
+        },
+      ];
+      expect(await telemetry.runPeriodicTick()).toBe(true);
+
+      const tableSpans = spans.filter((s) => s.name === "perf.pg.table_scan");
+      expect(tableSpans).toHaveLength(2);
+      expect(tableSpans.map((s) => s.attributes["perf.pg.table"])).toEqual([
+        "issues",
+        "plugin_<uuid>.issues",
+      ]);
+      expect(tableSpans[0]!.attributes["perf.pg.seq_tup_read"]).toBe(2000);
+      expect(tableSpans[1]!.attributes["perf.pg.seq_tup_read"]).toBe(1500);
+    } finally {
+      telemetry.stop();
+    }
+  });
+
+  it("caches diagnostics snapshots for 5s and coalesces concurrent single-flight calls", async () => {
+    let wallMs = 1_700_000_000_000;
+    let runtimeCalls = 0;
+    let tableCalls = 0;
+    let releaseQuery!: () => void;
+    const queryGate = new Promise<void>((resolve) => {
+      releaseQuery = resolve;
+    });
+    const telemetry = new RuntimePerfTelemetry(null, {
+      startInterval: false,
+      monitorEventLoop: false,
+      observeGc: false,
+      cacheTtlMs: 5_000,
+      probes: {
+        wallNow: () => wallMs,
+        queryPgRuntime: async () => {
+          runtimeCalls += 1;
+          await queryGate;
+          return null;
+        },
+        queryPgTableStats: async () => {
+          tableCalls += 1;
+          return [];
+        },
+      },
+    });
+    try {
+      const p1 = telemetry.collectDiagnosticsSnapshot();
+      const p2 = telemetry.collectDiagnosticsSnapshot();
+      releaseQuery();
+      const [s1, s2] = await Promise.all([p1, p2]);
+      expect(s1).toBe(s2);
+      expect(runtimeCalls).toBe(1);
+      expect(tableCalls).toBe(1);
+
+      // Within 5s TTL: served from cache with 0 DB queries.
+      wallMs += 4_000;
+      const s3 = await telemetry.collectDiagnosticsSnapshot();
+      expect(s3).toBe(s1);
+      expect(runtimeCalls).toBe(1);
+      expect(tableCalls).toBe(1);
+
+      // After 5s TTL: refreshes with 1 new pair of DB queries.
+      wallMs += 2_000;
+      const s4 = await telemetry.collectDiagnosticsSnapshot();
+      expect(s4).not.toBe(s1);
+      expect(runtimeCalls).toBe(2);
+      expect(tableCalls).toBe(2);
+    } finally {
+      telemetry.stop();
+    }
+  });
+
+  it("runtimePerfActivityMiddleware only records authenticated non-probe non-rejected requests", () => {
+    let activityCalls = 0;
+    let excludedTotal = 0;
+    const fakeTelemetry = {
+      recordActivity: () => {
+        activityCalls += 1;
+      },
+      recordExcludedStatements: (n: number) => {
+        excludedTotal += n;
+      },
+    } as unknown as RuntimePerfTelemetry;
+    const middleware = runtimePerfActivityMiddleware(fakeTelemetry);
+
+    const invoke = (path: string, actorType: string | undefined, statusCode: number) => {
+      const listeners = new Map<string, () => void>();
+      const req = { path, actor: actorType ? { type: actorType } : undefined } as any;
+      const res = {
+        statusCode,
+        once(event: string, cb: () => void) {
+          listeners.set(event, cb);
+        },
+      } as any;
+      middleware(req, res, () => {
+        listeners.get("finish")?.();
+      });
+    };
+
+    invoke("/health", "board", 200);
+    invoke("/issues", "none", 401);
+    invoke("/issues", undefined, 401);
+    invoke("/issues", "board", 403);
+    invoke("/unknown", "board", 404);
+    expect(activityCalls).toBe(0);
+    expect(excludedTotal).toBeGreaterThanOrEqual(0);
+
+    invoke("/issues", "board", 200);
+    expect(activityCalls).toBe(1);
+  });
 });
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -607,15 +875,11 @@ describePostgres("GET /api/diagnostics/perf/runtime route", () => {
         expect(first.text).not.toContain(secret);
       }
 
-      // 5s response cache: immediate repeat returns cached snapshot without re-querying PG stats.
-      const stmtsBeforeCached = databaseStatementCount();
+      // 5s response cache: immediate repeat returns exact cached snapshot (identical sampledAt).
       const second = await call(ROUTE_PATH, keys.admin);
       expect(second.status).toBe(200);
       expect(second.body.sampledAt).toBe(first.body.sampledAt);
-      // Auth itself may run 1-2 queries, but should not run the 2 PG telemetry catalog queries on top.
-      const cachedDelta = databaseStatementCount() - stmtsBeforeCached;
       expect(second.body).toEqual(first.body);
-      expect(cachedDelta).toBeLessThanOrEqual(3);
     } finally {
       await app.locals.paperclipShutdown?.();
       await new Promise<void>((resolve, reject) =>
