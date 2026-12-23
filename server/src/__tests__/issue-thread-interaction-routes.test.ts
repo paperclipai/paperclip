@@ -1539,7 +1539,7 @@ describe("issue thread interaction routes", () => {
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       interactionId: "interaction-tool-action",
       actionRequestId: "action-request-1",
-      actor: { agentId: null, userId: "local-board" },
+      actor: { agentId: null, userId: "local-board", canApproveFormalApproval: true },
     });
     const expectedToolAction = {
       toolName: "google_sheets_add_row",

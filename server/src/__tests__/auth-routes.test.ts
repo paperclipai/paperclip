@@ -96,8 +96,6 @@ describe("auth routes", () => {
       user: baseUser,
       sentryDsn: null,
       sentryEnvironment: null,
-      browserTracing: null,
-      browserAnalytics: null,
       onboardingVariant: "baseline",
     });
   });
@@ -111,7 +109,7 @@ describe("auth routes", () => {
     expect(res.body.session.userId).toBe(actorId);
   });
 
-  it("returns null browserAnalytics and browserTracing after private plugin migration", async () => {
+  it("omits retired browserAnalytics and browserTracing fields after private plugin migration", async () => {
     const actor = { type: "board", userId: "user-1", source: "session" } as Express.Request["actor"];
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
     vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "stack-1");
@@ -121,8 +119,8 @@ describe("auth routes", () => {
 
     const res = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
     expect(res.status).toBe(200);
-    expect(res.body.browserAnalytics).toBeNull();
-    expect(res.body.browserTracing).toBeNull();
+    expect(res.body.browserAnalytics).toBeUndefined();
+    expect(res.body.browserTracing).toBeUndefined();
   });
 
   it("preserves the session when optional navigation bootstrap cannot load", async () => {

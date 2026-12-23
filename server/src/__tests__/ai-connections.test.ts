@@ -786,6 +786,45 @@ describe("managed AI connections", () => {
     }
   });
 
+  it("cleans up a Google Antigravity managed runtime home cleanly when acp_token.json is already missing (ENOENT) without poisoning retained cleanup", async () => {
+    const owner = "google-enoent-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const googleCred = JSON.stringify({
+      client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+      client_secret: "fixture-client-secret",
+      refresh_token: "fixture-refresh-token",
+      token_uri: "https://oauth2.googleapis.com/token",
+      scopes: [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/aicode",
+      ],
+    });
+    await service.save(companyId, owner, {
+      provider: "google",
+      method: "subscription",
+      ownership: "personal",
+      name: owner,
+      loginSessionId: "fixture-google",
+      agentIds: [],
+      allAgents: true,
+    }, googleCred);
+    const [row] = await service.quotaAccounts(companyId, owner);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType: "paperclip_runner",
+      binding: { provider: "google", method: "subscription", mode: "responsible_user" },
+      config: { provider: "acpx", acpxAgent: "antigravity" },
+    });
+    // Simulate the temporary auth file disappearing before cleanup runs.
+    await rm(path.join(runtime.home!, "provider", "antigravity-acp", "acp_token.json"), { force: true });
+    await expect(runtime.cleanup()).resolves.toBeUndefined();
+    await expect(access(runtime.home!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(reconcileRetainedAiCleanup(runtime.retainedCleanupScope!)).resolves.toBeUndefined();
+  });
+
   it("rejects preparation when reconnect replaces the selected credential reference", async () => {
     const owner = "replaced-ref-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -1793,6 +1832,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(stored!.config.sourceTemplateKey).toBe("github-copilot");
     const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, stored!.applicationId));
     expect(application).toMatchObject({ applicationKey: "app-gallery:github-copilot", name: "GitHub Copilot", metadata: { sourceTemplateKey: "github-copilot" } });
+  });
+
+  it("refreshes the You.com catalog on reconnect but rejects a switch to another provider", async () => {
+    const intent = { provider: "openai", method: "api_key", name: "You.com", ownership: "personal", allAgents: true } as const;
+    const route = { kind: "youcom-inference", protocol: "chat", auth: "bearer" } as const;
+    const saved = await service.save(companyId, "alice", {
+      ...intent, agentIds: [], routing: { ...route, models: [{ id: "first" }] },
+    }, "first-key");
+    const reconnect = { ...intent, agentIds: [], connectionId: saved.connectionId };
+    const routing = { ...route, models: [{ id: "second" }] };
+    expect(await service.save(companyId, "alice", { ...reconnect, routing }, "second-key")).toEqual(saved);
+    await expect(service.save(companyId, "alice", {
+      ...reconnect, routing: { ...routing, kind: "boundless" },
+    }, "wrong-key")).rejects.toThrow("retain");
+    const [stored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect(stored!.config).toMatchObject({ sourceTemplateKey: route.kind, ai: { routing } });
   });
 
   it("reconnects JSONB routing without changing its identity or access", async () => {

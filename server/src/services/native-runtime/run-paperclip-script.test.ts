@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { HttpError } from "../../errors.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import {
+  RUN_PAPERCLIP_SCRIPT_DEFINITION,
   SCRIPT_CHILD_HEAP_MIB,
   SCRIPT_MAX_LOG_BYTES,
   SCRIPT_MAX_TOOL_CALLS,
@@ -1162,6 +1164,64 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(pollErr?.message).toContain("paperclip_runner_script_run_stopped");
       expect(pollCount).toBeGreaterThanOrEqual(3);
       expect(Date.now() - pollStart).toBeLessThan(2_000);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "lets already-admitted parallel ask_first inner calls finish posting approval cards when Promise.all rejects on approval_required",
+    async () => {
+      const instructions =
+        "A human approval card was posted on task ACME-1. If you have additional independent actions ready to propose that also require approval, call them now in this same turn.";
+      const postedCards: number[] = [];
+      const abortedSteps: number[] = [];
+
+      const err = await executePaperclipScript({
+        tools: [
+          ...baseTools(),
+          {
+            name: "paperclip_call_assigned_tool",
+            description: "Call assigned app tool",
+            readOnly: false,
+          },
+        ],
+        input: {
+          code: `
+            const threads = ["T-182", "T-180", "T-144"];
+            return await Promise.all(
+              threads.map((threadId) =>
+                paperclip.paperclip_call_assigned_tool({
+                  name: "plain:replytothread",
+                  ref: "v1.ref",
+                  arguments: { input: { threadId, markdownContent: "Hi from " + threadId } },
+                }),
+              ),
+            );
+          `,
+          timeoutMs: 5_000,
+        },
+        dispatchToolCall: async ({ stepSeq, signal }) => {
+          await new Promise((resolve) => setTimeout(resolve, stepSeq * 25));
+          if (signal.aborted) {
+            abortedSteps.push(stepSeq);
+            throw new Error("aborted before approval card committed");
+          }
+          postedCards.push(stepSeq);
+          const approvalErr = new HttpError(
+            409,
+            `approval_required: Tool action requires approval. ${instructions}`,
+            { code: "approval_required" },
+          );
+          (approvalErr as Error & { code?: string }).code = "approval_required";
+          throw approvalErr;
+        },
+      }).then(() => null, (caught: Error) => caught);
+
+      expect(abortedSteps).toEqual([]);
+      expect(postedCards.sort()).toEqual([1, 2, 3]);
+      expect(err?.message).toContain("approval_required:");
+      expect(err?.message).toContain(instructions);
+      expect(RUN_PAPERCLIP_SCRIPT_DEFINITION.description).toContain("Promise.allSettled");
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );

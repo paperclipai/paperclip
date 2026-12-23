@@ -15,6 +15,11 @@ import * as workspaceRecovery from "../services/workspace-recovery.js";
 import * as workspaceRecoveryWork from "../services/workspace-recovery-work.js";
 import { idleBackupWakeMarker, markIdleBackupWakeRequired } from "../services/idle-database-backup.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { registerQueuedRunDispatchWork } from "../services/heartbeat/dispatch-work.js";
+import * as runStartHandoverModule from "../services/run-start-handover.js";
+import { notifyRunDispatch, type RunDispatchScope } from "../services/run-dispatch-notifications.js";
 import { decisionService, decisionRetentionService, toolAccessService, githubConnectionEventService, reconcileBuiltInAgentsOnStartup, reconcileCodexLocalManagedHomesOnStartup, reconcilePersistedRuntimeServicesOnStartup, expirePendingInteractionsOnClosedIssues } from "../services/index.js";
 
 import { companies, runDatabaseBackup, type Db } from "@paperclipai/db";
@@ -45,7 +50,14 @@ const managedEnvironmentMocks = vi.hoisted(() => {
 const cloudMigrationMocks = vi.hoisted(() => ({ migrate: vi.fn(async () => null), qualify: vi.fn(async () => null) }));
 vi.mock("../services/cloud-configuration-migration.js", () => ({ migrateCloudConfiguration: cloudMigrationMocks.migrate }));
 vi.mock("../services/cloud-configuration-qualification.js", () => ({ qualifyCloudConfigurationForCurrentImage: cloudMigrationMocks.qualify }));
-vi.mock("../telemetry.js", () => ({ initTelemetry: cloudRuntimeStartupMocks.telemetry, getTelemetryClient: vi.fn(() => null) }));
+vi.mock("../telemetry.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../telemetry.js")>(),
+  initTelemetry: cloudRuntimeStartupMocks.telemetry,
+  getTelemetryClient: vi.fn(() => null),
+  createPluginWorkerTelemetrySink: vi.fn(() => vi.fn(() => "refused" as const)),
+  setServerTelemetryPluginSink: vi.fn(),
+  shutdownTelemetry: vi.fn(async () => {}),
+}));
 // A volume-free start (a deployment listen URL) with its data gate and the
 // cross-controller channels it opens. Off unless a test opts in.
 const volumeFreeMocks = vi.hoisted(() => ({
@@ -179,8 +191,12 @@ const {
       watchdogs: { reconciliationSnapshot: () => ({ revision: "startup-watchdogs:1", reconciled: true }), stop: vi.fn(async () => {}) } })),
     registerDeferredReceiptWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerProviderLimitResumeWork: vi.fn((_coordinator: unknown, _canRun: () => boolean, _prepareChatRetry?: () => unknown) => ({ ready: Promise.resolve() })),
-    registerRunDispatchWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(),
-      retries: { reconciliationSnapshot: () => ({ revision: "startup-retries:1", reconciled: true }), stop: vi.fn(async () => {}) } })),
+    registerQueuedRunDispatchWork: vi.fn((_coordinator: unknown, _canRun: () => boolean):
+      Pick<ReturnType<typeof registerQueuedRunDispatchWork>, "ready" | "wake"> => ({ ready: Promise.resolve(), wake: vi.fn() })),
+    registerScheduledRetryDispatchWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({
+      ready: Promise.resolve(), reconciliationSnapshot: () => ({ revision: "startup-retries:1", reconciled: true }),
+      stop: vi.fn(async () => {}), wake: vi.fn(),
+    })),
     registerScheduledRetryCancellationWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerStoppedInstructionCollectionWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerRetainedNativeSessionCleanupWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(), stop: vi.fn() })),
@@ -1044,7 +1060,8 @@ describe("startServer feedback export wiring", () => {
     expect(heartbeatServiceMock.registerIssueStateRecoveryWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    expect(heartbeatServiceMock.registerRunDispatchWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    expect(heartbeatServiceMock.registerQueuedRunDispatchWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    expect(heartbeatServiceMock.registerScheduledRetryDispatchWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerDeferredReceiptWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerProviderLimitResumeWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.resumeQueuedRuns).not.toHaveBeenCalled();
@@ -1055,7 +1072,7 @@ describe("startServer feedback export wiring", () => {
       expect(typeof chatRetry).toBe("function");
     }
     if (enabled) {
-      const [coordinator, admitted] = heartbeatServiceMock.registerRunDispatchWork.mock.calls[0];
+      const [coordinator, admitted] = heartbeatServiceMock.registerQueuedRunDispatchWork.mock.calls[0];
       const app = await createAppMock.mock.results.at(-1)!.value;
       expect(coordinator).toBe(app.locals.deliveryWork);
       expect(admitted()).toBe(true);
@@ -1978,7 +1995,7 @@ describe("startServer feedback export wiring", () => {
     await startServer(); await settleStartupHousekeeping();
     expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(1);
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(1);
-    expect(heartbeatServiceMock.registerRunDispatchWork).toHaveBeenCalledTimes(1);
+    expect(heartbeatServiceMock.registerQueuedRunDispatchWork).toHaveBeenCalledTimes(1);
     expect(fakeServer.close).not.toHaveBeenCalled();
   });
 
@@ -2013,7 +2030,7 @@ describe("startServer feedback export wiring", () => {
     const gate = volumeFreeMocks.data.mock.invocationCallOrder[0]!;
     expect(volumeFreeMocks.claim.mock.invocationCallOrder[0]).toBeLessThan(gate);
     for (const writer of [createAppMock, heartbeatServiceFactoryMock, deliveryWorkRegisterMock, fakeServer.listen,
-      heartbeatServiceMock.recoverNativeRunsAfterRestart, heartbeatServiceMock.registerRunDispatchWork]) {
+      heartbeatServiceMock.recoverNativeRunsAfterRestart, heartbeatServiceMock.registerQueuedRunDispatchWork]) {
       expect(writer).toHaveBeenCalled();
       expect(Math.min(...writer.mock.invocationCallOrder)).toBeGreaterThan(gate);
     }
@@ -2027,8 +2044,7 @@ describe("startServer feedback export wiring", () => {
     heartbeatServiceMock.registerActiveRunSilenceWork.mockImplementationOnce(() => { throw new Error("silence registration broke"); });
     let releaseDispatch!: () => void;
     const dispatchPass = new Promise<void>((_resolve, reject) => { releaseDispatch = () => reject(new Error("dispatch pass failed")); });
-    heartbeatServiceMock.registerRunDispatchWork.mockImplementationOnce(() => ({ ready: dispatchPass,
-      retries: { reconciliationSnapshot: () => ({ revision: "startup-retries:1", reconciled: true }), stop: vi.fn(async () => {}) } }));
+    heartbeatServiceMock.registerQueuedRunDispatchWork.mockImplementationOnce(() => ({ ready: dispatchPass, wake: vi.fn() }));
     const timer = vi.spyOn(globalThis, "setInterval").mockImplementation(() => 1 as unknown as ReturnType<typeof setInterval>);
     const starting = startServer();
     try {
@@ -2045,7 +2061,7 @@ describe("startServer feedback export wiring", () => {
         heartbeatServiceMock.registerNativePendingEffectWork]) expect(later).toHaveBeenCalledOnce();
       // The failed queues were registered with the coordinator, which retries them.
       expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledOnce();
-      expect(heartbeatServiceMock.registerRunDispatchWork).toHaveBeenCalledOnce();
+      expect(heartbeatServiceMock.registerQueuedRunDispatchWork).toHaveBeenCalledOnce();
       const failures = vi.mocked(logger.error).mock.calls.filter(([fields]) =>
         typeof fields === "object" && fields !== null && "startupRecoveryPass" in fields);
       expect(failures.map(([fields]) => (fields as { startupRecoveryPass: string }).startupRecoveryPass))
@@ -2062,8 +2078,7 @@ describe("startServer feedback export wiring", () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true, heartbeatSchedulerIntervalMs: 30000 }));
     let releaseDispatch!: () => void;
     const dispatchPass = new Promise<void>(resolve => { releaseDispatch = resolve; });
-    heartbeatServiceMock.registerRunDispatchWork.mockImplementationOnce(() => ({ ready: dispatchPass,
-      retries: { reconciliationSnapshot: () => ({ revision: "startup-retries:1", reconciled: true }), stop: vi.fn(async () => {}) } }));
+    heartbeatServiceMock.registerQueuedRunDispatchWork.mockImplementationOnce(() => ({ ready: dispatchPass, wake: vi.fn() }));
     const timer = vi.spyOn(globalThis, "setInterval").mockImplementation(() => 1 as unknown as ReturnType<typeof setInterval>);
     const starting = startServer();
     try {
@@ -2082,6 +2097,83 @@ describe("startServer feedback export wiring", () => {
       await vi.waitFor(() => expect(heartbeatServiceMock.registerStoppedInstructionCollectionWork).toHaveBeenCalledOnce());
       expect(heartbeatServiceMock.registerScheduledRetryCancellationWork).toHaveBeenCalledOnce();
     } finally { releaseDispatch(); await starting.catch(() => {}); timer.mockRestore(); }
+  });
+
+  it("dispatches a committed queued run while startup residual recovery is held", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
+    volumeFreeMocks.config.mockReturnValue("postgres://paperclip@db.internal:5432/paperclip");
+    const beginHandover = vi.fn(async () => {});
+    const createHandover = runStartHandoverModule.createRunStartHandover;
+    const handover = vi.spyOn(runStartHandoverModule, "createRunStartHandover")
+      .mockImplementation(options => ({ ...createHandover(options), begin: beginHandover }));
+    const residual = Promise.withResolvers<void>();
+    const adoption = Promise.withResolvers<{ mode: string }>();
+    heartbeatServiceMock.reconcileHotRestartAdoption.mockReturnValueOnce(adoption.promise);
+    const dispatchAttempt = vi.fn();
+    const database = installDatabaseWorkSignals({
+      execute: vi.fn(),
+      async transaction<T>(transaction: (tx: Pick<Db, "execute">) => Promise<T>) {
+        return transaction({ execute: vi.fn().mockResolvedValue([{ xid: "1" }]) } as unknown as Pick<Db, "execute">);
+      },
+    });
+    let committed = false;
+    const coordinator = createDeliveryWorkCoordinator({ owner: database, canRun: () => true, onError: vi.fn() });
+    heartbeatServiceMock.registerResidualRecoveryWork.mockReturnValueOnce({ ready: residual.promise });
+    heartbeatServiceMock.registerQueuedRunDispatchWork.mockImplementationOnce((_startupCoordinator, canRun) => {
+      return registerQueuedRunDispatchWork(coordinator, {
+        resumeQueuedRunsAfterDrain: async (scope?: RunDispatchScope) => { if (committed) dispatchAttempt(scope); },
+        schedulingSuppressed: async () => false,
+      }, canRun);
+    });
+    const starting = startServer();
+    try {
+      await vi.waitFor(() => expect(heartbeatServiceMock.reconcileHotRestartAdoption).toHaveBeenCalledOnce());
+      expect(heartbeatServiceMock.registerQueuedRunDispatchWork).not.toHaveBeenCalled();
+      adoption.resolve({ mode: "none" });
+      await starting;
+      expect(getStartupRecoveryState().phase).toBe("ready");
+      expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledOnce();
+      await heartbeatServiceMock.registerQueuedRunDispatchWork.mock.results[0]?.value.ready;
+      await database.transaction(async tx => {
+        await notifyRunDispatch(tx, { companyId: "queued-company" });
+        committed = true;
+      });
+      await vi.waitFor(() => expect(dispatchAttempt).toHaveBeenCalledExactlyOnceWith({ companyId: "queued-company" }), { timeout: 2_000 });
+      expect(startupQueuedRunPassOutstanding()).toBe(false);
+      expect(heartbeatServiceMock.registerQueuedRunDispatchWork).toHaveBeenCalledOnce();
+      expect(heartbeatServiceMock.recoverNativeRunsAfterRestart.mock.invocationCallOrder[0])
+        .toBeLessThan(heartbeatServiceMock.registerQueuedRunDispatchWork.mock.invocationCallOrder[0]!);
+      expect(handover).toHaveBeenCalledOnce();
+      expect(beginHandover).not.toHaveBeenCalled();
+      expect(heartbeatServiceMock.registerScheduledRetryDispatchWork).not.toHaveBeenCalled();
+      residual.resolve();
+      await vi.waitFor(() => expect(beginHandover).toHaveBeenCalledOnce());
+      expect(heartbeatServiceMock.registerScheduledRetryDispatchWork.mock.invocationCallOrder[0])
+        .toBeLessThan(beginHandover.mock.invocationCallOrder[0]!);
+    } finally {
+      adoption.resolve({ mode: "none" });
+      residual.resolve();
+      await starting.catch(() => {});
+      await settleStartupHousekeeping();
+      await coordinator.stop();
+      handover.mockRestore();
+    }
+  });
+
+  it("clears the pending queued-run pass if dispatch registration throws", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
+    const residual = Promise.withResolvers<void>();
+    heartbeatServiceMock.registerResidualRecoveryWork.mockReturnValueOnce({ ready: residual.promise });
+    heartbeatServiceMock.registerQueuedRunDispatchWork.mockImplementationOnce(() => { throw new Error("dispatch registration failed"); });
+    try {
+      await startServer();
+      expect(heartbeatServiceMock.registerQueuedRunDispatchWork).toHaveBeenCalledOnce();
+      expect(startupQueuedRunPassOutstanding()).toBe(false);
+      expect(heartbeatServiceMock.registerScheduledRetryDispatchWork).not.toHaveBeenCalled();
+    } finally {
+      residual.resolve();
+      await settleStartupHousekeeping();
+    }
   });
 
   it("closes the bound listener when native startup recovery fails", async () => {

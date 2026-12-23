@@ -116,6 +116,8 @@ type UsePluginSlotsResult = {
   /** True while nothing has loaded yet, including while reconnecting after an outage. */
   isLoading: boolean;
   isDiscoveryLoading: boolean;
+  /** True when the discovery request itself failed (including exhausted transient/429 failures). */
+  hasDiscoveryFailure: boolean;
   isSlotLoading: (pluginIdOrKey?: string | null) => boolean;
   /**
    * Readable copy for a non-transient failure (`describeError`), or null. A
@@ -675,7 +677,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
     if (!queryEnabled) return [];
     const allowedTypes = new Set(slotTypesKey.split("|").filter(Boolean) as PluginUiSlotType[]);
     const rows: ResolvedPluginSlot[] = [];
-    for (const contribution of data ?? []) {
+    for (const contribution of Array.isArray(data) ? data : []) {
       if (
         filters.pluginRef
         && contribution.pluginId !== filters.pluginRef
@@ -715,7 +717,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   const contributions = useMemo(() => {
     if (!queryEnabled) return undefined;
     const pluginIds = new Set(slots.map(slot => slot.pluginId));
-    return data?.filter(contribution => pluginIds.has(contribution.pluginId));
+    return Array.isArray(data) ? data.filter(contribution => pluginIds.has(contribution.pluginId)) : undefined;
   }, [data, queryEnabled, slots]);
   usePluginModuleLoader(contributions);
   const modulesLoaded = contributions ? aggregateLoadState(contributions) === "loaded" : true;
@@ -724,6 +726,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   // loaded the outlets stay collapsed, and the next mount or focus refetches.
   const transientFailure = viewKind === "error" && isTransientError(error);
   const reportedError = viewKind === "error" && !transientFailure ? error : null;
+  const hasDiscoveryFailure = queryEnabled && viewKind === "error";
   const isDiscoveryLoading = queryEnabled && (isQueryLoading || viewKind === "reconnecting" || transientFailure);
   const isLoading = isDiscoveryLoading || (queryEnabled && !modulesLoaded);
   const isSlotLoading = useCallback(
@@ -743,6 +746,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
     slots,
     isLoading,
     isDiscoveryLoading,
+    hasDiscoveryFailure,
     isSlotLoading,
     errorMessage: reportedError ? describeError(reportedError).body : null,
     error: reportedError,

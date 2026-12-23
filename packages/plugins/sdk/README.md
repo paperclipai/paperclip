@@ -1596,7 +1596,34 @@ through plugin entities, state, data handlers, UI, or logs. Agent instance
 secrets retain their existing lifecycle contract. Back up the tenant's existing
 local secrets master key together with its database.
 
-### Project Git credentials
+### Workspace repository identity
+
+Each `PluginWorkspace` from `ctx.projects.listWorkspaces`,
+`getPrimaryWorkspace`, `getWorkspaceForIssue` and `readSnapshots` carries an
+optional `repository` field:
+
+```ts
+repository?: {
+  host: string;          // "github.com", or "host:port" for a non-default HTTPS port
+  path: string;          // "abc/def"; lowercased for github.com
+  canonicalUrl: string;  // "https://github.com/abc/def"
+  hostRepoId: string | null; // GitHub repository ID that Core recorded, if any
+} | null;
+```
+
+Core derives `host`, `path` and `canonicalUrl` from `repoUrl` (HTTPS, `ssh://`,
+`git://` or `git@host:path`), removing credentials, `.git` and trailing
+slashes. `hostRepoId` comes only from the workspace's
+`metadata.githubRepositoryId`; Core never infers it from the URL. The field is
+`null` when the workspace has no recognizable remote URL, and absent on hosts
+that predate it. `repoUrl` is unchanged.
+
+URL-derived fields are lookup hints. A plugin that shares state between
+workspaces, such as one disk per repository, must key it by a verified host ID
+(for example `<host>#id:<hostRepoId>`, see `repositoryIdentityKey` in
+`@paperclipai/shared`) and must confirm that ID with the host itself. Never
+share state because two workspaces have the same path alone.
+
 
 Trusted workspace providers can declare `projects.git-credentials` and call
 `ctx.projects.resolveGitCredential(projectId, workspaceId, companyId)` from the

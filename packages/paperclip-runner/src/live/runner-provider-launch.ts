@@ -10,6 +10,7 @@ import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import type { CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
+import type { ExternalBotProviderKind } from "../contracts/external-provider.js";
 
 // Environment plugins may advertise managed GitHub commands only with the
 // matching Runner source that preserves helper selectors through Claude ACPX.
@@ -19,7 +20,7 @@ export const RUNNER_GITHUB_LAUNCHER_VERSION = 1;
 export interface RunnerProviderLaunchRequirements {
   schema: "paperclip.runner.launch-requirements.v1";
   identity: DurableRecoveryIdentity;
-  provider: NonNullable<CapabilityRunnerdCodexTransportOptions["provider"]>;
+  provider: NonNullable<CapabilityRunnerdCodexTransportOptions["provider"]> | ExternalBotProviderKind | "muse";
   model: string | null;
   approvalPolicy: "never" | "on-request" | "untrusted";
   readOnly: boolean;
@@ -27,7 +28,7 @@ export interface RunnerProviderLaunchRequirements {
   includeCollaborationModeInstructions: boolean;
   settings: Pick<CapabilityRunnerdCodexTransportOptions,
     "acpxAgent" | "acpxMode" | "acpxPermissionMode" | "acpxPermissionModePinned" |
-    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
+    "piThinkingLevel" | "claudeEffort" | "grokEffort" | "grokDisableWebSearch" | "managedProfile" | "agentCoreProfile" | "azureFoundryProfile" | "opencodePermissionMode" | "disableCodexWebSearch" | "disableCodexProjectInstructions">;
   instructions: string;
   runtimeContext: NativeRuntimeContextSnapshot | null;
 }
@@ -61,7 +62,7 @@ export function runnerProviderLaunchRequirements(
       acpxPermissionMode: options.acpxPermissionMode,
       acpxPermissionModePinned: options.acpxPermissionModePinned,
       piThinkingLevel: options.piThinkingLevel, claudeEffort: options.claudeEffort, grokEffort: options.grokEffort, grokDisableWebSearch: options.grokDisableWebSearch,
-      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile,
+      managedProfile: options.managedProfile, agentCoreProfile: options.agentCoreProfile, azureFoundryProfile: options.azureFoundryProfile,
       opencodePermissionMode: options.opencodePermissionMode,
       ...(options.disableCodexWebSearch === true ? { disableCodexWebSearch: true } : {}),
       ...(options.disableCodexProjectInstructions === true ? { disableCodexProjectInstructions: true } : {}),
@@ -161,8 +162,15 @@ export function validatePreparedRunnerLaunch(
     || prepared.requirementsDigest !== runnerLaunchRequirementsDigest(requirements)
     || !prepared.provider || typeof prepared.provider !== "object") reject();
   const descriptor = prepared.provider;
+  if (requirements.provider === "openai_dot" || requirements.provider === "grok_bot" || requirements.provider === "muse") {
+    if (descriptor.kind !== requirements.provider || descriptor.model !== null || Object.keys(descriptor).length !== 2
+      || requirements.model !== null || requirements.runtimeContext !== null || requirements.instructions !== ""
+      || requirements.approvalPolicy !== "never" || !requirements.readOnly || Object.keys(requirements.settings).length) reject();
+    return;
+  }
   if (!requirements.runtimeContext && descriptor.runtimeContext != null) reject();
-  if (descriptor.kind !== requirements.provider || descriptor.model !== requirements.model) reject();
+  if (descriptor.kind !== requirements.provider) reject();
+  if (requirements.provider !== "azure_foundry" && descriptor.model !== requirements.model) reject();
   if (requirements.provider === "codex" && (descriptor.approvalPolicy !== requirements.approvalPolicy
     || Boolean(descriptor.readOnly) !== requirements.readOnly)) reject();
   if (requirements.provider === "codex" && (requirements.settings.disableCodexWebSearch === true
@@ -241,6 +249,7 @@ export function createRunnerProviderLaunch(
   input: RunnerProviderLaunchEnvironment,
 ): Record<string, unknown> {
   const { identity, instructions: baseInstructions, runtimeContext, settings, provider } = requirements;
+  if (provider === "openai_dot" || provider === "grok_bot" || provider === "muse") return { kind: provider, model: null };
   if (provider === "cursor_cloud") {
     if (input.options.runnerFilesystemRoot || !requirements.model || requirements.readOnly) {
       throw new Error("cursor_cloud_local_controller_required: experimental Cursor Cloud supports standard tasks with a local controller");
@@ -263,6 +272,7 @@ export function createRunnerProviderLaunch(
       : null;
   const managedProfile = settings.managedProfile;
   const agentCoreProfile = settings.agentCoreProfile;
+  const azureFoundryProfile = settings.azureFoundryProfile;
   if (provider === "claude_managed") {
     if (!managedProfile) {
       throw new Error(
@@ -284,6 +294,13 @@ export function createRunnerProviderLaunch(
     if (requestedModel !== agentCoreProfile.model) {
       throw new Error(
         "AWS AgentCore requested model does not match its qualified profile",
+      );
+    }
+  }
+  if (provider === "azure_foundry") {
+    if (!azureFoundryProfile) {
+      throw new Error(
+        "Azure Foundry runner transport requires an Azure Foundry agent profile",
       );
     }
   }
@@ -370,6 +387,22 @@ export function createRunnerProviderLaunch(
                   instructions: baseInstructions,
                   runtimeContext,
                 }
+              : provider === "azure_foundry"
+                ? {
+                    kind: "azure_foundry",
+                    profileId: azureFoundryProfile!.profileId,
+                    connectionId: azureFoundryProfile!.connectionId,
+                    projectEndpoint: azureFoundryProfile!.projectEndpoint,
+                    agentName: azureFoundryProfile!.agentName,
+                    ...(azureFoundryProfile!.agentVersion ? { agentVersion: azureFoundryProfile!.agentVersion } : {}),
+                    protocol: azureFoundryProfile!.protocol,
+                    ...(azureFoundryProfile!.foundryPortalUrl ? { foundryPortalUrl: azureFoundryProfile!.foundryPortalUrl } : {}),
+                    enablePaperclipMcp: azureFoundryProfile!.enablePaperclipMcp,
+                    maxEstimatedSessionCostUsd: azureFoundryProfile!.maxEstimatedSessionCostUsd,
+                    companyContextInstructions: azureFoundryProfile!.companyContextInstructions ?? "",
+                    instructions: baseInstructions,
+                    runtimeContext,
+                  }
               : {
                   kind: provider,
                   provider,

@@ -1,15 +1,73 @@
 import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
-import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
+import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity, TelemetryPluginEvent } from "./types.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
 import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
 } from "@paperclipai/shared";
+import type {
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+} from "./oauth-broker.js";
+export type {
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+} from "./oauth-broker.js";
+export { oauthBrokerErrorData } from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
+export type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+  McpBrokerErrorData,
+} from "./mcp-broker.js";
+export { mcpBrokerErrorData } from "./mcp-broker.js";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -61,6 +119,7 @@ import type {
   ExternalObjectMentionConfidence,
   ExternalObjectMentionSourceKind,
   EnvSecretRefBinding,
+  WebhookBrokerChannel,
 } from "@paperclipai/shared";
 export type { PluginLauncherRenderContextSnapshot } from "@paperclipai/shared";
 
@@ -509,6 +568,36 @@ export interface ListConnectorToolsParams {
 
 export interface ListConnectorToolsResult {
   tools: import("./types.js").ConnectorToolDescriptor[];
+}
+
+/**
+ * Input for the `notifyPluginAvailability` RPC method.
+ * Delivered when a requested plugin or integration becomes available.
+ */
+export interface PluginAvailabilityNotice {
+  /** UUID of the company that owns the availability subscription. */
+  companyId: string;
+  /**
+   * Stable delivery key identifying this availability notification (carried as
+   * `issueId` on the wire). The host may retry delivery after an RPC timeout,
+   * worker crash, or transient failure even if the plugin already sent the
+   * email before the acknowledgement reached the host. Plugin authors MUST
+   * pass `issueId` as the downstream provider's idempotency key to prevent
+   * duplicate emails.
+   */
+  issueId: string;
+  /** Display name of the plugin or integration that is now available. */
+  pluginName: string;
+  /** Verified recipient email address for the availability notification. */
+  email: string;
+}
+
+/**
+ * Result returned by the `notifyPluginAvailability` RPC method.
+ * The host marks the subscription sent only when `accepted` is `true`.
+ */
+export interface PluginAvailabilityNotifyResult {
+  accepted: boolean;
 }
 
 export interface PluginExternalObjectUrlCandidate {
@@ -1434,6 +1523,150 @@ export const DUPLEX_CHANNEL_DATA_NOTIFICATION = "duplexChannel.data";
 /** The worker→host notification method for one duplex channel exit. */
 export const DUPLEX_CHANNEL_EXIT_NOTIFICATION = "duplexChannel.exit";
 
+// ---------------------------------------------------------------------------
+// Generic webhook & channel broker worker methods (`webhooks.broker.provide`)
+// ---------------------------------------------------------------------------
+//
+// SECURITY MODEL: A `webhooks.broker.provide` plugin is strictly an UNTRUSTED
+// transport and cryptography broker. It relays signed requests, unseals
+// broker envelopes, and returns raw/normalized event batches over JSON-RPC.
+// Core ALWAYS enforces cryptographic authenticity before applying side effects:
+//   1. Events carrying canonical provider signatures over raw bytes (`slack`
+//      events/callbacks/form-opens with Slack `v0=` HMAC over `rawBody` +
+//      `timestamp`, and `github` bot events carrying `githubApp` raw bytes +
+//      `x-hub-signature-256`) are forwarded to Core's canonical provider
+//      signature verifiers.
+//   2. Provider event types without a tenant-verifiable provider signature
+//      (ordinary normalized `github` connection events such as `installation`
+//      or `pull_request`, and `imessage-photon` events) MUST carry a valid
+//      host-verified Ed25519 `brokerEventJws` signed by a host-pinned broker
+//      key (configured via `PAPERCLIP_WEBHOOK_BROKER_JWKS` or
+//      `PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS`) and bound to the host's pinned
+//      instance ID, `leaseId`, and canonical event digest. Any event lacking
+//      both a Core-verifiable provider signature and a valid host-verified
+//      `brokerEventJws` fails closed (rejected into `failedEventIds`, never
+//      applied or acknowledged).
+// Core also retains all DB delivery idempotency and DB-only idle-wake checks.
+// A broker plugin NEVER becomes an authority for webhook authenticity or
+// idle-sleep readiness.
+
+/**
+ * Parameters for `setWebhookBinding`: register or deactivate one provider
+ * webhook binding through a `webhooks.broker.provide` plugin.
+ */
+export interface PluginWebhookBrokerSetBindingParams {
+  /** Subject identifier authorizing the binding mutation. */
+  subject: string;
+  /** Company scope of the binding. */
+  companyId: string;
+  /** Stable binding identifier. */
+  id: string;
+  /** Provider installation identifier. */
+  installationId: string;
+  /** Owning connection identifier. */
+  connectionId: string;
+  /** Owning grant identifier. */
+  grantId: string;
+  /** Whether the binding is active (`true`) or deactivated (`false`). */
+  active: boolean;
+  /** Short-lived provider access token required when `active` is `true`. */
+  accessToken?: string;
+}
+
+/**
+ * One leased provider event returned by `leaseBrokerEvents`.
+ *
+ * Core treats every field as untrusted input:
+ * - `slack` events (`slackEvent`, `slackCallback`, `slackFormOpen`) and
+ *   `github` bot events (`payload.githubApp`) must carry canonical raw bytes
+ *   and provider HMAC headers verified independently by Core.
+ * - Normalized `github` connection events and `imessage-photon` events lack a
+ *   tenant-verifiable provider HMAC and MUST carry a host-verifiable Ed25519
+ *   compact JWS in `brokerEventJws` (typ `paperclip-webhook-broker-event+jwt`,
+ *   aud `paperclip-webhook-broker-event/v1`) binding the host-pinned instance
+ *   ID, `leaseId`, and canonical SHA-256 digest of the event; otherwise Core
+ *   fails closed and rejects the event into `failedEventIds`.
+ */
+export interface PluginWebhookBrokerEvent {
+  id: string;
+  provider: "github" | "slack" | "imessage-photon";
+  event: string;
+  action: string | null;
+  installationId: string | null;
+  repositoryId: string | null;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  bindingIds: string[];
+  /**
+   * Optional Ed25519 compact JWS signed by a host-pinned broker key attesting
+   * to the authenticity of this event for the current lease and instance.
+   * Required for event types without a tenant-verifiable provider signature
+   * (ordinary normalized `github` connection events and `imessage-photon`).
+   */
+  brokerEventJws?: string;
+}
+
+/**
+ * Parameters for `leaseBrokerEvents`: request one batch of pending webhook
+ * events for the instance from an operator-managed `webhooks.broker.provide`
+ * plugin.
+ */
+export interface PluginWebhookBrokerLeaseEventsParams {
+  subject: string;
+  companyId: string;
+  /** Requested push-wake protocol version (`0` forces polling fallback, `1` negotiates push wake). */
+  eventWakeVersion?: 0 | 1;
+}
+
+/**
+ * Result of `leaseBrokerEvents`. Returning `null` (or `events: []` with
+ * `leaseId: null`) indicates no queued events. Optional `eventWakeVersion`
+ * reports broker push-wake acceptance even on an empty lease.
+ */
+export interface PluginWebhookBrokerLeaseEventsResult {
+  leaseId: string | null;
+  events: PluginWebhookBrokerEvent[];
+  failedEventIds?: string[];
+  eventWakeVersion?: 1 | null;
+}
+
+/**
+ * Parameters for `acknowledgeBrokerEvents`: acknowledge processed delivery IDs
+ * for a previously leased batch.
+ */
+export interface PluginWebhookBrokerAckEventsParams {
+  subject: string;
+  companyId: string;
+  leaseId: string;
+  deliveryIds: string[];
+  /** When true, request signed form acknowledgement receipts for form deliveries. */
+  includeFormReceipts?: boolean;
+}
+
+/** One signed form acknowledgement receipt returned by `acknowledgeBrokerEvents`. */
+export interface PluginWebhookBrokerFormReceipt {
+  deliveryId: string;
+  receiptJws: string;
+}
+
+/** Result of `acknowledgeBrokerEvents`. */
+export interface PluginWebhookBrokerAckEventsResult {
+  acknowledged: number;
+  formReceipts?: PluginWebhookBrokerFormReceipt[];
+}
+
+/**
+ * Parameters for `runChannelBrokerOperation`: generic opaque signed transport
+ * for channel-specific broker operations. Core validates every returned
+ * receipt, signature, and identity field against local DB state.
+ */
+export interface PluginChannelBrokerOperationParams {
+  channel: WebhookBrokerChannel;
+  subject: string;
+  companyId: string;
+  operation: Record<string, unknown>;
+}
+
 /**
  * Map of host→worker RPC method names to their `[params, result]` types.
  *
@@ -1479,6 +1712,42 @@ export interface HostToWorkerMethods {
   getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
   prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
   revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  /** Read OAuth broker availability, advertised profiles, and MCP OAuth relay endpoints. */
+  getOAuthBrokerStatus: [params: OAuthBrokerStatusParams, result: OAuthBrokerStatusResult];
+  /** Start a brokered OAuth authorization session. Sensitive: never log params or handoff tokens. */
+  startBrokerAuthorization: [
+    params: OAuthBrokerStartAuthorizationParams,
+    result: OAuthBrokerStartAuthorizationResult,
+  ];
+  /** Start a brokered MCP OAuth callback relay session. Sensitive: never log state values. */
+  startMcpOAuthRelaySession: [
+    params: OAuthBrokerStartMcpOAuthRelaySessionParams,
+    result: OAuthBrokerStartMcpOAuthRelaySessionResult,
+  ];
+  /** Redeem an authorization claim for plaintext credentials or MCP relay callback data. Sensitive: never log. */
+  claimBrokerCredentials: [
+    params: OAuthBrokerClaimCredentialsParams,
+    result: OAuthBrokerClaimCredentialsResult,
+  ];
+  /** Refresh an OAuth grant via the broker. Sensitive: never log refreshToken or credentials. */
+  refreshBrokerCredentials: [
+    params: OAuthBrokerRefreshCredentialsParams,
+    result: OAuthBrokerCredentialsPayload,
+  ];
+  /** Revoke an upstream OAuth token via the broker. Sensitive: never log token. */
+  revokeBrokerToken: [
+    params: OAuthBrokerRevokeTokenParams,
+    result: OAuthBrokerRevokeTokenResult,
+  ];
+  resolveFastResponseRuntime: [
+    params: AiProviderFastResponseRequest,
+    result: AiProviderFastResponseResult | null,
+  ];
+  notifyPluginAvailability: [
+    params: PluginAvailabilityNotice,
+    result: PluginAvailabilityNotifyResult,
+  ];
+  emitTelemetryEvent: [params: TelemetryPluginEvent, result: null];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1592,6 +1861,46 @@ export interface HostToWorkerMethods {
     params: PluginDuplexChannelCloseParams,
     result: PluginDuplexChannelCloseResult,
   ];
+  /** Register or deactivate a webhook binding via a `webhooks.broker.provide` plugin. */
+  setWebhookBinding: [
+    params: PluginWebhookBrokerSetBindingParams,
+    result: void,
+  ];
+  /** Lease pending webhook events via an operator-managed `webhooks.broker.provide` plugin. */
+  leaseBrokerEvents: [
+    params: PluginWebhookBrokerLeaseEventsParams,
+    result: PluginWebhookBrokerLeaseEventsResult | null,
+  ];
+  /** Acknowledge leased webhook events (optionally returning signed form receipts). */
+  acknowledgeBrokerEvents: [
+    params: PluginWebhookBrokerAckEventsParams,
+    result: PluginWebhookBrokerAckEventsResult,
+  ];
+  /** Execute an opaque channel broker transport operation (`slack-events`, `slack-forms`, `github-app`, `photon-receiver`). */
+  runChannelBrokerOperation: [
+    params: PluginChannelBrokerOperationParams,
+    result: unknown,
+  ];
+  /** Read MCP broker instance identity and credential generation via an operator-trusted `mcp.broker.provide` plugin. */
+  getMcpBrokerIdentity: [
+    params: McpBrokerIdentityParams,
+    result: McpBrokerIdentityResult,
+  ];
+  /** Publish an MCP client mirror page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpClientMirror: [
+    params: McpBrokerSyncClientMirrorParams,
+    result: McpBrokerSyncClientMirrorResult,
+  ];
+  /** Publish an MCP revocation index page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpRevocationIndex: [
+    params: McpBrokerSyncRevocationIndexParams,
+    result: McpBrokerSyncRevocationIndexResult,
+  ];
+  /** Verify a hosted MCP subscription authority proof via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  verifyMcpSubscriptionAuthority: [
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+    result: McpBrokerVerifySubscriptionAuthorityResult,
+  ];
 }
 
 /** Union of all host→worker method names. */
@@ -1625,6 +1934,15 @@ const optionalWorkerMethods = [
   "getAiProviderCatalog",
   "prepareAiProviderRuntime",
   "revokeAiProviderRuntime",
+  "getOAuthBrokerStatus",
+  "startBrokerAuthorization",
+  "startMcpOAuthRelaySession",
+  "claimBrokerCredentials",
+  "refreshBrokerCredentials",
+  "revokeBrokerToken",
+  "resolveFastResponseRuntime",
+  "notifyPluginAvailability",
+  "emitTelemetryEvent",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",
@@ -1655,6 +1973,14 @@ const optionalWorkerMethods = [
   "duplexChannelWrite",
   "duplexChannelStop",
   "duplexChannelClose",
+  "setWebhookBinding",
+  "leaseBrokerEvents",
+  "acknowledgeBrokerEvents",
+  "runChannelBrokerOperation",
+  "getMcpBrokerIdentity",
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
 ] as const;
 
 // Classify every RPC exactly once while keeping the public arrays usable with any method name.

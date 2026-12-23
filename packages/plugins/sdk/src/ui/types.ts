@@ -344,6 +344,112 @@ export interface PluginSidebarAccountMenuHeaderMetaProps {
 }
 
 /**
+ * Props passed to a plugin component that provides a chat channel setup flow
+ * inside the chat endpoint setup wizard.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginChatSetupMethodProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic channel setup state and callbacks provided by the host wizard. */
+  chatSetupMethod: {
+    /** Chat channel identifier (e.g. `"slack"`). */
+    channel: string;
+    /** Setup method requested by the host (e.g. `"managed"`). */
+    method: string;
+    /** Active company ID for the chat endpoint, if any. */
+    companyId: string | null;
+    /** Chat endpoint currently being configured. */
+    endpoint: {
+      id: string;
+      companyId: string;
+      provider: string;
+      status: string;
+      assignedAgentId: string;
+      assignedAgentName: string;
+      setup?: Record<string, unknown>;
+    };
+    /** Optional assigned agent display metadata. */
+    agent?: {
+      id?: string;
+      name?: string;
+      avatarUrl?: string | null;
+    } | null;
+    /** Whether continuing setup is currently disabled by host validation. */
+    disabled: boolean;
+    /** Whether the setup step may auto-start initial authorization when eligible. */
+    autoStart?: boolean;
+    /** Whether this flow is reconnecting an existing endpoint. */
+    reconnect?: boolean;
+    /** Persist any pending host-side setup details before provisioning. */
+    saveDetails(): Promise<void>;
+    /** Notify the host with an updated chat endpoint snapshot. */
+    onSaved(endpoint: unknown): void;
+    /** Report whether an asynchronous setup operation is in progress. */
+    onBusy(busy: boolean): void;
+    /** Exit setup after saving progress. */
+    onSaveExit(): void;
+    /** Optional callback invoked when the channel connection finishes. */
+    onConnected?: () => void;
+    /** Optional callback invoked to navigate back in the setup flow. */
+    onBack?: () => void;
+  };
+}
+
+/**
+ * Props passed to a plugin banner component rendered inside an onboarding wizard step.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginOnboardingStepBannerProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic onboarding step state and dismiss callback provided by the host wizard. */
+  onboardingStepBanner: {
+    /** Current onboarding wizard step identifier. */
+    step: number;
+    /** Active company ID created during onboarding, if any. */
+    companyId: string | null;
+    /** Whether the host viewport is currently in mobile layout. */
+    isMobile: boolean;
+    /** Whether the user has already picked a model source on the current step. */
+    hasSelectedSource: boolean;
+    /** Whether a provisional setup agent has been created for this onboarding flow. */
+    hasSetupAgent: boolean;
+    /** Whether the agent has already been created in this onboarding flow. */
+    hasCreatedAgent: boolean;
+    /** Whether the banner has been dismissed for the current company. */
+    dismissed: boolean;
+    /** Notify the host when the user dismisses the banner. */
+    onDismiss(): void;
+  };
+}
+
+/**
+ * Mapping of typed UI extension slot names to their React component prop shapes.
+ */
+export interface PluginSlotComponentPropsMap {
+  page: PluginPageProps;
+  companySettingsPage: PluginCompanySettingsPageProps;
+  dashboardWidget: PluginWidgetProps;
+  detailTab: PluginDetailTabProps;
+  sidebar: PluginSidebarProps;
+  routeSidebar: PluginRouteSidebarProps;
+  projectSidebarItem: PluginProjectSidebarItemProps;
+  organizationSwitcher: PluginOrganizationSwitcherProps;
+  companyMembersHeaderAction: PluginCompanyMembersHeaderActionProps;
+  sidebarFooterAction: PluginSidebarFooterActionProps;
+  sidebarAccountMenuAction: PluginSidebarAccountMenuActionProps;
+  sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
+  chatSetupMethod: PluginChatSetupMethodProps;
+  onboardingStepBanner: PluginOnboardingStepBannerProps;
+  commentAnnotation: PluginCommentAnnotationProps;
+  commentContextMenuItem: PluginCommentContextMenuItemProps;
+  settingsPage: PluginSettingsPageProps;
+}
+
+/**
  * Props passed to a plugin sidebar component.
  *
  * A sidebar entry adds a link or section to the application sidebar.
