@@ -4,9 +4,9 @@ import { parseTargetConfig } from "./catalog.js";
 
 function evidence() {
   return { companyId: "company", agentId: "agent", environmentId: "daytona", marker: "answer", model: "model", provider: "opencode", runtimeMode: "native",
-    issue: { id: "task", companyId: "company", workMode: "ask", status: "done", assigneeAgentId: "agent" },
+    issue: { id: "task", companyId: "company", workMode: "standard", status: "done", assigneeAgentId: "agent" },
     runs: [{ id: "run", companyId: "company", agentId: "agent", issueId: "task", status: "succeeded", runtimeMode: "native",
-      contextSnapshot: { paperclipEnvironment: { id: "daytona" } }, runnerProfileJson: { nativeExecutionInput: { provider: { kind: "opencode", model: "model" } } } }],
+      contextSnapshot: { paperclipEnvironment: { id: "daytona" } }, runnerProfileJson: { nativeExecutionInput: { task: { workMode: "ask" }, provider: { kind: "opencode", model: "model" } } } }],
     comments: [{ authorAgentId: "agent", body: "answer" }] };
 }
 describe("attached basic journey oracle", () => {
@@ -14,7 +14,9 @@ describe("attached basic journey oracle", () => {
     expect(questionEvidencePasses(evidence())).toBe(true);
     const changes = [
       (e: ReturnType<typeof evidence>) => { e.issue.companyId = "other"; },
-      (e: ReturnType<typeof evidence>) => { e.issue.workMode = "standard"; },
+      (e: ReturnType<typeof evidence>) => { e.issue.workMode = "ask"; },
+      (e: ReturnType<typeof evidence>) => { e.runs[0]!.runnerProfileJson.nativeExecutionInput.task.workMode = "standard"; },
+      (e: ReturnType<typeof evidence>) => { Reflect.deleteProperty(e.runs[0]!.runnerProfileJson.nativeExecutionInput, "task"); },
       (e: ReturnType<typeof evidence>) => { e.runs[0]!.issueId = "other"; },
       (e: ReturnType<typeof evidence>) => { e.runs[0]!.status = "failed"; },
       (e: ReturnType<typeof evidence>) => { e.runs.push(e.runs[0]!); },
