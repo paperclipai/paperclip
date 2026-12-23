@@ -113,6 +113,22 @@ describe("schema secret fields", () => {
     expect(mark).toHaveBeenCalledWith("adapterConfig", "token", undefined);
   });
 
+  it("binds the latest version when a pinned binding switches to another secret", async () => {
+    const otherId = "44444444-4444-4444-4444-444444444444";
+    mockSecretsApi.list.mockResolvedValue([
+      { id: SECRET_ID, name: "Gateway token", key: "gateway-token", provider: "local_encrypted", status: "active", latestVersion: 3, managedMode: "paperclip_managed" },
+      { id: otherId, name: "Backup token", key: "backup-token", provider: "local_encrypted", status: "active", latestVersion: 1, managedMode: "paperclip_managed" },
+    ]);
+    const mark = vi.fn();
+    const container = await renderFields({
+      mode: "edit", isCreate: false, values: null, set: null as never, mark,
+      config: { token: { type: "secret_ref", secretId: SECRET_ID, version: 3 } },
+    });
+    const select = container.querySelector("select") as HTMLSelectElement;
+    await act(async () => changeValue(select, otherId));
+    expect(mark).toHaveBeenCalledWith("adapterConfig", "token", { type: "secret_ref", secretId: otherId, version: "latest" });
+  });
+
   it("never shows the redacted placeholder as an editable value", async () => {
     const mark = vi.fn();
     const container = await renderFields({

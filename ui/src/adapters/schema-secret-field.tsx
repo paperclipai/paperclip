@@ -62,7 +62,7 @@ export function SchemaSecretField({
       <div className="space-y-2">
         <SecretBindingPicker
           value={binding}
-          onChange={(next) => onChange(next ? schemaSecretRef(next) : undefined)}
+          onChange={(next) => onChange(next ? schemaSecretRef(next.secretId === binding?.secretId ? next : { secretId: next.secretId, version: "latest" }) : undefined)}
           label=""
           ariaLabel={field.label}
           placeholder="Select an existing secret"
