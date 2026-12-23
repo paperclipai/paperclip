@@ -2169,6 +2169,7 @@ export async function claimNativeRestartRecoveries(input: {
         && await getNativeReviewAssignment(tx as unknown as Db, {
           companyId: row.run.companyId, issueId: row.coordinator.issueId, agentId: row.run.agentId,
           contextSnapshot: row.run.contextSnapshot,
+          requireAgentInvokable: row.coordinator.phase !== "retryable_failure",
         }) !== null;
       const ownershipChanged =
         (row.issueAssigneeAgentId !== row.run.agentId && !reviewStillAssigned) || taskClosed;

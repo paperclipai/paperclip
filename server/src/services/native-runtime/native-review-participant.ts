@@ -151,6 +151,7 @@ export async function getNativeReviewAssignment(
     actingRunId?: string;
     issueExecutionRunId?: string | null;
     allowResolvedByRunId?: string;
+    requireAgentInvokable?: boolean;
   },
 ): Promise<NativeReviewAssignment | null> {
   const context = readNativeReviewAssignmentContext(input.contextSnapshot);
@@ -188,7 +189,9 @@ export async function getNativeReviewAssignment(
       )).limit(1).then((rows) => rows[0] ?? null)
     : undefined;
   if (input.actingRunId && !actingRun) return null;
-  const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
+  const invokability = input.requireAgentInvokable === false
+    ? { invokable: true }
+    : await evaluateAgentInvokabilityFromDb(db, agent);
   const valid = validateNativeReviewAssignmentFacts({
     companyId: input.companyId,
     issueId: input.issueId,
