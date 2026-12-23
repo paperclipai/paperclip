@@ -30,6 +30,12 @@ docker run -p 127.0.0.1:8000:8000 -e SESSION_API_KEY=change-me \
   ghcr.io/openhands/agent-server:latest-python
 ```
 
+Then allow the address on the Paperclip server, and restart Paperclip:
+
+```sh
+PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST=http://127.0.0.1:8000
+```
+
 ## Configuration
 
 | Field | Type | Required | Description |
@@ -50,7 +56,7 @@ docker run -p 127.0.0.1:8000:8000 -e SESSION_API_KEY=change-me \
 ## How It Works
 
 1. On the first heartbeat, Paperclip creates a conversation with `POST /api/conversations`. Later heartbeats reuse it while the server URL and working directory stay the same.
-2. Paperclip sends the selected Paperclip skills with the new conversation. The agent sees each skill's name and description, and it loads a skill when it needs it. A resumed conversation keeps the skills it started with.
+2. Paperclip sends the selected Paperclip skills with the new conversation. The agent sees each skill's name and description, and it loads a skill when it needs it. When a skill has more files than `SKILL.md`, such as `scripts/` or `references/`, Paperclip copies the skill folder to `/tmp/paperclip-skills/<agent id>/` on the Agent Server before the run. Hidden files and `node_modules` are not copied. The limit is 200 files and 20 MB for all selected skills. A resumed conversation keeps the skills it started with.
 3. Paperclip sends the wake prompt with `POST /api/conversations/{id}/events` and `run: true`.
 4. Paperclip reads new events with bounded pages from `GET /api/conversations/{id}/events/search`, and it reads the run state from `GET /api/conversations/{id}`.
 5. When the run finishes, Paperclip reports the tokens and cost that this run added to the conversation's LLM metrics.
@@ -70,4 +76,4 @@ A value that looks like a credential is always a secret. This includes `Authoriz
 
 Use a loopback address, a private network, or HTTPS for `serverUrl`, and set `SESSION_API_KEY` on any server that is not on loopback.
 
-Paperclip sends Agent Server requests through its guarded HTTP transport. The transport refuses link-local addresses, such as cloud metadata endpoints, and it pins DNS results. On self-hosted instances, loopback and private addresses are allowed. On cloud-managed instances, a private address must be in `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST`.
+Paperclip sends Agent Server requests through its guarded HTTP transport. The transport refuses link-local addresses, such as cloud metadata endpoints, and it pins DNS results. Loopback and private addresses are refused unless the Paperclip operator adds the origin to `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST`, the same setting as the HTTP adapter. For a local Agent Server, set `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST=http://127.0.0.1:8000` on the Paperclip server. The `serverUrl` of an agent does not change this list.

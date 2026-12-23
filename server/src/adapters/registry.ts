@@ -904,10 +904,7 @@ const cursorCloudAdapter: ServerAdapterModule = {
 function openHandsNetworkDeps(): { fetch: (url: string, init: RequestInit) => Promise<Response> } {
   const network = gatewayAdapterNetwork();
   if (network) return { fetch: (url, init) => network.fetch(url, init) };
-  return {
-    fetch: (url, init) =>
-      guardedHttpAdapterFetch(url, init, { privateEndpointAllowlist: new Set([new URL(url).origin.toLowerCase()]) }),
-  };
+  return { fetch: (url, init) => guardedHttpAdapterFetch(url, init) };
 }
 
 const openHandsAdapter: ServerAdapterModule = {

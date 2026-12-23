@@ -21,6 +21,25 @@ describe("openhands api", () => {
     expect(requests[0]!.init.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it("uploads a file as multipart form data with plain bytes", async () => {
+    const requests: Array<{ url: string; init: RequestInit }> = [];
+    const api = createOpenHandsApi({
+      host: "http://127.0.0.1:8000",
+      fetch: async (url, init) => {
+        requests.push({ url, init });
+        return new Response(JSON.stringify({ file_size: 5 }), { status: 200 });
+      },
+    });
+    await api.uploadFile("/tmp/paperclip-skills/a/deploy/run.sh", new TextEncoder().encode("hello"));
+    expect(requests[0]!.url).toBe("http://127.0.0.1:8000/api/file/upload?path=%2Ftmp%2Fpaperclip-skills%2Fa%2Fdeploy%2Frun.sh");
+    const headers = requests[0]!.init.headers as Record<string, string>;
+    expect(headers["Content-Type"]).toMatch(/^multipart\/form-data; boundary=/);
+    expect(requests[0]!.init.body).toBeInstanceOf(Uint8Array);
+    const body = Buffer.from(requests[0]!.init.body as Uint8Array).toString("utf8");
+    expect(body).toContain('name="file"; filename="run.sh"');
+    expect(body).toContain("hello");
+  });
+
   it("raises an HTTP error with the server detail", async () => {
     const api = createOpenHandsApi({
       host: "http://127.0.0.1:8000",

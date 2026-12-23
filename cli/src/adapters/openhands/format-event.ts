@@ -33,11 +33,13 @@ export function printOpenHandsEvent(raw: string, debug: boolean): void {
     case "MessageEvent":
       console.log((event.source === "agent" ? pc.green : pc.gray)(`${event.source === "agent" ? "assistant" : "user"}: ${text(event.text)}`));
       break;
-    case "ActionEvent":
-      if (text(event.reasoning)) console.log(pc.gray(`thinking: ${text(event.reasoning)}`));
+    case "ActionEvent": {
+      const thinking = text(event.reasoning) || text(event.thought);
+      if (thinking) console.log(pc.gray(`thinking: ${thinking}`));
       console.log(pc.yellow(`tool_call: ${text(event.toolName) || "action"}`));
       if (debug && event.action) console.log(pc.gray(JSON.stringify(event.action, null, 2)));
       break;
+    }
     case "ObservationEvent":
     case "AgentErrorEvent":
     case "UserRejectObservation":

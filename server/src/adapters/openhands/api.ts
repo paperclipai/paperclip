@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { OpenHandsEvent } from "./events.js";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
@@ -25,6 +26,7 @@ export type OpenHandsConversationApi = {
   runConversation(conversationId: string, options?: RequestOptions): Promise<unknown>;
   pauseConversation(conversationId: string, options?: RequestOptions): Promise<unknown>;
   interruptConversation(conversationId: string, options?: RequestOptions): Promise<unknown>;
+  uploadFile(filePath: string, data: Uint8Array<ArrayBuffer>, options?: RequestOptions): Promise<unknown>;
   updateSecrets(
     conversationId: string,
     request: { secrets: Record<string, StaticSecret> },
@@ -101,7 +103,12 @@ function createRequester(options: OpenHandsApiOptions) {
   return async function request<T>(
     method: "GET" | "POST",
     pathName: string,
-    input: { query?: Record<string, string | number | undefined>; body?: unknown; signal?: AbortSignal } = {},
+    input: {
+      query?: Record<string, string | number | undefined>;
+      body?: unknown;
+      raw?: { body: Uint8Array<ArrayBuffer>; contentType: string };
+      signal?: AbortSignal;
+    } = {},
   ): Promise<T> {
     const url = new URL(`${base}${pathName}`);
     for (const [key, value] of Object.entries(input.query ?? {})) {
@@ -109,11 +116,12 @@ function createRequester(options: OpenHandsApiOptions) {
     }
     const headers: Record<string, string> = { Accept: "application/json" };
     if (options.apiKey) headers["X-Session-API-Key"] = options.apiKey;
-    if (input.body !== undefined) headers["Content-Type"] = "application/json";
+    if (input.raw) headers["Content-Type"] = input.raw.contentType;
+    else if (input.body !== undefined) headers["Content-Type"] = "application/json";
     const response = await doFetch(url.toString(), {
       method,
       headers,
-      ...(input.body !== undefined ? { body: JSON.stringify(input.body) } : {}),
+      ...(input.raw ? { body: input.raw.body } : input.body !== undefined ? { body: JSON.stringify(input.body) } : {}),
       signal: requestSignal(timeoutMs, input.signal),
     });
     const text = await response.text();
@@ -131,6 +139,16 @@ function createRequester(options: OpenHandsApiOptions) {
     } catch {
       return text as T;
     }
+  };
+}
+
+async function multipartFile(fileName: string, data: Uint8Array<ArrayBuffer>): Promise<{ body: Uint8Array<ArrayBuffer>; contentType: string }> {
+  const form = new FormData();
+  form.append("file", new Blob([data]), fileName);
+  const encoded = new Request("http://multipart.invalid/", { method: "POST", body: form });
+  return {
+    body: new Uint8Array(await encoded.arrayBuffer()),
+    contentType: encoded.headers.get("content-type") ?? "multipart/form-data",
   };
 }
 
@@ -159,6 +177,10 @@ export function createOpenHandsApi(options: OpenHandsApiOptions): OpenHandsConve
       request("POST", conversationPath(conversationId, "/pause"), { body: {}, signal: opts?.signal }),
     interruptConversation: (conversationId, opts) =>
       request("POST", conversationPath(conversationId, "/interrupt"), { body: {}, signal: opts?.signal }),
+    uploadFile: async (filePath, data, opts) => {
+      const raw = await multipartFile(path.posix.basename(filePath), data);
+      return request("POST", "/api/file/upload", { query: { path: filePath }, raw, signal: opts?.signal });
+    },
     updateSecrets: (conversationId, secrets, opts) =>
       request("POST", conversationPath(conversationId, "/secrets"), { body: secrets, signal: opts?.signal }),
   };

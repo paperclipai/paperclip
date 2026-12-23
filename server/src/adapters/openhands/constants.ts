@@ -17,3 +17,4 @@ export const SESSION_KEY_HEADER = "X-Session-API-Key";
 export const SESSION_KEY_ENV = "OPENHANDS_SESSION_API_KEY";
 export const LLM_API_KEY_ENV = "LLM_API_KEY";
 export const LLM_BASE_URL_ENV = "LLM_BASE_URL";
+export const SKILLS_REMOTE_ROOT = "/tmp/paperclip-skills";

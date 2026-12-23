@@ -9,6 +9,9 @@ import {
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const MAX_DESCRIPTION_CHARS = 1024;
+const MAX_SKILL_FILES = 200;
+const MAX_SKILL_BYTES = 20 * 1024 * 1024;
+const SKIPPED_DIRECTORIES = new Set(["node_modules", "__pycache__"]);
 
 export type OpenHandsSkillPayload = {
   name: string;
@@ -16,10 +19,13 @@ export type OpenHandsSkillPayload = {
   description: string | null;
   is_agentskills_format: true;
   trigger: null;
+  source?: string;
 };
 
+export type SkillFileUpload = { localPath: string; remotePath: string };
+
 export type RuntimeSkillResult =
-  | { ok: true; skills: OpenHandsSkillPayload[] }
+  | { ok: true; skills: OpenHandsSkillPayload[]; uploads: SkillFileUpload[] }
   | { ok: false; reason: string };
 
 function unquote(value: string): string {
@@ -56,11 +62,41 @@ export function splitSkillMarkdown(markdown: string): { description: string | nu
   return { description, body: normalized.slice(match[0].length).trim() };
 }
 
-export async function readRuntimeSkills(config: Record<string, unknown>): Promise<RuntimeSkillResult> {
-  if (!Object.prototype.hasOwnProperty.call(config, "paperclipRuntimeSkills")) return { ok: true, skills: [] };
+async function listSkillFiles(root: string): Promise<{ files: string[]; bytes: number }> {
+  const files: string[] = [];
+  let bytes = 0;
+  const pending = [""];
+  while (pending.length > 0) {
+    const relativeDir = pending.pop()!;
+    const entries = await fs.readdir(path.join(root, relativeDir), { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const relativePath = relativeDir ? path.posix.join(relativeDir, entry.name) : entry.name;
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIRECTORIES.has(entry.name)) pending.push(relativePath);
+        continue;
+      }
+      if (!entry.isFile() || relativePath === "SKILL.md") continue;
+      files.push(relativePath);
+      bytes += (await fs.stat(path.join(root, relativePath))).size;
+    }
+  }
+  return { files: files.sort(), bytes };
+}
+
+export async function readRuntimeSkills(
+  config: Record<string, unknown>,
+  options: { remoteRoot?: string } = {},
+): Promise<RuntimeSkillResult> {
+  if (!Object.prototype.hasOwnProperty.call(config, "paperclipRuntimeSkills")) {
+    return { ok: true, skills: [], uploads: [] };
+  }
   const entries = await readPaperclipRuntimeSkillEntries(config, moduleDir);
   const desired = new Set(resolveLegacyPaperclipDesiredSkillNames(config, entries));
   const skills: OpenHandsSkillPayload[] = [];
+  const uploads: SkillFileUpload[] = [];
+  let totalFiles = 0;
+  let totalBytes = 0;
   for (const entry of entries) {
     if (!desired.has(entry.key)) continue;
     if (isPaperclipSkillSourceMissing(entry)) {
@@ -74,13 +110,40 @@ export async function readRuntimeSkills(config: Record<string, unknown>): Promis
       return { ok: false, reason: `Cannot read skill "${entry.key}": ${message}` };
     }
     const { description, body } = splitSkillMarkdown(markdown);
+    let source: string | undefined;
+    if (options.remoteRoot) {
+      let listed: { files: string[]; bytes: number };
+      try {
+        listed = await listSkillFiles(entry.source);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { ok: false, reason: `Cannot read the files of skill "${entry.key}": ${message}` };
+      }
+      totalFiles += listed.files.length;
+      totalBytes += listed.bytes;
+      if (totalFiles > MAX_SKILL_FILES || totalBytes > MAX_SKILL_BYTES) {
+        return {
+          ok: false,
+          reason: `The selected skills have more than ${MAX_SKILL_FILES} files or ${MAX_SKILL_BYTES / (1024 * 1024)} MB of supporting files.`,
+        };
+      }
+      if (listed.files.length > 0) {
+        const remoteDir = path.posix.join(options.remoteRoot, entry.runtimeName);
+        source = path.posix.join(remoteDir, "SKILL.md");
+        uploads.push({ localPath: path.join(entry.source, "SKILL.md"), remotePath: source });
+        for (const file of listed.files) {
+          uploads.push({ localPath: path.join(entry.source, ...file.split("/")), remotePath: path.posix.join(remoteDir, file) });
+        }
+      }
+    }
     skills.push({
       name: entry.runtimeName,
       content: body,
       description,
       is_agentskills_format: true,
       trigger: null,
+      ...(source ? { source } : {}),
     });
   }
-  return { ok: true, skills };
+  return { ok: true, skills, uploads };
 }

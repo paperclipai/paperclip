@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import {
   createOpenHandsApi,
@@ -47,6 +48,7 @@ import {
   BUSY_RETRY_MS,
   IDLE_SETTLE_MS,
   MAX_BUSY_RETRY_MS,
+  SKILLS_REMOTE_ROOT,
   START_GRACE_MS,
   STOP_GRACE_MS,
 } from "./constants.js";
@@ -59,7 +61,7 @@ import {
 } from "./events.js";
 import { readSession, type OpenHandsSession } from "./session.js";
 import { readRuntimeSkills } from "./skills.js";
-import { diffUsage, readUsageSnapshot } from "./usage.js";
+import { diffUsage, readUsageSnapshot, type RunUsage, type UsageSnapshot } from "./usage.js";
 
 export type { OpenHandsConversationApi } from "./api.js";
 
@@ -317,6 +319,22 @@ function buildAgentSource(input: {
   };
 }
 
+function accountingFor(runUsage: RunUsage, configuredModel: string | null) {
+  const reportedModel = runUsage.model ?? configuredModel;
+  const provider = providerFromModel(reportedModel);
+  return {
+    provider,
+    biller: provider,
+    billingType: "api" as const,
+    model: reportedModel,
+    usage: runUsage.usage,
+    usageBasis: "per_run" as const,
+    ...(runUsage.usageByModel.length > 0 ? { usageByModel: runUsage.usageByModel } : {}),
+    costUsd: runUsage.costUsd,
+    costStatus: runUsage.costUsd > 0 ? ("estimated" as const) : ("unpriced" as const),
+  };
+}
+
 function failure(
   errorCode: string,
   errorMessage: string,
@@ -461,7 +479,9 @@ export async function execute(
     );
   }
 
-  const runtimeSkills = await readRuntimeSkills(config);
+  const runtimeSkills = await readRuntimeSkills(config, {
+    remoteRoot: path.posix.join(SKILLS_REMOTE_ROOT, agent.id.toLowerCase().replace(/[^a-z0-9-]/g, "") || "agent"),
+  });
   if (!runtimeSkills.ok) {
     await onLog("stderr", `${LOG_PREFIX} Cannot start without the selected Paperclip skills: ${runtimeSkills.reason}\n`);
     return failure("openhands_skills_unavailable", `OpenHands cannot start: ${runtimeSkills.reason}`, {
@@ -493,6 +513,7 @@ export async function execute(
     signal: AbortSignal.timeout(Math.max(1000, until - now())),
   });
   let promptSent = false;
+  let usageBefore: UsageSnapshot | null = null;
 
   const stopConversation = async (id: string): Promise<boolean> => {
     const stopDeadline = now() + STOP_GRACE_MS;
@@ -648,6 +669,13 @@ export async function execute(
       await onMeta(meta);
     }
 
+    for (const upload of runtimeSkills.uploads) {
+      await api.uploadFile(upload.remotePath, await fs.readFile(upload.localPath), runRequest());
+    }
+    if (runtimeSkills.uploads.length > 0) {
+      await onLog("stdout", `${LOG_PREFIX} Copied ${runtimeSkills.uploads.length} skill files to the Agent Server.\n`);
+    }
+
     if (!resumed) {
       const created = await api.createConversation({
         ...agentSource,
@@ -688,6 +716,7 @@ export async function execute(
     const tail = new EventTail(api, activeConversationId);
     if (resumed) await tail.seedFromTail(runRequest());
     const before = readUsageSnapshot(await api.getConversation(activeConversationId, runRequest()));
+    usageBefore = before;
 
     promptSent = true;
     try {
@@ -791,20 +820,8 @@ export async function execute(
     const finalConversation = await api.getConversation(activeConversationId, stopRequest(finishBy));
     const finalStatus = asString(finalConversation.execution_status, "unknown");
     const runUsage = diffUsage(before, readUsageSnapshot(finalConversation));
-    const reportedModel = runUsage.model ?? model;
-    const provider = providerFromModel(reportedModel);
     const summary = finalAnswer;
-    const accounting = {
-      provider,
-      biller: provider,
-      billingType: "api" as const,
-      model: reportedModel,
-      usage: runUsage.usage,
-      usageBasis: "per_run" as const,
-      ...(runUsage.usageByModel.length > 0 ? { usageByModel: runUsage.usageByModel } : {}),
-      costUsd: runUsage.costUsd,
-      costStatus: runUsage.costUsd > 0 ? ("estimated" as const) : ("unpriced" as const),
-    };
+    const accounting = accountingFor(runUsage, model);
     const resultJson = {
       conversationId: activeConversationId,
       serverUrl,
@@ -913,6 +930,15 @@ export async function execute(
     if (promptSent && conversationId) {
       stopConfirmed = await stopConversation(conversationId);
     }
+    let failedRunAccounting: ReturnType<typeof accountingFor> | null = null;
+    if (promptSent && conversationId && usageBefore) {
+      try {
+        const latest = await api.getConversation(conversationId, stopRequest(now() + STOP_GRACE_MS));
+        failedRunAccounting = accountingFor(diffUsage(usageBefore, readUsageSnapshot(latest)), model);
+      } catch (usageErr) {
+        await onLog("stderr", `${LOG_PREFIX} Could not read the run usage: ${redact(formatError(usageErr))}\n`);
+      }
+    }
     const stopNote = promptSent && conversationId
       ? stopConfirmed
         ? " The OpenHands conversation was stopped."
@@ -930,6 +956,7 @@ export async function execute(
               : "openhands_request_failed",
       `${message}${stopNote}`,
       {
+        ...(failedRunAccounting ?? {}),
         ...(cancelled ? { signal: "SIGTERM" } : {}),
         ...(timedOut ? { timedOut: true } : {}),
         ...(promptSent ? {} : { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }),

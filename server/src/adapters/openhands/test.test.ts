@@ -41,6 +41,25 @@ describe("openhands testEnvironment", () => {
     );
   });
 
+  it("explains how to allow a private Agent Server address", async () => {
+    const result = await testEnvironment(
+      ctx({ serverUrl: "http://127.0.0.1:8000", model: "openai/gpt-5", env: { LLM_API_KEY: "k" } }),
+      {
+        createServerClient: () => ({
+          getHealth: async () => {
+            throw Object.assign(new Error("Remote URL cannot target private or reserved network addresses"), {
+              code: "remote_http_private_endpoint",
+            });
+          },
+          getServerInfo: async () => ({}),
+        }),
+      },
+    );
+    const check = result.checks.find((item) => item.code === "openhands_server_unreachable");
+    expect(check?.hint).toContain("PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST");
+    expect(check?.hint).toContain("http://127.0.0.1:8000");
+  });
+
   it("reports a rejected session key", async () => {
     const result = await testEnvironment(
       ctx({ serverUrl: "https://agents.example.com", model: "openai/gpt-5", env: { LLM_API_KEY: "k", OPENHANDS_SESSION_API_KEY: "bad" } }),

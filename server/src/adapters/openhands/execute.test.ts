@@ -99,6 +99,10 @@ function createFake(options: FakeOptions = {}) {
       status = "paused";
       return { success: true };
     },
+    async uploadFile(filePath, data) {
+      calls.push({ method: "uploadFile", args: [filePath, Buffer.from(data).toString("utf8")] });
+      return { file_size: data.byteLength };
+    },
     async updateSecrets(id, request) {
       calls.push({ method: "updateSecrets", args: [id, request] });
       return { success: true };
@@ -395,6 +399,56 @@ describe("openhands execute", () => {
         trigger: null,
       },
     ]);
+  });
+
+  it("copies the supporting files of a skill to the Agent Server before it starts", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openhands-skills-"));
+    const skillDir = path.join(root, "deploy");
+    await fs.mkdir(path.join(skillDir, "scripts"), { recursive: true });
+    await fs.mkdir(path.join(skillDir, ".git"));
+    await fs.writeFile(path.join(skillDir, "SKILL.md"), "---\ndescription: Deploy\n---\nRun scripts/deploy.sh.\n");
+    await fs.writeFile(path.join(skillDir, "scripts", "deploy.sh"), "echo deploy\n");
+    await fs.writeFile(path.join(skillDir, ".git", "HEAD"), "ref\n");
+    const fake = createFake();
+    const { ctx } = makeCtx({}, {
+      paperclipRuntimeSkills: [{ key: "acme/deploy", runtimeName: "deploy", source: skillDir }],
+      paperclipSkillSync: { desiredSkills: ["acme/deploy"] },
+    });
+    const result = await execute(ctx, fastDeps(fake.api));
+    expect(result.exitCode).toBe(0);
+    const uploads = fake.calls.filter((call) => call.method === "uploadFile").map((call) => call.args);
+    expect(uploads).toEqual([
+      ["/tmp/paperclip-skills/agent-1/deploy/SKILL.md", "---\ndescription: Deploy\n---\nRun scripts/deploy.sh.\n"],
+      ["/tmp/paperclip-skills/agent-1/deploy/scripts/deploy.sh", "echo deploy\n"],
+    ]);
+    const firstUpload = fake.calls.findIndex((call) => call.method === "uploadFile");
+    const create = fake.calls.findIndex((call) => call.method === "createConversation");
+    expect(firstUpload).toBeLessThan(create);
+    const payload = fake.calls[create]!.args[0] as Record<string, any>;
+    expect(payload.agent_launch_additions.skills[0].source).toBe("/tmp/paperclip-skills/agent-1/deploy/SKILL.md");
+  });
+
+  it("keeps usage and cost when a run fails after the prompt is sent", async () => {
+    const fake = createFake({
+      statuses: Array(10).fill("running"),
+      statsBefore: { usage_to_metrics: { agent: metrics("anthropic/claude-sonnet-4-5", 100, 10, 0, 0.5) } },
+    });
+    let polls = 0;
+    const getConversation = fake.api.getConversation;
+    fake.api.getConversation = async (id, opts) => {
+      const info = await getConversation(id, opts);
+      return polls > 0 ? { ...info, stats: { usage_to_metrics: { agent: metrics("anthropic/claude-sonnet-4-5", 400, 50, 0, 1.75) } } } : info;
+    };
+    fake.api.searchEvents = async () => {
+      polls += 1;
+      if (polls > 1) throw new OpenHandsHttpError(500, "Internal Server Error", "boom");
+      return { items: [], next_page_id: null };
+    };
+    const result = await execute(makeCtx().ctx, fastDeps(fake.api));
+    expect(result.errorCode).toBe("openhands_request_failed");
+    expect(result.costUsd).toBeCloseTo(1.25);
+    expect(result.usage).toMatchObject({ inputTokens: 300, outputTokens: 40 });
+    expect(result.usageBasis).toBe("per_run");
   });
 
   it("refuses to start when a selected skill is missing", async () => {

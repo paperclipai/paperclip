@@ -117,6 +117,7 @@ export async function testEnvironment(
       });
     } catch (err) {
       const status = isOpenHandsHttpError(err) ? err.status : null;
+      const privateRefused = (err as { code?: unknown } | null)?.code === "remote_http_private_endpoint";
       checks.push({
         code: status === 401 || status === 403 ? "openhands_server_auth_failed" : "openhands_server_unreachable",
         level: "error",
@@ -125,7 +126,9 @@ export async function testEnvironment(
           : `Could not reach the Agent Server: ${err instanceof Error ? err.message : String(err)}`,
         hint: status === 401 || status === 403
           ? `Bind the server's SESSION_API_KEY to ${SESSION_KEY_ENV}.`
-          : "Check that the Agent Server is running and reachable from the Paperclip host.",
+          : privateRefused
+            ? `Paperclip refuses private addresses unless the operator allows them. Add ${new URL(serverUrl).origin} to PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST on the Paperclip server.`
+            : "Check that the Agent Server is running and reachable from the Paperclip host.",
       });
     }
   }
