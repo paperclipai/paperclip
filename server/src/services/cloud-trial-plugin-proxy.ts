@@ -87,6 +87,7 @@ export interface PluginProxyTokenContext {
 export type ResolvedPluginProxyUpstream =
   | { kind: "legacy" }
   | { kind: "disabled" }
+  | { kind: "work_requires_model" }
   | { kind: "exhausted" }
   | { kind: "upstream"; upstream: CloudTrialProxyPluginUpstream };
 
@@ -394,6 +395,10 @@ export function createCloudTrialPluginProxyHelper(
         return { kind: "disabled" };
       }
 
+      if (pluginRequiresModelForWorkCompanies.has(tokenRecord.companyId)) {
+        return { kind: "work_requires_model" };
+      }
+
       if (pluginExhaustedCompanies.has(tokenRecord.companyId)) {
         return { kind: "exhausted" };
       }
@@ -433,6 +438,9 @@ export function createCloudTrialPluginProxyHelper(
         "resolveTrialInferenceCredentials",
       ))
     ) {
+      if (pluginRequiresModelForWorkCompanies.has(tokenRecord.companyId)) {
+        return { kind: "work_requires_model" };
+      }
       if (pluginExhaustedCompanies.has(tokenRecord.companyId)) {
         return { kind: "exhausted" };
       }
@@ -689,9 +697,67 @@ export function createCloudTrialPluginProxyHelper(
     const resolvedModel = stripOpenRouterPrefix(creds.model);
     pluginFastResponseModels.set(input.companyId, resolvedModel);
 
-    const upstreamBase = creds.baseUrl;
+    let activeCreds = creds;
     const defaultOpenRouterBase = "https://openrouter.ai/api/v1";
     const guardedFetch: typeof fetch = async (url, init) => {
+      if (pluginRequiresModelForWorkCompanies.has(input.companyId)) {
+        throw new CloudTrialWorkRequiresModelError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId ?? undefined,
+          runId: `fast-response:${input.requestId}`,
+          heldIssueIds: [],
+        });
+      }
+      if (pluginExhaustedCompanies.has(input.companyId)) {
+        throw new CloudTrialExhaustedError(undefined, {
+          companyId: input.companyId,
+          agentId: input.agentId ?? undefined,
+          runId: `fast-response:${input.requestId}`,
+        });
+      }
+
+      let refreshedCredential = false;
+      if (!isCredentialUnexpired(activeCreds)) {
+        const signals = [input.signal, init?.signal].filter(
+          (sig): sig is AbortSignal => Boolean(sig),
+        );
+        const combinedSignal =
+          signals.length > 1
+            ? AbortSignal.any(signals)
+            : signals[0];
+        if (combinedSignal?.aborted || (deadlineAt !== undefined && now() >= deadlineAt)) {
+          throw new Error("Trial inference fast-response credential expired");
+        }
+        const remaining = deadlineAt !== undefined ? Math.max(0, deadlineAt - now()) : undefined;
+        let refreshed: CloudTrialProxyPluginUpstream | null = null;
+        try {
+          refreshed = await pluginHooks.resolvePluginCredentials(
+            db,
+            {
+              companyId: input.companyId,
+              agentId: input.agentId ?? null,
+              runId: `fast-response:${input.requestId}`,
+              purpose: "fast_response",
+            },
+            {
+              ...(remaining !== undefined ? { timeoutMs: remaining } : {}),
+              ...(combinedSignal ? { signal: combinedSignal } : {}),
+            },
+          );
+        } catch {
+          refreshed = null;
+        }
+        if (
+          !refreshed
+          || !isCredentialUnexpired(refreshed)
+          || stripOpenRouterPrefix(refreshed.model) !== resolvedModel
+        ) {
+          throw new Error("Trial inference fast-response credential expired");
+        }
+        activeCreds = refreshed;
+        refreshedCredential = true;
+      }
+
       const rawUrl =
         typeof url === "string"
           ? url
@@ -699,13 +765,18 @@ export function createCloudTrialPluginProxyHelper(
             ? url.toString()
             : url.url;
       const targetUrl = rawUrl.startsWith(defaultOpenRouterBase)
-        ? `${upstreamBase}${rawUrl.slice(defaultOpenRouterBase.length)}`
+        ? `${activeCreds.baseUrl}${rawUrl.slice(defaultOpenRouterBase.length)}`
         : url;
       let nextInit = init;
-      if (creds.headers) {
+      if (refreshedCredential || activeCreds.headers) {
         const mergedHeaders = new Headers(init?.headers);
-        for (const [key, value] of Object.entries(creds.headers)) {
-          if (!mergedHeaders.has(key)) mergedHeaders.set(key, value);
+        if (refreshedCredential) {
+          mergedHeaders.set("authorization", `Bearer ${activeCreds.apiKey}`);
+        }
+        if (activeCreds.headers) {
+          for (const [key, value] of Object.entries(activeCreds.headers)) {
+            if (!mergedHeaders.has(key)) mergedHeaders.set(key, value);
+          }
         }
         nextInit = { ...init, headers: mergedHeaders };
       }
@@ -722,6 +793,7 @@ export function createCloudTrialPluginProxyHelper(
             runId: `fast-response:${input.requestId}`,
             reason: `openrouter_http_${response.status}`,
             statusCode: response.status,
+            pluginKey: activeCreds.pluginKey,
           });
         }
       }
@@ -735,6 +807,7 @@ export function createCloudTrialPluginProxyHelper(
       },
       credential: creds.apiKey,
       model: resolvedModel,
+      expiresAt: creds.expiresAt,
       fetch: guardedFetch,
       cleanup: async () => {},
     };

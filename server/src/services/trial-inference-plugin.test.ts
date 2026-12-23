@@ -6,7 +6,10 @@ import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, pluginCompanySettings, plugins, type Db } from "@paperclipai/db";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE } from "@paperclipai/shared";
+import {
+  CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
+  CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+} from "@paperclipai/shared";
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
 import { createCloudTrialInferenceController } from "./cloud-trial-inference.js";
@@ -1576,6 +1579,351 @@ describe("trial-inference-plugin", () => {
           allowRemoteFetch: false,
         }),
       ).toBe(true);
+    });
+
+    it("blocks running warm agent tokens with cloud_trial_work_requires_model when status reports requiresModelForWork: true", async () => {
+      let upstreamHits = 0;
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (_req, res) => {
+        upstreamHits += 1;
+        res.status(200).json({
+          id: `chatcmpl-${upstreamHits}`,
+          choices: [{ message: { role: "assistant", content: "ok" } }],
+        });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      let requiresModelForWork = false;
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              requiresModelForWork,
+              model: "openrouter/openai/gpt-6-luna",
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-warm-agent-secret",
+              model: "openrouter/openai/gpt-6-luna",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-warm-gate",
+        agentId: "agent-trial-1",
+        runId: "run-warm-gate",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const first = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(first.status).toBe(200);
+      expect(upstreamHits).toBe(1);
+
+      // Plugin status transitions to requiresModelForWork: true (e.g. issue work gated).
+      requiresModelForWork = true;
+      await controller.getCompanyStatus(db, "comp-warm-gate");
+
+      // Warm token MUST be blocked with HTTP 402 cloud_trial_work_requires_model without reaching upstream.
+      const second = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(second.status).toBe(402);
+      expect(((await second.json()) as { error: { code: string } }).error.code).toBe(
+        CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+      );
+      expect(upstreamHits).toBe(1);
+    });
+
+    it("targets creds.pluginKey when fast-response upstream returns 402 exhaustion across multiple trial plugins", async () => {
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (_req, res) => {
+        res.status(402).json({ error: { message: "Key limit exceeded" } });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      const alphaKey = "alpha-fast-provider";
+      const alphaPluginKey = "example.alpha-fast-provider";
+      const betaKey = "beta-fast-provider";
+      const betaPluginKey = "example.beta-fast-provider";
+
+      const writeBundle = async (dirKey: string) => {
+        const dir = path.join(root, "distribution", dirKey);
+        await mkdir(path.join(dir, "dist"), { recursive: true });
+        await writeFile(
+          path.join(dir, "package.json"),
+          JSON.stringify({
+            version: "0.2.0",
+            paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" },
+          }),
+        );
+        await writeFile(path.join(dir, "dist/manifest.js"), "export default {};");
+        await writeFile(path.join(dir, "dist/worker.js"), "export {};");
+        return distributionBundleDigest(dir);
+      };
+      const alphaDigest = await writeBundle(alphaKey);
+      const betaDigest = await writeBundle(betaKey);
+      await writeFile(
+        path.join(root, "distribution/catalog.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          plugins: [
+            { key: alphaKey, pluginKey: alphaPluginKey, version: "0.2.0", directory: alphaKey, digest: alphaDigest },
+            { key: betaKey, pluginKey: betaPluginKey, version: "0.2.0", directory: betaKey, digest: betaDigest },
+          ],
+        }),
+      );
+
+      const env: NodeJS.ProcessEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: { autoInstall: [alphaKey, betaKey] },
+        }),
+        PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+      };
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-alpha",
+            pluginKey: alphaPluginKey,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+          {
+            id: "plugin-beta",
+            pluginKey: betaPluginKey,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+
+      // Initially only beta is running, so beta issues the fast-response credentials.
+      const running = new Set(["plugin-beta"]);
+      const exhaustedPlugins: string[] = [];
+      const workerManager = {
+        isRunning: vi.fn((pluginId: string) => running.has(pluginId)),
+        getWorker: vi.fn((pluginId: string) =>
+          running.has(pluginId)
+            ? {
+                processToken: Symbol(pluginId),
+                supportedMethods: [
+                  "getTrialInferenceStatus",
+                  "resolveTrialInferenceCredentials",
+                  "markTrialInferenceExhausted",
+                ],
+              }
+            : undefined,
+        ),
+        call: vi.fn(async (pluginId: string, method: string) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              fastResponseModel: "openrouter/google/gemini-2.5-flash-lite",
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-beta-fast-secret",
+              model: "openrouter/google/gemini-2.5-flash-lite",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          if (method === "markTrialInferenceExhausted") {
+            exhaustedPlugins.push(pluginId);
+            return { acknowledged: true };
+          }
+          return null;
+        }),
+      } as unknown as PluginWorkerManager;
+
+      const controller = createCloudTrialInferenceController({ env, workerManager });
+      const prepared = await controller.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-multi-fast",
+        agentId: "agent-trial-1",
+        requestId: "req-multi-fast",
+      });
+
+      // Before the upstream call returns 402, alpha (lexicographically first!) also comes online.
+      // Exhaustion MUST still target plugin-beta (creds.pluginKey), not re-select plugin-alpha!
+      running.add("plugin-alpha");
+
+      const res = await prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${prepared.credential}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: prepared.model, messages: [] }),
+      });
+      expect(res.status).toBe(402);
+      expect(exhaustedPlugins).toEqual(["plugin-beta"]);
+    });
+
+    it("never sends an expired fast-response credential to upstream (refreshes when available, fails closed when not)", async () => {
+      const seenAuthHeaders: string[] = [];
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (req, res) => {
+        seenAuthHeaders.push(String(req.headers.authorization ?? ""));
+        res.status(200).json({ id: `fast-${seenAuthHeaders.length}`, choices: [] });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      let fakeNow = Date.parse("2026-12-22T00:00:00.000Z");
+      const shortExpiry = new Date(fakeNow + 1_000).toISOString();
+      let resolveMode: "initial" | "refresh_fail" | "refresh_ok" = "initial";
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              fastResponseModel: "openrouter/google/gemini-2.5-flash-lite",
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            if (resolveMode === "initial") {
+              return {
+                baseUrl: `${upstream.baseUrl}/api/v1`,
+                apiKey: "sk-or-v1-short-lived-fast",
+                model: "openrouter/google/gemini-2.5-flash-lite",
+                expiresAt: shortExpiry,
+              };
+            }
+            if (resolveMode === "refresh_ok") {
+              return {
+                baseUrl: `${upstream.baseUrl}/api/v1`,
+                apiKey: "sk-or-v1-refreshed-fast",
+                model: "openrouter/google/gemini-2.5-flash-lite",
+                expiresAt: "2099-01-01T00:00:00.000Z",
+              };
+            }
+            return null;
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+        now: () => fakeNow,
+      });
+
+      // 1. Prepare fast response; expiresAt is preserved on PreparedCloudTrialFastResponse.
+      const prepared = await controller.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-fast-expiry",
+        agentId: "agent-trial-1",
+        requestId: "req-fast-expiry",
+        timeoutMs: 10_000,
+      });
+      expect(prepared.expiresAt).toBe(shortExpiry);
+
+      // 2. Credential expires while waiting on DB admission, and refresh is unavailable -> fails closed, never hits upstream.
+      fakeNow += 2_000;
+      resolveMode = "refresh_fail";
+      await expect(
+        prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${prepared.credential}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: prepared.model, messages: [] }),
+        }),
+      ).rejects.toThrow(/expired/i);
+      expect(seenAuthHeaders).toEqual([]);
+
+      // 3. When refresh succeeds within remaining budget, ONLY the refreshed key is sent to upstream.
+      resolveMode = "refresh_ok";
+      const refreshedRes = await prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${prepared.credential}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: prepared.model, messages: [] }),
+      });
+      expect(refreshedRes.status).toBe(200);
+      expect(seenAuthHeaders).toEqual(["Bearer sk-or-v1-refreshed-fast"]);
     });
   });
 });

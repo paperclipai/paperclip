@@ -54,6 +54,7 @@ export interface PreparedCloudTrialFastResponse {
   metadata: AiConnectionMetadata;
   credential: string;
   model: string;
+  expiresAt?: string | null;
   fetch: typeof fetch;
   cleanup: () => Promise<void>;
 }
@@ -398,6 +399,19 @@ export function createCloudTrialProxy(
           error: {
             code: "cloud_trial_disabled",
             message: "Trial inference provider is no longer enabled for this company.",
+          },
+        }),
+      );
+      return;
+    }
+    if (pluginResolution.kind === "work_requires_model") {
+      res.statusCode = 402;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: {
+            code: CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
+            message: "Connect a model provider to run tasks and continue chatting.",
           },
         }),
       );

@@ -81,8 +81,20 @@ import { traceparentFromContextToken } from "../instrumentation.js";
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Maximum grace period before retiring a worker whose read-only fast-response lookup hung past its timeout. */
+/** Maximum grace period before retiring a worker whose bounded lookup/trial RPC hung past its timeout. */
 const FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS = 2_000;
+
+const BOUNDED_LOOKUP_RECOVERY_METHODS = new Set<HostToWorkerMethodName>([
+  "resolveFastResponseRuntime",
+  "getTrialInferenceStatus",
+  "resolveTrialInferenceCredentials",
+  "markTrialInferenceExhausted",
+  "notifyTrialAgentsMigrated",
+]);
+
+function isBoundedLookupRecoveryMethod(method: HostToWorkerMethodName): boolean {
+  return BOUNDED_LOOKUP_RECOVERY_METHODS.has(method);
+}
 
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -3980,12 +3992,15 @@ export function createPluginWorkerHandle(
         );
         return;
       }
-      if (method === "resolveFastResponseRuntime" && timedOutFastResponseLookups.size > 0) {
+      if (isBoundedLookupRecoveryMethod(method) && timedOutFastResponseLookups.size > 0) {
         onWorkerSettled?.();
         reject(
           new JsonRpcCallError({
             code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
-            message: `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`,
+            message:
+              method === "resolveFastResponseRuntime"
+                ? `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`
+                : `Worker for "${pluginId}" has an unsettled timed-out "${method}" call`,
           }),
         );
         return;
@@ -4021,7 +4036,7 @@ export function createPluginWorkerHandle(
           calls.add(finish);
         }
         if (method === "environmentInspectLease") unsettledInspections.add(finish);
-        if (method === "resolveFastResponseRuntime") unsettledFastResponseLookups.add(finish);
+        if (isBoundedLookupRecoveryMethod(method)) unsettledFastResponseLookups.add(finish);
       }
       if (observeResult && startupContextId) {
         let processing: Promise<void> | undefined, finish!: () => void;
@@ -4083,7 +4098,7 @@ export function createPluginWorkerHandle(
             message: `RPC call "${method}" timed out after ${timeout}ms`,
           }),
         );
-        if (method === "resolveFastResponseRuntime" && unsettledCalls.has(id)) {
+        if (isBoundedLookupRecoveryMethod(method) && unsettledCalls.has(id)) {
           timedOutFastResponseLookups.add(id);
           const abandonGraceMs = Math.min(timeout, FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS);
           abandonRetireTimer = setTimeout(() => {
@@ -4092,8 +4107,8 @@ export function createPluginWorkerHandle(
             readyToRetireFastResponseLookups.add(id);
             if (!maybeRetireAbandonedFastResponseWorker()) {
               log.warn(
-                { pluginId, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
-                "fast-response runtime lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
+                { pluginId, method, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
+                "bounded plugin lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
               );
             }
           }, abandonGraceMs);
