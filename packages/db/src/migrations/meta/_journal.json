@@ -3998,6 +3998,27 @@
       "when": 1797870873850,
       "tag": "0572_wise_frightful_four",
       "breakpoints": true
+    },
+    {
+      "idx": 573,
+      "version": "7",
+      "when": 1797955150635,
+      "tag": "0573_narrow_jasper_sitwell",
+      "breakpoints": true
+    },
+    {
+      "idx": 574,
+      "version": "7",
+      "when": 1797980142113,
+      "tag": "0574_busy_stephen_strange",
+      "breakpoints": true
+    },
+    {
+      "idx": 575,
+      "version": "7",
+      "when": 1797981852998,
+      "tag": "0575_tan_loners",
+      "breakpoints": true
     }
   ]
 }

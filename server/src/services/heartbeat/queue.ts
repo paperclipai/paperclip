@@ -42,7 +42,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
-import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
+import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
@@ -153,6 +153,7 @@ import {
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
 } from "../../lib/queued-comment-context.js";
+import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
@@ -804,6 +805,7 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
 /** Agent Chat outbox receipts. The outbox, not a skipped receipt, owns a capped message. */
 const CONVERSATION_COMMENT_KEY_PREFIX = "conversation-comment:";
 const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
+const QUEUED_RUN_RESUME_AGENT_CONCURRENCY = 4;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
@@ -3380,8 +3382,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
     const cutoff = await getWorktreeExecutionCutoff();
-    const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId })
+    const queuedAgents = await db
+      .selectDistinct({ agentId: heartbeatRuns.agentId })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -3393,10 +3395,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ),
       );
 
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
-    for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId, true, true);
-    }
+    await mapWithConcurrency(queuedAgents, QUEUED_RUN_RESUME_AGENT_CONCURRENCY, ({ agentId }) =>
+      startNextQueuedRunForAgent(agentId, true, true));
   }
 
   // Startup fast path: start queued turns that never executed, on agents with
@@ -3929,6 +3929,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
+    if (payload) delete payload[GROK_CHAT_FOLLOW_UP_RUN_KEY];
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
@@ -4537,11 +4538,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       explicitResumeSession?.sessionDisplayId ??
       resolveSessionBeforeForWakeup(agent, effectiveTaskKey, tx);
     let hasResolvablePriorSessionWorkspace: boolean | null = null;
-    const resolveHasResolvablePriorSessionWorkspace = async () => {
+    const resolveHasResolvablePriorSessionWorkspace = async (tx: Pick<Db, "select">) => {
       if (hasResolvablePriorSessionWorkspace !== null)
         return hasResolvablePriorSessionWorkspace;
       hasResolvablePriorSessionWorkspace = issueId
         ? await hasResolvablePriorSessionWorkspaceForWake({
+            reader: tx,
             agent,
             contextSnapshot: enrichedContextSnapshot,
             taskKey: effectiveTaskKey,
@@ -4616,7 +4618,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const isolatedWorkspacesEnabled =
       experimentalSettings?.enableIsolatedWorkspaces === true;
     let operatorResponsibleUserId: string | null = opts.manualUserWake ? opts.requestedByActorId! : null;
-    const resolveQueuedResponsibleUserId = async (issueContext: IssueAttributionSnapshot | null) => {
+    const resolveQueuedResponsibleUserId = async (tx: Pick<Db, "select">, issueContext: IssueAttributionSnapshot | null) => {
       if (operatorResponsibleUserId) return operatorResponsibleUserId;
       const queuedResponsibleUserId =
         await resolveResponsibleUserIdForRunSeed({
@@ -4624,12 +4626,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           contextSnapshot: enrichedContextSnapshot,
           issueContext,
           loadRoutineEnvContext: () =>
-            getRoutineEnvForExecutionIssue(agent.companyId, issueContext),
+            getRoutineEnvForExecutionIssue(agent.companyId, issueContext, tx),
           requestedByActorType: opts.requestedByActorType ?? null,
           requestedByActorId: opts.requestedByActorId ?? null,
           source,
           triggerDetail,
-        });
+        }, tx);
       if (!queuedResponsibleUserId) {
         throw new HttpError(
           422,
@@ -5886,7 +5888,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               existingExecutionWorkspaceStatus,
             });
             const hasResolvablePriorSessionWorkspace =
-              await resolveHasResolvablePriorSessionWorkspace();
+              await resolveHasResolvablePriorSessionWorkspace(tx);
             let effectivePreflightStrategy: string | null = resolvedStrategy;
             if (
               resolvedMode === "isolated_workspace" &&
@@ -6227,6 +6229,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
+            // The offer may not exist yet. Remember which execution this
+            // ordinary chat send was deferred behind without consuming it.
+            const grokChatFollowUp = followUpProvider === "grok_bot" && bindingId &&
+              activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
+              issue.conversationUserId && opts.requestedByActorType === "user" &&
+              opts.requestedByActorId === issue.conversationUserId &&
+              source === "on_demand" && triggerDetail === "manual" && reason === "issue_commented" &&
+              enrichedContextSnapshot.source === "issue.comment" && wakeCommentId &&
+              opts.idempotencyKey === `conversation-comment:${wakeCommentId}` &&
+              enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !receiptRequest &&
+              opts.allowRunCoalescing !== false && !opts.manualUserWake && !enrichedContextSnapshot.interactionId && !payload?.interactionId;
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -6255,7 +6268,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload,
+              payload: grokChatFollowUp ? { ...payload, [GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
@@ -6517,7 +6530,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             )
               ? { aiConnectionNonAssigneeCommentWake: issue.assigneeAgentId !== agentId }
               : undefined,
-            resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue),
+            resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(tx, issue),
             async recordContinuationDelivery(runId) {
               if (ownsReconstructionContinuation) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
@@ -6937,7 +6950,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           invocationSource: source,
           triggerDetail,
           status: "queued",
-          responsibleUserId: await resolveQueuedResponsibleUserId(null),
+          responsibleUserId: await resolveQueuedResponsibleUserId(tx, null),
           wakeupRequestId: wakeupRequest.id,
           contextSnapshot: enrichedContextSnapshot,
           sessionIdBefore: await resolveSessionBefore(tx),

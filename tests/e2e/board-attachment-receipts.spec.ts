@@ -457,7 +457,10 @@ for (const classic of [false, true]) {
     request,
   }) => {
     const fixture = await setup(page, request, classic);
-    await fixture.editor.fill("One text-only save interrupted by reload.");
+    await expect(fixture.editor).toHaveAttribute("contenteditable", "true");
+    const draft = "One text-only save interrupted by reload.";
+    await fixture.editor.fill(draft);
+    await expect(fixture.editor).toHaveText(draft);
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
       release = resolve;

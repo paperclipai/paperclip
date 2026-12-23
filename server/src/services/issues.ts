@@ -70,7 +70,7 @@ import { requestIssueConnectionContentDeletion } from "./tool-access/connections
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
-import { preparedStatement, preparedStatements } from "./prepared-statements.js";
+import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedStatement, preparedStatements, type CompiledSqlTemplate } from "./prepared-statements.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -4948,22 +4948,23 @@ type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
  * caps out. Returns `null` when capped so callers fall back to the canonical
  * depth-by-depth BFS loop with exact per-root truncation order.
  */
-async function readBlockerGraphSingleQuery(
-  dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
+type BlockerGraphBindCtx = {
+  companyId: string;
+  rootIds: string[];
+};
+
+const BLOCKER_GRAPH_COMPANY_SENTINEL = "00000000-0000-4000-8000-000000000001";
+const BLOCKER_GRAPH_ROOTS_SENTINEL = ["00000000-0000-4000-8000-000000000002"];
+const MAX_BLOCKER_GRAPH_TEMPLATES = 64;
+const blockerGraphTemplates = new Map<number, CompiledSqlTemplate<BlockerGraphBindCtx>>();
+
+function buildBlockerGraphDrizzleSql(
   companyId: string,
   rootIds: string[],
-  existingNodeIds?: ReadonlySet<string>,
-): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> | null> {
-  const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
-  if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
-  const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
-  // Cap `(node_id, depth)` rows strictly to the remaining node budget plus
-  // `rootIds.length` (at most `BLOCKER_ATTENTION_MAX_NODES + 1` = 2,001 rows)
-  // so dense or cyclic graphs bail out quickly into the canonical fallback
-  // instead of re-expanding nodes across all 8 depths.
-  const remainingNodes = BLOCKER_ATTENTION_MAX_NODES - baseNodeCount;
-  const walkRowCap = Math.min(BLOCKER_ATTENTION_MAX_NODES, rootIds.length + remainingNodes) + 1;
-  const rows = await dbOrTx.execute<RecursiveBlockerGraphEdgeRow>(sql`
+  walkRowCap: number,
+  maxEdges: number,
+): SQL {
+  return sql`
     with recursive
     admitted_roots(id) as (
       select unnest(${sql.param(rootIds)}::uuid[])
@@ -4976,10 +4977,6 @@ async function readBlockerGraphSingleQuery(
       cross join lateral (
         select blocker_id
         from (
-          -- All 3 branches are pairwise disjoint (open explicit vs done explicit vs
-          -- child-only not already linked by an explicit blocks relation), so
-          -- UNION ALL streams lazily and stops at walkRowCap without evaluating
-          -- isDoneBlockerPendingFinalizeSql when open blockers already fill the cap.
           (
             select bi.id as blocker_id
             from ${issueRelations} ir
@@ -5167,7 +5164,54 @@ async function readBlockerGraphSingleQuery(
         true as "capped"
       where (select capped from edge_status)
     )
-  `);
+  `;
+}
+
+function getCompiledBlockerGraphTemplate(walkRowCap: number, maxEdges: number): CompiledSqlTemplate<BlockerGraphBindCtx> {
+  let template = blockerGraphTemplates.get(walkRowCap);
+  if (!template) {
+    template = compileSqlTemplate<BlockerGraphBindCtx>(
+      buildBlockerGraphDrizzleSql(BLOCKER_GRAPH_COMPANY_SENTINEL, BLOCKER_GRAPH_ROOTS_SENTINEL, walkRowCap, maxEdges),
+      (param) => {
+        if (param === BLOCKER_GRAPH_COMPANY_SENTINEL) return (ctx) => ctx.companyId;
+        if (param === BLOCKER_GRAPH_ROOTS_SENTINEL) return (ctx) => ctx.rootIds;
+        return null;
+      },
+    );
+    if (blockerGraphTemplates.size >= MAX_BLOCKER_GRAPH_TEMPLATES) {
+      const oldest = blockerGraphTemplates.keys().next().value;
+      if (oldest !== undefined) blockerGraphTemplates.delete(oldest);
+    }
+    blockerGraphTemplates.set(walkRowCap, template);
+  }
+  return template;
+}
+
+async function readBlockerGraphSingleQuery(
+  dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
+  companyId: string,
+  rootIds: string[],
+  existingNodeIds?: ReadonlySet<string>,
+): Promise<Array<IssueBlockerAttentionQueryRow & { pendingFinalize: boolean }> | null> {
+  const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
+  if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
+  const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
+  // Cap `(node_id, depth)` rows strictly to the remaining node budget plus
+  // `rootIds.length` (at most `BLOCKER_ATTENTION_MAX_NODES + 1` = 2,001 rows)
+  // so dense or cyclic graphs bail out quickly into the canonical fallback
+  // instead of re-expanding nodes across all 8 depths.
+  const remainingNodes = BLOCKER_ATTENTION_MAX_NODES - baseNodeCount;
+  const walkRowCap = Math.min(BLOCKER_ATTENTION_MAX_NODES, rootIds.length + remainingNodes) + 1;
+  const unsafeClient = getUnsafeSqlClient(dbOrTx);
+  const rows = unsafeClient
+    ? await executeUnsafeSql<RecursiveBlockerGraphEdgeRow>(
+        unsafeClient,
+        getCompiledBlockerGraphTemplate(walkRowCap, maxEdges).sql,
+        getCompiledBlockerGraphTemplate(walkRowCap, maxEdges).bind({ companyId, rootIds }),
+      )
+    : await dbOrTx.execute<RecursiveBlockerGraphEdgeRow>(
+        buildBlockerGraphDrizzleSql(companyId, rootIds, walkRowCap, maxEdges),
+      );
   if (rows.length >= maxEdges || rows.some((row) => row.capped)) {
     return null;
   }
@@ -8307,6 +8351,14 @@ export function issueStalledDependenciesQuery(companyId: string, issueId: string
   `;
 }
 
+const issueParentIdStatement = preparedStatement((db: Db) =>
+  db
+    .select({ parentId: issues.parentId })
+    .from(issues)
+    .where(eq(issues.id, sql.placeholder("issueId")))
+    .prepare("issue_parent_id_by_id"),
+);
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -8381,6 +8433,28 @@ export function issueService(db: Db) {
     if (!row) return null;
     const [enriched] = await withIssueLabels(db, [row]);
     return enriched;
+  }
+
+  async function getBaseIssueByUuid(id: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<string | null>`null`,
+      })
+      .from(issues)
+      .where(eq(issues.id, id))
+      .then((rows) => rows[0] ?? null));
+  }
+
+  async function getBaseIssueByIdentifier(identifier: string) {
+    return retryIdempotentDatabaseOperation(() => db
+      .select({
+        ...publicIssueColumns,
+        claimTokenHash: sql<string | null>`null`,
+      })
+      .from(issues)
+      .where(eq(issues.identifier, identifier.toUpperCase()))
+      .then((rows) => rows[0] ?? null));
   }
 
   const issueReadAccessContextColumns = {
@@ -9704,6 +9778,8 @@ export function issueService(db: Db) {
     return dbOrTx === db ? db.transaction(runArchive) : runArchive(dbOrTx);
   }
 
+  const baseIssueUpdateOptions = new WeakSet<object>();
+
   const service = {
     clearExecutionRunIfTerminal,
     clearCheckoutRunIfTerminal,
@@ -10661,6 +10737,27 @@ export function issueService(db: Db) {
       }
       return getIssueByUuid(id);
     },
+
+    getBaseById: async (raw: string) => {
+      const id = raw.trim();
+      const identifier = normalizeIssueReferenceIdentifier(id);
+      if (identifier) {
+        return getBaseIssueByIdentifier(identifier);
+      }
+      if (!isUuidLike(id)) {
+        return null;
+      }
+      return getBaseIssueByUuid(id);
+    },
+
+    getExternalConversationStateById: async (id: string) =>
+      retryIdempotentDatabaseOperation(() => db
+        .select({
+          externalConversationState: externalConversationStateSql(),
+        })
+        .from(issues)
+        .where(eq(issues.id, id))
+        .then((rows) => rows[0]?.externalConversationState ?? null)),
 
     getReadAccessContextById: async (raw: string) => {
       const id = raw.trim();
@@ -13330,6 +13427,7 @@ export function issueService(db: Db) {
       postCommitActions?: IssuePostCommitAction[],
       options: { bindRuntimeSharedWorkspace?: boolean } = {},
     ) => {
+      const omitLabelsAndWatchdog = baseIssueUpdateOptions.has(options);
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
         postCommitActivityPublications ?? ownedActivityPublications;
@@ -14394,7 +14492,17 @@ export function issueService(db: Db) {
               .where(eq(executionWorkspaces.id, workspace.id));
           }
         }
-        const [enriched] = await withIssueLabels(tx, [updated]);
+        const [enriched] =
+          omitLabelsAndWatchdog && nextLabelIds === undefined
+            ? [
+                (({ claimTokenHash: _omittedClaimTokenHash, ...rest }) => ({
+                  ...rest,
+                  kvLabels: updated.kvLabels ?? {},
+                }))(updated) as unknown as IssueWithLabels,
+              ]
+            : await withIssueLabels(tx, [updated], {
+                omitWatchdog: omitLabelsAndWatchdog,
+              });
         if (
           !updated.conversationAgentId &&
           (receiptExisting.status !== updated.status ||
@@ -14505,8 +14613,11 @@ export function issueService(db: Db) {
           });
           activityPublications.push(publication);
         }
+        const responseBase = omitLabelsAndWatchdog
+          ? (({ labels: _labels, labelIds: _labelIds, watchdog: _watchdog, ...rest }) => rest)(enriched)
+          : enriched;
         return {
-          ...enriched,
+          ...responseBase,
           ...(nextBlockedByIssueIds !== undefined
             ? { blockedByIssueIds: nextBlockedByIssueIds }
             : {}),
@@ -17143,10 +17254,8 @@ export function issueService(db: Db) {
       }> = [];
       const firstParentId = known
         ? known.parentId
-        : await db
-          .select({ parentId: issues.parentId })
-          .from(issues)
-          .where(eq(issues.id, issueId))
+        : await issueParentIdStatement(db)
+          .execute({ issueId })
           .then((r) => r[0]?.parentId ?? null);
       if (firstParentId && firstParentId !== issueId) {
         const chain = await db.execute<{
@@ -17861,7 +17970,20 @@ export function issueService(db: Db) {
     ) => assertTaskReassignmentStorageCompatible(db, input),
   };
 
+  type IssueUpdateResult = NonNullable<Awaited<ReturnType<typeof service.update>>>;
+  type IssueBaseUpdateResult = Omit<IssueUpdateResult, "labels" | "labelIds" | "watchdog">;
+
   type IssueServiceApi = typeof service & {
+    updateBase: (
+      id: string,
+      data: Parameters<typeof service.update>[1],
+      options?: {
+        dbOrTx?: any;
+        postCommitActivityPublications?: ActivityPublication[];
+        postCommitActions?: IssuePostCommitAction[];
+        bindRuntimeSharedWorkspace?: boolean;
+      },
+    ) => Promise<IssueBaseUpdateResult | null>;
     updateForCompany: (
       id: string,
       companyId: string,
@@ -17872,6 +17994,21 @@ export function issueService(db: Db) {
     ) => ReturnType<typeof service.update>;
   };
   const serviceApi = service as IssueServiceApi;
+
+  serviceApi.updateBase = async (id, data, updateOptions = {}) => {
+    const internalOptions = {
+      bindRuntimeSharedWorkspace: updateOptions.bindRuntimeSharedWorkspace,
+    };
+    baseIssueUpdateOptions.add(internalOptions);
+    return (await service.update(
+      id,
+      data,
+      updateOptions.dbOrTx ?? db,
+      updateOptions.postCommitActivityPublications,
+      updateOptions.postCommitActions,
+      internalOptions,
+    )) as unknown as IssueBaseUpdateResult | null;
+  };
 
   // A company-scoped wrapper around `update`. It passes the company as a
   // guard on every read, lock, and write predicate, so a caller with only

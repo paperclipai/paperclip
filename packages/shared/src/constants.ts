@@ -1670,6 +1670,14 @@ export const PLUGIN_CAPABILITIES = [
   // Connectors
   "connectors.provide",
   "oauth.broker.provide",
+  /**
+   * Provide a transport/crypto broker for hosted MCP control-plane operations
+   * (client mirror sync, revocation index sync, subscription authority
+   * verification, and broker instance identity). Core validates all receipts,
+   * digests, and authority bindings locally and restricts selection strictly
+   * to operator-trusted plugins.
+   */
+  "mcp.broker.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1758,6 +1766,7 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "sidebarAccountMenuAction",
   "sidebarAccountMenuHeaderMeta",
   "chatSetupMethod",
+  "onboardingStepBanner",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",

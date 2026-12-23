@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSkillMentionHref } from "@paperclipai/shared";
-import { agentsApi, type AgentPrewarmSource } from "../api/agents";
+import { agentsApi, type AgentPrewarmMode, type AgentPrewarmSource } from "../api/agents";
 import { api } from "../api/client";
 import {
   companySkillsAutocompleteQueryOptions,
@@ -23,6 +23,7 @@ function Probe({
   projectId,
   mentionedSkillKeys,
   source = "composer",
+  mode,
   enabled = true,
   onlyOnMentionedSkills = false,
   skillDebounceMs,
@@ -32,6 +33,7 @@ function Probe({
   projectId?: string | null;
   mentionedSkillKeys?: readonly string[] | null;
   source?: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
   enabled?: boolean;
   onlyOnMentionedSkills?: boolean;
   skillDebounceMs?: number;
@@ -42,6 +44,7 @@ function Probe({
     projectId,
     mentionedSkillKeys,
     source,
+    mode,
     enabled,
     onlyOnMentionedSkills,
     skillDebounceMs,
@@ -102,6 +105,21 @@ describe("useAgentPrewarm", () => {
 
     await renderProbe({ agentId: "agent-a", companyId: "co-1", source: "composer", enabled: true });
     expect(prewarmSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("upgrades from memory_only to full mode without downgrading on subsequent memory_only renders", async () => {
+    const prewarmSpy = vi.spyOn(agentsApi, "prewarm").mockResolvedValue({ status: "accepted", agentId: "agent-a" });
+
+    await renderProbe({ agentId: "agent-a", companyId: "co-1", source: "composer", mode: "memory_only", enabled: true });
+    expect(prewarmSpy).toHaveBeenCalledTimes(1);
+    expect(prewarmSpy).toHaveBeenLastCalledWith("agent-a", { source: "composer", mode: "memory_only" }, "co-1");
+
+    await renderProbe({ agentId: "agent-a", companyId: "co-1", source: "composer", mode: "full", enabled: true });
+    expect(prewarmSpy).toHaveBeenCalledTimes(2);
+    expect(prewarmSpy).toHaveBeenLastCalledWith("agent-a", { source: "composer", mode: "full" }, "co-1");
+
+    await renderProbe({ agentId: "agent-a", companyId: "co-1", source: "composer", mode: "memory_only", enabled: true });
+    expect(prewarmSpy).toHaveBeenCalledTimes(2);
   });
 
   it("immediately passes previousAgentId when switching agents in the same company", async () => {

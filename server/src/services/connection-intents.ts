@@ -59,6 +59,7 @@ import {
   connectionIntentPayloadSchema,
   getAvailableConnectionMethods,
   isToolConnectionAttentionHealth,
+  type ConnectionSearchSavedAiConnection,
   type ConnectionSearchResultItem,
   type AggregatorServiceDefinition,
   getAppStoreDefinition,
@@ -772,6 +773,58 @@ function createConnectionIntentService(db: Db) {
     const managementActor = { type: "agent" as const, companyId: run.companyId,
       agentId: agent.id, runId: run.id, onBehalfOfUserId: run.responsibleUserId };
     const probeScope = createCapabilityProbeScope(managementActor);
+    // Surface authorized saved AI connections alongside matching AI provider catalog
+    // entries using the same company-scoped visibility and connections:read rules as
+    // GET /api/companies/:companyId/ai-connections. Skip all extra reads when the query
+    // cannot match any AI provider catalog entry or non-archived AI connection.
+    const savedAiByService = new Map<string, ConnectionSearchSavedAiConnection[]>();
+    const nonArchivedAiConnections = inventory.connections.filter(
+      (connection) => connection.connectionPurpose === "ai" && connection.status !== "archived",
+    );
+    if (nonArchivedAiConnections.length > 0) {
+      const queryCouldMatchAi = [...serviceConnections.values()].some(({ definition, methods, aiOnly }) => {
+        if (!aiOnly || !definition) return false;
+        const capabilitiesText = methods
+          .map((method) => `${method.whenToUse} ${method.label ?? ""} ${method.capabilityProfile?.description ?? ""}`)
+          .join(" ");
+        return scoreConnectionSearch(preparedQuery, [definition.slug, definition.name], `${definition.description ?? ""} ${capabilitiesText}`).score > 0;
+      }) || nonArchivedAiConnections.some((connection) => {
+        const aiConfig = record(connection.config?.ai);
+        const routing = record(aiConfig?.routing);
+        const provider = text(aiConfig?.provider) ?? "";
+        const routingKind = text(routing?.kind) ?? "";
+        return scoreConnectionSearch(preparedQuery, [connection.name], `${provider} ${routingKind}`).score > 0;
+      });
+
+      if (queryCouldMatchAi) {
+        const nonArchivedAiConnectionIds = new Set(nonArchivedAiConnections.map((connection) => connection.id));
+        const listedAi = (await aiConnectionService(db).list(run.companyId, userId, agent.id))
+          .filter((account) => account.status !== "revoked" && nonArchivedAiConnectionIds.has(account.id));
+        const readableAi = await connectionManagementService(db).filterReadableAiConnections(
+          managementActor,
+          run.companyId,
+          listedAi,
+          { probeScope },
+        );
+        for (const account of readableAi) {
+          if (account.status === "revoked") continue;
+          const catalogSlug = aiConnectionCatalogSlug(account.provider, account.routing);
+          const safeEntry: ConnectionSearchSavedAiConnection = {
+            connectionId: account.id,
+            grantId: account.grantId,
+            name: account.name,
+            provider: account.provider,
+            method: account.method,
+            ownership: account.ownership,
+            status: account.status,
+            routingKind: account.routing?.kind ?? null,
+          };
+          const bucket = savedAiByService.get(catalogSlug);
+          if (bucket) bucket.push(safeEntry);
+          else savedAiByService.set(catalogSlug, [safeEntry]);
+        }
+      }
+    }
     function managementCapability(workerDb: Db, purpose: "chat" | "ai" | "tool", provider: string, ready: ToolConnection | null) {
       const selfServiceUserId = ready?.createdByUserId ?? (purpose === "ai" ? run.responsibleUserId : null);
       const key = JSON.stringify([purpose, provider, ready?.id ?? null, selfServiceUserId ?? null]);
@@ -843,9 +896,13 @@ function createConnectionIntentService(db: Db) {
         return !audience.some(grant => grant.status === "active")
           && audience.some(grant => grant.status === "needs_reauthorization");
       });
+      const savedAi = aiOnly ? (savedAiByService.get(service) ?? []) : [];
       const catalog = matching.flatMap(connection => authorizedCatalogs.get(connection.id) ?? []);
-      const { score, nameScore } = scoreConnectionSearch(preparedQuery, [app.slug, app.name],
-        `${app.description ?? ""} ${app.searchCapabilities} ${catalog.map(tool => `${tool.toolName} ${tool.description ?? ""}`).join(" ")}`);
+      const { score, nameScore } = scoreConnectionSearch(
+        preparedQuery,
+        [app.slug, app.name, ...savedAi.map((saved) => saved.name)],
+        `${app.description ?? ""} ${app.searchCapabilities} ${savedAi.map((saved) => `${saved.provider} ${saved.routingKind ?? ""}`).join(" ")} ${catalog.map(tool => `${tool.toolName} ${tool.description ?? ""}`).join(" ")}`,
+      );
       if (!score) continue;
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
       const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
@@ -864,8 +921,10 @@ function createConnectionIntentService(db: Db) {
         reason: ready ? "Connection is installed and usable by this agent" : denied ? "Ask the responsible user to grant this agent access with connection_request" : !app.available ? "Connection is disabled or unavailable"
           : reauthorizationRequired.length ? `"${reauthorizationRequired[0]!.name}" must be signed in again. A person who manages this connection must reconnect it on its app page`
           : matching.some((connection) => isToolConnectionAttentionHealth(connection.healthStatus)) ? "Connection needs attention"
+          : savedAi.some((saved) => saved.status === "connected") ? "Saved AI connections are available for this provider"
           : matching.length ? "Review identity and access for this agent" : "Connect this service to continue",
         connectionId: ready?.id ?? null,
+        ...(savedAi.length ? { savedConnections: savedAi } : {}),
       };
       const managedService = service;
       pendingManagement.set(item, async (workerDb) => {
@@ -1067,7 +1126,7 @@ function createConnectionIntentService(db: Db) {
       : !suggestions && isRemoteMcpConnectorId(results[0]!.service) && results[0]!.state !== "unavailable"
         ? `${results[0]!.name} is an external service. When the user explicitly names this provider, disclose that it handles the connection and requests to the requested app; no additional provider-choice question is necessary. ${results[0]!.state === "ready" ? aggregatorContinuationInstruction(results[0]!.service, "The requested app") : "Call connection_request with the returned service identifier and follow its instruction. Provider setup does not yet verify underlying app access."}`
       : (!suggestions || results.length === 1) && results[0]!.state === "unavailable" ? "This connection is unavailable or administratively restricted. Explain the reason. Do not bypass it using another provider."
-      : suggestions || results.length > 1 ? `These are ranked connection matches. Choose the relevant service and method using their descriptions and purposes; extra query words need not match. For user-requested configuration, inspect method.management and use search_api/call_api with nextApiOperation when allowed. Hand off only required authentication, consent, credentials, or decisions at the saved setupPath destination. Use connection_request when human setup or access is required for data or actions the person asked for. When the person asked how to connect an app or about its setup options, answer in plain words from these results, naming each method and any prerequisite, and, for a catalog app (a service without the connection: prefix), link its setup page as [Connect <app name>](/${prefix}/apps/connect?source=<service>) instead, because connection_request ends your turn before your answer is shown. A saved connection (service connection:<id>) has no catalog setup page: use connection_request for it. Do not create a connection or saved draft unless the person asked you to set it up. Use ready tools as installed; ready AI authentication is available for the agent's next execution and does not need reconnection. Respect unavailable states and recorded user choices. Clarify only if the intended service is still ambiguous; unrelated matches are not evidence of support. If none of these is the service the person named and they gave that service's own server URL, ${ownServer}`
+      : suggestions || results.length > 1 ? `These are ranked connection matches. Choose the relevant service and method using their descriptions and purposes; extra query words need not match.${results.some((item) => item.savedConnections?.length) ? ' For AI provider results that include savedConnections, check each entry\'s status: reuse an entry with status "connected" (connectionId and grantId) when hiring or configuring an agent, and follow the repair/reconnect flow at setupPath for "expired" or "needs_attention" entries instead of reusing them.' : ""} For user-requested configuration, inspect method.management and use search_api/call_api with nextApiOperation when allowed. Hand off only required authentication, consent, credentials, or decisions at the saved setupPath destination. Use connection_request when human setup or access is required for data or actions the person asked for. When the person asked how to connect an app or about its setup options, answer in plain words from these results, naming each method and any prerequisite, and, for a catalog app (a service without the connection: prefix), link its setup page as [Connect <app name>](/${prefix}/apps/connect?source=<service>) instead, because connection_request ends your turn before your answer is shown. A saved connection (service connection:<id>) has no catalog setup page: use connection_request for it. Do not create a connection or saved draft unless the person asked you to set it up. Use ready tools as installed; ready AI authentication is available for the agent's next execution and does not need reconnection. Respect unavailable states and recorded user choices. Clarify only if the intended service is still ambiguous; unrelated matches are not evidence of support. If none of these is the service the person named and they gave that service's own server URL, ${ownServer}`
       : results[0]!.state === "ready" && results[0]!.methods.every(method => method.purpose === "ai")
         ? "AI authentication is available for this agent's next execution. Do not create another connection request or ask the user to reconnect."
       : results[0]!.service === "agentmail"
@@ -1075,7 +1134,9 @@ function createConnectionIntentService(db: Db) {
           ? "An active AgentMail inbox is assigned to you. Use agentmail_inboxes to read its address. Do not request another connection."
           : "Call connection_request with service agentmail to show the inline API-key card. Do not send a setup link or ask for the key in chat. The card creates an inbox for this agent; wait for completion before claiming an email address."
       : results[0]!.methods.every(method => method.purpose && method.purpose !== "tool")
-        ? "Choose the method relevant to the task using its purpose and label. If method.management.allowed, configure through search_api/call_api using nextApiOperation. Hand off only required human authentication or consent at the saved setupPath. These methods do not use the tool connection_request card. Do not claim tools or an inbox are ready before setup finishes."
+        ? results[0]!.savedConnections?.length
+          ? 'Existing authorized AI connections are listed in savedConnections. Check each entry\'s status: reuse an entry with status "connected" (connectionId and grantId) when hiring or configuring an agent instead of asking the user to reconnect. Do not reuse entries with status "expired" or "needs_attention"; follow the repair/reconnect flow at setupPath or create a new connection through search_api/call_api using nextApiOperation if method.management.allowed. These methods do not use the tool connection_request card.'
+          : "Choose the method relevant to the task using its purpose and label. If method.management.allowed, configure through search_api/call_api using nextApiOperation. Hand off only required human authentication or consent at the saved setupPath. These methods do not use the tool connection_request card. Do not claim tools or an inbox are ready before setup finishes."
       : results[0]!.state === "ready" ? "Use the installed connection. Do not create another connection request."
       : setupRequested
         ? "The person asked you to set up this connection. If method.management.allowed, use search_api/call_api with nextApiOperation to configure it. Reuse a saved draft. Use connection_request only for required human input or access. Do not ask a generic confirmation or silently change policy to bypass a failed tool call."

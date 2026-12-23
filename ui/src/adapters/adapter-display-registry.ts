@@ -6,9 +6,10 @@
  * `getAdapterDisplay()`.
  */
 import type { ComponentType } from "react";
-import { agentHarnessType } from "@paperclipai/shared";
+import { agentHarnessName } from "@paperclipai/shared";
 import {
   Bot,
+  Cloud,
   Code,
   Gem,
   Moon,
@@ -133,6 +134,11 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     icon: MousePointer2,
   },
   // Display-only choice: persisted as paperclip_runner with provider openai_dot.
+  azure_foundry: {
+    label: "Microsoft Foundry",
+    description: "Custom agent hosted in Microsoft Foundry",
+    icon: Cloud,
+  },
   grok_bot: { label: "Grok Bot", experimental: true, icon: Bot, description: "An existing external Bot in Grok" },
   openai_dot: {
     label: "OpenAI Dot",
@@ -228,11 +234,28 @@ export function agentDisplayAdapterType(agent: { adapterType: string; adapterCon
   const pendingSetup = pendingAgentSetupDisplayAdapter(agent);
   if (pendingSetup) return pendingSetup;
   if (agent.adapterType !== "paperclip_runner") return agent.adapterType;
-  if (agent.adapterConfig.provider === "openai_dot" || agent.adapterConfig.provider === "grok_bot" || agent.adapterConfig.provider === "muse") {
-    return agent.adapterConfig.provider;
+  const config = agent.adapterConfig ?? {};
+  if (
+    config.provider === "openai_dot" ||
+    config.provider === "grok_bot" ||
+    config.provider === "muse" ||
+    config.provider === "azure_foundry"
+  ) {
+    return config.provider;
   }
-  const harness = agentHarnessType(agent.adapterType, agent.adapterConfig);
-  return ["codex_local", "claude_local", "opencode_local", "pi_local", "antigravity_runtime"].includes(harness) ? harness : agent.adapterType;
+  const harness = agentHarnessName(agent.adapterType, config);
+  return [
+    "codex_local",
+    "claude_local",
+    "opencode_local",
+    "pi_local",
+    "grok_local",
+    "kimi_local",
+    "cursor",
+    "cursor_cloud",
+    "antigravity_runtime",
+    "copilot_runtime",
+  ].includes(harness) ? harness : agent.adapterType;
 }
 
 export function isKnownAdapterType(type: string): boolean {

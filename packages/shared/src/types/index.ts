@@ -19,6 +19,7 @@ export {
 } from "./native-finalization.js";
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,
@@ -170,19 +171,10 @@ export type {
   BackupRetentionPolicy,
 } from "./instance.js";
 export type {
-  SmokeLabServiceStatus,
-  SmokeRun,
   SmokeRunStatus,
-  SmokeRunStep,
   SmokeRunStepPath,
   SmokeRunStepStatus,
   SmokeRunTrigger,
-} from "./smoke-lab.js";
-export {
-  SMOKE_RUN_STATUSES,
-  SMOKE_RUN_STEP_PATHS,
-  SMOKE_RUN_STEP_STATUSES,
-  SMOKE_RUN_TRIGGERS,
 } from "./smoke-lab.js";
 export {
   DAILY_RETENTION_PRESETS,
@@ -1044,6 +1036,7 @@ export type {
   RoutineRevisionSnapshotV1,
   RoutineRevisionSnapshot,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineTrigger,
   RoutineWebhookDelivery,
   RoutineRun,

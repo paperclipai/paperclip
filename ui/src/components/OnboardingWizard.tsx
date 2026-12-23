@@ -33,7 +33,7 @@ import {
   useManagedAiHarnessChoices,
   useOnboardingAutoAssignManagedHarness,
 } from "./new-agent/ManagedAiHarnessTiles";
-import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
+import { OnboardingCloudProviderSetup, OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
 import { OnboardingManagedHarnessStep } from "./onboarding/OnboardingManagedHarnessStep";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@paperclipai/shared";
@@ -125,6 +125,7 @@ import {
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
 import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
+import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
 import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { FooterNav } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
@@ -2901,17 +2902,33 @@ function OnboardingWizardInner({
                       </div>
                     </div>
                   )}
-                  {mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination && (
-                    <MobileDesktopNudge
-                      key={createdCompanyId}
-                      destination={desktopOnboardingDestination}
-                      companyId={createdCompanyId}
-                      onDismiss={() => {
-                        setDesktopNudgeDismissedFor(createdCompanyId);
-                        modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
-                      }}
-                    />
-                  )}
+                  <OnboardingStepBannerSlot
+                    step={step}
+                    companyId={createdCompanyId}
+                    companyPrefix={createdCompanyPrefix}
+                    isMobile={mobileOnboardingViewport}
+                    hasSelectedSource={sourcePicked}
+                    hasSetupAgent={Boolean(setupAgentId)}
+                    hasCreatedAgent={Boolean(createdAgentId)}
+                    dismissed={Boolean(createdCompanyId && desktopNudgeDismissedFor === createdCompanyId)}
+                    onDismiss={() => {
+                      if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
+                      modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                    }}
+                    fallback={
+                      mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination ? (
+                        <MobileDesktopNudge
+                          key={createdCompanyId}
+                          destination={desktopOnboardingDestination}
+                          companyId={createdCompanyId}
+                          onDismiss={() => {
+                            setDesktopNudgeDismissedFor(createdCompanyId);
+                            modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                          }}
+                        />
+                      ) : null
+                    }
+                  />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
                       label="Model source"
@@ -2989,6 +3006,34 @@ function OnboardingWizardInner({
                         Claude, Codex, Grok, and Antigravity are unavailable on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
+                    )}
+
+                    {!sourceSelected && createdCompanyId && (
+                      <OnboardingCloudProviderSetup
+                        companyId={createdCompanyId}
+                        agentId={setupAgentId ?? undefined}
+                        environmentId={resolvedLoginEnvironmentId ?? undefined}
+                        disabled={loading || adapterEnvLoading}
+                        onComplete={(binding) => {
+                          const targetAdapter: ProviderAuthAdapterType =
+                            binding.provider === "anthropic" ? "claude_local" : "codex_local";
+                          setSelectedManagedHarnessKey(null);
+                          setAdapterType(targetAdapter);
+                          setRunner("auto");
+                          setCredentialMode("api");
+                          setSourcePicked(true);
+                          setConnectPhase("ready");
+                          setGatewayConnection({
+                            companyId: createdCompanyId,
+                            adapterType: targetAdapter,
+                            binding,
+                          });
+                          setModel("");
+                          setError(null);
+                          setAdapterEnvResult(null);
+                          setAdapterEnvError(null);
+                        }}
+                      />
                     )}
                   </div>
 
@@ -3162,7 +3207,7 @@ function OnboardingWizardInner({
                                 allowDefault={false}
                                 required
                                 groupByProvider={false}
-                                creatable={connectionModels.models.length === 0}
+                                creatable
                                 presentation="native"
                               />
                             )}
