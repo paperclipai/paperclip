@@ -4,6 +4,18 @@ import { useCopyAction } from "@/lib/use-copy-action";
 import { Button } from "./ui/button";
 
 /**
+ * Pretty-prints valid JSON tool arguments when unfolded, falling back to the
+ * raw string when the bounded summary is malformed or truncated.
+ */
+export function formatToolArgumentsJson(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+/**
  * The reviewed-arguments hash identifies exactly what an approval covers, which
  * matters for audits but means nothing to the person approving. Keep it off the
  * card and reachable through a copy action instead of printing the raw digest.

@@ -35,7 +35,7 @@ import type { IssueDocument } from "@paperclipai/shared";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
-import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
+import { ToolActionAuditHashCopy, formatToolArgumentsJson } from "@/components/ToolActionAuditHashCopy";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
@@ -672,8 +672,8 @@ function ReceiptDisclosure({
                 {interaction.payload.toolAction.previewMarkdown}
               </MarkdownBody>
             </div>
-            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs", ANALYTICS_MASK_CLASS)}>
-              {interaction.payload.toolAction.argumentsSummaryJson}
+            <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs", ANALYTICS_MASK_CLASS)}>
+              {formatToolArgumentsJson(interaction.payload.toolAction.argumentsSummaryJson)}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
           </div>
@@ -905,8 +905,8 @@ function ConfirmationCard({
             <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
               Arguments
             </summary>
-            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
-              {interaction.payload.toolAction.argumentsSummaryJson}
+            <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
+              {formatToolArgumentsJson(interaction.payload.toolAction.argumentsSummaryJson)}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
           </details>

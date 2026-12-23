@@ -580,8 +580,9 @@
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
-  --tc-interaction-card-max-h: 50dvh;
+  --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
+  --tc-tool-action-preview-max-h: 48dvh;
   --tc-takeover-pad-expanded: var(--sz-18px);
   --tc-takeover-pad-y-compact: calc(var(--spacing) * 2.5);
   --tc-takeover-pad-x-compact: calc(var(--spacing) * 3.5);
@@ -1233,7 +1234,7 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 }
 
 .paperclip-app-shell {
-  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.72);
 }
 
 html[data-fixed-task-viewport],
