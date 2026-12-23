@@ -3327,6 +3327,7 @@ export class PaperclipRunnerToolAuthority {
           documentId: write.document.id,
           title: write.document.title,
           format: write.document.format,
+          revisionId: write.document.latestRevisionId,
           revisionNumber: write.document.latestRevisionNumber,
           source: "paperclip_runner_protocol",
         },

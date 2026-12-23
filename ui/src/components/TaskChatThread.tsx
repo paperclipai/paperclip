@@ -219,9 +219,8 @@ import {
   TaskChatBlockerLinks,
   TaskChatLiveWorkLinks,
 } from "@/components/task-chat/TaskChatBlockerLinks";
-import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { buildDocumentThreadEntries } from "@/components/task-chat/document-revision-items";
 import {
-  documentDisplayTitle,
   selectAgentArtifactAttachments,
   workProductHref,
 } from "@/lib/issue-artifacts";
@@ -1725,29 +1724,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         item: { id, kind: "interaction", interaction },
       });
     }
-    for (const document of documents) {
-      if (document.key === "plan") continue;
-      const id = `resource:document:${document.id}`;
-      entries.push({
-        ms: toMs(document.updatedAt),
-        order: 3,
-        id,
-        item: {
-          id,
-          kind: "protocol",
-          surface: "resource",
-          resourceKind: "document",
-          title: documentDisplayTitle(document),
-          subtitle: `Document · rev ${document.latestRevisionNumber}`,
-          href: buildDocumentAnnotationHash({
-            documentKey: document.key,
-            threadId: null,
-            commentId: null,
-          }),
-          timestamp: new Date(document.updatedAt).toISOString(),
-          document,
-        },
-      });
+    for (const entry of buildDocumentThreadEntries(documents, props.creationActivity)) {
+      entries.push(entry);
     }
     for (const workProduct of workProducts) {
       const id = `resource:deliverable:${workProduct.id}`;
@@ -1862,6 +1840,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     commentItems,
     interactions,
     documents,
+    props.creationActivity,
     workProducts,
     attachments,
     timelineEvents,

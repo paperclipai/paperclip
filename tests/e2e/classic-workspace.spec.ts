@@ -37,7 +37,7 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
     await card.press("Enter");
     await expect(pane).toBeFocused();
     await page.keyboard.press("Tab");
-    await expect(pane.getByRole("button", { name: "Open comments on plan" })).toBeFocused();
+    await expect(pane.getByRole("button", { name: "Revision 1, view revision history" })).toBeFocused();
     await card.press("Enter");
     await expect(pane).toBeFocused();
     await page.goto(`${taskUrl}#document-notes`);
