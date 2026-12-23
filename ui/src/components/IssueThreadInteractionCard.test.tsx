@@ -2530,6 +2530,7 @@ describe("confirmation Approve outage recovery", () => {
       browserOnline: true,
     });
     const queryClient = createAppQueryClient({ connectivity: store });
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
     queryClient.mount();
     const unbind = bindConnectivity(queryClient, store);
 
@@ -2604,6 +2605,79 @@ describe("confirmation Approve outage recovery", () => {
       expect(onResolved).toHaveBeenCalledWith(acceptedInteraction);
       expect(container.textContent).not.toContain("Approving…");
     } finally {
+      unbind();
+      queryClient.unmount();
+      queryClient.clear();
+      store.dispose();
+    }
+  });
+
+  it("does not replay a paused resolution after switching accounts in AttentionInteractionResolver", async () => {
+    vi.useFakeTimers();
+    let reachable = false;
+    const store = createConnectivityStore({
+      probe: async () => (reachable ? { reachable: true } : { reachable: false, retryAfterMs: null }),
+      browserOnline: true,
+    });
+    const queryClient = createAppQueryClient({ connectivity: store });
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "account-a" } });
+    queryClient.mount();
+    const unbind = bindConnectivity(queryClient, store);
+
+    vi.spyOn(issuesApi, "listInteractions").mockResolvedValue([pendingRequestConfirmationInteraction]);
+    const acceptSpy = vi.spyOn(issuesApi, "acceptInteraction").mockImplementation(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const onResolved = vi.fn();
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root?.render(
+          <QueryClientProvider client={queryClient}>
+            <TooltipProvider>
+              <ThemeProvider>
+                <AttentionInteractionResolver
+                  companyId={issueThreadInteractionFixtureMeta.companyId}
+                  issueId={pendingRequestConfirmationInteraction.issueId}
+                  interactionId={pendingRequestConfirmationInteraction.id}
+                  initialInteraction={pendingRequestConfirmationInteraction}
+                  onResolved={onResolved}
+                />
+              </ThemeProvider>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+
+      const approveButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Approve"),
+      );
+      expect(approveButton).toBeTruthy();
+
+      await act(async () => {
+        approveButton!.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(store.getSnapshot().status).toBe("reconnecting");
+
+      await act(async () => {
+        await queryClient.resetQueries({ queryKey: queryKeys.auth.session });
+        queryClient.setQueryData(queryKeys.auth.session, { user: { id: "account-b" } });
+        reachable = true;
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(onResolved).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
       unbind();
       queryClient.unmount();
       queryClient.clear();
