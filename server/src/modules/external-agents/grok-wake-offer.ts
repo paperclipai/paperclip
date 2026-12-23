@@ -25,10 +25,6 @@ export function previewGrokDirectChatTools<T extends { operationId: string }>(to
 const COMPACT_DIRECT_CHAT_VIEW = "compact_direct_chat";
 const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
 
-export function hasGrokChatOfferMarkdown(context: Record<string, unknown> | null | undefined) {
-  return typeof context?.paperclipGrokChatOfferMarkdown === "string" && context.paperclipGrokChatOfferMarkdown.trim().length > 0;
-}
-
 export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   projection: Record<string, unknown>;
   context: Record<string, unknown> | null | undefined;

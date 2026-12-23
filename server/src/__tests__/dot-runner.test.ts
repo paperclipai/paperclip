@@ -1973,11 +1973,6 @@ describe("durable Dot Runner integration", () => {
     expect(JSON.stringify(wakes)).not.toContain("17 + 25");
     const { bindingId, bindingGeneration, correlationId } = wakes[0]!;
     const ackArgs = { bindingId, bindingGeneration, correlationId };
-    if (includeAssignment === "default") {
-      const reference = await call("paperclip_grok_ack_wake", { ...ackArgs, includeAssignment: false });
-      expect(reference).toMatchObject({ assignmentId, offerAvailable: true });
-      expect(reference).not.toHaveProperty("assignment");
-    }
     const acknowledge = () => call("paperclip_grok_ack_wake", {
       ...ackArgs, ...(includeAssignment === true ? { includeAssignment } : {}),
     });
@@ -1987,6 +1982,9 @@ describe("durable Dot Runner integration", () => {
     if (includeAssignment) expect(ack.assignment).toEqual(firstAck.assignment);
     if (includeAssignment === "default") {
       expect((await call("paperclip_grok_ack_wake", { ...ackArgs, includeAssignment: true })).assignment).toEqual(ack.assignment);
+      const reference = await call("paperclip_grok_ack_wake", { ...ackArgs, includeAssignment: false });
+      expect(reference).toMatchObject({ assignmentId, offerAvailable: true });
+      expect(reference).not.toHaveProperty("assignment");
     }
     const work = includeAssignment ? ack.assignment : await call("paperclip_grok_read", { assignmentId: ack.assignmentId });
     return { work, acknowledge };

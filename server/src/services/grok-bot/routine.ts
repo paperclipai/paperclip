@@ -1,6 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { hasGrokChatOfferMarkdown } from "../../modules/external-agents/grok-wake-offer.js";
 import { and, asc, desc, eq, gt, inArray, isNull, isNotNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
@@ -330,7 +329,8 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
             .assertWakeAuthority(binding.companyId, binding.agentId, binding.id, row.assignmentId);
           if (authorized.status === "offered" && authorized.acceptBy > new Date()) {
             offeredAssignmentId = authorized.id;
-            compactOfferCandidate = hasGrokChatOfferMarkdown(run?.contextSnapshot);
+            const compactNote = run?.contextSnapshot?.paperclipGrokChatOfferMarkdown;
+            compactOfferCandidate = typeof compactNote === "string" && compactNote.trim().length > 0;
           }
         }
         if (!assignment || (row.kind === "authority_revoked" ? assignment.status !== "fenced"
