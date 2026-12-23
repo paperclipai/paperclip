@@ -495,7 +495,17 @@ export function TaskChatComposer({
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
   const runSettings = creation ? creation.runSettings : localRunSettings;
   const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
-  useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
+  const previousRunSettingsScope = useRef({ draftKey, currentAssigneeValue });
+  useEffect(() => {
+    if (
+      previousRunSettingsScope.current.draftKey === draftKey
+      && previousRunSettingsScope.current.currentAssigneeValue === currentAssigneeValue
+    ) {
+      return;
+    }
+    previousRunSettingsScope.current = { draftKey, currentAssigneeValue };
+    setLocalRunSettings(null);
+  }, [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
   const attachmentDescriptionId = useId();
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
