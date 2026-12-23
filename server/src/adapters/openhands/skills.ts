@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -128,7 +129,15 @@ export async function readRuntimeSkills(
         };
       }
       if (listed.files.length > 0) {
-        const remoteDir = path.posix.join(options.remoteRoot, entry.runtimeName);
+        const digest = createHash("sha256");
+        digest.update(markdown);
+        for (const file of listed.files) {
+          const bytes = await fs.readFile(path.join(entry.source, ...file.split("/")));
+          digest.update(`\0${file}\0${bytes.byteLength}\0`);
+          digest.update(bytes);
+        }
+        const version = digest.digest("hex").slice(0, 16);
+        const remoteDir = path.posix.join(options.remoteRoot, `${entry.runtimeName}-${version}`);
         source = path.posix.join(remoteDir, "SKILL.md");
         uploads.push({ localPath: path.join(entry.source, "SKILL.md"), remotePath: source });
         for (const file of listed.files) {

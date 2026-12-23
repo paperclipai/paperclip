@@ -417,15 +417,29 @@ describe("openhands execute", () => {
     const result = await execute(ctx, fastDeps(fake.api));
     expect(result.exitCode).toBe(0);
     const uploads = fake.calls.filter((call) => call.method === "uploadFile").map((call) => call.args);
+    const dir = /^\/tmp\/paperclip-skills\/deploy-[0-9a-f]{16}\//.exec(uploads[0]![0] as string)![0];
     expect(uploads).toEqual([
-      ["/tmp/paperclip-skills/agent-1/deploy/SKILL.md", "---\ndescription: Deploy\n---\nRun scripts/deploy.sh.\n"],
-      ["/tmp/paperclip-skills/agent-1/deploy/scripts/deploy.sh", "echo deploy\n"],
+      [`${dir}SKILL.md`, "---\ndescription: Deploy\n---\nRun scripts/deploy.sh.\n"],
+      [`${dir}scripts/deploy.sh`, "echo deploy\n"],
     ]);
     const firstUpload = fake.calls.findIndex((call) => call.method === "uploadFile");
     const create = fake.calls.findIndex((call) => call.method === "createConversation");
     expect(firstUpload).toBeLessThan(create);
     const payload = fake.calls[create]!.args[0] as Record<string, any>;
-    expect(payload.agent_launch_additions.skills[0].source).toBe("/tmp/paperclip-skills/agent-1/deploy/SKILL.md");
+    expect(payload.agent_launch_additions.skills[0].source).toBe(`${dir}SKILL.md`);
+
+    await fs.writeFile(path.join(skillDir, "scripts", "deploy.sh"), "echo deploy v2\n");
+    const second = createFake();
+    await execute(makeCtx({}, ctx.config).ctx, fastDeps(second.api));
+    const secondPath = second.calls.find((call) => call.method === "uploadFile")!.args[0] as string;
+    expect(secondPath.startsWith(dir)).toBe(false);
+
+    const resumed = createFake({ existing: ["conv-old"] });
+    await execute(
+      makeCtx({ runtime: { sessionId: "conv-old", sessionParams: { conversationId: "conv-old", serverUrl: "http://127.0.0.1:8000", workingDir: "/work/repo" }, sessionDisplayId: "conv-old", taskKey: null } as AdapterExecutionContext["runtime"] }, ctx.config).ctx,
+      fastDeps(resumed.api),
+    );
+    expect(resumed.calls.some((call) => call.method === "uploadFile")).toBe(false);
   });
 
   it("keeps usage and cost when a run fails after the prompt is sent", async () => {

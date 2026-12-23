@@ -41,11 +41,11 @@ describe("openhands skills", () => {
     );
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.skills.map((skill) => skill.source ?? null)).toEqual([null, "/tmp/paperclip-skills/agent/tools/SKILL.md"]);
-    expect(result.uploads.map((upload) => upload.remotePath)).toEqual([
-      "/tmp/paperclip-skills/agent/tools/SKILL.md",
-      "/tmp/paperclip-skills/agent/tools/references/guide.md",
-    ]);
+    const source = result.skills[1]!.source!;
+    expect(result.skills[0]!.source).toBeUndefined();
+    expect(source).toMatch(/^\/tmp\/paperclip-skills\/agent\/tools-[0-9a-f]{16}\/SKILL\.md$/);
+    const dir = path.posix.dirname(source);
+    expect(result.uploads.map((upload) => upload.remotePath)).toEqual([`${dir}/SKILL.md`, `${dir}/references/guide.md`]);
   });
 
   it("refuses skills with too many supporting files", async () => {

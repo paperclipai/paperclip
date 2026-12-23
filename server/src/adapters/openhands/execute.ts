@@ -479,9 +479,7 @@ export async function execute(
     );
   }
 
-  const runtimeSkills = await readRuntimeSkills(config, {
-    remoteRoot: path.posix.join(SKILLS_REMOTE_ROOT, agent.id.toLowerCase().replace(/[^a-z0-9-]/g, "") || "agent"),
-  });
+  const runtimeSkills = await readRuntimeSkills(config, { remoteRoot: SKILLS_REMOTE_ROOT });
   if (!runtimeSkills.ok) {
     await onLog("stderr", `${LOG_PREFIX} Cannot start without the selected Paperclip skills: ${runtimeSkills.reason}\n`);
     return failure("openhands_skills_unavailable", `OpenHands cannot start: ${runtimeSkills.reason}`, {
@@ -669,14 +667,13 @@ export async function execute(
       await onMeta(meta);
     }
 
-    for (const upload of runtimeSkills.uploads) {
-      await api.uploadFile(upload.remotePath, await fs.readFile(upload.localPath), runRequest());
-    }
-    if (runtimeSkills.uploads.length > 0) {
-      await onLog("stdout", `${LOG_PREFIX} Copied ${runtimeSkills.uploads.length} skill files to the Agent Server.\n`);
-    }
-
     if (!resumed) {
+      for (const upload of runtimeSkills.uploads) {
+        await api.uploadFile(upload.remotePath, await fs.readFile(upload.localPath), runRequest());
+      }
+      if (runtimeSkills.uploads.length > 0) {
+        await onLog("stdout", `${LOG_PREFIX} Copied ${runtimeSkills.uploads.length} skill files to the Agent Server.\n`);
+      }
       const created = await api.createConversation({
         ...agentSource,
         workspace: { working_dir: workingDir },
