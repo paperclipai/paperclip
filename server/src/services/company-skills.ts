@@ -305,7 +305,6 @@ export type ImportPackageSkillResult = {
 
 type ParsedSkillImportSource = {
   resolvedSource: string;
-  requestedSkillSlug: string | null;
   warnings: string[];
 };
 
@@ -1023,7 +1022,7 @@ async function resolveGitHubPinnedRef(parsed: ReturnType<typeof parseGitHubSourc
 
 
 function isSkillsShHost(hostname: string) {
-  const normalized = hostname.trim().toLowerCase();
+  const normalized = hostname.trim().toLowerCase().replace(/\.+$/, "");
   return normalized === "skills.sh" || normalized.endsWith(".skills.sh");
 }
 
@@ -1041,7 +1040,6 @@ export function parseSkillImportSourceInput(rawInput: string): ParsedSkillImport
   }
 
   const warnings: string[] = [];
-  const requestedSkillSlug: string | null = null;
 
   if (/^npx\s+skills\s+add(?:\s|$)/i.test(trimmed)) {
     rejectSkillsShImport();
@@ -1067,7 +1065,6 @@ export function parseSkillImportSourceInput(rawInput: string): ParsedSkillImport
   if (!/^https?:\/\//i.test(canonicalSource) && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(canonicalSource)) {
     return {
       resolvedSource: `https://github.com/${canonicalSource}`,
-      requestedSkillSlug,
       warnings,
     };
   }
@@ -1080,7 +1077,6 @@ export function parseSkillImportSourceInput(rawInput: string): ParsedSkillImport
 
   return {
     resolvedSource: canonicalSource,
-    requestedSkillSlug,
     warnings,
   };
 }
@@ -1114,12 +1110,6 @@ function resolveBundledSkillReleasesRoot() {
     path.resolve(process.cwd(), "skills-releases/paperclip"),
     path.resolve(moduleDir, "../../../skills-releases/paperclip"),
   ];
-}
-
-function matchesRequestedSkill(relativeSkillPath: string, requestedSkillSlug: string | null) {
-  if (!requestedSkillSlug) return true;
-  const skillDir = path.posix.dirname(relativeSkillPath);
-  return normalizeSkillSlug(path.posix.basename(skillDir)) === requestedSkillSlug;
 }
 
 function deriveImportedSkillSlug(frontmatter: Record<string, unknown>, fallback: string) {
@@ -1644,7 +1634,6 @@ async function readLocalSkillImports(
 async function readUrlSkillImports(
   companyId: string,
   sourceUrl: string,
-  requestedSkillSlug: string | null = null,
 ): Promise<{ skills: ImportedSkill[]; warnings: string[] }> {
   const url = sourceUrl.trim();
   const warnings: string[] = [];
@@ -1690,9 +1679,6 @@ async function readUrlSkillImports(
         parsedMarkdown.frontmatter,
         isPlainRecord(parsedMarkdown.frontmatter.metadata) ? parsedMarkdown.frontmatter.metadata : null,
       );
-      if (requestedSkillSlug && !matchesRequestedSkill(relativeSkillPath, requestedSkillSlug) && slug !== requestedSkillSlug) {
-        continue;
-      }
       const metadata = {
         ...(skillKey ? { skillKey } : {}),
         sourceKind: "github",
@@ -1734,11 +1720,7 @@ async function readUrlSkillImports(
       });
     }
     if (skills.length === 0) {
-      throw unprocessable(
-        requestedSkillSlug
-          ? `Skill ${requestedSkillSlug} was not found in the provided GitHub source.`
-          : "No SKILL.md files were found in the provided GitHub source.",
-      );
+      throw unprocessable("No SKILL.md files were found in the provided GitHub source.");
     }
     return { skills, warnings };
   }
@@ -6437,29 +6419,21 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
     const { skills, warnings } = local
       ? {
-        skills: (await readLocalSkillImports(companyId, await localImportPath(companyId, parsed.resolvedSource),
-          (directory) => localSkillFolder(companyId, directory, projectRootsOnce(companyId, db), true)).catch((error) => { throw skillImportError(error); }))
-          .filter((skill) => !parsed.requestedSkillSlug || skill.slug === parsed.requestedSkillSlug),
+        skills: await readLocalSkillImports(companyId, await localImportPath(companyId, parsed.resolvedSource),
+          (directory) => localSkillFolder(companyId, directory, projectRootsOnce(companyId, db), true)).catch((error) => { throw skillImportError(error); }),
         warnings: parsed.warnings,
       }
-      : await readUrlSkillImports(companyId, parsed.resolvedSource, parsed.requestedSkillSlug)
+      : await readUrlSkillImports(companyId, parsed.resolvedSource)
         .then((result) => ({
           skills: result.skills,
           warnings: [...parsed.warnings, ...result.warnings],
         }));
-    const filteredSkills = parsed.requestedSkillSlug
-      ? skills.filter((skill) => skill.slug === parsed.requestedSkillSlug)
-      : skills;
-    if (filteredSkills.length === 0) {
-      throw unprocessable(
-        parsed.requestedSkillSlug
-          ? `Skill ${parsed.requestedSkillSlug} was not found in the provided source.`
-          : "No skills were found in the provided source.",
-      );
+    if (skills.length === 0) {
+      throw unprocessable("No skills were found in the provided source.");
     }
-    for (const skill of local ? filteredSkills : []) skill.key = await findKeyOfSameFolder(companyId, skill) ?? skill.key;
-    const imported = await upsertImportedSkills(companyId, filteredSkills, db,
-      local ? {} : { snapshots: await snapshotRemoteImports(filteredSkills) });
+    for (const skill of local ? skills : []) skill.key = await findKeyOfSameFolder(companyId, skill) ?? skill.key;
+    const imported = await upsertImportedSkills(companyId, skills, db,
+      local ? {} : { snapshots: await snapshotRemoteImports(skills) });
     return { imported, warnings };
   }
 

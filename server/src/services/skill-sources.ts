@@ -571,8 +571,7 @@ export function skillSourceService(db: Db) {
       scan = await scanGitHubSkills({ repositoryUrl, trackingRef: scan.trackingRef, commitSha: scan.commitSha, packageMode: 'repository' }, read);
     }
     const selectedPaths = scan.candidates.filter(candidate =>
-      (!prefix || candidate.path === prefix || candidate.path.startsWith(`${prefix}/`)) &&
-      (!parsed.requestedSkillSlug || normalizeAgentUrlKey(candidate.name) === parsed.requestedSkillSlug || candidate.path.split('/').at(-2) === parsed.requestedSkillSlug)
+      !prefix || candidate.path === prefix || candidate.path.startsWith(`${prefix}/`)
     ).map(candidate => candidate.path);
     if (!selectedPaths.length) throw unprocessable('No matching SKILL.md files were found in this repository.');
     const result = existing

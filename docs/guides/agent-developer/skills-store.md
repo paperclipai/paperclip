@@ -77,7 +77,7 @@ A skill in your company library records where it originated. The Store shows thi
 |---|---|---|
 | `catalog` | Paperclip / catalog | Installed from the bundled catalog |
 | `github` | GitHub | Imported from a GitHub repo (pinned to a commit) |
-| `skills_sh` | skills.sh | Imported via the [skills.sh](https://skills.sh) registry (resolves to GitHub) |
+| `skills_sh` | skills.sh | Legacy skill previously imported via skills.sh (new imports are not supported) |
 | `url` | URL | Imported from a raw markdown URL |
 | `local_path` | Local | Created in-app or scanned from a project workspace on disk |
 
@@ -242,8 +242,8 @@ identities and selections remain intact. Explicit branch and commit pins are pre
 
 Recognizable older GitHub imports are adopted into Sources without refetching or
 changing content; the first successful refresh completes their local snapshots.
-Bundled/catalog, project/local, unsupported-host, and `skills.sh` imports keep their
-existing behavior. Sync is manual and GitHub.com-only; upstream editing and pull
+Bundled/catalog, project/local, unsupported-host, and legacy `skills_sh` records keep their
+existing read/display behavior. Sync is manual and GitHub.com-only; upstream editing and pull
 requests are not part of this milestone.
 
 While finding skills, the dialog shows the scan stages, the current file, and

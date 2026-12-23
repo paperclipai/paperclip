@@ -631,6 +631,13 @@ export function collectCatalogTeamSkillPreparations(
       continue;
     }
 
+    if (requirement.type === "skills_sh") {
+      const reason = `skills.sh skill source "${requirement.ref}" is not supported. Use a GitHub URL, HTTPS URL, or local path instead.`;
+      preparations.push(preparation(requirement, "blocked", reason));
+      errors.push(reason);
+      continue;
+    }
+
     if (!sourcePolicy.allowExternalSources) {
       const reason = `External skill source "${requirement.ref}" requires explicit source policy approval.`;
       preparations.push(preparation(requirement, "blocked", reason));

@@ -36,6 +36,8 @@ describe("company skill import source parsing", () => {
     "https://skills.sh/google-labs-code/stitch-skills/design-md",
     "https://skills.sh/vercel-labs/skills",
     "https://www.skills.sh/vercel-labs/skills",
+    "https://skills.sh./vercel-labs/skills",
+    "https://www.skills.sh./vercel-labs/skills",
     "http://skills.sh/vercel-labs/skills",
   ])("rejects skills.sh import source %s", (source) => {
     expect(() => parseSkillImportSourceInput(source)).toThrow(
@@ -47,7 +49,6 @@ describe("company skill import source parsing", () => {
     const parsed = parseSkillImportSourceInput("vercel-labs/skills/find-skills");
 
     expect(parsed.resolvedSource).toBe("vercel-labs/skills/find-skills");
-    expect(parsed.requestedSkillSlug).toBeNull();
     expect(parsed.warnings).toEqual([]);
   });
 
@@ -55,7 +56,6 @@ describe("company skill import source parsing", () => {
     const parsed = parseSkillImportSourceInput("vercel-labs/skills");
 
     expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.requestedSkillSlug).toBeNull();
   });
 
   it("rejects secret-bearing remote URLs without echoing the secret", () => {
