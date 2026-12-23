@@ -1,8 +1,12 @@
-import { and, eq, gte, lte, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, companies, costEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, approvals, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { notFound } from "../errors.js";
 import { budgetService } from "./budgets.js";
+import {
+  ensureCostSpendReadCacheHooks,
+  readCachedCompanyMonthlySpend,
+} from "./cost-spend-read-cache.js";
 import { executionIssueCondition } from "./issue-visibility.js";
 import { retryIdempotentDatabaseWave } from "../database-retry.js";
 
@@ -30,6 +34,7 @@ function unwrapSettled<T>(entry: PromiseSettledResult<T>): T {
 }
 
 export function dashboardService(db: Db) {
+  ensureCostSpendReadCacheHooks(db);
   const budgets = budgetService(db);
   return {
     summary: async (companyId: string) => {
@@ -72,18 +77,7 @@ export function dashboardService(db: Db) {
               .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")));
             return Number(rows[0]?.count ?? 0);
           },
-          () => db
-            .select({
-              monthSpend: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-            })
-            .from(costEvents)
-            .where(
-              and(
-                eq(costEvents.companyId, companyId),
-                gte(costEvents.occurredAt, monthStart),
-                lte(costEvents.occurredAt, now),
-              ),
-            ),
+          () => readCachedCompanyMonthlySpend(db, companyId, monthStart, now),
           () => db.execute(sql`
             WITH RECURSIVE
               window_runs AS MATERIALIZED (
@@ -136,7 +130,7 @@ export function dashboardService(db: Db) {
       const agentRows = unwrapSettled(agentSettled);
       const taskRows = unwrapSettled(taskSettled);
       const pendingApprovals = unwrapSettled(pendingApprovalsSettled);
-      const [{ monthSpend }] = unwrapSettled(monthSpendSettled);
+      const monthSpend = unwrapSettled(monthSpendSettled);
       const runActivityRows = unwrapSettled(runActivitySettled);
       const budgetCounts = unwrapSettled(budgetCountsSettled);
 
