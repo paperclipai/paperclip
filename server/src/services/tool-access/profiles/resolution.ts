@@ -4,7 +4,7 @@ import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, to
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
-import { isConnectionBlockedForAgent, readConnectionAccessBoundaries } from "../connection-access-boundary.js";
+import { isConnectionBlockedForAgent, isProfileBindingAllowedForTrust, readConnectionAccessBoundaries } from "../connection-access-boundary.js";
 import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveConnectionsCatalogColumns, profileEffectiveSummaryCatalogColumns, profileSummaryEntryColumns, projectEffectiveToolProfileConnections, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type EffectiveConnectionSummary, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
   assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<{ id: string; permissions: unknown } | void>;
@@ -144,7 +144,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     ]);
     const lowTrust = Boolean(options?.lowTrust) || permissionsImplyLowTrust(agentRow?.permissions);
     const matchingBindings = lowTrust
-      ? rawMatchingBindings.filter((binding) => binding.targetType !== "company")
+      ? rawMatchingBindings.filter((binding) => isProfileBindingAllowedForTrust(binding.targetType, lowTrust))
       : rawMatchingBindings;
     const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
     if (candidateProfileIds.length === 0) return { bindings: [], activeProfiles: [], lowTrust };
@@ -490,7 +490,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       ]);
       const lowTrust = permissionsImplyLowTrust(agentRow?.permissions);
       const joinedRows = lowTrust
-        ? rawJoinedRows.filter((row) => row.targetType !== "company")
+        ? rawJoinedRows.filter((row) => isProfileBindingAllowedForTrust(row.targetType, lowTrust))
         : rawJoinedRows;
       if (joinedRows.length === 0) {
         return { activeProfiles: [], lowTrust, installedConnectionsPromise };

@@ -243,7 +243,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       .where(
         and(
           eq(toolConnectionInstalls.companyId, companyId),
-          sql`((${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId}) or (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId}))`,
+          sql`((${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId}) or (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId} and ${companyInstallAllowedSql}))`,
         ),
       );
     let installRows: Array<typeof toolConnectionInstalls.$inferSelect>;

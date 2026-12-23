@@ -4502,7 +4502,7 @@ export function createToolGatewayService(
     mode: string;
     run: { responsibleUserId: string | null; invocationSource: string | null };
     verifiedRows: {
-      agent: { companyId: string; agentId: string };
+      agent: { companyId: string; agentId: string; permissions?: unknown };
       run: {
         id: string;
         companyId: string;
@@ -4510,9 +4510,10 @@ export function createToolGatewayService(
         issueId: string | null;
         projectId: string | null;
         routineId: string | null;
+        executionPolicy?: unknown;
       };
-      issue?: { id: string; companyId: string; projectId: string | null };
-      project?: { id: string; companyId: string };
+      issue?: { id: string; companyId: string; projectId: string | null; executionPolicy?: unknown };
+      project?: { id: string; companyId: string; executionWorkspacePolicy?: unknown };
     };
   };
 
@@ -14147,10 +14148,13 @@ export function createToolGatewayService(
             issueId: boundRunIssueIdSql(),
             snapshotProjectId: runContextSnapshotString("projectId"),
             routineId: runContextSnapshotString("routineId"),
+            runExecutionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'executionPolicy'`,
             joinedIssueCompanyId: issues.companyId,
             joinedIssueProjectId: issues.projectId,
             joinedIssueWorkMode: issues.workMode,
+            joinedIssueExecutionPolicy: issues.executionPolicy,
             joinedProjectCompanyId: projects.companyId,
+            joinedProjectExecutionWorkspacePolicy: projects.executionWorkspacePolicy,
           })
           .from(heartbeatRuns)
           .leftJoin(issues, eq(issues.id, textAsUuid(boundRunIssueIdSql())))
@@ -14195,6 +14199,8 @@ export function createToolGatewayService(
       const issueId = snapshotIssueId ?? input.issueId ?? null;
       let projectId = snapshotProjectId ?? input.projectId ?? null;
       let workMode: string | null = null;
+      let issueExecutionPolicy: unknown = null;
+      let projectExecutionWorkspacePolicy: unknown = null;
       const joinedIssueMatches = Boolean(snapshotIssueId && issueId === snapshotIssueId);
       if (issueId) {
         const issue = joinedIssueMatches
@@ -14203,6 +14209,7 @@ export function createToolGatewayService(
                   companyId: run.joinedIssueCompanyId,
                   projectId: run.joinedIssueProjectId ?? null,
                   workMode: run.joinedIssueWorkMode ?? null,
+                  executionPolicy: run.joinedIssueExecutionPolicy ?? null,
                 }
               : null)
           : (await db
@@ -14210,6 +14217,7 @@ export function createToolGatewayService(
                 companyId: issues.companyId,
                 projectId: issues.projectId,
                 workMode: issues.workMode,
+                executionPolicy: issues.executionPolicy,
               })
               .from(issues)
               .where(eq(issues.id, issueId))
@@ -14222,20 +14230,30 @@ export function createToolGatewayService(
         }
         projectId = projectId ?? issue.projectId;
         workMode = issue.workMode;
+        issueExecutionPolicy = issue.executionPolicy ?? null;
       }
       if (projectId) {
         const joinedProjectTargetId = snapshotProjectId ?? (joinedIssueMatches ? run.joinedIssueProjectId ?? null : null);
         const joinedProjectMatches = Boolean(joinedProjectTargetId && projectId === joinedProjectTargetId);
         const project = joinedProjectMatches
-          ? (run.joinedProjectCompanyId ? { companyId: run.joinedProjectCompanyId } : null)
+          ? (run.joinedProjectCompanyId
+              ? {
+                  companyId: run.joinedProjectCompanyId,
+                  executionWorkspacePolicy: run.joinedProjectExecutionWorkspacePolicy ?? null,
+                }
+              : null)
           : (await db
-              .select({ companyId: projects.companyId })
+              .select({
+                companyId: projects.companyId,
+                executionWorkspacePolicy: projects.executionWorkspacePolicy,
+              })
               .from(projects)
               .where(eq(projects.id, projectId))
               .limit(1))[0] ?? null;
         if (!project || project.companyId !== input.companyId) {
           throw new ToolGatewayHttpError(403, "Project context is outside the run company", "run_context_mismatch");
         }
+        projectExecutionWorkspacePolicy = project.executionWorkspacePolicy ?? null;
       }
       if (
         input.createdByUserId ||
@@ -14268,7 +14286,7 @@ export function createToolGatewayService(
       };
       const session = await captureSessionIdentity(baseSession, run.activeIdentityContextId);
       const verifiedRows: VerifiedRunToolBinding["verifiedRows"] = {
-        agent: { companyId: input.companyId, agentId: input.agentId },
+        agent: { companyId: input.companyId, agentId: input.agentId, permissions: agentCheck.value.permissions },
         run: {
           id: input.runId,
           companyId: input.companyId,
@@ -14276,9 +14294,10 @@ export function createToolGatewayService(
           issueId,
           projectId: snapshotProjectId,
           routineId: stringValue(run.routineId),
+          executionPolicy: run.runExecutionPolicy ?? null,
         },
-        ...(issueId ? { issue: { id: issueId, companyId: input.companyId, projectId } } : {}),
-        ...(projectId ? { project: { id: projectId, companyId: input.companyId } } : {}),
+        ...(issueId ? { issue: { id: issueId, companyId: input.companyId, projectId, executionPolicy: issueExecutionPolicy } } : {}),
+        ...(projectId ? { project: { id: projectId, companyId: input.companyId, executionWorkspacePolicy: projectExecutionWorkspacePolicy } } : {}),
       };
       sessionAttribution.recordAuthentication(session, verifiedRows, run.responsibleUserId ?? null);
       const verified: VerifiedRunToolBinding = {

@@ -6,7 +6,7 @@ import {
   toolProfileBindings,
   toolProfiles,
 } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { DEFAULT_TRUST_PRESET } from "@paperclipai/shared";
 import { isConnectionAccessProfile } from "../tool-profile-binding-precedence.js";
 
 type ReadDb = Pick<Db, "select">;
@@ -23,17 +23,25 @@ export type ConnectionAccessBoundary = {
 
 /**
  * Mirrors `permissionsImplyLowTrust` in SQL so connection-install queries can
- * exclude company-wide default installs for low-trust agents without an extra
- * round-trip.
+ * exclude company-wide default installs for low-trust (or unrecognized/denied
+ * trust preset) agents without an extra round-trip.
  */
 export function agentLowTrustPermissionsSql(permissionsColumn: AnyColumn) {
   return sql<boolean>`(
-    ${permissionsColumn}->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
-    or ${permissionsColumn}->'authorizationPolicy'->>'trustPreset' = ${LOW_TRUST_REVIEW_PRESET}
-    or ${permissionsColumn}->'reviewPreset'->>'id' = ${LOW_TRUST_REVIEW_PRESET}
-    or ${permissionsColumn}->'authorizationPolicy'->'reviewPreset'->>'id' = ${LOW_TRUST_REVIEW_PRESET}
+    (${permissionsColumn}->>'trustPreset' is not null and ${permissionsColumn}->>'trustPreset' <> ${DEFAULT_TRUST_PRESET})
+    or (${permissionsColumn}->'authorizationPolicy'->>'trustPreset' is not null and ${permissionsColumn}->'authorizationPolicy'->>'trustPreset' <> ${DEFAULT_TRUST_PRESET})
+    or (${permissionsColumn}->'reviewPreset'->>'id' is not null and ${permissionsColumn}->'reviewPreset'->>'id' <> ${DEFAULT_TRUST_PRESET})
+    or (${permissionsColumn}->'authorizationPolicy'->'reviewPreset'->>'id' is not null and ${permissionsColumn}->'authorizationPolicy'->'reviewPreset'->>'id' <> ${DEFAULT_TRUST_PRESET})
     or jsonb_typeof(${permissionsColumn}->'authorizationPolicy'->'trustBoundary') = 'object'
   )`;
+}
+
+export function isProfileBindingAllowedForTrust(
+  targetType: string,
+  lowTrust: boolean,
+): boolean {
+  if (!lowTrust) return true;
+  return targetType !== "company" && targetType !== "project" && targetType !== "routine";
 }
 
 export function isConnectionBlockedForAgent(

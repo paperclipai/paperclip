@@ -63,6 +63,7 @@ import {
 } from "./tool-access/policy-selector-index.js";
 import {
   isConnectionBlockedForAgent,
+  isProfileBindingAllowedForTrust,
   readConnectionAccessBoundaries,
   type ConnectionAccessBoundary,
 } from "./tool-access/connection-access-boundary.js";
@@ -101,7 +102,7 @@ export type ToolAccessContext = {
   providerType: string | null;
   connectionTransport: string | null;
   agentAccessConfigured: boolean;
-  lowTrust: boolean;
+  lowTrust?: boolean;
   applicationKey: string | null;
   upstreamToolName: string | null;
   toolName: string;
@@ -2347,7 +2348,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
     for (let i = 0; i < bindingRows.length; i += 1) {
       const row = bindingRows[i]!;
-      if (ctx.lowTrust && (row.binding.targetType === "company" || row.binding.targetType === "project" || row.binding.targetType === "routine")) {
+      if (!isProfileBindingAllowedForTrust(row.binding.targetType, Boolean(ctx.lowTrust))) {
         continue;
       }
       if (targetMatches(row.binding, ctx)) {
@@ -2900,7 +2901,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       && cacheState.lastEffIssueId === ctx.issueId
       && cacheState.lastEffGatewayId === ctx.gatewayId
       && cacheState.lastEffConnectionId === ctx.connectionId
-      && cacheState.lastEffLowTrust === ctx.lowTrust
+      && cacheState.lastEffLowTrust === Boolean(ctx.lowTrust)
       && cacheState.lastEffState !== undefined
     ) {
       profileState = cacheState.lastEffState;
@@ -2937,7 +2938,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         cacheState.lastEffIssueId = ctx.issueId;
         cacheState.lastEffGatewayId = ctx.gatewayId;
         cacheState.lastEffConnectionId = ctx.connectionId;
-        cacheState.lastEffLowTrust = ctx.lowTrust;
+        cacheState.lastEffLowTrust = Boolean(ctx.lowTrust);
         cacheState.lastEffState = profileState;
       }
       if (cacheState.lastCompanyId !== ctx.companyId) {
