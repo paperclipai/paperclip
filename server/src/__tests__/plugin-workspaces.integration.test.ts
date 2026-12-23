@@ -143,10 +143,10 @@ const support = await getEmbeddedPostgresTestSupport();
         if (f.calls.length > 1) {
           expect(call).toHaveBeenCalledExactlyOnceWith(f.pluginId, "workspaceOperation", expect.objectContaining({
             executionWorkspaceId: workspaceId, runId: retry.id, operation: expect.objectContaining({ verifyExisting: true }),
-          }), 12_000);
+          }), 65_000);
           const deadline = Date.parse(f.calls[1].deadline);
-          expect(deadline).toBeGreaterThanOrEqual(verificationStarted + 10_000);
-          expect(deadline).toBeLessThanOrEqual(Date.now() + 10_000);
+          expect(deadline).toBeGreaterThanOrEqual(verificationStarted + 60_000);
+          expect(deadline).toBeLessThanOrEqual(Date.now() + 60_000);
         }
         const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
         expect(retained.providerRef).toBe(`checkout:${workspaceId}`);
