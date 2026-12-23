@@ -306,9 +306,9 @@ function buildBootstrapEntry() {
 
 function seedPersistedSnapshot(
   storage: MemoryStorage,
-  options: { includeBoardAccess?: boolean; includeHealth?: boolean } = {},
+  options: { includeBoardAccess?: boolean; includeHealth?: boolean; includeChat?: boolean } = {},
 ) {
-  const { includeBoardAccess = true, includeHealth = true } = options;
+  const { includeBoardAccess = true, includeHealth = true, includeChat = true } = options;
   const seedClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const now = Date.now();
   const handle = startPersistedQueryCache(seedClient, {
@@ -366,15 +366,17 @@ function seedPersistedSnapshot(
     { updatedAt: now },
   );
   seedClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT], { updatedAt: now });
-  seedClient.setQueryData(
-    queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
-    CHAT_ISSUE,
-    { updatedAt: now },
-  );
-  seedIssueChatBootstrap(seedClient, buildBootstrapEntry(), {
-    companyId: COMPANY_ID,
-    requestedAt: now,
-  });
+  if (includeChat) {
+    seedClient.setQueryData(
+      queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
+      CHAT_ISSUE,
+      { updatedAt: now },
+    );
+    seedIssueChatBootstrap(seedClient, buildBootstrapEntry(), {
+      companyId: COMPANY_ID,
+      requestedAt: now,
+    });
+  }
 
   handle.flush();
   handle.dispose();
@@ -898,6 +900,37 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
     });
 
     await renderApp(root, client, "/ACME/chats/builder", "Paperclip");
+    await flushFrames(4);
+
+    expect(document.title).toBe("Builder • Chat • Paperclip • Paperclip");
+  });
+
+  it("prefixes the Chat page title with the active agent name while the chat request is pending", async () => {
+    const storage = new MemoryStorage();
+    seedPersistedSnapshot(storage, { includeChat: false });
+
+    let resolveChat!: (issue: Issue) => void;
+    mocks.getChat.mockImplementation(
+      () =>
+        new Promise<Issue>((resolve) => {
+          resolveChat = resolve;
+        }),
+    );
+
+    cacheHandle = startPersistedQueryCache(client, {
+      storage,
+      buildId: BUILD_ID,
+      eventTarget: null,
+      debounceMs: 100_000,
+    });
+
+    await renderApp(root, client, "/ACME/chats/builder", "Paperclip");
+    await flushFrames(4);
+
+    expect(mocks.getChat).toHaveBeenCalled();
+    expect(document.title).toBe("Builder • Chat • Paperclip • Paperclip");
+
+    resolveChat(CHAT_ISSUE);
     await flushFrames(4);
 
     expect(document.title).toBe("Builder • Chat • Paperclip • Paperclip");

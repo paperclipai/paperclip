@@ -2,10 +2,6 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 
 export interface Breadcrumb {
   label: string;
-  /**
-   * Optional override for this crumb's segment in `document.title` without
-   * changing the visible label rendered in `BreadcrumbBar`.
-   */
   documentTitle?: string;
   href?: string;
   /** Optional handler for preserving local work before navigating. */
