@@ -1,4 +1,5 @@
 import type { AdapterModel } from "@/api/agents";
+import { BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER } from "./account-browser-data";
 
 /**
  * Account-scoped browser cache for composer model pickers (new task composer
@@ -93,14 +94,28 @@ export function readCachedComposerModels(
   return models.length > 0 ? models : undefined;
 }
 
+export function captureComposerModelCacheOwner(): string | null {
+  const storage = browserStorage();
+  if (!storage) return null;
+  try {
+    return storage.getItem(BROWSER_DATA_OWNER_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export function writeCachedComposerModels(
   companyId: string,
   scope: string,
   models: readonly AdapterModel[],
+  expectedOwner?: string | null,
 ): void {
   const storage = browserStorage();
   if (!storage || !companyId || !scope) return;
   try {
+    const currentOwner = storage.getItem(BROWSER_DATA_OWNER_KEY);
+    if (currentOwner === SIGNED_OUT_OWNER) return;
+    if (expectedOwner !== undefined && currentOwner !== expectedOwner) return;
     const cache = readCompanyCache(storage, companyId);
     const normalized = normalizeModels(models);
     if (normalized.length === 0) {

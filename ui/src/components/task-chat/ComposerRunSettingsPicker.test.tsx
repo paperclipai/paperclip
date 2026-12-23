@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
 import { agentsApi, type AdapterModel } from "@/api/agents";
+import { BROWSER_DATA_OWNER_KEY } from "@/lib/account-browser-data";
+import { composerModelCacheScope, readCachedComposerModels, writeCachedComposerModels } from "@/lib/composer-model-cache";
+import { rememberTaskRunSettings } from "@/lib/recent-composer-effort";
+import type { ComposerRunSettings } from "./composer-run-settings";
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -598,5 +602,116 @@ describe("ComposerRunSettingsPicker model caching", () => {
     });
     await flushAsync();
     expect(optionTexts().some((t) => t.includes("GPT-5 Pro"))).toBe(true);
+  });
+
+  it("preserves saved effort when choosing agent default during a warm-cache refresh", async () => {
+    const agent = makeAgent("claude-warm", "Mira", "claude_local", { model: "claude-sonnet-4-5" });
+    const agents = new Map([[agent.id, agent]]);
+    const options = [{ id: `agent:${agent.id}`, label: agent.name }];
+    const cacheScope = composerModelCacheScope({
+      adapterType: agent.adapterType,
+      environmentId: null,
+    });
+    // Stale cache does not contain the agent's default model (claude-sonnet-4-5) yet.
+    writeCachedComposerModels("company-1", cacheScope, [
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+    ]);
+    const prefScope = JSON.stringify(["company-1", agent.id, agent.adapterType, undefined, undefined, undefined]);
+    rememberTaskRunSettings(prefScope, "claude-sonnet-4-6", "high", "claude-sonnet-4-6");
+
+    let resolveRefresh!: (models: AdapterModel[]) => void;
+    vi.spyOn(agentsApi, "adapterModels").mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRefresh = resolve; }),
+    );
+
+    function Harness() {
+      const [settings, setSettings] = useState<ComposerRunSettings | null>(null);
+      return (
+        <ComposerRunSettingsPicker
+          companyId="company-1"
+          assigneeValue={`agent:${agent.id}`}
+          currentAssigneeValue={`agent:${agent.id}`}
+          options={options}
+          agents={agents}
+          settings={settings}
+          rememberTaskSettings
+          onSettingsChange={setSettings}
+          onAssigneeChange={vi.fn()}
+          initialOpen
+          initialView="models"
+        />
+      );
+    }
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <Harness />
+        </QueryClientProvider>,
+      );
+    });
+
+    // Switch to "Use agent default" while the fresh catalog is still loading.
+    const defaultOption = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('[aria-label="Models"] [role="option"]'),
+    ).find((el) => el.textContent?.includes("Use agent default"))!;
+    await act(async () => {
+      defaultOption.click();
+    });
+    expect(document.querySelector('[data-testid="selected-effort"]')).toBeNull();
+
+    // Once the fresh catalog arrives with claude-sonnet-4-5, High effort is restored.
+    await act(async () => {
+      resolveRefresh([
+        { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+        { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+      ]);
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="selected-effort"]')?.textContent).toBe("High");
+    });
+  });
+
+  it("does not write an in-flight model response into another account's cache", async () => {
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-a");
+    const agent = makeAgent("claude-acct", "Mira", "claude_local", { model: "claude-sonnet-4-5" });
+    const agents = new Map([[agent.id, agent]]);
+    const options = [{ id: `agent:${agent.id}`, label: agent.name }];
+    const cacheScope = composerModelCacheScope({
+      adapterType: agent.adapterType,
+      environmentId: null,
+    });
+
+    let resolveModels!: (models: AdapterModel[]) => void;
+    vi.spyOn(agentsApi, "adapterModels").mockImplementationOnce(
+      () => new Promise((resolve) => { resolveModels = resolve; }),
+    );
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <ComposerRunSettingsPicker
+            companyId="company-1"
+            assigneeValue={`agent:${agent.id}`}
+            currentAssigneeValue={`agent:${agent.id}`}
+            options={options}
+            agents={agents}
+            settings={null}
+            onSettingsChange={vi.fn()}
+            onAssigneeChange={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    // Account B signs in before Account A's request settles.
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-b");
+    await act(async () => {
+      resolveModels([{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }]);
+    });
+    await flushAsync();
+    expect(readCachedComposerModels("company-1", cacheScope)).toBeUndefined();
   });
 });

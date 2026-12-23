@@ -9,7 +9,7 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
-import { composerModelCacheScope, readCachedComposerModels, writeCachedComposerModels } from "@/lib/composer-model-cache";
+import { captureComposerModelCacheOwner, composerModelCacheScope, readCachedComposerModels, writeCachedComposerModels } from "@/lib/composer-model-cache";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
@@ -156,15 +156,16 @@ export function ComposerRunSettingsPicker({
   );
   const requestModelsOnOpen = Boolean(agent && modelSupported && open && view !== "agents" && !modelOptionsOverride);
   const requestNativeModels = Boolean(nativeCatalog && requestModelsOnOpen);
-  const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
+  const { data: fetchedModels = [], isPending: modelsPending, isFetching: modelsFetching, refetch: refreshModels } = useQuery({
     queryKey: agent && modelSupported
       ? [...queryKeys.agents.adapterModels(companyId, agent.adapterType, agent.defaultEnvironmentId ?? null, provider), poolId ?? null, nativeCatalog ?? null, acpxAgent ?? null]
       : ["agents", "composer-models", "none"],
     queryFn: async () => {
+      const ownerAtStart = captureComposerModelCacheOwner();
       const result = await agentsApi.adapterModels(companyId, agent!.adapterType, {
         environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
       });
-      if (modelCacheScope) writeCachedComposerModels(companyId, modelCacheScope, result);
+      if (modelCacheScope) writeCachedComposerModels(companyId, modelCacheScope, result, ownerAtStart);
       return result;
     },
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
@@ -179,6 +180,7 @@ export function ComposerRunSettingsPicker({
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
     ?? fetchedModels;
   const catalogPending = modelsPending && !modelOptionsOverride;
+  const catalogLoading = (modelsPending || modelsFetching) && !modelOptionsOverride;
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
@@ -214,11 +216,11 @@ export function ComposerRunSettingsPicker({
       confirmTaskEffortModel(preferenceScope, remembered, model);
     }
     const next = { model: selected.model, effort: restoredEffort, fast: selected.fast };
-    pendingEffort.current = preferenceScope && catalogPending && preferredEffort && !restoredEffort
+    pendingEffort.current = preferenceScope && catalogLoading && preferredEffort && !restoredEffort
       ? { scope: preferenceScope, settings: next }
       : null;
     onSettingsChange(next);
-  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogPending, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
+  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogLoading, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
   const changed = Boolean(selected.model || selected.effort || selected.fast);
   const assigneeOptions = useMemo(() => {
     if (!open || view !== "agents") return [];
@@ -281,7 +283,7 @@ export function ComposerRunSettingsPicker({
     const nextChoices = composerEfforts(agent, effortModel, knownEffortModels);
     const preferred = selected.effort ?? preferredEffort;
     const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
-    if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
+    if (preferenceScope && catalogLoading && preferred && !nextChoices.length) {
       const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
       pendingEffort.current = { scope: preferenceScope, settings: next };
       saveSelection(next, validatedEffortModel, preferred);

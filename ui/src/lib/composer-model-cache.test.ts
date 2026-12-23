@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isAccountStorageKey } from "./account-browser-data";
+import { BROWSER_DATA_OWNER_KEY, isAccountStorageKey, SIGNED_OUT_OWNER } from "./account-browser-data";
 import {
+  captureComposerModelCacheOwner,
   clearCachedComposerModels,
   COMPOSER_MODEL_CACHE_PREFIX,
   composerModelCacheScope,
@@ -100,6 +101,22 @@ describe("composer-model-cache", () => {
 
     writeCachedComposerModels("company-1", scope, [{ id: "m1", label: "Model 1" }]);
     clearCachedComposerModels("company-1");
+    expect(readCachedComposerModels("company-1", scope)).toBeUndefined();
+  });
+
+  it("drops late writes when the browser data owner changes or signs out", () => {
+    const scope = composerModelCacheScope({ adapterType: "paperclip_runner", environmentId: null });
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-a");
+    const ownerAtStart = captureComposerModelCacheOwner();
+
+    // Account B signs in and clears storage before user-a's response finishes.
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-b");
+    writeCachedComposerModels("company-1", scope, [{ id: "secret-model", label: "Secret" }], ownerAtStart);
+    expect(readCachedComposerModels("company-1", scope)).toBeUndefined();
+
+    // Sign-out also blocks writes.
+    localStorage.setItem(BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
+    writeCachedComposerModels("company-1", scope, [{ id: "secret-model", label: "Secret" }], SIGNED_OUT_OWNER);
     expect(readCachedComposerModels("company-1", scope)).toBeUndefined();
   });
 });
