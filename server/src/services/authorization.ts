@@ -1985,10 +1985,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const hasRetainedMembership = readSnapshot?.responsibleUserMemberships?.has(membershipKey) ?? false;
     const retainedMembership = hasRetainedMembership ? readSnapshot!.responsibleUserMemberships!.get(membershipKey) ?? null : null;
     const [user, membershipRow] = await Promise.all([
-      retainedUser !== undefined ? (retainedUser ? { id: userId } : null) : (supportsPreparedStatements(db)
-        ? authorizationAuthUserStatement(db).execute({ userId })
-        : db.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, userId))
-      ).then((rows) => rows[0] ?? null),
+      retainedUser !== undefined
+        ? (retainedUser ? { id: userId } : null)
+        : readOncePerAuthorizationCheck(`auth_user:${userId}`, () => (supportsPreparedStatements(db)
+          ? authorizationAuthUserStatement(db).execute({ userId })
+          : db.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, userId))
+        ).then((rows) => rows[0] ?? null)),
       hasRetainedMembership ? retainedMembership : getActiveMembership(companyId, "user", userId),
     ]);
     const membership = membershipRow

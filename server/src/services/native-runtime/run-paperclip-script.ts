@@ -70,6 +70,7 @@ export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
     "Execute an async JavaScript function body in an isolated Node sandbox with `paperclip`, `args`, and `console` in scope to orchestrate multiple Paperclip or assigned app tools in one turn without inflating context. "
     + "If unsure, first run `return paperclip.tools()` to check current names and read-only flags. Use `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
+    + "Approval-gated (`ask_first`) inner tools post a human approval card and reject with `approval_required`; use `Promise.allSettled(...)` when queuing multiple independent approval-gated calls in one script so every card is posted. "
     + "Return a compact JSON-serializable summary.",
   inputSchema: {
     type: "object",
@@ -563,6 +564,19 @@ export async function executePaperclipScript(
       });
     };
 
+    const failAfterDrainingInFlight = (error: Error) => {
+      if (terminating || failing || settled) return;
+      terminating = true;
+      cleanup(true, false);
+      awaitDispatchesThen(() => {
+        if (settled || failing) return;
+        clearTimers();
+        context.signal?.removeEventListener("abort", onExternalAbort);
+        settled = true;
+        reject(error);
+      });
+    };
+
     const succeed = (envelope: ScriptExecutionEnvelope) => {
       if (terminating || failing || settled) return;
       terminating = true;
@@ -754,7 +768,15 @@ export async function executePaperclipScript(
       }
       if (frame.type === "error") {
         const errorInfo = isPlainObject(frame.error) ? frame.error : {};
-        fail(createScriptFailureError(errorInfo));
+        const scriptError = createScriptFailureError(errorInfo);
+        const isApprovalRequired =
+          errorInfo.code === "approval_required" ||
+          (typeof errorInfo.message === "string" && errorInfo.message.startsWith("approval_required:"));
+        if (isApprovalRequired) {
+          failAfterDrainingInFlight(scriptError);
+        } else {
+          fail(scriptError);
+        }
       }
     };
 

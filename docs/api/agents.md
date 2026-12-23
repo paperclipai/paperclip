@@ -178,6 +178,16 @@ managed-only and Kubernetes execution policies):
   or `plugin`) fails with `422` and `details.code` set to `dot_workspace`.
 - Local non-sandbox Dot agents keep `dotWorkspaceAccess: true` support.
 
+### Microsoft Foundry experimental gate
+
+Creating an agent with `adapterType: "paperclip_runner"` and
+`adapterConfig.provider: "azure_foundry"` (or switching an existing agent to
+`provider: "azure_foundry"`) requires `enableAzureFoundry: true` in instance
+experimental settings (`enableAzureFoundry` defaults to `false`). When disabled,
+create, hire, import, and provider-switch requests fail with `422` and
+`details.code` set to `paperclip_runner_azure_foundry_disabled`. Existing
+`azure_foundry` agents can still be edited without changing their provider.
+
 ## Pause Agent
 
 ```

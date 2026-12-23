@@ -224,6 +224,7 @@ import type {
 } from "./plugin-tool-dispatcher.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { createGatewaySessionAttribution, type VerifiedGatewaySessionRows } from "./tool-gateway-session-attribution.js";
+import { readCachedToolApplicationById, readCachedToolProfileEntriesByProfileIds } from "./tool-access-read-cache.js";
 import { secretService } from "./secrets.js";
 import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
@@ -2722,16 +2723,11 @@ export function createToolGatewayService(
               inArray(toolProfiles.id, input.profileIds),
             ),
           ),
-        db
-          .select({ updatedAt: toolProfileEntries.updatedAt })
-          .from(toolProfileEntries)
-          .where(
-            and(
-              eq(toolProfileEntries.companyId, input.companyId),
-              inArray(toolProfileEntries.profileId, input.profileIds),
-              eq(toolProfileEntries.connectionId, input.connectionId),
-            ),
-          ),
+        readCachedToolProfileEntriesByProfileIds(db, input.companyId, input.profileIds).then((rows) =>
+          rows
+            .filter((row) => row.connectionId === input.connectionId)
+            .map((row) => ({ updatedAt: row.updatedAt })),
+        ),
         db
           .select({
             updatedAt: toolProfileBindings.updatedAt,
@@ -8183,8 +8179,8 @@ export function createToolGatewayService(
     maxResponseBytes?: number;
     markHealth?: boolean;
   }): Promise<unknown> {
-    const [application] = await db.select({ applicationKey: toolApplications.applicationKey }).from(toolApplications)
-      .where(and(eq(toolApplications.id, input.connection.applicationId), eq(toolApplications.companyId, input.session.companyId))).limit(1);
+    const cachedApp = await readCachedToolApplicationById(db, input.connection.applicationId);
+    const application = cachedApp && cachedApp.companyId === input.session.companyId ? cachedApp : null;
     if (!application) throw new ToolGatewayHttpError(404, "MCP connection not found", "connection_not_found");
     await assertApplicationFeatureAvailable(application.applicationKey);
     if (input.connection.transport === "mcp_remote") {
