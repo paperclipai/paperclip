@@ -183,7 +183,7 @@ function resolveApiKey(
 function shouldRecoverBoardAuth(error: ApiRequestError): boolean {
   if (error.status === 401) return true;
   if (error.status !== 403) return false;
-  return error.message.includes("Board access required") || error.message.includes("Instance admin required");
+  return /(?:User|Board) access required/i.test(error.message) || error.message.includes("Instance admin required");
 }
 
 function canAttemptInteractiveBoardAuth(): boolean {

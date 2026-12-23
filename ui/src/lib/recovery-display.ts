@@ -1,3 +1,5 @@
+import { brandChipBadge } from "./status-colors";
+import { uiStyle } from "./ui-refresh";
 import type { IssueRecoveryAction, IssueRecoveryActionKind } from "@paperclipai/shared";
 import { Eye, OctagonAlert, RefreshCw, TriangleAlert } from "lucide-react";
 import {
@@ -21,23 +23,23 @@ export const RECOVERY_CHIP_DEFAULT_TONE: Record<
 > = {
   needed: {
     className:
-      "border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300",
+      uiStyle("border-amber-500/60 bg-amber-500/15 text-amber-700 dark:text-amber-300", brandChipBadge.amber),
     icon: TriangleAlert,
     label: "Recovery needed",
   },
   in_progress: {
     className:
-      "border-sky-500/60 bg-sky-500/15 text-sky-700 dark:text-sky-300",
+      uiStyle("border-sky-500/60 bg-sky-500/15 text-sky-700 dark:text-sky-300", brandChipBadge.blue),
     icon: RefreshCw,
     label: "Recovery in progress",
   },
   observe_only: {
-    className: "border-border bg-muted text-muted-foreground",
+    className: uiStyle("border-border bg-muted text-muted-foreground", brandChipBadge.gray),
     icon: Eye,
     label: "Observing active run",
   },
   escalated: {
-    className: "border-red-500/60 bg-red-500/15 text-red-700 dark:text-red-300",
+    className: uiStyle("border-red-500/60 bg-red-500/15 text-red-700 dark:text-red-300", brandChipBadge.red),
     icon: OctagonAlert,
     label: "Recovery escalated",
   },

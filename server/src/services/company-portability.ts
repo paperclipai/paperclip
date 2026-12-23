@@ -95,7 +95,9 @@ import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
+import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { assertDotWorkspaceAccessAllowed } from "./managed-sandbox-host-floor.js";
 import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
@@ -1395,51 +1397,7 @@ function derivePortableProjectWorkspaceKey(
   return uniqueSlug(baseKey, usedKeys);
 }
 
-function exportPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: unknown,
-  workspaceKeyById: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceId = asString(next.defaultProjectWorkspaceId);
-  if (defaultWorkspaceId) {
-    const defaultWorkspaceKey = workspaceKeyById.get(defaultWorkspaceId);
-    if (defaultWorkspaceKey) {
-      next.defaultProjectWorkspaceKey = defaultWorkspaceKey;
-    } else {
-      warnings.push(`Project ${projectSlug} default workspace ${defaultWorkspaceId} was omitted from export because that workspace is not portable.`);
-    }
-    delete next.defaultProjectWorkspaceId;
-  }
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function importPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: Record<string, unknown> | null | undefined,
-  workspaceIdByKey: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceKey = asString(next.defaultProjectWorkspaceKey);
-  if (defaultWorkspaceKey) {
-    const defaultWorkspaceId = workspaceIdByKey.get(defaultWorkspaceKey);
-    if (defaultWorkspaceId) {
-      next.defaultProjectWorkspaceId = defaultWorkspaceId;
-    } else {
-      warnings.push(`Project ${projectSlug} references missing workspace key ${defaultWorkspaceKey}; imported execution workspace policy without a default workspace.`);
-    }
-  }
-  delete next.defaultProjectWorkspaceKey;
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function stripPortableProjectExecutionWorkspaceRefs(policy: Record<string, unknown> | null | undefined) {
+function stripPortableProjectExecutionWorkspaceRefs(policy: unknown) {
   const next = clonePortableRecord(policy);
   if (!next) return null;
   delete next.defaultProjectWorkspaceId;
@@ -3632,6 +3590,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     companyId: string,
     adapterType: string,
     adapterConfig: Record<string, unknown>,
+    defaultEnvironmentId?: string | null,
   ) {
     if (adapterType === "paperclip_runner") {
       let profile;
@@ -3642,6 +3601,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         }
         if (adapterConfig.provider === "openai_dot") {
           validatePaperclipRunnerDotConfig(adapterConfig, false);
+          await assertDotWorkspaceAccessAllowed({
+            adapterType,
+            adapterConfig,
+            instanceSettings: instanceSettingsService(db),
+            environments: environmentService(db),
+            defaultEnvironmentId,
+          });
           return;
         }
         profile = resolvePaperclipRunnerProviderProfile(adapterConfig);
@@ -3710,6 +3676,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       companyId,
       effectiveAdapterType,
       normalizedAdapterConfig,
+      defaultEnvironmentId,
     );
     return {
       adapterType: effectiveAdapterType,
@@ -4219,7 +4186,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             const fileDetail = await companySkills
               .readFile(companyId, skill.id, inventoryEntry.path)
               .catch(() => null);
-            if (!fileDetail) return null;
+            if (!fileDetail) return inventoryEntry.path === "SKILL.md" ? withSkillSourceMetadata(skill, skill.markdown) : null;
             return inventoryEntry.path === "SKILL.md"
               ? withSkillSourceMetadata(skill, fileDetail.content)
               : fileDetail.content;
@@ -4245,7 +4212,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
       const agentInstructionsById = new Map(
         await mapWithConcurrency(agentRows, EXPORT_READ_CONCURRENCY, async (agent) => (
-          [agent.id, await instructions.exportFiles(agent)] as const
+          // One agent with unmigrated files must not block the whole package.
+          [agent.id, await instructions.exportFiles(agent, { savedRevisionsWhenFilesUnavailable: true })] as const
         )),
       );
       for (const agent of agentRows) {
@@ -4369,12 +4337,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         color: project.color ?? null,
         icon: project.icon ?? null,
         status: project.status,
-        executionWorkspacePolicy: exportPortableProjectExecutionWorkspacePolicy(
-          slug,
-          project.executionWorkspacePolicy,
-          portableWorkspaces.workspaceKeyById,
-          warnings,
-        ) ?? undefined,
+        executionWorkspacePolicy: stripPortableProjectExecutionWorkspaceRefs(project.executionWorkspacePolicy) ?? undefined,
         workspaces: portableWorkspaces.extension,
       });
       if (isPlainRecord(extension) && projectEnvInputs.length > 0) {
@@ -5388,6 +5351,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               "OpenAI Dot is experimental and disabled on this instance.",
               { code: "paperclip_runner_dot_disabled" },
             );
+          } else if (config.provider === "azure_foundry") {
+            if (experimental.enableAzureFoundry !== true) throw unprocessable(
+              "Azure Foundry is experimental and disabled on this instance.",
+              { code: "paperclip_runner_azure_foundry_disabled" },
+            );
           } else if (config.provider !== "codex" && config.provider !== "opencode" && config.provider !== undefined && !["claude_local", "pi_local", "grok_local"].includes(agentHarnessType("paperclip_runner", config)) && experimental.enableNativeRunner !== true) {
             throw unprocessable(
               "Paperclip Runner is experimental and disabled on this instance.",
@@ -6025,16 +5993,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           }
           importedProjectWorkspaceIdByProjectSlug.set(planProject.slug, projectWorkspaceIdByKey);
 
-          const hydratedProjectExecutionWorkspacePolicy = importPortableProjectExecutionWorkspacePolicy(
-            planProject.slug,
-            manifestProject.executionWorkspacePolicy,
-            projectWorkspaceIdByKey,
-            warnings,
-          );
-          if (hydratedProjectExecutionWorkspacePolicy) {
-            await projects.update(projectId, {
-              executionWorkspacePolicy: hydratedProjectExecutionWorkspacePolicy,
-            });
+          // Packages exported before the policy default was folded into isPrimary still carry this key.
+          const legacyDefaultWorkspaceKey = asString(manifestProject.executionWorkspacePolicy?.defaultProjectWorkspaceKey);
+          if (legacyDefaultWorkspaceKey) {
+            const legacyDefaultWorkspaceId = projectWorkspaceIdByKey.get(legacyDefaultWorkspaceKey);
+            if (legacyDefaultWorkspaceId) {
+              await projects.updateWorkspace(projectId, legacyDefaultWorkspaceId, { isPrimary: true });
+            } else {
+              warnings.push(`Project ${planProject.slug} references missing workspace key ${legacyDefaultWorkspaceKey}; imported without changing the primary workspace.`);
+            }
           }
         }
       }
@@ -6147,6 +6114,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               variables: null,
               triggers: [],
             };
+            // `requester: null` below is safe: the import routes refuse support sessions, and
+            // "agent_safe" mode, which a catalog team uses, allows nobody a webhook trigger.
             const createdRoutine = await routines.create(targetCompany.id, {
               projectId,
               goalId: null,
@@ -6198,6 +6167,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6215,6 +6185,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6226,6 +6197,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 agentId: actorAgentId ?? null,
                 agentCompanyId: actorAgentCompanyId ?? undefined,
                 userId: actorUserId ?? null,
+                requester: null,
               });
             }
             continue;

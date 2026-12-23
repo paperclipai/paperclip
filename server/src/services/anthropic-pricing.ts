@@ -21,6 +21,7 @@ export const ANTHROPIC_RATE_CARDS: Readonly<Record<string, RateCard>> = Object.f
   "claude-mythos-5-1": { rates: ["10", "0.25", "20", "50"], version: "anthropic-standard-2026-12-03" },
   "claude-mythos-5": { rates: ["10", "1", "20", "50"], version: "anthropic-standard-2026-12-03" },
   // Opus (including legacy Opus 4 / 4.1 at $15/$75)
+  "claude-opus-5-6": { rates: ["4", "0.2", "8", "20"], version: "anthropic-standard-2026-12-21" },
   "claude-opus-5-5": { rates: ["4", "0.2", "8", "20"], version: "anthropic-standard-2026-10-12" },
   "claude-opus-5": { rates: ["5", "0.5", "10", "25"], version: "anthropic-standard-2026-12-03" },
   "claude-opus-4-8": { rates: ["5", "0.5", "10", "25"], version: "anthropic-standard-2026-12-03" },
@@ -30,6 +31,7 @@ export const ANTHROPIC_RATE_CARDS: Readonly<Record<string, RateCard>> = Object.f
   "claude-opus-4-1": { rates: ["15", "1.5", "30", "75"], version: "anthropic-standard-2026-12-03" },
   "claude-opus-4": { rates: ["15", "1.5", "30", "75"], version: "anthropic-standard-2026-12-03" },
   // Sonnet (standard API rates, never Batch API rates)
+  "claude-sonnet-5-6": { rates: ["2", "0.1", "4", "10"], version: "anthropic-standard-2026-12-21" },
   "claude-sonnet-5-5": { rates: ["2", "0.1", "4", "10"], version: "anthropic-standard-2026-12-03" },
   "claude-sonnet-5": { rates: ["2", "0.2", "4", "10"], version: "anthropic-standard-2026-10-07" },
   "claude-sonnet-4-6": { rates: ["3", "0.3", "6", "15"], version: "anthropic-standard-2026-12-03" },
@@ -67,8 +69,10 @@ function resolveAnthropicRateCard(model: string | null | undefined): { card: Rat
   if (!model) return null;
   const normalized = normalizeAnthropicModelId(model);
   if (!normalized) return null;
-  if (Object.hasOwn(ANTHROPIC_RATE_CARDS, normalized)) {
-    return { card: ANTHROPIC_RATE_CARDS[normalized], fallbackFamily: null };
+  for (const id of [normalized, normalized.replace(/-\d{8}$/, "")]) {
+    if (Object.hasOwn(ANTHROPIC_RATE_CARDS, id)) {
+      return { card: ANTHROPIC_RATE_CARDS[id], fallbackFamily: null };
+    }
   }
   const family = anthropicModelFamily(normalized);
   if (family && Object.hasOwn(ANTHROPIC_FAMILY_MAX_RATE_CARDS, family)) {

@@ -49,6 +49,7 @@ import type {
   TaskChatWorkspaceChangeItem,
   TaskChatWorkspaceFileItem,
 } from "./task-chat-model";
+import { questionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
 import { QuestionForm, QuestionResponseSummary } from "./QuestionForm";
 import { TaskChatComposerTakeoverHeader, TaskChatRequestHistoryContext } from "./TaskChatComposerTakeoverContext";
 import { RichWorkProductCard } from "./RichWorkProductCard";
@@ -707,7 +708,7 @@ function RuntimeQuestionReceipt({
         >
           <CircleHelp
             aria-hidden
-            className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+            className="tc-question-icon h-3.5 w-3.5 shrink-0 text-muted-foreground"
             data-testid="task-chat-runtime-request-icon"
           />
         </span>
@@ -746,10 +747,14 @@ function RuntimeRequestCard({
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
 }) {
-  const historyIssueId = useContext(TaskChatRequestHistoryContext);
-  const draftKey = requestedDraftKey ?? (historyIssueId
-    ? `paperclip:task-input:${historyIssueId}:runtime:${item.runId}:${item.requestId}`
-    : undefined);
+  const history = useContext(TaskChatRequestHistoryContext);
+  const runtimeId = `runtime:${item.runId}:${item.requestId}`;
+  const draftKey = item.questionSet && history
+    ? questionDraftKey(history.companyId, history.userId, runtimeId)
+    : requestedDraftKey ?? (history ? `paperclip:task-input:${history.issueId}:${runtimeId}` : undefined);
+  useEffect(() => {
+    if (item.questionSet && item.status !== "pending") retireQuestionDraft(draftKey);
+  }, [draftKey, item.questionSet, item.status]);
   const title =
     item.questionSet?.title ??
     (item.requestType === "permission"
@@ -771,8 +776,8 @@ function RuntimeRequestCard({
     setError(null);
   }, [draftKey, item.requestId, item.status]);
   useEffect(() => {
-    if (draftKey) saveStructuredDraft(draftKey, values);
-  }, [draftKey, values]);
+    if (draftKey && !item.questionSet) saveStructuredDraft(draftKey, values);
+  }, [draftKey, item.questionSet, values]);
 
   if (
     presentation === "timeline" &&
@@ -792,11 +797,13 @@ function RuntimeRequestCard({
       if (draftKey) clearDraft(draftKey);
     } catch (cause) {
       setSubmitting(false);
+      if ("response" in decision && decision.response) throw cause;
       setError(
         cause instanceof Error
           ? cause.message
           : "The runtime request could not be resolved.",
       );
+      if (item.questionSet) throw cause;
     }
   };
   const canSubmitInput = fields.some(
@@ -813,6 +820,7 @@ function RuntimeRequestCard({
       <QuestionForm
         id={item.id}
         questionSet={item.questionSet}
+        draftView="task"
         draftKey={draftKey}
         disabled={!onDecision || submitting}
         imageUploadHandler={imageUploadHandler}
@@ -837,6 +845,7 @@ function RuntimeRequestCard({
         <QuestionForm
           id={item.id}
           questionSet={item.questionSet}
+          draftView="task"
           draftKey={draftKey}
           disabled={!onDecision || submitting}
           imageUploadHandler={imageUploadHandler}
@@ -965,14 +974,14 @@ function RuntimeRequestCard({
     </CardShell>
   );
 
-  if (historyIssueId && presentation === "timeline" && item.status === "pending") {
+  if (history && presentation === "timeline" && item.status === "pending") {
     return (
       <details open={expanded} onToggle={event => {
-        if (event.currentTarget.open && draftKey) setValues(loadStructuredDraft(draftKey, {}));
+        if (event.currentTarget.open && draftKey && !item.questionSet) setValues(loadStructuredDraft(draftKey, {}));
         setExpanded(event.currentTarget.open);
       }} className="group w-full" data-testid="task-chat-pending-runtime-request">
         <summary className="flex cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1"><span className="block text-xs">{title}</span><span className="block truncate">{item.prompt}</span></span>
           <ChevronRight aria-hidden className="h-3 w-3 shrink-0 group-open:rotate-90" />
         </summary>

@@ -3483,7 +3483,7 @@ describe("WATCHDOG_DEFAULT_MANDATE", () => {
       "restore a live path inside the watched subtree",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
-      "Do not impersonate board-only approvals",
+      "Do not impersonate users granting approvals",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
       "bypass execution-policy stages that require a typed reviewer or approver.",
@@ -4359,6 +4359,15 @@ describe("buildPaperclipEnv", () => {
 
 
 describe("runtime skill assignment boundaries", () => {
+  it("keeps named missing skills without admitting an empty available path", async () => {
+    const entry = { key: "docs", runtimeName: "docs", source: "", versionId: "v1" };
+    const missing = { ...entry, sourceStatus: "missing" };
+    const skills = await readPaperclipRuntimeSkillEntries({
+      paperclipRuntimeSkills: [entry, { ...entry, sourceStatus: "available" }, missing],
+    }, "");
+    expect(skills).toEqual([expect.objectContaining(missing)]);
+  });
+
   it("preserves an explicitly empty assignment instead of discovering bundled connector skills", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-skills-empty-"));
     try {

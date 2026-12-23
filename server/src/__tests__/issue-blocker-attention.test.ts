@@ -9,11 +9,13 @@ import {
   companies,
   createDb,
   applyPendingMigrations,
+  executionWorkspaces,
   heartbeatRuns,
   issueApprovals,
   issueRelations,
   issueThreadInteractions,
   issues,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1042,6 +1044,33 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await expect(svc.count(companyId, { attention: "blocked", q: "Public context" })).resolves.toBe(1);
   });
 
+  it("detects external_wait blockedInboxAttention on the normal issue list path", async () => {
+    const { companyId } = await createCompany("BIXN");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "BIXN-1",
+      title: "Blocked on vendor normal list",
+      status: "blocked",
+      description: [
+        "Waiting on external review.",
+        "external owner: Vendor Security Team",
+        "external action: Approve the staging certificate",
+      ].join("\n"),
+    });
+
+    const rows = await svc.list(companyId, { includeBlockedInboxAttention: true });
+    const issue = rows.find((row) => row.id === issueId);
+
+    expect(issue?.description).toContain("Waiting on external review.");
+    expect(issue?.blockedInboxAttention).toMatchObject({
+      state: "external_wait",
+      reason: "external_owner_action",
+      owner: { type: "external", label: null },
+      action: { label: "External owner action", detail: null },
+      redaction: { externalDetailsRedacted: true, secretFieldsOmitted: true },
+    });
+  });
+
   it("excludes healthy active blockers from blocked inbox attention", async () => {
     const { companyId, agentId } = await createCompany("BIB");
     const parentId = await insertIssue({ companyId, identifier: "BIB-1", title: "Blocked source", status: "blocked" });
@@ -1354,5 +1383,546 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.state).toBe("covered");
     expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.paths.some((p) => p.kind === "queued_wake")).toBe(true);
     expect(byId.get(unattendedReviewId)?.reviewAttention?.state).toBe("stalled");
+  });
+
+  it("short-circuits Wave 2/3 when edgeCount === 0, skips workspace_operations when no done workspace blockers exist, and probes issues_active_liveness_recovery_incident_uq under force_generic_plan", async () => {
+    const { companyId, agentId } = await createCompany("BPF");
+    const standaloneBlockedId = await insertIssue({
+      companyId,
+      identifier: "BPF-1",
+      title: "Standalone blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+
+    const recordedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const batch = await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+      expect(batch.edgeCount).toBe(0);
+      expect(batch.attention.get(standaloneBlockedId)?.state).toBe("needs_attention");
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    // With 0 edges and no preloaded facts: resolved in 1 single blocked-root pre-probe query (0 BFS/evidence round-trips, 0 workspace_operations!).
+    {
+      // No separate `listPendingFinalizeBlockerIssueIds` round-trip runs, and the
+      // fused recursive graph query short-circuits `workspace_operations` to 0 loops
+      // when no `done` workspace blockers exist.
+      const separateWorkspaceOpQueries = recordedQueries.filter(
+        (q) => q.sql.includes("workspace_operations") && !q.sql.toLowerCase().includes("with recursive"),
+      );
+      expect(separateWorkspaceOpQueries).toHaveLength(0);
+      const recursiveGraphQuery = recordedQueries.find(
+        (q) => q.sql.includes("workspace_operations") && q.sql.toLowerCase().includes("with recursive"),
+      );
+      if (recursiveGraphQuery) {
+        const explainRows = (await db.$client.unsafe(
+          `EXPLAIN (ANALYZE, FORMAT JSON) ${recursiveGraphQuery.sql}`,
+          recursiveGraphQuery.params as never[],
+        )) as Array<{ "QUERY PLAN": unknown }>;
+        const collectWorkspaceOpLoops = (node: unknown, out: number[] = []): number[] => {
+          if (!node || typeof node !== "object") return out;
+          if (Array.isArray(node)) {
+            for (const item of node) collectWorkspaceOpLoops(item, out);
+            return out;
+          }
+          const rec = node as Record<string, unknown>;
+          if (rec["Relation Name"] === "workspace_operations" && typeof rec["Actual Loops"] === "number") {
+            out.push(rec["Actual Loops"]);
+          }
+          if (rec.Plan) collectWorkspaceOpLoops(rec.Plan, out);
+          if (rec.Plans) collectWorkspaceOpLoops(rec.Plans, out);
+          return out;
+        };
+        const loops = collectWorkspaceOpLoops(explainRows[0]?.["QUERY PLAN"]);
+        for (const count of loops) expect(count).toBe(0);
+      }
+    }
+    expect(recordedQueries).toHaveLength(1);
+
+    // Now test with an open blocker and many historical closed liveness escalations:
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "BPF-2",
+      title: "Open blocker",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: standaloneBlockedId,
+      type: "blocks",
+    });
+    await db.insert(issues).values(
+      Array.from({ length: 80 }, (_, idx) => ({
+        companyId,
+        identifier: `BPF-HIST-${idx}`,
+        title: `Closed escalation ${idx}`,
+        status: "done",
+        originKind: "harness_liveness_escalation",
+        originId: `closed-escalation-${idx}`,
+      })),
+    );
+    await db.$client.unsafe("VACUUM ANALYZE issues");
+
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    {
+      // No separate `listPendingFinalizeBlockerIssueIds` round-trip runs, and the
+      // fused recursive graph query short-circuits `workspace_operations` to 0 loops
+      // when no `done` workspace blockers exist.
+      const separateWorkspaceOpQueries = recordedQueries.filter(
+        (q) => q.sql.includes("workspace_operations") && !q.sql.toLowerCase().includes("with recursive"),
+      );
+      expect(separateWorkspaceOpQueries).toHaveLength(0);
+      const recursiveGraphQuery = recordedQueries.find(
+        (q) => q.sql.includes("workspace_operations") && q.sql.toLowerCase().includes("with recursive"),
+      );
+      if (recursiveGraphQuery) {
+        const explainRows = (await db.$client.unsafe(
+          `EXPLAIN (ANALYZE, FORMAT JSON) ${recursiveGraphQuery.sql}`,
+          recursiveGraphQuery.params as never[],
+        )) as Array<{ "QUERY PLAN": unknown }>;
+        const collectWorkspaceOpLoops = (node: unknown, out: number[] = []): number[] => {
+          if (!node || typeof node !== "object") return out;
+          if (Array.isArray(node)) {
+            for (const item of node) collectWorkspaceOpLoops(item, out);
+            return out;
+          }
+          const rec = node as Record<string, unknown>;
+          if (rec["Relation Name"] === "workspace_operations" && typeof rec["Actual Loops"] === "number") {
+            out.push(rec["Actual Loops"]);
+          }
+          if (rec.Plan) collectWorkspaceOpLoops(rec.Plan, out);
+          if (rec.Plans) collectWorkspaceOpLoops(rec.Plans, out);
+          return out;
+        };
+        const loops = collectWorkspaceOpLoops(explainRows[0]?.["QUERY PLAN"]);
+        for (const count of loops) expect(count).toBe(0);
+      }
+    }
+    const recoveryQuery = recordedQueries.find((q) => q.sql.includes("harness_liveness_escalation"));
+    expect(recoveryQuery).toBeDefined();
+    const literal = (value: unknown) => `'${String(value).replaceAll("'", "''")}'`;
+    const genericRecoveryPlan = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE blocker_recovery_plan AS ${recoveryQuery!.sql}`);
+      const plan = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE blocker_recovery_plan(${recoveryQuery!.params.map(literal).join(", ")})`,
+      );
+      await tx.unsafe("DEALLOCATE blocker_recovery_plan");
+      return JSON.stringify(plan);
+    });
+    expect(genericRecoveryPlan).toContain("issues_active_liveness_recovery_incident_uq");
+
+    // Keyset paging over >500 completed workspace blockers finds a trailing unfinalized blocker
+    // and stops early once rowLimit unresolved blockers establish truncation:
+    const [workspace] = await db
+      .insert(executionWorkspaces)
+      .values({
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "bpf-rollup-ws",
+      })
+      .returning();
+    const rollupRootId = await insertIssue({
+      companyId,
+      identifier: "BPF-ROLLUP",
+      title: "Rollup blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const insertedDoneBlockers = await db
+      .insert(issues)
+      .values(
+        Array.from({ length: 520 }, (_, idx) => ({
+          companyId,
+          identifier: `BPF-DONE-${idx}`,
+          title: `Completed workspace blocker ${idx}`,
+          status: "done",
+          executionWorkspaceId: workspace!.id,
+        })),
+      )
+      .returning({ id: issues.id });
+    await db.insert(issueRelations).values(
+      insertedDoneBlockers.map((blocker) => ({
+        companyId,
+        issueId: blocker.id,
+        relatedIssueId: rollupRootId,
+        type: "blocks" as const,
+      })),
+    );
+    const sortedDoneIds = insertedDoneBlockers.map((row) => row.id).sort();
+    const trailingDoneId = sortedDoneIds.at(-1)!;
+    const [prepRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId,
+        issueId: trailingDoneId,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "succeeded",
+      })
+      .returning();
+    await db.insert(workspaceOperations).values({
+      companyId,
+      executionWorkspaceId: workspace!.id,
+      heartbeatRunId: prepRun!.id,
+      issueId: trailingDoneId,
+      phase: "workspace_prepare",
+      status: "succeeded",
+    });
+
+    // Finalize the shared workspace first so only explicit unfinalized operations remain pending,
+    // then add a newer unfinalized operation on trailingDoneId.
+    const baseTime = new Date("2026-06-01T00:00:00.000Z");
+    await db.insert(workspaceOperations).values([
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: null,
+        phase: "workspace_finalize",
+        status: "succeeded",
+        startedAt: baseTime,
+        createdAt: baseTime,
+      },
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: trailingDoneId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 10_000),
+        createdAt: new Date(baseTime.getTime() + 10_000),
+      },
+    ]);
+
+    const fillerRoots = Array.from({ length: 1995 }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      parentId: null,
+      identifier: `BPF-FILL-${idx}`,
+      title: `Filler ${idx}`,
+      status: "blocked",
+      executionRunId: null,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+    }));
+    const rollupInput = [
+      {
+        id: rollupRootId,
+        companyId,
+        parentId: null,
+        identifier: "BPF-ROLLUP",
+        title: "Rollup blocked root",
+        status: "blocked",
+        executionRunId: null,
+        assigneeAgentId: agentId,
+        assigneeUserId: null,
+      },
+      ...fillerRoots,
+    ];
+    const trailingBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+    expect(trailingBatch.deferredRootIds.has(rollupRootId)).toBe(false);
+    expect(trailingBatch.attention.get(rollupRootId)?.pendingFinalizeBlockerIssueIds).toEqual([
+      trailingDoneId,
+    ]);
+
+    // When the first 6 sorted blockers (>= rowLimit = 5) have pending finalize, Stage 1 stops
+    // after the first 250-row finalize chunk without paging through the remaining completed rows.
+    await db.insert(workspaceOperations).values(
+      sortedDoneIds.slice(0, 6).map((issueId, idx) => ({
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 20_000 + idx),
+        createdAt: new Date(baseTime.getTime() + 20_000 + idx),
+      })),
+    );
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const earlyStopBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+      expect(earlyStopBatch.deferredRootIds.has(rollupRootId)).toBe(true);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+    const workspaceOpQueries = recordedQueries.filter(
+      (q) => q.sql.includes("workspace_operations") && !q.sql.toLowerCase().includes("with recursive"),
+    );
+    expect(workspaceOpQueries).toHaveLength(1);
+  });
+
+  it("matches canonical depth-by-depth BFS with 1 single SQL query across multi-depth chains, diamonds, cycles, done workspace blockers, and depth>8 truncation", async () => {
+    const { companyId, agentId } = await createCompany("PAR");
+    const svc = issueService(db);
+
+    const [workspace] = await db
+      .insert(executionWorkspaces)
+      .values({
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "recursive-parity-ws",
+      })
+      .returning();
+    const [prepRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+      })
+      .returning();
+    const [liveRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "running",
+      })
+      .returning();
+
+    // 1. Multi-depth diamond + cycle + finalized & pending-finalize done blockers
+    const rootDiamondId = await insertIssue({ companyId, identifier: "PAR-ROOT-1", title: "Diamond root", status: "blocked", assigneeAgentId: agentId });
+    const midAId = await insertIssue({ companyId, identifier: "PAR-MID-A", title: "Mid A", status: "blocked", assigneeAgentId: agentId });
+    const midBId = await insertIssue({ companyId, identifier: "PAR-MID-B", title: "Mid B", status: "blocked", assigneeAgentId: agentId, parentId: rootDiamondId });
+    const sharedLeafId = await insertIssue({ companyId, identifier: "PAR-LEAF-LIVE", title: "Live leaf", status: "in_progress", assigneeAgentId: agentId });
+    const finalizedDoneId = await insertIssue({
+      companyId, identifier: "PAR-DONE-FIN", title: "Finalized done blocker", status: "done",
+      assigneeAgentId: agentId,
+    });
+    const pendingDoneId = await insertIssue({
+      companyId, identifier: "PAR-DONE-PEND", title: "Pending finalize blocker", status: "done",
+      assigneeAgentId: agentId,
+    });
+    await db.update(issues).set({ executionRunId: liveRun!.id }).where(eq(issues.id, sharedLeafId));
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, finalizedDoneId));
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, pendingDoneId));
+    const pendingDoneChildId = await insertIssue({
+      companyId, identifier: "PAR-DONE-PEND-CHILD", title: "Open child of pending finalize", status: "todo",
+      assigneeAgentId: agentId, parentId: pendingDoneId,
+    });
+    const rootPendingDoneId = await insertIssue({ companyId, identifier: "PAR-ROOT-2", title: "Root blocked by done workspace blockers", status: "blocked", assigneeAgentId: agentId });
+
+    // Cycle + overlapping explicit & child edge: rootDiamond -> midB is BOTH a child
+    // (`parentId = rootDiamondId`) AND an explicit `blocks` relation, verifying
+    // `step_edges` deduplicates before applying `LIMIT` so downstream blockers are never skipped.
+    await db.insert(issueRelations).values([
+      { companyId, issueId: midAId, relatedIssueId: rootDiamondId, type: "blocks" },
+      { companyId, issueId: midBId, relatedIssueId: rootDiamondId, type: "blocks" },
+      { companyId, issueId: midBId, relatedIssueId: midAId, type: "blocks" },
+      { companyId, issueId: midAId, relatedIssueId: midBId, type: "blocks" },
+      { companyId, issueId: sharedLeafId, relatedIssueId: midAId, type: "blocks" },
+      { companyId, issueId: sharedLeafId, relatedIssueId: midBId, type: "blocks" },
+      { companyId, issueId: finalizedDoneId, relatedIssueId: rootPendingDoneId, type: "blocks" },
+      { companyId, issueId: pendingDoneId, relatedIssueId: rootPendingDoneId, type: "blocks" },
+    ]);
+
+    const t0 = new Date("2026-12-01T10:00:00Z");
+    await db.insert(workspaceOperations).values([
+      {
+        companyId, executionWorkspaceId: workspace!.id, heartbeatRunId: prepRun!.id,
+        issueId: finalizedDoneId, phase: "workspace_finalize", status: "succeeded",
+        startedAt: t0, createdAt: t0,
+      },
+      {
+        companyId, executionWorkspaceId: workspace!.id, heartbeatRunId: prepRun!.id,
+        issueId: pendingDoneId, phase: "workspace_prepare", status: "succeeded",
+        startedAt: new Date(t0.getTime() + 10_000), createdAt: new Date(t0.getTime() + 10_000),
+      },
+    ]);
+
+    // 2. Depth > 8 chain (must mark truncated identically to canonical BFS)
+    const deepChainIds: string[] = [];
+    for (let depth = 0; depth <= 9; depth += 1) {
+      const id = await insertIssue({
+        companyId,
+        identifier: `PAR-DEEP-${depth}`,
+        title: `Deep node ${depth}`,
+        status: depth === 9 ? "in_progress" : "blocked",
+        assigneeAgentId: agentId,
+      });
+      if (depth === 9) {
+        await db.update(issues).set({ executionRunId: liveRun!.id }).where(eq(issues.id, id));
+      }
+      deepChainIds.push(id);
+    }
+    await db.insert(issueRelations).values(
+      deepChainIds.slice(1).map((blockerId, idx) => ({
+        companyId,
+        issueId: blockerId,
+        relatedIssueId: deepChainIds[idx]!,
+        type: "blocks" as const,
+      })),
+    );
+    void pendingDoneChildId;
+
+    const roots = [
+      { id: rootDiamondId, companyId, parentId: null, identifier: "PAR-ROOT-1", title: "Diamond root", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null },
+      { id: rootPendingDoneId, companyId, parentId: null, identifier: "PAR-ROOT-2", title: "Root blocked by done workspace blockers", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null },
+      { id: deepChainIds[0]!, companyId, parentId: null, identifier: "PAR-DEEP-0", title: "Deep node 0", status: "blocked", executionRunId: null, assigneeAgentId: agentId, assigneeUserId: null },
+    ];
+    const preloaded = {
+      activeRuns: [{ id: liveRun!.id, companyId, issueId: sharedLeafId, agentId, status: "running", createdAt: t0 }],
+      activeWakes: [],
+      pendingInteractions: [],
+      pendingOrRevisionApprovals: [],
+      livenessEscalationIssues: [],
+      activeRecoveryActions: [],
+      agents: [{ id: agentId, companyId, status: "idle" }],
+    };
+
+    const countQueries = async (fn: () => ReturnType<typeof svc.listBlockerAttentionBatch>) => {
+      const sqls: string[] = [];
+      const origUnsafe = db.$client.unsafe;
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        if (typeof args[0] === "string") sqls.push(args[0]);
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      try {
+        const res = await fn();
+        return { res, sqls };
+      } finally {
+        (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+      }
+    };
+
+    const fast = await countQueries(() => svc.listBlockerAttentionBatch(companyId, roots, db, { preloaded }));
+    const canonical = await countQueries(() =>
+      svc.listBlockerAttentionBatch(companyId, roots, db, { preloaded, disableRecursiveFastPath: true }),
+    );
+
+    // Exact result parity for every root:
+    for (const root of roots) {
+      expect(fast.res.attention.get(root.id)).toEqual(canonical.res.attention.get(root.id));
+    }
+    expect(fast.res.deferredRootIds).toEqual(canonical.res.deferredRootIds);
+    expect(fast.res.nodeCount).toBe(canonical.res.nodeCount);
+    expect(fast.res.edgeCount).toBe(canonical.res.edgeCount);
+
+    // Dramatic query-count reduction: 1 single SQL query vs 10+ serial BFS + finalize queries!
+    expect(fast.sqls).toHaveLength(1);
+    expect(canonical.sqls.length).toBeGreaterThanOrEqual(10);
+
+    // Passing a `{ status: "capped" }` preloaded graph goes straight to the canonical
+    // depth-by-depth traversal without repeating the recursive query!
+    const cappedFallback = await countQueries(() =>
+      svc.listBlockerAttentionBatch(companyId, roots, db, {
+        preloaded,
+        preloadedGraph: { status: "capped" },
+      }),
+    );
+    expect(cappedFallback.sqls.some((q) => q.toLowerCase().includes("with recursive"))).toBe(false);
+    for (const root of roots) {
+      expect(cappedFallback.res.attention.get(root.id)).toEqual(canonical.res.attention.get(root.id));
+    }
+
+    // Densely-connected cyclic graph exceeding `walkRowCap` (2,001 `(node_id, depth)` rows):
+    // `preloadBlockerAttentionGraph` caps early and returns `{ status: "capped" }`, and
+    // handing that result to `listBlockerAttentionBatch` skips re-running `with recursive`.
+    const denseRootId = await insertIssue({
+      companyId, identifier: "PAR-DENSE-ROOT", title: "Dense cyclic root", status: "blocked", assigneeAgentId: agentId,
+    });
+    const ringSize = 270;
+    const ringIds = Array.from({ length: ringSize }, () => randomUUID());
+    await db.insert(issues).values(
+      ringIds.map((id, idx) => ({
+        id,
+        companyId,
+        identifier: `PAR-RING-${idx}`,
+        title: `Ring node ${idx}`,
+        status: "blocked",
+        assigneeAgentId: agentId,
+      })),
+    );
+    await db.insert(issueRelations).values([
+      ...ringIds.map((blockerId) => ({ companyId, issueId: blockerId, relatedIssueId: denseRootId, type: "blocks" as const })),
+      ...ringIds.map((blockerId, idx) => ({
+        companyId,
+        issueId: blockerId,
+        relatedIssueId: ringIds[(idx + 1) % ringSize]!,
+        type: "blocks" as const,
+      })),
+    ]);
+    const denseRoot = {
+      id: denseRootId, companyId, parentId: null, identifier: "PAR-DENSE-ROOT",
+      title: "Dense cyclic root", status: "blocked", executionRunId: null,
+      assigneeAgentId: agentId, assigneeUserId: null,
+    };
+    const { preloadBlockerAttentionGraph } = await import("../services/issues.js");
+    const densePreload = await preloadBlockerAttentionGraph(db, companyId, [denseRoot]);
+    expect(densePreload).toEqual({ status: "capped" });
+    const denseFallback = await countQueries(() =>
+      svc.listBlockerAttentionBatch(companyId, [denseRoot], db, { preloaded, preloadedGraph: densePreload }),
+    );
+    expect(denseFallback.sqls.some((q) => q.toLowerCase().includes("with recursive"))).toBe(false);
+    const denseCanonical = await svc.listBlockerAttentionBatch(companyId, [denseRoot], db, {
+      preloaded,
+      disableRecursiveFastPath: true,
+    });
+    expect(denseFallback.res.attention.get(denseRootId)).toEqual(denseCanonical.attention.get(denseRootId));
   });
 });

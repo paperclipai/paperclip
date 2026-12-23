@@ -9,8 +9,9 @@ import {
   Gauge,
   ShieldX,
 } from "lucide-react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { TaskChatMessageBody } from "./TaskChatBubble";
+import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
 import { useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
@@ -345,7 +346,7 @@ function RollingActivity({
   item: Activity;
   active: boolean;
 }) {
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = usePrefersReducedMotion();
   const [frame, setFrame] = useState({
     current: item,
     previous: null as Activity | null,
@@ -684,7 +685,9 @@ export function TaskChatRunnerActivityGroup({
       data-expanded={expanded}
     >
       {item.interstitial ? (
-        <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+        <MarkdownWordStreaming.Provider value={Boolean(item.interstitial.streaming)}>
+          <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+        </MarkdownWordStreaming.Provider>
       ) : null}
       {latest ? (
         <div className="min-w-0">

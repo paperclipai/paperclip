@@ -6,117 +6,23 @@ import { agents, agentApiKeys, agentSessionGoalActions, agentTaskSessions, authU
 import { access, mkdir, readdir, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { beforeAll, describe, it, vi } from "vitest";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { maintenanceDatabaseSupport } from "./helpers/maintenance/environment.js";
+import { beforeAll } from "vitest";
+import { ATTENTION_RETENTION_PASS_INTERVAL_MS } from "../services/attention-retention.js";
 import { CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE } from "../services/cloud-runtime-identity.js";
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
+import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { startMaintenanceServer, withMaintenanceProvider } from "./helpers/maintenance/server-harness.js";
+import {
+  describeMaintenanceDatabase,
+  maintenanceTest,
+  receipt,
+  settleClock,
+} from "./helpers/maintenance/routes-test-harness.js";
 
-const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_MAINTENANCE_BOOT_TEST_DATABASE_URL");
-const databaseSupport = await maintenanceDatabaseSupport(externalDatabaseUrl);
-const describeDatabase = databaseSupport.supported ? describe : describe.skip;
-if (!databaseSupport.supported) console.warn(`Skipping maintenance PostgreSQL tests: ${databaseSupport.reason ?? "unsupported environment"}`);
-// Each case already owns its server process, home, proxy, ports and provider.
-// Give it an owned database too, so the real observation windows can overlap.
-// An explicitly shared external database retains the original serial behavior.
-vi.setConfig({ maxConcurrency: externalDatabaseUrl ? 1 : 2 });
-const maintenanceTest = it.extend<{ databaseUrl: string }>({
-  databaseUrl: async ({}, use) => {
-    const temporary = externalDatabaseUrl ? undefined : await startEmbeddedPostgresTestDatabase("maintenance-server-");
-    const databaseUrl = externalDatabaseUrl ?? temporary!.connectionString;
-    try {
-      if (externalDatabaseUrl) {
-        if (!new URL(databaseUrl).pathname.endsWith("_test")) throw new Error("Maintenance boot requires an owned disposable _test database");
-        const fixture = createDb(databaseUrl, { maxConnections: 1 });
-        try {
-          const tables = await fixture.$client<{ tablename: string }[]>`select tablename from pg_tables where schemaname='public'`;
-          if (tables.length) await fixture.$client.unsafe(`truncate ${tables.map(table => `"${table.tablename.replaceAll('"', '""')}"`).join(",")} cascade`);
-        } finally { await fixture.$client.end(); }
-      }
-      await use(databaseUrl);
-    } finally { await temporary?.cleanup(); }
-  },
-});
-async function settleClock(server: Awaited<ReturnType<typeof startMaintenanceServer>>) {
-  for (let step = 0; step < 60; step++) {
-    if (server.proxy.pending === 0 && (await server.snapshot()).idle.active === 0) return server.settled(100);
-    if (server.proxy.pending === 0) await server.advance(1_000);
-    await delay(50);
-  }
-  return server.settled();
-}
-function receipt(queries: Array<{ protocol: string; sql: string; fingerprint: string }>) {
-  const groups = new Map<string, { fingerprint: string; protocol: string; calls: number; tables: string[] }>();
-  for (const query of queries) {
-    const key = `${query.protocol}:${query.fingerprint}`;
-    const entry = groups.get(key) ?? { fingerprint: query.fingerprint, protocol: query.protocol, calls: 0,
-      tables: [...new Set([...query.sql.matchAll(/(?:from|join|update|into)\s+"?([a-z_][a-z_0-9]*)"?/gi)].map(match => match[1]!))] };
-    entry.calls++; groups.set(key, entry);
-  }
-  return [...groups.values()];
-}
-describeDatabase("assembled maintenance server production wiring", () => {
+describeMaintenanceDatabase("assembled maintenance server production wiring", () => {
   beforeAll(async () => {
     await prepareMaintenanceRuntime();
   }, 150_000);
-  maintenanceTest.concurrent.for(["empty", "configured terminal history"] as const)("keeps enabled %s quiet for 90 real seconds and two qualified hourly windows", { timeout: 240_000 }, async (state, { databaseUrl, expect }) => {
-    const fixture = createDb(databaseUrl, { maxConnections: 1 });
-    if (state !== "empty") {
-      const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
-      await fixture.insert(companies).values({ id: companyId, name: "Retained idle history", issuePrefix: "MIH" });
-      await fixture.insert(agents).values({ id: agentId, companyId, name: "Idle retained agent", status: "idle", adapterType: "process",
-        adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] }, runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } });
-      await fixture.insert(issues).values({ id: issueId, companyId, title: "Retained terminal task", status: "done", assigneeAgentId: agentId });
-      await fixture.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "succeeded", finishedAt: new Date(), contextSnapshot: { issueId } });
-    }
-    const server = await startMaintenanceServer(databaseUrl, { clock: true });
-    try {
-      if (state !== "empty") await server.api("PATCH", "/instance/settings/experimental", { enableExternalObjects: true, enableStatusCards: true });
-      await settleClock(server); await server.freeze();
-      const before = await server.snapshot(), queryCount = server.proxy.queries.length, frames = server.proxy.frames, transport = server.proxy.transport;
-      expect(before.startup.phase).toBe("ready"); expect(before.idle.active).toBe(0);
-      await server.realtime();
-      const wallStart = performance.now();
-      for (let remaining = 90_000; remaining > 0; remaining = 90_000 - (performance.now() - wallStart)) {
-        await delay(Math.ceil(remaining));
-      }
-      const wallElapsedMs = performance.now() - wallStart;
-      await server.freeze();
-      const real = await server.settled(100);
-      expect(wallElapsedMs).toBeGreaterThanOrEqual(90_000);
-      expect(real.now - before.now).toBeGreaterThanOrEqual(89_000);
-      expect(real.idle.active).toBe(0);
-      expect(server.proxy.queries.length).toBe(queryCount);
-      expect(real.outgoingHttpRequests).toBe(before.outgoingHttpRequests);
-      expect(real.network.nonDatabaseConnections).toBe(before.network.nonDatabaseConnections);
-      expect(real.network.nonDatabaseBytesWritten).toBe(before.network.nonDatabaseBytesWritten);
-      const realFrames = server.proxy.frames, realTransport = server.proxy.transport;
-      expect(realTransport.connectionsOpened).toBeGreaterThan(0);
-      expect(realTransport.connectionsOpened).toBe(transport.connectionsOpened);
-      expect(realTransport.connectionsClosed).toBe(realTransport.connectionsOpened);
-      expect({ ...realFrames, Terminate: frames.Terminate }).toEqual(frames);
-      expect(realTransport.frontendBytes - transport.frontendBytes).toBe((realFrames.Terminate - frames.Terminate) * 5);
-      expect(realTransport.backendBytes).toBe(transport.backendBytes);
-      for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10); }
-      const after = await server.snapshot();
-      expect(after.now - real.now).toBe(2 * 60 * 60_000);
-      expect(after.idle.active).toBe(0);
-      expect(server.proxy.queries.length).toBe(queryCount);
-      expect(after.outgoingHttpRequests).toBe(before.outgoingHttpRequests);
-      expect(after.network.nonDatabaseConnections).toBe(before.network.nonDatabaseConnections);
-      expect(after.network.nonDatabaseBytesWritten).toBe(before.network.nonDatabaseBytesWritten);
-      expect(server.proxy.errors).toEqual([]);
-      expect(server.proxy.transport).toEqual(realTransport);
-      await writeFile(path.join(server.directory, "enabled-quiet-measurement.json"), JSON.stringify({ phase: "enabled-quiet", state,
-        wallElapsedMs, realClockElapsedMs: real.now - before.now, qualifiedClockMs: after.now - real.now, stepMs: 30_000, ioSettledBetweenSteps: true,
-        measuredQueries: 0, startupQueries: queryCount, startup: receipt(server.proxy.queries), before, real, after,
-        frames: { before: frames, real: realFrames, after: server.proxy.frames }, transport: { before: transport, real: realTransport, after: server.proxy.transport },
-        boundary: "actual startServer, real elapsed 90s plus qualified child clock; pool connection housekeeping reported separately; no active provider/native work, Cloud enrollment, installed plugins, telemetry exporter, announcements or database backup; no host or database suspension claim",
-      }, null, 2));
-    } finally { await server.stop(); await fixture.$client.end(); }
-  });
 
   maintenanceTest.concurrent("releases an ordinary held task Retry into one real process execution", async ({ databaseUrl, expect }) => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
@@ -249,7 +155,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const issue = await server.api<{ id: string }>("POST", `/companies/${companyId}/issues`, { title: "Independent attention owner", status: "todo" });
       const card = await server.api<{ id: string }>("POST", `/issues/${issue.id}/interactions`, { kind: "request_confirmation", title: "Attention after goal failure",
         resolverPolicy: "human_only", continuationPolicy: "none", payload: { version: 1, prompt: "Choose a color?" } });
-      await server.advance(1_000); await settleClock(server);
+      await server.advance(ATTENTION_RETENTION_PASS_INTERVAL_MS); await settleClock(server);
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${card.id}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
       await writeFile(path.join(server.directory, "startup-failure-measurement.json"), JSON.stringify({ phase: "actual-goal-startup-failure-isolation",
@@ -291,7 +197,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const health = await server.api<{ status: string; startupRecovery: { phase: string } }>("GET", "/health");
       expect(health).toMatchObject({ status: "ok", startupRecovery: { phase: "ready" } });
       await reserved`select pg_advisory_unlock(913703)`; reserved.release(); reserved = undefined;
-      await server.settled();
+      await server.settled(500, 0, { retentionPassMs: ATTENTION_RETENTION_PASS_INTERVAL_MS });
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${interactionId}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
       await writeFile(path.join(server.directory, "readiness-measurement.json"), JSON.stringify({ phase: "real-housekeeping-held-after-readiness",
@@ -799,9 +705,8 @@ describeDatabase("assembled maintenance server production wiring", () => {
     const companyId = randomUUID(), agentId = randomUUID();
     const pair = generateKeyPairSync("ed25519");
     const publicJwk = { ...pair.publicKey.export({ format: "jwk" }), kid: "maintenance-routine-key", use: "sig", alg: "EdDSA" };
-    const storageRequests: string[] = [];
-    const storage = createServer((req, res) => { storageRequests.push(req.url!); res.statusCode = 500; res.end("Unexpected S3 request in routine fixture"); });
-    await withMaintenanceProvider(storage, async origin => {
+    const storage = createMaintenanceS3Boundary();
+    await withMaintenanceProvider(storage.server, async origin => {
       const fixture = createDb(databaseUrl, { maxConnections: 1 });
       let runtime: Awaited<ReturnType<typeof startMaintenanceServer>> | undefined;
       try {
@@ -812,6 +717,13 @@ describeDatabase("assembled maintenance server production wiring", () => {
         const server = runtime = await startMaintenanceServer(databaseUrl, { clock: true, suppressed: true,
         cloud: { jwks: JSON.stringify({ keys: [publicJwk] }), s3Origin: origin, standby: false } });
         await server.settled();
+        const startupStorage = storage.snapshot();
+        expect(startupStorage.errors).toEqual([]);
+        expect(startupStorage.requests.length).toBeGreaterThan(0);
+        for (const req of startupStorage.requests) {
+          expect(req.status).toBeLessThan(300);
+          expect(req.path.startsWith(`/maintenance-test/${companyId}/skill-packages/`)).toBe(true);
+        }
         const routine = await server.api<{ id: string }>("POST", `/companies/${companyId}/routines`, {
           title: "Ordinary projected routine", assigneeAgentId: agentId, concurrencyPolicy: "always_enqueue",
         });
@@ -857,10 +769,12 @@ describeDatabase("assembled maintenance server production wiring", () => {
         expect(cancelHold!.status).toBe("released");
         const [executions] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where company_id=${companyId}`;
         expect(executions!.count).toBe(0);
-        expect(storageRequests).toEqual([]);
+        const postSettleStorage = storage.snapshot();
+        expect(postSettleStorage.errors).toEqual([]);
+        expect(postSettleStorage.requests.slice(startupStorage.requests.length)).toEqual([]);
         await writeFile(path.join(server.directory, "routine-measurement.json"), JSON.stringify({
           phase: "ordinary-routine-service-completion-during-drain", completionBoundary: "actual issueService.update with runtime-owned DB; excludes redundant route projection hook", companyId, routineId: routine.id, runId: run.id,
-          before, drained, projected, restoredRun, cancelled, restored, cancelHold, executions: executions!.count, storageRequests,
+          before, drained, projected, restoredRun, cancelled, restored, cancelHold, executions: executions!.count, storageRequests: postSettleStorage.requests,
           suppression: "PAPERCLIP_IN_WORKTREE; actual production policy", frames: server.proxy.frames,
         }, null, 2));
       } finally {

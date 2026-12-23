@@ -142,6 +142,24 @@ describe("OpenCode MCP bridge", () => {
     });
   });
 
+  it.each([[], ["paperclip_finish"], ["paperclip_block"], ["paperclip_finish", "paperclip_block"]])("offers exactly the completion tools in a complete catalog: %j", async (...names) => {
+    const bridge = await startOpenCodeMcpBridge({ secret: "session-secret", addCompletionTools: false, handler: vi.fn(),
+      tools: ["documents.read", ...names].map(name => ({ name, inputSchema: { type: "object" } })) });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as { result: { tools: Array<{ name: string }> } };
+    expect(listed.result.tools.map(tool => tool.name)).toEqual(["documents.read", ...names]);
+  });
+
+  it("neither offers nor runs the completion tools when the controller did not authorize them", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const bridge = await startOpenCodeMcpBridge({ secret: "session-secret", tools: [], addCompletionTools: false, handler });
+    bridges.push(bridge);
+    expect(await (await rpc(bridge, { id: 1, method: "tools/list" })).json()).toMatchObject({ result: { tools: [] } });
+    const called = await rpc(bridge, { id: 2, method: "tools/call", params: { name: "paperclip_finish", arguments: {} } });
+    expect(await called.json()).toMatchObject({ result: { isError: true, content: [{ text: "Unsupported tool." }] } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("advertises slimmer schemas for caller-supplied terminal tools and request_human_input while preserving full call validation", async () => {
     const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../../semantic-tools/catalog.js");
     const rhi = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "request_human_input")!;
@@ -309,15 +327,15 @@ describe("OpenCode MCP bridge", () => {
   });
 
   it("preserves declared prefixed operation IDs through HTTP MCP and rejects undeclared aliases", async () => {
-    const names = ["paperclip_search_assigned_tools", "paperclip_call_assigned_tool", "search_assigned_tools"];
+    const names = ["paperclip_search_assigned_tools", "paperclip_call_assigned_tool", "search_assigned_tools", "call_assigned_tool"];
     const handler = vi.fn(async call => ({ operation: call.tool }));
-    const bridge = await startOpenCodeMcpBridge({ tools: names.map(name => ({ name, inputSchema: { type: "object" } })), handler });
+    const bridge = await startOpenCodeMcpBridge({ advertiseAssignedToolAliases: true, tools: names.map(name => ({ name, inputSchema: { type: "object" } })), handler });
     bridges.push(bridge);
     const listed = await (await rpc(bridge, { id: "list", method: "tools/list" })).json() as { result: { tools: Array<{ name: string }> } };
     expect(listed.result.tools.map(tool => tool.name)).toEqual([...names, "paperclip_finish", "paperclip_block"]);
     for (const [i, name] of names.entries()) {
       for (const [j, prefix] of ["", "paperclip_", "paperclip__", "paperclip."].entries()) {
-        const called = prefix === "paperclip_" && name === "search_assigned_tools" ? name : prefix + name;
+        const called = prefix === "paperclip_" && !name.startsWith("paperclip_") ? name : prefix + name;
         const result = await (await rpc(bridge, { id: `call-${i}-${j}`, method: "tools/call", params: { name: called, arguments: {} } })).json();
         expect(result).toMatchObject({ result: { content: [{ text: JSON.stringify({ operation: name }) }] } });
       }
@@ -325,6 +343,79 @@ describe("OpenCode MCP bridge", () => {
     const before = handler.mock.calls.length;
     expect(await (await rpc(bridge, { id: "unknown", method: "tools/call", params: { name: "paperclip_unassigned_tool", arguments: {} } })).json()).toMatchObject({ result: { isError: true } });
     expect(handler).toHaveBeenCalledTimes(before);
+  });
+
+  it("lists a single-prefix OpenCode search across catalog reads and dispatches its admitted identity", async () => {
+    const name = "paperclip_search_assigned_tools";
+    const handler = vi.fn(async (call: { tool: string }) => ({ operation: call.tool }));
+    const bridge = await startOpenCodeMcpBridge({
+      advertiseAssignedToolAliases: true,
+      tools: [{ name, inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } }],
+      handler,
+    });
+    bridges.push(bridge);
+    for (const id of [1, 2]) {
+      const list = await (await rpc(bridge, { id, method: "tools/list" })).json() as { result: { tools: { name: string }[] } };
+      const registry = new Map(list.result.tools.map(tool => [`paperclip_${tool.name}`, tool.name]));
+      expect(registry.get(name)).toBe("search_assigned_tools");
+      expect(registry.get(`paperclip_${name}`)).toBe(name);
+      const params = { name: registry.get(name), arguments: id === 1 ? {} : { query: "sample" } };
+      const reply = await (await rpc(bridge, { id: id + 2, method: "tools/call", params })).json();
+      if (id === 1) expect(reply).toMatchObject({ result: { isError: true } });
+      else expect(reply).toMatchObject({ result: { content: [{ text: JSON.stringify({ operation: name }) }] } });
+    }
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith(expect.objectContaining({ tool: name, arguments: { query: "sample" } }));
+  });
+
+  it.each(["search_assigned_tools", "call_assigned_tool"])("routes all transport prefixes for %s", async alias => {
+    const name = `paperclip_${alias}`;
+    const handler = vi.fn(async () => ({}));
+    const bridge = await startOpenCodeMcpBridge({
+      advertiseAssignedToolAliases: true,
+      tools: [{ name, inputSchema: { type: "object" } }],
+      handler,
+    });
+    bridges.push(bridge);
+    const list = await (await rpc(bridge, { id: "list", method: "tools/list" })).json();
+    expect(list).toMatchObject({ result: { tools: expect.arrayContaining([expect.objectContaining({ name: alias })]) } });
+    for (const [id, prefix] of ["", "paperclip_", "paperclip__", "paperclip."].entries()) {
+      const params = { name: prefix + alias, arguments: {} };
+      await (await rpc(bridge, { id, method: "tools/call", params })).json();
+      expect(handler).toHaveBeenNthCalledWith(id + 1, expect.objectContaining({ tool: name }));
+    }
+  });
+
+  it("suppresses an alias when OpenCode sanitizes another name to it", async () => {
+    const handler = vi.fn(async () => ({}));
+    const names = ["paperclip_search_assigned_tools", "search.assigned.tools"];
+    const bridge = await startOpenCodeMcpBridge({
+      advertiseAssignedToolAliases: true,
+      addCompletionTools: false,
+      tools: names.map(name => ({ name, inputSchema: { type: "object" } })),
+      handler,
+    });
+    bridges.push(bridge);
+    const list = await (await rpc(bridge, { id: 1, method: "tools/list" })).json();
+    expect(list).toMatchObject({ result: { tools: names.map(name => ({ name })) } });
+    const params = { name: "search_assigned_tools", arguments: {} };
+    expect(await (await rpc(bridge, { id: 2, method: "tools/call", params })).json()).toMatchObject({ result: { isError: true } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("keeps private discovery out of the OpenCode catalog", async () => {
+    const handler = vi.fn(async () => ({}));
+    const bridge = await startOpenCodeMcpBridge({
+      advertiseAssignedToolAliases: true,
+      addCompletionTools: false,
+      privateTools: [{ name: "paperclip_search_assigned_tools", inputSchema: { type: "object" } }],
+      handler,
+    });
+    bridges.push(bridge);
+    expect(await (await rpc(bridge, { id: 1, method: "tools/list" })).json()).toMatchObject({ result: { tools: [] } });
+    const params = { name: "search_assigned_tools", arguments: {} };
+    expect(await (await rpc(bridge, { id: 2, method: "tools/call", params })).json()).toMatchObject({ result: { isError: true } });
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it("does not authorize a shortened operation when only its prefixed name is declared", async () => {
@@ -485,40 +576,39 @@ it("returns missing-field guidance before dispatch and accepts an explicit retry
 });
 
 describe("repeated identical tool input rejections", () => {
-  // Recorded in chat-eval cohort 12 (cases.handoff-same-task): on some hosts
-  // handoff_case arrived with no arguments on every call, and the runner
-  // returned the same rejection each time, before the control plane could see it.
-  const handoff = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "handoff_case")!;
-  const call = (bridge: OpenCodeMcpBridge, id: string, args: unknown, name = "paperclip_handoff_case") =>
+  // On some hosts a tool call can arrive with no arguments on every call; the
+  // runner corrects the second identical rejection and stops the third.
+  const reassign = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === "reassign_task")!;
+  const call = (bridge: OpenCodeMcpBridge, id: string, args: unknown, name = "paperclip_reassign_task") =>
     rpc(bridge, { id, method: "tools/call", params: { name, arguments: args } })
       .then(response => response.json() as Promise<{ result: { isError?: boolean; content: Array<{ text: string }> } }>);
 
   it("corrects the second identical rejection with the expected properties and stops the third", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
     const bridge = await startOpenCodeMcpBridge({
-      tools: [{ name: "handoff_case", description: handoff.description, inputSchema: handoff.inputSchema }], handler,
+      tools: [{ name: "reassign_task", description: reassign.description, inputSchema: reassign.inputSchema }], handler,
     });
     bridges.push(bridge);
     const first = (await call(bridge, "1", {})).result.content[0]!.text;
-    expect(first).toMatch(/^Invalid tool input: missing required fields: idempotencyKey, case, instructions\./);
+    expect(first).toMatch(/^Invalid tool input: missing required fields: idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason\./);
     expect(first).not.toContain("rejected");
 
     const second = (await call(bridge, "2", {})).result.content[0]!.text;
     expect(second.startsWith(first)).toBe(true);
     expect(second).toContain("This exact call has now been rejected 2 times with the same arguments. Arguments received each time: none.");
-    expect(second).toContain("Expected properties: required idempotencyKey, case, instructions; optional to, toAgentId, phase,");
-    expect(second).toContain("Required fields idempotencyKey, case, instructions did not arrive; if you sent them, send every field as a top-level argument of handoff_case in one call.");
+    expect(second).toContain("Expected properties: required idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason; optional assigneeUserId, expectedAssigneeUserId.");
+    expect(second).toContain("Required fields idempotencyKey, taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason did not arrive; if you sent them, send every field as a top-level argument of reassign_task in one call.");
     expect(second).not.toContain("wrong type");
 
     const third = (await call(bridge, "3", {})).result.content[0]!.text;
-    expect(third).toMatch(/^This call was not accepted: handoff_case was already rejected 2 times in this run with these exact arguments\./);
-    expect(third).toContain("Stop calling handoff_case with these arguments: change them, or stop and tell the user what blocked you.");
+    expect(third).toMatch(/^This call was not accepted: reassign_task was already rejected 2 times in this run with these exact arguments\./);
+    expect(third).toContain("Stop calling reassign_task with these arguments: change them, or stop and tell the user what blocked you.");
     expect((await call(bridge, "4", {})).result.content[0]!.text).toContain("already rejected 3 times");
 
     // Changed arguments are judged afresh, and a valid call still runs.
     const changed = (await call(bridge, "5", { idempotencyKey: "k" })).result.content[0]!.text;
-    expect(changed).toMatch(/^Invalid tool input: missing required fields: case, instructions\./);
-    const valid = { idempotencyKey: "k", case: { id: "00000000-0000-4000-8000-000000000001" }, toAgentId: "00000000-0000-4000-8000-000000000002", phase: "build", instructions: "Go." };
+    expect(changed).toMatch(/^Invalid tool input: missing required fields: taskId, assigneeActorId, expectedAssigneeActorId, expectedStatusVersion, reason\./);
+    const valid = { idempotencyKey: "k", taskId: "task-1", assigneeActorId: "agent-2", expectedAssigneeActorId: "agent-1", expectedStatusVersion: 1, reason: "Go." };
     expect((await call(bridge, "6", valid)).result.isError).toBeUndefined();
     expect(handler).toHaveBeenCalledOnce();
   });

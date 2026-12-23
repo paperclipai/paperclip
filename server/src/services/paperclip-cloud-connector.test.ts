@@ -508,13 +508,76 @@ describe("Paperclip Cloud connector", () => {
     else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
   });
 
-  it("offers Buffer managed sign-in only when buffer.mcp is advertised and falls back to API key otherwise", () => {
+  it("keeps Buffer on API-key only by default and gates managed buffer.mcp methods behind advertised capabilities", () => {
     const buffer = APP_DEFINITIONS.find((app) => app.slug === "buffer")!;
-    const advertised = appWithPaperclipCloudConnectorAvailability(buffer, ["buffer.mcp"], true);
-    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-api-key", "mcp-oauth"]);
+    expect(buffer.methods.map((method) => method.key)).toEqual(["mcp-api-key"]);
+    const bufferWithManaged = {
+      ...buffer,
+      methods: [
+        {
+          key: "managed",
+          label: "Sign in with Buffer",
+          transport: "mcp_remote" as const,
+          auth: "oauth" as const,
+          ownershipModes: ["platform_shared" as const],
+          oauthStrategy: "paperclip_cloud_connector" as const,
+          connectorProfile: "buffer.mcp",
+          whenToUse: "Managed Buffer OAuth",
+          guidanceMd: "Managed Buffer sign-in.",
+          riskTier: "S4" as const,
+        },
+        ...buffer.methods,
+      ],
+    };
+    const advertised = appWithPaperclipCloudConnectorAvailability(bufferWithManaged, ["buffer.mcp"], true);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-api-key"]);
     expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
-    const unavailable = appWithPaperclipCloudConnectorAvailability(buffer, [], true);
-    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-api-key", "mcp-oauth"]);
+    const unavailable = appWithPaperclipCloudConnectorAvailability(bufferWithManaged, [], true);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-api-key"]);
+    expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
+  });
+
+  it.each([
+    ["https://authenticate.dreamdata.io/oauth/2.1/authorize?client_id=client&state=broker-state", true],
+    ["https://mcp.dreamdata.io/oauth/2.1/authorize", false],
+    ["https://authenticate.dreamdata.io/authorize", false],
+  ])("validates Dreamdata's exact OAuth 2.1 authorization endpoint %s", async (authorizationUrl, accepted) => {
+    const keys = config();
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request: vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1], "base64url").toString("utf8"));
+        expect(claims).toMatchObject({
+          prv: "dreamdata",
+          prf: "dreamdata.mcp",
+          scp: ["read", "reports:write", "audiences:write", "dashboards:write"],
+        });
+        return Response.json({
+          confirmationUrl: "https://my.example.test/connections/confirm?session=test",
+          authorizationUrl,
+          expiresAt: "2099-01-01T00:00:00Z",
+        });
+      }) as typeof fetch,
+    });
+    const result = connector.startAuthorization({
+      subject,
+      companyId,
+      profile: "dreamdata.mcp",
+      returnUri: "https://paperclip.example.test/api/tools/oauth/cloud-connector/callback",
+      returnState: "state",
+    });
+    if (accepted) await expect(result).resolves.toMatchObject({ authorizationUrl });
+    else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
+  it("offers Dreamdata managed sign-in only when dreamdata.mcp is advertised and falls back to local OAuth otherwise", () => {
+    const dreamdata = APP_DEFINITIONS.find((app) => app.slug === "dreamdata")!;
+    const advertised = appWithPaperclipCloudConnectorAvailability(dreamdata, ["dreamdata.mcp"], true);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-oauth"]);
+    expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
+    const unavailable = appWithPaperclipCloudConnectorAvailability(dreamdata, [], true);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
     expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
   });
 
@@ -1114,5 +1177,301 @@ describe("Slack form normal connector terminal reply contracts", () => {
     reply = { releasedAckDigest: "d".repeat(64) };
     await expect(call({ acceptedAckReceipt: "a.b.c" })).rejects.toBeInstanceOf(PaperclipCloudConnectorError);
     await expect(call({})).rejects.toBeInstanceOf(PaperclipCloudConnectorError);
+  });
+});
+
+describe("Photon authenticated receiver capability (controlled HTTP responses)", () => {
+  it("distinguishes a valid legacy absence from supported version one using the normal signed status request", async () => {
+    const keys = config();
+    for (const supported of [false, true]) {
+      const request = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { request: string };
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1]!, "base64url").toString());
+        expect(claims).toMatchObject({ iss: instanceId, op: "status", sub: "instance-capabilities", cid: "instance-capabilities" });
+        return Response.json({ active: true, status: "active", profiles: [], ...(supported ? { photonReceiver: { version: 1 } } : {}) });
+      });
+      const connector = createPaperclipCloudConnector({ config: keys.config, request });
+      await expect(connector.photonReceiverAvailable()).resolves.toBe(supported);
+    }
+  });
+  it("treats explicit disabled Photon enrollment as unavailable while retaining version one compatibility", async () => {
+    const keys = config();
+    for (const enrollmentEnabled of [undefined, true, false]) {
+      const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => Response.json({ active: true, status: "active", profiles: [],
+        photonReceiver: { version: 1, ...(enrollmentEnabled === undefined ? {} : { enrollmentEnabled }) } }) });
+      await expect(connector.photonReceiverAvailable()).resolves.toBe(enrollmentEnabled !== false);
+    }
+  });
+  it("never turns uncertain authority or malformed status into local fallback", async () => {
+    const keys = config();
+    const bodies = [
+      { active: false, status: "suspended", profiles: [] },
+      { active: true, status: "active" },
+      { active: true, status: "active", profiles: [42] },
+      { active: true, status: "active", profiles: [], photonReceiver: null },
+      { active: true, status: "active", profiles: [], photonReceiver: { version: 2 } },
+      ...[null, "false", 0, {}, []].map(enrollmentEnabled => ({ active: true, status: "active", profiles: [], photonReceiver: { version: 1, enrollmentEnabled } })),
+    ];
+    for (const body of bodies) {
+      const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => Response.json(body) });
+      await expect(connector.photonReceiverAvailable()).rejects.toBeInstanceOf(Error);
+    }
+    for (const status of [401, 403, 503]) {
+      const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => Response.json({ error: "REAUTHORIZATION_REQUIRED" }, { status }) });
+      await expect(connector.photonReceiverAvailable()).rejects.toBeInstanceOf(Error);
+    }
+    const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => { throw new Error("controlled network interruption"); } });
+    await expect(connector.photonReceiverAvailable()).rejects.toBeInstanceOf(Error);
+  });
+});
+
+describe("Paperclip Cloud MCP OAuth callback relay", () => {
+  function sealRelayPayload(
+    recipientPublicKey: KeyObject,
+    payload: Record<string, unknown>,
+    provider = "mcp",
+    profile = "mcp.oauth_relay",
+  ) {
+    const ephemeral = generateKeyPairSync("x25519");
+    const ephemeralRaw = Buffer.from((ephemeral.publicKey.export({ format: "jwk" }) as { x: string }).x, "base64url");
+    const recipientRaw = Buffer.from((recipientPublicKey.export({ format: "jwk" }) as { x: string }).x, "base64url");
+    const aad = Buffer.from([
+      1,
+      "X25519-HKDF-SHA256-A256GCM",
+      "initial",
+      instanceId,
+      "staging",
+      provider,
+      profile,
+      "",
+    ].join("\n"), "utf8");
+    const key = Buffer.from(hkdfSync(
+      "sha256",
+      diffieHellman({ privateKey: ephemeral.privateKey, publicKey: recipientPublicKey }),
+      Buffer.concat([ephemeralRaw, recipientRaw]),
+      aad,
+      32,
+    ));
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+    cipher.setAAD(aad);
+    const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(payload), "utf8")), cipher.final(), cipher.getAuthTag()]);
+    return {
+      v: 1,
+      alg: "X25519-HKDF-SHA256-A256GCM",
+      purpose: "initial",
+      provider,
+      profile,
+      epk: ephemeralRaw.toString("base64url"),
+      iv: iv.toString("base64url"),
+      ct: ct.toString("base64url"),
+    };
+  }
+
+  it("reads mcpOAuthRelay capability, starts a signed relay session, and unseals a callback claim", async () => {
+    invalidatePaperclipCloudConnectorCapabilities();
+    const keys = config();
+    const brokerOrigin = keys.config.baseUrl;
+    const expectedCallback = `${brokerOrigin}/v1/connector/oauth/mcp/callback`;
+    const expectedMetadata = `${brokerOrigin}/v1/connector/oauth/mcp/client-metadata`;
+    const seenRequests: Array<{ pathname: string; claims: Record<string, unknown> }> = [];
+
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      const parsedUrl = new URL(String(url));
+      const body = JSON.parse(String(init?.body ?? "{}")) as { request: string };
+      const claims = JSON.parse(Buffer.from(body.request.split(".")[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+      seenRequests.push({ pathname: parsedUrl.pathname, claims });
+
+      if (parsedUrl.pathname === "/v1/connector/instance-status") {
+        return Response.json({
+          active: true,
+          status: "active",
+          profiles: [],
+          mcpOAuthRelay: {
+            version: 1,
+            callbackUrl: expectedCallback,
+            clientMetadataUrl: expectedMetadata,
+          },
+        });
+      }
+      if (parsedUrl.pathname === "/v1/connector/oauth-relay/sessions") {
+        return Response.json({
+          state: "broker_relay_state_1234567890",
+          callbackUrl: expectedCallback,
+          expiresAt: "2099-01-01T00:10:00.000Z",
+        }, { status: 201 });
+      }
+      if (parsedUrl.pathname === "/v1/connector/claims") {
+        return Response.json({
+          claimId: "relay-claim-1",
+          provider: "mcp",
+          profile: "mcp.oauth_relay",
+          scopes: [],
+          sealed: sealRelayPayload(keys.sealPublicKey, {
+            v: 1,
+            kind: "mcp_oauth_callback",
+            redirectUri: expectedCallback,
+            code: "provider-auth-code",
+            iss: "https://authenticate.dreamdata.io/oauth/2.1",
+            instanceId,
+            environment: "staging",
+            subject,
+            companyId,
+            provider: "mcp",
+            profile: "mcp.oauth_relay",
+            scopes: [],
+          }),
+        });
+      }
+      return Response.json({ error: "NOT_FOUND" }, { status: 404 });
+    });
+
+    const connector = createPaperclipCloudConnector({ config: keys.config, request });
+    const relay = await connector.mcpOAuthRelay.getConfig();
+    expect(relay).toEqual({
+      version: 1,
+      callbackUrl: expectedCallback,
+      clientMetadataUrl: expectedMetadata,
+    });
+    // Repeated relay config reads within TTL reuse the cached broker status.
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toEqual(relay);
+
+    const session = await connector.mcpOAuthRelay.startSession({
+      subject,
+      companyId,
+      returnUri: "https://tenant.paperclip.example/api/tools/oauth/callback",
+      returnState: "local-state-123456",
+    });
+    expect(session).toEqual({
+      state: "broker_relay_state_1234567890",
+      callbackUrl: expectedCallback,
+      expiresAt: "2099-01-01T00:10:00.000Z",
+    });
+
+    const claimed = await connector.mcpOAuthRelay.claim({
+      subject,
+      companyId,
+      claimId: "relay-claim-1",
+      redemptionId: "local-state-123456",
+    });
+    expect(claimed).toMatchObject({
+      kind: "mcp_oauth_callback",
+      redirectUri: expectedCallback,
+      code: "provider-auth-code",
+      iss: "https://authenticate.dreamdata.io/oauth/2.1",
+    });
+
+    expect(seenRequests.map((entry) => entry.pathname)).toEqual([
+      "/v1/connector/instance-status",
+      "/v1/connector/oauth-relay/sessions",
+      "/v1/connector/claims",
+    ]);
+    expect(seenRequests[1]?.claims).toMatchObject({
+      op: "oauth-relay-session",
+      prv: "mcp",
+      prf: "mcp.oauth_relay",
+      scp: [],
+      ruri: "https://tenant.paperclip.example/api/tools/oauth/callback",
+      rst: "local-state-123456",
+    });
+    expect(seenRequests[2]?.claims).toMatchObject({
+      op: "claim",
+      prv: "mcp",
+      prf: "mcp.oauth_relay",
+      scp: [],
+      cl: "relay-claim-1",
+      rid: "local-state-123456",
+    });
+  });
+
+  it("rejects untrusted relay origins and mismatched sealed claim bindings", async () => {
+    invalidatePaperclipCloudConnectorCapabilities();
+    const keys = config();
+    let mode: "bad_origin" | "bad_session_url" | "bad_claim_redirect" = "bad_origin";
+    const request = vi.fn<typeof fetch>(async (url) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === "/v1/connector/instance-status") {
+        return Response.json({
+          active: true,
+          status: "active",
+          profiles: [],
+          mcpOAuthRelay: {
+            version: 1,
+            callbackUrl: "https://evil.example/v1/connector/oauth/mcp/callback",
+            clientMetadataUrl: "https://evil.example/v1/connector/oauth/mcp/client-metadata",
+          },
+        });
+      }
+      if (pathname === "/v1/connector/oauth-relay/sessions") {
+        return Response.json({
+          state: "broker_relay_state_1234567890",
+          callbackUrl: "https://evil.example/v1/connector/oauth/mcp/callback",
+          expiresAt: "2099-01-01T00:10:00.000Z",
+        }, { status: 201 });
+      }
+      if (pathname === "/v1/connector/claims") {
+        return Response.json({
+          claimId: "relay-claim-bad",
+          provider: "mcp",
+          profile: "mcp.oauth_relay",
+          scopes: [],
+          sealed: sealRelayPayload(keys.sealPublicKey, {
+            v: 1,
+            kind: "mcp_oauth_callback",
+            redirectUri: mode === "bad_claim_redirect"
+              ? "https://evil.example/v1/connector/oauth/mcp/callback"
+              : `${keys.config.baseUrl}/v1/connector/oauth/mcp/callback`,
+            code: "provider-auth-code",
+            instanceId,
+            environment: "staging",
+            subject: "other-user",
+            companyId,
+            provider: "mcp",
+            profile: "mcp.oauth_relay",
+            scopes: [],
+          }),
+        });
+      }
+      return Response.json({ error: "NOT_FOUND" }, { status: 404 });
+    });
+
+    const connector = createPaperclipCloudConnector({ config: keys.config, request });
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
+
+    mode = "bad_session_url";
+    await expect(connector.mcpOAuthRelay.startSession({
+      subject,
+      companyId,
+      returnUri: "https://tenant.paperclip.example/api/tools/oauth/callback",
+      returnState: "local-state-123456",
+    })).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+
+    mode = "bad_claim_redirect";
+    await expect(connector.mcpOAuthRelay.claim({
+      subject,
+      companyId,
+      claimId: "relay-claim-bad",
+      redemptionId: "local-state-123456",
+    })).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
+  it("caches transient broker failures on mcpOAuthRelay.getConfig() instead of re-querying on every sign-in", async () => {
+    invalidatePaperclipCloudConnectorCapabilities();
+    const keys = config();
+    let currentTime = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const request = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ error: "RATE_LIMITED" }), { status: 429 }));
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request,
+      now: () => currentTime,
+    });
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // After the short unconfirmed hold expires, the next read asks again.
+    currentTime += 6_000;
+    await expect(connector.mcpOAuthRelay.getConfig()).resolves.toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
   });
 });

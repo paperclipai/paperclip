@@ -8,7 +8,41 @@ import type { LiveEvent } from "@paperclipai/shared";
 import { ApiError } from "../../api/client";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { heartbeatsApi } from "../../api/heartbeats";
-import { buildTranscript, getUIAdapter, onAdapterChange, type RunLogChunk, type TranscriptEntry } from "../../adapters";
+import type { RunLogChunk, TranscriptEntry } from "../../adapters";
+
+type AdaptersModule = typeof import("../../adapters");
+let resolvedAdaptersModule: AdaptersModule | null = null;
+let adaptersModulePromise: Promise<AdaptersModule> | null = null;
+let adaptersModuleLoader: () => Promise<AdaptersModule> = () => import("../../adapters");
+
+function loadAdaptersModule(): Promise<AdaptersModule> {
+  if (resolvedAdaptersModule) return Promise.resolve(resolvedAdaptersModule);
+  if (!adaptersModulePromise) {
+    adaptersModulePromise = adaptersModuleLoader().then(
+      (mod) => {
+        resolvedAdaptersModule = mod;
+        return mod;
+      },
+      (err) => {
+        adaptersModulePromise = null;
+        throw err;
+      },
+    );
+  }
+  return adaptersModulePromise;
+}
+
+/** @internal Test helper to exercise cold adapter-chunk loading and error recovery. */
+export function setLiveRunTranscriptsAdaptersLoaderForTest(
+  loader: (() => Promise<AdaptersModule>) | null,
+): void {
+  resolvedAdaptersModule = null;
+  adaptersModulePromise = null;
+  adaptersModuleLoader = loader ?? (() => import("../../adapters"));
+}
+
+const EMPTY_TRANSCRIPT_ENTRIES: TranscriptEntry[] = [];
+const EMPTY_HYDRATED_RUN_IDS: ReadonlySet<string> = new Set();
 import { queryKeys } from "../../lib/queryKeys";
 import {
   mergeRunLogChunks,
@@ -128,6 +162,7 @@ export function useLiveRunTranscripts({
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => {
     missingTerminalLogRunIdsRef.current.clear();
+    failedRunIdsRef.current.clear();
     setRetryGeneration((value) => value + 1);
   }, []);
   const seenChunkKeysRef = useRef(new Set<string>());
@@ -179,6 +214,9 @@ export function useLiveRunTranscripts({
 
   const [truncatedRunIds, setTruncatedRunIds] = useState<ReadonlySet<string>>(new Set());
   const missingTerminalLogRunIdsRef = useRef(new Set<string>());
+  const failedRunIdsRef = useRef(new Set<string>());
+  const preInitialSubscriptionRunIdsRef = useRef(new Set<string>());
+  const hasPausedOnceRef = useRef(false);
   // PAP-462 B3: buffered runs that dropped out of the `runs` list, mapped to the
   // wall-clock deadline (ms) after which their buffer may be pruned. A run still
   // inside its grace window is retained across the empty poll; `pruneTick` fires
@@ -202,15 +240,46 @@ export function useLiveRunTranscripts({
     seenChunkKeysRef.current.clear(); trimmedSeqFloorByRunRef.current.clear();
     pendingLogRowsByRunRef.current.clear(); logOffsetByRunRef.current.clear(); logReadLimitByRunRef.current.clear();
     logIdentityRef.current.clear(); retiredLogIdentitiesRef.current.clear(); sequencesRef.current.clear();
-    gapPendingRef.current.clear(); missingTerminalLogRunIdsRef.current.clear();
+    gapPendingRef.current.clear(); missingTerminalLogRunIdsRef.current.clear(); failedRunIdsRef.current.clear();
+    preInitialSubscriptionRunIdsRef.current.clear(); hasPausedOnceRef.current = false;
     absenceDeadlineByRunRef.current.clear(); prevKnownRunIdsRef.current.clear(); transcriptCacheRef.current.clear();
   }, [companyId]);
 
   // Tick counter to force transcript recomputation when dynamic parser loads
   const [parserTick, setParserTick] = useState(0);
+  const [adaptersLoadError, setAdaptersLoadError] = useState<Error | null>(null);
+  const hasRuns = normalizedRuns.length > 0;
   useEffect(() => {
-    return onAdapterChange(() => setParserTick((t) => t + 1));
-  }, []);
+    if (!enabled || !hasRuns) return;
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    const attach = (mod: AdaptersModule) => {
+      unsubscribe = mod.onAdapterChange(() => setParserTick((t) => t + 1));
+    };
+    if (resolvedAdaptersModule) {
+      setAdaptersLoadError(null);
+      attach(resolvedAdaptersModule);
+    } else {
+      setAdaptersLoadError(null);
+      void loadAdaptersModule().then(
+        (mod) => {
+          if (cancelled) return;
+          attach(mod);
+          setParserTick((t) => t + 1);
+        },
+        (error) => {
+          if (cancelled) return;
+          setAdaptersLoadError(
+            error instanceof Error ? error : new Error("Run transcript parser could not be loaded"),
+          );
+        },
+      );
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [enabled, hasRuns, retryGeneration]);
   const { data: generalSettings } = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
@@ -329,6 +398,16 @@ export function useLiveRunTranscripts({
         missingTerminalLogRunIdsRef.current.delete(runId);
       }
     }
+    for (const runId of failedRunIdsRef.current.keys()) {
+      if (!retainedRunIds.has(runId)) {
+        failedRunIdsRef.current.delete(runId);
+      }
+    }
+    for (const runId of preInitialSubscriptionRunIdsRef.current.keys()) {
+      if (!retainedRunIds.has(runId)) {
+        preInitialSubscriptionRunIdsRef.current.delete(runId);
+      }
+    }
     for (const runId of transcriptCacheRef.current.keys()) {
       if (!retainedRunIds.has(runId)) {
         transcriptCacheRef.current.delete(runId);
@@ -410,6 +489,21 @@ export function useLiveRunTranscripts({
         }
   });
 
+  const streamHealthyRef = useRef(Boolean(enabled && visible && stream.healthy));
+  const streamLifecycleRef = useRef<{
+    wasActive: boolean;
+    wasHealthy: boolean;
+    lastHealthyEpoch: number | null;
+  }>({
+    wasActive: false,
+    wasHealthy: false,
+    lastHealthyEpoch: null,
+  });
+
+  useEffect(() => {
+    streamHealthyRef.current = Boolean(enabled && visible && stream.healthy);
+  }, [enabled, visible, stream.healthy]);
+
   useEffect(() => {
     if (!visible || !enabled) return;
     const readableRuns = normalizedRuns.filter(canReadPersistedLog);
@@ -424,6 +518,13 @@ export function useLiveRunTranscripts({
     const readRunLog = async (run: RunTranscriptSource) => {
       if (cancelled || missingTerminalLogRunIdsRef.current.has(run.id) || inFlightRunIds.has(run.id)) {
         return;
+      }
+      if (run.status === "running") {
+        if (streamHealthyRef.current) {
+          preInitialSubscriptionRunIdsRef.current.delete(run.id);
+        } else if (streamLifecycleRef.current.lastHealthyEpoch === null && !hasPausedOnceRef.current) {
+          preInitialSubscriptionRunIdsRef.current.add(run.id);
+        }
       }
       pendingRefresh.delete(run.id);
       window.clearTimeout(retryTimers.get(run.id));
@@ -510,10 +611,12 @@ export function useLiveRunTranscripts({
       } finally {
         inFlightRunIds.delete(run.id);
         if (!cancelled) {
+          if (failed) failedRunIdsRef.current.add(run.id);
+          else failedRunIdsRef.current.delete(run.id);
           if (pendingRefresh.has(run.id)) {
             missingTerminalLogRunIdsRef.current.delete(run.id);
             void readRunLog(run);
-          } else if (failed && stream.healthy) {
+          } else if (failed && streamHealthyRef.current) {
             const timer = window.setTimeout(() => { retryTimers.delete(run.id); void readRunLog(run); }, LOG_POLL_INTERVAL_MS);
             retryTimers.set(run.id, timer);
           }
@@ -534,27 +637,65 @@ export function useLiveRunTranscripts({
       });
       void readRunLog(run);
     }
-    const activeRuns = readableRuns.filter((run) => run.status === "running");
-    // The realtime websocket is the primary live source when enabled, so the
-    // recurring poll only needs to run as a slow fallback rather than doubling
-    // the live update work every couple of seconds.
-    const effectivePollMs = enableRealtimeUpdates
-      ? Math.max(logPollIntervalMs, REALTIME_FALLBACK_POLL_INTERVAL_MS)
-      : logPollIntervalMs;
-    const interval = !stream.healthy && activeRuns.length > 0 && effectivePollMs > 0
-      ? window.setInterval(() => {
-          void Promise.all(activeRuns.map((run) => readRunLog(run)));
-        }, effectivePollMs)
-      : null;
 
     return () => {
       cancelled = true;
       refreshByRunRef.current.clear();
       controller.abort();
       for (const timer of retryTimers.values()) window.clearTimeout(timer);
-      if (interval !== null) window.clearInterval(interval);
     };
-  }, [visible, enableRealtimeUpdates, logPollIntervalMs, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId, stream.healthy, stream.epoch]);
+  }, [visible, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId]);
+
+  useEffect(() => {
+    if (!visible || !enabled || stream.healthy) return;
+    const activeRuns = normalizedRuns.filter((run) => run.status === "running");
+    const effectivePollMs = enableRealtimeUpdates
+      ? Math.max(logPollIntervalMs, REALTIME_FALLBACK_POLL_INTERVAL_MS)
+      : logPollIntervalMs;
+    if (activeRuns.length === 0 || effectivePollMs <= 0) return;
+    const interval = window.setInterval(() => {
+      for (const run of activeRuns) {
+        refreshByRunRef.current.get(run.id)?.();
+      }
+    }, effectivePollMs);
+    return () => window.clearInterval(interval);
+  }, [visible, enabled, stream.healthy, enableRealtimeUpdates, logPollIntervalMs, normalizedRuns]);
+
+  useEffect(() => {
+    const prev = streamLifecycleRef.current;
+    if (!enabled || !visible) {
+      if (prev.wasActive) hasPausedOnceRef.current = true;
+      preInitialSubscriptionRunIdsRef.current.clear();
+      streamLifecycleRef.current = { wasActive: false, wasHealthy: false, lastHealthyEpoch: null };
+      return;
+    }
+    const becameHealthy = !prev.wasHealthy && stream.healthy;
+    const isFirstHealthySubscription = prev.lastHealthyEpoch === null && stream.healthy;
+    const reconnectedAfterPriorHealthyEpoch =
+      stream.healthy &&
+      stream.epoch > 0 &&
+      prev.lastHealthyEpoch !== null &&
+      stream.epoch !== prev.lastHealthyEpoch;
+    streamLifecycleRef.current = {
+      wasActive: true,
+      wasHealthy: stream.healthy,
+      lastHealthyEpoch: stream.healthy && stream.epoch > 0 ? stream.epoch : prev.lastHealthyEpoch,
+    };
+    if (!stream.healthy) return;
+
+    for (const run of normalizedRuns) {
+      if (
+        (reconnectedAfterPriorHealthyEpoch ||
+          (isFirstHealthySubscription && preInitialSubscriptionRunIdsRef.current.has(run.id))) &&
+        run.status === "running"
+      ) {
+        preInitialSubscriptionRunIdsRef.current.delete(run.id);
+        refreshByRunRef.current.get(run.id)?.(true);
+      } else if (becameHealthy && failedRunIdsRef.current.has(run.id)) {
+        refreshByRunRef.current.get(run.id)?.(true);
+      }
+    }
+  }, [visible, enabled, stream.healthy, stream.epoch, normalizedRuns]);
 
 
   const transcriptByRun = useMemo(() => {
@@ -577,8 +718,13 @@ export function useLiveRunTranscripts({
         continue;
       }
 
-      const adapter = getUIAdapter(run.adapterType);
-      const transcript = buildTranscript(chunks, adapter, {
+      if (chunks.length === 0 || !resolvedAdaptersModule) {
+        next.set(run.id, EMPTY_TRANSCRIPT_ENTRIES);
+        continue;
+      }
+
+      const adapter = resolvedAdaptersModule.getUIAdapter(run.adapterType);
+      const transcript = resolvedAdaptersModule.buildTranscript(chunks, adapter, {
         censorUsernameInLogs,
       });
       cache.set(run.id, {
@@ -598,10 +744,29 @@ export function useLiveRunTranscripts({
     return next;
   }, [chunksByRun, generalSettings?.censorUsernameInLogs, normalizedRuns, parserTick]);
 
+  const adaptersReady = Boolean(resolvedAdaptersModule);
+  const effectiveHydratedRunIds =
+    !hasRuns || adaptersReady || adaptersLoadError !== null
+      ? hydratedRunIds
+      : EMPTY_HYDRATED_RUN_IDS;
+  const effectiveErrorsByRun = useMemo(() => {
+    if (!adaptersLoadError || !hasRuns) return errorsByRun;
+    const next = new Map(errorsByRun);
+    for (const run of normalizedRuns) {
+      if (!next.has(run.id)) {
+        next.set(run.id, adaptersLoadError);
+      }
+    }
+    return next;
+  }, [adaptersLoadError, errorsByRun, hasRuns, normalizedRuns]);
+
   return {
     transcriptByRun,
-    hydratedRunIds, truncatedRunIds, errorsByRun, retry,
-    isInitialHydrating: normalizedRuns.some((run) => canReadPersistedLog(run) && !hydratedRunIds.has(run.id)),
+    hydratedRunIds: effectiveHydratedRunIds,
+    truncatedRunIds,
+    errorsByRun: effectiveErrorsByRun,
+    retry,
+    isInitialHydrating: normalizedRuns.some((run) => canReadPersistedLog(run) && !effectiveHydratedRunIds.has(run.id)),
     hasOutputForRun(runId: string) {
       return (chunksByRun.get(runId)?.length ?? 0) > 0 || runById.get(runId)?.hasStoredOutput === true;
     },

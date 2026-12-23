@@ -19,21 +19,54 @@ on:
 # packages:write).
 permissions: {}
 
-# Serialise builds per ref without killing an in-flight one: a newer push
-# supersedes only the pending slot, so the image build that is already
-# running always finishes and publishes. Canary TAG refs each get their
-# own group on purpose: their builds run in parallel so every published
-# canary gets its sha images regardless of merge cadence. The mutable
-# `:canary` channel tags are NOT written by the build matrix (which
-# would race across parallel runs) — each canary-tag run retags the
-# channel afterwards, only if it still matches the npm `canary`
-# dist-tag, so the channel moves monotonically and always mirrors npm.
+# On master pushes, allow up to 6 staggered builds in flight without cancelling
+# an active build: each master SHA gets its own workflow concurrency group, and
+# the lightweight `admit` job shares `docker-master-admit` (cancel-in-progress)
+# so waiting commits coalesce to the newest master commit while admitted builds
+# finish uninterrupted. Tags, workflow_dispatch, and non-master refs keep the
+# existing per-ref `docker-<ref>` group. Canary TAG refs each get their own
+# group so every published canary gets its sha images regardless of merge
+# cadence; mutable `:canary` channel tags are retagged afterwards only if they
+# still match the npm `canary` dist-tag.
 concurrency:
-  group: docker-${{ github.ref }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
+  admit:
+    name: Admit master image build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064'
+    concurrency:
+      group: docker-master-admit
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Wait for staggered master build slot
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DOCKER_MASTER_MAX_IN_FLIGHT: ${{ vars.DOCKER_MASTER_MAX_IN_FLIGHT || '6' }}
+          DOCKER_MASTER_STAGGER_SECONDS: ${{ vars.DOCKER_MASTER_STAGGER_SECONDS || '15' }}
+        run: node scripts/docker-master-admission.mjs
+
   macos_runner_runtime:
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') }}
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -41,7 +74,8 @@ jobs:
 
   runner_image:
     name: Resolve the Runner image of this commit
-    if: vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064'
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' }}
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -73,16 +107,33 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
-        with:
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["mirror.gcr.io"]
-
       - name: Compute the Runner inputs of this commit
         timeout-minutes: 5
         run: node scripts/runner-image-resolve.mjs inputs --dir "$RUNNER_TEMP/runner-image-resolve"
+
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create read-only GitHub App token for Runner image wait
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
 
       - name: Find the published Runner image of these inputs
         id: resolve
@@ -90,6 +141,8 @@ jobs:
         env:
           WAIT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '' }}
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || (github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '') }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: |
           set -euo pipefail
           if [ "$WAIT" = true ]; then
@@ -131,8 +184,9 @@ jobs:
 
   source_verification:
     name: Watch exact-source verification
-    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
-    runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 44
     permissions:
       contents: read
@@ -147,11 +201,35 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version-file: .nvmrc
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-checks: read
+          permission-metadata: read
       - name: Stop images when source checks fail and report runner waits
         id: watch
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs
 
   reuse_canary_image:
@@ -160,6 +238,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
       packages: write
       attestations: read
     outputs:
@@ -183,31 +262,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/reuse-canary-image.mjs
 
-  # Multi-arch by native runner, not QEMU.
-  #
-  # This was one job building linux/amd64,linux/arm64 together on an x86
-  # runner. The arm64 half is emulated there, and it did not merely run slow:
-  # it wedged, every time, in `RUN pnpm --filter @paperclipai/server build`,
-  # emitting nothing for 38-45 minutes until `timeout-minutes: 60` killed the
-  # job. Verified across three consecutive runs on 2026-09-04; the amd64 half
-  # reached `production 5/5` minutes earlier in every one.
-  #
-  # A timed-out job is reported as *cancelled*, not failed, so the run read
-  # "cancelled" and the production image simply stopped publishing without
-  # anything going red in an obvious way.
-  #
-  # It also starved the queue. A run that burns the full hour holds the
-  # top-level concurrency slot for that hour, and `cancel-in-progress: false`
-  # keeps exactly one pending slot — so with merges arriving faster than one
-  # an hour, most runs were superseded before they ever started a job. Five of
-  # ten master commits sampled that day never produced an image at all.
-  #
-  # Each platform now builds on a runner of its own architecture and pushes by
-  # digest; `merge` assembles the manifest list. Both architectures remain
-  # available to self-hosted installations and downstream image composers.
+  # Multi-arch by native runner (not QEMU, which wedged arm64 server builds).
+  # Each platform builds on its own architecture and pushes by digest;
+  # `merge-and-push` assembles the multi-platform manifest list.
   build-and-push:
-    needs: [reuse_canary_image, runner_image, macos_runner_runtime]
-    if: ${{ !cancelled() && needs.macos_runner_runtime.result == 'success' && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
+    needs: [admit, reuse_canary_image, runner_image, macos_runner_runtime]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && needs.macos_runner_runtime.result == 'success' && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
     strategy:
       # Independent legs: one architecture failing should still publish
       # nothing, but it must not also hide the other's logs behind a
@@ -240,45 +300,6 @@ jobs:
           # from every historical revision of this large repository.
           filter: blob:none
 
-      - name: Download the native macOS SSH runtime
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
-          path: docker/remote-runtimes/
-
-      # `.git` is dockerignored, so a running image cannot derive its own
-      # version and otherwise reports the source package.json placeholder in
-      # analytics and the debug panel. Compute it here from the pristine
-      # checkout (real CalVer drift from the nearest release tag) and pass it
-      # into both builds. Empty when no release tag is reachable — the server
-      # then keeps its existing fallbacks.
-      - name: Compute build version
-        id: build-version
-        run: |
-          set -euo pipefail
-          case "${GITHUB_REF}" in
-            refs/tags/nightly/v*)
-              # Lane tags carry the exact published version; stamp it verbatim
-              # instead of describing drift from the nearest stable tag.
-              version="${GITHUB_REF#refs/tags/nightly/v}"
-              ;;
-            refs/tags/beta/v*)
-              version="${GITHUB_REF#refs/tags/beta/v}"
-              ;;
-            *)
-              version="$(git describe --tags --match 'v*' --long --dirty 2>/dev/null || true)"
-              ;;
-          esac
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Stamping build version: ${version:-<none>}"
-
-      # ISO week stamp for the Dockerfile's tool layer: the layer caches
-      # across commits and re-pulls the @latest CLI tools when the week rolls
-      # over, instead of on every build.
-      - name: Compute tool cache epoch
-        id: tools-epoch
-        run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
-
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -292,61 +313,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
-
-      - name: Refresh lockfile for Docker build context
-        if: needs.runner_image.outputs.mode != 'published'
-        run: |
-          set -euo pipefail
-          pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
-
-          changed="$(git status --porcelain)"
-          if [ -z "$changed" ]; then
-            echo "Lockfile already matches package metadata."
-            exit 0
-          fi
-
-          if printf '%s\n' "$changed" | grep -Fvq ' pnpm-lock.yaml'; then
-            echo "Unexpected files changed during lockfile refresh:"
-            echo "$changed"
-            exit 1
-          fi
-
-          echo "Using refreshed pnpm-lock.yaml in the Docker build context."
-
-      - name: Free runner disk
-        if: ${{ !(vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master') }}
-        run: |
-          set -euo pipefail
-          echo "Disk before cleanup:"
-          df -h
-          avail_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
-          if [ "${avail_kb:-0}" -ge 52428800 ]; then
-            echo "Root filesystem already has >= 50 GiB free; skipping cleanup."
-            exit 0
-          fi
-
-          pids=()
-          (pnpm store prune || true) & pids+=("$!")
-          (sudo apt-get clean || true) & pids+=("$!")
-          (docker system prune -af || true) & pids+=("$!")
-          for dir in \
-            /usr/share/dotnet \
-            /usr/share/swift \
-            /usr/local/lib/android \
-            /usr/local/share/boost \
-            /usr/local/share/powershell \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /opt/hostedtoolcache/PyPy \
-            /opt/hostedtoolcache/Ruby; do
-            (sudo rm -rf "$dir" || true) & pids+=("$!")
-          done
-          for pid in "${pids[@]}"; do
-            wait "$pid" || true
-          done
-
-          echo "Disk after cleanup:"
-          df -h
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
@@ -371,10 +337,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           ARCH: ${{ matrix.arch }}
-          # When master runs on the fast AWS release fleet, promote an already-
-          # completed merge-queue build immediately instead of stalling 3 minutes
-          # behind a slower GitHub-hosted merge-queue runner.
-          MERGE_GROUP_FIND_WAIT_MS: ${{ vars.CORE_RELEASE_AWS_ENABLED == 'true' && '0' || '180000' }}
+          # Promote an already-completed merge-queue build immediately (0s wait),
+          # or wait up to 90s on AWS runners (180s on hosted) for a nearly-done
+          # build before falling back to a full source build.
+          MERGE_GROUP_FIND_WAIT_MS: ${{ vars.CORE_RELEASE_AWS_ENABLED == 'true' && '90000' || '180000' }}
         # Master's copy from before this push selects the run; see the promote
         # step below.
         run: |
@@ -429,13 +395,148 @@ jobs:
           echo "Promoted the merge-queue image $IMAGE_NAME@$digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Download the native macOS SSH runtime
+        if: steps.promote.outputs.digest == ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
+          path: docker/remote-runtimes/
+          run-id: ${{ needs.macos_runner_runtime.outputs.run_id || github.run_id }}
+          github-token: ${{ needs.macos_runner_runtime.outputs.run_id != '' && github.token || '' }}
+
+      # `.git` is dockerignored, so a running image cannot derive its own
+      # version and otherwise reports the source package.json placeholder in
+      # analytics and the debug panel. Compute it here from the pristine
+      # checkout (real CalVer drift from the nearest release tag) and pass it
+      # into both builds. Empty when no release tag is reachable — the server
+      # then keeps its existing fallbacks.
+      - name: Compute build version
+        id: build-version
+        if: steps.promote.outputs.digest == ''
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF}" in
+            refs/tags/nightly/v*)
+              # Lane tags carry the exact published version; stamp it verbatim
+              # instead of describing drift from the nearest stable tag.
+              version="${GITHUB_REF#refs/tags/nightly/v}"
+              ;;
+            refs/tags/beta/v*)
+              version="${GITHUB_REF#refs/tags/beta/v}"
+              ;;
+            *)
+              version="$(git describe --tags --match 'v*' --long --dirty 2>/dev/null || true)"
+              ;;
+          esac
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Stamping build version: ${version:-<none>}"
+
+      # ISO week stamp for the Dockerfile's tool layer: the layer caches
+      # across commits and re-pulls the @latest CLI tools when the week rolls
+      # over, instead of on every build.
+      - name: Compute tool cache epoch
+        id: tools-epoch
+        if: steps.promote.outputs.digest == ''
+        run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Refresh lockfile for Docker build context
+        if: needs.runner_image.outputs.mode != 'published'
+        run: |
+          set -euo pipefail
+          pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+
+          changed="$(git status --porcelain)"
+          if [ -z "$changed" ]; then
+            echo "Lockfile already matches package metadata."
+            exit 0
+          fi
+
+          if printf '%s\n' "$changed" | grep -Fvq ' pnpm-lock.yaml'; then
+            echo "Unexpected files changed during lockfile refresh:"
+            echo "$changed"
+            exit 1
+          fi
+
+          echo "Using refreshed pnpm-lock.yaml in the Docker build context."
+
+      - name: Free runner disk
+        if: ${{ steps.promote.outputs.digest == '' && !(vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master') }}
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h
+          avail_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
+          if [ "${avail_kb:-0}" -ge 52428800 ]; then
+            echo "Root filesystem already has >= 50 GiB free; skipping cleanup."
+            exit 0
+          fi
+
+          pids=()
+          (pnpm store prune || true) & pids+=("$!")
+          (sudo apt-get clean || true) & pids+=("$!")
+          (docker system prune -af || true) & pids+=("$!")
+          for dir in \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby; do
+            (sudo rm -rf "$dir" || true) & pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do
+            wait "$pid" || true
+          done
+
+          echo "Disk after cleanup:"
+          df -h
+
       - name: Set up Docker Buildx
         if: steps.promote.outputs.digest == ''
         uses: docker/setup-buildx-action@v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
+
+      - name: Cache the cross-arch Linux SSH runtime
+        id: cross-linux-cache
+        if: steps.promote.outputs.digest == '' && needs.runner_image.outputs.mode == 'published'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            docker/remote-runtimes/linux-*.json
+            docker/remote-runtimes/linux-*.tar.gz
+          key: cross-linux-ssh-v1-${{ matrix.arch }}-${{ needs.runner_image.outputs.inputs_digest }}-${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+
+      - name: Package the cross-arch Linux SSH runtime
+        if: steps.promote.outputs.digest == '' && needs.runner_image.outputs.mode == 'published' && steps.cross-linux-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER_BUILD_CONTEXTS: ${{ needs.runner_image.outputs.build_contexts }}
+          RUNNER_INPUTS_DIGEST: ${{ needs.runner_image.outputs.inputs_digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+        run: node scripts/macos-runner-runtime.mjs package-cross-linux "$ARCH" "$RUNNER_BUILD_CONTEXTS" "$RUNNER_INPUTS_DIGEST" "$RUNTIME_INPUTS_DIGEST" docker/remote-runtimes
+
+      - name: Verify cached cross-arch Linux SSH runtime
+        if: steps.promote.outputs.digest == '' && needs.runner_image.outputs.mode == 'published' && steps.cross-linux-cache.outputs.cache-hit == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) target="linux-arm64" ;;
+            arm64) target="linux-x64" ;;
+            *) echo "Unsupported matrix arch: $ARCH" >&2; exit 1 ;;
+          esac
+          test -s "docker/remote-runtimes/${target}.json"
+          test -s "docker/remote-runtimes/${target}.tar.gz"
 
       # Deployment tooling reads these labels from the registry to verify an
       # image's schema expectations against a migrator before deploying it,
@@ -484,17 +585,19 @@ jobs:
           TOOLS_EPOCH: ${{ steps.tools-epoch.outputs.epoch }}
         run: node scripts/docker-cache-export-policy.mjs
 
-      # Pre-warm the local Docker daemon with the most recent published master
-      # image's layers while Buildx builds and pushes, so the post-push PID 1
-      # orphan-reaping probe (`docker run --pull always`) only downloads and
-      # extracts the small changed top layers (~30s instead of ~3m).
+      # Pre-warm the local Docker daemon with the tiny `base` stage (~75 MB,
+      # containing node + tini + gosu) while Buildx builds and pushes, so the
+      # post-push PID 1 orphan-reaping probe runs immediately without pulling
+      # 4.12 GB of production image layers back from GHCR.
       - name: Pre-warm base layers for PID 1 probe
         if: steps.promote.outputs.digest == '' && vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
-        timeout-minutes: 1
+        timeout-minutes: 2
         continue-on-error: true
         env:
           IMAGE_NAME: ghcr.io/${{ github.repository }}
+          CACHE_REF: ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
+          PROBE_IMAGE: paperclip-pid1-probe:${{ matrix.arch }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
           LOG_FILE: ${{ runner.temp }}/pid1-prewarm.log
         run: bash scripts/docker-pid1-prewarm.sh start
@@ -554,24 +657,39 @@ jobs:
       # container fails.
       #
       # Probed here, on this leg's own architecture, against the exact digest
-      # just pushed. On master this runs while the exact-source gate is still
-      # pending, so the image pull (~95 s for amd64) is off the publication
-      # path, and arm64 is exercised too (the publisher runner is x86_64 only).
-      # Only a probed digest is exported, and merge-and-push signs an index
-      # only when its every Linux image is one of these probed digests.
+      # just pushed without re-downloading 4.12 GB of image layers:
+      # 1. Inspect the pushed remote OCI config in GHCR for this platform and
+      #    assert its Entrypoint begins with `["/usr/bin/tini", "-s", "--",
+      #    "docker-entrypoint.sh"]`.
+      # 2. Exercise live orphan adoption and reaping (`scripts/assert-orphan-reaping.sh`)
+      #    under that exact `tini -s -- docker-entrypoint.sh` exec chain inside
+      #    the local `--target base` image (`node` + `tini` + `gosu`).
+      # Only a verified digest is exported, and merge-and-push signs an index
+      # only when its every Linux image is one of these verified digests.
       - name: Verify PID 1 reaps orphaned processes
         env:
           # Through the environment, not interpolated into the script body.
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
           IMAGE_NAME: ghcr.io/${{ github.repository }}
           PLATFORM: ${{ matrix.platform }}
+          PROBE_IMAGE: paperclip-pid1-probe:${{ matrix.arch }}
+          CACHE_REF: ${{ steps.promote.outputs.digest == '' && format('ghcr.io/{0}:buildcache-{1}', github.repository, matrix.arch) || '' }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
         run: |
           set -euo pipefail
           test -n "$IMAGE_DIGEST"
           bash scripts/docker-pid1-prewarm.sh stop 15
-          echo "Verifying orphan reaping in $IMAGE_NAME@$IMAGE_DIGEST ($PLATFORM)"
-          docker run --rm -i --pull always --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh
+          bash scripts/docker-pid1-prewarm.sh verify-entrypoint
+          probe_image="${PROBE_IMAGE:-paperclip-pid1-probe:${PLATFORM//\//-}}"
+          bash scripts/docker-pid1-prewarm.sh ensure "$probe_image"
+          entrypoint_bin="$(mktemp "${RUNNER_TEMP:-/tmp}/docker-entrypoint.XXXXXX")"
+          trap 'rm -f "$entrypoint_bin"' EXIT
+          install -m 0755 scripts/docker-entrypoint.sh "$entrypoint_bin"
+          echo "Verifying live PID 1 orphan reaping in $probe_image ($PLATFORM)"
+          docker run --rm -i --pull never --platform "$PLATFORM" \
+            -v "$entrypoint_bin:/usr/local/bin/docker-entrypoint.sh:ro" \
+            --entrypoint /usr/bin/tini \
+            "$probe_image" -s -- docker-entrypoint.sh sh -s < scripts/assert-orphan-reaping.sh
 
       # The digest is the only thing `merge` needs from this job. Carried as an
       # empty file named for it, which is the upstream pattern — the name is
@@ -618,18 +736,44 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version-file: .nvmrc
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-checks: read
+          permission-metadata: read
       - name: Require source proof and migrator admission before publication
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs --require-proof
 
-  # Names the per-architecture digests as one manifest list under the real
-  # tags. Nothing is publicly tagged until this runs, so a half-published
-  # multi-arch image is not a state anything can pull.
+  # Names the per-architecture digests as one manifest list. On canonical
+  # master pushes, this publishes and attests the immutable `:sha-<full-sha>`
+  # index immediately after `build-and-push` so downstream composers can build
+  # in parallel with `source_verification`, while mutable / short-SHA tags stay
+  # gated in `promote_master_channel`.
   merge-and-push:
-    if: ${{ !cancelled() && needs.build-and-push.result == 'success' && (needs.source_verification.result == 'success' || needs.source_verification.result == 'skipped') && (needs.publication_verification.result == 'success' || (needs.publication_verification.result == 'skipped' && (github.repository != 'paperclipai/paperclip' || github.repository_id != '1170821064' || github.ref != 'refs/heads/master' || needs.source_verification.outputs.verified == 'true'))) }}
-    needs: [build-and-push, source_verification, publication_verification]
+    if: ${{ !cancelled() && needs.build-and-push.result == 'success' }}
+    needs: [build-and-push]
     runs-on: ${{ github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (vars.CORE_PUBLICATION_RUNNER || 'cloud-release-32') || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
@@ -638,34 +782,28 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      digest: ${{ steps.standard.outputs.digest }}
+      deferred_tags: ${{ steps.push_manifest.outputs.deferred_tags }}
     steps:
-      # Checked out for `packages/db` (schema labels) and the source-proof and
-      # standard-image contract scripts.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
       - name: Download digests
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           path: /tmp/digests
           pattern: digests-production-*
           merge-multiple: true
-
       - name: Login to GitHub Container Registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
-
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version-file: .nvmrc
-
       - name: Compute schema migration labels
         id: schema
         run: |
@@ -674,48 +812,36 @@ jobs:
           count=$(ls packages/db/src/migrations/*.sql | wc -l | tr -d ' ')
           echo "last=${last}" >> "$GITHUB_OUTPUT"
           echo "count=${count}" >> "$GITHUB_OUTPUT"
-
-      # Same lane mapping as the build job; this is where it is actually
-      # applied, since the legs push untagged. `:canary` is deliberately
-      # absent, exactly as in the build job's mapping: the channel tag is
-      # moved only by the dist-tag-checked promote_canary_channel job below,
-      # so parallel canary-tag builds can never race the channel backwards.
       - name: Docker meta
         id: meta
         env:
           LAST_MIGRATION: ${{ steps.schema.outputs.last }}
           MIGRATION_COUNT: ${{ steps.schema.outputs.count }}
         run: node scripts/docker-image-metadata.mjs
-
-      # Revalidate the latest attempt after runner assignment without waiting
-      # here. A concurrent source retry must invalidate the earlier proof.
-      - name: Revalidate exact-source proof before publication
-        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
-        run: node scripts/watch-release-source.mjs --check-proof
-
       - name: Create manifest list and push
+        id: push_manifest
         working-directory: /tmp/digests
         env:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+          CANONICAL_MASTER: ${{ github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' }}
+          IMAGE: ghcr.io/${{ github.repository }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf 'ghcr.io/${{ github.repository }}@sha256:%s ' *)
-
-      # The orphan-reaping probe ran in each build leg against the digest that
-      # leg pushed; /tmp/digests holds only probed digests. Pulling the image
-      # again here cost ~95 s after the source gate, on the publication path.
-
-      # This generic contract is useful to any downstream image composer. Only
-      # canonical master pushes own the full-SHA tag and its signed provenance.
-      # Capture exact registry bytes and sign that digest, so later tag movement
-      # cannot change what was verified. Registry content is addressed by
-      # digest: the resolve step fails unless every Linux image in the index is
-      # one the build legs probed.
+          full_sha_tag="${IMAGE,,}:sha-${GITHUB_SHA}"
+          if [ "$CANONICAL_MASTER" = true ]; then
+            publish_tags="$(jq -cr --arg full "$full_sha_tag" '[.tags[] | select(. == $full)]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+            deferred_tags="$(jq -cr --arg full "$full_sha_tag" '[.tags[] | select(. != $full)]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          else
+            publish_tags="$(jq -cr '.tags' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+            deferred_tags="[]"
+          fi
+          echo "deferred_tags=${deferred_tags}" >> "$GITHUB_OUTPUT"
+          if [ "$publish_tags" != "[]" ]; then
+            mapfile -t tag_args < <(jq -r '.[] | ("-t", .)' <<< "$publish_tags")
+            sources=()
+            for d in *; do sources+=("${IMAGE,,}@sha256:${d}"); done
+            docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+          fi
       - name: Resolve standard image digest
         id: standard
         if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -728,22 +854,101 @@ jobs:
           subject-digest: ${{ steps.standard.outputs.digest }}
           push-to-registry: true
 
-  # Moves the mutable `:canary` channel tag. Kept OUT
-  # of the build jobs and serialized in its own lane, and — the load-
-  # bearing property — CONVERGENT rather than self-interested: a
-  # promotion does not promote "its own" canary, it retags the channel
-  # to whatever the npm `canary` dist-tag names at execution time,
-  # provided that version's sha images are published. GitHub's shared
-  # concurrency lane keeps one running and one pending promotion and
-  # REPLACES the pending slot with the latest enqueued — an older build
-  # finishing late can therefore evict the newest canary's pending
-  # promotion. With convergent promotion that eviction is harmless:
-  # whichever promotion survives resolves the current dist-tag fresh
-  # and lands the channel there (the current canary's images always
-  # exist by the time any later promotion runs, because per-tag build
-  # groups mean canary builds are never superseded and each run's
-  # promotion is gated on its own completed pushes). Every interleaving
-  # converges the Docker channel onto the npm channel.
+  promote_master_channel:
+    name: Promote verified master tags
+    if: ${{ !cancelled() && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && needs.merge-and-push.result == 'success' && needs.source_verification.result == 'success' && (needs.publication_verification.result == 'success' || (needs.publication_verification.result == 'skipped' && needs.source_verification.outputs.verified == 'true')) }}
+    needs: [merge-and-push, source_verification, publication_verification]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: |
+            scripts
+            .github
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
+      - name: Revalidate exact-source proof before publication
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
+        run: node scripts/watch-release-source.mjs --check-proof
+      - name: Download digests
+        if: needs.merge-and-push.outputs.digest == ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          path: /tmp/digests
+          pattern: digests-production-*
+          merge-multiple: true
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote verified master tags
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          STANDARD_DIGEST: ${{ needs.merge-and-push.outputs.digest }}
+          DEFERRED_TAGS: ${{ needs.merge-and-push.outputs.deferred_tags }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEFERRED_TAGS" ] || [ "$DEFERRED_TAGS" = "[]" ]; then
+            echo "No deferred master tags to publish."
+            exit 0
+          fi
+          prefix="${IMAGE,,}:"
+          jq -e --arg prefix "$prefix" 'type == "array" and length > 0 and all(.[]; type == "string" and startswith($prefix))' <<< "$DEFERRED_TAGS" >/dev/null
+          mapfile -t tag_args < <(jq -r '.[] | ("-t", .)' <<< "$DEFERRED_TAGS")
+          if [ -n "$STANDARD_DIGEST" ]; then
+            [[ "$STANDARD_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+            docker buildx imagetools create "${tag_args[@]}" "${IMAGE,,}@${STANDARD_DIGEST}"
+          else
+            sources=()
+            for d in /tmp/digests/*; do
+              base="$(basename "$d")"
+              [[ "$base" =~ ^[a-f0-9]{64}$ ]]
+              sources+=("${IMAGE,,}@sha256:${base}")
+            done
+            test "${#sources[@]}" -gt 0
+            docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+          fi
+
+  # Serialized convergent promotion for `:canary`: resolves the current npm
+  # `canary` dist-tag at execution time and retags `:canary` to its `:sha-<short>`
+  # image once published, so out-of-order completions never move `:canary` backwards.
   promote_canary_channel:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/canary/v') && (needs.merge-and-push.result == 'success' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'true')) }}
     needs: [reuse_canary_image, merge-and-push]
