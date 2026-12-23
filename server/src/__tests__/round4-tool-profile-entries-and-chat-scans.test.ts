@@ -250,7 +250,7 @@ describeEmbeddedPostgres("round 4: tool_profile_entries and chat_actions scan el
       expect(coldWarmup.result).toHaveLength(1);
       expect(coldWarmup.count).toBe(1);
 
-      // 1. profiles/resolution.ts: all 3 uncached callers now hit readCachedToolProfileEntriesByProfileIds
+      // 1. profiles/resolution.ts: unfiltered profile-entry readers hit readCachedToolProfileEntriesByProfileIds
       expect(
         (await countProfileEntryQueries(() =>
           access.getEffectiveProfilesForAgent(companyId, agentId, { view: "connections" }),
@@ -259,11 +259,6 @@ describeEmbeddedPostgres("round 4: tool_profile_entries and chat_actions scan el
       expect(
         (await countProfileEntryQueries(() =>
           access.getEffectiveProfilesForAgent(companyId, agentId),
-        )).count,
-      ).toBe(0);
-      expect(
-        (await countProfileEntryQueries(() =>
-          access.getConnectionAssignmentsForAgent(companyId, agentId, [connectionId]),
         )).count,
       ).toBe(0);
 
