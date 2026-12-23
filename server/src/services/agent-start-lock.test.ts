@@ -5,6 +5,7 @@ import { createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import {
   AGENT_DISPATCH_PASS_DEADLINE_MS,
+  agentDispatchLockKey,
   dispatchForAgent,
   getRegisteredAgentDispatchAffinity,
   getRegisteredAgentDispatchDb,
@@ -355,11 +356,48 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
   it("does not deadlock a single-connection main pool while holding the DB dispatch lock", async () => {
     const agentId = randomUUID();
     const result = await tryAcquireAgentDispatchDbLock(tightPoolDb, agentId, async () => {
-      // Runs on the main 1-connection pool while the advisory lock transaction is held on a dedicated connection.
+      // Runs on the main 1-connection pool while the advisory lock is held on a dedicated session connection.
       const rows = await tightPoolDb.execute<{ ok: number }>(sql`select 1 as ok`);
       return Number((rows as unknown as Array<{ ok: number }>)[0]?.ok);
     });
     expect(result).toEqual({ acquired: true, value: 1 });
+  });
+
+  it("holds the DB dispatch lock outside any transaction (state = idle, no backend_xid/xmin) on direct connections", async () => {
+    const agentId = randomUUID();
+    const lockKey = agentDispatchLockKey(agentId);
+    const entered = gate();
+    const release = gate();
+
+    const pass = tryAcquireAgentDispatchDbLock(workerADb, agentId, async () => {
+      entered.open();
+      await release.opened;
+      return "done";
+    });
+    await entered.opened;
+
+    try {
+      const holders = (await workerBDb.execute(sql`
+        select a.state, a.backend_xid::text as backend_xid, a.backend_xmin::text as backend_xmin
+        from pg_locks l
+        join pg_stat_activity a on a.pid = l.pid
+        where l.locktype = 'advisory'
+          and l.granted
+          and l.database = (select oid from pg_database where datname = current_database())
+          and ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended(${lockKey}, 0)
+      `)) as unknown as Array<{ state: string | null; backend_xid: string | null; backend_xmin: string | null }>;
+      expect(holders).toHaveLength(1);
+      expect(holders[0]!.state).toBe("idle");
+      expect(holders[0]!.backend_xid).toBeNull();
+      expect(holders[0]!.backend_xmin).toBeNull();
+
+      const contended = await tryAcquireAgentDispatchDbLock(workerBDb, agentId, async () => "unexpected");
+      expect(contended).toEqual({ acquired: false, reason: "contended" });
+    } finally {
+      release.open();
+    }
+
+    expect(await pass).toEqual({ acquired: true, value: "done" });
   });
 
   it("releases the DB advisory lock cleanly on callback error and on AbortSignal abort", async () => {

@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sql } from "drizzle-orm";
-import { dedicatedDbConnectionStats, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { dedicatedDbConnectionStats, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
+import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 
 export const AGENT_DISPATCH_PASS_DEADLINE_MS = 60_000;
 export const AGENT_DISPATCH_LOCK_NAMESPACE = "agent_dispatch";
@@ -146,13 +147,15 @@ async function delayWithAbort(ms: number, signal: AbortSignal): Promise<boolean>
 }
 
 /**
- * Runs `fn` while holding a non-blocking, transaction-scoped PostgreSQL advisory
- * lock (`pg_try_advisory_xact_lock(hashtextextended('agent_dispatch:' || agentId, 0))`).
+ * Runs `fn` while holding a non-blocking PostgreSQL advisory lock
+ * (`hashtextextended('agent_dispatch:' || agentId, 0)`).
  *
- * Uses a dedicated connection when `db` was created by `createDb` so holding the
- * advisory-lock transaction never starves the main pool that `fn` queries.
- * When `signal` aborts, the transaction rolls back (and closes the dedicated
- * connection) so the advisory lock is released immediately even if `fn` hung.
+ * Uses `withSingleAdvisoryLock` when `db` was created by `createDb`, holding a
+ * session-level `pg_try_advisory_lock` outside any transaction on direct
+ * connections (zero `idle in transaction`) and falling back to
+ * `pg_try_advisory_xact_lock` on transaction-pooled connections.
+ * When `signal` aborts, the lock is unlocked and the dedicated connection is
+ * closed immediately even if `fn` hung.
  */
 export async function tryAcquireAgentDispatchDbLock<T>(
   db: Db,
@@ -182,7 +185,19 @@ export async function tryAcquireAgentDispatchDbLock<T>(
   };
   try {
     if (dedicatedDbConnectionStats(db) !== null) {
-      return await withDedicatedDbConnection(db, runInTransaction);
+      return await withSingleAdvisoryLock<AgentDispatchDbLockResult<T>>(
+        db,
+        lockKey,
+        {
+          tryOnly: true,
+          onBusy: () => ({ acquired: false, reason: "contended" }),
+        },
+        async ({ lock }) => {
+          if (signal?.aborted) throw new AgentDispatchLockAbortSentinel();
+          const value = await raceWithAbort(fn(lock), signal);
+          return { acquired: true as const, value };
+        },
+      );
     }
     return await runInTransaction(db);
   } catch (err) {

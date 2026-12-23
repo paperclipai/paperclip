@@ -1,4 +1,10 @@
-import { recordDatabaseStatement, withDedicatedDbConnection, type Db, type DedicatedDbConnectionOptions } from "@paperclipai/db";
+import {
+  hasDirectDedicatedConnection,
+  recordDatabaseStatement,
+  withDedicatedDbConnection,
+  type Db,
+  type DedicatedDbConnectionOptions,
+} from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
@@ -20,6 +26,17 @@ export function isTransactionPooledDb(db: Pick<Db, "$client"> | HostOptionsShape
   const rawHost = (db as HostOptionsShape).$client?.options?.host;
   const hosts = Array.isArray(rawHost) ? rawHost : typeof rawHost === "string" ? [rawHost] : [];
   return hosts.some((host) => typeof host === "string" && TRANSACTION_POOLER_HOST.test(host));
+}
+
+/**
+ * Returns true when dedicated advisory-lock connections for `db` route through
+ * a transaction-multiplexing pooler. When `createDb` was configured with a
+ * validated non-pooled `directConnectionUrl`, dedicated lock connections bypass
+ * the pooler even if the primary pool uses a `-pooler.` endpoint.
+ */
+export function isDedicatedLockConnectionPooled(db: Pick<Db, "$client"> | HostOptionsShape): boolean {
+  if (hasDirectDedicatedConnection(db as Db)) return false;
+  return isTransactionPooledDb(db);
 }
 
 export interface SessionAdvisoryLockTracker {
@@ -321,7 +338,7 @@ export async function withSingleAdvisoryLock<T>(
   },
   action: (context: { lock: Db; assertHeld: () => Promise<boolean> }) => Promise<T>,
 ): Promise<T> {
-  if (isTransactionPooledDb(db)) {
+  if (isDedicatedLockConnectionPooled(db)) {
     return withDedicatedDbConnection(
       db,
       (dedicated) =>

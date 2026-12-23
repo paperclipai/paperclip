@@ -11,6 +11,7 @@ import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  accountingDb,
   agents,
   approvals,
   toolActionRequests,
@@ -1893,6 +1894,57 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         .where(eq(connectionGrants.id, f.grant.id));
       expect(grant.status).toBe("revoked");
       expect(grant.credentialSecretRefs).toEqual([]);
+    });
+    it("does not query the main db pool while holding an open accountingDb transaction during browser_continue", async () => {
+      const f = await fixture();
+      const start = await f.service.execute(
+        f.binding,
+        f.grant,
+        randomUUID(),
+        "browser_start",
+        { task: "Initial task" },
+      );
+      f.ready();
+      f.complete();
+      await f.tick();
+
+      const acct = accountingDb(db);
+      const origTransaction = acct.transaction.bind(acct);
+      let openAccountingTxCount = 0;
+      let accountingTxEntered = 0;
+      let crossPoolSelectCalls = 0;
+      acct.transaction = (async (...args: Parameters<typeof acct.transaction>) => {
+        accountingTxEntered += 1;
+        openAccountingTxCount += 1;
+        try {
+          return await origTransaction(...args);
+        } finally {
+          openAccountingTxCount -= 1;
+        }
+      }) as typeof acct.transaction;
+
+      const selectSpy = vi.spyOn(db, "select").mockImplementation((...args: Parameters<typeof db.select>) => {
+        if (openAccountingTxCount > 0) {
+          crossPoolSelectCalls += 1;
+        }
+        return (Object.getPrototypeOf(db).select as typeof db.select).apply(db, args);
+      });
+
+      try {
+        const continued = await f.service.execute(
+          f.binding,
+          f.grant,
+          randomUUID(),
+          "browser_continue",
+          { sessionId: start.sessionId, task: "Follow-up task" },
+        );
+        expect(continued).toMatchObject({ sessionId: start.sessionId });
+        expect(accountingTxEntered).toBeGreaterThan(0);
+        expect(crossPoolSelectCalls).toBe(0);
+      } finally {
+        selectSpy.mockRestore();
+        acct.transaction = origTransaction;
+      }
     });
   },
 );
