@@ -851,7 +851,7 @@ export function IssuesList({
       }, { viewState: next, columns: visibleIssueColumns });
       return next;
     });
-  }, [scopedKey, selectedCompanyId, viewStateKey, visibleIssueColumns, onRoutineTasksOnlyChange, onSortChange, onUpdatedFilterChange, sort, viewState.sortField, viewState.sortDir, viewState.updatedWithin, viewState.updatedFrom, viewState.updatedTo]);
+  }, [scopedKey, selectedCompanyId, viewStateKey, visibleIssueColumns, onParticipantAgentIdChange, onRoutineTasksOnlyChange, onSortChange, onUpdatedFilterChange, sort, viewState.sortField, viewState.sortDir, viewState.updatedWithin, viewState.updatedFrom, viewState.updatedTo]);
 
   useEffect(() => {
     if (!experimentalSettingsLoaded || externalObjectsEnabled || viewState.externalObjectStatuses.length === 0) return;

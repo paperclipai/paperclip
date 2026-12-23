@@ -945,6 +945,7 @@ function StreamlinedIssuesList({
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
     visibleIssueColumns,
+    onParticipantAgentIdChange,
     onRoutineTasksOnlyChange,
     onSortChange,
     onUpdatedFilterChange,
