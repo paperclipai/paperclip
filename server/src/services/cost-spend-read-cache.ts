@@ -1,6 +1,6 @@
 import { types as utilTypes } from "node:util";
 import { and, eq, gte, inArray, lt, lte, sql } from "drizzle-orm";
-import { budgetPolicies, costEvents, type Db } from "@paperclipai/db";
+import { accountingDb, budgetPolicies, costEvents, type Db } from "@paperclipai/db";
 import {
   cacheInvalidationBus,
   installDrizzleTableSettlementHooks,
@@ -227,6 +227,32 @@ function invalidateCostEventsState(cache: CostSpendReadCacheState, companyId?: s
   }
 }
 
+function installCostEventsSettlementHooksForHandle(
+  targetDb: object,
+  localCache?: CostSpendReadCacheState,
+): void {
+  installDrizzleTableSettlementHooks(targetDb, {
+    watchedTables: COST_EVENTS_WATCHED_TABLES,
+    hookedDbs: hookedCostEventsDbs,
+    // Passing shouldIgnoreMutation ensures transactional inserts also hook `.values(...)`
+    // and extract uniform `companyId` for targeted per-company invalidation.
+    shouldIgnoreMutation: () => false,
+    onSettled: (hint) => {
+      if (localCache) {
+        invalidateCostEventsState(localCache, hint.companyId);
+      }
+      // Bump the process-wide epoch so writes on a sibling handle (e.g. `accountingDb(db)`)
+      // immediately invalidate cached reads on the main `db` handle at 0ms.
+      bumpPeerEpoch(hint.companyId);
+      publishCacheInvalidation({
+        scope: "cost_events",
+        ...(hint.companyId ? { companyId: hint.companyId } : {}),
+        ...(hint.reason ? { reason: hint.reason } : {}),
+      });
+    },
+  });
+}
+
 function getCostSpendReadCache(db: unknown): CostSpendReadCacheState | null {
   if (!isCacheableCostSpendDbHandle(db)) return null;
   const dbObj = db as object;
@@ -243,23 +269,15 @@ function getCostSpendReadCache(db: unknown): CostSpendReadCacheState | null {
       agentMonthlySpendInFlight: new Map(),
     };
     costSpendReadCaches.set(dbObj, cache);
-    const cacheRef = cache;
-
-    installDrizzleTableSettlementHooks(dbObj, {
-      watchedTables: COST_EVENTS_WATCHED_TABLES,
-      hookedDbs: hookedCostEventsDbs,
-      // Passing shouldIgnoreMutation ensures transactional inserts also hook `.values(...)`
-      // and extract uniform `companyId` for targeted per-company invalidation.
-      shouldIgnoreMutation: () => false,
-      onSettled: (hint) => {
-        invalidateCostEventsState(cacheRef, hint.companyId);
-        publishCacheInvalidation({
-          scope: "cost_events",
-          ...(hint.companyId ? { companyId: hint.companyId } : {}),
-          ...(hint.reason ? { reason: hint.reason } : {}),
-        });
-      },
-    });
+    installCostEventsSettlementHooksForHandle(dbObj, cache);
+  }
+  try {
+    const acctDb = accountingDb(db as Db);
+    if (acctDb && acctDb !== db && isCacheableCostSpendDbHandle(acctDb)) {
+      installCostEventsSettlementHooksForHandle(acctDb as object);
+    }
+  } catch {
+    // Non-standard Db handles in unit tests may not have an accounting pool.
   }
   return cache;
 }

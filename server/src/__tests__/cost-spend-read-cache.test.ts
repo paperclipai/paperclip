@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
+  budgetEvaluationWork,
   companies,
   costEvents,
   createDb,
@@ -21,33 +23,42 @@ import {
   readCachedCompanyMonthlySpend,
   readCachedMonthlySpendByAgentIds,
 } from "../services/cost-spend-read-cache.js";
+import { costService } from "../services/costs.js";
 import { dashboardService, getUtcMonthStart } from "../services/dashboard.js";
+import {
+  meterDatabaseStatements,
+  type MeteredStatement,
+} from "./helpers/database-statement-meter.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, type CapturedQuery } from "./helpers/query-plan.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
 
-function countCostEventsQueries(queries: readonly CapturedQuery[]): number {
-  return queries.filter((q) => /\bcost_events\b/i.test(q.query)).length;
+function countCostEventsStatements(statements: readonly MeteredStatement[]): number {
+  return statements.filter((entry) => /\bcost_events\b/i.test(entry.sql)).length;
 }
 
 describeDatabase("cost_events spend read cache", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let meter: ReturnType<typeof meterDatabaseStatements>;
 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-cost-spend-cache-");
     db = createDb(database.connectionString);
+    meter = meterDatabaseStatements(db, database.connectionString);
   }, 30_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
     cacheInvalidationBus.resetForTests();
     invalidateCostSpendReadCache();
+    await db.delete(activityLog);
+    await db.delete(budgetEvaluationWork);
     await db.delete(costEvents);
     await db.delete(projects);
     await db.delete(agents);
@@ -55,9 +66,34 @@ describeDatabase("cost_events spend read cache", () => {
   });
 
   afterAll(async () => {
+    meter?.uninstall();
     await db?.$client.end({ timeout: 0 });
     await database?.cleanup();
   });
+
+  async function measureWave<T>(fn: () => Promise<T>): Promise<{
+    result: T;
+    statements: number;
+    waits: number;
+    log: MeteredStatement[];
+  }> {
+    const before = meter.read();
+    meter.startLog();
+    try {
+      const result = await fn();
+      const log = meter.stopLog();
+      const after = meter.read();
+      return {
+        result,
+        statements: after.statements - before.statements,
+        waits: after.waits - before.waits,
+        log,
+      };
+    } catch (error) {
+      meter.stopLog();
+      throw error;
+    }
+  }
 
   async function seedCompanyFixture(label: string) {
     const companyId = randomUUID();
@@ -169,8 +205,9 @@ describeDatabase("cost_events spend read cache", () => {
     ]);
     expect(coldAgents2.map((a) => a.spentMonthlyCents)).toEqual([3400]);
 
-    // Warm reads MUST execute 0 queries touching cost_events!
-    const { queries: warmQueries } = await captureClientQueries(db, async () => {
+    // Warm reads MUST execute 0 statements touching cost_events and eliminate
+    // extra waits for dashboard/agent spend!
+    const warmWave = await measureWave(async () => {
       for (let i = 0; i < 5; i += 1) {
         const obs = await computeObservedSpends(db, f1Policies, now);
         expect(obs.map((o) => o.total)).toEqual([1200, 1200, 1200]);
@@ -185,7 +222,16 @@ describeDatabase("cost_events spend read cache", () => {
         expect(hydrated.map((a) => a.spentMonthlyCents)).toEqual([1200, 0]);
       }
     });
-    expect(countCostEventsQueries(warmQueries)).toBe(0);
+    expect(countCostEventsStatements(warmWave.log)).toBe(0);
+    // Warm hydrateAgentSpend alone should execute 0 DB statements and 0 waits.
+    const warmAgentWave = await measureWave(() =>
+      records.hydrateAgentSpend([
+        { id: f1.agentA, companyId: f1.companyId, spentMonthlyCents: 0 },
+        { id: f1.agentB, companyId: f1.companyId, spentMonthlyCents: 0 },
+      ]),
+    );
+    expect(warmAgentWave.statements).toBe(0);
+    expect(warmAgentWave.waits).toBe(0);
 
     // Local insert into company 1 immediately invalidates company 1 and publishes peer invalidation,
     // while leaving company 2 warm!
@@ -226,8 +272,8 @@ describeDatabase("cost_events spend read cache", () => {
     ]);
     expect(afterInsertAgents1.map((a) => a.spentMonthlyCents)).toEqual([1200, 500]);
 
-    // Company 2 remained warm (0 cost_events queries!).
-    const { queries: f2StillWarmQueries } = await captureClientQueries(db, async () => {
+    // Company 2 remained warm (0 cost_events statements!).
+    const f2StillWarmWave = await measureWave(async () => {
       const obs2 = await computeObservedSpends(db, f2Policies, now);
       expect(obs2.map((o) => o.total)).toEqual([3400]);
       const dash2 = await dashboard.summary(f2.companyId);
@@ -237,7 +283,7 @@ describeDatabase("cost_events spend read cache", () => {
       ]);
       expect(agents2.map((a) => a.spentMonthlyCents)).toEqual([3400]);
     });
-    expect(countCostEventsQueries(f2StillWarmQueries)).toBe(0);
+    expect(countCostEventsStatements(f2StillWarmWave.log)).toBe(0);
 
     // Local update on cost_events immediately invalidates and reflects new spend.
     await db
@@ -258,17 +304,75 @@ describeDatabase("cost_events spend read cache", () => {
       companyId: f1.companyId,
     });
 
-    const { queries: peerCheckQueries } = await captureClientQueries(db, async () => {
+    const peerCheckWave = await measureWave(async () => {
       // Company 2 must still be cached.
       await computeObservedSpends(db, f2Policies, now);
     });
-    expect(countCostEventsQueries(peerCheckQueries)).toBe(0);
+    expect(countCostEventsStatements(peerCheckWave.log)).toBe(0);
+    expect(peerCheckWave.statements).toBe(1);
+    expect(peerCheckWave.waits).toBe(1);
 
-    const { queries: peerRefetchQueries } = await captureClientQueries(db, async () => {
+    const peerRefetchWave = await measureWave(async () => {
       // Company 1 must re-query cost_events.
       await computeObservedSpends(db, f1Policies, now);
     });
-    expect(countCostEventsQueries(peerRefetchQueries)).toBe(1);
+    expect(countCostEventsStatements(peerRefetchWave.log)).toBe(1);
+    expect(peerRefetchWave.statements).toBe(2);
+    expect(peerRefetchWave.waits).toBe(1);
+  });
+
+  it("invalidates root-db spend caches immediately when costService.createEvent writes via accountingDb(db)", async () => {
+    const f = await seedCompanyFixture("accounting-pool");
+    const now = new Date();
+    const dashboard = dashboardService(db);
+    const records = agentRecordQueries(db);
+    const costs = costService(db);
+
+    const policy: SpendPolicy = {
+      companyId: f.companyId,
+      scopeType: "company",
+      scopeId: f.companyId,
+      windowKind: "calendar_month_utc",
+      metric: "billed_cents",
+    };
+
+    // Warm all three caches on the main root `db` handle at 0 cents.
+    expect((await computeObservedSpends(db, [policy], now))[0]?.total).toBe(0);
+    expect((await dashboard.summary(f.companyId)).costs.monthSpendCents).toBe(0);
+    expect(
+      (await records.hydrateAgentSpend([{ id: f.agentA, companyId: f.companyId, spentMonthlyCents: 0 }]))[0]?.spentMonthlyCents,
+    ).toBe(0);
+
+    const broadcasted: PeerCacheInvalidationEnvelope[] = [];
+    const detach = attachCacheInvalidationPeerTransport({
+      localBootId: "boot-accounting-1",
+      broadcast: (envelope) => {
+        broadcasted.push(envelope);
+      },
+    });
+
+    try {
+      // costService.createEvent writes through withOperationAccountingTransaction -> accountingDb(db).
+      await costs.createEvent(f.companyId, {
+        agentId: f.agentA,
+        provider: "openai",
+        biller: "openai",
+        model: "gpt-5",
+        inputTokens: 120,
+        outputTokens: 60,
+        costCents: 850,
+        occurredAt: now,
+      });
+    } finally {
+      detach();
+    }
+
+    expect(broadcasted.some((e) => e.scope === "cost_events" && e.companyId === f.companyId)).toBe(true);
+    expect((await computeObservedSpends(db, [policy], now))[0]?.total).toBe(850);
+    expect((await dashboard.summary(f.companyId)).costs.monthSpendCents).toBe(850);
+    expect(
+      (await records.hydrateAgentSpend([{ id: f.agentA, companyId: f.companyId, spentMonthlyCents: 0 }]))[0]?.spentMonthlyCents,
+    ).toBe(850);
   });
 
   it("coalesces concurrent in-flight misses across budget ledger, dashboard monthly spend, and agent monthly spend", async () => {
@@ -298,7 +402,7 @@ describeDatabase("cost_events spend read cache", () => {
       metric: "billed_cents",
     };
 
-    const { queries: ledgerQueries } = await captureClientQueries(db, async () => {
+    const ledgerWave = await measureWave(async () => {
       const results = await Promise.all(
         Array.from({ length: 8 }, () => computeObservedSpends(db, [policy], now)),
       );
@@ -306,17 +410,20 @@ describeDatabase("cost_events spend read cache", () => {
         expect(obs[0]?.total).toBe(2500);
       }
     });
-    expect(countCostEventsQueries(ledgerQueries)).toBe(1);
+    expect(countCostEventsStatements(ledgerWave.log)).toBe(1);
+    expect(ledgerWave.waits).toBe(1);
 
-    const { queries: companyMonthQueries } = await captureClientQueries(db, async () => {
+    const companyMonthWave = await measureWave(async () => {
       const results = await Promise.all(
         Array.from({ length: 8 }, () => readCachedCompanyMonthlySpend(db, f.companyId, monthStart, now)),
       );
       expect(results).toEqual(Array(8).fill(2500));
     });
-    expect(countCostEventsQueries(companyMonthQueries)).toBe(1);
+    expect(countCostEventsStatements(companyMonthWave.log)).toBe(1);
+    expect(companyMonthWave.statements).toBe(1);
+    expect(companyMonthWave.waits).toBe(1);
 
-    const { queries: agentMonthQueries } = await captureClientQueries(db, async () => {
+    const agentMonthWave = await measureWave(async () => {
       const results = await Promise.all(
         Array.from({ length: 8 }, () =>
           readCachedMonthlySpendByAgentIds(db, f.companyId, [f.agentA, f.agentB], {
@@ -330,7 +437,9 @@ describeDatabase("cost_events spend read cache", () => {
         expect(map.get(f.agentB)).toBe(0);
       }
     });
-    expect(countCostEventsQueries(agentMonthQueries)).toBe(1);
+    expect(countCostEventsStatements(agentMonthWave.log)).toBe(1);
+    expect(agentMonthWave.statements).toBe(1);
+    expect(agentMonthWave.waits).toBe(1);
   });
 
   it("bypasses cache inside db.transaction so uncommitted writes are visible immediately and rollbacks do not pollute root cache", async () => {
