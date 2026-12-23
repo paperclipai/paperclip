@@ -13,7 +13,7 @@ import {
   plugins,
   type Db,
 } from "@paperclipai/db";
-import { trackAgentTaskRun } from "@paperclipai/shared/telemetry";
+import { TelemetryClient, trackAgentTaskRun, trackTaskCreated } from "@paperclipai/shared/telemetry";
 import {
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
@@ -46,6 +46,7 @@ import {
 } from "../telemetry-request-context.js";
 import {
   createPluginWorkerTelemetrySink,
+  getTelemetryClient,
   initTelemetry,
   isServerTelemetryActive,
   resetTelemetryForTests,
@@ -54,6 +55,7 @@ import {
   trackCloudPostHogEvent,
   trackCloudTrialExposure,
 } from "../telemetry.js";
+import { withTelemetryActor } from "../telemetry-company-scope.js";
 import { serverVersion } from "../version.js";
 
 const COLLECTOR = "http://collector.test/ingest";
@@ -137,6 +139,103 @@ describe("server telemetry plugin sink", () => {
         batchId: parsed.batchId,
       }),
     );
+  });
+
+  it("fans out shared product events emitted via getTelemetryClient() to active telemetry plugins with captured actor/request context while preserving TelemetryClient methods", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
+    vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", CLOUD_STACK_ID);
+    const initialized = initTelemetry({ enabled: true })!;
+    const telemetryClient = getTelemetryClient()!;
+    expect(telemetryClient).toBe(initialized);
+    expect(telemetryClient).toBeInstanceOf(TelemetryClient);
+    expect(telemetryClient.privateRefsHashed).toBe(true);
+    expect(telemetryClient.hashPrivateRef("secret-ref")).toMatch(/^[0-9a-f]{16}$/);
+    expect(telemetryClient.isRegisteredEventName("task.created")).toBe(true);
+
+    const received: TelemetryPluginEvent[] = [];
+    const callMock = vi.fn(async (_id: string, _method: string, event: TelemetryPluginEvent) => {
+      received.push(event);
+      return null;
+    });
+    setServerTelemetryPluginSink(
+      createPluginWorkerTelemetrySink(
+        {
+          listRunningWorkers: () => [
+            makeWorker("analytics.plugin", ["telemetry.events.subscribe"], ["emitTelemetryEvent"]),
+          ],
+          call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
+        },
+        { isPluginAllowed: () => true },
+      ),
+    );
+
+    withTelemetryActor(
+      {
+        companyId: COMPANY_ID,
+        person: { userId: "user-product-1", attributedVia: "task_creator" },
+        taskId: "task-raw-42",
+        runId: "run-99",
+      },
+      () => {
+        trackTaskCreated(telemetryClient, { createdByKind: "user", isSubtask: false });
+        trackAgentTaskRun(telemetryClient, {
+          agentId: "agent-1",
+          state: "succeeded",
+          taskId: "task-raw-42",
+        });
+        // Non-plugin dynamic events fan out; `plugin.*` dynamic events do not loop back.
+        telemetryClient.trackDynamic("question_response.delivery", { outcome: "delivered" });
+        telemetryClient.trackDynamic("plugin.analytics.internal", { ignored: true });
+      },
+    );
+
+    await shutdownTelemetry();
+
+    expect(received.map((e) => e.event)).toEqual([
+      "task.created",
+      "agent.task_run",
+      "question_response.delivery",
+    ]);
+    expect(received[0]).toMatchObject({
+      event: "task.created",
+      distinctId: "user-product-1",
+      companyId: COMPANY_ID,
+      properties: {
+        created_by_kind: "user",
+        is_subtask: false,
+        company_id: COMPANY_ID,
+        user_id: "user-product-1",
+        task_id: "task-raw-42",
+        run_id: "run-99",
+        $insert_id: expect.any(String),
+      },
+      groups: { workspace: CLOUD_STACK_ID },
+    });
+    expect(received[1]).toMatchObject({
+      event: "agent.task_run",
+      distinctId: "user-product-1",
+      companyId: COMPANY_ID,
+      properties: {
+        agent_id: "agent-1",
+        state: "succeeded",
+        company_id: COMPANY_ID,
+        user_id: "user-product-1",
+        task_id: "task-raw-42",
+        run_id: "run-99",
+        $insert_id: expect.any(String),
+      },
+      groups: { workspace: CLOUD_STACK_ID },
+    });
+    expect(received[2]).toMatchObject({
+      event: "question_response.delivery",
+      distinctId: "user-product-1",
+      companyId: COMPANY_ID,
+      properties: expect.objectContaining({
+        outcome: "delivered",
+        company_id: COMPANY_ID,
+        user_id: "user-product-1",
+      }),
+    });
   });
 
   it("Cloud: dispatches trackCloudPostHogEvent and trackCloudTrialExposure to subscribed telemetry plugins", async () => {

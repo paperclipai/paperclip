@@ -98,6 +98,7 @@ export type CreatePluginWorkerTelemetrySinkOptions = {
 );
 
 let client: TelemetryClient | null = null;
+let exposedClient: TelemetryClient | null = null;
 let pluginSink: ServerTelemetryPluginSink | null = null;
 let telemetryOptedOut = false;
 let initializationFailed = false;
@@ -545,10 +546,45 @@ function dispatchTelemetryEventToPlugins(
   }
 }
 
+/**
+ * Vendor-neutral forwarding wrapper around `TelemetryClient` so shared product
+ * events (`task.created`, `task.completed`, `agent.task_run`, etc.) emitted
+ * via `getTelemetryClient()` also fan out to active `telemetry.events.subscribe`
+ * plugin subscribers with captured request/company/user/task/run context, while
+ * leaving the open-source collector envelope and every `TelemetryClient` method
+ * (including `hashPrivateRef`, `flush`, `stop`, and `privateRefsHashed`) intact.
+ */
+function createPluginForwardingTelemetryClient(baseClient: TelemetryClient): TelemetryClient {
+  const track: TelemetryClient["track"] = (eventName, ...args) => {
+    const registered = baseClient.isRegisteredEventName(eventName);
+    (baseClient.track as (...trackArgs: unknown[]) => void)(eventName, ...args);
+    if (registered && hasActiveServerTelemetryPlugin()) {
+      const dimensions = args[0] as Record<string, unknown> | undefined;
+      void emitServerTelemetryPluginEvent(eventName, dimensions).catch(() => undefined);
+    }
+  };
+  const trackDynamic: TelemetryClient["trackDynamic"] = (eventName, dimensions) => {
+    baseClient.trackDynamic(eventName, dimensions);
+    // Skip `plugin.*` events emitted by plugin workers via `ctx.telemetry.track`
+    // so a plugin that both emits and subscribes cannot trigger a feedback loop.
+    if (!eventName.startsWith("plugin.") && hasActiveServerTelemetryPlugin()) {
+      void emitServerTelemetryPluginEvent(eventName, dimensions).catch(() => undefined);
+    }
+  };
+  return new Proxy(baseClient, {
+    get(target, prop) {
+      if (prop === "track" && !Object.hasOwn(target, "track")) return track;
+      if (prop === "trackDynamic" && !Object.hasOwn(target, "trackDynamic")) return trackDynamic;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 export function initTelemetry(
   fileConfig?: { enabled?: boolean },
 ): TelemetryClient | null {
-  if (client || initializationFailed) return client;
+  if (exposedClient || initializationFailed) return exposedClient;
 
   const config = resolveTelemetryConfig(fileConfig);
   if (!config.enabled) {
@@ -570,7 +606,8 @@ export function initTelemetry(
     trackServerStarted(pendingClient, { os_platform: process.platform });
     pendingClient.startPeriodicFlush(60_000);
     client = pendingClient;
-    return client;
+    exposedClient = createPluginForwardingTelemetryClient(pendingClient);
+    return exposedClient;
   } catch {
     pendingClient?.stop();
     initializationFailed = true;
@@ -580,7 +617,7 @@ export function initTelemetry(
 }
 
 export function getTelemetryClient(): TelemetryClient | null {
-  return client;
+  return exposedClient;
 }
 
 /** Whether an active server-side telemetry plugin subscriber is registered and telemetry is enabled. */
@@ -756,6 +793,7 @@ export async function shutdownTelemetry(): Promise<void> {
 export function resetTelemetryForTests(): void {
   client?.stop();
   client = null;
+  exposedClient = null;
   pluginSink = null;
   telemetryOptedOut = false;
   initializationFailed = false;
