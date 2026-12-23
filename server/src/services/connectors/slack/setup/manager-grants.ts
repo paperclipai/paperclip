@@ -5,7 +5,7 @@ import { SLACK_MANAGER_SCOPES, type SlackSetupOptions as SetupChoices } from "@p
 import { conflict, forbidden } from "../../../../errors.js";
 import { isCloudManagedInstance } from "../../../cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../../../cloud-runtime-identity.js";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type SealedConnectorCredentials } from "../../../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError, type SealedConnectorCredentials } from "../../../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID, resolveOAuthBrokerConnector } from "../../../oauth-broker-plugin.js";
 import { instanceSettingsService } from "../../../instance-settings.js";
 import { accessService } from "../../../access.js";
@@ -39,17 +39,7 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       const development = developmentSlackManager(() => origin(options.publicOrigin()));
       if (development) return development;
     }
-    // Open-source instances never contact a hosted service to discover this path.
-    // On Cloud deployments, broker provisioning and the broker's slack.manager
-    // profile control live availability; PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED=false
-    // provides an explicit per-instance disable switch.
-    if (!isCloud || isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return null;
-    try {
-      const config = paperclipCloudConnectorConfigFromEnv();
-      return config ? createPaperclipCloudConnector({ config }) : null;
-    } catch {
-      return null;
-    }
+    return null;
   }
   async function resolveBroker(companyId?: string, pinnedBrokerId?: string): Promise<SlackManagerClient | null> {
     if (options.managed) {
@@ -69,7 +59,6 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       return await resolveOAuthBrokerConnector(db, {
         companyId,
         pinnedBrokerId,
-        getLegacyConnector: () => broker() as ReturnType<typeof createPaperclipCloudConnector> | null,
       });
     } catch (error) {
       if (pinnedBrokerId) throw error;

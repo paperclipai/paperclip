@@ -29,7 +29,8 @@ import { startAgentLifecycle, createAgentLifecycle } from "../../services/agent-
 import { createLifecycleDriver } from "../../services/agent-lifecycle-driver.js";
 import { createPluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import * as photonClients from "../../services/photon/owned-client.js";
-import * as cloudConnectors from "../../services/paperclip-cloud-connector.js";
+import * as webhookBrokerPlugin from "../../services/webhook-broker-plugin.js";
+import type { WebhookBrokerConnector } from "../../services/webhook-broker-plugin.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { notifyChatReceiver } from "../../services/chat-channels/runtime/receiver-work-notifications.js";
@@ -111,17 +112,42 @@ describe.skipIf(!external)("Photon normal configuration and retained receiver au
     expect(connection).toMatchObject({enabled:true,status:"active",healthStatus:"healthy"});
     expect(connection!.credentialSecretRefs.length).toBeGreaterThan(0);
   });
+  function stubPhotonWebhookBroker(photonReceiverVersion: 1 | null, onStatus?: () => void): WebhookBrokerConnector {
+    const connector: WebhookBrokerConnector = {
+      pluginId: "test-photon-webhook-broker-plugin",
+      pluginKey: "test.photon-webhook-broker",
+      processToken: null,
+      managed: true,
+      instanceIdentity: () => ({ instanceId: "instance", environment: "test" }),
+      ensureIdentity: async () => ({ instanceId: "instance", environment: "test" }),
+      eventWakeVersion: () => 1,
+      setWebhookBinding: async () => { throw new Error("Unexpected setWebhookBinding"); },
+      slackEventsAvailable: async () => false,
+      githubAppsAvailable: async () => false,
+      photonReceiverAvailable: async () => {
+        onStatus?.();
+        return photonReceiverVersion === 1;
+      },
+      slackEventEnrollment: async () => { throw new Error("Unexpected slackEventEnrollment"); },
+      slackFormOperation: async () => { throw new Error("Unexpected slackFormOperation"); },
+      githubApp: async () => { throw new Error("Unexpected githubApp"); },
+      claimGitHubApp: async () => { throw new Error("Unexpected claimGitHubApp"); },
+      photonReceiverOperation: async () => { throw new Error("Unexpected photonReceiverOperation"); },
+      leaseEvents: async () => null,
+      acknowledgeEvents: async () => 0,
+      acknowledgeEventsWithReceipts: async () => ({ acknowledged: 0, formReceipts: [] }),
+    };
+    vi.spyOn(webhookBrokerPlugin, "hasRegisteredWebhookBrokerManager").mockReturnValue(true);
+    vi.spyOn(webhookBrokerPlugin, "resolveCompanyWebhookBrokerConnector").mockResolvedValue(connector);
+    vi.spyOn(webhookBrokerPlugin, "resolveInstanceWebhookBrokerConnector").mockResolvedValue(connector);
+    return connector;
+  }
+
   it("positively unsupported Cloud retains normal local Photon intake across restart without staging a handoff",async()=>{
     // Preserve the real service/configuration/credential SQL owners. Only the
     // provider HTTP response and unused SDK start are controlled boundaries.
-    const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
-    const config = { baseUrl: "https://cloud.example", instanceId: "instance", environment: "test" as const,
-      signPrivateKey: signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      sealPrivateKey: sealing.privateKey.export({ type: "pkcs8", format: "pem" }).toString() };
-    const status = vi.fn(async () => Response.json({ active: true, status: "active", profiles: [] }));
-    const connector = cloudConnectors.createPaperclipCloudConnector({ config, request: status });
-    vi.spyOn(cloudConnectors, "paperclipCloudConnectorConfigFromEnv").mockReturnValue(config);
-    vi.spyOn(cloudConnectors, "createPaperclipCloudConnector").mockReturnValue(connector);
+    const status = vi.fn();
+    stubPhotonWebhookBroker(null, status);
     const runtime=createChatSdkRuntime();runtimes.push(runtime);
     vi.spyOn(PhotonChatAdapter.prototype,"initialize").mockResolvedValue(undefined);
     vi.spyOn(PhotonReceiver.prototype,"start").mockImplementation(()=>undefined);
@@ -161,14 +187,8 @@ describe.skipIf(!external)("Photon normal configuration and retained receiver au
   it("normal receiver cancellation settles only the exact never-created resource and retains its enrolled business intent",async()=>{
     // Preserve the real service/configuration/credential SQL owners. Only the
     // provider HTTP response and unused SDK start are controlled boundaries.
-    const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
-    const config = { baseUrl: "https://cloud.example", instanceId: "instance", environment: "test" as const,
-      signPrivateKey: signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      sealPrivateKey: sealing.privateKey.export({ type: "pkcs8", format: "pem" }).toString() };
-    const status = vi.fn(async () => Response.json({ active: true, status: "active", profiles: [], photonReceiver: { version: 1 } }));
-    const connector = cloudConnectors.createPaperclipCloudConnector({ config, request: status });
-    vi.spyOn(cloudConnectors, "paperclipCloudConnectorConfigFromEnv").mockReturnValue(config);
-    vi.spyOn(cloudConnectors, "createPaperclipCloudConnector").mockReturnValue(connector);
+    const status = vi.fn();
+    stubPhotonWebhookBroker(1, status);
     const runtime=createChatSdkRuntime();runtimes.push(runtime);
     let cancelledAbort: (() => Promise<void>) | undefined;
     const replace = runtime.replaceEndpoint.bind(runtime);
@@ -337,14 +357,7 @@ describe.skipIf(!external)("Photon normal configuration and retained receiver au
   it("normal remove fences an unaccepted Photon enrollment before removing its credentials",async()=>{
     // Preserve the real service/configuration/credential SQL owners. Only the
     // provider HTTP response and unused SDK start are controlled boundaries.
-    const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
-    const config = { baseUrl: "https://cloud.example", instanceId: "instance", environment: "test" as const,
-      signPrivateKey: signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      sealPrivateKey: sealing.privateKey.export({ type: "pkcs8", format: "pem" }).toString() };
-    const connector = cloudConnectors.createPaperclipCloudConnector({ config,
-      request: async () => Response.json({ active: true, status: "active", profiles: [], photonReceiver: { version: 1 } }) });
-    vi.spyOn(cloudConnectors, "paperclipCloudConnectorConfigFromEnv").mockReturnValue(config);
-    vi.spyOn(cloudConnectors, "createPaperclipCloudConnector").mockReturnValue(connector);
+    const connector = stubPhotonWebhookBroker(1);
     const currentAdmin = randomUUID();
     const requests: Record<string, unknown>[] = [];
     vi.spyOn(connector, "photonReceiverOperation").mockImplementation(async ({ operation, subject }) => {
@@ -405,13 +418,7 @@ describe.skipIf(!external)("Photon normal configuration and retained receiver au
     const createRegistry = useNormalRegistry ? createChatRuntime : createChatSdkRuntime;
     // The real connector object/composition is retained; only the provider RPC
     // port is controlled here. This is not managed distribution/auth proof.
-    const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
-    const config = { baseUrl: "https://cloud.example", instanceId: "instance", environment: "test" as const,
-      signPrivateKey: signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      sealPrivateKey: sealing.privateKey.export({ type: "pkcs8", format: "pem" }).toString() };
-    const connector = cloudConnectors.createPaperclipCloudConnector({ config, request: async () => Response.json({ active: true, status: "active", profiles: [], photonReceiver: { version: 1 } }) });
-    vi.spyOn(cloudConnectors, "paperclipCloudConnectorConfigFromEnv").mockReturnValue(config);
-    vi.spyOn(cloudConnectors, "createPaperclipCloudConnector").mockReturnValue(connector);
+    const connector = stubPhotonWebhookBroker(1);
     vi.spyOn(PhotonChatAdapter.prototype, "initialize").mockResolvedValue(undefined);
     vi.spyOn(PhotonReceiver.prototype, "start").mockImplementation(() => undefined);
     const fetchProvider: typeof fetch = async (input, init) => {

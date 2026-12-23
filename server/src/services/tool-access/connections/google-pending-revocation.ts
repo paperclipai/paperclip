@@ -16,7 +16,7 @@ import { logger } from "../../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 import * as remoteHttpFetch from "../../remote-http-fetch.js";
 import { managedConnectorConsentSubject, managedConnectorProfile } from "../oauth/client-settings.js";

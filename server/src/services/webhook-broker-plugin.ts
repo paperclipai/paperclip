@@ -15,7 +15,7 @@ import { logger } from "../middleware/logger.js";
 import {
   PaperclipCloudConnectorError,
   type SealedConnectorEvents,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
 import {
   normalizeWebhookBrokerError,
   payloadContainsOperatorSecret,

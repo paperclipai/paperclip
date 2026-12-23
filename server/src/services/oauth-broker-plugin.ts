@@ -23,15 +23,11 @@ import {
 import {
   PAPERCLIP_CLOUD_GRANT_REVOCATION_OUTCOMES,
   PaperclipCloudConnectorError,
-  createPaperclipCloudConnector,
-  paperclipCloudConnectorCapabilitiesFromEnv,
-  paperclipCloudConnectorConfigFromEnv,
-  paperclipCloudMcpOAuthRelayFromEnv,
   type PaperclipCloudConnector,
   type PaperclipCloudConnectorProfileId,
   type PaperclipCloudGrantRevocationOutcome,
   type SealedConnectorCredentials,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
 import type {
   PaperclipCloudMcpOAuthRelayClient,
   PaperclipCloudMcpOAuthRelayConfig,
@@ -89,15 +85,11 @@ export interface ResolveOAuthBrokerOptions {
    */
   pinnedBrokerId?: string | null;
   pluginWorkerManager?: PluginWorkerManager;
+  /** Optional explicit fallback connector seam (used in unit tests). */
   legacyConnector?: PaperclipCloudConnector | null;
-  /**
-   * Lazy loader for the legacy HTTP connector. Invoked only when no OAuth
-   * broker plugin is selected, when pinned to `"legacy"`, or when a non-OAuth
-   * legacy method is called on a plugin adapter, so broken/incomplete legacy
-   * env settings never block a healthy plugin.
-   */
+  /** Optional lazy fallback connector seam (used in unit tests). */
   getLegacyConnector?: () => PaperclipCloudConnector | null;
-  /** When true, do not fall back to reading env vars for legacy connector. */
+  /** Retained for test compatibility; env-based legacy fallback has been retired. */
   skipEnvLegacyFallback?: boolean;
   env?: ManagedConfigEnv;
   now?: () => number;
@@ -276,10 +268,9 @@ function createPluginOAuthBrokerAdapter(input: {
   companyId?: string;
   workerManager: PluginWorkerManager;
   initialStatus: NormalizedBrokerStatus | null;
-  getLegacyConnector: () => PaperclipCloudConnector | null;
   explicitLegacyConnector?: PaperclipCloudConnector | null;
 }): PaperclipCloudConnector {
-  const { pluginId, pluginKey, companyId, workerManager, getLegacyConnector, explicitLegacyConnector } = input;
+  const { pluginId, pluginKey, companyId, workerManager, explicitLegacyConnector } = input;
   let lastStatus: NormalizedBrokerStatus | null = input.initialStatus;
 
   async function callWorker<M extends Parameters<PluginWorkerManager["call"]>[1]>(
@@ -314,25 +305,6 @@ function createPluginOAuthBrokerAdapter(input: {
       throw new PaperclipCloudConnectorError("OAuth broker plugin is not configured", "CONNECTOR_UNAVAILABLE");
     }
     return status;
-  }
-
-  function getSafeLegacyConnector(): PaperclipCloudConnector | null {
-    try {
-      return getLegacyConnector();
-    } catch {
-      return null;
-    }
-  }
-
-  function requireLegacy(methodName: string): PaperclipCloudConnector {
-    const legacy = getSafeLegacyConnector();
-    if (!legacy) {
-      throw new PaperclipCloudConnectorError(
-        `Paperclip Cloud connector operation "${methodName}" is not configured`,
-        "CONNECTOR_UNAVAILABLE",
-      );
-    }
-    return legacy;
   }
 
   const mcpOAuthRelay: PaperclipCloudMcpOAuthRelayClient = {
@@ -549,44 +521,29 @@ function createPluginOAuthBrokerAdapter(input: {
         throw mapWorkerRpcError(error);
       }
     },
-    // Non-OAuth methods delegate to the legacy connector until Streams D3/D4 migrate them.
-    syncMcpClientMirror: (serialized) => requireLegacy("syncMcpClientMirror").syncMcpClientMirror(serialized),
-    syncMcpRevocationIndex: (values) => requireLegacy("syncMcpRevocationIndex").syncMcpRevocationIndex(values),
-    dotSubscriptionAuthority: (values) => requireLegacy("dotSubscriptionAuthority").dotSubscriptionAuthority(values),
-    eventWakeVersion: () => getSafeLegacyConnector()?.eventWakeVersion() ?? null,
-    slackEventsAvailable: () => requireLegacy("slackEventsAvailable").slackEventsAvailable(),
-    slackEventEnrollment: (values) => requireLegacy("slackEventEnrollment").slackEventEnrollment(values),
-    githubAppsAvailable: () => requireLegacy("githubAppsAvailable").githubAppsAvailable(),
-    githubApp: (values) => requireLegacy("githubApp").githubApp(values),
-    claimGitHubApp: (values) => requireLegacy("claimGitHubApp").claimGitHubApp(values),
-    // Never forward plugin-minted GitHub access tokens to the legacy connector's
-    // webhook-binding endpoint. Webhook broker RPCs are added in Stream D3.
+    // Never forward plugin-minted GitHub access tokens to a legacy webhook-binding
+    // endpoint. Webhook broker RPCs run through `webhooks.broker.provide`.
     setWebhookBinding: async () => {
       throw new PaperclipCloudConnectorError(
         "OAuth broker plugin does not support legacy webhook binding",
         "CONNECTOR_UNAVAILABLE",
       );
     },
-    leaseEvents: (values) => requireLegacy("leaseEvents").leaseEvents(values),
-    acknowledgeEventsWithReceipts: (values) => requireLegacy("acknowledgeEventsWithReceipts").acknowledgeEventsWithReceipts(values),
-    acknowledgeEvents: (values) => requireLegacy("acknowledgeEvents").acknowledgeEvents(values),
   };
 }
 
-function legacyConnectorFromEnv(options: ResolveOAuthBrokerOptions): PaperclipCloudConnector | null {
+function explicitFallbackConnector(options: ResolveOAuthBrokerOptions): PaperclipCloudConnector | null {
   if (options.legacyConnector !== undefined) return options.legacyConnector;
   if (options.getLegacyConnector) return options.getLegacyConnector();
-  if (options.skipEnvLegacyFallback) return null;
-  const config = paperclipCloudConnectorConfigFromEnv(options.env as NodeJS.ProcessEnv | undefined);
-  return config ? createPaperclipCloudConnector({ config, now: options.now }) : null;
+  return null;
 }
 
-function createLazyLegacyConnectorGetter(options: ResolveOAuthBrokerOptions): () => PaperclipCloudConnector | null {
+function createLazyFallbackConnectorGetter(options: ResolveOAuthBrokerOptions): () => PaperclipCloudConnector | null {
   let resolved = false;
   let cached: PaperclipCloudConnector | null = null;
   return () => {
     if (resolved) return cached;
-    cached = legacyConnectorFromEnv(options);
+    cached = explicitFallbackConnector(options);
     resolved = true;
     return cached;
   };
@@ -596,9 +553,8 @@ function createLazyLegacyConnectorGetter(options: ResolveOAuthBrokerOptions): ()
  * Resolves the active OAuth broker connector for a company:
  * - When `pinnedBrokerId` is set, resolves ONLY that originating broker and
  *   throws `CONNECTOR_UNAVAILABLE` if it is stopped/disabled/missing.
- * - Otherwise prefers an authorized `oauth.broker.provide` plugin and falls
- *   back to the legacy `paperclip-cloud-connector` HTTP client only when no
- *   authorized plugin is installed/configured.
+ * - Otherwise selects an authorized `oauth.broker.provide` plugin (or returns
+ *   `null` when no authorized plugin is installed/configured).
  */
 export async function resolveOAuthBrokerConnector(
   db: Db,
@@ -606,7 +562,7 @@ export async function resolveOAuthBrokerConnector(
 ): Promise<PaperclipCloudConnector | null> {
   const env = options.env ?? process.env;
   const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
-  const getLegacyConnector = createLazyLegacyConnectorGetter(options);
+  const getLegacyConnector = createLazyFallbackConnectorGetter(options);
 
   if (options.pinnedBrokerId) {
     const pinned = parsePinnedOAuthBrokerId(options.pinnedBrokerId);
@@ -633,7 +589,6 @@ export async function resolveOAuthBrokerConnector(
       companyId: options.companyId,
       workerManager: workerManager!,
       initialStatus: authorized.initialStatus,
-      getLegacyConnector,
       explicitLegacyConnector: options.legacyConnector,
     });
   }
@@ -647,7 +602,6 @@ export async function resolveOAuthBrokerConnector(
         companyId: options.companyId,
         workerManager,
         initialStatus: authorized.initialStatus,
-        getLegacyConnector,
         explicitLegacyConnector: options.legacyConnector,
       });
     }
@@ -662,8 +616,7 @@ export interface ResolvedOAuthBrokerAvailability {
 
 /**
  * Resolves advertised OAuth broker profiles and their broker source for a
- * company: uses an authorized `oauth.broker.provide` plugin when active,
- * falling back to the legacy env capability reader otherwise.
+ * company using an authorized `oauth.broker.provide` plugin when active.
  */
 export async function resolveOAuthBrokerAvailability(
   db: Db,
@@ -692,17 +645,12 @@ export async function resolveOAuthBrokerAvailability(
       };
     }
   }
-  const profiles = await paperclipCloudConnectorCapabilitiesFromEnv(env as NodeJS.ProcessEnv);
-  return {
-    profiles,
-    source: profiles.length > 0 ? "legacy" : "none",
-  };
+  return { profiles: [], source: "none" };
 }
 
 /**
- * Resolves advertised OAuth broker profiles for a company: uses an authorized
- * `oauth.broker.provide` plugin when active, falling back to the legacy env
- * capability reader otherwise.
+ * Resolves advertised OAuth broker profiles for a company using an authorized
+ * `oauth.broker.provide` plugin when active.
  */
 export async function resolveOAuthBrokerCapabilities(
   db: Db,
@@ -714,9 +662,8 @@ export async function resolveOAuthBrokerCapabilities(
 }
 
 /**
- * Resolves MCP OAuth callback relay configuration for a company: uses an
- * authorized `oauth.broker.provide` plugin when active, falling back to the
- * legacy env relay reader otherwise.
+ * Resolves MCP OAuth callback relay configuration for a company using an
+ * authorized `oauth.broker.provide` plugin when active.
  */
 export async function resolveOAuthBrokerMcpRelayConfig(
   db: Db,
@@ -735,5 +682,5 @@ export async function resolveOAuthBrokerMcpRelayConfig(
       return authorized.initialStatus?.mcpOAuthRelay ?? null;
     }
   }
-  return paperclipCloudMcpOAuthRelayFromEnv(env as NodeJS.ProcessEnv);
+  return null;
 }

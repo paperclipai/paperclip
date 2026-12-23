@@ -70,8 +70,6 @@ vi.mock("@/api/tools", () => ({
     startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
     putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
     getConnection: (...args: unknown[]) => fixture.getConnection(...args),
-    getCloudConnectorEnrollment: vi.fn(),
-    startCloudConnectorEnrollment: vi.fn(),
   },
 }));
 vi.mock("@/api/agents", () => ({
