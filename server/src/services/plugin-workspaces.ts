@@ -603,54 +603,56 @@ export async function preparePluginWorkspace(
     const [task] = postTaskResult.value;
     if (!task || (bindIssueWorkspace && task.executionWorkspaceId !== workspace.id))
       throw conflict("Task workspace binding changed during preparation");
-    if (replacementScope) {
-      const [currentLease] = await tx.update(environmentLeases).set({
-        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ workspaceProvider: result.binding })}::jsonb`,
-      }).where(replacementScope).returning({ id: environmentLeases.id });
-      if (!currentLease) throw conflict("Workspace Launcher placement changed during preparation");
-    }
-    await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
-    const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
-    const pluginMetadata: Record<string, unknown> = {
-      ...metadata,
-      workspaceProvider: result.binding,
-      workspaceProviderBaseSha: result.baseSha,
-      ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
-      workspaceProviderSource: sourceInput,
-      workspaceProviderRemoved: false,
-      createdByRuntime: result.branchCreatedByRuntime,
-    };
-    const finalMetadata = input.mergeMetadata
-      ? input.mergeMetadata({
-          ...current,
+    return tx.transaction(async (commitTx) => {
+      if (replacementScope) {
+        const [currentLease] = await commitTx.update(environmentLeases).set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ workspaceProvider: result.binding })}::jsonb`,
+        }).where(replacementScope).returning({ id: environmentLeases.id });
+        if (!currentLease) throw conflict("Workspace Launcher placement changed during preparation");
+      }
+      await notifyTerminalWorkspaceWork(commitTx, `workspace:${workspace.id}`);
+      const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
+      const pluginMetadata: Record<string, unknown> = {
+        ...metadata,
+        workspaceProvider: result.binding,
+        workspaceProviderBaseSha: result.baseSha,
+        ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+        workspaceProviderSource: sourceInput,
+        workspaceProviderRemoved: false,
+        createdByRuntime: result.branchCreatedByRuntime,
+      };
+      const finalMetadata = input.mergeMetadata
+        ? input.mergeMetadata({
+            ...current,
+            providerRef: result.binding.workspaceRef,
+            branchName: result.branchName,
+            status: "active",
+            metadata: pluginMetadata,
+          })
+        : pluginMetadata;
+      const [updated] = await commitTx
+        .update(executionWorkspaces)
+        .set({
           providerRef: result.binding.workspaceRef,
           branchName: result.branchName,
           status: "active",
-          metadata: pluginMetadata,
+          lastUsedAt: new Date(),
+          updatedAt: new Date(),
+          metadata: finalMetadata,
         })
-      : pluginMetadata;
-    const [updated] = await tx
-      .update(executionWorkspaces)
-      .set({
-        providerRef: result.binding.workspaceRef,
-        branchName: result.branchName,
-        status: "active",
-        lastUsedAt: new Date(),
-        updatedAt: new Date(),
-        metadata: finalMetadata,
-      })
-      .where(
-        and(
-          eq(executionWorkspaces.id, workspace.id),
-          eq(executionWorkspaces.companyId, input.companyId),
-          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
-          sql`${executionWorkspaces.providerRef} IS NOT DISTINCT FROM ${workspace.providerRef}`,
-        ),
-      )
-      .returning();
-    if (!updated)
-      throw conflict("Workspace changed before preparation could be recorded");
-    return updated!;
+        .where(
+          and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, input.companyId),
+            sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
+            sql`${executionWorkspaces.providerRef} IS NOT DISTINCT FROM ${workspace.providerRef}`,
+          ),
+        )
+        .returning();
+      if (!updated)
+        throw conflict("Workspace changed before preparation could be recorded");
+      return updated!;
+    });
   });
   const prepared = await prepare(workspace, placement?.taskLease);
   if (prepared && placement && input.onTaskPrepared) {
