@@ -16,14 +16,21 @@ import { attachmentDownloadPath, isMarkdownAttachment, isTextAttachment } from "
 import { resolveCanonicalIssueId } from "@/lib/issue-alias-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
-import { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
+import {
+  HTML_PREVIEW_MAX_BYTES,
+  RAW_SOURCE_DISABLED_TITLE,
+  readTextPreview,
+  TEXT_PREVIEW_MAX_BYTES,
+  textExceedsPreviewByteLimit,
+} from "@/lib/text-preview";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-export { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
+export { HTML_PREVIEW_MAX_BYTES, readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 
-export function TextAttachmentPreview({ title, text, markdown, html = false, csv = false, patch = isPatchFile(title), downloadUrl }: {
+export function TextAttachmentPreview({ title, text, byteSize, markdown, html = false, csv = false, patch = isPatchFile(title), downloadUrl }: {
   title: string;
   text: string;
+  byteSize?: number | null;
   markdown: boolean;
   html?: boolean;
   csv?: boolean;
@@ -32,13 +39,23 @@ export function TextAttachmentPreview({ title, text, markdown, html = false, csv
 }) {
   const [mode, setMode] = useState<FilePreviewMode>("rendered");
   useEffect(() => setMode("rendered"), [title]);
-  const renderCsv = csv && mode === "rendered" && text.length > 0;
-  const renderHtml = html && mode === "rendered" && text.length > 0;
+  const rawDisabled = html && textExceedsPreviewByteLimit(text, TEXT_PREVIEW_MAX_BYTES, byteSize);
+  const effectiveMode: FilePreviewMode = rawDisabled ? "rendered" : mode;
+  const renderCsv = csv && effectiveMode === "rendered" && text.length > 0;
+  const renderHtml = html && effectiveMode === "rendered" && text.length > 0;
   return (
     <div className="flex h-full min-h-0 min-w-0 max-w-full flex-col">
       <header className="flex min-w-0 items-center gap-2 border-b border-border px-3 py-2">
         <h2 className="min-w-0 flex-1 truncate text-sm font-medium" title={title}>{title}</h2>
-        {markdown || html || csv ? <FilePreviewModeToggle mode={mode} onChange={setMode} label={html ? "HTML view" : csv ? "CSV view" : "Markdown view"} /> : null}
+        {markdown || html || csv ? (
+          <FilePreviewModeToggle
+            mode={effectiveMode}
+            onChange={setMode}
+            label={html ? "HTML view" : csv ? "CSV view" : "Markdown view"}
+            rawDisabled={rawDisabled}
+            rawDisabledTitle={RAW_SOURCE_DISABLED_TITLE}
+          />
+        ) : null}
         <Button asChild variant="ghost" size="icon-sm">
           <a href={downloadUrl} download aria-label={`Download ${title}`} title={`Download ${title}`}><Download aria-hidden /></a>
         </Button>
@@ -47,7 +64,7 @@ export function TextAttachmentPreview({ title, text, markdown, html = false, csv
         {text.length === 0 ? <p className="text-sm text-muted-foreground">File is empty.</p>
           : renderCsv ? <CsvPreview text={text} title={title} />
           : renderHtml ? <HtmlArtifactPreview html={text} title={title} />
-          : markdown && mode === "rendered" ? <MarkdownBody mediaMode="reference" replayContent="work">{text}</MarkdownBody>
+          : markdown && effectiveMode === "rendered" ? <MarkdownBody mediaMode="reference" replayContent="work">{text}</MarkdownBody>
           : patch ? <pre className={cn("paperclip-patch-source m-0 min-w-0 whitespace-pre-wrap wrap-anywhere font-mono text-sm", ANALYTICS_WORK_CONTENT_CLASS)} aria-label={`${title} patch`}><code><PatchLines text={text} /></code></pre>
           : <pre className={cn("whitespace-pre-wrap wrap-anywhere font-mono text-sm", ANALYTICS_WORK_CONTENT_CLASS)} aria-label={`${title} raw text`}>{text}</pre>}
       </div>
@@ -64,13 +81,18 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
   });
   // Re-resolve against this task's authorized attachment list; never trust persisted URLs.
   const attachment = attachments.data?.find((item) => item.id === attachmentId);
-  const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
+  const isHtml = Boolean(attachment && isHtmlPreview(attachment.contentType, attachment.originalFilename));
+  const maxBytes = isHtml ? HTML_PREVIEW_MAX_BYTES : TEXT_PREVIEW_MAX_BYTES;
+  const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= maxBytes;
   const content = useQuery({
     queryKey: ["task-text-attachment", canonicalIssueId, attachmentId],
-    queryFn: async ({ signal }) => readTextPreview(await fetch(
-      `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
-      { signal, credentials: "same-origin" },
-    )),
+    queryFn: async ({ signal }) => readTextPreview(
+      await fetch(
+        `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
+        { signal, credentials: "same-origin" },
+      ),
+      { maxBytes },
+    ),
     enabled: Boolean(eligible),
   });
   const attachmentsView = useQueryView(attachments);
@@ -99,5 +121,5 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
     );
   }
   if (content.data === undefined) return <p className="p-4 text-sm" role="status">Loading file…</p>;
-  return <TextAttachmentPreview key={attachment.id} title={attachment.originalFilename ?? attachment.id} text={content.data} patch={isPatchFile(attachment.originalFilename, attachment.contentType)} csv={isCsvFile(attachment.originalFilename ?? "", attachment.contentType)} markdown={isMarkdownAttachment(attachment)} html={isHtmlPreview(attachment.contentType, attachment.originalFilename)} downloadUrl={downloadUrl} />;
+  return <TextAttachmentPreview key={attachment.id} title={attachment.originalFilename ?? attachment.id} text={content.data} byteSize={attachment.byteSize} patch={isPatchFile(attachment.originalFilename, attachment.contentType)} csv={isCsvFile(attachment.originalFilename ?? "", attachment.contentType)} markdown={isMarkdownAttachment(attachment)} html={isHtml} downloadUrl={downloadUrl} />;
 }

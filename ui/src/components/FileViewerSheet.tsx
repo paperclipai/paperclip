@@ -56,6 +56,11 @@ import { WorkspaceFileMarkdownBody } from "@/components/WorkspaceFileMarkdownBod
 import { HtmlArtifactPreview } from "@/components/HtmlArtifactPreview";
 import { FilePreviewModeToggle, type FilePreviewMode } from "@/components/FilePreviewModeToggle";
 import { isHtmlPreview } from "@/lib/html-preview";
+import {
+  RAW_SOURCE_DISABLED_TITLE,
+  TEXT_PREVIEW_MAX_BYTES,
+  textExceedsPreviewByteLimit,
+} from "@/lib/text-preview";
 import type {
   ResolvedWorkspaceResource,
   WorkspaceFileContent,
@@ -256,13 +261,16 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
   const [localMode, setMarkdownMode] = useState<MarkdownPreviewMode>("rendered");
   const markdownMode = isMarkdown || isCsv ? (previewMode ?? localMode) : "raw";
   const isHtml = resource.previewKind === "text" && content.content.encoding === "utf8" && isHtmlPreview(resource.contentType, resource.displayPath || resource.title);
+  const rawDisabled = isHtml && textExceedsPreviewByteLimit(content.content.data, TEXT_PREVIEW_MAX_BYTES, resource.byteSize);
+  const effectiveHtmlMode: FilePreviewMode = rawDisabled ? "rendered" : (previewMode ?? htmlMode);
+  const renderHtml = isHtml && effectiveHtmlMode === "rendered";
   const previewLabel = isCsv ? "CSV" : "Markdown";
   const lines = useMemo(() => {
-    if (resource.previewKind === "text") {
+    if (resource.previewKind === "text" && !renderHtml) {
       return splitContentIntoLines(content.content.data);
     }
     return null;
-  }, [content.content.data, resource.previewKind]);
+  }, [content.content.data, renderHtml, resource.previewKind]);
 
   const patchLineKinds = useMemo(() => {
     if (!lines || !isPatchFile(resource.displayPath || resource.title, resource.contentType)) return null;
@@ -337,6 +345,10 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
     );
   }
 
+  if (renderHtml) {
+    return <HtmlArtifactPreview html={content.content.data} title={resource.title} />;
+  }
+
   if (resource.previewKind === "unsupported" || !lines) {
     return (
       <FileViewerStateView
@@ -399,7 +411,7 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
   );
 
   if (isHtml) {
-    return (previewMode ?? htmlMode) === "raw" ? rawSourceView : <HtmlArtifactPreview html={content.content.data} title={resource.title} />;
+    return rawSourceView;
   }
 
   if (!isMarkdown && !isCsv) {
@@ -799,7 +811,22 @@ export function FileViewerSheet({
               ) : null}
               {contentQuery.data?.resource.previewKind === "text" && contentQuery.data.content.encoding === "utf8"
                 && isHtmlPreview(contentQuery.data.resource.contentType, contentQuery.data.resource.displayPath || contentQuery.data.resource.title) ? (
-                  <FilePreviewModeToggle mode={htmlMode} onChange={setHtmlMode} label="HTML view" />
+                  (() => {
+                    const rawDisabled = textExceedsPreviewByteLimit(
+                      contentQuery.data.content.data,
+                      TEXT_PREVIEW_MAX_BYTES,
+                      contentQuery.data.resource.byteSize,
+                    );
+                    return (
+                      <FilePreviewModeToggle
+                        mode={rawDisabled ? "rendered" : htmlMode}
+                        onChange={setHtmlMode}
+                        label="HTML view"
+                        rawDisabled={rawDisabled}
+                        rawDisabledTitle={RAW_SOURCE_DISABLED_TITLE}
+                      />
+                    );
+                  })()
                 ) : null}
               {state ? (
                 downloadUrl ? (
