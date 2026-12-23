@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Database,
+  Download,
   Globe,
   Lock,
   MoreHorizontal,
@@ -52,6 +53,7 @@ import {
   OpenDatabaseConfirmDialog,
   permissionRowToGrantDto,
 } from "@/components/records/DatabaseShareDialog";
+import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
 import { EditDatabaseDialog, RenameFolderDialog } from "@/components/records/RecordDatabaseDialogs";
 import {
   RecordFolderTreeRail,
@@ -84,6 +86,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
   const [editingDatabase, setEditingDatabase] = useState<RecordDatabase | null>(null);
   const [sharingDatabase, setSharingDatabase] = useState<RecordDatabase | null>(null);
+  const [exportingDatabase, setExportingDatabase] = useState<RecordDatabase | null>(null);
   const [confirmOpenDatabase, setConfirmOpenDatabase] = useState<RecordDatabase | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -387,6 +390,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                               <DropdownMenuItem
                                 onClick={() => {
                                   setMutationError(null);
+                                  setExportingDatabase(db);
+                                }}
+                              >
+                                <Download className="size-3.5" />
+                                Export…
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setMutationError(null);
                                   setSharingDatabase(db);
                                 }}
                               >
@@ -501,6 +513,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
         open={Boolean(sharingDatabase)}
         onOpenChange={(open) => {
           if (!open) setSharingDatabase(null);
+        }}
+      />
+
+      <ExportDatabaseDialog
+        companyId={selectedCompanyId ?? ""}
+        database={exportingDatabase}
+        open={Boolean(exportingDatabase)}
+        onOpenChange={(open) => {
+          if (!open) setExportingDatabase(null);
         }}
       />
 

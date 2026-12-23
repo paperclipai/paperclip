@@ -4259,4 +4259,134 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       disposition: "quarantined",
     });
   });
+
+  it("exports a record database as Notion-style Markdown & CSV ZIP, CSV, and JSON while enforcing permissions and view filters", async () => {
+    const app = createAttachmentTestApp();
+
+    const createdDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "gtm/launches",
+        name: "Product Launches",
+        singularName: "Launch",
+        columns: [
+          {
+            key: "stage",
+            name: "Stage",
+            kind: "status",
+            config: {
+              options: [
+                { key: "planned", label: "Planned", group: "not_started" },
+                { key: "shipped", label: "Shipped", group: "done" },
+              ],
+            },
+          },
+          { key: "budget", name: "Budget", kind: "number", config: { format: "currency", currencyCode: "USD" } },
+          { key: "ready", name: "Ready", kind: "boolean" },
+          { key: "brief_files", name: "Files", kind: "files" },
+        ],
+      })
+      .expect(201);
+    const dbId = createdDbRes.body.id as string;
+    const stageColId = createdDbRes.body.columns.find((c: { key: string }) => c.key === "stage").id as string;
+    const filesColId = createdDbRes.body.columns.find((c: { key: string }) => c.key === "brief_files").id as string;
+
+    const rec1Res = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Alpha Release",
+        properties: {
+          stage: "shipped",
+          budget: 5000,
+          ready: true,
+        },
+        body: "## Notes\n\nLaunched on schedule.",
+      })
+      .expect(201);
+    const rec1Id = rec1Res.body.id as string;
+
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${rec1Id}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("columnId", filesColId)
+      .attach("file", Buffer.from("launch-spec-bytes"), {
+        filename: "launch-spec.txt",
+        contentType: "text/plain",
+      })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Beta Release",
+        properties: {
+          stage: "planned",
+          budget: 1200,
+          ready: false,
+        },
+      })
+      .expect(201);
+
+    // 1. CSV export with current_view filter & visible columns
+    const csvRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/export`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        format: "csv",
+        viewScope: "current_view",
+        filters: [{ field: "stage", operator: "eq", value: "shipped" }],
+        visibleColumnIds: [stageColId],
+      })
+      .expect(200);
+    expect(csvRes.headers["content-type"]).toContain("text/csv");
+    expect(csvRes.headers["content-disposition"]).toContain("Product Launches.csv");
+    expect(csvRes.headers["x-export-record-count"]).toBe("1");
+    expect(csvRes.text).toBe("\uFEFFLaunch,Stage\r\nAlpha Release,Shipped\r\n");
+
+    // 2. JSON export of all records
+    const jsonRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/export`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ format: "json", viewScope: "all" })
+      .expect(200);
+    expect(jsonRes.headers["content-type"]).toContain("application/json");
+    expect(jsonRes.body.database.name).toBe("Product Launches");
+    expect(jsonRes.body.recordCount).toBe(2);
+    const alphaJson = jsonRes.body.records.find((r: { title: string }) => r.title === "Alpha Release");
+    expect(alphaJson.properties.stage).toBe("Shipped");
+    expect(alphaJson.properties.ready).toBe("Yes");
+    expect(alphaJson.body).toContain("Launched on schedule.");
+
+    // 3. Notion-style Markdown & CSV ZIP export with attachments ("everything")
+    const zipRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/export`)
+      .set("x-test-user-id", ownerUserId)
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => callback(null, Buffer.concat(chunks)));
+      })
+      .send({ format: "markdown_csv", includeContent: "everything", viewScope: "all" })
+      .expect(200);
+    expect(zipRes.headers["content-type"]).toContain("application/zip");
+    expect(zipRes.headers["content-disposition"]).toContain("Product Launches.zip");
+    const zipBuf = zipRes.body as Buffer;
+    // PKZIP local header magic
+    expect(zipBuf.readUInt32LE(0)).toBe(0x04034b50);
+    const zipText = zipBuf.toString("latin1");
+    expect(zipText).toContain("Product Launches.csv");
+    expect(zipText).toContain(`Product Launches/Alpha Release ${rec1Id.replace(/-/g, "").slice(0, 8)}.md`);
+    expect(zipText).toContain("launch-spec.txt");
+
+    // 4. Outsider without company access is denied
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/export`)
+      .set("x-test-user-id", "outsider-no-access")
+      .send({ format: "csv" })
+      .expect(403);
+  });
 });
