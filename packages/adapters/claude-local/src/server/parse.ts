@@ -441,9 +441,14 @@ function buildClaudeTransientHaystack(input: {
   const parsed = input.parsed ?? null;
   const resultText = parsed ? asString(parsed.result, "") : "";
   const parsedErrors = parsed ? extractClaudeErrorMessages(parsed) : [];
+  const providerStatus = parsed
+    ? asNumber(parsed.api_error_status, 0) || asNumber(parsed.error_status, 0)
+    : 0;
   return [
     input.errorMessage ?? "",
     resultText,
+    parsed ? asString(parsed.error, "") : "",
+    providerStatus ? String(providerStatus) : "",
     ...parsedErrors,
     ...(parsed ? [] : [input.stdout ?? ""]),
     input.stderr ?? "",
