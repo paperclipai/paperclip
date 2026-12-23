@@ -62,8 +62,11 @@ import {
   agents,
   agentWakeupRequests,
   executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
+  nativeRunFinalizations,
+  nativeRunResults,
 } from "@paperclipai/db";
 import {
   HttpError,
@@ -95,6 +98,8 @@ import {
 
 import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { hasNativePreDispatchFailureRecord } from "./run-failure-cause.js";
+import { hasProvenNoNativeProviderWork } from "../native-runtime/unclaimed-coordinator.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
@@ -485,6 +490,78 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+const PROVIDER_TURN_EVENT_TYPES = [
+  "turn.submitted",
+  "turn.started",
+  "turn.accepted",
+  "tool.execution.started",
+  "run.result.proposed",
+  "run.result.accepted",
+  "turn.completed",
+  "turn.failed",
+  "turn.cancelled",
+  "turn.interrupted",
+] as const;
+
+async function isPreTurnNativeRunnerRevisionMismatch(
+  db: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "sessionIdAfter" | "resultJson">,
+): Promise<boolean> {
+  if (run.runtimeMode !== "native") return false;
+  if (hasNativePreDispatchFailureRecord(run.resultJson)) return true;
+  if (run.sessionIdAfter !== null) return false;
+  const [coordinator] = await db
+    .select({
+      phase: nativeRunFinalizations.phase,
+      attempt: nativeRunFinalizations.attempt,
+      failureCode: nativeRunFinalizations.failureCode,
+      resultId: nativeRunFinalizations.resultId,
+      leaseOwner: nativeRunFinalizations.leaseOwner,
+      controllerBootId: nativeRunFinalizations.controllerBootId,
+      recoveryState: nativeRunFinalizations.recoveryState,
+    })
+    .from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
+    .limit(1);
+  if (!coordinator) return false;
+  if (
+    coordinator.phase === "observed" &&
+    coordinator.attempt === 0 &&
+    coordinator.leaseOwner === null &&
+    coordinator.controllerBootId === null &&
+    coordinator.resultId === null
+  ) {
+    return hasProvenNoNativeProviderWork(db, run.id);
+  }
+  if (
+    coordinator.phase !== "terminal_failure" ||
+    coordinator.failureCode !== RUNNER_REVISION_MISMATCH_CODE ||
+    coordinator.resultId !== null ||
+    coordinator.leaseOwner !== null ||
+    coordinator.recoveryState !== null
+  ) {
+    return false;
+  }
+  const [result] = await db
+    .select({ id: nativeRunResults.id })
+    .from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id)))
+    .limit(1);
+  if (result) return false;
+  const [providerEvent] = await db
+    .select({ id: heartbeatRunEvents.id })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, run.companyId),
+        eq(heartbeatRunEvents.runId, run.id),
+        inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_EVENT_TYPES]),
+      ),
+    )
+    .limit(1);
+  return providerEvent === undefined;
+}
+
 /** Retry persistence uses the service database and explicit lifecycle callbacks. */
 export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDependencies) {
   const {
@@ -556,14 +633,21 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // provider turn starts, so waiting for the Runner update cannot duplicate
     // external work. Keep refusing all other outcomes and unconfirmed stops.
     const executionRecovery = parseObject(run.resultJson?.executionRecovery);
+    const externalExecutionProvider =
+      ["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
+      ["openai_dot", "muse"].includes(
+        String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind),
+      );
     const preTurnRunnerRevisionWait =
+      externalExecutionProvider &&
       run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
       opts?.retryReason === RUNNER_REVISION_WAIT_RETRY_REASON &&
-      executionRecovery.kind === "bootstrap" &&
-      executionRecovery.providerWorkStarted === false;
-    if (!preTurnRunnerRevisionWait
-        && (["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
-          || ["openai_dot", "muse"].includes(String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind)))) {
+      executionRecovery.providerWorkStarted !== true &&
+      ((executionRecovery.kind === "bootstrap" && executionRecovery.providerWorkStarted === false) ||
+        (executionRecovery.kind == null &&
+          executionRecovery.providerWorkStarted == null &&
+          (await isPreTurnNativeRunnerRevisionMismatch(db, run))));
+    if (externalExecutionProvider && !preTurnRunnerRevisionWait) {
       return { outcome: "not_scheduled" as const, reason: "Dot external execution must be reconciled before a new assignment; Paperclip cannot confirm its external stop.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
     if (run.errorCode === NATIVE_SANDBOX_DISK_FULL) {
