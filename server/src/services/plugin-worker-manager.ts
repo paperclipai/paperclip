@@ -1378,6 +1378,8 @@ export function createPluginWorkerHandle(
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
 
+  const MAX_TASK_GIT_PROJECTS = 64;
+
   function deriveInvocationScope(
     method: HostToWorkerMethodName | string,
     params: unknown,
@@ -1430,6 +1432,16 @@ export function createPluginWorkerHandle(
           if (Boolean(runId) !== Boolean(agentId)) return { companyId: directCompanyId };
           return { companyId: directCompanyId, projectGit: { projectId, workspaceId, operation: operation.kind,
             ...(runId && agentId ? { runId, agentId } : {}) } };
+        }
+      }
+      if (method === "environmentTask" && isRecord(params.operation) &&
+          (params.operation.kind === "prepare" || params.operation.kind === "resume")) {
+        const runId = readNonEmptyString(params.runId);
+        const agentId = readNonEmptyString(params.agentId);
+        const projectIds = Array.isArray(params.projectIds) ? params.projectIds.map(readNonEmptyString) : [];
+        if (runId && agentId && projectIds.length > 0 && projectIds.length <= MAX_TASK_GIT_PROJECTS &&
+            projectIds.every((id): id is string => id !== null)) {
+          return { companyId: directCompanyId, taskProjectGit: { projectIds: [...new Set(projectIds)], runId, agentId } };
         }
       }
       return { companyId: directCompanyId };

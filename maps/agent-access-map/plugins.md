@@ -130,9 +130,11 @@ Project workspace writers can use `PUT /api/projects/{id}/git-authorization` to
 consent to their own eligible personal GitHub Connector grant. This route is
 board-only; agent requests cannot establish standing consent. `GET` requires
 project read access and returns no token. SDK `projects.resolveGitCredential`
-requires `projects.git-credentials` and a matching host-issued project operation.
+requires `projects.git-credentials` and a matching host-issued project operation,
+or a Runner task's `prepare`/`resume` for a project the task owns or mentions.
 Background work uses the selected project grant. Foreground preparation uses the
-active run identity and trust boundary. UI/data/tool invocations have no export
+active run identity and trust boundary, as does Runner task preparation after a
+per-request project read check. UI/data/tool invocations have no export
 authority. No task identity is retained for maintenance.
 Background export rechecks the consenting user's project read access and project
 trust policy. Repository access follows the selected connection, including later

@@ -15,6 +15,7 @@ import type { ProjectGitAuthorization } from "@paperclipai/shared";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { assertSelectedWorkspaceTrust } from "./task-repository-acquisition.js";
 import { forbidden, HttpError, notFound } from "../errors.js";
 import { isGitHubHttpsRemoteUrl, resolveManagedGitHubCredential } from "./git-credentials.js";
 import type { PluginHostCallRefusalReason } from "@paperclipai/plugin-sdk";
@@ -47,8 +48,51 @@ function transientGitToken(token: string | undefined): string {
   return token;
 }
 
+type GitCredentialRequest = { companyId: string; projectId: string; workspaceId: string; expectedRepository?: string };
+
 /** Consent is for this exact personal grant, independent of tasks and agent delegation. */
 export function projectGitAuthorizationService(db: Db) {
+  async function resolveForTaskReference(input: GitCredentialRequest, task: { projectIds: string[]; runId: string; agentId: string }) {
+    if (!task.projectIds.includes(input.projectId)) throw forbidden("Git credentials require a matching host project operation");
+    const row = await project(input.companyId, input.projectId);
+    const [workspace] = await db.select().from(projectWorkspaces).where(and(eq(projectWorkspaces.companyId, input.companyId),
+      eq(projectWorkspaces.projectId, row.id), eq(projectWorkspaces.id, input.workspaceId)));
+    if (!workspace?.repoUrl) throw forbidden("Git credentials require a configured project repository");
+    const repo = normalizeProjectRepositoryUrl(workspace.repoUrl);
+    if (input.expectedRepository && repo.fullName.toLowerCase() !== input.expectedRepository.toLowerCase())
+      throw forbidden("Project repository changed before GitHub authorization");
+    const [run] = await db.select({
+      status: heartbeatRuns.status,
+      issueId: heartbeatRuns.issueId,
+      contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`,
+      taskId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'taskId'`,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, task.runId), eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, task.agentId)));
+    const issueId = run?.issueId ?? run?.nativeIssueId ?? run?.contextIssueId ?? run?.taskId;
+    const [issue] = typeof issueId === "string"
+      ? await db.select({ projectId: issues.projectId }).from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)))
+      : [];
+    if (!run || run.status !== "running" || !issue || typeof issueId !== "string") throw forbidden("Active task run is unavailable");
+    const actor: AuthorizationActor = {
+      type: "agent", source: "agent_jwt", companyId: input.companyId, agentId: task.agentId, runId: task.runId,
+      onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId,
+    };
+    const decision = await authorizationService(db).decide({
+      actor, action: "project:read", resource: { type: "project", companyId: input.companyId, projectId: row.id },
+      scope: { projectId: row.id },
+    }).catch(() => null);
+    if (decision?.allowed !== true) throw forbidden("Project is not authorized for this run");
+    await assertSelectedWorkspaceTrust(db, { companyId: input.companyId, actor, issueId, sourceProjectId: row.id });
+    if (!(await projectRepositoryIsPrivate(db, input.companyId, workspace))) return null;
+    const result = await resolveGitHubWorkspacePrepareCredentials(db, {
+      companyId: input.companyId, runId: task.runId, agentId: task.agentId, remoteUrl: workspace.repoUrl,
+    });
+    if (result.status !== "available") throw forbidden(result.reason ?? "Run GitHub authorization unavailable");
+    return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
+  }
   async function project(companyId: string, projectId: string, allowArchived = false) {
     const [row] = await db
       .select()
@@ -284,7 +328,7 @@ export function projectGitAuthorizationService(db: Db) {
       return read(companyId, projectId, userId);
     },
     async resolve(
-      input: { companyId: string; projectId: string; workspaceId: string; expectedRepository?: string },
+      input: GitCredentialRequest,
       scope?: {
         projectId: string;
         workspaceId?: string;
@@ -292,7 +336,9 @@ export function projectGitAuthorizationService(db: Db) {
         agentId?: string;
         operation?: "prepare" | "inspect" | "remove";
       },
+      task?: { projectIds: string[]; runId: string; agentId: string },
     ) {
+      if (!scope && task) return resolveForTaskReference(input, task);
       if (
         !scope ||
         scope.projectId !== input.projectId ||

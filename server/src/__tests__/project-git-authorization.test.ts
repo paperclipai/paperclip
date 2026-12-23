@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import { createDb, agents, agentWakeupRequests, authUsers, companyMemberships, connectionGrants, executionWorkspaces, heartbeatRuns, instanceUserRoles, issues, projectAccessMembers, projects, projectWorkspaces, resourceLifecycleEvents, runIdentityContexts, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { buildProjectMentionHref, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { ghFetch } from "../services/github-fetch.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
@@ -420,6 +420,34 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await expect(f.service.resolve(f.request, { ...preparation, runId: f.input.runId, agentId: f.input.agentId }))
         .rejects.toThrow("Active task run is unavailable");
       await expect(f.service.resolve(f.request, preparation)).resolves.toBe("test-token-A");
+    });
+    it("lends a Runner task's run credential for any of its admitted projects, only after rechecking the run", async () => {
+      const f = await projectAuthorizationFixture();
+      const [taskProject] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Task project" }).returning();
+      const [other] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Other admitted project" }).returning();
+      const [otherWorkspace] = await db.insert(projectWorkspaces).values({ companyId: f.input.companyId, projectId: other.id,
+        name: "Other repository", repoUrl: f.workspace.repoUrl }).returning();
+      await db.update(issues).set({ projectId: taskProject.id, projectWorkspaceId: null,
+        description: `Compare with [@Authorized project](${buildProjectMentionHref(f.project.id)})` }).where(eq(issues.id, f.input.issueId));
+      const task = { projectIds: [taskProject.id, f.project.id, other.id], runId: f.input.runId, agentId: f.input.agentId };
+      vault.resolveUserSecretValue.mockClear();
+      expect(await f.service.resolve(f.request, undefined, task)).toMatch(/^test-token-/);
+      expect(await f.service.resolve({ ...f.request, projectId: other.id, workspaceId: otherWorkspace.id }, undefined, task)).toMatch(/^test-token-/);
+      await expect(f.service.resolve(f.request, undefined, { ...task, projectIds: [taskProject.id] })).rejects.toThrow();
+      await expect(f.service.resolve({ ...f.request, workspaceId: otherWorkspace.id }, undefined, task)).rejects.toThrow();
+      await expect(f.service.resolve(f.request, undefined, { ...task, agentId: randomUUID() })).rejects.toThrow("Active task run is unavailable");
+      await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustBoundary: {
+        mode: LOW_TRUST_REVIEW_PRESET, companyId: f.input.companyId, projectIds: [f.project.id],
+      } } } }).where(eq(projects.id, f.project.id));
+      vault.resolveUserSecretValue.mockClear();
+      await expect(f.service.resolve(f.request, undefined, task))
+        .rejects.toThrow("Selected workspace source trust is incompatible with the task's execution policy");
+      expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+      await db.update(projects).set({ executionWorkspacePolicy: null }).where(eq(projects.id, f.project.id));
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.input.runId));
+      vault.resolveUserSecretValue.mockClear();
+      await expect(f.service.resolve(f.request, undefined, task)).rejects.toThrow("Active task run is unavailable");
+      expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
     });
     it.each(["configured", "bound"])("authorizes a %s workspace selected from another project, but not an unselected source", async selection => {
       const f = await projectAuthorizationFixture();

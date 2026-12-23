@@ -855,9 +855,11 @@ export function createHostClientHandlers(
     "projects.resolveGitCredential": gated("projects.resolveGitCredential", async (params, context) => {
       const companyId = resolveRequiredCompanyId("projects.resolveGitCredential", params, context);
       const scope = context?.invocationScope?.projectGit;
-      if (!scope || scope.projectId !== params.projectId || (scope.workspaceId && scope.workspaceId !== params.workspaceId)) {
-        throw new Error("Git credentials require a matching host project operation");
-      }
+      const task = context?.invocationScope?.taskProjectGit;
+      const projectMatches = scope
+        ? scope.projectId === params.projectId && (!scope.workspaceId || scope.workspaceId === params.workspaceId)
+        : Boolean(task?.projectIds.includes(params.projectId));
+      if (!projectMatches) throw new Error("Git credentials require a matching host project operation");
       return services.projects.resolveGitCredential({ ...params, companyId }, context!);
     }),
     "projects.getInstanceSecrets": gated("projects.getInstanceSecrets", async (params, context) => {
