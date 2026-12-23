@@ -283,7 +283,9 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
 
 export interface CreateToolDefinitionsOptions {
   /**
-   * @deprecated Compatibility key only. Interactive decision views are always enabled.
+   * @deprecated Compatibility key only. Interactive decision views graduated
+   * from Experimental and `paperclipRequestDecisionView` is always exposed;
+   * this option is ignored.
    */
   enableInteractiveDecisionViews?: boolean;
 }
