@@ -145,20 +145,27 @@ export function localAiLoginService(db: Db) {
   }
   function ensureBrowserLogin(id: string, provider: string, companyId: string, userId: string) {
     if (browserLogins.has(id)) return;
-    browserLogins.set(id, startLocalBrowserLogin(provider as "anthropic" | "openai" | "google" | "xai", loginHome(id), {
-      onFailure: (errorCode) => {
-        emitConnectionError({
-          companyId,
-          userId,
-          connectorKind: "ai_model",
-          connectorKey: provider,
-          authMethod: "local_login",
-          stage: "callback",
-          flow: "connections",
-          errorCode,
-        });
-      },
-    }));
+    const login = startLocalBrowserLogin(provider as "anthropic" | "openai" | "google" | "xai", loginHome(id));
+    let reported = false;
+    const reportFailure = (errorCode: string) => {
+      if (reported) return;
+      reported = true;
+      emitConnectionError({
+        companyId,
+        userId,
+        connectorKind: "ai_model",
+        connectorKey: provider,
+        authMethod: "local_login",
+        stage: "callback",
+        flow: "connections",
+        errorCode,
+      });
+    };
+    login.onFailure = reportFailure;
+    if (login.outcome === "failure") {
+      reportFailure(login.failureCode ?? "local_login_failed");
+    }
+    browserLogins.set(id, login);
   }
   async function reapExpired() {
     // Waiting native owners have a completion wake, not a retry deadline. The

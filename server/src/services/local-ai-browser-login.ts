@@ -15,6 +15,8 @@ export type LocalBrowserLoginState = {
   code?: string;
   outcome?: "success" | "failure";
   error?: string;
+  failureCode?: string;
+  onFailure?: (errorCode: string) => void;
   submitCode?: (code: string) => void;
   submitRedirect?: (rawRedirectUrl: string) => Promise<void>;
   abort: () => void | Promise<void>;
@@ -60,22 +62,27 @@ sys.exit(os.waitstatus_to_exitcode(status))
 export function startLocalBrowserLogin(
   provider: "anthropic" | "openai" | "google" | "xai",
   home: string,
-  options?: { onFailure?: (errorCode: string) => void },
 ): LocalBrowserLoginState {
   if (provider === "google") {
-    return startAntigravityBrowserLogin(home, {
+    let googleState: LocalBrowserLoginState | undefined;
+    googleState = startAntigravityBrowserLogin(home, {
       onFailure: (reason) => {
         if (reason !== "aborted") {
-          logger.warn({ code: `ANTIGRAVITY_SIGN_IN_${reason.toUpperCase()}` }, "Google Antigravity sign-in failed");
-          options?.onFailure?.(`antigravity_sign_in_${reason}`);
+          const code = `antigravity_sign_in_${reason}`;
+          logger.warn({ code: code.toUpperCase() }, "Google Antigravity sign-in failed");
+          if (googleState) {
+            googleState.failureCode = code;
+            googleState.onFailure?.(code);
+          }
         }
       },
     });
+    return googleState;
   }
   if (process.platform === "win32") {
-    options?.onFailure?.("unsupported_platform");
     return {
       outcome: "failure",
+      failureCode: "unsupported_platform",
       error: "Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.",
       abort: () => {},
     };
@@ -179,12 +186,17 @@ export function startLocalBrowserLogin(
         state.error = "Claude did not confirm the code in time. Start sign-in again to get a new code.";
       }
       if (result.outcome !== "success" && result.outcome !== "cancelled" && !controller.signal.aborted) {
-        options?.onFailure?.(result.failureReason ?? (result.outcome === "timeout" ? "timeout" : "setup_token_failed"));
+        const code = result.failureReason ?? (result.outcome === "timeout" ? "timeout" : "setup_token_failed");
+        state.failureCode = code;
+        state.onFailure?.(code);
       }
     })
       .catch(() => {
         state.outcome = "failure";
-        if (!controller.signal.aborted) options?.onFailure?.("setup_token_failed");
+        if (!controller.signal.aborted) {
+          state.failureCode = "setup_token_failed";
+          state.onFailure?.("setup_token_failed");
+        }
       });
   } else if (provider === "xai") {
     void runGrokBrowserLogin(driver, {
@@ -193,12 +205,17 @@ export function startLocalBrowserLogin(
     }).then((result) => {
       state.outcome = result.outcome === "success" ? "success" : "failure";
       if (result.outcome !== "success" && result.outcome !== "cancelled" && !controller.signal.aborted) {
-        options?.onFailure?.(result.outcome === "timeout" ? "timeout" : "local_login_failed");
+        const code = result.outcome === "timeout" ? "timeout" : "local_login_failed";
+        state.failureCode = code;
+        state.onFailure?.(code);
       }
     })
       .catch(() => {
         state.outcome = "failure";
-        if (!controller.signal.aborted) options?.onFailure?.("local_login_failed");
+        if (!controller.signal.aborted) {
+          state.failureCode = "local_login_failed";
+          state.onFailure?.("local_login_failed");
+        }
       });
   } else {
     void runDeviceLogin(driver, {
@@ -207,12 +224,17 @@ export function startLocalBrowserLogin(
     }).then((result) => {
       state.outcome = result.outcome === "success" ? "success" : "failure";
       if (result.outcome !== "success" && result.outcome !== "cancelled" && !controller.signal.aborted) {
-        options?.onFailure?.(result.outcome === "timeout" ? "timeout" : "device_login_failed");
+        const code = result.outcome === "timeout" ? "timeout" : "device_login_failed";
+        state.failureCode = code;
+        state.onFailure?.(code);
       }
     })
       .catch(() => {
         state.outcome = "failure";
-        if (!controller.signal.aborted) options?.onFailure?.("device_login_failed");
+        if (!controller.signal.aborted) {
+          state.failureCode = "device_login_failed";
+          state.onFailure?.("device_login_failed");
+        }
       });
   }
   return state;
