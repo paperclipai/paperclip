@@ -71,6 +71,7 @@ import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { createTaskHeaderMotion } from "@/components/task-detail/task-header-motion";
 import { detailTitleClassName } from "@/lib/detailTypography";
 import {
   lazy,
@@ -1090,6 +1091,21 @@ function ChatBubbleSkeleton({
   );
 }
 
+function TaskLiveBadge({ motionSafe }: { motionSafe: boolean }) {
+  return (
+    <Badge
+      variant="outline"
+      className={cn("gap-1.5 text-(length:--text-nano)", liveBlueBadge)}
+    >
+      <span className="relative flex h-1.5 w-1.5">
+        <span className={`${motionSafe ? "motion-safe:animate-pulse" : "animate-pulse"} absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+        <span className={`relative inline-flex rounded-full h-1.5 w-1.5 ${uiStyle("bg-blue-500", "bg-interactive")}`} />
+      </span>
+      Live
+    </Badge>
+  );
+}
+
 /**
  * Alternating chat-bubble placeholders for the thread body. Widths and heights
  * vary so the skeleton mirrors a real back-and-forth (TaskChatThreadView)
@@ -1429,6 +1445,7 @@ type IssueDetailChatTabProps = {
    * messages. Ignored by the classic thread (flag: enableClassicTaskInterface).
    */
   threadHeader?: ReactNode;
+  startAtTitle?: boolean;
   /**
    * The task description rendered as the requester's first chat bubble in the
    * chat-style thread (PAP-375). Ignored by the classic thread.
@@ -1591,6 +1608,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerRef,
   composerAccessory,
   threadHeader,
+  startAtTitle,
   issueBrief,
   footer,
   feedbackVotes,
@@ -2895,6 +2913,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           value={{
             ...taskChatScrollEntry(scrollLocation),
             restore: scrollNavigationType === "POP",
+            startAtTitle,
           }}
         >
           <EmailThreadProvider
@@ -3541,7 +3560,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     coordinatorWorkspaceEnabled,
   } = useTaskDetailInterfaceMode(isAgentChatRoute);
   const designSandbox = useDesignSandbox();
-  const proposedTaskHeader = (designSandbox || coordinatorWorkspaceEnabled) && streamlinedTaskDetailEnabled;
   // Chat-style: the page wrapper spans the full center pane so the thread's
   // scroll viewport (and its scrollbar) reaches the properties-pane border;
   // every non-thread section re-centers itself at the 60rem shell cap instead.
@@ -4812,6 +4830,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }),
     [comments, optimisticComments],
   );
+  const animateTaskHeader = uiRefresh && !isMobile && streamlinedTaskDetailEnabled &&
+    !isAgentChatRoute && !issue?.conversationAgentId && sourceBreadcrumb.label === "Tasks";
+  const proposedTaskHeader = (designSandbox || coordinatorWorkspaceEnabled || animateTaskHeader) && streamlinedTaskDetailEnabled;
+  const taskHeader = useMemo(() => animateTaskHeader ? createTaskHeaderMotion() : null, [animateTaskHeader, issueId]);
   const breadcrumbTitle = issue?.title ?? issueHeaderSeed?.title ?? "";
   const breadcrumbIdentifier =
     issue?.identifier ?? issueHeaderSeed?.identifier ?? (issueId && /^[a-z0-9]+-\d+$/i.test(issueId) ? issueId : issue?.id.slice(0, 8));
@@ -4837,14 +4859,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           status={breadcrumbStatus}
           displayStatus={issue?.displayStatus ?? issueHeaderSeed?.displayStatus}
           externalConversationState={issue?.externalConversationState}
-          className="size-3"
+          className={animateTaskHeader ? undefined : "size-3"}
           blockerAttention={breadcrumbBlockerAttention}
           onChange={breadcrumbStatusEditable ? handleBreadcrumbStatusChange : undefined}
         />
       ) : <span aria-hidden="true" className="size-3 shrink-0" />,
     // `breadcrumbStatusKey` + `breadcrumbStatusEditable` sign over the inputs below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [breadcrumbStatusKey, breadcrumbStatusEditable],
+    [breadcrumbStatusKey, breadcrumbStatusEditable, animateTaskHeader],
   );
   const issueCacheRefs = useMemo(() => {
     const refs = new Set<string>();
@@ -6700,7 +6722,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       location.search,
     );
   }, [breadcrumbParentRef, resolvedIssueDetailState, location.state, location.search]);
-  useEffect(() => {
+  const showLiveInBar = Boolean(taskHeader && hasLiveRuns && !headerWaiting);
+  useLayoutEffect(() => {
     if (isAgentChatRoute) {
       setBreadcrumbs([
         {
@@ -6726,8 +6749,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         controlKey: isLockedIssueStub(breadcrumbParent) ? "private-parent" : undefined,
       }] : []),
       {
-        // The status glyph (leading) already conveys in-progress/live state;
-        // no redundant 🔵 emoji prefix on the title.
+        taskHeaderRef: taskHeader?.destination,
+        trailing: showLiveInBar ? <TaskLiveBadge motionSafe /> : undefined,
+        trailingKey: showLiveInBar ? "live" : undefined,
         label: breadcrumbTitle,
         identifier: breadcrumbIdentifier,
         leading: breadcrumbStatusLeading,
@@ -6742,7 +6766,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     breadcrumbIdentifier,
     breadcrumbParent,
     rememberBreadcrumbParent,
-    hasLiveRuns,
+    taskHeader,
+    showLiveInBar,
     setBreadcrumbs,
     sourceBreadcrumb.href,
     sourceBreadcrumb.label,
@@ -8447,6 +8472,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   const issueHeaderBlock = issue.conversationAgentId ? null : (
     <div
+      ref={taskHeader?.source}
       data-testid="issue-detail-header"
       className={cn(
         streamlinedTaskDetailEnabled ? "relative space-y-2" : "space-y-3",
@@ -8494,6 +8520,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ) : null}
 
       <div
+        data-slot={animateTaskHeader ? "task-detail-metadata" : undefined}
         className={cn(
           "flex min-w-0 flex-wrap items-center gap-2",
           streamlinedTaskDetailEnabled &&
@@ -8502,7 +8529,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       >
         {proposedTaskHeader ? (
           <div className="flex shrink-0 items-center gap-2">
-            {issueStatusControl}
+            {animateTaskHeader ? <span data-slot="task-detail-status" className="inline-flex">{issueStatusControl}</span> : issueStatusControl}
             <span data-slot="task-title-identifier" className="font-mono text-sm text-muted-foreground">
               {issue.identifier ?? issue.id.slice(0, 8)}
             </span>
@@ -8534,16 +8561,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             <AgentQueueWaitChip queue={headerAgentQueue} />
           </span>
         ) : hasLiveRuns && (
-          <Badge
-            variant="outline"
-            className={cn("gap-1.5 text-(length:--text-nano)", liveBlueBadge)}
-          >
-            <span className="relative flex h-1.5 w-1.5">
-              <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
-              <span className={`relative inline-flex rounded-full h-1.5 w-1.5 ${uiStyle("bg-blue-500", "bg-interactive")}`} />
-            </span>
-            Live
-          </Badge>
+          <TaskLiveBadge motionSafe={animateTaskHeader} />
         )}
 
         {originRoutineId && (
@@ -9480,6 +9498,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onReturnToChatFromSidePanel={handleReturnPluginPanelToChat}
                 >
                 <IssueDetailChatTab
+                  startAtTitle={animateTaskHeader && navigationType === "PUSH" && !preferInboxHistoryBack &&
+                    readIssueDetailHeaderSeed(location.state)?.id === issue.id}
                   executionBlocked={Boolean(issue.executionBlocker)}
                   interruption={issue.interruption}
                   retryPreparing={taskRetry.optimistic}
