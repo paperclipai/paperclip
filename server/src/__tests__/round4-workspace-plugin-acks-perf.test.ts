@@ -84,6 +84,26 @@ describe("Round 4 workspace_operations, plugin_lifecycle_acknowledgments, and co
     };
   }
 
+  /**
+   * Positive control for zero-seq-scan assertions: force a real sequential scan
+   * on the same connection and prove `pg_stat_user_tables.seq_scan` increments.
+   */
+  async function assertSeqScanCounterActive(relname: "workspace_operations" | "plugin_lifecycle_acknowledgments") {
+    const before = await readTableSeqScans(relname);
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL enable_indexscan = off`);
+      await tx.execute(sql`SET LOCAL enable_bitmapscan = off`);
+      await tx.execute(sql`SET LOCAL enable_indexonlyscan = off`);
+      await tx.execute(
+        relname === "workspace_operations"
+          ? sql`SELECT count(*) FROM workspace_operations`
+          : sql`SELECT count(*) FROM plugin_lifecycle_acknowledgments`,
+      );
+    });
+    const after = await readTableSeqScans(relname);
+    expect(after.seqScan - before.seqScan, `positive control seq_scan on ${relname}`).toBeGreaterThanOrEqual(1);
+  }
+
   beforeAll(async () => {
     process.env.DATABASE_POOL_MAX = "1";
     process.env.DATABASE_PREPARED_STATEMENTS = "true";
@@ -338,6 +358,7 @@ describe("Round 4 workspace_operations, plugin_lifecycle_acknowledgments, and co
       expect(nodes.some((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "workspace_operations")).toBe(false);
       expect(nodes.some((n) => n["Index Name"] === "workspace_operations_company_run_started_idx")).toBe(true);
 
+      await assertSeqScanCounterActive("workspace_operations");
       const before = await readTableSeqScans("workspace_operations");
       const notices = await pendingNativeRecoveryNotices(db, { companyId, issueId, runId });
       const after = await readTableSeqScans("workspace_operations");
@@ -400,6 +421,7 @@ describe("Round 4 workspace_operations, plugin_lifecycle_acknowledgments, and co
     }
 
     // Verify company-scoped sweepRuntimeControlOperations uses an index with 0 seq scans.
+    await assertSeqScanCounterActive("workspace_operations");
     const svc = workspaceOperationService(db);
     const before = await readTableSeqScans("workspace_operations");
     await svc.assertRuntimeControlAvailable({
@@ -535,6 +557,7 @@ describe("Round 4 workspace_operations, plugin_lifecycle_acknowledgments, and co
     ).toBe(true);
 
     // Verify live inbox.list() / inbox.hasPending() perform 0 seq scans on plugin_lifecycle_acknowledgments.
+    await assertSeqScanCounterActive("plugin_lifecycle_acknowledgments");
     const beforeScans = await readTableSeqScans("plugin_lifecycle_acknowledgments");
     expect(await inbox.hasPending(pluginCompanyId, ["agent_runtime"])).toBe(true);
     const listed = await inbox.list(pluginCompanyId, 50, undefined, ["agent_runtime"]);
@@ -573,6 +596,59 @@ describe("Round 4 workspace_operations, plugin_lifecycle_acknowledgments, and co
     expect(await inbox.list(pluginCompanyId, 50, undefined, ["agent"])).toEqual([]);
     expect(await inbox.hasPending(pluginCompanyId, ["agent", "agent_runtime"])).toBe(false);
     expect(await countAcks()).toBe(1);
+
+    // Seed 1,100 retained above-cursor late `create` acknowledgments on unrelated resources,
+    // plus a resume event on outOfOrderResourceId that moves its cursor past lateCreateEvent.
+    const retainedResources = Array.from({ length: 1100 }, () => randomUUID());
+    const retainedCreates: number[] = [];
+    for (let i = 0; i < retainedResources.length; i += 200) {
+      const slice = retainedResources.slice(i, i + 200);
+      await db.insert(resourceLifecycleEvents).values(
+        slice.map((resourceId) => ({
+          companyId: pluginCompanyId,
+          resourceType: "agent" as const,
+          resourceId,
+          action: "pause" as const,
+        })),
+      );
+      const creates = await db
+        .insert(resourceLifecycleEvents)
+        .values(
+          slice.map((resourceId) => ({
+            companyId: pluginCompanyId,
+            resourceType: "agent" as const,
+            resourceId,
+            action: "create" as const,
+          })),
+        )
+        .returning({ id: resourceLifecycleEvents.id });
+      retainedCreates.push(...creates.map((r) => r.id));
+    }
+    for (let i = 0; i < retainedCreates.length; i += 500) {
+      await db.insert(pluginLifecycleAcknowledgments).values(
+        retainedCreates.slice(i, i + 500).map((eventId) => ({ pluginId, eventId })),
+      );
+    }
+    expect(await countAcks()).toBe(1101);
+
+    // Advancing outOfOrderResourceId past lateCreateEvent prunes lateCreateEvent immediately
+    // via the stream-scoped branch while leaving all 1,100 retained above-cursor acks intact.
+    const [resumeEvent] = await db
+      .insert(resourceLifecycleEvents)
+      .values({ companyId: pluginCompanyId, resourceType: "agent", resourceId: outOfOrderResourceId, action: "resume" })
+      .returning({ id: resourceLifecycleEvents.id });
+    await inbox.acknowledge(pluginCompanyId, String(resumeEvent!.id));
+    expect(await countAcks()).toBe(1100);
+    const remainingLate = await db
+      .select()
+      .from(pluginLifecycleAcknowledgments)
+      .where(
+        and(
+          eq(pluginLifecycleAcknowledgments.pluginId, pluginId),
+          eq(pluginLifecycleAcknowledgments.eventId, lateCreateEvent!.id),
+        ),
+      );
+    expect(remainingLate).toEqual([]);
   });
 
   it("uses all consolidated partial indexes for workspace_operations migrations, chat_actions, and cost_events", async () => {
