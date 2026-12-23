@@ -1718,6 +1718,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/plugins/install",
   "POST /api/instance/database-backups",
   "GET /api/instance/server-metrics",
+  "GET /api/diagnostics/perf/runtime",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
@@ -11216,6 +11217,15 @@ registry.registerPath({
   summary: "Get this server process's load metrics",
   description: "Instance admins only: agent credentials and company members receive 403. Returns numbers for the one server process that answers: CPU, event-loop utilization and delay, statements per second, run event lateness and agent API pre-handler p99, missed lease renewals and dedicated database connection use, over about the last minute (windowMs). It returns 404 unless the operator set PAPERCLIP_SERVER_METRICS=true.",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/diagnostics/perf/runtime",
+  tags: ["instance"],
+  summary: "Get Node runtime and PostgreSQL catalog performance diagnostics",
+  description: "Instance admins only: unauthenticated callers, company members, and agent credentials receive 401/403. Returns a 5-second cached snapshot of Node process metrics (event-loop delay and utilization, CPU, memory, GC pauses, script worker pool counters, DB statement rate) plus read-only PostgreSQL system-catalog deltas (transaction/tuple rates, cache hit ratio, connection states, top user-table scan deltas, and UUID-scrubbed lock/idle-in-transaction contention summaries) with no SQL literals or PII.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── LLM text endpoints ───────────────────────────────────────────────────────

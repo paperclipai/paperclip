@@ -3,9 +3,15 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-wor
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
+import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
-import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer } from "./grok-wake-offer.js";
+import {
+  grokAssignmentInboxInstructions,
+  maybeIncludeGrokIntakeOffer,
+  maybeIncludeGrokWakeOffer,
+  previewGrokDirectChatTools,
+} from "./grok-wake-offer.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
@@ -150,6 +156,10 @@ const DIRECT_CHAT_INSTRUCTIONS =
 const GROK_DIRECT_CHAT_INSTRUCTIONS =
   "Answer self-contained requests from the supplied current message. After the final inbox drain, if there is no new follow_up for this assignment, make one paperclip_grok_finish call with report.name set to paperclip_finish and the exact reply in report.arguments.summary. Use the completion instructions below if inline reporting is unavailable. " +
   "Paperclip publishes the summary when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
+
+const GROK_DEFERRED_TOOL_INSTRUCTIONS =
+  "For an operation in deferredToolIds, after acceptance call paperclip_grok_read once with the same assignmentId to load the full catalog. " +
+  "For self-contained replies, use the supplied schemas and finish without reading again.";
 
 const GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS =
   "When the only requested deliverable is one exact task comment and posting at completion satisfies the request, put only the requested comment text in the paperclip_finish summary. Paperclip publishes that text when the task completes. " +
@@ -520,12 +530,16 @@ function createBroker(db: Db) {
         ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
       const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
       const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
-        ? { tools: tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) }
-        : {};
-      const ordinaryGrokTask = grok && issue?.workMode === "standard" && run?.invocationSource === "assignment" &&
-        !isConversation(issue) && issue.originKind !== "chat_channel" && !isExternalChatPresentationContext(run.contextSnapshot) &&
-        run.contextSnapshot?.skipIssueComment !== true && !readNativeReviewAssignmentContext(run.contextSnapshot) &&
+        ? tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
+        : undefined;
+      const standardLowRiskGrok = grok && issue?.workMode === "standard" &&
+        !readNativeReviewAssignmentContext(run?.contextSnapshot) && !isExternalChatPresentationContext(run?.contextSnapshot) &&
         resolveNativeCompletionPolicy(issue).risk === "low";
+      const toolPreview = standardLowRiskGrok && grokTools && assignment.status === "offered" && directChatReply
+        ? previewGrokDirectChatTools(grokTools)
+        : undefined;
+      const ordinaryGrokTask = standardLowRiskGrok && run?.invocationSource === "assignment" &&
+        !isConversation(issue) && issue.originKind !== "chat_channel" && run.contextSnapshot?.skipIssueComment !== true;
       const firstAssignmentMailboxId = grok && ["offered", "accepted"].includes(assignment.status)
         ? await db.transaction(async tx => {
           // Serialize with mailbox writers before choosing an anchor so an
@@ -545,9 +559,9 @@ function createBroker(db: Db) {
       const assignmentInboxAfter = firstAssignmentMailboxId === undefined ? undefined : Math.max(0, firstAssignmentMailboxId - 1);
       const assignmentInboxInstructions = assignmentInboxAfter === undefined
         ? ""
-        : " For pre-finish feedback on this assignment, call paperclip_grok_inbox({after: assignmentInboxAfter}) and page with its nextCursor. This is an assignment check only: keep your binding-wide cursor separate and use it for normal inbox drains.";
+        : ` ${grokAssignmentInboxInstructions()}`;
       return { assignmentId, revision: assignment.revision, status: assignment.status,
-        expiresAt: assignment.expiresAt, ...assignment.projection, ...grokTools,
+        expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
         requestOrigin: fromBotConversation ? (grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: (fromBotConversation
@@ -559,7 +573,8 @@ function createBroker(db: Db) {
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {
-          toolUsageInstructions: `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}` +
+          toolUsageInstructions: (toolPreview ? `${GROK_DEFERRED_TOOL_INSTRUCTIONS}\n\n` : "") +
+            `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}` +
             (canLookUpPostedComments ? `\n\n${GROK_POSTED_COMMENT_LOOKUP_INSTRUCTIONS}` : ""),
           taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
         } : {}),
@@ -634,6 +649,7 @@ function createBroker(db: Db) {
         limitations: [grok ? "Grok Bot manages the model and persistent context" : "OpenAI manages the model", "Token usage and provider cost unavailable", "Paperclip can revoke authority; global external stop is unconfirmed"] };
     },
     async requestTurn(principal: McpPrincipal, prompt: string, requestId: string, projectId?: string) {
+      const requestStartedAt = performance.now();
       const b = await principalBinding(principal);
       if (!z.uuid().safeParse(requestId).success || !prompt.trim() || prompt.length > 20_000) throw fail("Provide a bounded prompt and stable UUID requestId.");
       if (!await enabled(b.providerKind) || !(await this.bindingForAgent(b.companyId, b.agentId))?.wakeVerified) throw fail("External agent admission is unavailable.");
@@ -664,7 +680,7 @@ function createBroker(db: Db) {
           action: "dot.intake_created", entityType: "issue", entityId: issue.id, details: { bindingId: b.id, requestId } });
         return issue;
       });
-      const wake = await this.requestWork(principal, task.id, requestId);
+      const wake = await this.requestWork(principal, task.id, requestId, requestStartedAt);
       if (b.providerKind === "grok_bot") {
         return { ...wake, issueId: task.id, identifier: task.identifier, assignment: wake.assignment ?? null, instruction: wake.message };
       }
@@ -679,7 +695,7 @@ function createBroker(db: Db) {
       return { ...wake, issueId: task.id, identifier: task.identifier, assignment: assignment ?? null,
         instruction: wake.status === "admission_failed" ? wake.message : "Drain the inbox now. If assignment is present, read and accept it, then use its catalog. If admission is still pending, retry this provider’s request_turn tool with exactly the same requestId and prompt to check this intake; never create a second request. Events also notify queued work. This intake supplies normal run authority; no human needs to create a preliminary task." };
     },
-    async requestWork(principal: McpPrincipal, issueId: string, requestId: string) {
+    async requestWork(principal: McpPrincipal, issueId: string, requestId: string, requestStartedAt = performance.now()) {
       const b = await principalBinding(principal);
       if (!z.uuid().safeParse(requestId).success) throw fail("Use a stable UUID requestId.");
       const state = await enabled(b.providerKind) && await this.bindingForAgent(b.companyId, b.agentId);
@@ -689,13 +705,16 @@ function createBroker(db: Db) {
       const admissionMessage = "Normal admission determines when this task can run. Read the mailbox after its event.";
       const failureMessage = "The previous admission ended without an active assignment. Inspect the task's run and use normal task recovery after resolving the failure. This request ID retains its original receipt.";
       const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, b.companyId), eq(agentWakeupRequests.agentId, b.agentId), eq(agentWakeupRequests.idempotencyKey, key))).limit(1))[0];
-      const readReceipt = async (row: typeof agentWakeupRequests.$inferSelect | undefined, fallbackRunId: string | null = null) => {
-        if (row && row.payload?.issueId !== issueId) throw fail("requestId was reused for another task.");
-        const runId = row?.runId ?? fallbackRunId;
-        const [run] = runId ? await db.select({ status: heartbeatRuns.status, issueId: heartbeatRuns.nativeIssueId,
-          sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
+      const readRun = async (runId: string | null) => {
+        if (!runId) return undefined;
+        const [run] = await db.select({ status: heartbeatRuns.status, issueId: heartbeatRuns.nativeIssueId,
+          sessionId: heartbeatRuns.nativeSessionId, startedAt: heartbeatRuns.startedAt, phase: heartbeatRuns.nativePhase,
+        }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, b.companyId), eq(heartbeatRuns.agentId, b.agentId),
-        )).limit(1) : [];
+        )).limit(1);
+        return run;
+      };
+      const readReceipt = async (row: typeof agentWakeupRequests.$inferSelect | undefined, runId: string | null, run: Awaited<ReturnType<typeof readRun>>) => {
         if (grok) {
           const admissionStatus = run?.status ?? row?.status ?? "not_admitted";
           if (admissionStatus === "succeeded" || admissionStatus === "completed") {
@@ -723,19 +742,39 @@ function createBroker(db: Db) {
         }
         return { status: "requested", runId, message: admissionMessage };
       };
-      const replay = async (...args: Parameters<typeof readReceipt>) => {
-        let result = await readReceipt(...args);
-        // Give a starting Runner a short window to include its offer in this
-        // MCP response. A busy Bot or delayed admission returns immediately.
-        if (grok && !state.assignment && result.runId) {
-          for (const delay of [100, 200, 400, 800]) {
-            if (result.assignment || result.status !== "requested"
-              || !["running", "queued"].includes(result.admissionStatus ?? "")) break;
-            await new Promise(resolve => setTimeout(resolve, delay));
-            result = await readReceipt(...args);
+      const replay = async (row: typeof agentWakeupRequests.$inferSelect | undefined, fallbackRunId: string | null = null) => {
+        if (row && row.payload?.issueId !== issueId) throw fail("requestId was reused for another task.");
+        const runId = row?.runId ?? fallbackRunId;
+        const observer = grok && !state.assignment && runId ? grokIntakeOfferSignals(db).observe(runId) : null;
+        const nextWait = createGrokIntakeOfferWait(issueId, requestStartedAt);
+        let waited = false;
+        const checkCurrentBinding = async () => {
+          const current = await principalBinding(principal);
+          if (current.id !== b.id || current.generation !== b.generation) throw fail("Binding changed while waiting for admission.");
+        };
+        try {
+          let run = await readRun(runId);
+          let result = await readReceipt(row, runId, run);
+          while (observer && !result.assignment && result.status === "requested") {
+            if (waited && result.admissionStatus === "running") await checkCurrentBinding();
+            const waitMs = nextWait(result.admissionStatus, run);
+            if (!waitMs) break;
+            await observer.wait(waitMs);
+            waited = true;
+            run = await readRun(runId);
+            result = await readReceipt(row, runId, run);
           }
+          if (!waited) return result;
+          if (!result.assignment) {
+            await checkCurrentBinding();
+            return result;
+          }
+          const { assignment } = await authorizeAssignment(principal, result.assignment.id);
+          if (assignment.status === "offered" && assignment.acceptBy <= new Date()) throw fail("The offer expired while waiting for admission.");
+          return { ...result, assignment: { id: assignment.id, status: assignment.status } };
+        } finally {
+          observer?.close();
         }
-        return result;
       };
       // A retry is a receipt read, including after the task yielded or finished.
       const old = await receipt();

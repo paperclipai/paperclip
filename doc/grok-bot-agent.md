@@ -62,8 +62,10 @@ Assign ordinary tasks to the agent. Read its progress, answer its question cards
 and review its documents and files in the task thread. The Bot can initiate a
 new task from its Grok conversation through the admitted work-session tools.
 The originating conversation checks the same request while admission is queued.
-Neither immediate nor delayed Bot-initiated admission sends that assignment back
-through the routine. Keep the request ID and arguments stable. Set
+A recently started Runner can return its offer in that call. Paperclip gives
+startup up to 15 seconds within the admission request before returning a pending
+receipt. Bot-initiated admission delivers its offer to the originating
+conversation. Keep the request ID and arguments stable. Set
 `includeAssignment: true` on `paperclip_grok_request_turn` or
 `paperclip_grok_request_work` to get the current `offer` with the admission
 receipt. Use that offer directly. If only an assignment ID is available,
@@ -106,6 +108,14 @@ Paperclip can wait up to twelve seconds for the acceptance receipt. If the
 call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
+
+An offered assignment for a verified message from the pairing operator in a
+personal Paperclip chat can include `deferredToolIds`. The `tools` field
+includes the completion, context, history, and progress schemas. For an
+operation listed in `deferredToolIds`, accept the offer and call
+`paperclip_grok_read` once with the same assignment ID to get the full
+catalog. A self-contained reply uses the supplied schemas and can finish
+without a second read.
 
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
