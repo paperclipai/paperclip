@@ -53,6 +53,7 @@ import { coordinationRoutes } from "../routes/coordination.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
+import * as dotFeedback from "../services/dot-assignment-follow-up.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
@@ -2163,6 +2164,142 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
+  function grokChatReplyInput(assignmentId: string, requestId: string, reportRequestId: string,
+    work: Awaited<ReturnType<typeof startGrokChatAssignment>>["work"], summary: string) {
+    return { assignmentId, requestId, name: "paperclip_grok_report_and_finish", arguments: { reportRequestId, report: {
+      name: "paperclip_finish", arguments: {
+        reportedWorkDisposition: "completed", summary, completionClaim: {
+          contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+          criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+          remainingWork: [],
+        }, evidence: [], verification: [],
+      },
+    } } };
+  }
+
+  it("returns the governed Grok report and finish through the existing tool envelope", async () => {
+    const requestId = randomUUID(), reportRequestId = randomUUID();
+    const held = holdGrokOperation(requestId);
+    const { assignmentId, assignment, issueId, acceptance, call, status, work, close } =
+      await startGrokChatAssignment("What is three times fifteen?", "paperclip", randomUUID(), true).catch(error => {
+        held.close();
+        throw error;
+      });
+    try {
+      expect(acceptance).toMatchObject({ status: "accepted", feedback: { status: "clear" },
+        completionInstructions: expect.stringContaining('name: "paperclip_grok_report_and_finish"') });
+      const summary = "Forty-five.";
+      const input = grokChatReplyInput(assignmentId, requestId, reportRequestId, work, summary);
+      const invalid = await call.send("paperclip_grok_tool", {
+        ...input, arguments: { ...input.arguments, reportRequestId: requestId },
+      });
+      expect(invalid.body.result).toMatchObject({ isError: true });
+      const [finished] = await Promise.all([
+        call("paperclip_grok_tool", input),
+        (async () => {
+          try {
+            await held.waitForForward();
+            await delay(1_800); // test-budget:allow-sleep: Exercise the connected finish wait past the short operation deadline.
+          } finally { held.release(); }
+        })(),
+      ]);
+      expect(finished).toMatchObject({ phase: "finish", status: "completed" });
+      expect(await status(reportRequestId)).toMatchObject({ status: "completed", isError: false,
+        result: { completionReport: { summary } } });
+      expect(await status(requestId)).toMatchObject({ status: "completed" });
+      await vi.waitFor(async () => expect(await db.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
+        .toEqual([{ body: summary }]));
+    } finally {
+      held.close();
+      await close();
+    }
+  }, 30_000);
+
+  it("surfaces a Grok correction arriving after acceptance before reserving a report and resumes a pending report", async () => {
+    const acceptId = randomUUID(), requestId = randomUUID(), reportRequestId = randomUUID();
+    const held = holdGrokOperation(reportRequestId);
+    const { f, heartbeat, issueId, assignmentId, assignment, acceptance, call, status, work, close } =
+      await startGrokChatAssignment("What is twenty-six plus six?", "paperclip", acceptId).catch(error => {
+        held.close();
+        throw error;
+      });
+    try {
+      expect(acceptance).toMatchObject({ status: "accepted", feedback: { status: "clear" } });
+      const issue = (await issueService(db).getById(issueId))!;
+      const resume = Promise.withResolvers<void>();
+      let reachedCheckpoint = false;
+      const publish = dotFeedback.publishDeferredGrokChatFeedback;
+      const checkpoint = vi.spyOn(dotFeedback, "publishDeferredGrokChatFeedback").mockImplementation(async (...args) => {
+        await publish(...args);
+        if (args[3] !== assignmentId || reachedCheckpoint) return;
+        reachedCheckpoint = true;
+        await resume.promise;
+      });
+      const operations = () => db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(and(eq(dotRunnerOperations.assignmentId, assignmentId), inArray(dotRunnerOperations.requestId, [requestId, reportRequestId])));
+      const stale = grokChatReplyInput(assignmentId, requestId, reportRequestId, work, "Twenty-six plus six is thirty-two.");
+      const [blocked, correction] = await Promise.all([
+        call("paperclip_grok_tool", stale),
+        (async () => {
+          try {
+            await vi.waitFor(() => expect(reachedCheckpoint).toBe(true));
+            const comment = await issueService(db).addComment(issueId, "Correction: use twenty-seven plus six.",
+              { userId: f.userId }, { clientRequestId: randomUUID() });
+            await deliverConversationComments(db, issue, heartbeat.wakeup);
+            expect((await f.broker.mailbox(f.principal)).items).toContainEqual(expect.objectContaining({
+              assignmentId, kind: "follow_up", references: expect.objectContaining({ commentId: comment.id }),
+            }));
+            return comment;
+          } finally { resume.resolve(); }
+        })(),
+      ]).finally(() => checkpoint.mockRestore());
+      expect(blocked).toMatchObject({ phase: "feedback", status: "feedback_required" });
+      expect(await operations()).toEqual([]);
+      expect(await call("paperclip_grok_accept", { assignmentId, requestId: acceptId }))
+        .toMatchObject({ status: "accepted", feedback: { status: "feedback_required" } });
+      expect(await db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(and(eq(dotRunnerOperations.assignmentId, assignmentId), sql`${dotRunnerOperations.command}->>'action' = 'accept'`)))
+        .toEqual([{ requestId: acceptId }]);
+      const wake = async () => (await db.select().from(agentWakeupRequests).where(
+        eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${correction.id}`)))[0];
+      expect(await wake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+
+      const historyId = randomUUID();
+      const history = await call("paperclip_grok_tool", { assignmentId, requestId: historyId, name: "get_task_history", arguments: {} });
+      expect(history).toMatchObject({ status: "completed", isError: false, result: {
+        comments: expect.arrayContaining([expect.objectContaining({ id: correction.id, body: correction.body })]),
+      } });
+      expect(await wake()).toMatchObject({ status: "coalesced", runId: assignment.runId });
+
+      const summary = "Twenty-seven plus six is thirty-three.";
+      const input = grokChatReplyInput(assignmentId, requestId, reportRequestId, work, summary);
+      try {
+        const [pending] = await Promise.all([
+          call("paperclip_grok_tool", input),
+          held.waitForForward().then(() => held.setDisconnected(true)),
+        ]);
+        expect(pending).toMatchObject({ phase: "report", status: "pending", requestId: reportRequestId, finishRequestId: requestId });
+        expect(await operations()).toEqual([{ requestId: reportRequestId }]);
+      } finally {
+        held.setDisconnected(false);
+        held.release();
+      }
+      await vi.waitFor(async () => expect(await status(reportRequestId)).toMatchObject({ status: "completed", isError: false }));
+      const lost = await call.send("paperclip_grok_tool", input).set("X-Test-Drop-Response", "1")
+        .then(() => null, (error: NodeJS.ErrnoException) => error.code);
+      expect(lost).toBe("ECONNRESET");
+      expect(await status(requestId)).toMatchObject({ status: "completed" });
+      await vi.waitFor(async () => expect(await db.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
+        .toEqual([{ body: summary }]));
+      expect(await operations()).toHaveLength(2);
+    } finally {
+      held.close();
+      await close();
+    }
+  }, 30_000);
+
   it("publishes one exact ordinary task comment from the accepted Grok finish summary", async () => {
     const answer = "17 + 25 = 42";
     const prompt = `Post exactly one task comment with this one line: ${answer}. Mark the task Done.`;
@@ -2409,6 +2546,12 @@ describe("durable Dot Runner integration", () => {
       const wake = async () => (await db.select().from(agentWakeupRequests).where(
         eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${correctionId}`)))[0];
       expect(await wake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      if (mode === "read") {
+        const [binding] = await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, f.snapshot.bindingId));
+        const authorize = vi.fn(async () => true);
+        await dotFeedback.publishDeferredGrokChatFeedback(db, binding!, authorize, randomUUID());
+        expect(authorize).not.toHaveBeenCalled();
+      }
       const inbox = await call("paperclip_grok_inbox", { after: 0 });
       const refs = inbox.items.filter((item: { kind: string; assignmentId: string }) => item.kind === "follow_up" && item.assignmentId === assignmentId);
       expect(refs).toHaveLength(mode === "attachment" ? 0 : 1);

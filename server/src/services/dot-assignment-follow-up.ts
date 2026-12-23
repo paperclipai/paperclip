@@ -13,6 +13,20 @@ type GrokChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
   "id" | "companyId" | "agentId" | "generation" | "operatorId"
 >;
 
+export async function hasUnreadGrokChatFeedback(db: Pick<Db, "select">, binding: GrokChatBinding,
+  assignmentId: string, issueId: string): Promise<boolean> {
+  const commentId = sql`(${dotMailboxItems.references}->>'commentId')`;
+  const [item] = await db.select({ id: dotMailboxItems.id }).from(dotMailboxItems)
+    .innerJoin(issueComments, and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, issueId),
+      sql`${issueComments.id} = case when ${commentId} ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+        then ${commentId}::uuid end`, isNull(issueComments.deletedAt)))
+    .where(and(eq(dotMailboxItems.companyId, binding.companyId), eq(dotMailboxItems.bindingId, binding.id),
+      eq(dotMailboxItems.bindingGeneration, binding.generation), eq(dotMailboxItems.assignmentId, assignmentId),
+      eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`))
+    .limit(1);
+  return !!item;
+}
+
 function directGrokChatFeedback(binding: GrokChatBinding, issueId: string, generation: number) {
   return and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.authorUserId, binding.operatorId), eq(issueComments.origin, "comment"),
@@ -29,6 +43,7 @@ function directGrokChatFeedback(binding: GrokChatBinding, issueId: string, gener
  * until an accepted, successful history receipt returns the exact comment. */
 export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatBinding,
   authorize: (database: Db, assignmentId: string) => Promise<boolean>,
+  assignmentId?: string,
 ): Promise<void> {
   const pending = and(eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
     eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, binding.operatorId),
@@ -37,6 +52,7 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
     isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'dotAssignmentFollowUp' is null`);
   const liveAssignment = and(eq(dotRunnerAssignments.companyId, binding.companyId), eq(dotRunnerAssignments.agentId, binding.agentId),
     eq(dotRunnerAssignments.bindingId, binding.id), eq(dotRunnerAssignments.bindingGeneration, binding.generation),
+    assignmentId === undefined ? undefined : eq(dotRunnerAssignments.id, assignmentId),
     inArray(dotRunnerAssignments.status, ["offered", "accepted"]), gt(dotRunnerAssignments.expiresAt, new Date()));
   const savedRunId = sql`${agentWakeupRequests.payload}->>${GROK_CHAT_FOLLOW_UP_RUN_KEY}::text`;
   const candidates = await db.select({ wakeId: agentWakeupRequests.id, assignmentId: dotRunnerAssignments.id,
