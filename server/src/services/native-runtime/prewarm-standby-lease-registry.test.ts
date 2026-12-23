@@ -105,8 +105,14 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     expect(registry.size).toBe(0);
   });
 
+  const originalStandbyEnabled = process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
+
   afterEach(() => {
-    delete process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
+    if (originalStandbyEnabled === undefined) {
+      delete process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
+    } else {
+      process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = originalStandbyEnabled;
+    }
     vi.restoreAllMocks();
   });
 
