@@ -3,7 +3,7 @@
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import {
   buildAgentMentionHref,
@@ -2656,6 +2656,7 @@ beforeEach(() => {
       currentAssigneeValue: "user:u1", suggestedAssigneeValue: "",
       reassignOptions: [{ id: "agent:a1", label: "Alpha" }, { id: "user:u1", label: "Me" }],
       ...(picker === "run settings" ? { companyId: "company-1", modelAgents: new Map<string, Agent>() } : {}) };
+    onTestFinished(() => { vi.unstubAllGlobals(); });
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     render(<QueryClientProvider client={new QueryClient()}><TaskChatComposer {...props} /></QueryClientProvider>);
     if (pick) {
