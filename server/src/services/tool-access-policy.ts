@@ -46,6 +46,7 @@ import type {
 } from "@paperclipai/shared";
 import { toolPolicyConditionsSchema } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
+import { isUniqueViolation } from "../db-errors.js";
 import {
   effectiveToolProfileBindings,
   isConnectionAccessProfile,
@@ -1586,6 +1587,8 @@ export type DecidedToolAccessContext = {
   /** @internal */
   readonly loaded: unknown;
 };
+
+const TOOL_POLICY_COMPANY_NAME_UNIQUE = "tool_policies_company_name_uq";
 
 export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
   ensureToolAccessReadCacheHooks(db);
@@ -4014,7 +4017,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     listTrustRules,
     revokeTrustRule,
     ensureNoDuplicatePolicyNameError: (error: unknown) => {
-      if (error instanceof Error && /duplicate key value/.test(error.message)) {
+      if (isUniqueViolation(error, TOOL_POLICY_COMPANY_NAME_UNIQUE)) {
         throw conflict("A tool policy with that name already exists");
       }
       throw error;
