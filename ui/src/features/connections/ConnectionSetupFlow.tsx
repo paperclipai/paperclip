@@ -26,7 +26,6 @@ export { StepHeader } from "./ConnectionSetupHeader";
 import { connectionInstructionsConfig } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
-import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
@@ -67,7 +66,6 @@ import type {
 import {
   aiConnectionMetadataSchema,
   isRemoteMcpConnectorId,
-  isMemoryConnectorId,
   isRemoteMcpConnectorMethod,
   connectionMethodAcceptsCustomerOAuthClient,
   connectionMethodRequiresConfiguration,
@@ -640,7 +638,6 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const [searchParams] = useSearchParams();
   const params = useParams<{ appKey?: string }>();
   const { selectedCompanyId } = useCompany();
-  const memory = useMemoryConnectorsEnabled();
   const availability = useConnectorAvailability();
   const interactionId = props.interactionId || searchParams.get("intent") || undefined;
   const source = (props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey"))?.trim() || undefined;
@@ -652,7 +649,7 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   }, [interactionId, selectedCompanyId, source]);
   const existingId = props.configuredConnection?.id || searchParams.get("resume") || searchParams.get("reconnect") || draftId;
   const requestedDefinition = getConnectableAppDefinition(source ?? "");
-  const lookup = Boolean(existingId && (!source || isRemoteMcpConnectorId(source) || isMemoryConnectorId(source) || requestedDefinition?.experimentalFeatureKey));
+  const lookup = Boolean(existingId && (!source || isRemoteMcpConnectorId(source) || requestedDefinition?.experimentalFeatureKey));
   const existing = useQuery({ queryKey: ["tools", "connection", existingId], queryFn: () => toolsApi.getConnection(existingId!), enabled: lookup });
   const applications = useQuery({ ...toolApplicationsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
   const connections = useQuery({ ...toolConnectionsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
@@ -672,10 +669,6 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
     if (availability.failed) return <p role="alert" className="p-6 text-destructive text-sm">Could not load connector availability. Refresh to try again.</p>;
     const disabled = gatedDefinitions.find(app => !availability.enabled(app));
     if (disabled) return <p role="status" className="p-6 text-sm text-muted-foreground">{disabled.name} is not available on this instance.</p>;
-  }
-  if (isMemoryConnectorId(provider) && !(existing.data && existing.data.status !== "draft" && existing.data.config?.sourceTemplateKey === provider)) {
-    if (!memory.loaded) return <p className="p-6 text-sm text-muted-foreground">Loading connection settings…</p>;
-    if (!memory.enabled) return <p role="status" className="p-6 text-sm text-muted-foreground">Enable memory connectors in Settings → Experimental to set up this connection.</p>;
   }
   if (!props.byoOnly && (props.credentialSource ?? "paperclip_vault") === "paperclip_vault"
     && isRemoteMcpConnectorId(provider) && (!method || isRemoteMcpConnectorMethod(provider, method))) {
@@ -722,7 +715,6 @@ function StandardConnectionSetupFlow({
   const routeParams = useParams<{ appKey?: string }>();
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
-  const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
@@ -1310,13 +1302,12 @@ function StandardConnectionSetupFlow({
   // Use the same visible catalog for cards and every branded URL shortcut.
   // Generic custom URLs remain usable without selecting a hidden provider.
   const visibleGalleryApps = useMemo(
-    () => (galleryQuery.data?.apps ?? []).filter((app) => (memoryConnectorsEnabled || !isMemoryConnectorId(app.slug))
-      && connectorAvailability.enabled(app)).filter((app) =>
+    () => (galleryQuery.data?.apps ?? []).filter((app) => connectorAvailability.enabled(app)).filter((app) =>
       chatProviderVisible(app.slug, chatConnectorsEnabled) ||
       !app.methods.some((method) => method.purpose === "channel") ||
       appSupportsToolCatalogSetup(app),
     ),
-    [galleryQuery.data, chatConnectorsEnabled, memoryConnectorsEnabled, connectorAvailability.enabled],
+    [galleryQuery.data, chatConnectorsEnabled, connectorAvailability.enabled],
   );
   const cloudInstance = useCloudInstance();
   const bundledRequestedDefinition = requestedAppKey

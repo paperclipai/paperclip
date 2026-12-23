@@ -1,13 +1,25 @@
 import {
   ENVIRONMENT_TASK_ERROR_CODES,
+  environmentTaskErrorCodeData,
   environmentTaskOperationSchema,
+  JSONRPC_ERROR_CODES,
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
+  PluginEnvironmentTaskError,
+  PluginWorkspaceOperationError,
+  readEnvironmentTaskErrorCode,
+  readEnvironmentTaskErrorDiagnostic,
+  readWorkspaceOperationFailureReason,
   WORKSPACE_OPERATION_FAILURE_REASONS,
+  workspaceOperationErrorData,
   type PluginEnvironmentTaskErrorCode,
   type PluginEnvironmentTaskOperation,
   type PluginWorkspaceOperationFailureReason,
 } from "@paperclipai/plugin-sdk";
+import {
+  PLUGIN_WORKER_UNAVAILABLE_CODE,
+  PluginWorkerUnavailableError,
+} from "./plugin-worker-unavailable-error.js";
 import { workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 export {
   PLUGIN_TASK_OPERATION_FAILED_CODE,
@@ -118,9 +130,91 @@ export function isNonRetryablePluginTaskError(
   return false;
 }
 
+function isJsonRpcCallErrorLike(value: unknown): value is JsonRpcCallError {
+  if (value instanceof JsonRpcCallError) return true;
+  if (!(value instanceof Error) || value.name !== "JsonRpcCallError") return false;
+  const code = (value as { code?: unknown }).code;
+  return typeof code === "number" && Number.isInteger(code);
+}
+
 function readPluginRpcError(error: unknown): JsonRpcCallError | null {
   for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-    if (current instanceof JsonRpcCallError) return current;
+    if (isJsonRpcCallErrorLike(current)) return current;
+    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return null;
+}
+
+export type PluginTaskHostErrorCode =
+  | "worker_unavailable"
+  | "transport_unavailable"
+  | "replacement_unavailable";
+
+export class PluginTaskHostError extends Error {
+  readonly hostCode: PluginTaskHostErrorCode;
+
+  constructor(hostCode: PluginTaskHostErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "PluginTaskHostError";
+    this.hostCode = hostCode;
+  }
+}
+
+interface HostTaskClassification {
+  rpcErrorCode: PluginTaskRpcErrorCodeName;
+  cause: PluginTaskErrorCause;
+  retryable: boolean;
+}
+
+const HOST_ERROR_CLASSIFICATIONS: Readonly<Record<PluginTaskHostErrorCode, HostTaskClassification>> = {
+  worker_unavailable: { rpcErrorCode: "worker_unavailable", cause: "worker_unavailable", retryable: true },
+  transport_unavailable: { rpcErrorCode: "worker_unavailable", cause: "upstream_transport_error", retryable: true },
+  replacement_unavailable: { rpcErrorCode: "unknown", cause: "worker_exception", retryable: true },
+};
+
+const NON_RETRYABLE_STANDARD_JSONRPC_CODES: ReadonlySet<number> = new Set([
+  JSONRPC_ERROR_CODES.PARSE_ERROR,
+  JSONRPC_ERROR_CODES.INVALID_REQUEST,
+  JSONRPC_ERROR_CODES.INVALID_PARAMS,
+]);
+
+function classifyExternalHostError(current: unknown): HostTaskClassification | null {
+  if (current instanceof PluginTaskHostError) {
+    return HOST_ERROR_CLASSIFICATIONS[current.hostCode];
+  }
+  if (current instanceof PluginWorkerUnavailableError) {
+    return HOST_ERROR_CLASSIFICATIONS.worker_unavailable;
+  }
+  if (!current || typeof current !== "object") return null;
+  const record = current as { code?: unknown; name?: unknown; message?: unknown };
+  if (record.code === PLUGIN_WORKER_UNAVAILABLE_CODE) {
+    return HOST_ERROR_CLASSIFICATIONS.worker_unavailable;
+  }
+  if (
+    record.name === "TimeoutError" ||
+    record.message === "native_execution_startup_expired" ||
+    record.message === "Task asset preparation timed out"
+  ) {
+    return { rpcErrorCode: "timeout", cause: "rpc_timeout", retryable: true };
+  }
+  if (typeof record.message === "string" && /^Failed to send "[^"]+" to worker(?:$|: )/.test(record.message)) {
+    return HOST_ERROR_CLASSIFICATIONS.transport_unavailable;
+  }
+  if (
+    record.message === "native_execution_startup_completed" ||
+    record.message === "Plugin is held for idle sleep" ||
+    record.message === "Plugin startup group is retiring" ||
+    record.message === "Provider inspection concurrency limit reached"
+  ) {
+    return HOST_ERROR_CLASSIFICATIONS.worker_unavailable;
+  }
+  return null;
+}
+
+function readHostTaskClassification(error: unknown): HostTaskClassification | null {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    const classified = classifyExternalHostError(current);
+    if (classified) return classified;
     current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
   }
   return null;
@@ -128,10 +222,27 @@ function readPluginRpcError(error: unknown): JsonRpcCallError | null {
 
 export function readPluginRpcErrorCodeName(error: unknown): PluginTaskRpcErrorCodeName | null {
   const rpcError = readPluginRpcError(error);
-  if (rpcError && Object.prototype.hasOwnProperty.call(PLUGIN_RPC_ERROR_CODE_NAMES, rpcError.code)) {
-    return PLUGIN_RPC_ERROR_CODE_NAMES[rpcError.code]!;
+  if (rpcError) {
+    if (Object.prototype.hasOwnProperty.call(PLUGIN_RPC_ERROR_CODE_NAMES, rpcError.code)) {
+      return PLUGIN_RPC_ERROR_CODE_NAMES[rpcError.code]!;
+    }
+    if (rpcError.code === JSONRPC_ERROR_CODES.METHOD_NOT_FOUND) {
+      return "method_not_implemented";
+    }
+    return "unknown";
   }
-  return null;
+  return readHostTaskClassification(error)?.rpcErrorCode ?? null;
+}
+
+export function hasClassifiedPluginTaskFailure(error: unknown): boolean {
+  return (
+    readPluginRpcError(error) !== null ||
+    readHostTaskClassification(error) !== null ||
+    readEnvironmentTaskErrorCode(error) !== null ||
+    readEnvironmentTaskErrorDiagnostic(error) !== null ||
+    readWorkspaceOperationFailureReason(error) !== null ||
+    readPluginTaskError(error) !== null
+  );
 }
 
 function readStructuredHttpStatus(error: JsonRpcCallError | null): number | null {
@@ -159,6 +270,15 @@ export function classifyPluginTaskRpcError(
   if (workspaceFailureReason) {
     return { retryable: !NON_RETRYABLE_WORKSPACE_FAILURE_REASONS.has(workspaceFailureReason) };
   }
+  const rpcError = readPluginRpcError(error);
+  if (!rpcError) {
+    const hostClassification = readHostTaskClassification(error);
+    if (hostClassification) {
+      return { cause: hostClassification.cause, retryable: hostClassification.retryable };
+    }
+  } else if (NON_RETRYABLE_STANDARD_JSONRPC_CODES.has(rpcError.code)) {
+    return { cause: "invalid_request", retryable: false };
+  }
   if (!rpcErrorCode) return {};
   if (rpcErrorCode === "timeout") return { cause: "rpc_timeout", retryable: true };
   if (rpcErrorCode === "worker_unavailable") return { cause: "worker_unavailable", retryable: true };
@@ -166,7 +286,6 @@ export function classifyPluginTaskRpcError(
     return { cause: rpcErrorCode as PluginTaskErrorCause, retryable: false };
   }
 
-  const rpcError = readPluginRpcError(error);
   const structuredStatus = readStructuredHttpStatus(rpcError);
   if (structuredStatus !== null) {
     if (structuredStatus === 429) return { cause: "upstream_rate_limited", retryable: true };
@@ -255,4 +374,38 @@ export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMet
     current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
   }
   return null;
+}
+
+export function buildPluginTaskOperationError(
+  operationKind: PluginEnvironmentTaskOperation["kind"],
+  error: unknown,
+  extras?: {
+    credentialHandoffReason?: string | null;
+    credentialWritebackDiagnostic?: unknown;
+  },
+): Error {
+  const innerPluginTaskError = readPluginTaskError(error);
+  const code = readEnvironmentTaskErrorCode(error);
+  const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
+  const rpcErrorCode = readPluginRpcErrorCodeName(error);
+  const classification = classifyPluginTaskRpcError(error, rpcErrorCode, code, workspaceFailureReason);
+  const pluginTaskError: PluginTaskOperationErrorMetadata = innerPluginTaskError ?? {
+    operation: operationKind,
+    ...(code ? { errorCode: code } : {}),
+    ...(rpcErrorCode ? { rpcErrorCode } : {}),
+    ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
+    ...(classification.cause ? { cause: classification.cause } : {}),
+    ...(classification.retryable !== undefined ? { retryable: classification.retryable } : {}),
+  };
+  const message = pluginTaskOperationFailureMessage(pluginTaskError, code, workspaceFailureReason);
+  return Object.assign(new Error(message), {
+    ...(code
+      ? { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError(code)) }
+      : workspaceFailureReason
+        ? { data: workspaceOperationErrorData(new PluginWorkspaceOperationError(workspaceFailureReason)) }
+        : {}),
+    pluginTaskError,
+    ...(extras?.credentialHandoffReason ? { credentialHandoffReason: extras.credentialHandoffReason } : {}),
+    ...(extras?.credentialWritebackDiagnostic ? { credentialWritebackDiagnostic: extras.credentialWritebackDiagnostic } : {}),
+  });
 }

@@ -3069,7 +3069,8 @@ export async function executeNativeSession(
       await persistCheckpoint(snapshot, signal);
       return snapshot;
     };
-    const recoveredSnapshot = await session.snapshot();
+    const liveRecovery = recovered && persistedSession ? await session.recoverySnapshot?.(persistedSession) : undefined;
+    const recoveredSnapshot = liveRecovery?.checkpoint ?? await session.snapshot();
     const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
@@ -3282,7 +3283,8 @@ export async function executeNativeSession(
             terminal: completionSnapshot.terminal,
             turnId:
               completionSnapshot.activeTurnId ??
-              completedSemanticResultTurnId(completionSnapshot),
+              completedSemanticResultTurnId(completionSnapshot) ??
+              (completionSnapshot === liveRecovery?.checkpoint ? liveRecovery.settledResultTurnId : null),
           }
         : null;
     if (!completed) {

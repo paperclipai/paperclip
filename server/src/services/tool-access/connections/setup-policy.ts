@@ -1,5 +1,4 @@
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
-import { isMemoryConnectorId } from "@paperclipai/shared";
 import { instanceSettingsService } from "../../instance-settings.js";
 import type { Db } from "@paperclipai/db";
 import { toolConnections } from "@paperclipai/db";
@@ -20,15 +19,12 @@ export function connectionSetupApp(applicationKey: unknown, sourceTemplateKey: u
 }
 
 export function createConnectionSetupPolicy(db: Db) {
-  async function assertExperimentalConnectorSetupEnabled(provider: unknown, existing = false) {
+  async function assertExperimentalConnectorSetupEnabled(provider: unknown, _existing = false) {
     const app = typeof provider === "string" ? getConnectableAppDefinition(provider) : null;
-    if (!app?.experimentalFeatureKey && (existing || !isMemoryConnectorId(provider))) return;
+    if (!app?.experimentalFeatureKey) return;
     const settings = await instanceSettingsService(db).getExperimental();
-    if (app && !isConnectorFeatureEnabled(app, settings)) {
+    if (!isConnectorFeatureEnabled(app, settings)) {
       throw forbidden(`${app.name} is unavailable on this instance`, { code: "connector_disabled" });
-    }
-    if (!existing && isMemoryConnectorId(provider) && !settings.enableMemoryConnectors) {
-      throw forbidden("Enable memory connectors in Settings → Experimental to set up this connection", { code: "memory_connectors_disabled" });
     }
   }
 

@@ -114,7 +114,7 @@ export const ModelJourney: Story = { play: async ({ canvasElement }) => {
   const screen = await selectCodex(canvasElement);
   await userEvent.click(await screen.findByRole("checkbox", { name: "Change default model" }));
   await userEvent.click(screen.getByRole("button", { name: "Model" }));
-  await userEvent.click(await screen.findByRole("option", { name: "gpt-5.5" }));
+  await userEvent.click(await screen.findByRole("option", { name: "GPT 5.5" }));
   await expect(screen.getByRole("button", { name: "Update 3 agents" })).toBeEnabled();
   await userEvent.click(screen.getByRole("button", { name: "Update 3 agents" }));
   await expect(await within(canvasElement).findByText("Updated 3 Codex agents.")).toBeVisible();

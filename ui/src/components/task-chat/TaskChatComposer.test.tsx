@@ -22,6 +22,7 @@ import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { clearCachedComposerModels } from "../../lib/composer-model-cache";
 import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
@@ -3062,6 +3063,7 @@ beforeEach(() => {
     const resetCatalog = () => {
       render(<></>);
       client.clear();
+      clearCachedComposerModels("task-company");
       client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     };
     const waitForEffort = () => vi.waitFor(async () => {

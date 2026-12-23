@@ -445,7 +445,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
         }],
       };
     }
-    if (profile.provider !== "cursor_cloud" && context.executionTarget?.kind === "remote" && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) {
+    if (profile.provider !== "cursor_cloud" && profile.provider !== "azure_foundry" && context.executionTarget?.kind === "remote" && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) {
       // Managed connections probe through testManagedEnvironment. This path has
       // none, which a plugin Runner-task environment never runs.
       return pluginRunnerAiConnectionRequiredTestResult("paperclip_runner");
@@ -605,6 +605,30 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
         }],
       };
     }
+    if (profile.provider === "azure_foundry") {
+      if (context.executionTarget?.kind === "remote") {
+        return {
+          adapterType: "paperclip_runner",
+          status: "fail" as const,
+          testedAt: new Date().toISOString(),
+          checks: [{
+            code: "azure_foundry_local_controller_required",
+            level: "error" as const,
+            message: "Select a local Paperclip controller. Microsoft Foundry hosts the remote agent execution environment.",
+          }],
+        };
+      }
+      return {
+        adapterType: "paperclip_runner",
+        status: "pass" as const,
+        testedAt: new Date().toISOString(),
+        checks: [{
+          code: "azure_foundry_profile_selected",
+          level: "info" as const,
+          message: `Microsoft Foundry hosted agent ${profile.foundryAgentName} (${profile.foundryProtocol}) is configured on connection ${profile.connectionId}. Transient credentials and run-scoped MCP tokens are minted per turn.`,
+        }],
+      };
+    }
     if (profile.provider === "codex") {
       const { testNativeRunnerAuthentication } = await import("../services/native-runtime/setup-readiness.js");
       return testNativeRunnerAuthentication(context, "codex", profile.model);
@@ -639,6 +663,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
   requiresMaterializedRuntimeSkills: false,
   getRuntimeCommandSpec: (config) => config.provider === "claude_managed"
     || config.provider === "aws_agentcore"
+    || config.provider === "azure_foundry"
     || config.provider === "acpx"
     || config.provider === "cursor_cloud"
     ? { command: "paperclip-runnerd", detectCommand: null, installCommand: null }

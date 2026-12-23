@@ -1,7 +1,7 @@
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronsUpDown, MoreVertical, PanelLeftOpen, Plus, Search, Settings2, Users, X } from "lucide-react";
+import { ChevronsUpDown, CircleCheck, MoreVertical, PanelLeftOpen, Plus, Search, Settings2, Users, X } from "lucide-react";
 import { SortablePinnedList, SortablePinnedRow } from "./PinnedNavigationList";
 import { Badge } from "./ui/badge";
 import type { Agent } from "@paperclipai/shared";
@@ -44,6 +44,7 @@ export interface AgentConversationSidebarProps {
   onRetryHistory?: () => void;
   onCreateAgent?: () => void;
   onConfigureAgent?: (agent: Agent) => void;
+  onViewAgentTasks?: (agent: Agent) => void;
   renderAgentAction?: (agent: Agent) => ReactNode;
   pinnedAgentIds?: readonly string[];
   pinError?: string | null;
@@ -54,7 +55,7 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
@@ -205,6 +206,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
           const menuOpen = openMenuAgentId === agent.id;
           const routeRef = encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent));
           const configureHref = agentDetailHref(routeRef, "runtime");
+          const tasksHref = `/issues?participantAgentId=${encodeURIComponent(agent.id)}&view=all`;
           return <SortablePinnedRow key={agent.id} id={agent.id} label={agent.name} disabled={!canReorder} className={contactRowClassName}
             data-selected={selected || undefined}
             data-menu-open={menuOpen || undefined}
@@ -261,6 +263,17 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
                       >
                         <Settings2 aria-hidden="true" className="size-4" />
                         <span className="truncate">Configure {agent.name}</span>
+                      </Link>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem asChild>
+                      <Link
+                        to={tasksHref}
+                        onClick={() => {
+                          onViewAgentTasks?.(agent);
+                        }}
+                      >
+                        <CircleCheck aria-hidden="true" className="size-4" />
+                        <span className="truncate">View {agent.name}&apos;s Tasks</span>
                       </Link>
                     </DropdownMenuItem>
                   </DropdownMenuContent>

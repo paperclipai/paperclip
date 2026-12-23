@@ -1880,6 +1880,112 @@ async function loadSource(
   return source;
 }
 
+export async function authorizePaperclipChatAttachmentReadInTransaction(
+  tx: Db,
+  binding: ChatReuseBinding,
+  input: { sourceCommentId: string; attachmentId: string },
+): Promise<ChatAttachmentReuseSource> {
+  const [current] = await tx
+    .select({ actorStatus: agents.status })
+    .from(heartbeatRuns)
+    .innerJoin(
+      issues,
+      and(
+        eq(issues.id, binding.issueId),
+        eq(issues.companyId, heartbeatRuns.companyId),
+      ),
+    )
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, binding.agentId),
+        eq(agents.companyId, heartbeatRuns.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(heartbeatRuns.id, binding.runId),
+        eq(heartbeatRuns.companyId, binding.companyId),
+        eq(heartbeatRuns.agentId, binding.agentId),
+        eq(heartbeatRuns.nativeIssueId, binding.issueId),
+        eq(heartbeatRuns.runtimeMode, "native"),
+        eq(heartbeatRuns.status, "running"),
+        eq(issues.assigneeAgentId, binding.agentId),
+        eq(issues.conversationAgentId, binding.agentId),
+        eq(issues.executionRunId, binding.runId),
+      ),
+    )
+    .for("share", { noWait: true })
+    .limit(1);
+  if (
+    !current ||
+    ["paused", "terminated", "pending_approval", "error"].includes(
+      current.actorStatus,
+    )
+  ) {
+    throw new Error("paperclip_runner_chat_attachment_read_not_authorized");
+  }
+  const [row] = await tx
+    .select({
+      attachmentId: issueAttachments.id,
+      parentCommentId: issueComments.id,
+      filename: assets.originalFilename,
+      contentType: assets.contentType,
+      byteSize: assets.byteSize,
+      sha256: assets.sha256,
+      objectKey: assets.objectKey,
+      createdAt: issueAttachments.createdAt,
+    })
+    .from(issueAttachments)
+    .innerJoin(
+      assets,
+      and(
+        eq(assets.id, issueAttachments.assetId),
+        eq(assets.companyId, binding.companyId),
+      ),
+    )
+    .innerJoin(
+      issueComments,
+      and(
+        eq(issueComments.id, issueAttachments.issueCommentId),
+        eq(issueComments.companyId, binding.companyId),
+        eq(issueComments.issueId, binding.issueId),
+        isNull(issueComments.deletedAt),
+      ),
+    )
+    .where(
+      and(
+        eq(issueAttachments.id, input.attachmentId),
+        eq(issueAttachments.companyId, binding.companyId),
+        eq(issueAttachments.issueId, binding.issueId),
+        eq(issueAttachments.issueCommentId, input.sourceCommentId),
+      ),
+    )
+    .for("share", { noWait: true })
+    .limit(1);
+  if (
+    !row ||
+    row.byteSize < 0 ||
+    row.byteSize > MAX_ATTACHMENT_BYTES ||
+    !isAllowedContentType(normalizeContentType(row.contentType)) ||
+    !/^[a-f0-9]{64}$/iu.test(row.sha256)
+  ) {
+    throw new Error("paperclip_runner_chat_attachment_source_denied");
+  }
+  return {
+    sourceCommentId: row.parentCommentId,
+    attachmentId: row.attachmentId,
+    filename: row.filename?.trim()
+      ? row.filename
+      : `attachment-${row.attachmentId}.${HISTORICAL_ATTACHMENT_FILE_EXTENSIONS.get(normalizeContentType(row.contentType)) ?? "bin"}`,
+    contentType: normalizeContentType(row.contentType),
+    byteSize: row.byteSize,
+    sha256: row.sha256,
+    objectKey: row.objectKey,
+    createdAt: row.createdAt,
+  };
+}
+
 export async function listAuthorizedChatAttachments(input: {
   db: Db;
   binding: ChatReuseBinding;
@@ -1889,7 +1995,11 @@ export async function listAuthorizedChatAttachments(input: {
 }): Promise<ListedChatAttachmentPage> {
   return input.db.transaction(async (tx) => {
     const [current] = await tx
-      .select({ run: heartbeatRuns, actorStatus: agents.status })
+      .select({
+        run: heartbeatRuns,
+        actorStatus: agents.status,
+        conversationAgentId: issues.conversationAgentId,
+      })
       .from(heartbeatRuns)
       .innerJoin(
         issues,
@@ -1926,6 +2036,121 @@ export async function listAuthorizedChatAttachments(input: {
       )
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
+    }
+    if (
+      current.conversationAgentId === input.binding.agentId &&
+      (await resolveExternalChatResponseWaitAuthorizationInTransaction(
+        tx as unknown as Db,
+        input.binding,
+        "blocking",
+      )) === "not_applicable"
+    ) {
+      const sourceFilter = input.sourceCommentId ?? null;
+      const cursor = decodeListCursor(
+        input.cursor,
+        input.binding.issueId,
+        sourceFilter,
+      );
+      const rawCandidates = await tx.execute(sql<{
+        attachment_id: string;
+        source_comment_id: string;
+        filename: string | null;
+        content_type: string;
+        byte_size: number;
+        sha256: string;
+        created_at: Date | string;
+      }>`
+        select
+          attachment.id as attachment_id,
+          parent_comment.id as source_comment_id,
+          asset.original_filename as filename,
+          asset.content_type as content_type,
+          asset.byte_size as byte_size,
+          asset.sha256 as sha256,
+          attachment.created_at
+        from issue_attachments attachment
+        join assets asset
+          on asset.id = attachment.asset_id
+          and asset.company_id = ${input.binding.companyId}::uuid
+        join issue_comments parent_comment
+          on parent_comment.id = attachment.issue_comment_id
+          and parent_comment.company_id = ${input.binding.companyId}::uuid
+          and parent_comment.issue_id = ${input.binding.issueId}::uuid
+          and parent_comment.deleted_at is null
+        where attachment.company_id = ${input.binding.companyId}::uuid
+          and attachment.issue_id = ${input.binding.issueId}::uuid
+          and (${sourceFilter}::uuid is null or parent_comment.id = ${sourceFilter}::uuid)
+          and (
+            ${cursor?.createdAt ?? null}::timestamptz is null
+            or (attachment.created_at, attachment.id, parent_comment.id) <
+              (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.attachmentId ?? null}::uuid, ${cursor?.sourceCommentIdTieBreak ?? null}::uuid)
+          )
+        order by attachment.created_at desc, attachment.id desc, parent_comment.id desc
+        limit ${input.limit + 1}
+      `);
+      const rows = (
+        Array.from(rawCandidates) as Array<{
+          attachment_id: string;
+          source_comment_id: string;
+          filename: string | null;
+          content_type: string;
+          byte_size: number;
+          sha256: string;
+          created_at: Date | string;
+        }>
+      ).map((row) => ({
+        sourceCommentId: row.source_comment_id,
+        attachmentId: row.attachment_id,
+        filename: row.filename,
+        contentType: normalizeContentType(row.content_type),
+        byteSize: Number(row.byte_size),
+        sha256: row.sha256,
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at
+            : new Date(row.created_at),
+      }));
+      const scanned = rows.slice(0, input.limit);
+      const listed: ListedChatAttachment[] = [];
+      for (const row of scanned) {
+        if (
+          row.byteSize < 0 ||
+          row.byteSize > MAX_ATTACHMENT_BYTES ||
+          !isAllowedContentType(row.contentType) ||
+          !/^[a-f0-9]{64}$/iu.test(row.sha256)
+        ) {
+          continue;
+        }
+        listed.push({
+          sourceCommentId: row.sourceCommentId,
+          attachmentId: row.attachmentId,
+          filename: row.filename?.trim()
+            ? row.filename
+            : `attachment-${row.attachmentId}.${HISTORICAL_ATTACHMENT_FILE_EXTENSIONS.get(row.contentType) ?? "bin"}`,
+          contentType: row.contentType,
+          byteSize: row.byteSize,
+          sha256: row.sha256,
+          createdAt: row.createdAt.toISOString(),
+          contentAccess: "metadata_only",
+        });
+      }
+      const lastScanned = scanned.at(-1) ?? null;
+      const hasMore = rows.length > input.limit;
+      return {
+        attachments: listed,
+        nextCursor:
+          hasMore && lastScanned
+            ? encodeListCursor({
+                schema: "paperclip.chat-attachment-list-cursor.v1",
+                conversationId: input.binding.issueId,
+                sourceCommentId: sourceFilter,
+                createdAt: lastScanned.createdAt.toISOString(),
+                attachmentId: lastScanned.attachmentId,
+                sourceCommentIdTieBreak: lastScanned.sourceCommentId,
+              })
+            : null,
+        complete: !hasMore,
+      };
     }
     const conversation = await authorizeChatConversationForBoundRun(
       tx as unknown as Db,
