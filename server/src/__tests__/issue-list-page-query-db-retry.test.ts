@@ -114,7 +114,7 @@ describeEmbeddedPostgres("issueService.list after a database connect timeout", (
     return { companyId, issueId };
   }
 
-  for (const listProjection of [undefined, "compact"] as const) {
+  for (const listProjection of [undefined, "rows"] as const) {
     it(`replays the read-only page query (listProjection: ${listProjection ?? "full"})`, async () => {
       const { companyId, issueId } = await seedIssue();
       const failing = withFailingPageQuery(db, (attempt) => (attempt === 1 ? connectTimeout() : null));
