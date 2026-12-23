@@ -12532,7 +12532,10 @@ describe("native session cancellation", () => {
       auditId: "native-cancellation-audit",
     });
 
-    expect(persistence.getForUpdateCount()).toBe(2);
+    // Two run-row locks (intent + acknowledgement transactions) plus the
+    // coordinator NOWAIT lock the acknowledgement takes to revalidate the
+    // stopped-owner proof under the same transaction.
+    expect(persistence.getForUpdateCount()).toBe(3);
     const cancellationUpdate = persistence.updates
       .filter((entry) => "resultJson" in entry.values)
       .at(-1);
