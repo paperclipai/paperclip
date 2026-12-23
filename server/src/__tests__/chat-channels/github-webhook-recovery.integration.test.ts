@@ -686,18 +686,25 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
       }
       const windows = () => db.select({ companyId: chatSdkState.companyId }).from(chatSdkState).where(and(
         inArray(chatSdkState.endpointId, ids), eq(chatSdkState.stateKey, "paperclip:github-webhook-recovery:v1")));
+      const savedWindows = await Promise.all([first.checkpoint(), second.checkpoint()]);
+      const firstScanAt = Math.min(...savedWindows.map(({ value }) =>
+        Date.parse((value as { nextScanAt: string }).nextScanAt)));
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       try {
         await first.service.registerGitHubWebhookRecoveryWork(coordinator, () => true).ready;
         const initial = await windows();
         expect(initial).toHaveLength(5);
         expect(new Set(initial.map(row => row.companyId)).size).toBe(2);
-        await vi.waitFor(async () => {
-          await vi.advanceTimersByTimeAsync(1000);
-          expect(await windows()).toHaveLength(106);
-        }, { timeout: 10_000 });
+        await expect.poll(async () => {
+          // Drive the scheduled batches up to the first provider scan deadline.
+          const next = coordinator.nextWakeAt();
+          if (next === null || next >= firstScanAt) return next;
+          await vi.advanceTimersByTimeAsync(Math.max(0, next - Date.now()));
+          return null;
+        }, { interval: 20, timeout: 15_000 }).toBe(firstScanAt);
+        expect(await windows()).toHaveLength(ids.length);
         expect(first.requests).toEqual([]); expect(second.requests).toEqual([]); expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });
