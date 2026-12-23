@@ -64,6 +64,7 @@ const ALLOWED_CURSOR_API_ORIGINS = new Set([
 const ALLOWED_XAI_API_ORIGINS = new Set(["https://api.x.ai"]);
 const DEFAULT_CURSOR_API_ORIGIN = "https://api2.cursor.sh";
 const DEFAULT_XAI_API_ORIGIN = "https://api.x.ai";
+const VERIFY_GROK_TIMEOUT_MS = 15_000;
 
 function nonEmpty(value: string | undefined): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -134,6 +135,39 @@ export function resolveGrokAuthOrigin(payload: GrokAuthPayload): GrokAuthOrigin 
     return ALLOWED_CURSOR_API_ORIGINS.has(parsedOrigin) ? { kind: "cursor", apiOrigin: parsedOrigin } : null;
   }
   return ALLOWED_XAI_API_ORIGINS.has(parsedOrigin) ? { kind: "xai", apiOrigin: parsedOrigin } : null;
+}
+
+export async function verifyGrokAuthPayload(
+  payload: GrokAuthPayload,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  if (!hasUsableGrokAuthValue(payload.value)) return false;
+  const origin = resolveGrokAuthOrigin(payload);
+  if (!origin) return false;
+  const token = payload.value.key;
+  if (typeof token !== "string") return false;
+  try {
+    const response = origin.kind === "cursor"
+      ? await fetchImpl(`${origin.apiOrigin}/aiserver.v1.DashboardService/GetMe`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+          redirect: "error",
+          signal: AbortSignal.timeout(VERIFY_GROK_TIMEOUT_MS),
+        })
+      : await fetchImpl(`${origin.apiOrigin}/v1/models`, {
+          headers: { Authorization: `Bearer ${token}` },
+          redirect: "error",
+          signal: AbortSignal.timeout(VERIFY_GROK_TIMEOUT_MS),
+        });
+    await response.body?.cancel();
+    return response.ok;
+  } catch {
+    return false;
+  }
 }
 
 /** One parsed Grok auth payload: the composite identity key and its value object. */

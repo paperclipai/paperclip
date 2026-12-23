@@ -12,6 +12,7 @@ import {
   parseGrokAuthPayload,
   resolveGrokAuthOrigin,
   stageGrokHomeForSync,
+  verifyGrokAuthPayload,
 } from "./grok-home.js";
 
 describe("GROK_SYNC_ALLOWLIST", () => {
@@ -292,5 +293,99 @@ describe("Grok auth payload parsing and origin resolution", () => {
     } finally {
       await fs.rm(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("verifyGrokAuthPayload", () => {
+  const legacyKey = "https://auth.x.ai::11111111-1111-4111-8111-111111111111";
+
+  it("verifies legacy xAI credentials against /v1/models", async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const response = { ok: true, body: { cancel } } as unknown as Response;
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
+    const payload = parseGrokAuthPayload({
+      [legacyKey]: { key: "xai-key-1", refresh_token: "xai-refresh-1" },
+    })!;
+
+    await expect(verifyGrokAuthPayload(payload, fetchImpl)).resolves.toBe(true);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://api.x.ai/v1/models",
+      expect.objectContaining({
+        headers: { Authorization: "Bearer xai-key-1" },
+        redirect: "error",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("verifies Cursor OIDC credentials against GetMe on allowlisted and default origins", async () => {
+    for (const [apiOrigin, expectedOrigin] of [
+      ["https://api2.cursor.sh", "https://api2.cursor.sh"],
+      ["https://api2direct.cursor.sh", "https://api2direct.cursor.sh"],
+      [undefined, "https://api2.cursor.sh"],
+    ] as const) {
+      const cancel = vi.fn().mockResolvedValue(undefined);
+      const response = { ok: true, body: { cancel } } as unknown as Response;
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
+      const value: Record<string, unknown> = {
+        key: "cursor-key-1",
+        refresh_token: "cursor-refresh-1",
+        auth_mode: "oidc",
+        oidc_issuer: "https://cursor.com",
+      };
+      if (apiOrigin !== undefined) value.api_origin = apiOrigin;
+      const payload = parseGrokAuthPayload({ "cursor::session": value })!;
+
+      await expect(verifyGrokAuthPayload(payload, fetchImpl)).resolves.toBe(true);
+      expect(fetchImpl).toHaveBeenCalledWith(
+        `${expectedOrigin}/aiserver.v1.DashboardService/GetMe`,
+        expect.objectContaining({
+          method: "POST",
+          headers: {
+            Authorization: "Bearer cursor-key-1",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+          redirect: "error",
+          signal: expect.any(AbortSignal),
+        }),
+      );
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("returns false on non-2xx responses and fetch errors", async () => {
+    const payload = parseGrokAuthPayload({
+      "cursor::session": {
+        key: "cursor-key-2",
+        refresh_token: "cursor-refresh-2",
+        oidc_issuer: "https://cursor.com",
+      },
+    })!;
+
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const failedResponse = { ok: false, body: { cancel } } as unknown as Response;
+    const fetch401 = vi.fn<typeof fetch>().mockResolvedValue(failedResponse);
+    await expect(verifyGrokAuthPayload(payload, fetch401)).resolves.toBe(false);
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    const fetchRejected = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("redirect error"));
+    await expect(verifyGrokAuthPayload(payload, fetchRejected)).resolves.toBe(false);
+  });
+
+  it("returns false without issuing HTTP requests for unusable or untrusted payloads", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    for (const raw of [
+      { "cursor::session": { key: "", refresh_token: "r", oidc_issuer: "https://cursor.com" } },
+      { "cursor::session": { key: "k", refresh_token: "", oidc_issuer: "https://cursor.com" } },
+      { "cursor::session": { key: "k", refresh_token: "r", oidc_issuer: "https://cursor.com", api_origin: "https://evil.example" } },
+      { "cursor::session": { key: "k", refresh_token: "r", oidc_issuer: "https://evil.example", api_origin: "https://api2.cursor.sh" } },
+      { [legacyKey]: { key: "k", refresh_token: "r", api_origin: "https://evil.example" } },
+    ]) {
+      const payload = parseGrokAuthPayload(raw)!;
+      await expect(verifyGrokAuthPayload(payload, fetchImpl)).resolves.toBe(false);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

@@ -94,7 +94,9 @@ export {
   isGrokUuidIdentityKey,
   isSameGrokAuthAccount,
   resolveGrokAuthOrigin,
+  verifyGrokAuthPayload,
   type GrokAuthOrigin,
+  type GrokAuthPayload,
 } from "./grok-home.js";
 
 export { copyBackGrokAuth } from "./grok-auth-copyback.js";
