@@ -177,6 +177,33 @@ describe("provider failure boundary", () => {
       .not.toBe("model_unavailable");
   });
 
+  it("classifies OpenCode ContextOverflowError and context_length_exceeded responses", () => {
+    const overflowMessage = "That request is too large for this model. Reduce the input or requested output and try again.";
+    const failure = openCodeProviderFailure({
+      name: "ContextOverflowError",
+      data: {
+        message: overflowMessage,
+        responseBody: JSON.stringify({
+          error: {
+            message: overflowMessage,
+            type: "invalid_request_error",
+            param: null,
+            code: "context_length_exceeded",
+          },
+        }),
+      },
+    }, "paperclip");
+    expect(failure).toEqual({
+      schema: "paperclip.provider-failure.v1",
+      provider: "paperclip",
+      phase: "turn",
+      category: "invalid_request",
+      message: overflowMessage,
+      providerCode: "context_length_exceeded",
+      retryability: "requires_action",
+    });
+  });
+
   it("extracts OpenCode API error fields without copying response bodies or headers", () => {
     const failure = openCodeProviderFailure({ name: "APIError", data: { message: "Service is busy.", statusCode: 503,
       responseBody: "private request", responseHeaders: { authorization: "secret" } } }, "openrouter");

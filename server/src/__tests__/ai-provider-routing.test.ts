@@ -304,10 +304,23 @@ describe("provider routing", () => {
     expect(claude.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT).toBe("1");
     expect(claude.env.ANTHROPIC_MODEL).toBe("deepseek/deepseek-v4.1-flash-1017");
 
-    const opencode = managedProviderRouting(usRouting, "opencode_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
+    const opencode = managedProviderRouting(usRouting, "opencode_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017", { contextWindow: 1048576 });
     expect(opencode.config.model).toBe("paperclip/deepseek/deepseek-v4.1-flash-1017");
     expect(opencode.env.PAPERCLIP_AI_PROVIDER_URL).toBe("https://api.inference.boundless.network/v1");
     expect(opencode.env.PAPERCLIP_AI_PROVIDER_KEY).toBe("fixture-boundless-key");
+    expect(opencode.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBe("1048576");
+    expect(JSON.parse(opencode.env.OPENCODE_CONFIG_CONTENT!)).toMatchObject({
+      provider: {
+        paperclip: {
+          models: {
+            "deepseek/deepseek-v4.1-flash-1017": {
+              name: "deepseek/deepseek-v4.1-flash-1017",
+              limit: { context: 1048576, output: 32768 },
+            },
+          },
+        },
+      },
+    });
 
     const hermes = managedProviderRouting(euRouting, "hermes_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
     expect(hermes.env.OPENAI_BASE_URL).toBe("https://api.eu.inference.boundless.network/v1");
