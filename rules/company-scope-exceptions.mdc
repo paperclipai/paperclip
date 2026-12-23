@@ -1,6 +1,6 @@
 ---
-description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, and the instance-admin server metrics snapshot; these grant no authority, and a new exception must be added to this list.
-globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts"
+description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, and the instance-admin runtime perf diagnostics snapshot; these grant no authority, and a new exception must be added to this list.
+globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/routes/runtime-perf-diagnostics.ts,server/src/services/runtime-perf-telemetry.ts"
 alwaysApply: false
 ---
 
@@ -36,6 +36,16 @@ company scope here.
   an instance admin can read it, it is off unless `PAPERCLIP_SERVER_METRICS` is
   set, and it returns numbers and a build revision only: no SQL, names, IDs or
   hostnames. It persists nothing and changes nothing.
+- **The runtime perf diagnostics snapshot** (`GET /api/diagnostics/perf/runtime`)
+  describes one server process and its PostgreSQL database catalog stats: Node
+  CPU, event-loop, GC, memory, script-pool counters, database transaction/scan
+  deltas, top user-table scan deltas, and normalized lock/idle-in-transaction
+  contention summaries. Company scope does not fit, because the Node process and
+  PostgreSQL system catalogs (`pg_stat_database`, `pg_stat_activity`, `pg_locks`,
+  `pg_stat_user_tables`) are shared across every company on the instance. Only
+  an instance admin can read it; it never reads or returns query text, PII, or
+  secrets (UUIDs in `application_name` are scrubbed to `<uuid>`). It persists
+  nothing and changes nothing.
 
 ## Requirements
 
