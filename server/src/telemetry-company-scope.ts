@@ -10,7 +10,7 @@ export type TelemetryPerson = {
 type TelemetryScope = {
   companyId?: string;
   person?: TelemetryPerson;
-  // Cloud-only direct properties; see posthog-direct/event-shape.ts.
+  // Server telemetry event context properties; see telemetry-request-context.ts.
   taskId?: string;
   runId?: string;
 };

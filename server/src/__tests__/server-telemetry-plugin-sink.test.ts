@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
@@ -13,6 +13,7 @@ import {
   plugins,
   type Db,
 } from "@paperclipai/db";
+import { trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import {
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
@@ -30,8 +31,6 @@ vi.mock("../home-paths.js", async (importOriginal) => ({
   resolvePaperclipInstanceRoot: () => hoisted.instanceRoot,
 }));
 
-vi.mock("posthog-node", () => ({ PostHog: class {} }));
-
 import { errorHandler } from "../middleware/index.js";
 import {
   onboardingTelemetryRoutes,
@@ -39,48 +38,33 @@ import {
 } from "../routes/onboarding-telemetry.js";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import type { PluginWorkerHandle } from "../services/plugin-worker-manager.js";
-import type { PostHogNodeClient } from "../services/posthog-direct/index.js";
 import {
-  capturePostHogEventContext,
-  POSTHOG_SESSION_ID_HEADER,
-  POSTHOG_WINDOW_ID_HEADER,
-  postHogRequestContextMiddleware,
-} from "../services/posthog-direct/request-context.js";
+  captureTelemetryEventContext,
+  TELEMETRY_SESSION_ID_HEADER,
+  TELEMETRY_WINDOW_ID_HEADER,
+  telemetryRequestContextMiddleware,
+} from "../telemetry-request-context.js";
 import {
   createPluginWorkerTelemetrySink,
   initTelemetry,
+  isServerTelemetryActive,
   resetTelemetryForTests,
   setServerTelemetryPluginSink,
   shutdownTelemetry,
   trackCloudPostHogEvent,
   trackCloudTrialExposure,
 } from "../telemetry.js";
+import { serverVersion } from "../version.js";
 
 const COLLECTOR = "http://collector.test/ingest";
-const CLOUD_ENV = {
-  PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
-  PAPERCLIP_CLOUD_STACK_ID: "stack-123",
-  PAPERCLIP_STACK_SLUG: "acme",
-  PAPERCLIP_PRIMARY_HOST: "acme.paperclip.app",
-  PAPERCLIP_POSTHOG_PROJECT_TOKEN: "phc_test",
-  PAPERCLIP_POSTHOG_ENVIRONMENT: "staging",
-};
+const CLOUD_STACK_ID = "stack-123";
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 
-function fakePostHog() {
-  const captured: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
-  const groups: Array<Parameters<PostHogNodeClient["groupIdentify"]>[0]> = [];
-  const client: PostHogNodeClient & { shutdownCalls: number } = {
-    shutdownCalls: 0,
-    capture: (message) => void captured.push(message),
-    groupIdentify: (message) => void groups.push(message),
-    flush: async () => {},
-    shutdown: async () => {
-      client.shutdownCalls += 1;
-    },
+function readState() {
+  return JSON.parse(readFileSync(path.join(hoisted.instanceRoot, "telemetry", "state.json"), "utf-8")) as {
+    installId: string;
+    salt: string;
   };
-  const factory = vi.fn(async () => client);
-  return { client, captured, groups, factory };
 }
 
 function makeWorker(
@@ -122,11 +106,43 @@ describe("server telemetry plugin sink", () => {
     rmSync(hoisted.instanceRoot, { recursive: true, force: true });
   });
 
-  it("Cloud: hands off trackCloudPostHogEvent and trackCloudTrialExposure to a subscribed plugin sink and skips directTransport", async () => {
-    const posthog = fakePostHog();
-    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", CLOUD_ENV.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN);
-    vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", CLOUD_ENV.PAPERCLIP_CLOUD_STACK_ID);
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+  it("self-hosted: posts the unchanged hashed envelope to the open-source collector", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = initTelemetry({ enabled: true })!;
+    expect(isServerTelemetryActive()).toBe(false);
+    trackAgentTaskRun(client, { agentId: "agent-1", state: "succeeded", taskId: "task-raw-id" });
+    await shutdownTelemetry();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]![0]).toBe(COLLECTOR);
+    const body = String((fetchMock.mock.calls[0]![1] as RequestInit).body);
+    const parsed = JSON.parse(body);
+    const state = readState();
+    const hashedTaskId = createHash("sha256").update(state.salt + "task-raw-id").digest("hex").slice(0, 16);
+    expect(body).toBe(
+      JSON.stringify({
+        app: "paperclip",
+        schemaVersion: "1",
+        installId: state.installId,
+        version: serverVersion,
+        events: [
+          { name: "server.started", occurredAt: parsed.events[0].occurredAt, dimensions: { os_platform: process.platform } },
+          {
+            name: "agent.task_run",
+            occurredAt: parsed.events[1].occurredAt,
+            dimensions: { agent_id: "agent-1", state: "succeeded", task_id: hashedTaskId },
+          },
+        ],
+        batchId: parsed.batchId,
+      }),
+    );
+  });
+
+  it("Cloud: dispatches trackCloudPostHogEvent and trackCloudTrialExposure to subscribed telemetry plugins", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
+    vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", CLOUD_STACK_ID);
+    initTelemetry({ enabled: true });
 
     const callMock = vi.fn().mockResolvedValue(null);
     const sink = createPluginWorkerTelemetrySink({
@@ -139,6 +155,7 @@ describe("server telemetry plugin sink", () => {
       call: callMock as unknown as Parameters<typeof createPluginWorkerTelemetrySink>[0]["call"],
     }, { isPluginAllowed: () => true });
     setServerTelemetryPluginSink(sink);
+    expect(isServerTelemetryActive()).toBe(true);
 
     const delivered = await trackCloudPostHogEvent(
       "cloud_trial.migrated",
@@ -180,7 +197,7 @@ describe("server telemetry plugin sink", () => {
           count: 2,
           $insert_id: expect.any(String),
         },
-        groups: { workspace: CLOUD_ENV.PAPERCLIP_CLOUD_STACK_ID },
+        groups: { workspace: CLOUD_STACK_ID },
         occurredAt: "2026-12-08T12:00:00.000Z",
       },
       5_000,
@@ -202,28 +219,27 @@ describe("server telemetry plugin sink", () => {
           company_id: "co-1",
           user_id: "user-42",
         }),
-        groups: { workspace: CLOUD_ENV.PAPERCLIP_CLOUD_STACK_ID },
+        groups: { workspace: CLOUD_STACK_ID },
         occurredAt: expect.any(String),
       }),
       5_000,
     );
-
-    // Direct transport must NOT receive duplicate copies of plugin-claimed events.
-    expect(posthog.captured.find((m) => m.event === "cloud_trial.migrated")).toBeUndefined();
-    expect(posthog.captured.find((m) => m.event === "$feature_flag_called")).toBeUndefined();
   });
 
-  it("Cloud: falls back to directTransport on definite refusal and shares the same $insert_id across plugin and fallback", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+  it("returns false on definite plugin refusal and allows retrying exposure once the plugin recovers", async () => {
+    initTelemetry({ enabled: true });
+    let shouldRefuse = true;
     const receivedByPlugin: TelemetryPluginEvent[] = [];
     const callMock = vi.fn(async (_id: string, _method: string, event: TelemetryPluginEvent) => {
       receivedByPlugin.push(event);
-      throw new PluginWorkerUnavailableError({
-        pluginId: "analytics.plugin",
-        workerStatus: "stopped",
-        message: "worker sleeping",
-      });
+      if (shouldRefuse) {
+        throw new PluginWorkerUnavailableError({
+          pluginId: "analytics.plugin",
+          workerStatus: "stopped",
+          message: "worker sleeping",
+        });
+      }
+      return null;
     });
     setServerTelemetryPluginSink(
       createPluginWorkerTelemetrySink({
@@ -239,7 +255,7 @@ describe("server telemetry plugin sink", () => {
       { provider: "anthropic" },
       { userId: "user-42", companyId: "co-1" },
     );
-    expect(delivered).toBe(true);
+    expect(delivered).toBe(false);
 
     trackCloudTrialExposure({
       surface: "onboarding_wizard",
@@ -247,29 +263,33 @@ describe("server telemetry plugin sink", () => {
       companyId: "co-1",
       onboardingVariantOverride: "free_inference_1",
     });
-
     await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Because the first exposure was refused, a subsequent attempt after recovery is still emitted.
+    shouldRefuse = false;
+    trackCloudTrialExposure({
+      surface: "onboarding_wizard",
+      userId: "user-42",
+      companyId: "co-1",
+      onboardingVariantOverride: "free_inference_1",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Once accepted, another exposure for the same actor/company is deduplicated.
+    trackCloudTrialExposure({
+      surface: "onboarding_wizard",
+      userId: "user-42",
+      companyId: "co-1",
+      onboardingVariantOverride: "free_inference_1",
+    });
     await shutdownTelemetry();
 
-    expect(callMock).toHaveBeenCalledTimes(2);
-    const migratedPlugin = receivedByPlugin.find((e) => e.event === "cloud_trial.migrated")!;
-    const migratedDirect = posthog.captured.find((m) => m.event === "cloud_trial.migrated")!;
-    expect(migratedDirect).toBeDefined();
-    expect(migratedPlugin.properties?.$insert_id).toEqual(expect.any(String));
-    expect(migratedDirect.properties?.$insert_id).toBe(migratedPlugin.properties?.$insert_id);
-    expect(migratedDirect.uuid).toBe(migratedPlugin.properties?.$insert_id);
-
-    const exposurePlugin = receivedByPlugin.find((e) => e.event === "$feature_flag_called")!;
-    const exposureDirect = posthog.captured.find((m) => m.event === "$feature_flag_called")!;
-    expect(exposureDirect).toBeDefined();
-    expect(exposurePlugin.properties?.$insert_id).toEqual(expect.any(String));
-    expect(exposureDirect.properties?.$insert_id).toBe(exposurePlugin.properties?.$insert_id);
-    expect(exposureDirect.uuid).toBe(exposurePlugin.properties?.$insert_id);
+    expect(callMock).toHaveBeenCalledTimes(3);
+    expect(receivedByPlugin.filter((e) => e.event === "$feature_flag_called")).toHaveLength(2);
   });
 
-  it("Cloud: does NOT fall back to directTransport on ambiguous post-dispatch RPC timeout so slow plugins never double-count", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+  it("treats ambiguous post-dispatch RPC timeout as delivered and keeps exposure deduplicated", async () => {
+    initTelemetry({ enabled: true });
     const callMock = vi.fn().mockRejectedValue(
       new JsonRpcCallError({
         code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
@@ -316,19 +336,18 @@ describe("server telemetry plugin sink", () => {
       event: "cloud_trial.migrated",
       properties: expect.objectContaining({ $insert_id: "caller-dedupe-id" }),
     });
-    expect(posthog.captured.find((m) => m.event === "cloud_trial.migrated")).toBeUndefined();
-    expect(posthog.captured.find((m) => m.event === "$feature_flag_called")).toBeUndefined();
   });
 
-  it("Cloud: preserves captured request user, company, and browser session when delayed plugin refusal falls back after the HTTP response finishes", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+  it("captures request user, company, and browser session synchronously before async plugin RPC dispatch", async () => {
+    initTelemetry({ enabled: true });
 
-    const deferredRejects: Array<(reason: unknown) => void> = [];
+    const deferredResolves: Array<() => void> = [];
+    const received: TelemetryPluginEvent[] = [];
     const callMock = vi.fn(
-      () =>
-        new Promise<null>((_resolve, reject) => {
-          deferredRejects.push(reject);
+      (_id: string, _method: string, event: TelemetryPluginEvent) =>
+        new Promise<null>((resolve) => {
+          received.push(event);
+          deferredResolves.push(() => resolve(null));
         }),
     );
     setServerTelemetryPluginSink(
@@ -341,11 +360,11 @@ describe("server telemetry plugin sink", () => {
     );
 
     let eventPromise!: Promise<boolean>;
-    let contextInsideRequest: ReturnType<typeof capturePostHogEventContext>;
-    let contextAfterResponse: ReturnType<typeof capturePostHogEventContext>;
+    let contextInsideRequest: ReturnType<typeof captureTelemetryEventContext>;
+    let contextAfterResponse: ReturnType<typeof captureTelemetryEventContext>;
 
     const app = express();
-    app.use(postHogRequestContextMiddleware());
+    app.use(telemetryRequestContextMiddleware());
     app.use((req, _res, next) => {
       req.actor = {
         type: "board",
@@ -357,7 +376,7 @@ describe("server telemetry plugin sink", () => {
       next();
     });
     app.post("/test/key-issued", (_req, res) => {
-      contextInsideRequest = capturePostHogEventContext();
+      contextInsideRequest = captureTelemetryEventContext();
       // Deliberately omit explicit contextOverride (like cloud_trial.key_issued).
       eventPromise = trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
       trackCloudTrialExposure({
@@ -365,15 +384,15 @@ describe("server telemetry plugin sink", () => {
         onboardingVariantOverride: "free_inference_1",
       });
       res.once("finish", () => {
-        contextAfterResponse = capturePostHogEventContext();
+        contextAfterResponse = captureTelemetryEventContext();
       });
       res.status(204).end();
     });
 
     const res = await request(app)
       .post("/test/key-issued")
-      .set(POSTHOG_SESSION_ID_HEADER, "sess-abc-123")
-      .set(POSTHOG_WINDOW_ID_HEADER, "win-xyz-456");
+      .set(TELEMETRY_SESSION_ID_HEADER, "sess-abc-123")
+      .set(TELEMETRY_WINDOW_ID_HEADER, "win-xyz-456");
 
     expect(res.status).toBe(204);
     expect(contextInsideRequest).toMatchObject({
@@ -382,26 +401,16 @@ describe("server telemetry plugin sink", () => {
       sessionId: "sess-abc-123",
       windowId: "win-xyz-456",
     });
-    // Confirm the request context has already ended before the plugin refuses.
+    // Confirm the request context has already ended before the plugin RPC resolves.
     expect(contextAfterResponse).toBeUndefined();
-    expect(deferredRejects).toHaveLength(2);
+    expect(deferredResolves).toHaveLength(2);
 
-    // Now refuse both plugin calls after the HTTP response is done.
-    for (const reject of deferredRejects) {
-      reject(
-        new PluginWorkerUnavailableError({
-          pluginId: "analytics.plugin",
-          workerStatus: "stopped",
-          message: "worker sleeping",
-        }),
-      );
-    }
+    for (const resolve of deferredResolves) resolve();
 
     expect(await eventPromise).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 10));
     await shutdownTelemetry();
 
-    const keyIssued = posthog.captured.find((m) => m.event === "cloud_trial.key_issued");
+    const keyIssued = received.find((m) => m.event === "cloud_trial.key_issued");
     expect(keyIssued).toBeDefined();
     expect(keyIssued?.distinctId).toBe("user-req-99");
     expect(keyIssued?.properties).toMatchObject({
@@ -412,7 +421,7 @@ describe("server telemetry plugin sink", () => {
       $window_id: "win-xyz-456",
     });
 
-    const exposure = posthog.captured.find((m) => m.event === "$feature_flag_called");
+    const exposure = received.find((m) => m.event === "$feature_flag_called");
     expect(exposure).toBeDefined();
     expect(exposure?.distinctId).toBe("user-req-99");
     expect(exposure?.properties).toMatchObject({
@@ -498,7 +507,7 @@ describe("server telemetry plugin sink", () => {
   });
 
   it("respects telemetry opt-out (enabled: false) and never forwards events to plugin sinks", async () => {
-    initTelemetry({ enabled: false }, { env: CLOUD_ENV });
+    initTelemetry({ enabled: false });
     const callMock = vi.fn().mockResolvedValue(null);
     setServerTelemetryPluginSink(
       createPluginWorkerTelemetrySink({
@@ -527,9 +536,8 @@ describe("server telemetry plugin sink", () => {
     expect(callMock).not.toHaveBeenCalled();
   });
 
-  it("Cloud: falls back to directTransport when no plugin declares telemetry.events.subscribe", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+  it("returns false when no plugin declares telemetry.events.subscribe", async () => {
+    initTelemetry({ enabled: true });
     const callMock = vi.fn().mockResolvedValue(null);
     setServerTelemetryPluginSink(
       createPluginWorkerTelemetrySink({
@@ -543,14 +551,13 @@ describe("server telemetry plugin sink", () => {
       { source: "onboarding_wizard" },
       { userId: "user-9", companyId: "co-9" },
     );
-    expect(delivered).toBe(true);
+    expect(delivered).toBe(false);
     await shutdownTelemetry();
 
     expect(callMock).not.toHaveBeenCalled();
-    expect(posthog.captured.find((m) => m.event === "cloud_trial.started")).toBeDefined();
   });
 
-  it("delivers server telemetry events to a plugin sink even when directTransport is inactive and swallows RPC failures", async () => {
+  it("swallows plugin RPC failures and returns false", async () => {
     const received: TelemetryPluginEvent[] = [];
     const callMock = vi.fn(async (_id: string, _method: string, event: TelemetryPluginEvent) => {
       received.push(event);
@@ -584,8 +591,7 @@ describe("server telemetry plugin sink", () => {
   });
 
   it("enforces isPluginAllowed per worker and fails closed on predicate errors or missing authorizer", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    initTelemetry({ enabled: true });
 
     const callMock = vi.fn().mockResolvedValue(null);
     const seenScopes: Array<{ pluginId: string; companyId: string | null }> = [];
@@ -614,13 +620,12 @@ describe("server telemetry plugin sink", () => {
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(callMock.mock.calls[0]?.[0]).toBe("plugin-a");
 
-    // Instance-wide event (no companyId): predicate returns false -> refused -> falls back to direct PostHog.
+    // Instance-wide event (no companyId): predicate returns false -> refused.
     expect(
       await trackCloudPostHogEvent("onboarding_opened", { step: "name_org" }, { userId: "u-1", companyId: null }),
-    ).toBe(true);
+    ).toBe(false);
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(seenScopes).toContainEqual({ pluginId: "plugin-a", companyId: null });
-    expect(posthog.captured.find((m) => m.event === "onboarding_opened")).toBeDefined();
 
     // Missing authorizer at runtime fails closed.
     const unconfiguredSink = createPluginWorkerTelemetrySink(
@@ -721,9 +726,8 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
     return id;
   }
 
-  it("excludes a plugin disabled for company B via pluginCompanySettings.enabled = false and runs fallback while still serving company A", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+  it("excludes a plugin disabled for company B via pluginCompanySettings.enabled = false while still serving company A", async () => {
+    initTelemetry({ enabled: true });
 
     const pluginId = await insertTelemetryPlugin("acme.company-telemetry");
     await db.insert(pluginConfig).values([
@@ -750,7 +754,7 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
       ),
     );
 
-    // Company A receives event via plugin (no direct PostHog duplicate).
+    // Company A receives event via plugin.
     expect(
       await trackCloudPostHogEvent("cloud_trial.started", { source: "seed" }, { userId: "u-a", companyId: companyA }),
     ).toBe(true);
@@ -760,17 +764,13 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
       properties: expect.objectContaining({ company_id: companyA }),
     });
 
-    // Company B is explicitly disabled -> plugin NEVER called; direct PostHog fallback runs.
+    // Company B is explicitly disabled -> plugin NEVER called; returns false.
     expect(
       await trackCloudPostHogEvent("cloud_trial.migrated", { provider: "anthropic" }, { userId: "u-b", companyId: companyB }),
-    ).toBe(true);
+    ).toBe(false);
     expect(callMock).toHaveBeenCalledTimes(1);
 
     await shutdownTelemetry();
-    expect(posthog.captured.find((m) => m.event === "cloud_trial.started")).toBeUndefined();
-    const fallbackEvent = posthog.captured.find((m) => m.event === "cloud_trial.migrated");
-    expect(fallbackEvent).toBeDefined();
-    expect(fallbackEvent?.properties).toMatchObject({ company_id: companyB, user_id: "u-b" });
   });
 
   it("prevents a third-party plugin configured only for company A from receiving company B or company-less instance telemetry", async () => {
@@ -832,8 +832,7 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
   });
 
   it("delivers company and instance telemetry to an operator-managed plugin unless disabled via pluginCompanySettings.enabled = false", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    initTelemetry({ enabled: true });
 
     const managedId = await insertTelemetryPlugin("paperclip-cloud.plugin-analytics");
     // No pluginConfig rows needed for an operator-managed auto-installed plugin.
@@ -872,23 +871,17 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
     ).toBe(true);
     expect(callMock).toHaveBeenCalledTimes(2);
 
-    // Company B (explicitly disabled via pluginCompanySettings) -> excluded; direct PostHog fallback runs.
+    // Company B (explicitly disabled via pluginCompanySettings) -> excluded.
     expect(
       await trackCloudPostHogEvent("cloud_trial.started", { source: "onboarding_wizard" }, { userId: "u-2", companyId: companyB }),
-    ).toBe(true);
+    ).toBe(false);
     expect(callMock).toHaveBeenCalledTimes(2);
 
     await shutdownTelemetry();
-    expect(posthog.captured.find((m) => m.event === "onboarding_opened")).toBeUndefined();
-    expect(posthog.captured.find((m) => m.event === "onboarding_step_completed")).toBeUndefined();
-    const fallback = posthog.captured.find((m) => m.event === "cloud_trial.started");
-    expect(fallback).toBeDefined();
-    expect(fallback?.properties).toMatchObject({ company_id: companyB, user_id: "u-2" });
   });
 
   it("enforces managed enabledCompanies scope, requires plugin status=ready, and fails closed on DB errors", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    initTelemetry({ enabled: true });
 
     const scopedManagedId = await insertTelemetryPlugin("paperclip-cloud.scoped-plugin");
     const disabledStatusId = await insertTelemetryPlugin("paperclip-cloud.disabled-status", "disabled");
@@ -922,16 +915,16 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
     // Company B -> neither receives it (scopedManagedId restricted to companyA, disabledStatusId not ready).
     expect(
       await trackCloudPostHogEvent("cloud_trial.migrated", { provider: "anthropic" }, { userId: "u-2", companyId: companyB }),
-    ).toBe(true);
+    ).toBe(false);
     expect(callMock).toHaveBeenCalledTimes(1);
 
     // Company-less instance event -> neither receives it (scopedManagedId is company-restricted, disabledStatusId not ready).
     expect(
       await trackCloudPostHogEvent("onboarding_opened", { step: "name_org" }, { userId: "u-3", companyId: null }),
-    ).toBe(true);
+    ).toBe(false);
     expect(callMock).toHaveBeenCalledTimes(1);
 
-    // DB lookup failure -> fails closed and falls back to direct PostHog without throwing.
+    // DB lookup failure -> fails closed without throwing.
     const brokenDb = {
       select: () => {
         throw new Error("db connection lost");
@@ -950,12 +943,9 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
     );
     expect(
       await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" }, { userId: "u-4", companyId: companyA }),
-    ).toBe(true);
+    ).toBe(false);
     expect(callMock).toHaveBeenCalledTimes(1);
 
     await shutdownTelemetry();
-    expect(posthog.captured.find((m) => m.event === "cloud_trial.migrated")).toBeDefined();
-    expect(posthog.captured.find((m) => m.event === "onboarding_opened")).toBeDefined();
-    expect(posthog.captured.find((m) => m.event === "cloud_trial.key_issued")).toBeDefined();
   });
 });
