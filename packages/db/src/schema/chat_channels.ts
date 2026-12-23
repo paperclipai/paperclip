@@ -838,6 +838,18 @@ export const chatActions = pgTable(
       .on(table.companyId, table.conversationId, table.id)
       .where(sql`${table.kind} = 'github_response_comment' and ${table.deliveryId} is not null and coalesce(${table.result}->>'final', 'false') <> 'true' and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`)
       .concurrently(),
+    index("chat_actions_failed_run_retry_created_idx")
+      .on(table.companyId, table.createdAt, table.id)
+      .where(sql`${table.kind} = 'failed_run_retry'`)
+      .concurrently(),
+    index("chat_actions_delivery_id_idx")
+      .on(table.deliveryId)
+      .where(sql`${table.deliveryId} IS NOT NULL`)
+      .concurrently(),
+    index("chat_actions_processed_interaction_idx")
+      .on(table.companyId, table.kind, table.status)
+      .where(sql`${table.status} = 'processed' AND ${table.kind} IN ('question_answer', 'question_form_submit', 'confirmation_response')`)
+      .concurrently(),
     foreignKey({
       columns: [table.companyId, table.deliveryId],
       foreignColumns: [chatDeliveries.companyId, chatDeliveries.id],

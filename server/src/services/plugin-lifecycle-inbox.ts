@@ -33,12 +33,35 @@ function parseEventId(eventId: string): number {
  * event that commits later for the same resource always has a higher id than the cursor.
  */
 export function pluginLifecycleInbox(db: Db, pluginId: string) {
-  const acknowledged = (event: SQL) => sql`EXISTS (
-    SELECT 1 FROM plugin_lifecycle_acknowledgments ack WHERE ack.plugin_id = ${pluginId} AND ack.event_id = ${event})`;
+  const SETTLED_ACK_PRUNE_BATCH_SIZE = 1000;
+  const acknowledged = (event: SQL, through?: SQL) => sql`EXISTS (
+    SELECT 1 FROM plugin_lifecycle_acknowledgments ack
+    WHERE ack.plugin_id = ${pluginId}
+      AND ack.event_id = ${event}${through ? sql` AND ack.event_id > ${through}` : sql``})`;
   const unacknowledgedCreation = (companyId: string, type: SQL, resource: SQL, through: SQL) => sql`
     SELECT e.id FROM resource_lifecycle_events e
     WHERE e.company_id = ${companyId} AND e.resource_type = ${type} AND e.resource_id = ${resource}
-      AND e.action = 'create' AND e.id > ${through} AND NOT ${acknowledged(sql`e.id`)}`;
+      AND e.action = 'create' AND e.id > ${through} AND NOT ${acknowledged(sql`e.id`, through)}`;
+  async function pruneSettledAcknowledgments(database: Db) {
+    await database.execute(sql`
+      DELETE FROM plugin_lifecycle_acknowledgments
+      WHERE plugin_id = ${pluginId}::uuid
+        AND event_id IN (
+          SELECT ack.event_id
+          FROM plugin_lifecycle_acknowledgments ack
+          JOIN resource_lifecycle_events e
+            ON e.id = ack.event_id
+          JOIN plugin_lifecycle_resource_cursors c
+            ON c.plugin_id = ack.plugin_id
+           AND c.company_id = e.company_id
+           AND c.resource_type = e.resource_type
+           AND c.resource_id = e.resource_id
+          WHERE ack.plugin_id = ${pluginId}::uuid
+            AND ack.event_id <= c.acknowledged_through_id
+          ORDER BY ack.event_id
+          LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
+        )`);
+  }
 
   /**
    * Ids of each resource's deliverable head: its unacknowledged creation, else its oldest
@@ -74,7 +97,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
           (${unacknowledgedCreation(companyId, sql`s.resource_type`, sql`s.resource_id`, through)}),
           (SELECT e.id FROM resource_lifecycle_events e
             WHERE e.company_id = ${companyId} AND e.resource_type = s.resource_type AND e.resource_id = s.resource_id
-              AND e.id > ${through} AND e.action <> 'create' AND NOT ${acknowledged(sql`e.id`)}
+              AND e.id > ${through} AND e.action <> 'create' AND NOT ${acknowledged(sql`e.id`, through)}
             ORDER BY e.id LIMIT 1)) AS id
         -- Keep the head probes evaluated once per stream.
         OFFSET 0
@@ -141,7 +164,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
               e.resource_id,
               e.action,
               COALESCE(c.acknowledged_through_id, 0) AS through,
-              ${acknowledged(sql`e.id`)} AS already_acked
+              ${acknowledged(sql`e.id`, sql`COALESCE(c.acknowledged_through_id, 0)`)} AS already_acked
             FROM locked_event e
             LEFT JOIN plugin_lifecycle_resource_cursors c
               ON c.plugin_id = ${pluginId}::uuid
@@ -166,7 +189,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
                      AND e2.resource_id = s.resource_id
                      AND e2.id > s.through AND e2.id < s.id
                      AND e2.action <> 'create'
-                     AND NOT ${acknowledged(sql`e2.id`)}
+                     AND NOT ${acknowledged(sql`e2.id`, sql`s.through`)}
                    ORDER BY e2.id LIMIT 1),
                   (${unacknowledgedCreation(companyId, sql`s.resource_type`, sql`s.resource_id`, sql`s.through`)})
                 )
@@ -183,6 +206,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
           ins_ack AS (
             INSERT INTO plugin_lifecycle_acknowledgments (plugin_id, event_id)
             SELECT ${pluginId}::uuid, id FROM eligible
+            WHERE action = 'create' AND (blocker_id IS NULL OR blocker_id <> id)
             ON CONFLICT DO NOTHING
           ),
           ins_cursor AS (
@@ -194,6 +218,34 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
             DO UPDATE SET
               acknowledged_through_id = GREATEST(plugin_lifecycle_resource_cursors.acknowledged_through_id, EXCLUDED.acknowledged_through_id),
               updated_at = now()
+            RETURNING company_id, resource_type, resource_id, acknowledged_through_id
+          ),
+          prune_settled_acks AS (
+            DELETE FROM plugin_lifecycle_acknowledgments
+            WHERE plugin_id = ${pluginId}::uuid
+              AND event_id IN (
+                SELECT ack.event_id
+                FROM plugin_lifecycle_acknowledgments ack
+                JOIN resource_lifecycle_events e
+                  ON e.id = ack.event_id
+                LEFT JOIN plugin_lifecycle_resource_cursors c
+                  ON c.plugin_id = ack.plugin_id
+                 AND c.company_id = e.company_id
+                 AND c.resource_type = e.resource_type
+                 AND c.resource_id = e.resource_id
+                LEFT JOIN ins_cursor ic
+                  ON ic.company_id = e.company_id
+                 AND ic.resource_type = e.resource_type
+                 AND ic.resource_id = e.resource_id
+                WHERE ack.plugin_id = ${pluginId}::uuid
+                  AND EXISTS (SELECT 1 FROM ins_cursor)
+                  AND ack.event_id <= GREATEST(
+                    COALESCE(c.acknowledged_through_id, 0),
+                    COALESCE(ic.acknowledged_through_id, 0)
+                  )
+                ORDER BY ack.event_id
+                LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
+              )
           )
           SELECT
             EXISTS (SELECT 1 FROM avail WHERE ok) AS available,
@@ -233,7 +285,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
               ELSE COALESCE(
                 (SELECT e.id FROM resource_lifecycle_events e
                  WHERE e.company_id = ${companyId}::uuid AND e.resource_type = ${event.resourceType} AND e.resource_id = ${event.resourceId}::uuid
-                   AND e.id > base.through AND e.id < ${event.id} AND e.action <> 'create' AND NOT ${acknowledged(sql`e.id`)}
+                   AND e.id > base.through AND e.id < ${event.id} AND e.action <> 'create' AND NOT ${acknowledged(sql`e.id`, sql`base.through`)}
                  ORDER BY e.id LIMIT 1),
                 (${unacknowledgedCreation(companyId, sql`${event.resourceType}`, sql`${event.resourceId}::uuid`, sql`base.through`)})
               )
@@ -245,7 +297,6 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
         if (event.action !== "create" && blockerId !== undefined) throw conflict("Acknowledge earlier lifecycle events for this resource first");
         if (event.resourceType !== "project") throw forbidden("Project instance secret event required");
         publications.push(...await projectInstanceSecretService(txDb, pluginId).apply({ ...event, id: String(event.id), createdAt: event.createdAt.toISOString() } as ResourceLifecycleEvent, credentials.snapshot, credentials.changes));
-        await tx.insert(pluginLifecycleAcknowledgments).values({ pluginId, eventId: event.id }).onConflictDoNothing();
         if (event.action !== "create" || blockerId === event.id) {
           await tx.insert(pluginLifecycleResourceCursors)
             .values({ pluginId, companyId, resourceType: event.resourceType, resourceId: event.resourceId, acknowledgedThroughId: event.id })
@@ -253,6 +304,9 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
               target: [pluginLifecycleResourceCursors.pluginId, pluginLifecycleResourceCursors.companyId, pluginLifecycleResourceCursors.resourceType, pluginLifecycleResourceCursors.resourceId],
               set: { acknowledgedThroughId: sql`GREATEST(${pluginLifecycleResourceCursors.acknowledgedThroughId}, excluded.acknowledged_through_id)`, updatedAt: sql`now()` },
             });
+          await pruneSettledAcknowledgments(txDb);
+        } else {
+          await tx.insert(pluginLifecycleAcknowledgments).values({ pluginId, eventId: event.id }).onConflictDoNothing();
         }
         return publications;
       });
@@ -288,7 +342,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
             e.resource_id,
             e.action,
             COALESCE(c.acknowledged_through_id, 0) AS through,
-            ${acknowledged(sql`e.id`)} AS already_acked
+            ${acknowledged(sql`e.id`, sql`COALESCE(c.acknowledged_through_id, 0)`)} AS already_acked
           FROM locked_events e
           LEFT JOIN plugin_lifecycle_resource_cursors c
             ON c.plugin_id = ${pluginId}::uuid
@@ -313,7 +367,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
                    AND e2.resource_id = s.resource_id
                    AND e2.id > s.through AND e2.id < s.id
                    AND e2.action <> 'create'
-                   AND NOT ${acknowledged(sql`e2.id`)}
+                   AND NOT ${acknowledged(sql`e2.id`, sql`s.through`)}
                  ORDER BY e2.id LIMIT 1),
                 (${unacknowledgedCreation(companyId, sql`s.resource_type`, sql`s.resource_id`, sql`s.through`)})
               )
@@ -330,6 +384,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
         ins_ack AS (
           INSERT INTO plugin_lifecycle_acknowledgments (plugin_id, event_id)
           SELECT ${pluginId}::uuid, id FROM eligible
+          WHERE action = 'create' AND (blocker_id IS NULL OR blocker_id <> id)
           ON CONFLICT DO NOTHING
         ),
         cursor_updates AS (
@@ -346,6 +401,34 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
           DO UPDATE SET
             acknowledged_through_id = GREATEST(plugin_lifecycle_resource_cursors.acknowledged_through_id, EXCLUDED.acknowledged_through_id),
             updated_at = now()
+          RETURNING company_id, resource_type, resource_id, acknowledged_through_id
+        ),
+        prune_settled_acks AS (
+          DELETE FROM plugin_lifecycle_acknowledgments
+          WHERE plugin_id = ${pluginId}::uuid
+            AND event_id IN (
+              SELECT ack.event_id
+              FROM plugin_lifecycle_acknowledgments ack
+              JOIN resource_lifecycle_events e
+                ON e.id = ack.event_id
+              LEFT JOIN plugin_lifecycle_resource_cursors c
+                ON c.plugin_id = ack.plugin_id
+               AND c.company_id = e.company_id
+               AND c.resource_type = e.resource_type
+               AND c.resource_id = e.resource_id
+              LEFT JOIN ins_cursor ic
+                ON ic.company_id = e.company_id
+               AND ic.resource_type = e.resource_type
+               AND ic.resource_id = e.resource_id
+              WHERE ack.plugin_id = ${pluginId}::uuid
+                AND EXISTS (SELECT 1 FROM ins_cursor)
+                AND ack.event_id <= GREATEST(
+                  COALESCE(c.acknowledged_through_id, 0),
+                  COALESCE(ic.acknowledged_through_id, 0)
+                )
+              ORDER BY ack.event_id
+              LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
+            )
         )
         SELECT
           EXISTS (SELECT 1 FROM avail WHERE ok) AS available,
