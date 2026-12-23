@@ -6430,13 +6430,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
 
-  #isPreStartupConnectedFailure(): boolean {
+  #hasLiveSuspensionTarget(): boolean {
+    const adoptedRunner = this.options.adoptExistingRunner;
     return (
-      this.#failure !== null &&
-      !this.#startupComplete &&
-      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
       this.#core !== null &&
-      this.#core.activeRunnerConnectionCount() > 0
+      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
+      (this.#core.activeRunnerConnectionCount() > 0 ||
+        (adoptedRunner !== undefined && this.#adoptedRunnerAuthenticated))
     );
   }
 
@@ -6444,9 +6444,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const graceMs = runnerCloseGraceMs(this.options);
     if (this.options.closeGraceMs !== undefined || this.#startupComplete) return graceMs;
     if (this.options.provider === "acpx" && this.options.acpxAgent === "pi") return graceMs;
-    if (this.#isPreStartupConnectedFailure()) return graceMs;
-    // Failed or aborted pre-startup sessions with no connected runner never
-    // require durable remote suspension proof; keep their cleanup bounded to 10 s.
+    if (this.#hasLiveSuspensionTarget()) return graceMs;
+    // Failed or aborted pre-startup sessions with no live connected/adopted
+    // runner never need remote suspension proof; keep cleanup within 10 s.
     return Math.min(graceMs, 10_000);
   }
 
@@ -6478,7 +6478,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#resolveClosedSignal();
     const closeStartedAt = Date.now();
     const timings = this.#closeTimings;
-    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, this.#effectiveCloseGraceMs());
+    const { preparationDeadline: startupDrainDeadline } = runnerCloseDeadlines(closeStartedAt, this.#effectiveCloseGraceMs());
     let preparationConfirmed = true;
     const attachmentPending = this.#attachmentOperation !== null;
     if (this.#startupOperation !== null || attachmentPending) {
@@ -6487,7 +6487,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await Promise.race([
           Promise.allSettled([this.#startupOperation, this.#attachmentOperation]),
           new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, preparationDeadline - Date.now()));
+            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, startupDrainDeadline - Date.now()));
           }),
         ]);
       } catch {
@@ -6495,6 +6495,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#startupDrainTimedOut = true;
       } finally { clearTimeout(timer); }
     }
+    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, this.#effectiveCloseGraceMs());
     this.#turnStartAdmission?.resolve(false);
     const adoptedRunner = this.options.adoptExistingRunner;
     // A release-parked runner that was claimed, authenticated, and completed
@@ -6552,7 +6553,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Suspend it cleanly when its connection is still open so the next recovery
     // attempt sees a settled suspended state instead of a SIGKILLed "ready"
     // Runner that fails process verification.
-    const preStartupConnectedFailure = this.#isPreStartupConnectedFailure();
+    const preStartupConnectedFailure =
+      this.#failure !== null &&
+      !this.#startupComplete &&
+      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
+      this.#core !== null &&
+      this.#core.activeRunnerConnectionCount() > 0;
     if (
       this.#core !== null &&
       (this.#handle !== null || adoptedRunner !== undefined) &&
@@ -6582,10 +6588,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // Let an already-admitted tool result reach its original provider
         // before turn.stop can retire that tool-call identity. This shares the
         // close preparation deadline; a stuck callback never stalls cleanup.
+        const semanticWaitDeadline = Math.min(preparationDeadline, Date.now() + 7_500);
         while (
           !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
-          Date.now() < preparationDeadline
+          Date.now() < semanticWaitDeadline
         ) {
           this.#pumpEventsSafely();
           await new Promise((resolveWait) => setTimeout(resolveWait, 5));
@@ -6602,7 +6609,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         timings.stopMs = Date.now() - stopStartedAt;
         const drainStartedAt = Date.now();
         if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
-          const drainCapMs = hasRemoteRunnerCloseOptions(this.options) && (this.#startupComplete || preStartupConnectedFailure) ? 15_000 : 5_000;
+          const drainCapMs = hasRemoteRunnerCloseOptions(this.options) && (this.#startupComplete || this.#hasLiveSuspensionTarget()) ? 15_000 : 5_000;
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
             Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,

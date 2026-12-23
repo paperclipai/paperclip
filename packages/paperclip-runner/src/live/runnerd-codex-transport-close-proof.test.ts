@@ -532,6 +532,153 @@ it("gives a pre-startup connected failure with remote options the 30s close grac
   }
 }, 40_000);
 
+it("keeps the 30s remote close grace when close starts while startup is in flight and then aborts with a connected runner", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-inflight-close-remote-"));
+  const identity = identityFor("inflight-close-remote");
+  const diagnostics: string[] = [];
+  const binary = defaultCapabilityRunnerdBinary();
+  const first = createCapabilityRunnerdCodexTransport({
+    runnerBinary: binary,
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory),
+    stateDirectory,
+    closeGraceMs: 6_000,
+    lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+    prpIdentity: identity,
+  });
+  first.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  let second: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
+  let queueSpy: ReturnType<typeof vi.spyOn> | null = null;
+  let attachSpy: ReturnType<typeof vi.spyOn> | null = null;
+  try {
+    const opened = (await first.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] })).thread as {
+      id: string;
+      sessionId: string;
+    };
+    await expect(first.transport.close("attempt 1 finished")).resolves.toBeUndefined();
+
+    let delayCloseCommands = false;
+    let inboundFrames = 0;
+    let heldInflightFrame = false;
+    let inflightStartupReady!: () => void;
+    const inflightStartupReadyPromise = new Promise<void>(resolveReady => { inflightStartupReady = resolveReady; });
+    let releaseInflightFrame!: () => void;
+    const inflightFrameGate = new Promise<void>(resolveRelease => { releaseInflightFrame = resolveRelease; });
+    let activeDelayedCommandType: "runner.drain" | "runner.suspend" | null = null;
+    const delayedCommandTypes: Array<"runner.drain" | "runner.suspend"> = [];
+    let holdUntilMs = 0;
+    let sendChain = Promise.resolve();
+    const originalAttach = DurablePrpControlPlane.prototype.attachWireConnection;
+    attachSpy = vi.spyOn(DurablePrpControlPlane.prototype, "attachWireConnection").mockImplementation(function (
+      this: DurablePrpControlPlane,
+      wire,
+    ) {
+      const wrapped: typeof wire = {
+        sendJson: (value) => {
+          if (activeDelayedCommandType !== null) {
+            delayedCommandTypes.push(activeDelayedCommandType);
+            holdUntilMs = Math.max(holdUntilMs, Date.now() + 6_000);
+          }
+          const targetMs = holdUntilMs;
+          if (targetMs <= Date.now()) {
+            sendChain = sendChain.then(() => {
+              wire.sendJson(value);
+            });
+            return;
+          }
+          sendChain = sendChain.then(async () => {
+            const remaining = targetMs - Date.now();
+            if (remaining > 0) await pause(remaining);
+            wire.sendJson(value);
+          });
+        },
+        close: () => wire.close(),
+        onJson: (receive) => wire.onJson((value) => {
+          inboundFrames += 1;
+          if (!heldInflightFrame && inboundFrames === 4) {
+            heldInflightFrame = true;
+            inflightStartupReady();
+            void inflightFrameGate.then(() => receive(value));
+            return;
+          }
+          receive(value);
+        }),
+        onClose: (listener) => wire.onClose(listener),
+      };
+      return originalAttach.call(this, wrapped);
+    });
+    const originalQueueCommand = DurablePrpControlPlane.prototype.queueCommand;
+    queueSpy = vi.spyOn(DurablePrpControlPlane.prototype, "queueCommand").mockImplementation(function (
+      this: DurablePrpControlPlane,
+      type,
+      ...rest
+    ) {
+      if (delayCloseCommands && (type === "runner.drain" || type === "runner.suspend")) {
+        activeDelayedCommandType = type;
+      }
+      try {
+        return originalQueueCommand.call(this, type, ...rest);
+      } finally {
+        activeDelayedCommandType = null;
+      }
+    });
+
+    const runnerStatePath = join(stateDirectory, "runner", "runner-state.json");
+    second = createCapabilityRunnerdCodexTransport({
+      runnerBinary: binary,
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(stateDirectory),
+      stateDirectory,
+      runnerProcessLauncher: (spec) => {
+        const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
+        return {
+          child,
+          completion: new Promise((resolveExit, reject) => {
+            child.once("error", reject);
+            child.once("exit", (code, signal) => resolveExit({ code, signal, stdout: "", stderr: "" }));
+          }),
+        };
+      },
+      lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      prpIdentity: identity,
+      resumeDynamicTools: [],
+      resumeProviderSession: { driverSessionId: opened.id, providerSessionId: opened.sessionId },
+      onDiagnostic: message => diagnostics.push(message),
+    });
+    second.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+
+    const readPromise = second.transport.request("thread/read", {});
+    const readAssertion = expect(readPromise).rejects.toThrow(/runnerd transport closed/);
+    await inflightStartupReadyPromise;
+    delayCloseCommands = true;
+    const closeStartedAt = Date.now();
+    const closePromise = second.transport.close("close while startup in flight");
+    releaseInflightFrame();
+    await readAssertion;
+    await expect(closePromise).resolves.toBeUndefined();
+    const closeElapsedMs = Date.now() - closeStartedAt;
+
+    expect(delayedCommandTypes).toEqual(expect.arrayContaining(["runner.drain", "runner.suspend"]));
+    expect(delayedCommandTypes.at(-1)).toBe("runner.suspend");
+    expect(second.evidence().runnerExited).toBe(true);
+    expect(settlementOf(diagnostics)).toBeNull();
+    const runnerState = JSON.parse(await readFile(runnerStatePath, "utf8")) as {
+      lifecycle: string;
+      outbox: unknown[];
+    };
+    expect(runnerState.lifecycle).toBe("suspended");
+    expect(runnerState.outbox).toEqual([]);
+    expect(attachSpy).toHaveBeenCalledTimes(1);
+    expect(closeElapsedMs).toBeGreaterThanOrEqual(10_500);
+  } finally {
+    queueSpy?.mockRestore();
+    attachSpy?.mockRestore();
+    await second?.transport.close().catch(() => undefined);
+    await first.transport.close().catch(() => undefined);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 40_000);
+
 it("uses a remote close grace default when remote or adopted options are present", () => {
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({ provider: "codex" })).toBe(10_000);
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({ provider: "acpx", acpxAgent: "pi" })).toBe(45_000);
