@@ -549,10 +549,8 @@ class Client:
                 raise RuntimeError("Inspect the original proposal before proceeding")
             old = journal["command"]
             self.saved_operation(key, {**tool, "arguments": old["arguments"]})
-            if canonical(old["arguments"]) == canonical(tool["arguments"]):
-                raise RuntimeError("Submit a revised proposal after the correction")
-            # A correction starts a distinct phase. Preserve the old request
-            # forever and check again for late admission before creating it.
+            # The acknowledged cursor identifies the new phase. A confirmation
+            # may preserve the exact reply. Still check for late admission.
             next_key = base + ":after:" + str(cursor)
             if not self.journal_path(next_key).exists() and journal["state"] == "sending":
                 try: self.receipt(key)

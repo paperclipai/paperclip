@@ -24,7 +24,7 @@ function createReceiver(db:Db) {
         select value from (
           select jsonb_array_elements_text(${buckets.timestamps}) as value
           union all select jsonb_array_elements_text(excluded.timestamps)
-        ) combined order by value limit 60
+        ) combined order by value desc limit 60
       ) bounded)`,
       incomplete:sql`${buckets.incomplete} or excluded.incomplete or (jsonb_array_length(${buckets.timestamps}) + jsonb_array_length(excluded.timestamps) > 60)`,
     }});
@@ -48,7 +48,7 @@ function createReceiver(db:Db) {
           }
         } catch {
           const newer=pending.get(key);
-          if(newer){newer.firstAt=bucket.firstAt;newer.contacts+=bucket.contacts;newer.timestamps=[...bucket.timestamps,...newer.timestamps].slice(0,60);newer.incomplete=true;}
+          if(newer){newer.firstAt=bucket.firstAt;newer.contacts+=bucket.contacts;newer.timestamps=[...bucket.timestamps,...newer.timestamps].slice(-60);newer.incomplete=true;}
           else pending.set(key,{...bucket,incomplete:true});
         }
       }
@@ -69,8 +69,11 @@ function createReceiver(db:Db) {
     bucket.contacts++; bucket.lastAt = new Date(now);
     if (gap > 0 && gap <= 7000) bucket.gapsAtMostSevenSeconds++;
     bucket.maxGapMs = Math.max(bucket.maxGapMs, gap);
-    if (bucket.timestamps.length < 60) bucket.timestamps.push(new Date(now).toISOString());
-    else bucket.incomplete = true;
+    bucket.timestamps.push(new Date(now).toISOString());
+    if (bucket.timestamps.length > 60) {
+      bucket.timestamps.shift();
+      bucket.incomplete = true;
+    }
   }
   /** A public binding reference is presence evidence, never worker authority. */
   async function signal(bindingId: string, expectedResource?:string) {

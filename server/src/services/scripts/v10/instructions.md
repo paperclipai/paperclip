@@ -267,7 +267,7 @@ If an accept acknowledgement was lost, repeat `accept-offer` for the same assign
 
 If interrupted during completion, resume the helper with the identical arguments under current authority. It reads the original receipt. Before retrying a confirmed missing proposal it checks the mailbox again. Stop for any unknown outcome.
 
-If the helper returns `mailbox_pending` with a correction or new answer for this assignment, process it in the same continuation. Read follow-up comments with `get_task_history`, consume required answers and acknowledge the saved cursor. Then call `complete` with the revised arguments, including how you applied the new information. A superseded draft stays in the journal. The helper verifies that its request is still absent before starting a separate proposal under a stable key ending in `:after:<cursor>`. It refuses to resend the superseded draft. If the original proposal has appeared, stop and reconcile it before continuing.
+If the helper returns `mailbox_pending` with a correction or new answer for this assignment, process it in the same continuation. Read follow-up comments with `get_task_history`, consume required answers and acknowledge the saved cursor. Then call `complete` with the arguments appropriate after reviewing the new information. A confirmation may leave the exact answer unchanged. A superseded draft stays in the journal. The helper verifies that its request is still absent before starting a separate proposal under a stable key ending in `:after:<cursor>`. If the original proposal has appeared, stop and reconcile it before continuing.
 
 For an admitted blocked disposition, use the manual tool and finish sequence below with `paperclip_block`. Never describe a blocker as successful completion.
 

@@ -1347,8 +1347,6 @@ class WorkerRoundTrips(unittest.TestCase):
         self.reopen()
         with patch.object(client_module, "http") as transport:
             with self.assertRaisesRegex(RuntimeError, "revised"):
-                self.client.complete(assignment, arguments)
-            with self.assertRaisesRegex(RuntimeError, "revised"):
                 self.client.command(key, tool)
             transport.assert_not_called()
         with patch.object(client_module, "http", side_effect=[absent, self.empty, self.tool(), {"status": "completed"}]) as transport:
@@ -1364,6 +1362,27 @@ class WorkerRoundTrips(unittest.TestCase):
         with patch.object(client_module, "http") as transport:
             self.assertEqual(self.client.complete(assignment, self.arguments)["status"], "completed")
             transport.assert_not_called()
+
+    def test_confirmation_can_keep_the_exact_reply_after_rechecking_the_absent_proposal(self):
+        self.accepted()
+        missing = client_module.OperationReceiptMissing("absent")
+        page = {**self.empty, "items": [{"id": 13, "kind": "follow_up", "assignmentId": ASSIGNMENT}], "nextCursor": 13}
+        with patch.object(client_module, "http", side_effect=[self.empty, TimeoutError(), missing, page]) as first:
+            with self.assertRaises(TimeoutError):
+                self.client.complete(ASSIGNMENT, self.arguments)
+            self.assertEqual(self.client.complete(ASSIGNMENT, self.arguments)["status"], "mailbox_pending")
+        original = first.call_args_list[1].args[1]
+        self.client.mailbox(acknowledge=13)
+        self.reopen()
+        with patch.object(client_module, "http", side_effect=[missing, {**self.empty, "nextCursor": 13},
+                                                               self.tool(), {"status": "completed"}]) as confirmed:
+            self.assertEqual(self.client.complete(ASSIGNMENT, self.arguments)["status"], "completed")
+        lookup, check, proposal, finish = [c.args[1] for c in confirmed.call_args_list]
+        self.assertEqual((lookup["query"], lookup["requestId"]), ("operation.receipt", original["requestId"]))
+        self.assertEqual((check["query"], check["after"]), ("mailbox", 13))
+        self.assertNotEqual(proposal["requestId"], original["requestId"])
+        self.assertEqual({**proposal, "requestId": original["requestId"]}, original)
+        self.assertEqual(finish["result"]["summary"], self.arguments["summary"])
 
     def test_late_admission_of_superseded_completion_blocks_the_revised_phase(self):
         self.accepted()

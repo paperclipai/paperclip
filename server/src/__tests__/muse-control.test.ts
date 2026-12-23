@@ -1217,6 +1217,22 @@ describe("personal Muse control plane",()=>{
       expect(bucket.timestamps).toEqual([1_000,6_000].map(ms=>new Date(base+ms).toISOString()));
     }finally{inspect.mockRestore();vi.useRealTimers();}
   });
+  it("retains the newest 60 receiver timestamps on overflow and still counts every contact", async () => {
+    const f = await fixture(false);
+    const base = Math.floor(Date.now() / 30_000) * 30_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const receiver = museReceiver(db);
+      for (let i = 1; i <= 62; i++) {
+        vi.setSystemTime(base + i * 100);
+        await receiver.signal(f.binding.id);
+      }
+      await receiver.flush();
+      const [bucket] = await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId, f.binding.id));
+      expect(bucket).toMatchObject({ contacts: 62, incomplete: true, firstAt: new Date(base + 100), lastAt: new Date(base + 6200) });
+      expect(bucket.timestamps).toEqual(Array.from({ length: 60 }, (_, i) => new Date(base + (i + 3) * 100).toISOString()));
+    } finally { vi.useRealTimers(); }
+  });
   it("keeps expired public readiness quiet after an acknowledged item becomes eligible for rearm",async()=>{
     const f=await fixture();
     const state=(await f.broker.bindingForAgent(f.company.id,f.agent.id))!;
