@@ -10,6 +10,7 @@ import {
   Lock,
   RotateCcw,
   UserPlus,
+  Users,
 } from "lucide-react";
 import type { IssueAccessGrant, IssueAccessGrantSource } from "@paperclipai/shared";
 import {
@@ -90,6 +91,12 @@ const SOURCE_BADGES: Record<IssueAccessGrantSource, SourceBadgeSpec> = {
     icon: Folder,
     className:
       "border-border bg-accent text-accent-foreground",
+  },
+  team: {
+    label: "via team",
+    icon: Users,
+    className:
+      "border-border bg-secondary text-secondary-foreground",
   },
 };
 
