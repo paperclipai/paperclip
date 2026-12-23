@@ -241,6 +241,25 @@ export function RecordRelationTableSection({
     ),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      const prevParams =
+        Array.isArray(prevKey) && typeof prevKey[4] === "object" && prevKey[4] !== null
+          ? (prevKey[4] as Record<string, unknown>)
+          : null;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "records" &&
+        prevKey[1] === companyId &&
+        prevKey[2] === "query" &&
+        prevKey[3] === targetDbRef &&
+        prevParams?.relationParentRecordId === record.id &&
+        prevParams?.relationColumnId === column.id
+      ) {
+        return previousData;
+      }
+      return undefined;
+    },
   });
   const linkedRecordsQueryView = useQueryView(linkedRecordsQuery);
 
@@ -258,6 +277,24 @@ export function RecordRelationTableSection({
     enabled: Boolean(linkPopoverOpen && companyId && targetDbRef),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      const prevParams =
+        Array.isArray(prevKey) && typeof prevKey[4] === "object" && prevKey[4] !== null
+          ? (prevKey[4] as Record<string, unknown>)
+          : null;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "records" &&
+        prevKey[1] === companyId &&
+        prevKey[2] === "query" &&
+        prevKey[3] === targetDbRef &&
+        prevParams?.picker === true
+      ) {
+        return previousData;
+      }
+      return undefined;
+    },
   });
 
   const candidates = useMemo(

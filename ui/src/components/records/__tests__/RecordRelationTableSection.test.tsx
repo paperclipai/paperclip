@@ -889,4 +889,72 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
       `col-wave-campaign:eq:${CAMPAIGN_RECORD.id}`,
     ]);
   });
+
+  it("keeps existing relation rows visible without flashing skeletons when a new relation is added", async () => {
+    let resolveUpdatedQuery!: (value: { records: CompanyRecord[]; nextCursor: string | null }) => void;
+    mockRecordsApi.queryRecords
+      .mockResolvedValueOnce({ records: WAVE_RECORDS, nextCursor: null })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUpdatedQuery = resolve;
+          }),
+      );
+
+    const initialItems = CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? [];
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={initialItems}
+        onLink={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Wave 1: Launch Day");
+      expect(container.textContent).toContain("D+0");
+    });
+
+    // A second linked record arrives, changing visibleIdSignature while the new query is in flight.
+    const nextItems = [
+      ...initialItems,
+      { id: "rec-wave-2", recordKey: "wave-2", title: "Wave 2: Follow-up" },
+    ];
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={nextItems}
+        onLink={vi.fn()}
+      />,
+    );
+
+    // Must keep Wave 1's hydrated property cells rendered rather than flashing back to empty fallback rows.
+    expect(container.textContent).toContain("Wave 1: Launch Day");
+    expect(container.textContent).toContain("D+0");
+
+    await act(async () => {
+      resolveUpdatedQuery({
+        records: [
+          ...WAVE_RECORDS,
+          {
+            ...WAVE_RECORDS[0]!,
+            id: "rec-wave-2",
+            recordKey: "wave-2",
+            title: "Wave 2: Follow-up",
+            properties: { window: "D+7" },
+            rawValues: { "col-wave-window": "D+7" },
+          },
+        ],
+        nextCursor: null,
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Wave 2: Follow-up");
+    });
+  });
 });

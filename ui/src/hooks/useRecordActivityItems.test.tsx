@@ -867,4 +867,136 @@ describe("useRecordActivityItems", () => {
       }),
     ]);
   });
+
+  it("keeps existing embedded record cards mounted without flashing while new records hydrate", async () => {
+    const evt1 = makeEvent("evt-live-1", "rec-live-1", 0);
+    const evt2 = makeEvent("evt-live-2", "rec-live-2", 500);
+    const evt3 = { ...makeEvent("evt-live-3", "rec-live-3", 120_000), runId: "run-2" };
+
+    let resolveSecondBatch!: (value: BatchHydrateCompanyRecordsResponse) => void;
+    let resolveThirdBatch!: (value: BatchHydrateCompanyRecordsResponse) => void;
+
+    vi.mocked(recordsApi.batchHydrate)
+      .mockResolvedValueOnce(
+        makeBatchResponse({
+          records: [makeRecord("rec-live-1", "Record 1")],
+          databases: [DATABASE],
+        }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<BatchHydrateCompanyRecordsResponse>((resolve) => {
+            resolveSecondBatch = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<BatchHydrateCompanyRecordsResponse>((resolve) => {
+            resolveThirdBatch = resolve;
+          }),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    let currentEvents: ActivityEvent[] = [evt1];
+    let currentCompanyId = COMPANY_ID;
+    let rerender!: () => void;
+
+    function Harness() {
+      const [, setTick] = useState(0);
+      rerender = () => setTick((n) => n + 1);
+      latestItems = useRecordActivityItems(currentEvents, currentCompanyId);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks();
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+
+    // A second record arrives in the same burst while the updated batch is still in flight.
+    currentEvents = [evt1, evt2];
+    act(() => {
+      rerender();
+    });
+    await flushMicrotasks(2);
+
+    // Must NOT flash out to [] or morph into a fake "Limited preview" 1-of-2 table.
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.id).toBe("rec-live-1");
+    }
+
+    // Once the second batch settles, it transitions cleanly once into the 2-row table.
+    await act(async () => {
+      resolveSecondBatch(
+        makeBatchResponse({
+          records: [
+            makeRecord("rec-live-1", "Record 1"),
+            makeRecord("rec-live-2", "Record 2"),
+          ],
+          databases: [DATABASE],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("table");
+    if (latestItems[0]?.presentation.variant === "table") {
+      expect(latestItems[0].presentation.rows).toHaveLength(2);
+      expect(latestItems[0].presentation.totalCount).toBe(2);
+    }
+
+    // A brand-new burst in a later run starts hydrating; the earlier burst must stay visible.
+    currentEvents = [evt1, evt2, evt3];
+    act(() => {
+      rerender();
+    });
+    await flushMicrotasks(2);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("table");
+
+    await act(async () => {
+      resolveThirdBatch(
+        makeBatchResponse({
+          records: [
+            makeRecord("rec-live-1", "Record 1"),
+            makeRecord("rec-live-2", "Record 2"),
+            makeRecord("rec-live-3", "Record 3"),
+          ],
+          databases: [DATABASE],
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(latestItems).toHaveLength(2);
+
+    // Switching companies must never leak placeholder data from the previous company.
+    vi.mocked(recordsApi.batchHydrate).mockImplementationOnce(() => new Promise(() => {}));
+    currentCompanyId = "company-other";
+    currentEvents = [
+      {
+        ...evt1,
+        companyId: "company-other",
+      },
+    ];
+    act(() => {
+      rerender();
+    });
+    await flushMicrotasks(2);
+
+    expect(latestItems).toEqual([]);
+  });
 });
