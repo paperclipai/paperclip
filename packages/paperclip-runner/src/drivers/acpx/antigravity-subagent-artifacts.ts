@@ -5,11 +5,15 @@ import { DatabaseSync } from "node:sqlite";
 
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_JSONL_CHUNK_BYTES = 128 * 1024;
+const MAX_OVERSIZED_LINE_SKIP_BYTES = 8 * 1024 * 1024;
 const MAX_JSONL_LINES_PER_READ = 256;
 const MAX_SQLITE_ROWS = 128;
 const MAX_SUBAGENT_FILES = 64;
 const MAX_TEXT_CHARS = 4_000;
 const SQLITE_BUSY_TIMEOUT_MS = 50;
+
+const TERMINAL_ENTRY_TYPE_PATTERN =
+  /^(?:(?:turn|run|conversation|session|subagent)_(?:complete|completed|end|ended|failed|error|cancelled|canceled|interrupted)|completed|failed|error|cancelled|canceled|interrupted|end_turn)$/;
 
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CHILD_TOOL_CALL_ID = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i;
@@ -80,6 +84,7 @@ export interface AntigravityTranscriptToolCall {
 
 export interface AntigravityTranscriptDelta {
   nextOffset: number;
+  hasMore: boolean;
   toolCalls: AntigravityTranscriptToolCall[];
   model: string | null;
   latestText: string | null;
@@ -206,12 +211,15 @@ async function readConfinedFileBytes(
   filePath: string,
   offset: number,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<{ buffer: Buffer; size: number } | null> {
+  if (signal?.aborted) return null;
   const flags =
     fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
   let handle;
   try {
     handle = await open(filePath, flags);
+    if (signal?.aborted) return null;
     const stat = await handle.stat();
     if (!stat.isFile()) return null;
     const effectiveOffset = offset > stat.size ? 0 : Math.max(0, offset);
@@ -231,10 +239,12 @@ async function readConfinedFileBytes(
 async function readConfinedJson(
   sandboxRoot: string,
   segments: readonly string[],
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown> | null> {
+  if (signal?.aborted) return null;
   const target = await resolveConfinedArtifactPath(sandboxRoot, segments);
-  if (!target) return null;
-  const read = await readConfinedFileBytes(target, 0, MAX_JSON_BYTES);
+  if (!target || signal?.aborted) return null;
+  const read = await readConfinedFileBytes(target, 0, MAX_JSON_BYTES, signal);
   if (!read || read.size > MAX_JSON_BYTES || read.buffer.length === 0) return null;
   try {
     const parsed = JSON.parse(read.buffer.toString("utf8"));
@@ -248,43 +258,100 @@ export async function readConfinedJsonlIncremental(
   sandboxRoot: string,
   segments: readonly string[],
   offset: number,
-): Promise<{ nextOffset: number; lines: Record<string, unknown>[] } | null> {
+  signal?: AbortSignal,
+): Promise<{ nextOffset: number; lines: Record<string, unknown>[]; hasMore: boolean } | null> {
+  if (signal?.aborted) return null;
   const target = await resolveConfinedArtifactPath(sandboxRoot, segments);
-  if (!target) return null;
-  const safeOffset = Math.max(0, offset);
-  const read = await readConfinedFileBytes(target, safeOffset, MAX_JSONL_CHUNK_BYTES);
-  if (!read) return null;
-  const baseOffset = safeOffset > read.size ? 0 : safeOffset;
-  if (read.buffer.length === 0) {
-    return { nextOffset: baseOffset, lines: [] };
-  }
-  const lastNewline = read.buffer.lastIndexOf(0x0a);
-  if (lastNewline < 0) {
-    return { nextOffset: baseOffset, lines: [] };
-  }
-  const completeChunk = read.buffer.subarray(0, lastNewline + 1);
-  const nextOffset = baseOffset + completeChunk.length;
-  const rawLines = completeChunk.toString("utf8").split("\n");
-  const lines: Record<string, unknown>[] = [];
-  for (const rawLine of rawLines) {
-    if (lines.length >= MAX_JSONL_LINES_PER_READ) break;
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        lines.push(parsed as Record<string, unknown>);
-      }
-    } catch {
-      continue;
+  if (!target || signal?.aborted) return null;
+  const flags =
+    fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+  let handle;
+  try {
+    handle = await open(target, flags);
+    if (signal?.aborted) return null;
+    const stat = await handle.stat();
+    if (!stat.isFile()) return null;
+    const safeOffset = Math.max(0, offset);
+    const baseOffset = safeOffset > stat.size ? 0 : safeOffset;
+    if (stat.size <= baseOffset) {
+      return { nextOffset: baseOffset, lines: [], hasMore: false };
     }
+
+    const firstLength = Math.min(stat.size - baseOffset, MAX_JSONL_CHUNK_BYTES);
+    const firstBuf = Buffer.allocUnsafe(firstLength);
+    const firstRead = await handle.read(firstBuf, 0, firstLength, baseOffset);
+    if (signal?.aborted) return null;
+    let parseBuffer = firstBuf.subarray(0, firstRead.bytesRead);
+    let chunkBaseOffset = baseOffset;
+    let reachedChunkLimit = firstRead.bytesRead >= MAX_JSONL_CHUNK_BYTES;
+
+    if (parseBuffer.indexOf(0x0a) < 0) {
+      if (!reachedChunkLimit || baseOffset + firstRead.bytesRead >= stat.size) {
+        return { nextOffset: baseOffset, lines: [], hasMore: false };
+      }
+      let scanOffset = baseOffset + firstRead.bytesRead;
+      let scanned = firstRead.bytesRead;
+      let foundTail = false;
+      const scanBuf = Buffer.allocUnsafe(MAX_JSONL_CHUNK_BYTES);
+      while (scanOffset < stat.size && scanned < MAX_OVERSIZED_LINE_SKIP_BYTES) {
+        if (signal?.aborted) return null;
+        const stepSize = Math.min(stat.size - scanOffset, MAX_JSONL_CHUNK_BYTES);
+        const stepRead = await handle.read(scanBuf, 0, stepSize, scanOffset);
+        if (stepRead.bytesRead <= 0) break;
+        const slice = scanBuf.subarray(0, stepRead.bytesRead);
+        const nl = slice.indexOf(0x0a);
+        if (nl >= 0) {
+          chunkBaseOffset = scanOffset + nl + 1;
+          parseBuffer = Buffer.from(slice.subarray(nl + 1));
+          reachedChunkLimit = chunkBaseOffset + parseBuffer.length < stat.size;
+          foundTail = true;
+          break;
+        }
+        scanOffset += stepRead.bytesRead;
+        scanned += stepRead.bytesRead;
+      }
+      if (!foundTail) {
+        if (scanOffset < stat.size) {
+          return { nextOffset: scanOffset, lines: [], hasMore: true };
+        }
+        return { nextOffset: baseOffset, lines: [], hasMore: false };
+      }
+    }
+
+    let cursor = 0;
+    const lines: Record<string, unknown>[] = [];
+    while (cursor < parseBuffer.length && lines.length < MAX_JSONL_LINES_PER_READ) {
+      const nlIndex = parseBuffer.indexOf(0x0a, cursor);
+      if (nlIndex < 0) break;
+      const rawLine = parseBuffer.subarray(cursor, nlIndex).toString("utf8").trim();
+      cursor = nlIndex + 1;
+      if (!rawLine) continue;
+      try {
+        const parsed = JSON.parse(rawLine);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          lines.push(parsed as Record<string, unknown>);
+        }
+      } catch {
+        continue;
+      }
+    }
+    const nextOffset = chunkBaseOffset + cursor;
+    const hasMore =
+      nextOffset < stat.size &&
+      (lines.length >= MAX_JSONL_LINES_PER_READ ||
+        (nextOffset > baseOffset && reachedChunkLimit));
+    return { nextOffset, lines, hasMore };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
-  return { nextOffset, lines };
 }
 
 export async function readSwarmMembersSnapshot(
   sandboxRoot: string,
   coordinatorSessionId: string,
+  signal?: AbortSignal,
 ): Promise<AntigravitySwarmMembersSnapshot | null> {
   const data = await readConfinedJson(sandboxRoot, [
     "brain",
@@ -292,7 +359,7 @@ export async function readSwarmMembersSnapshot(
     ".system_generated",
     "swarm",
     "members.json",
-  ]);
+  ], signal);
   if (!data) return null;
   const rawMembers = record(data.members);
   const members: AntigravitySwarmMemberSnapshot[] = [];
@@ -328,6 +395,7 @@ export async function readSwarmMembersSnapshot(
 export async function readSwarmPlanSnapshot(
   sandboxRoot: string,
   coordinatorSessionId: string,
+  signal?: AbortSignal,
 ): Promise<AntigravitySwarmPlanSnapshot | null> {
   const data = await readConfinedJson(sandboxRoot, [
     "brain",
@@ -335,7 +403,7 @@ export async function readSwarmPlanSnapshot(
     ".system_generated",
     "swarm",
     "plan.json",
-  ]);
+  ], signal);
   if (!data) return null;
   const goal = record(data.goal);
   const rawTasks = record(data.tasks);
@@ -356,11 +424,13 @@ export async function readSwarmBoardIncremental(
   coordinatorSessionId: string,
   offset: number,
   workspaceVariants: readonly string[] = [],
-): Promise<{ nextOffset: number; entries: AntigravitySwarmBoardEntry[] } | null> {
+  signal?: AbortSignal,
+): Promise<{ nextOffset: number; hasMore: boolean; entries: AntigravitySwarmBoardEntry[] } | null> {
   const read = await readConfinedJsonlIncremental(
     sandboxRoot,
     ["brain", coordinatorSessionId, ".system_generated", "swarm", "board.jsonl"],
     offset,
+    signal,
   );
   if (!read) return null;
   const entries: AntigravitySwarmBoardEntry[] = [];
@@ -377,20 +447,22 @@ export async function readSwarmBoardIncremental(
       kind: trimmedString(line.kind, 80),
     });
   }
-  return { nextOffset: read.nextOffset, entries };
+  return { nextOffset: read.nextOffset, hasMore: read.hasMore, entries };
 }
 
 export async function readSubagentMetadataRecords(
   sandboxRoot: string,
   coordinatorSessionId: string,
   workspaceVariants: readonly string[] = [],
+  signal?: AbortSignal,
 ): Promise<AntigravitySubagentMetadataRecord[]> {
+  if (signal?.aborted) return [];
   const dir = await resolveConfinedArtifactPath(
     sandboxRoot,
     ["brain", coordinatorSessionId, ".system_generated", "subagents"],
     true,
   );
-  if (!dir) return [];
+  if (!dir || signal?.aborted) return [];
   let names: string[];
   try {
     names = (await readdir(dir)).filter((name) => name.endsWith(".json")).slice(0, MAX_SUBAGENT_FILES);
@@ -399,13 +471,14 @@ export async function readSubagentMetadataRecords(
   }
   const records: AntigravitySubagentMetadataRecord[] = [];
   for (const name of names) {
+    if (signal?.aborted) return records;
     const data = await readConfinedJson(sandboxRoot, [
       "brain",
       coordinatorSessionId,
       ".system_generated",
       "subagents",
       name,
-    ]);
+    ], signal);
     if (!data) continue;
     const stem = name.slice(0, -5);
     const conv = trimmedString(data.conversation_id ?? data.conversationId ?? data.id ?? stem, 160);
@@ -462,19 +535,78 @@ function normalizeTranscriptStatus(value: unknown): "running" | "completed" | "f
   return "completed";
 }
 
-function extractTerminalStatusFromEntry(
-  entry: Record<string, unknown>,
-): "completed" | "failed" | "interrupted" | null {
+function isToolRow(entry: Record<string, unknown>): boolean {
+  if (
+    trimmedString(entry.tool_name ?? entry.toolName ?? entry.tool, 160) !== null ||
+    trimmedString(entry.tool_call_id ?? entry.toolCallId ?? entry.call_id, 160) !== null
+  ) {
+    return true;
+  }
   const type = trimmedString(entry.type ?? entry.kind ?? entry.event, 80)?.toLowerCase() ?? "";
-  const status = trimmedString(entry.status ?? entry.state ?? entry.stop_reason ?? entry.stopReason, 80)?.toLowerCase() ?? "";
-  if (status === "failed" || status === "error" || type.includes("error") || type.includes("fail")) {
+  return (
+    type.includes("tool") ||
+    type.includes("function_call") ||
+    type.includes("function_response")
+  );
+}
+
+function mapTerminalToken(
+  token: string,
+): "completed" | "failed" | "interrupted" | null {
+  if (
+    token === "failed" ||
+    token === "error" ||
+    token.endsWith("_failed") ||
+    token.endsWith("_error")
+  ) {
     return "failed";
   }
-  if (status === "cancelled" || status === "canceled" || status === "interrupted" || type.includes("cancel")) {
+  if (
+    token === "cancelled" ||
+    token === "canceled" ||
+    token === "interrupted" ||
+    token.endsWith("_cancelled") ||
+    token.endsWith("_canceled") ||
+    token.endsWith("_interrupted")
+  ) {
     return "interrupted";
   }
-  if (status === "completed" || status === "done" || status === "end_turn" || type === "turn_complete" || type === "completed") {
+  if (
+    token === "completed" ||
+    token === "done" ||
+    token === "end_turn" ||
+    token.endsWith("_complete") ||
+    token.endsWith("_completed") ||
+    token.endsWith("_end") ||
+    token.endsWith("_ended")
+  ) {
     return "completed";
+  }
+  return null;
+}
+
+function extractTerminalStatusFromEntry(
+  entry: Record<string, unknown>,
+  allowBareStatus = false,
+): "completed" | "failed" | "interrupted" | null {
+  if (isToolRow(entry)) return null;
+  const stopReason = trimmedString(entry.stop_reason ?? entry.stopReason, 80)?.toLowerCase() ?? "";
+  if (stopReason) {
+    const mapped = mapTerminalToken(stopReason);
+    if (mapped) return mapped;
+  }
+  const type = trimmedString(entry.type ?? entry.kind ?? entry.event, 80)?.toLowerCase() ?? "";
+  const status = trimmedString(entry.status ?? entry.state, 80)?.toLowerCase() ?? "";
+  if (type) {
+    if (!TERMINAL_ENTRY_TYPE_PATTERN.test(type)) return null;
+    if (status) {
+      const fromStatus = mapTerminalToken(status);
+      if (fromStatus) return fromStatus;
+    }
+    return mapTerminalToken(type);
+  }
+  if (allowBareStatus && status) {
+    return mapTerminalToken(status);
   }
   return null;
 }
@@ -514,7 +646,7 @@ function extractChildLinkFromEntry(
 export function parseAntigravityTranscriptEntries(
   entries: readonly Record<string, unknown>[],
   workspaceVariants: readonly string[] = [],
-): Omit<AntigravityTranscriptDelta, "nextOffset"> {
+): Omit<AntigravityTranscriptDelta, "nextOffset" | "hasMore"> {
   const toolCalls: AntigravityTranscriptToolCall[] = [];
   const linkedChildren: Array<{ toolCallId: string; conversationId: string }> = [];
   let model: string | null = null;
@@ -584,8 +716,10 @@ export function parseAntigravityTranscriptEntries(
       latestText = sanitizeAntigravityArtifactText(rawText, workspaceVariants, MAX_TEXT_CHARS);
     }
 
-    const terminal = extractTerminalStatusFromEntry(entry);
-    if (terminal) terminalState = terminal;
+    if (!directTool) {
+      const terminal = extractTerminalStatusFromEntry(entry, false);
+      if (terminal) terminalState = terminal;
+    }
   }
 
   return { toolCalls, model, latestText, terminalState, linkedChildren };
@@ -597,15 +731,17 @@ export async function readConversationTranscriptIncremental(
   offset: number,
   workspaceVariants: readonly string[] = [],
   filename: "transcript.jsonl" | "transcript_full.jsonl" = "transcript.jsonl",
+  signal?: AbortSignal,
 ): Promise<AntigravityTranscriptDelta | null> {
   const read = await readConfinedJsonlIncremental(
     sandboxRoot,
     ["brain", conversationId, ".system_generated", "logs", filename],
     offset,
+    signal,
   );
   if (!read) return null;
   const parsed = parseAntigravityTranscriptEntries(read.lines, workspaceVariants);
-  return { nextOffset: read.nextOffset, ...parsed };
+  return { nextOffset: read.nextOffset, hasMore: read.hasMore, ...parsed };
 }
 
 function quoteSqlIdent(identifier: string): string | null {
@@ -663,8 +799,15 @@ function inspectSqliteRows(
       if (itemSummary) {
         latestSummary = sanitizeAntigravityArtifactText(itemSummary, workspaceVariants, 400);
       }
-      const itemStatus = extractTerminalStatusFromEntry(item);
-      if (itemStatus) status = itemStatus;
+      if (!isToolRow(item)) {
+        const rawStatus = trimmedString(item.status ?? item.state, 80)?.toLowerCase() ?? "";
+        if (rawStatus === "running" || rawStatus === "in_progress" || rawStatus === "pending") {
+          status = "running";
+        } else {
+          const itemStatus = extractTerminalStatusFromEntry(item, true);
+          if (itemStatus) status = itemStatus;
+        }
+      }
       if (typeof item.tool_name === "string" || typeof item.tool === "string") {
         entries.push(item);
       }
@@ -689,13 +832,15 @@ export async function readConversationSqliteSnapshot(
   sandboxRoot: string,
   conversationId: string,
   workspaceVariants: readonly string[] = [],
+  signal?: AbortSignal,
 ): Promise<AntigravitySqliteConversationSnapshot | null> {
+  if (signal?.aborted) return null;
   if (!isSafeAntigravitySegment(conversationId)) return null;
   const dbPath = await resolveConfinedArtifactPath(sandboxRoot, [
     "conversations",
     `${conversationId}.db`,
   ]);
-  if (!dbPath) return null;
+  if (!dbPath || signal?.aborted) return null;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_BUSY_TIMEOUT_MS });
@@ -715,10 +860,12 @@ export async function readConversationSqliteSnapshot(
 export async function readConversationSummaryIndex(
   sandboxRoot: string,
   workspaceVariants: readonly string[] = [],
+  signal?: AbortSignal,
 ): Promise<Map<string, { title: string | null; status: string | null; model: string | null }>> {
   const result = new Map<string, { title: string | null; status: string | null; model: string | null }>();
+  if (signal?.aborted) return result;
   const dbPath = await resolveConfinedArtifactPath(sandboxRoot, ["conversation_summaries.db"]);
-  if (!dbPath) return result;
+  if (!dbPath || signal?.aborted) return result;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_BUSY_TIMEOUT_MS });

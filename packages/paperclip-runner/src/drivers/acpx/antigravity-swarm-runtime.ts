@@ -618,7 +618,7 @@ export async function openAntigravitySwarmRuntime(
       return failed(error instanceof AntigravitySwarmError ? error.code : "ANTIGRAVITY_SWARM_FAILED",
         error instanceof Error ? error.message.slice(0, 1_000) : "The swarm failed.");
     } finally {
-      subagentTail.stop();
+      await subagentTail.stop();
       updateListener = null;
       releaseText();
       if (usage) events.push(line("usage", "Token usage is the coordinator's total and includes the helpers; Google does not report it per helper"));

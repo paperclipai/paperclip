@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   parseAntigravityChildToolCallId,
+  parseAntigravityTranscriptEntries,
+  readConfinedJsonlIncremental,
   readConversationSqliteSnapshot,
   readConversationSummaryIndex,
   readConversationTranscriptIncremental,
@@ -309,5 +311,130 @@ describe("Antigravity subagent artifact reader", () => {
     expect(cleaned).not.toContain("abcdefghijklmnop");
     expect(cleaned).not.toContain("antigravity-oauth-token");
     expect(cleaned).toContain("a.ts");
+  });
+
+  it("does not terminate a delegation on individual tool rows in transcripts or sqlite", async () => {
+    const toolOnly = parseAntigravityTranscriptEntries([
+      {
+        tool_name: "read_file",
+        tool_call_id: "call_1",
+        args: { Path: "/work/repo/a.ts" },
+        status: "completed",
+        output: "contents",
+      },
+      {
+        type: "tool_result",
+        call_id: "call_2",
+        status: "completed",
+      },
+      {
+        PLANNER_RESPONSE: {
+          tool_calls: [{ id: "call_3", name: "run_command", args: { CommandLine: "pnpm test" } }],
+        },
+        status: "completed",
+      },
+    ], ["/work/repo"]);
+    expect(toolOnly.toolCalls).toHaveLength(2);
+    expect(toolOnly.terminalState).toBeNull();
+
+    const withEndTurn = parseAntigravityTranscriptEntries([
+      { tool_name: "read_file", call_id: "call_1", status: "completed" },
+      { stop_reason: "end_turn", response: "All done." },
+    ]);
+    expect(withEndTurn.terminalState).toBe("completed");
+    expect(withEndTurn.latestText).toBe("All done.");
+
+    const { cliRoot } = await makeSandbox();
+    const convDir = join(cliRoot, "conversations");
+    await mkdir(convDir, { recursive: true });
+    const convId = "33333333-4444-4555-8666-777777777777";
+    const db = new DatabaseSync(join(convDir, `${convId}.db`));
+    db.exec(`
+      CREATE TABLE tool_steps (id INTEGER PRIMARY KEY, tool_name TEXT, tool_call_id TEXT, status TEXT);
+    `);
+    db.prepare("INSERT INTO tool_steps (tool_name, tool_call_id, status) VALUES (?, ?, ?)").run(
+      "read_file",
+      "sql_tool_1",
+      "completed",
+    );
+    try {
+      const snapshot = await readConversationSqliteSnapshot(cliRoot, convId);
+      expect(snapshot).not.toBeNull();
+      expect(snapshot!.toolCalls).toHaveLength(1);
+      expect(snapshot!.status).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("skips oversized JSONL records past 128 KiB without wedging subsequent lines", async () => {
+    const { cliRoot } = await makeSandbox();
+    const convId = "44444444-5555-4666-8777-888888888888";
+    const logsDir = join(cliRoot, "brain", convId, ".system_generated", "logs");
+    await mkdir(logsDir, { recursive: true });
+    const file = join(logsDir, "transcript.jsonl");
+
+    const hugeLine = JSON.stringify({
+      tool_name: "read_file",
+      call_id: "huge_1",
+      output: "x".repeat(170 * 1024),
+    });
+    const afterHuge = JSON.stringify({
+      type: "turn_complete",
+      status: "completed",
+      response: "Recovered after oversized record",
+    });
+    await writeFile(file, `${hugeLine}\n${afterHuge}\n{"partial":true`);
+
+    const read = await readConversationTranscriptIncremental(cliRoot, convId, 0);
+    expect(read).not.toBeNull();
+    expect(read!.nextOffset).toBeGreaterThan(hugeLine.length);
+    expect(read!.terminalState).toBe("completed");
+    expect(read!.latestText).toBe("Recovered after oversized record");
+
+    const held = await readConversationTranscriptIncremental(cliRoot, convId, read!.nextOffset);
+    expect(held).not.toBeNull();
+    expect(held!.nextOffset).toBe(read!.nextOffset);
+    expect(held!.toolCalls).toHaveLength(0);
+  });
+
+  it("advances JSONL offsets only through the 256-line batch cap so busy swarms lose zero messages", async () => {
+    const { cliRoot } = await makeSandbox();
+    const sessionId = "coord-busy-1";
+    const swarmDir = join(cliRoot, "brain", sessionId, ".system_generated", "swarm");
+    await mkdir(swarmDir, { recursive: true });
+    const lines: string[] = [];
+    for (let index = 1; index <= 300; index += 1) {
+      lines.push(
+        JSON.stringify({
+          seq: index,
+          agent: "worker-1",
+          text: `Progress update ${index}`,
+          time: "2026-12-22T21:30:00Z",
+        }),
+      );
+    }
+    await writeFile(join(swarmDir, "board.jsonl"), `${lines.join("\n")}\n`);
+
+    const batch1 = await readSwarmBoardIncremental(cliRoot, sessionId, 0);
+    expect(batch1).not.toBeNull();
+    expect(batch1!.entries).toHaveLength(256);
+    expect(batch1!.entries[0]!.seq).toBe(1);
+    expect(batch1!.entries[255]!.seq).toBe(256);
+    expect(batch1!.hasMore).toBe(true);
+
+    const batch2 = await readSwarmBoardIncremental(cliRoot, sessionId, batch1!.nextOffset);
+    expect(batch2).not.toBeNull();
+    expect(batch2!.entries).toHaveLength(44);
+    expect(batch2!.entries[0]!.seq).toBe(257);
+    expect(batch2!.entries[43]!.seq).toBe(300);
+    expect(batch2!.hasMore).toBe(false);
+
+    const rawCheck = await readConfinedJsonlIncremental(
+      cliRoot,
+      ["brain", sessionId, ".system_generated", "swarm", "board.jsonl"],
+      batch2!.nextOffset,
+    );
+    expect(rawCheck).toEqual({ nextOffset: batch2!.nextOffset, lines: [], hasMore: false });
   });
 });

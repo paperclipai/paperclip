@@ -616,7 +616,7 @@ export async function openAntigravityAcpRuntime(
         },
       };
     } finally {
-      subagentTail.stop();
+      await subagentTail.stop();
       updateListener = null;
       onModeDrift = null;
       wake = null;

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { AcpRuntimeEvent } from "acpx/runtime";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -428,24 +429,31 @@ rl.on("line", (line) => {
     );
 
     const openOptions: AcpxRuntimePortOpenOptions = {
-      profile: { ...QUALIFIED_ACPX_PROFILES.antigravity, reportedModelId: "gemini-4-argon-medium" },
+      profile: {
+        ...QUALIFIED_ACPX_PROFILES.antigravity,
+        qualificationModel: "gemini-4-argon-medium",
+        reportedModelId: "gemini-4-argon-medium",
+      },
       providerSessionKey: "test-subagent-session",
       cwd,
       stateDirectory,
       antigravityStateDirectory,
       launchEnvironment: { PATH: process.env.PATH ?? "" },
       command: {
-        command: process.execPath,
-        baseArguments: [peer],
-        spawn: (args, opts) =>
+        spawn: (args = [], opts) =>
           spawn(process.execPath, [peer, ...args], {
-            cwd: opts.cwd,
-            env: opts.env,
+            cwd: opts?.cwd,
+            env: opts?.env,
             stdio: ["pipe", "pipe", "pipe"],
           }),
-      },
+        close: async () => undefined,
+      } as AcpxRuntimePortOpenOptions["command"],
       mcpServers: [],
-      permissionMode: "ask",
+      permissionMode: "approve-reads",
+      permissionPolicy: { defaultAction: "approve" },
+      credentialFenceFds: null,
+      activateCredentialFenceOwner: null,
+      systemInstructions: "Follow Paperclip instructions.",
       retainFailedAdmissionCleanup: () => {},
     };
 
@@ -471,7 +479,7 @@ rl.on("line", (line) => {
       const result = await turn.result;
       expect(result.status).toBe("completed");
     } finally {
-      await runtime.close();
+      await runtime.close({ reason: "test_complete" });
     }
 
     expect(permissionToolCallIds).toEqual([`${childUuid}:call_child_perm`]);
@@ -558,5 +566,307 @@ rl.on("line", (line) => {
     const countAtAbort = emitted.length;
     await tail.refreshNow();
     expect(emitted.length).toBe(countAtAbort);
+    await tail.stop();
+  });
+
+  it("keeps blocked swarm helpers non-terminal so coordinator unblock and done updates still flow", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-blocked-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-blocked-1";
+    const childUuid = "55555555-6666-4777-8888-999999999999";
+    const swarmDir = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+    });
+
+    const map = createProjectionPipeline();
+    const addUpdate = {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_swarm_block",
+      name: "swarm",
+      args: { action: "add", name: "fixer", brief: "Fix failing test" },
+      rawInput: { action: "add", name: "fixer", brief: "Fix failing test" },
+      status: "in_progress",
+      kind: "other",
+      title: "Run swarm",
+    };
+    const addEvent = antigravitySwarmEvent(addUpdate, workspace)!;
+    tail.handleSessionUpdate(addUpdate, addEvent);
+    const canonical = [...map(addEvent)];
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          fixer: { conversation_id: childUuid, wake_mode: "mentions", killed: false },
+        },
+      }),
+    );
+    await writeFile(
+      join(swarmDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 1, agent: "fixer", text: "@coordinator [blocked] Need schema fixture" })}\n`,
+    );
+    await tail.refreshNow();
+    expect(tail.activeCount()).toBe(1);
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          fixer: { conversation_id: childUuid, wake_mode: "working", killed: false },
+        },
+      }),
+    );
+    await tail.refreshNow();
+    expect(tail.activeCount()).toBe(1);
+
+    await appendFile(
+      join(swarmDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 2, agent: "fixer", text: "@coordinator [done] All tests green" })}\n`,
+    );
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          fixer: { conversation_id: childUuid, wake_mode: "mentions", killed: true },
+        },
+      }),
+    );
+    await tail.drain();
+    expect(tail.activeCount()).toBe(0);
+
+    for (const evt of emitted) canonical.push(...map(evt));
+    const delegations = canonical.filter((evt) => evt.payload.schema === "paperclip.delegation.v1");
+    const states = delegations.map(
+      (evt) => (evt.payload.children as Array<{ status?: string; activitySummary?: string | null }>)[0],
+    );
+    expect(states.some((child) => child?.status === "waiting" && child?.activitySummary?.includes("Blocked: Need schema fixture"))).toBe(true);
+    expect(states.some((child) => child?.status === "running")).toBe(true);
+    expect(states.some((child) => child?.status === "failed")).toBe(false);
+    expect(delegations.at(-1)).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        status: "completed",
+        children: [{ status: "completed", result: "All tests green" }],
+      },
+    });
+  });
+
+  it("never links an unlinked invoke_subagent to an unrelated historical conversation by title alone", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-history-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const cliRoot = join(stateDir, "antigravity-cli");
+    const oldUuid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const oldLogs = join(cliRoot, "brain", oldUuid, ".system_generated", "logs");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(oldLogs, { recursive: true });
+
+    await writeFile(
+      join(oldLogs, "transcript.jsonl"),
+      `${JSON.stringify({
+        PLANNER_RESPONSE: {
+          model: "gemini-old",
+          tool_calls: [{ id: "old_tool", name: "read_file", args: { Path: `${workspace}/old.txt` } }],
+          response: "Stale result from yesterday",
+        },
+        type: "turn_complete",
+        status: "completed",
+      })}\n`,
+    );
+    const summaryDb = new DatabaseSync(join(cliRoot, "conversation_summaries.db"));
+    summaryDb.exec("CREATE TABLE summaries (conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, model TEXT);");
+    summaryDb
+      .prepare("INSERT INTO summaries (conversation_id, title, status, model) VALUES (?, ?, ?, ?)")
+      .run(oldUuid, "Researcher historical task", "completed", "gemini-old");
+    summaryDb.close();
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId: "sess-fresh-1",
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+    });
+    tail.handleSessionUpdate(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_inv_fresh",
+        name: "invoke_subagent",
+        status: "in_progress",
+        rawInput: { Prompt: "Inspect current code", Role: "Researcher", TypeName: "research" },
+      },
+      null,
+    );
+
+    await tail.refreshNow();
+    expect(emitted).toHaveLength(0);
+    expect(tail.activeCount()).toBe(1);
+    await tail.stop();
+  });
+
+  it("canonicalizes child toolCallIds across live ACP updates and artifact transcripts without duplicates", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-dedupe-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-dedupe-1";
+    const childUuid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    const swarmDir = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
+    const childLogs = join(stateDir, "antigravity-cli", "brain", childUuid, ".system_generated", "logs");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+    await mkdir(childLogs, { recursive: true });
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          auditor: { conversation_id: childUuid, wake_mode: "working", killed: false },
+        },
+      }),
+    );
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+    });
+    const map = createProjectionPipeline();
+
+    const addUpdate = {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_swarm_dedupe",
+      name: "swarm",
+      args: { action: "add", name: "auditor", brief: "Audit module" },
+      rawInput: { action: "add", name: "auditor", brief: "Audit module" },
+      status: "in_progress",
+      kind: "other",
+      title: "Run swarm",
+    };
+    const addEvent = antigravitySwarmEvent(addUpdate, workspace)!;
+    tail.handleSessionUpdate(addUpdate, addEvent);
+    const canonical = [...map(addEvent)];
+
+    await tail.refreshNow();
+
+    const liveStart = {
+      sessionUpdate: "tool_call",
+      toolCallId: `${childUuid}:shared_call_1`,
+      name: "read_file",
+      title: `File ${workspace}/mod.ts`,
+      kind: "read",
+      status: "in_progress",
+      rawInput: { Path: `${workspace}/mod.ts` },
+    };
+    tail.handleSessionUpdate(liveStart, antigravitySwarmEvent(liveStart, workspace));
+
+    await writeFile(
+      join(childLogs, "transcript.jsonl"),
+      `${JSON.stringify({
+        tool_name: "read_file",
+        tool_call_id: "shared_call_1",
+        args: { Path: `${workspace}/mod.ts`, toolSummary: "Read mod.ts" },
+        status: "completed",
+      })}\n`,
+    );
+    await tail.refreshNow();
+
+    const staleLive = {
+      sessionUpdate: "tool_call_update",
+      toolCallId: `${childUuid}:shared_call_1`,
+      name: "read_file",
+      title: `File ${workspace}/mod.ts`,
+      kind: "read",
+      status: "in_progress",
+    };
+    tail.handleSessionUpdate(staleLive, antigravitySwarmEvent(staleLive, workspace));
+    await tail.stop();
+
+    for (const evt of emitted) canonical.push(...map(evt));
+    const childTools = canonical.filter(
+      (evt) =>
+        evt.payload.schema === "paperclip.tool.execution.v1" &&
+        evt.payload.parentItemId === "call_swarm_dedupe",
+    );
+    const uniqueIds = new Set(childTools.map((evt) => evt.payload.executionId));
+    expect([...uniqueIds]).toEqual(["call_swarm_dedupe:shared_call_1"]);
+    expect(childTools.at(-1)!.payload.status).toBe("completed");
+  });
+
+  it("serializes overlapping sweeps and drain and cancels pending work on stop", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-serialize-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-serial-1";
+    const childUuid = "88888888-9999-4aaa-8bbb-cccccccccccc";
+    const swarmDir = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          runner: { conversation_id: childUuid, wake_mode: "working", killed: false },
+        },
+      }),
+    );
+    const boardLines: string[] = [];
+    for (let i = 1; i <= 270; i += 1) {
+      boardLines.push(JSON.stringify({ seq: i, agent: "runner", text: `Step ${i}` }));
+    }
+    boardLines.push(JSON.stringify({ seq: 271, agent: "runner", text: "[done] Completed all 270 steps" }));
+    await writeFile(join(swarmDir, "board.jsonl"), `${boardLines.join("\n")}\n`);
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+    });
+    const addUpdate = {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_swarm_serial",
+      name: "swarm",
+      args: { action: "add", name: "runner", brief: "Run many steps" },
+      rawInput: { action: "add", name: "runner", brief: "Run many steps" },
+      status: "in_progress",
+      kind: "other",
+      title: "Run swarm",
+    };
+    tail.handleSessionUpdate(addUpdate, antigravitySwarmEvent(addUpdate, workspace));
+
+    await Promise.all([tail.refreshNow(), tail.drain()]);
+    const countAfterDrain = emitted.length;
+    await appendFile(
+      join(swarmDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 272, agent: "runner", text: "Late post after stop" })}\n`,
+    );
+    await tail.refreshNow();
+    expect(emitted.length).toBe(countAfterDrain);
+
+    const lastProgress = emitted.at(-1) as unknown as {
+      paperclipAntigravitySwarm?: { result?: string | null };
+    };
+    expect(lastProgress?.paperclipAntigravitySwarm?.result).toBe("Completed all 270 steps");
   });
 });
