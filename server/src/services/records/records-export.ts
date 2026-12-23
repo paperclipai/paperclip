@@ -4,6 +4,7 @@ import {
   assets,
   authUsers,
   recordAttachments,
+  runnerApiResponseReservations,
   type Db,
 } from "@paperclipai/db";
 import type {
@@ -15,16 +16,24 @@ import type {
   RecordSelectOption,
 } from "@paperclipai/shared";
 import type { StorageService } from "../../storage/types.js";
-import { buildZipBuffer, type ZipEntryInput } from "../../lib/zip-writer.js";
-import { canActorReadAssetContent } from "../asset-content-access.js";
-import { toAuthorizationActorForRecords, type RecordServiceActor } from "./common.js";
+import { inUuidArray } from "../../database-id-filter.js";
+import { HttpError } from "../../errors.js";
+import {
+  buildZipBufferAsync,
+  MAX_ZIP_ENTRIES,
+  type ZipEntryInput,
+} from "../../lib/zip-writer.js";
+import type { RecordServiceActor } from "./common.js";
 import { getDatabase } from "./databases.js";
 import { queryRecords } from "./records-query.js";
+import { shouldRedactQuarantinedRecordForActor } from "./trust-policy.js";
 
 const EXPORT_PAGE_SIZE = 200;
 const MAX_EXPORT_RECORDS = 10_000;
+const MAX_EXPORT_TEXT_BYTES = 50 * 1024 * 1024; // 50 MiB across record titles, properties, and bodies
 const MAX_EXPORT_SINGLE_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB
 const MAX_EXPORT_ATTACHMENT_TOTAL_BYTES = 100 * 1024 * 1024; // 100 MiB
+const CSV_FORMULA_CHARS = /^[=+\-@\t\r\0]/;
 
 export interface ExportRecordDatabaseResult {
   filename: string;
@@ -52,8 +61,9 @@ export function sanitizeExportFilename(raw: string, fallback: string, maxLength 
     .replace(/^\.+|\.+$/g, "")
     .trim();
   if (!cleaned) return fallback;
-  if (cleaned.length <= maxLength) return cleaned;
-  return cleaned.slice(0, maxLength).trim() || fallback;
+  const codePoints = Array.from(cleaned);
+  if (codePoints.length <= maxLength) return cleaned;
+  return codePoints.slice(0, maxLength).join("").trim() || fallback;
 }
 
 function sanitizeAttachmentFilename(raw: string, fallback: string): string {
@@ -94,15 +104,13 @@ function deduplicateFilename(desired: string, usedLower: Set<string>): string {
 }
 
 export function escapeCsvCell(value: string): string {
-  if (
-    value.includes(",") ||
-    value.includes('"') ||
-    value.includes("\n") ||
-    value.includes("\r")
-  ) {
-    return `"${value.replace(/"/g, '""')}"`;
+  // Neutralize spreadsheet formula prefixes (matching server/src/routes/activity.ts)
+  // before RFC 4180 quoting so untrusted record values cannot execute formulas in Excel/Sheets.
+  const safe = CSV_FORMULA_CHARS.test(value) ? `'${value}` : value;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replaceAll('"', '""')}"`;
   }
-  return value;
+  return safe;
 }
 
 function buildOptionLabelMap(column: RecordColumn): Map<string, string> {
@@ -284,7 +292,7 @@ async function resolvePrincipalLabels(
       ? db
           .select({ id: agents.id, name: agents.name })
           .from(agents)
-          .where(and(eq(agents.companyId, companyId), inArray(agents.id, [...agentIds])))
+          .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, [...agentIds])))
       : Promise.resolve([]),
   ]);
 
@@ -369,6 +377,26 @@ function buildCsvString(params: {
   return `\uFEFF${lines.join("\r\n")}\r\n`;
 }
 
+export function rewriteBundledAssetLinksInMarkdown(
+  body: string,
+  bundledAttachmentPaths?: ReadonlyMap<string, string>,
+): string {
+  if (!bundledAttachmentPaths || bundledAttachmentPaths.size === 0) return body;
+  return body.replace(
+    /\/api\/assets\/([0-9a-f-]{36})\/content(?:\?[^\s)"'>]*)?/gi,
+    (match, assetId: string) => {
+      const relPath =
+        bundledAttachmentPaths.get(assetId) ??
+        bundledAttachmentPaths.get(assetId.toLowerCase());
+      if (!relPath) return match;
+      return relPath
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+    },
+  );
+}
+
 function buildRecordMarkdown(params: {
   record: CompanyRecord;
   columns: readonly RecordColumn[];
@@ -424,9 +452,9 @@ function buildRecordMarkdown(params: {
     lines.push(...propLines, "");
   }
 
-  const body = typeof record.body === "string" ? record.body.trim() : "";
-  if (body.length > 0) {
-    lines.push(body, "");
+  const rawBody = typeof record.body === "string" ? record.body.trim() : "";
+  if (rawBody.length > 0) {
+    lines.push(rewriteBundledAssetLinksInMarkdown(rawBody, bundledAttachmentPaths), "");
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
@@ -479,6 +507,7 @@ export async function exportRecordDatabase(params: {
 
   // 2. Paginate records via queryRecords (preserves permissions, filters, sorts, quarantine redaction).
   const allRecords: CompanyRecord[] = [];
+  let accumulatedTextBytes = 0;
   let cursor: string | undefined;
   while (allRecords.length < MAX_EXPORT_RECORDS) {
     if (signal?.aborted) {
@@ -504,7 +533,19 @@ export async function exportRecordDatabase(params: {
       },
       actor,
     );
-    allRecords.push(...page.records);
+    for (const rec of page.records) {
+      accumulatedTextBytes +=
+        Buffer.byteLength(rec.title, "utf8") +
+        (typeof rec.body === "string" ? Buffer.byteLength(rec.body, "utf8") : 0) +
+        Buffer.byteLength(JSON.stringify(rec.properties ?? {}), "utf8");
+      if (accumulatedTextBytes > MAX_EXPORT_TEXT_BYTES) {
+        throw new HttpError(
+          413,
+          "Export exceeds the 50 MiB record text limit. Apply filters or narrow the view and try again.",
+        );
+      }
+      allRecords.push(rec);
+    }
     if (!page.nextCursor || page.records.length === 0) break;
     cursor = page.nextCursor;
   }
@@ -561,6 +602,7 @@ export async function exportRecordDatabase(params: {
       recordCount: allRecords.length,
       records: allRecords.map((rec) => {
         const formattedProperties: Record<string, string> = {};
+        const filteredRawProperties: Record<string, unknown> = {};
         for (const col of exportColumns) {
           formattedProperties[col.key] = formatCellValue({
             record: rec,
@@ -569,6 +611,9 @@ export async function exportRecordDatabase(params: {
             labels,
             mode: "csv",
           });
+          if (rec.properties && Object.prototype.hasOwnProperty.call(rec.properties, col.key)) {
+            filteredRawProperties[col.key] = rec.properties[col.key];
+          }
         }
         return {
           id: rec.id,
@@ -578,7 +623,7 @@ export async function exportRecordDatabase(params: {
           updatedAt: rec.updatedAt,
           archivedAt: rec.archivedAt,
           properties: formattedProperties,
-          rawProperties: rec.properties,
+          rawProperties: filteredRawProperties,
           body: rec.body ?? null,
         };
       }),
@@ -610,28 +655,55 @@ export async function exportRecordDatabase(params: {
   let skippedAttachments = 0;
 
   if (input.includeContent === "everything" && allRecords.length > 0) {
-    const recordIds = allRecords.map((r) => r.id);
-    const attachmentRows = await db
-      .select({
-        attachmentId: recordAttachments.id,
-        recordId: recordAttachments.recordId,
-        columnId: recordAttachments.columnId,
-        createdAt: recordAttachments.createdAt,
-        asset: assets,
-      })
-      .from(recordAttachments)
-      .innerJoin(assets, eq(assets.id, recordAttachments.assetId))
-      .where(
-        and(
-          eq(recordAttachments.companyId, companyId),
-          eq(recordAttachments.databaseId, database.id),
-          inArray(recordAttachments.recordId, recordIds),
-        ),
-      )
-      .orderBy(asc(recordAttachments.createdAt), asc(recordAttachments.id));
+    const eligibleRecordIds = allRecords
+      .filter((r) => !shouldRedactQuarantinedRecordForActor(r.sourceTrust, actor))
+      .map((r) => r.id);
 
-    const authActor = actor ? toAuthorizationActorForRecords(actor, companyId) : null;
-    const readableAssetCache = new Map<string, boolean>();
+    const attachmentRows =
+      eligibleRecordIds.length > 0
+        ? await db
+            .select({
+              attachmentId: recordAttachments.id,
+              recordId: recordAttachments.recordId,
+              columnId: recordAttachments.columnId,
+              createdAt: recordAttachments.createdAt,
+              asset: assets,
+            })
+            .from(recordAttachments)
+            .innerJoin(assets, eq(assets.id, recordAttachments.assetId))
+            .where(
+              and(
+                eq(recordAttachments.companyId, companyId),
+                eq(recordAttachments.databaseId, database.id),
+                inUuidArray(recordAttachments.recordId, eligibleRecordIds),
+              ),
+            )
+            .orderBy(asc(recordAttachments.createdAt), asc(recordAttachments.id))
+        : [];
+
+    // Batched check: exclude any asset reserved as a runner-api response artifact.
+    const distinctAssetIds = [...new Set(attachmentRows.map((row) => row.asset.id))];
+    const reservedRunnerAssetIds = new Set<string>();
+    if (distinctAssetIds.length > 0) {
+      const reservedRows = await db
+        .select({ assetId: runnerApiResponseReservations.assetId })
+        .from(runnerApiResponseReservations)
+        .where(
+          and(
+            eq(runnerApiResponseReservations.companyId, companyId),
+            inUuidArray(runnerApiResponseReservations.assetId, distinctAssetIds),
+          ),
+        );
+      for (const r of reservedRows) {
+        reservedRunnerAssetIds.add(r.assetId);
+      }
+    }
+
+    // Reserve ZIP entry slots for the root CSV, every record .md file, and optional _export_notes.txt.
+    const maxAttachmentZipEntries = Math.max(
+      0,
+      MAX_ZIP_ENTRIES - (1 + allRecords.length + 1),
+    );
     let totalAttachmentBytes = 0;
 
     // Group attachments by record to deduplicate filenames per record folder.
@@ -642,6 +714,10 @@ export async function exportRecordDatabase(params: {
       rowsByRecordId.set(row.recordId, list);
     }
 
+    const exportedFileColIds = new Set(
+      exportColumns.filter((c) => c.kind === "files").map((c) => c.id),
+    );
+
     for (const record of allRecords) {
       const rows = rowsByRecordId.get(record.id);
       if (!rows || rows.length === 0) continue;
@@ -650,11 +726,6 @@ export async function exportRecordDatabase(params: {
       const usedFilenames = new Set<string>();
       const pathMap = new Map<string, string>();
       const seenAssetIds = new Set<string>();
-
-      // Track attachments that aren't tied to an exported files column so they still appear in Markdown.
-      const exportedFileColIds = new Set(
-        exportColumns.filter((c) => c.kind === "files").map((c) => c.id),
-      );
       const extras: RecordHydratedAttachment[] = [];
 
       for (const row of rows) {
@@ -662,13 +733,10 @@ export async function exportRecordDatabase(params: {
         if (seenAssetIds.has(asset.id)) continue;
         seenAssetIds.add(asset.id);
 
-        if (authActor) {
-          let canRead = readableAssetCache.get(asset.id);
-          if (canRead === undefined) {
-            canRead = await canActorReadAssetContent(db, authActor, asset);
-            readableAssetCache.set(asset.id, canRead);
-          }
-          if (!canRead) continue;
+        const parts = asset.objectKey.split("/");
+        const ns = parts[1] === "assets" ? parts[2] : parts[1];
+        if (ns === "cases" || ns === "runner-api" || reservedRunnerAssetIds.has(asset.id)) {
+          continue;
         }
 
         const displayName = asset.originalFilename || asset.id;
@@ -684,6 +752,14 @@ export async function exportRecordDatabase(params: {
             contentPath: `/api/assets/${asset.id}/content`,
             createdAt: row.createdAt.toISOString(),
           });
+        }
+
+        if (zipEntries.length >= maxAttachmentZipEntries) {
+          skippedAttachments += 1;
+          exportNotes.push(
+            `Skipped attachment "${displayName}" on "${record.title}": reached ZIP archive entry limit.`,
+          );
+          continue;
         }
 
         if (!storage) {
@@ -787,6 +863,9 @@ export async function exportRecordDatabase(params: {
   ];
 
   for (const record of allRecords) {
+    if (signal?.aborted) {
+      throw new Error("Export aborted");
+    }
     const slug = recordSlugById.get(record.id)!;
     const md = buildRecordMarkdown({
       record,
@@ -815,7 +894,7 @@ export async function exportRecordDatabase(params: {
   return {
     filename: `${safeDbName}.zip`,
     contentType: "application/zip",
-    body: buildZipBuffer(finalEntries),
+    body: await buildZipBufferAsync(finalEntries, signal),
     recordCount: allRecords.length,
     skippedAttachments,
   };

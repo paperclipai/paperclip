@@ -83,18 +83,28 @@ export function ExportDatabaseDialog({
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  const databaseId = database?.id ?? null;
+  const hasViewContext = Boolean(viewContext);
+  const wasOpenRef = useRef(false);
+  const prevDatabaseIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (open) {
+    const justOpened = open && !wasOpenRef.current;
+    const switchedDatabase = open && databaseId !== prevDatabaseIdRef.current;
+    wasOpenRef.current = open;
+    prevDatabaseIdRef.current = databaseId;
+
+    if (justOpened || switchedDatabase) {
       setFormat("markdown_csv");
       setIncludeContent("everything");
-      setViewScope(viewContext ? "current_view" : "all");
+      setViewScope(hasViewContext ? "current_view" : "all");
       setIncludeArchived(false);
       setError(null);
-    } else if (abortRef.current) {
+    } else if (!open && abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
-  }, [open, viewContext]);
+  }, [open, databaseId, hasViewContext]);
 
   useEffect(() => {
     return () => {

@@ -1,7 +1,11 @@
 import { inflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { buildZipBuffer, computeCrc32 } from "../lib/zip-writer.js";
-import { escapeCsvCell, sanitizeExportFilename } from "../services/records/records-export.js";
+import { buildZipBuffer, buildZipBufferAsync, computeCrc32 } from "../lib/zip-writer.js";
+import {
+  escapeCsvCell,
+  rewriteBundledAssetLinksInMarkdown,
+  sanitizeExportFilename,
+} from "../services/records/records-export.js";
 
 /**
  * Minimal PKZIP reader used only in tests to verify that `buildZipBuffer` produces
@@ -82,6 +86,19 @@ describe("zip-writer", () => {
     );
   });
 
+  it("builds identical valid PKZIP archives asynchronously and honors abort signals", async () => {
+    const content = "Async deflate payload ".repeat(30);
+    const zip = await buildZipBufferAsync([{ name: "notes/item.md", data: content }]);
+    const entries = parseZipBuffer(zip);
+    expect(entries.get("notes/item.md")?.toString("utf8")).toBe(content);
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      buildZipBufferAsync([{ name: "notes/item.md", data: content }], controller.signal),
+    ).rejects.toThrow(/aborted/i);
+  });
+
   it("rejects path traversal entries", () => {
     expect(() =>
       buildZipBuffer([{ name: "../etc/passwd", data: "nope" }]),
@@ -90,16 +107,39 @@ describe("zip-writer", () => {
 });
 
 describe("records-export helpers", () => {
-  it("sanitizes unsafe filename characters and falls back cleanly", () => {
+  it("sanitizes unsafe filename characters and truncates by Unicode code points without splitting emojis", () => {
     expect(sanitizeExportFilename('Q4: "Launch" / Plan?*', "database")).toBe("Q4 Launch Plan");
     expect(sanitizeExportFilename("   ...   ", "database")).toBe("database");
     expect(sanitizeExportFilename("Competitors (2026)", "database")).toBe("Competitors (2026)");
+    const withTrailingEmoji = `${"a".repeat(79)}🚀`;
+    const truncated = sanitizeExportFilename(withTrailingEmoji, "database", 80);
+    expect(truncated).toBe(withTrailingEmoji);
+    expect(() => encodeURIComponent(truncated)).not.toThrow();
+    const truncatedBeforeEmoji = sanitizeExportFilename(`${"a".repeat(80)}🚀`, "database", 80);
+    expect(truncatedBeforeEmoji).toBe("a".repeat(80));
+    expect(() => encodeURIComponent(truncatedBeforeEmoji)).not.toThrow();
   });
 
-  it("escapes CSV cells per RFC 4180", () => {
+  it("rewrites inline /api/assets/.../content links to bundled relative paths for offline viewing", () => {
+    const assetId = "123e4567-e89b-12d3-a456-426614174000";
+    const bundled = new Map([[assetId, "Alpha Release 12345678/hero image.png"]]);
+    const body = `![Hero](/api/assets/${assetId}/content?size=large)\nSee [other](/api/assets/00000000-0000-0000-0000-000000000000/content).`;
+    expect(rewriteBundledAssetLinksInMarkdown(body, bundled)).toBe(
+      `![Hero](Alpha%20Release%2012345678/hero%20image.png)\nSee [other](/api/assets/00000000-0000-0000-0000-000000000000/content).`,
+    );
+  });
+
+  it("escapes CSV cells per RFC 4180 and neutralizes formula prefixes", () => {
     expect(escapeCsvCell("plain")).toBe("plain");
     expect(escapeCsvCell("a, b")).toBe('"a, b"');
     expect(escapeCsvCell('say "hi"')).toBe('"say ""hi"""');
     expect(escapeCsvCell("line1\nline2")).toBe('"line1\nline2"');
+    expect(escapeCsvCell("=CMD|' /C calc'!A0")).toBe("'=CMD|' /C calc'!A0");
+    expect(escapeCsvCell("+1+2")).toBe("'+1+2");
+    expect(escapeCsvCell("-100")).toBe("'-100");
+    expect(escapeCsvCell("@SUM(A1:A2)")).toBe("'@SUM(A1:A2)");
+    expect(escapeCsvCell("\t=1+1")).toBe("'\t=1+1");
+    expect(escapeCsvCell("\r=1+1")).toBe("\"'\\r=1+1\"".replace("\\r", "\r"));
+    expect(escapeCsvCell("\0=1+1")).toBe("'\0=1+1");
   });
 });

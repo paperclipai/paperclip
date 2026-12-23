@@ -1,8 +1,21 @@
 import type { Request, Router } from "express";
 import { exportRecordDatabaseSchema } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
 import type { RecordServiceActor, recordsService } from "../services/index.js";
 import { assertCompanyAccess } from "./authz.js";
+
+const MAX_CONCURRENT_EXPORTS_PER_ACTOR = 2;
+const inFlightExportsByActor = new Map<string, number>();
+
+function actorConcurrencyKey(companyId: string, actor: RecordServiceActor): string {
+  const principal = actor.userId
+    ? `user:${actor.userId}`
+    : actor.agentId
+      ? `agent:${actor.agentId}`
+      : "anonymous";
+  return `${companyId}:${principal}`;
+}
 
 function buildContentDispositionAttachment(filename: string): string {
   const asciiFallback = filename
@@ -33,13 +46,23 @@ export function registerRecordExportRoutes(params: {
       const body = exportRecordDatabaseSchema.parse(req.body ?? {});
       const actor = await resolveRecordActor(req, companyId);
 
+      const concurrencyKey = actorConcurrencyKey(companyId, actor);
+      const currentInFlight = inFlightExportsByActor.get(concurrencyKey) ?? 0;
+      if (currentInFlight >= MAX_CONCURRENT_EXPORTS_PER_ACTOR) {
+        throw new HttpError(
+          429,
+          "Too many concurrent database exports in progress. Please wait for an existing export to finish.",
+        );
+      }
+      inFlightExportsByActor.set(concurrencyKey, currentInFlight + 1);
+
       const abortController = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) {
           abortController.abort();
         }
       };
-      req.on("close", onClose);
+      res.on("close", onClose);
 
       try {
         const result = await service.exportDatabase(companyId, dbRef, body, {
@@ -59,7 +82,13 @@ export function registerRecordExportRoutes(params: {
         res.setHeader("X-Export-Skipped-Attachments", String(result.skippedAttachments));
         res.status(200).send(result.body);
       } finally {
-        req.off("close", onClose);
+        res.off("close", onClose);
+        const remaining = (inFlightExportsByActor.get(concurrencyKey) ?? 1) - 1;
+        if (remaining <= 0) {
+          inFlightExportsByActor.delete(concurrencyKey);
+        } else {
+          inFlightExportsByActor.set(concurrencyKey, remaining);
+        }
       }
     },
   );
