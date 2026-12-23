@@ -562,7 +562,10 @@ function createBroker(db: Db) {
         ? ""
         : ` ${grokAssignmentInboxInstructions()}`;
       const compact = options.compactChatOffer && toolPreview && grokTools && assignmentInboxAfter !== undefined
-        ? compactGrokChatOffer({ projection: assignment.projection, context: run?.contextSnapshot, tools: grokTools, assignmentInboxAfter })
+        ? compactGrokChatOffer({
+          projection: assignment.projection, context: run?.contextSnapshot,
+          runnerProfile: run?.runnerProfileJson, tools: grokTools, assignmentInboxAfter,
+        })
         : undefined;
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,

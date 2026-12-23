@@ -1,3 +1,4 @@
+import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
@@ -393,6 +394,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let nativeExecution: NativeExecutionInput | null = null;
   // Delivered continuation messages per built task prompt, reported by the builder.
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
+  const grokChatNoteStartByPrompt = new Map<string, number>();
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -1048,6 +1050,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
+              ...(nativeProvider.provider === "grok_bot" && !nativeReviewRequest && hasGrokChatOfferMarkdown(context)
+                ? { onTaskContextStart: (prompt: string, offset: number) => { grokChatNoteStartByPrompt.set(prompt, offset); } }
+                : {}),
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,
@@ -1317,6 +1322,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   : {}),
                 nativeExecutionInput:
                   lockedProfile.nativeExecutionInput ?? nativeExecution,
+                ...(!lockedProfile.nativeExecutionInput && grokChatNoteStartByPrompt.size > 0 ? {
+                  nativeGrokChatNoteStart: grokChatNoteStartByPrompt.get(nativeExecution!.task.prompt),
+                } : {}),
                 nativeDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
                   ? lockedProfile.nativeDeliveredContinuationMessages ?? null
                   : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.delivered ?? {},

@@ -1,3 +1,4 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -3064,9 +3065,9 @@ export class PaperclipRunnerToolAuthority {
       invocationSource: heartbeatRuns.invocationSource,
       responsibleUserId: heartbeatRuns.responsibleUserId,
       contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-        then ${heartbeatRuns.contextSnapshot} - array['executionContinuation', 'paperclipTaskMarkdown',
-          'paperclipTaskMarkdownCompact', 'paperclipTaskMarkdownAssignment', 'paperclipTaskMarkdownAssignmentCompact', 'paperclipGrokChatOfferMarkdown',
-          'paperclipWorkspace', 'paperclipEnvironment', 'paperclipContinuationSummary', 'paperclipWakeComment']
+        then ${heartbeatRuns.contextSnapshot} - array['executionContinuation',
+          ${sql.join(RENDERED_TASK_MARKDOWN_KEYS.map(key => sql`${key}`), sql`, `)},
+          'paperclipWorkspace', 'paperclipEnvironment', 'paperclipContinuationSummary', 'paperclipWakeComment']::text[]
           ${options.includeChatWake ? sql`` : sql`- 'paperclipWake'`}
         else ${heartbeatRuns.contextSnapshot} end`,
       resultJson: options.includeResultJson ? heartbeatRuns.resultJson : sql<Record<string, unknown> | null>`null`,

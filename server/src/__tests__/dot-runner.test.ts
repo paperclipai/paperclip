@@ -2266,7 +2266,21 @@ describe("durable Dot Runner integration", () => {
       expect([...immediateToolIds, ...work.deferredToolIds].sort()).toEqual(toolIds.sort());
       const inbox = await call("paperclip_grok_inbox", {});
       expect(inbox.items).not.toContainEqual(expect.objectContaining({ assignmentId, kind: "follow_up" }));
-      const report = { ...work.replyReport.arguments, summary: answer };
+      const template = work.replyReport.arguments;
+      const rejectedId = randomUUID();
+      await call("paperclip_grok_tool", { assignmentId, requestId: rejectedId, name: "paperclip_finish",
+        arguments: { ...template, summary: answer },
+      });
+      await vi.waitFor(async () => expect(await status(rejectedId)).toMatchObject({ status: "completed", isError: true }));
+      expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, assignment.runId))).toEqual([]);
+      expect(await db.select().from(issueComments).where(and(
+        eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id),
+      ))).toEqual([]);
+      const report = { ...template, reportedWorkDisposition: "completed", summary: answer,
+        completionClaim: { ...template.completionClaim, objectiveSatisfied: true,
+          criteria: template.completionClaim.criteria.map((criterion: { criterionId: string; evidenceRefs: string[] }) => ({ ...criterion, status: "satisfied" })),
+        },
+      };
       const reportId = randomUUID();
       await call("paperclip_grok_tool", { assignmentId, requestId: reportId, name: "paperclip_finish", arguments: report });
       const receipt = await vi.waitFor(async () => {

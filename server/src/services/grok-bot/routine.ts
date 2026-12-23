@@ -1,3 +1,4 @@
+import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, isNotNull, lte, or, sql } from "drizzle-orm";
@@ -329,8 +330,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
             .assertWakeAuthority(binding.companyId, binding.agentId, binding.id, row.assignmentId);
           if (authorized.status === "offered" && authorized.acceptBy > new Date()) {
             offeredAssignmentId = authorized.id;
-            const compactNote = run?.contextSnapshot?.paperclipGrokChatOfferMarkdown;
-            compactOfferCandidate = typeof compactNote === "string" && compactNote.trim().length > 0;
+            compactOfferCandidate = hasGrokChatOfferMarkdown(run?.contextSnapshot);
           }
         }
         if (!assignment || (row.kind === "authority_revoked" ? assignment.status !== "fenced"

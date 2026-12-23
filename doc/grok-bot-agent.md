@@ -113,8 +113,9 @@ accept request with a new ID.
 A compact direct chat offer includes the conversation context, agent
 instructions, a reply report, and the context and history schemas. For a
 self-contained reply, follow the acceptance receipt's completion instructions
-when present. Otherwise check the inbox and submit the exact reply in the
-supplied report. For a request that needs another workflow or a deferred
+when present. Otherwise check the inbox. Verify each completion criterion
+and fill in the report's completion claim and exact reply before submitting it.
+For a request that needs another workflow or a deferred
 operation, accept the offer and call `paperclip_grok_read` once with the same
 assignment ID to get the full context, guidance, and tool catalog.
 

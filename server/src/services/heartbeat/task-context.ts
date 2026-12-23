@@ -1,3 +1,4 @@
+import { GROK_CHAT_OFFER_MARKDOWN_KEY, RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -628,9 +629,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
   if (grokChatOffer) {
-    context.paperclipGrokChatOfferMarkdown = markdown({ includeWakeComments: false, grokChatOffer: "compact" });
+    context[GROK_CHAT_OFFER_MARKDOWN_KEY] = markdown({ includeWakeComments: false, grokChatOffer: "compact" });
   } else {
-    delete context.paperclipGrokChatOfferMarkdown;
+    delete context[GROK_CHAT_OFFER_MARKDOWN_KEY];
   }
   if (issueRef) {
     context.paperclipIssue = {
@@ -670,16 +671,14 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   context.paperclipTaskCommunicationGuidance = [context.paperclipTaskCommunicationGuidance, FAST_RESPONSE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
   if (issueRef) {
+    const renderedMarkdown: Partial<Record<(typeof RENDERED_TASK_MARKDOWN_KEYS)[number], unknown>> =
+      Object.fromEntries(RENDERED_TASK_MARKDOWN_KEYS.map(key => [key, context[key]]));
     const redactedWakeContext = redactRegisteredSecretValues(
       {
         paperclipIssue: context.paperclipIssue,
         paperclipWakeComment: context.paperclipWakeComment,
         paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
-        paperclipTaskMarkdown: context.paperclipTaskMarkdown,
-        paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
-        paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
-        paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
-        paperclipGrokChatOfferMarkdown: context.paperclipGrokChatOfferMarkdown,
+        ...renderedMarkdown,
       },
       issueRedactionValues,
     );
@@ -689,24 +688,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       context.paperclipWakeComment =
         redactedWakeContext.paperclipWakeComment;
     }
-    if (redactedWakeContext.paperclipTaskMarkdown) {
-      context.paperclipTaskMarkdown =
-        redactedWakeContext.paperclipTaskMarkdown;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownCompact) {
-      context.paperclipTaskMarkdownCompact =
-        redactedWakeContext.paperclipTaskMarkdownCompact;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignment) {
-      context.paperclipTaskMarkdownAssignment =
-        redactedWakeContext.paperclipTaskMarkdownAssignment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignmentCompact) {
-      context.paperclipTaskMarkdownAssignmentCompact =
-        redactedWakeContext.paperclipTaskMarkdownAssignmentCompact;
-    }
-    if (redactedWakeContext.paperclipGrokChatOfferMarkdown) {
-      context.paperclipGrokChatOfferMarkdown = redactedWakeContext.paperclipGrokChatOfferMarkdown;
+    for (const key of RENDERED_TASK_MARKDOWN_KEYS) {
+      if (redactedWakeContext[key]) context[key] = redactedWakeContext[key];
     }
   }
   if (issueRef) {

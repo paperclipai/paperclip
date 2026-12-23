@@ -1,3 +1,6 @@
+import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
+import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
 import { describe, expect, it, vi } from "vitest";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
 import { compactGrokChatOffer, maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "../modules/external-agents/grok-wake-offer.js";
@@ -23,38 +26,66 @@ describe("Grok direct chat tool preview", () => {
   });
 
   const notes = {
-    paperclipTaskMarkdownAssignment: "Full end note",
-    paperclipGrokChatOfferMarkdown: "Short end note",
+    paperclipTaskMarkdownAssignment: "Full rendered note",
+    paperclipGrokChatOfferMarkdown: "Compact rendered note",
   };
-  const history = "The user quoted Full end note from a prior message. This history stays.";
-  const model = {
-    schema: "paperclip.native-model-envelope.v3",
-    task: { prompt: `${history}\n\n${notes.paperclipTaskMarkdownAssignment}` },
-    completionContract: { objective: "Use the same criterion", criteria: [{ id: "A", requirement: "User criteria" }] },
+  const history = "The user quoted Full rendered note from a prior message. This history stays.";
+  const guidance = "Use the configured company integration if the user requests it.";
+  const contract = { revision: "2", objective: "Use the same criterion", criteria: [{ id: "A", requirement: "User criteria" }] };
+  const identity = {
+    companyId: "10000000-0000-4000-8000-000000000001",
+    agentId: "30000000-0000-4000-8000-000000000003",
+    runId: "50000000-0000-4000-8000-000000000005",
   };
-  const projectCompact = (prompt: string, tools = coreTools) => compactGrokChatOffer({
-    context: notes, tools, assignmentInboxAfter: 10,
-    projection: {
-      text: JSON.stringify({ ...model, task: { prompt } }),
-      completionContract: { revision: "2", criterionIds: ["A"] },
-    },
+  let noteStart: number | undefined;
+  const execution = buildNativeExecutionInput({
+    ...identity,
+    issue: { id: "20000000-0000-4000-8000-000000000002", identifier: "CHAT-1", title: "Chat", description: null, workMode: "standard" },
+    provider: "grok_bot",
+    dotBinding: { companyId: identity.companyId, agentId: identity.agentId, bindingId: "80000000-0000-4000-8000-000000000008", bindingGeneration: 1,
+      acceptByUnixMs: 1_900_000_000_000, expiresAtUnixMs: 1_900_002_000_000 },
+    workspace: { id: identity.runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+    normalizedSessionId: null,
+    initialCommunicationGuidance: history,
+    taskPrompt: [notes.paperclipTaskMarkdownAssignment, guidance].join("\n\n"),
+    onTaskContextStart: (_prompt, offset) => { noteStart = offset; },
+    completionContract: { id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1", contract },
+    runtimeContext: nativeRuntimeContextFixture(),
+  });
+  const model = buildNativeModelEnvelope(execution);
+  const projectCompact = (overrides: Partial<Parameters<typeof compactGrokChatOffer>[0]> = {}) => compactGrokChatOffer({
+    context: notes, tools: coreTools, assignmentInboxAfter: 10,
+    runnerProfile: { nativeExecutionInput: execution, nativeGrokChatNoteStart: noteStart },
+    projection: { text: JSON.stringify(model), completionContract: { revision: "2", criterionIds: ["A"] } },
+    ...overrides,
   });
 
-  it("replaces only the rendered task-note suffix and preserves user context and completion criteria", () => {
-    const offer = projectCompact(model.task.prompt);
+  it("uses the native task-note boundary and keeps identical history, requirements and trailing guidance", () => {
+    const offer = projectCompact();
     expect(JSON.parse(offer!.text)).toEqual({
-      ...model, task: { prompt: `${history}\n\n${notes.paperclipGrokChatOfferMarkdown}` },
+      ...model,
+      task: { ...model.task, prompt: model.task.prompt.replace(
+        `\n\n${notes.paperclipTaskMarkdownAssignment}\n\n`, `\n\n${notes.paperclipGrokChatOfferMarkdown}\n\n`,
+      ) },
     });
     expect(offer?.deferredToolIds).toEqual(["paperclip_block", "paperclip_finish", "report_progress"]);
-    expect(offer?.replyReport.arguments.completionClaim).toMatchObject({
-      contractRevision: "2", criteria: [{ criterionId: "A", status: "passed" }],
+    expect(offer?.replyReport.arguments).toEqual({
+      reportedWorkDisposition: null, summary: "", evidence: [], verification: [],
+      completionClaim: { contractRevision: "2", objectiveSatisfied: false, remainingWork: [],
+        criteria: [{ criterionId: "A", status: "unknown", evidenceRefs: [] }] },
     });
   });
 
-  it("keeps the full offer for supplemental context or missing required tools", () => {
-    expect(projectCompact(`${model.task.prompt}\n\nSupplemental inputs`)).toBeUndefined();
-    expect(projectCompact(model.task.prompt, coreTools.slice(1))).toBeUndefined();
+  it("keeps the full offer when native input, admitted context, or tool authority differs", () => {
+    const completionContract = { revision: "2", criterionIds: ["A"] };
+    expect(projectCompact({ runnerProfile: { nativeGrokChatNoteStart: noteStart } })).toBeUndefined();
+    expect(projectCompact({ runnerProfile: { nativeExecutionInput: execution, nativeGrokChatNoteStart: (noteStart ?? 0) + 1 } })).toBeUndefined();
+    expect(projectCompact({ projection: { text: JSON.stringify({ ...model, task: { ...model.task, prompt: model.task.prompt + "\nAttachment input" } }), completionContract } })).toBeUndefined();
+    expect(projectCompact({ projection: { text: JSON.stringify({ ...model, interactionResponses: null }), completionContract } })).toBeUndefined();
+    expect(projectCompact({ projection: { text: JSON.stringify(model), completionContract: { ...completionContract, criterionIds: ["other"] } } })).toBeUndefined();
+    expect(projectCompact({ tools: coreTools.slice(1) })).toBeUndefined();
   });
+
 });
 
 describe("maybeIncludeGrokWakeOffer", () => {
@@ -63,7 +94,7 @@ describe("maybeIncludeGrokWakeOffer", () => {
   it("uses the default only for a compact direct chat offer", async () => {
     const ordinary = { assignmentId: "assignment-1", status: "offered" };
     await expect(maybeIncludeGrokWakeOffer(receipt, "compact", async () => ordinary)).resolves.toEqual(receipt);
-    const compact = { ...ordinary, offerView: "compact_direct_chat" };
+    const compact = { ...ordinary, offerView: "compact_direct_chat", replyReport: { name: "paperclip_finish" } };
     await expect(maybeIncludeGrokWakeOffer(receipt, "compact", async () => compact)).resolves.toEqual({
       ...receipt, assignment: compact,
     });
