@@ -79,6 +79,38 @@ describe("Grok intake feedback instructions", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  it("returns just the available conversation tools and preserves the exact assignment context", async () => {
+    const tools = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
+      "search_tasks", "search_api", "call_api", "write_document"].map(operationId => ({ operationId, inputSchema: { type: "object" } }));
+    const current = { status: "offered", requestOrigin: "grok_conversation", tools, assignmentInboxAfter: 0,
+      toolUsageInstructions: "Read only", instructions: "Keep this unchanged", text: "Find my task" };
+    const read = vi.fn().mockResolvedValue(current);
+    const result = await maybeIncludeGrokIntakeOffer({ assignment }, "conversation", read);
+    expect(result).toMatchObject({
+      offer: { ...current, tools: tools.slice(0, -1), deferredToolIds: ["write_document"],
+        toolUsageInstructions: expect.stringMatching(/paperclip_grok_read.*after acceptance[\s\S]*Read only/) },
+      message: expect.stringContaining("paperclip_grok_inbox({after: 0})"),
+    });
+    const explicit = await maybeIncludeGrokIntakeOffer({ assignment }, true, read);
+    expect(explicit.offer).toEqual(current);
+    expect(current.tools).toHaveLength(9);
+  });
+
+  it("falls back to the assignment ID for other origins or incomplete catalogs and fences stale retries", async () => {
+    const read = vi.fn()
+      .mockResolvedValueOnce({ status: "offered", requestOrigin: "paperclip", tools: [], toolUsageInstructions: "Current" })
+      .mockResolvedValueOnce({ status: "offered", requestOrigin: "grok_conversation", tools: [], toolUsageInstructions: "Current" })
+      .mockRejectedValueOnce(new McpOAuthError("access_denied", "Assignment authority changed.", 409));
+    for (let i = 0; i < 2; i++) {
+      const result = await maybeIncludeGrokIntakeOffer({ assignment }, "conversation", read);
+      expect(result).not.toHaveProperty("offer");
+      expect(result).toMatchObject({ assignment, message: expect.stringContaining("paperclip_grok_read") });
+    }
+    const stale = await maybeIncludeGrokIntakeOffer({ assignment }, "conversation", read);
+    expect(stale).not.toHaveProperty("offer");
+    expect(stale).toMatchObject({ assignment: null, offerAvailable: false });
+  });
+
   it.each([0, 418])("uses the supplied inbox anchor %i without an extra read", async after => {
     const offer = { assignmentId: assignment.id, status: "offered", assignmentInboxAfter: after };
     const read = vi.fn().mockResolvedValue(offer);
