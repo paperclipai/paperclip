@@ -575,8 +575,22 @@ export class RuntimePerfTelemetry {
       trackIdleWork: (work) => trackIdleWork(work()),
       getOtlpEndpoint: () => process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() || undefined,
       getTracer: () => getStartupTracer("paperclip.runtime_perf"),
-      queryPgRuntime: () => (db ? defaultQueryPgRuntime(db) : Promise.resolve(null)),
-      queryPgTableStats: () => (db ? defaultQueryPgTableStats(db) : Promise.resolve([])),
+      queryPgRuntime: async () => {
+        if (!db) return null;
+        try {
+          return await defaultQueryPgRuntime(db);
+        } finally {
+          this.recordExcludedStatements(1);
+        }
+      },
+      queryPgTableStats: async () => {
+        if (!db) return [];
+        try {
+          return await defaultQueryPgTableStats(db);
+        } finally {
+          this.recordExcludedStatements(1);
+        }
+      },
     };
 
     this.probes = { ...defaultProbes, ...options.probes };
@@ -871,7 +885,6 @@ export class RuntimePerfTelemetry {
     }
 
     const promise = (async () => {
-      const selfStatementsBefore = this.probes.statementCount();
       try {
         const snapshot = await this.collectSnapshotForCursor(
           this.diagnosticsCursor,
@@ -883,7 +896,6 @@ export class RuntimePerfTelemetry {
         };
         return snapshot;
       } finally {
-        this.recordExcludedStatements(Math.min(2, Math.max(0, this.probes.statementCount() - selfStatementsBefore)));
         this.inFlightDiagnostics = null;
       }
     })();
@@ -925,18 +937,13 @@ export class RuntimePerfTelemetry {
     try {
       return await this.probes.trackIdleWork(async () => {
         if (this.stopped || this.probes.isIdleTaskDrainActive()) return false;
-        const selfStatementsBefore = this.probes.statementCount();
-        try {
-          const snapshot = await this.collectSnapshotForCursor(
-            this.periodicCursor,
-            this.periodicEventLoopDelay,
-          );
-          if (this.stopped || this.probes.isIdleTaskDrainActive()) return false;
-          this.emitSpans(snapshot);
-          return true;
-        } finally {
-          this.recordExcludedStatements(Math.min(2, Math.max(0, this.probes.statementCount() - selfStatementsBefore)));
-        }
+        const snapshot = await this.collectSnapshotForCursor(
+          this.periodicCursor,
+          this.periodicEventLoopDelay,
+        );
+        if (this.stopped || this.probes.isIdleTaskDrainActive()) return false;
+        this.emitSpans(snapshot);
+        return true;
       });
     } catch (err) {
       logger.warn({ err }, "runtime perf telemetry periodic tick failed");
@@ -1042,19 +1049,21 @@ export function stopRuntimePerfTelemetry(telemetry: RuntimePerfTelemetry): void 
 }
 
 /**
- * Track authenticated API activity for the sleep-aware telemetry gate while excluding
- * health/drain probes and unauthenticated/rejected requests (and their DB statements).
+ * Mounted BEFORE `actorMiddleware` to exclude DB statements executed by probes
+ * (e.g. `/api/health`) and unauthenticated or rejected requests (including failed
+ * bearer-key lookups in `actorMiddleware`) from the sleep-aware statement gate.
+ * Never marks the instance active.
  */
-export function runtimePerfActivityMiddleware(telemetry: RuntimePerfTelemetry): RequestHandler {
+export function runtimePerfExcludedStatementMiddleware(telemetry: RuntimePerfTelemetry): RequestHandler {
   return (req, res, next) => {
     const normalizedPath = req.path.replace(/\/$/, "");
     const isProbe = PROBE_PATHS.has(normalizedPath);
     const statementsBefore = databaseStatementCount();
     if (isProbe) telemetry.beginExcludedRequest();
-    let recorded = false;
+    let finalized = false;
     const finalize = () => {
-      if (recorded) return;
-      recorded = true;
+      if (finalized) return;
+      finalized = true;
       const delta = Math.max(0, databaseStatementCount() - statementsBefore);
       if (isProbe) {
         telemetry.endExcludedRequest(delta);
@@ -1063,9 +1072,33 @@ export function runtimePerfActivityMiddleware(telemetry: RuntimePerfTelemetry): 
       const authenticated = Boolean(req.actor && req.actor.type !== "none");
       if (!authenticated || res.statusCode >= 400) {
         telemetry.recordExcludedStatements(delta);
-        return;
       }
-      telemetry.recordActivity();
+    };
+    res.once("finish", finalize);
+    res.once("close", finalize);
+    next();
+  };
+}
+
+/**
+ * Mounted AFTER `actorMiddleware` to record authenticated, non-probe, successful
+ * API activity for the sleep-aware telemetry gate.
+ */
+export function runtimePerfActivityMiddleware(telemetry: RuntimePerfTelemetry): RequestHandler {
+  return (req, res, next) => {
+    const normalizedPath = req.path.replace(/\/$/, "");
+    if (PROBE_PATHS.has(normalizedPath)) {
+      next();
+      return;
+    }
+    let finalized = false;
+    const finalize = () => {
+      if (finalized) return;
+      finalized = true;
+      const authenticated = Boolean(req.actor && req.actor.type !== "none");
+      if (authenticated && res.statusCode < 400) {
+        telemetry.recordActivity();
+      }
     };
     res.once("finish", finalize);
     res.once("close", finalize);

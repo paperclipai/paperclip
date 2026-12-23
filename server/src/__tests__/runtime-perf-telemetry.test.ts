@@ -266,12 +266,14 @@ describe("runtime-perf-telemetry unit", () => {
         getOtlpEndpoint: () => "http://127.0.0.1:4318",
         getTracer: () => tracer,
         queryPgRuntime: async () => {
-          // Simulate our own telemetry SQL query incrementing statement count.
+          // Simulate our own telemetry SQL query incrementing statement count and excluding itself.
           statements += 1;
+          telemetry.recordExcludedStatements(1);
           return pgRuntimeRow;
         },
         queryPgTableStats: async () => {
           statements += 1;
+          telemetry.recordExcludedStatements(1);
           return pgTableRows;
         },
       },

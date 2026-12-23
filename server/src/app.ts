@@ -312,6 +312,7 @@ import { instanceServerMetricsRoutes } from "./routes/instance-server-metrics.js
 import { runtimePerfDiagnosticsRoutes } from "./routes/runtime-perf-diagnostics.js";
 import {
   runtimePerfActivityMiddleware,
+  runtimePerfExcludedStatementMiddleware,
   startRuntimePerfTelemetry,
   stopRuntimePerfTelemetry,
 } from "./services/runtime-perf-telemetry.js";
@@ -575,6 +576,7 @@ export async function createApp(
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   const runtimePerfTelemetry = startRuntimePerfTelemetry(db);
+  app.use("/api", runtimePerfExcludedStatementMiddleware(runtimePerfTelemetry));
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
