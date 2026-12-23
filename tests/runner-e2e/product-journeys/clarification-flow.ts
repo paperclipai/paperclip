@@ -32,15 +32,12 @@ export async function reloadClarificationDocument(page: Page, issueUrl: URL, key
   issueUrl.hash = `document-${encodeURIComponent(key)}`;
   await page.goto(issueUrl.href, { waitUntil: "domcontentloaded" });
   await page.reload({ waitUntil: "domcontentloaded" });
-  // The deep link selects the document tab. Opening Artifacts here would replace it.
   const visible = page.locator([
     `[id=${JSON.stringify(`document-${key}`)}]:visible`,
     `[id=${JSON.stringify(`side-panel-content-document:${key}`)}]:visible`,
   ].join(", "));
-  // The API already returned the saved document, so this is a bounded UI readback,
-  // not agent work time: a missing view must not hold the worker until the case deadline.
   await waitForClarificationDocument(visible, marker, Math.min(deadlineAt, Date.now() + DOCUMENT_READBACK_MS));
-  return visible;
+  return visible.innerText();
 }
 
 interface RunFailureObservation { issueId: string; runs: Array<{ id: string; status: string; errorCode?: string }> }
@@ -142,10 +139,10 @@ export async function runClarificationJourney(context: JourneyContext, session: 
     if (final.documents.length !== 1) throw new JourneyError("failed", "clarification_document_missing");
     const document = final.documents[0]!;
     const href = `/${encodeURIComponent(context.company.issuePrefix)}/issues/${encodeURIComponent(issue.identifier ?? issue.id)}`;
-    const visible = await reloadClarificationDocument(context.page, new URL(href, context.api.origin),
+    const visibleBody = await reloadClarificationDocument(context.page, new URL(href, context.api.origin),
       document.key, scenario.marker, options.deadlineAt);
     const persisted = await context.api.get<Row>(`/api/issues/${issue.id}/documents/${encodeURIComponent(document.key)}`);
-    readback = { issueId: persisted.issueId, key: persisted.key, revisionId: persisted.latestRevisionId, body: persisted.body, visibleBody: await visible.innerText() };
+    readback = { issueId: persisted.issueId, key: persisted.key, revisionId: persisted.latestRevisionId, body: persisted.body, visibleBody };
     await options.capture("reloaded", "Saved answers after reload", "clarification-reloaded.png");
   } catch (error) {
     primaryError = error;

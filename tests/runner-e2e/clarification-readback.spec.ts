@@ -33,13 +33,19 @@ for (const invalid of ["duplicate", "wrong-reference", "wrong-choice"] as const)
   });
 }
 
-test("reload keeps the linked document open when Artifacts is a separate tab", async ({ page }) => {
+test("readback reads the deep-linked document after reload without selecting Artifacts", async ({ page }) => {
   await page.route("https://board.test/QA/issues/QA-1*", route => route.fulfill({ contentType: "text/html", body: `
     <button role="tab" onclick="document.querySelector('section').remove()">Artifacts</button>
-    <section id="side-panel-content-document:welcome_note">Afternoon meetup. ${answer}</section>
+    <script>
+      if (performance.getEntriesByType("navigation")[0].type === "reload" &&
+          location.hash === "#document-welcome_note") {
+        document.body.insertAdjacentHTML("beforeend",
+          '<section id="side-panel-content-document:welcome_note">Afternoon meetup. ${answer}</section>');
+      }
+    </script>
   ` }));
-  const panel = await reloadClarificationDocument(page, new URL("https://board.test/QA/issues/QA-1"),
+  const visibleBody = await reloadClarificationDocument(page, new URL("https://board.test/QA/issues/QA-1"),
     "welcome_note", "AMBERreadback", Date.now() + 10_000);
   await expect(page).toHaveURL("https://board.test/QA/issues/QA-1#document-welcome_note");
-  await expect(panel).toHaveText(`Afternoon meetup. ${answer}`);
+  expect(visibleBody).toBe(`Afternoon meetup. ${answer}`);
 });
