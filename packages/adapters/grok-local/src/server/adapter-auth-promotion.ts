@@ -5,6 +5,7 @@ import path from "node:path";
 import { withDirectoryMergeLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import {
   grokHomeHasUsableAuth,
+  isSameGrokAuthAccount,
   parseGrokAuthPayload,
   hasUsableGrokAuthValue,
   resolveManagedGrokHomeDir,
@@ -128,7 +129,7 @@ export function assertUsableGrokAuthShape(authBytes: Buffer): GrokAuthPayload {
   const payload = parseGrokAuthPayload(parsedJson);
   if (!payload) {
     throw new Error(
-      "grok device-login promotion: refused a payload with no single <issuer>::<uuid> key",
+      "grok device-login promotion: refused a payload with no single Grok identity key",
     );
   }
   if (!hasUsableGrokAuthValue(payload.value)) {
@@ -224,7 +225,7 @@ function requireSafeCompanyId(companyId: string): string {
  *   treat this the same as an occupied home with an unknown account: it
  *   fails closed and never overwrites the file.
  */
-type ExistingHomeState = { kind: "absent" } | { kind: "identity"; identityKey: string } | { kind: "unreadable" };
+type ExistingHomeState = { kind: "absent" } | { kind: "identity"; payload: GrokAuthPayload } | { kind: "unreadable" };
 
 function isEnoentError(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -248,7 +249,9 @@ async function readExistingHomeState(authPath: string): Promise<ExistingHomeStat
     return { kind: "unreadable" };
   }
   const payload = parseGrokAuthPayload(existingJson);
-  return payload ? { kind: "identity", identityKey: payload.identityKey } : { kind: "unreadable" };
+  return payload && hasUsableGrokAuthValue(payload.value)
+    ? { kind: "identity", payload }
+    : { kind: "unreadable" };
 }
 
 /**
@@ -393,7 +396,7 @@ export async function promoteGrokDeviceLoginCredential(
         );
         return "kept_foreign_identity";
       }
-      if (existingState.kind === "identity" && existingState.identityKey !== payload.identityKey) {
+      if (existingState.kind === "identity" && !isSameGrokAuthAccount(existingState.payload, payload)) {
         await log(
           "[paperclip] Grok device-login promotion: kept the company credential home (the login is a different account than the one already set for this company).",
         );

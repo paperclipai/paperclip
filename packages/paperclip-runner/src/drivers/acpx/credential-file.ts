@@ -34,7 +34,7 @@ export function acpxCredentialFileSourcePath(environment: NodeJS.ProcessEnv | un
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-const GROK_IDENTITY_KEY = /^.+::[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GROK_IDENTITY_KEY = /^(?:.+::[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|cursor::[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
 
 function parseJsonObject(bytes: Buffer, label: string): Record<string, unknown> {
   let value: unknown;

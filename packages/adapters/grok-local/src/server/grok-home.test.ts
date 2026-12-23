@@ -3,7 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { GROK_SYNC_ALLOWLIST, grokHomeHasSession, stageGrokHomeForSync } from "./grok-home.js";
+import {
+  GROK_SYNC_ALLOWLIST,
+  grokHomeHasSession,
+  grokHomeHasUsableAuth,
+  isGrokUuidIdentityKey,
+  isSameGrokAuthAccount,
+  parseGrokAuthPayload,
+  resolveGrokAuthOrigin,
+  stageGrokHomeForSync,
+} from "./grok-home.js";
 
 describe("GROK_SYNC_ALLOWLIST", () => {
   it("holds exactly one name: auth.json", () => {
@@ -143,5 +152,145 @@ describe("stageGrokHomeForSync", () => {
     await expect(stageGrokHomeForSync(home, { runId: "run-fail" })).rejects.toThrow("boom");
     expect(createdDir).not.toBeNull();
     await expect(fs.access(createdDir as unknown as string)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+describe("Grok auth payload parsing and origin resolution", () => {
+  const legacyKey = "https://auth.x.ai::11111111-1111-4111-8111-111111111111";
+
+  it("accepts legacy UUID keys and unified cursor::<id> keys", () => {
+    for (const identityKey of [
+      legacyKey,
+      "cursor::session",
+      "cursor::user_42",
+      "cursor::11111111-1111-4111-8111-111111111111",
+    ]) {
+      const parsed = parseGrokAuthPayload({
+        [identityKey]: { key: "access-1", refresh_token: "refresh-1" },
+      });
+      expect(parsed?.identityKey).toBe(identityKey);
+    }
+    expect(isGrokUuidIdentityKey(legacyKey)).toBe(true);
+    expect(isGrokUuidIdentityKey("cursor::session")).toBe(false);
+  });
+
+  it("rejects malformed, empty, and multi-key payloads", () => {
+    for (const raw of [
+      {},
+      { "issuer::not-a-uuid": { key: "k", refresh_token: "r" } },
+      { "cursor::": { key: "k", refresh_token: "r" } },
+      { "cursor::bad/id": { key: "k", refresh_token: "r" } },
+      { "cursor::bad id": { key: "k", refresh_token: "r" } },
+      { "CURSOR::session": { key: "k", refresh_token: "r" } },
+      { some_fixed_key: { key: "k", refresh_token: "r" } },
+      {
+        "cursor::session": { key: "k1", refresh_token: "r1" },
+        [legacyKey]: { key: "k2", refresh_token: "r2" },
+      },
+    ]) {
+      expect(parseGrokAuthPayload(raw)).toBeNull();
+    }
+  });
+
+  it("requires matching refresh_token for non-UUID cursor::session account equivalence", () => {
+    const legacyA = parseGrokAuthPayload({ [legacyKey]: { key: "k1", refresh_token: "r1" } })!;
+    const legacyB = parseGrokAuthPayload({ [legacyKey]: { key: "k2", refresh_token: "r2" } })!;
+    expect(isSameGrokAuthAccount(legacyA, legacyB)).toBe(true);
+
+    const cursorA1 = parseGrokAuthPayload({ "cursor::session": { key: "k1", refresh_token: "rt-same" } })!;
+    const cursorA2 = parseGrokAuthPayload({ "cursor::session": { key: "k2", refresh_token: "rt-same" } })!;
+    const cursorB = parseGrokAuthPayload({ "cursor::session": { key: "k3", refresh_token: "rt-other" } })!;
+    expect(isSameGrokAuthAccount(cursorA1, cursorA2)).toBe(true);
+    expect(isSameGrokAuthAccount(cursorA1, cursorB)).toBe(false);
+  });
+
+  it("resolves allowlisted origins and fails closed on untrusted origins or issuers", () => {
+    expect(
+      resolveGrokAuthOrigin(
+        parseGrokAuthPayload({ [legacyKey]: { key: "k", refresh_token: "r" } })!,
+      ),
+    ).toEqual({ kind: "xai", apiOrigin: "https://api.x.ai" });
+
+    expect(
+      resolveGrokAuthOrigin(
+        parseGrokAuthPayload({
+          [legacyKey]: { key: "k", refresh_token: "r", api_origin: "https://api.x.ai" },
+        })!,
+      ),
+    ).toEqual({ kind: "xai", apiOrigin: "https://api.x.ai" });
+
+    expect(
+      resolveGrokAuthOrigin(
+        parseGrokAuthPayload({
+          "cursor::session": {
+            key: "k",
+            refresh_token: "r",
+            auth_mode: "oidc",
+            oidc_issuer: "https://cursor.com",
+            api_origin: "https://api2.cursor.sh",
+          },
+        })!,
+      ),
+    ).toEqual({ kind: "cursor", apiOrigin: "https://api2.cursor.sh" });
+
+    expect(
+      resolveGrokAuthOrigin(
+        parseGrokAuthPayload({
+          "cursor::session": {
+            key: "k",
+            refresh_token: "r",
+            oidc_issuer: "https://cursor.com",
+          },
+        })!,
+      ),
+    ).toEqual({ kind: "cursor", apiOrigin: "https://api2.cursor.sh" });
+
+    expect(
+      resolveGrokAuthOrigin(
+        parseGrokAuthPayload({
+          "cursor::session": {
+            key: "k",
+            refresh_token: "r",
+            api_origin: "https://api2direct.cursor.sh",
+          },
+        })!,
+      ),
+    ).toEqual({ kind: "cursor", apiOrigin: "https://api2direct.cursor.sh" });
+
+    for (const untrusted of [
+      { [legacyKey]: { key: "k", refresh_token: "r", api_origin: "https://evil.example" } },
+      { [legacyKey]: { key: "k", refresh_token: "r", api_origin: "http://api.x.ai" } },
+      { [legacyKey]: { key: "k", refresh_token: "r", api_origin: "https://api.x.ai/v2" } },
+      { "cursor::session": { key: "k", refresh_token: "r", api_origin: "https://evil.example" } },
+      { "cursor::session": { key: "k", refresh_token: "r", api_origin: "https://api.x.ai" } },
+      { "cursor::session": { key: "k", refresh_token: "r", api_origin: "http://api2.cursor.sh" } },
+      { "cursor::session": { key: "k", refresh_token: "r", api_origin: "https://api2.cursor.sh/evil" } },
+      { "cursor::session": { key: "k", refresh_token: "r", oidc_issuer: "https://evil.example" } },
+      { "cursor::session": { key: "k", refresh_token: "r", oidc_issuer: 123 } },
+    ]) {
+      expect(resolveGrokAuthOrigin(parseGrokAuthPayload(untrusted)!)).toBeNull();
+    }
+  });
+
+  it("recognizes cursor::session auth.json in grokHomeHasUsableAuth", async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-grok-cursor-home-"));
+    try {
+      await fs.writeFile(
+        path.join(home, "auth.json"),
+        JSON.stringify({
+          "cursor::session": {
+            key: "cursor-access",
+            refresh_token: "cursor-refresh",
+            auth_mode: "oidc",
+            oidc_issuer: "https://cursor.com",
+            api_origin: "https://api2.cursor.sh",
+          },
+        }),
+        { mode: 0o600 },
+      );
+      await expect(grokHomeHasUsableAuth(home)).resolves.toBe(true);
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
   });
 });

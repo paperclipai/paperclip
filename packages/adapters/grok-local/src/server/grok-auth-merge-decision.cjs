@@ -7,8 +7,10 @@ const fs = require("fs");
 
 // Matches the composite `<issuer>::<uuid>` top-level key. See grok-home.ts
 // for the full rationale (the greedy `.+` backtracks to the last `::`).
-const GROK_IDENTITY_KEY_RE =
+const GROK_UUID_IDENTITY_KEY_RE =
   /^.+::[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const GROK_IDENTITY_KEY_RE =
+  /^(?:.+::[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|cursor::[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
 
 // Parses one already-decoded JSON value into `{ kind: "unusable" }` or
 // `{ kind: "usable", identityKey, expiresAtRaw }`. `expiresAtRaw` is the raw,
@@ -31,7 +33,7 @@ function parseAuthValue(raw) {
     typeof refreshToken === "string" &&
     refreshToken.trim().length > 0;
   if (!hasUsableValue) return { kind: "unusable" };
-  return { kind: "usable", identityKey, expiresAtRaw: value.expires_at };
+  return { kind: "usable", identityKey, refreshToken: refreshToken.trim(), expiresAtRaw: value.expires_at };
 }
 
 function parseAuthFile(filePath) {
@@ -117,6 +119,13 @@ function decide(source, destination, nowMs) {
     source.identityKey !== destination.identityKey
   ) {
     return KEEP_DESTINATION;
+  }
+  if (!GROK_UUID_IDENTITY_KEY_RE.test(source.identityKey)) {
+    const sourceRefresh = typeof source.refreshToken === "string" ? source.refreshToken.trim() : "";
+    const destinationRefresh = typeof destination.refreshToken === "string" ? destination.refreshToken.trim() : "";
+    if (!sourceRefresh || sourceRefresh !== destinationRefresh) {
+      return KEEP_DESTINATION;
+    }
   }
 
   const sourceExpiry = readExpiry(source.expiresAtRaw);
