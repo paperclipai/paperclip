@@ -596,14 +596,23 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           redirect.searchParams.set("code", code); return redirect.toString();
         }));
       }
+      const sourceHash = hashMcpSecret(config.resource + ":" + source);
+      const registrantSourceHash = "registrationSourceHash" in client && client.registrationSourceHash && client.registrationSourceHash !== sourceHash
+        ? client.registrationSourceHash
+        : null;
       await db.transaction(async (tx) => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
         const now = new Date();
         await tx.delete(mcpOauthRequests).where(lt(mcpOauthRequests.expiresAt, now));
-        const [counts] = await tx.select({ total: sql<number>`count(*)::int`,
+        const [counts] = await tx.select({
+          total: sql<number>`count(*)::int`,
           client: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.clientId} = ${client.id}))::int`,
-        }).from(mcpOauthRequests).where(isNull(mcpOauthRequests.decidedAt));
-        if (!counts || counts.total >= 1000 || counts.client >= 10) {
+          source: sql<number>`(count(*) FILTER (WHERE ${mcpOauthClients.registrationSourceHash} = ${sourceHash}))::int`,
+          ...(registrantSourceHash ? { registrant: sql<number>`(count(*) FILTER (WHERE ${mcpOauthClients.registrationSourceHash} = ${registrantSourceHash}))::int` } : {}),
+        }).from(mcpOauthRequests)
+          .leftJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthRequests.clientId))
+          .where(isNull(mcpOauthRequests.decidedAt));
+        if (!counts || counts.total >= 1000 || counts.client >= 10 || counts.source >= 10 || (registrantSourceHash !== null && (counts.registrant ?? 0) >= 10)) {
           throw new McpOAuthError("temporarily_unavailable", "Too many pending connection requests. Retry later.", 429);
         }
         await retainMetadataClient(tx as unknown as Db, client, source);
