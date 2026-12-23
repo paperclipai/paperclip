@@ -1,5 +1,6 @@
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
+import { grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { notifyExternalAgentSettlement } from "./muse-terminal-settlement.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -387,7 +388,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           }
           return binding.providerKind === "grok_bot" && !old;
         }));
-        if (offered) publishAssignmentProgress();
+        if (offered) {
+          grokIntakeOfferSignals(db).committed(runId);
+          publishAssignmentProgress();
+        }
       },
       settle:async event=>{
         const p=event.payload,b=eventBinding(p),requestId=z.uuid().parse(p.requestId),outcome=z.record(z.string(),z.unknown()).parse(p.outcome);

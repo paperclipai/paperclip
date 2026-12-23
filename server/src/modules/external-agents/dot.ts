@@ -3,6 +3,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-wor
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
+import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
 import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "./grok-wake-offer.js";
@@ -643,6 +644,7 @@ function createBroker(db: Db) {
         limitations: [grok ? "Grok Bot manages the model and persistent context" : "OpenAI manages the model", "Token usage and provider cost unavailable", "Paperclip can revoke authority; global external stop is unconfirmed"] };
     },
     async requestTurn(principal: McpPrincipal, prompt: string, requestId: string, projectId?: string) {
+      const requestStartedAt = performance.now();
       const b = await principalBinding(principal);
       if (!z.uuid().safeParse(requestId).success || !prompt.trim() || prompt.length > 20_000) throw fail("Provide a bounded prompt and stable UUID requestId.");
       if (!await enabled(b.providerKind) || !(await this.bindingForAgent(b.companyId, b.agentId))?.wakeVerified) throw fail("External agent admission is unavailable.");
@@ -673,7 +675,7 @@ function createBroker(db: Db) {
           action: "dot.intake_created", entityType: "issue", entityId: issue.id, details: { bindingId: b.id, requestId } });
         return issue;
       });
-      const wake = await this.requestWork(principal, task.id, requestId);
+      const wake = await this.requestWork(principal, task.id, requestId, requestStartedAt);
       if (b.providerKind === "grok_bot") {
         return { ...wake, issueId: task.id, identifier: task.identifier, assignment: wake.assignment ?? null, instruction: wake.message };
       }
@@ -688,7 +690,7 @@ function createBroker(db: Db) {
       return { ...wake, issueId: task.id, identifier: task.identifier, assignment: assignment ?? null,
         instruction: wake.status === "admission_failed" ? wake.message : "Drain the inbox now. If assignment is present, read and accept it, then use its catalog. If admission is still pending, retry this provider’s request_turn tool with exactly the same requestId and prompt to check this intake; never create a second request. Events also notify queued work. This intake supplies normal run authority; no human needs to create a preliminary task." };
     },
-    async requestWork(principal: McpPrincipal, issueId: string, requestId: string) {
+    async requestWork(principal: McpPrincipal, issueId: string, requestId: string, requestStartedAt = performance.now()) {
       const b = await principalBinding(principal);
       if (!z.uuid().safeParse(requestId).success) throw fail("Use a stable UUID requestId.");
       const state = await enabled(b.providerKind) && await this.bindingForAgent(b.companyId, b.agentId);
@@ -698,13 +700,16 @@ function createBroker(db: Db) {
       const admissionMessage = "Normal admission determines when this task can run. Read the mailbox after its event.";
       const failureMessage = "The previous admission ended without an active assignment. Inspect the task's run and use normal task recovery after resolving the failure. This request ID retains its original receipt.";
       const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, b.companyId), eq(agentWakeupRequests.agentId, b.agentId), eq(agentWakeupRequests.idempotencyKey, key))).limit(1))[0];
-      const readReceipt = async (row: typeof agentWakeupRequests.$inferSelect | undefined, fallbackRunId: string | null = null) => {
-        if (row && row.payload?.issueId !== issueId) throw fail("requestId was reused for another task.");
-        const runId = row?.runId ?? fallbackRunId;
-        const [run] = runId ? await db.select({ status: heartbeatRuns.status, issueId: heartbeatRuns.nativeIssueId,
-          sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
+      const readRun = async (runId: string | null) => {
+        if (!runId) return undefined;
+        const [run] = await db.select({ status: heartbeatRuns.status, issueId: heartbeatRuns.nativeIssueId,
+          sessionId: heartbeatRuns.nativeSessionId, startedAt: heartbeatRuns.startedAt, phase: heartbeatRuns.nativePhase,
+        }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, b.companyId), eq(heartbeatRuns.agentId, b.agentId),
-        )).limit(1) : [];
+        )).limit(1);
+        return run;
+      };
+      const readReceipt = async (row: typeof agentWakeupRequests.$inferSelect | undefined, runId: string | null, run: Awaited<ReturnType<typeof readRun>>) => {
         if (grok) {
           const admissionStatus = run?.status ?? row?.status ?? "not_admitted";
           if (admissionStatus === "succeeded" || admissionStatus === "completed") {
@@ -732,19 +737,39 @@ function createBroker(db: Db) {
         }
         return { status: "requested", runId, message: admissionMessage };
       };
-      const replay = async (...args: Parameters<typeof readReceipt>) => {
-        let result = await readReceipt(...args);
-        // Give a starting Runner a short window to include its offer in this
-        // MCP response. A busy Bot or delayed admission returns immediately.
-        if (grok && !state.assignment && result.runId) {
-          for (const delay of [100, 200, 400, 800]) {
-            if (result.assignment || result.status !== "requested"
-              || !["running", "queued"].includes(result.admissionStatus ?? "")) break;
-            await new Promise(resolve => setTimeout(resolve, delay));
-            result = await readReceipt(...args);
+      const replay = async (row: typeof agentWakeupRequests.$inferSelect | undefined, fallbackRunId: string | null = null) => {
+        if (row && row.payload?.issueId !== issueId) throw fail("requestId was reused for another task.");
+        const runId = row?.runId ?? fallbackRunId;
+        const observer = grok && !state.assignment && runId ? grokIntakeOfferSignals(db).observe(runId) : null;
+        const nextWait = createGrokIntakeOfferWait(issueId, requestStartedAt);
+        let waited = false;
+        const checkCurrentBinding = async () => {
+          const current = await principalBinding(principal);
+          if (current.id !== b.id || current.generation !== b.generation) throw fail("Binding changed while waiting for admission.");
+        };
+        try {
+          let run = await readRun(runId);
+          let result = await readReceipt(row, runId, run);
+          while (observer && !result.assignment && result.status === "requested") {
+            if (waited && result.admissionStatus === "running") await checkCurrentBinding();
+            const waitMs = nextWait(result.admissionStatus, run);
+            if (!waitMs) break;
+            await observer.wait(waitMs);
+            waited = true;
+            run = await readRun(runId);
+            result = await readReceipt(row, runId, run);
           }
+          if (!waited) return result;
+          if (!result.assignment) {
+            await checkCurrentBinding();
+            return result;
+          }
+          const { assignment } = await authorizeAssignment(principal, result.assignment.id);
+          if (assignment.status === "offered" && assignment.acceptBy <= new Date()) throw fail("The offer expired while waiting for admission.");
+          return { ...result, assignment: { id: assignment.id, status: assignment.status } };
+        } finally {
+          observer?.close();
         }
-        return result;
       };
       // A retry is a receipt read, including after the task yielded or finished.
       const old = await receipt();

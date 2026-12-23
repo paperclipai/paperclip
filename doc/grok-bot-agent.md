@@ -62,8 +62,10 @@ Assign ordinary tasks to the agent. Read its progress, answer its question cards
 and review its documents and files in the task thread. The Bot can initiate a
 new task from its Grok conversation through the admitted work-session tools.
 The originating conversation checks the same request while admission is queued.
-Neither immediate nor delayed Bot-initiated admission sends that assignment back
-through the routine. Keep the request ID and arguments stable. Set
+A recently started Runner can return its offer in that call. Paperclip gives
+startup up to 15 seconds within the admission request before returning a pending
+receipt. Bot-initiated admission delivers its offer to the originating
+conversation. Keep the request ID and arguments stable. Set
 `includeAssignment: true` on `paperclip_grok_request_turn` or
 `paperclip_grok_request_work` to get the current `offer` with the admission
 receipt. Use that offer directly. If only an assignment ID is available,
