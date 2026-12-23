@@ -1495,4 +1495,104 @@ describe("run_paperclip_script run-scoped warm worker pool", () => {
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );
+
+  it(
+    "prevents detached Promise.then and async microtask loops from starving warm workers after return",
+    async () => {
+      const scopeKey = "company-a:run-detached-microtasks";
+
+      // 1. Detached Promise.then chain is revoked on return; subsequent script runs immediately.
+      const res1 = await executePaperclipScript({
+        scopeKey,
+        tools: baseTools(),
+        input: {
+          code: `
+            (function spin() {
+              Promise.resolve().then(spin);
+            })();
+            return "returned-cleanly";
+          `,
+          timeoutMs: 3_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(res1.result).toBe("returned-cleanly");
+
+      const res2 = await executePaperclipScript({
+        scopeKey,
+        tools: baseTools(),
+        input: {
+          code: `return "next-script-ok";`,
+          timeoutMs: 3_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(res2.result).toBe("next-script-ok");
+
+      // 2. Detached native async loop (which bypasses Promise.prototype.then) blocks
+      // setImmediate quiescence, times out, and evicts the worker instead of poisoning the pool.
+      const pidBefore = getPaperclipScriptWorkerPoolStats().pidsByScope[scopeKey];
+      const err = await executePaperclipScript({
+        scopeKey,
+        tools: baseTools(),
+        input: {
+          code: `
+            (async () => {
+              while (true) {
+                await 0;
+              }
+            })();
+            return "should-not-reuse";
+          `,
+          timeoutMs: 250,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (caught: Error) => caught);
+      expect(err?.message).toContain("paperclip_runner_script_timeout:");
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[scopeKey]).toBeUndefined();
+
+      const res3 = await executePaperclipScript({
+        scopeKey,
+        tools: baseTools(),
+        input: {
+          code: `return "fresh-worker-ok";`,
+          timeoutMs: 3_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(res3.result).toBe("fresh-worker-ok");
+      const pidAfter = getPaperclipScriptWorkerPoolStats().pidsByScope[scopeKey];
+      expect(typeof pidAfter).toBe("number");
+      expect(pidAfter).not.toBe(pidBefore);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "handles abort during startup without ReferenceError or leaking a child process",
+    async () => {
+      const scopeKey = "company-a:run-startup-abort";
+      const controller = new AbortController();
+      const before = getPaperclipScriptWorkerPoolStats();
+
+      // Trigger abort on the microtask turn while buildScriptChildLaunchSpec() is awaiting.
+      queueMicrotask(() => {
+        controller.abort(new Error("cancelled during startup"));
+      });
+
+      const err = await executePaperclipScript({
+        scopeKey,
+        signal: controller.signal,
+        tools: baseTools(),
+        input: { code: "return 1;", timeoutMs: 5_000 },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (caught: Error) => caught);
+
+      expect(err?.message).toContain("paperclip_runner_script_run_stopped:");
+      const after = getPaperclipScriptWorkerPoolStats();
+      expect(after.pidsByScope[scopeKey]).toBeUndefined();
+      expect(after.totalSpawns).toBe(before.totalSpawns);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
 });

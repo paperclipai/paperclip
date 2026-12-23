@@ -61,6 +61,58 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   const _typedArrayLength = _getOwnPropertyDescriptor(_TypedArrayProto, "length").get;
   const _typedArrayByteLength = _getOwnPropertyDescriptor(_TypedArrayProto, "byteLength").get;
 
+  let revoked = false;
+  const _origPromiseThen = _Promise.prototype.then;
+  try {
+    _defineProperty(_Promise.prototype, "then", {
+      value: function guardedThen(onFulfilled, onRejected) {
+        if (revoked) {
+          return _ReflectApply(_origPromiseThen, this, [undefined, undefined]);
+        }
+        const safeFulfilled =
+          typeof onFulfilled === "function"
+            ? function guardedFulfilled(value) {
+                if (revoked) return undefined;
+                return _ReflectApply(onFulfilled, undefined, [value]);
+              }
+            : onFulfilled;
+        const safeRejected =
+          typeof onRejected === "function"
+            ? function guardedRejected(reason) {
+                if (revoked) return undefined;
+                return _ReflectApply(onRejected, undefined, [reason]);
+              }
+            : onRejected;
+        return _ReflectApply(_origPromiseThen, this, [safeFulfilled, safeRejected]);
+      },
+      configurable: true,
+      writable: true,
+    });
+  } catch {}
+
+  const WrappedFinalizationRegistry = new _Proxy(_FinalizationRegistry, {
+    construct(target, argList, newTarget) {
+      const rawCb = argList[0];
+      const wrappedCb =
+        typeof rawCb === "function"
+          ? function guardedFinalizer(heldValue) {
+              if (revoked) return;
+              return _ReflectApply(rawCb, undefined, [heldValue]);
+            }
+          : rawCb;
+      const effectiveTarget = newTarget === WrappedFinalizationRegistry ? target : newTarget;
+      return _ReflectConstruct(target, [wrappedCb], effectiveTarget);
+    },
+  });
+  try {
+    _defineProperty(_FinalizationRegistry.prototype, "constructor", {
+      value: WrappedFinalizationRegistry,
+      configurable: true,
+      writable: true,
+    });
+  } catch {}
+  globalThis.FinalizationRegistry = WrappedFinalizationRegistry;
+
   // WebAssembly compilation is already disabled via codeGeneration.wasm=false, so remove
   // WebAssembly completely to block untracked WebAssembly.Memory backing allocations.
   try {
@@ -856,6 +908,9 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   return {
     run: async (fn) => serializeResult(await fn(paperclip, frozenArgs, sandboxConsole)),
     extractError,
+    revoke: () => {
+      revoked = true;
+    },
   };
 };
 `;
@@ -918,7 +973,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   };
 
   const canReuseProcess = () => {
-    if (!persistentMode || processHalted) return false;
+    if (!persistentMode || processHalted || pendingCalls.size > 0) return false;
     const usage = memoryUsage();
     return (
       usage.arrayBuffers <= MAX_REUSE_ARRAY_BUFFERS_BYTES &&
@@ -1115,11 +1170,24 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       }
       const resultJson = await vmApi.run(userFn);
       if (invocationId !== currentInvocationId) return;
-      vmApi = null;
+      vmApi.revoke();
+      const hasPendingCalls = pendingCalls.size > 0;
       const result = JSON.parse(resultJson);
-      finishWithFrame({ type: "return", result, logs, logsTruncated }, 0, true);
+      if (persistentMode && !hasPendingCalls) {
+        // Yield to the check phase so any remaining microtasks from the script
+        // must fully drain before the worker is eligible for reuse. An infinite
+        // detached async/microtask loop will never reach setImmediate and will
+        // be SIGKILLed by the parent execution deadline.
+        await new Promise((resolve) => setImmediate(resolve));
+        if (invocationId !== currentInvocationId || processHalted || invocationHalted) return;
+      }
+      vmApi = null;
+      finishWithFrame({ type: "return", result, logs, logsTruncated }, 0, !hasPendingCalls && pendingCalls.size === 0);
     } catch (err) {
       if (invocationId !== currentInvocationId) return;
+      try {
+        vmApi?.revoke();
+      } catch {}
       let errorInfo;
       try {
         errorInfo = vmApi ? vmApi.extractError(err) : { name: err?.name, message: String(err?.message ?? err) };

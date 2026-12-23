@@ -526,6 +526,9 @@ export async function executePaperclipScript(
   let worker: PooledScriptWorker | null = scopeKey ? takeIdleScriptWorker(scopeKey) : null;
   if (!worker) {
     const launch = await buildScriptChildLaunchSpec();
+    if (context.signal?.aborted) {
+      throw forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled.");
+    }
     const spawned = spawn(launch.command, launch.args, {
       cwd: launch.cwd,
       env: launch.env,
@@ -567,6 +570,11 @@ export async function executePaperclipScript(
   return new Promise<ScriptExecutionEnvelope>((resolve, reject) => {
     let rssMonitor: ReturnType<typeof setInterval> | null = null;
     let stopPollTimer: ReturnType<typeof setInterval> | null = null;
+    let listenersAttached = false;
+    let onStdoutData: ((chunk: Buffer) => void) | null = null;
+    let onStderrData: ((chunk: Buffer) => void) | null = null;
+    let onChildError: ((error: Error) => void) | null = null;
+    let onChildClose: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null;
     const onExternalAbort = () => {
       fail(forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled."));
     };
@@ -582,10 +590,12 @@ export async function executePaperclipScript(
       }
     };
     const detachExecutionListeners = () => {
-      child.stdout.off("data", onStdoutData);
-      child.stderr.off("data", onStderrData);
-      child.off("error", onChildError);
-      child.off("close", onChildClose);
+      if (!listenersAttached) return;
+      listenersAttached = false;
+      if (onStdoutData) child.stdout.off("data", onStdoutData);
+      if (onStderrData) child.stderr.off("data", onStderrData);
+      if (onChildError) child.off("error", onChildError);
+      if (onChildClose) child.off("close", onChildClose);
     };
     const canReturnWorkerToPool = () =>
       allowPersistent &&
@@ -869,7 +879,7 @@ export async function executePaperclipScript(
       }
     };
 
-    const onStdoutData = (chunk: Buffer) => {
+    onStdoutData = (chunk: Buffer) => {
       if (terminating || settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (stdoutBuffer.length + buf.length > SCRIPT_MAX_STDOUT_LINE_BYTES) {
@@ -891,7 +901,7 @@ export async function executePaperclipScript(
       }
     };
 
-    const onStderrData = (chunk: Buffer) => {
+    onStderrData = (chunk: Buffer) => {
       if (stderrBytes >= SCRIPT_MAX_STDERR_BYTES) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       const take = Math.min(buf.length, SCRIPT_MAX_STDERR_BYTES - stderrBytes);
@@ -899,11 +909,11 @@ export async function executePaperclipScript(
       stderrBytes += take;
     };
 
-    const onChildError = (error: Error) => {
+    onChildError = (error: Error) => {
       fail(new Error(`paperclip_runner_script_spawn_failed: ${error.message}`));
     };
 
-    const onChildClose = (code: number | null, signal: NodeJS.Signals | null) => {
+    onChildClose = (code: number | null, signal: NodeJS.Signals | null) => {
       if (terminating || settled) return;
       if (
         stderr.includes("JavaScript heap out of memory") ||
@@ -931,6 +941,7 @@ export async function executePaperclipScript(
     child.stderr.on("data", onStderrData);
     child.once("error", onChildError);
     child.once("close", onChildClose);
+    listenersAttached = true;
 
     writeFrame({
       type: "init",
