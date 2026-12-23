@@ -16,6 +16,7 @@ import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
+import { hasProvenNoNativeProviderWork, settleUnclaimedNativeCoordinatorRow, UNCLAIMED_PRE_DISPATCH_FAILURE_CODE } from "./unclaimed-coordinator.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
   nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
@@ -1624,6 +1625,35 @@ export async function claimNativeRestartRecoveries(input: {
       const handedOff = row.issueExecutionRunId === null && nativeRunHandedOffTask(row.run.resultJson, issue);
       if (row.issueExecutionRunId !== row.run.id && !(stopCleanup && row.issueExecutionRunId === null) && !releasedRemoteRetry
         && !admission.exhausted && !handedOff) {
+        if (
+          row.run.status === "failed" &&
+          row.coordinator.phase === "observed" &&
+          row.coordinator.attempt === 0 &&
+          row.coordinator.leaseOwner === null &&
+          row.coordinator.controllerBootId === null &&
+          row.coordinator.resultId === null &&
+          (await hasProvenNoNativeProviderWork(tx, row.run.id))
+        ) {
+          // Register wake intent before the settlement write in the same transaction
+          // (sleep-aware-background-work rule).
+          await notifyExecutionRunWork(tx, {
+            companyId: row.run.companyId,
+            runId: row.issueExecutionRunId ?? row.run.id,
+          });
+          const settled = await settleUnclaimedNativeCoordinatorRow(tx, {
+            companyId: row.run.companyId,
+            runId: row.run.id,
+            failureCode: row.run.errorCode ?? UNCLAIMED_PRE_DISPATCH_FAILURE_CODE,
+            now,
+          });
+          if (settled) {
+            return {
+              kind: "blocked",
+              runId: row.run.id,
+              reason: "unclaimed_failed_predecessor_settled",
+            } as const;
+          }
+        }
         return {
           kind: "blocked",
           runId: row.run.id,

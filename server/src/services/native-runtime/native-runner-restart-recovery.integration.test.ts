@@ -5618,6 +5618,110 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
         await rm(scoped, { recursive: true, force: true });
       }
     });
+
+    it("settles an already-failed unclaimed observed predecessor whose task lock moved to a successor instead of blocking it forever", async () => {
+      const { hasPendingRunCleanup } = await import("../execution-blocker.js");
+      const fixture = await environment.seedRun("UNCLAIMED-FAILED-PREDECESSOR");
+      const [successor] = await fixture.db.insert(heartbeatRuns).values({
+        companyId: environment.current.companyId,
+        agentId: environment.current.agentId,
+        issueId: fixture.issueId,
+        nativeIssueId: fixture.issueId,
+        status: "queued",
+        runtimeMode: "native",
+        retryOfRunId: fixture.runId,
+        scheduledRetryReason: "runner_revision_wait",
+      }).returning();
+      await fixture.db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "runner_revision_mismatch",
+        finishedAt: new Date(),
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      await fixture.db.update(issues).set({
+        executionRunId: successor!.id,
+        status: "in_progress",
+      }).where(eq(issues.id, fixture.issueId));
+      await fixture.db.update(nativeRunFinalizations).set({
+        phase: "observed",
+        attempt: 0,
+        leaseOwner: null,
+        controllerBootId: null,
+        resultId: null,
+        recoveryState: "awaiting_runner_reattach",
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+
+      const dispositions = await claimNativeRestartRecoveries({
+        db: fixture.db,
+        restartKind: "hard",
+        runIds: [fixture.runId],
+      });
+      expect(dispositions).toEqual([{
+        kind: "blocked",
+        runId: fixture.runId,
+        reason: "unclaimed_failed_predecessor_settled",
+      }]);
+      const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(coordinator).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "runner_revision_mismatch",
+        recoveryState: null,
+      });
+      expect(await hasPendingRunCleanup(fixture.db, environment.current.companyId, fixture.runId)).toBe(false);
+    });
+
+    it("keeps blocking with issue_execution_lock_changed when a failed observed predecessor has execution start evidence", async () => {
+      const fixture = await environment.seedRun("UNCLAIMED-FAILED-WITH-START");
+      const [successor] = await fixture.db.insert(heartbeatRuns).values({
+        companyId: environment.current.companyId,
+        agentId: environment.current.agentId,
+        issueId: fixture.issueId,
+        nativeIssueId: fixture.issueId,
+        status: "queued",
+        runtimeMode: "native",
+        retryOfRunId: fixture.runId,
+      }).returning();
+      await fixture.db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "adapter_failed",
+        finishedAt: new Date(),
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      await fixture.db.update(issues).set({
+        executionRunId: successor!.id,
+        status: "in_progress",
+      }).where(eq(issues.id, fixture.issueId));
+      await fixture.db.update(nativeRunFinalizations).set({
+        phase: "observed",
+        attempt: 0,
+        leaseOwner: null,
+        controllerBootId: null,
+        resultId: null,
+        recoveryState: "awaiting_runner_reattach",
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.insert(heartbeatRunEvents).values({
+        companyId: environment.current.companyId,
+        runId: fixture.runId,
+        agentId: environment.current.agentId,
+        seq: 1,
+        stream: "system",
+        level: "info",
+        eventType: "native.process_start_requested",
+      });
+
+      const dispositions = await claimNativeRestartRecoveries({
+        db: fixture.db,
+        restartKind: "hard",
+        runIds: [fixture.runId],
+      });
+      expect(dispositions).toEqual([{
+        kind: "blocked",
+        runId: fixture.runId,
+        reason: "issue_execution_lock_changed",
+      }]);
+      const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(coordinator?.phase).toBe("observed");
+    });
   });
 });
 
