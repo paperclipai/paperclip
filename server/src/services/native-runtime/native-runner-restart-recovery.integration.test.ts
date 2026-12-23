@@ -3537,7 +3537,14 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     const [resumed] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
       restartKind: "hard", runIds: [fixture.runId], now: retryAt });
     if (mode === "active_turn" || mode === "turn_event" || mode === "process_start_requested" || mode === "identity_recorded") {
-      expect(resumed).not.toMatchObject({ kind: "bootstrap_incomplete" });
+      expect(resumed).toMatchObject({ kind: "reattach_remote_runner", runId: fixture.runId, providerAttempt: 0,
+        controllerGeneration: 3 });
+      const [heldCoordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(heldCoordinator.recoveryHistory.at(-1)).toMatchObject({
+        disposition: "reattach_remote_runner",
+        reason: "remote_runner_requires_sandbox_verification",
+      });
       return;
     }
     expect(resumed).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 3 });
