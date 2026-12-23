@@ -649,6 +649,46 @@ describe("Round 4 workspace_operations, plugin_lifecycle_acknowledgments, and co
         ),
       );
     expect(remainingLate).toEqual([]);
+
+    // Verify bounded pruning advances past the 1,100 older retained above-cursor acks
+    // to drain newer settled historical rows ordered AFTER them across subsequent calls.
+    const trailingSettledResourceId = randomUUID();
+    const trailingSettled = await db
+      .insert(resourceLifecycleEvents)
+      .values(
+        Array.from({ length: 250 }, () => ({
+          companyId: pluginCompanyId,
+          resourceType: "agent_runtime" as const,
+          resourceId: trailingSettledResourceId,
+          action: "update" as const,
+        })),
+      )
+      .returning({ id: resourceLifecycleEvents.id });
+    const trailingSettledIds = trailingSettled.map((r) => r.id);
+    await db.insert(pluginLifecycleAcknowledgments).values(
+      trailingSettledIds.map((eventId) => ({ pluginId, eventId })),
+    );
+    await db.insert(pluginLifecycleResourceCursors).values({
+      pluginId,
+      companyId: pluginCompanyId,
+      resourceType: "agent_runtime",
+      resourceId: trailingSettledResourceId,
+      acknowledgedThroughId: trailingSettledIds[trailingSettledIds.length - 1]!,
+    });
+    expect(await countAcks()).toBe(1350);
+
+    // Two subsequent cursor advances move the bounded scan past the 1,100 retained rows
+    // and prune all 250 trailing settled historical rows, leaving only the 1,100 retained rows.
+    const triggers = await db
+      .insert(resourceLifecycleEvents)
+      .values([
+        { companyId: pluginCompanyId, resourceType: "agent_runtime", resourceId: settledResourceId, action: "update" },
+        { companyId: pluginCompanyId, resourceType: "agent_runtime", resourceId: settledResourceId, action: "update" },
+      ])
+      .returning({ id: resourceLifecycleEvents.id });
+    await inbox.acknowledge(pluginCompanyId, String(triggers[0]!.id));
+    await inbox.acknowledge(pluginCompanyId, String(triggers[1]!.id));
+    expect(await countAcks()).toBe(1100);
   });
 
   it("uses all consolidated partial indexes for workspace_operations migrations, chat_actions, and cost_events", async () => {

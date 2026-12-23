@@ -9,6 +9,17 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 
 type ResourceType = ResourceLifecycleEvent["resourceType"];
 
+const SETTLED_ACK_PRUNE_BATCH_SIZE = 1000;
+const pruneScanAfterEventIdByPlugin = new Map<string, number>();
+
+function advancePruneScanCursor(pluginId: string, candidateCount: number, maxCandidateEventId: number | null) {
+  if (candidateCount >= SETTLED_ACK_PRUNE_BATCH_SIZE && maxCandidateEventId !== null) {
+    pruneScanAfterEventIdByPlugin.set(pluginId, maxCandidateEventId);
+  } else if (candidateCount > 0 || pruneScanAfterEventIdByPlugin.has(pluginId)) {
+    pruneScanAfterEventIdByPlugin.delete(pluginId);
+  }
+}
+
 const companyIdSchema = z.string().uuid();
 
 function assertCompanyId(companyId: string) {
@@ -33,7 +44,6 @@ function parseEventId(eventId: string): number {
  * event that commits later for the same resource always has a higher id than the cursor.
  */
 export function pluginLifecycleInbox(db: Db, pluginId: string) {
-  const SETTLED_ACK_PRUNE_BATCH_SIZE = 1000;
   const acknowledged = (event: SQL, through?: SQL) => sql`EXISTS (
     SELECT 1 FROM plugin_lifecycle_acknowledgments ack
     WHERE ack.plugin_id = ${pluginId}
@@ -43,28 +53,42 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
     WHERE e.company_id = ${companyId} AND e.resource_type = ${type} AND e.resource_id = ${resource}
       AND e.action = 'create' AND e.id > ${through} AND NOT ${acknowledged(sql`e.id`, through)}`;
   async function pruneSettledAcknowledgments(database: Db, upperBoundEventId: number) {
-    await database.execute(sql`
-      DELETE FROM plugin_lifecycle_acknowledgments
-      WHERE plugin_id = ${pluginId}::uuid
-        AND event_id IN (
-          SELECT cand.event_id
-          FROM (
-            SELECT ack.event_id
-            FROM plugin_lifecycle_acknowledgments ack
-            WHERE ack.plugin_id = ${pluginId}::uuid
-              AND ack.event_id <= ${upperBoundEventId}
-            ORDER BY ack.event_id
-            LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
-          ) cand
-          JOIN resource_lifecycle_events e
-            ON e.id = cand.event_id
-          JOIN plugin_lifecycle_resource_cursors c
-            ON c.plugin_id = ${pluginId}::uuid
-           AND c.company_id = e.company_id
-           AND c.resource_type = e.resource_type
-           AND c.resource_id = e.resource_id
-          WHERE cand.event_id <= c.acknowledged_through_id
-        )`);
+    const afterEventId = pruneScanAfterEventIdByPlugin.get(pluginId) ?? 0;
+    const [scan] = await database.execute<{ candidateCount: number; maxCandidateEventId: string | number | null }>(sql`
+      WITH candidates AS (
+        SELECT ack.event_id
+        FROM plugin_lifecycle_acknowledgments ack
+        WHERE ack.plugin_id = ${pluginId}::uuid
+          AND ack.event_id > ${afterEventId}
+          AND ack.event_id <= ${upperBoundEventId}
+        ORDER BY ack.event_id
+        LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
+      ),
+      pruned AS (
+        DELETE FROM plugin_lifecycle_acknowledgments
+        WHERE plugin_id = ${pluginId}::uuid
+          AND event_id IN (
+            SELECT cand.event_id
+            FROM candidates cand
+            JOIN resource_lifecycle_events e
+              ON e.id = cand.event_id
+            JOIN plugin_lifecycle_resource_cursors c
+              ON c.plugin_id = ${pluginId}::uuid
+             AND c.company_id = e.company_id
+             AND c.resource_type = e.resource_type
+             AND c.resource_id = e.resource_id
+            WHERE cand.event_id <= c.acknowledged_through_id
+          )
+      )
+      SELECT
+        count(*)::int AS "candidateCount",
+        MAX(event_id) AS "maxCandidateEventId"
+      FROM candidates`);
+    advancePruneScanCursor(
+      pluginId,
+      Number(scan?.candidateCount ?? 0),
+      scan?.maxCandidateEventId == null ? null : Number(scan.maxCandidateEventId),
+    );
   }
 
   /**
@@ -145,7 +169,15 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
       const numericEventId = parseEventId(eventId);
       if (!credentials) {
         assertCompanyId(companyId);
-        const [result] = await db.execute<{ available: boolean; found: boolean; blocked: boolean }>(sql`
+        const pruneAfterEventId = pruneScanAfterEventIdByPlugin.get(pluginId) ?? 0;
+        const [result] = await db.execute<{
+          available: boolean;
+          found: boolean;
+          blocked: boolean;
+          cursorAdvanced: boolean;
+          pruneCandidateCount: number;
+          pruneMaxCandidateEventId: string | number | null;
+        }>(sql`
           WITH avail AS (
             SELECT (p.status = 'ready' AND COALESCE(s.enabled, true)) AS ok
             FROM plugins p
@@ -224,6 +256,15 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
               updated_at = now()
             RETURNING company_id, resource_type, resource_id, acknowledged_through_id
           ),
+          prune_candidates AS (
+            SELECT ack.event_id
+            FROM plugin_lifecycle_acknowledgments ack
+            WHERE ack.plugin_id = ${pluginId}::uuid
+              AND ack.event_id > ${pruneAfterEventId}
+              AND ack.event_id <= (SELECT MAX(acknowledged_through_id) FROM ins_cursor)
+            ORDER BY ack.event_id
+            LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
+          ),
           prune_settled_acks AS (
             DELETE FROM plugin_lifecycle_acknowledgments
             WHERE plugin_id = ${pluginId}::uuid
@@ -244,14 +285,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
                  AND ack.event_id = e.id
                 UNION
                 SELECT cand.event_id
-                FROM (
-                  SELECT ack.event_id
-                  FROM plugin_lifecycle_acknowledgments ack
-                  WHERE ack.plugin_id = ${pluginId}::uuid
-                    AND ack.event_id <= (SELECT MAX(acknowledged_through_id) FROM ins_cursor)
-                  ORDER BY ack.event_id
-                  LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
-                ) cand
+                FROM prune_candidates cand
                 JOIN resource_lifecycle_events e
                   ON e.id = cand.event_id
                 LEFT JOIN plugin_lifecycle_resource_cursors c
@@ -275,7 +309,17 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
             EXISTS (
               SELECT 1 FROM checked
               WHERE id > through AND NOT already_acked AND action <> 'create' AND blocker_id IS NOT NULL
-            ) AS blocked`);
+            ) AS blocked,
+            EXISTS (SELECT 1 FROM ins_cursor) AS "cursorAdvanced",
+            (SELECT count(*)::int FROM prune_candidates) AS "pruneCandidateCount",
+            (SELECT MAX(event_id) FROM prune_candidates) AS "pruneMaxCandidateEventId"`);
+        if (result?.cursorAdvanced) {
+          advancePruneScanCursor(
+            pluginId,
+            Number(result.pruneCandidateCount ?? 0),
+            result.pruneMaxCandidateEventId == null ? null : Number(result.pruneMaxCandidateEventId),
+          );
+        }
         if (!result?.available) throw forbidden("Plugin is not enabled for this company");
         if (!result.found) throw notFound("Lifecycle event not found");
         if (result.blocked) throw conflict("Acknowledge earlier lifecycle events for this resource first");
@@ -340,7 +384,14 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
       const numericIds = [...new Set(eventIds.map(parseEventId))];
       if (numericIds.length === 0) return 0;
       const idArray = sql`ARRAY[${sql.join(numericIds.map(id => sql`${id}::bigint`), sql`, `)}]::bigint[]`;
-      const [result] = await db.execute<{ available: boolean; acknowledgedCount: number }>(sql`
+      const pruneAfterEventId = pruneScanAfterEventIdByPlugin.get(pluginId) ?? 0;
+      const [result] = await db.execute<{
+        available: boolean;
+        acknowledgedCount: number;
+        cursorAdvanced: boolean;
+        pruneCandidateCount: number;
+        pruneMaxCandidateEventId: string | number | null;
+      }>(sql`
         WITH avail AS (
           SELECT (p.status = 'ready' AND COALESCE(s.enabled, true)) AS ok
           FROM plugins p
@@ -425,6 +476,15 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
             updated_at = now()
           RETURNING company_id, resource_type, resource_id, acknowledged_through_id
         ),
+        prune_candidates AS (
+          SELECT ack.event_id
+          FROM plugin_lifecycle_acknowledgments ack
+          WHERE ack.plugin_id = ${pluginId}::uuid
+            AND ack.event_id > ${pruneAfterEventId}
+            AND ack.event_id <= (SELECT MAX(acknowledged_through_id) FROM ins_cursor)
+          ORDER BY ack.event_id
+          LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
+        ),
         prune_settled_acks AS (
           DELETE FROM plugin_lifecycle_acknowledgments
           WHERE plugin_id = ${pluginId}::uuid
@@ -445,14 +505,7 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
                AND ack.event_id = e.id
               UNION
               SELECT cand.event_id
-              FROM (
-                SELECT ack.event_id
-                FROM plugin_lifecycle_acknowledgments ack
-                WHERE ack.plugin_id = ${pluginId}::uuid
-                  AND ack.event_id <= (SELECT MAX(acknowledged_through_id) FROM ins_cursor)
-                ORDER BY ack.event_id
-                LIMIT ${SETTLED_ACK_PRUNE_BATCH_SIZE}
-              ) cand
+              FROM prune_candidates cand
               JOIN resource_lifecycle_events e
                 ON e.id = cand.event_id
               LEFT JOIN plugin_lifecycle_resource_cursors c
@@ -472,7 +525,17 @@ export function pluginLifecycleInbox(db: Db, pluginId: string) {
         )
         SELECT
           EXISTS (SELECT 1 FROM avail WHERE ok) AS available,
-          (SELECT count(*)::int FROM eligible) AS "acknowledgedCount"`);
+          (SELECT count(*)::int FROM eligible) AS "acknowledgedCount",
+          EXISTS (SELECT 1 FROM ins_cursor) AS "cursorAdvanced",
+          (SELECT count(*)::int FROM prune_candidates) AS "pruneCandidateCount",
+          (SELECT MAX(event_id) FROM prune_candidates) AS "pruneMaxCandidateEventId"`);
+      if (result?.cursorAdvanced) {
+        advancePruneScanCursor(
+          pluginId,
+          Number(result.pruneCandidateCount ?? 0),
+          result.pruneMaxCandidateEventId == null ? null : Number(result.pruneMaxCandidateEventId),
+        );
+      }
       if (!result?.available) throw forbidden("Plugin is not enabled for this company");
       return Number(result.acknowledgedCount ?? 0);
     },
