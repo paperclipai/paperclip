@@ -14,20 +14,21 @@ type GrokChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
 >;
 
 export async function hasUnreadGrokChatFeedback(db: Pick<Db, "select">, binding: GrokChatBinding,
-  assignmentId: string, issueId: string): Promise<boolean> {
+  assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">): Promise<boolean> {
   const commentId = sql`(${dotMailboxItems.references}->>'commentId')`;
-  const [item] = await db.select({ id: dotMailboxItems.id }).from(dotMailboxItems)
-    .innerJoin(issueComments, and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, issueId),
+  const candidates = await db.select({ body: issueComments.body }).from(dotMailboxItems)
+    .innerJoin(issueComments, and(
       sql`${issueComments.id} = case when ${commentId} ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
-        then ${commentId}::uuid end`, isNull(issueComments.deletedAt)))
+        then ${commentId}::uuid end`,
+      directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration)))
     .where(and(eq(dotMailboxItems.companyId, binding.companyId), eq(dotMailboxItems.bindingId, binding.id),
       eq(dotMailboxItems.bindingGeneration, binding.generation), eq(dotMailboxItems.assignmentId, assignmentId),
-      eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`))
-    .limit(1);
-  return !!item;
+      eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`));
+  return candidates.some(comment => !isConversationReset(comment.body));
 }
 
-function directGrokChatFeedback(binding: GrokChatBinding, issueId: string, generation: number) {
+export function directChatCommentCondition(binding: Pick<GrokChatBinding, "companyId" | "operatorId">,
+  issueId: string, generation: number) {
   return and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.authorUserId, binding.operatorId), eq(issueComments.origin, "comment"),
     isNull(issueComments.deletedAt), isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId),
@@ -108,7 +109,7 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
         or(eq(dotRunnerAssignments.status, "accepted"), gt(dotRunnerAssignments.acceptBy, new Date())))) : [];
       if (!assignment || !await authorize(tx as unknown as Db, assignment.id)) return;
       const comments = await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
-        inArray(issueComments.id, items.map(item => item.commentId)), directGrokChatFeedback(binding, target.issueId, issue.generation)));
+        inArray(issueComments.id, items.map(item => item.commentId)), directChatCommentCondition(binding, target.issueId, issue.generation)));
       const eligible = new Set(comments.filter(comment => !isConversationReset(comment.body)).map(comment => comment.id));
       const linked = items.filter(item => eligible.has(item.commentId));
       if (!linked.length) return;
@@ -213,24 +214,25 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
     if (!current?.issueId) return; // A receipt read after completion cannot eat queued work.
     const linkedIds = [...new Set(wakes.filter(wake => wake.payload?.[GROK_CHAT_FOLLOW_UP_RUN_KEY] === source.runId)
       .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
+    const directChat = binding.providerKind === "grok_bot" &&
+      issue?.conversationAgentId === binding.agentId && issue.conversationUserId === binding.operatorId &&
+      issue.executionRunId === source.runId && activeRun?.snapshot?.conversationSessionGeneration === issue.generation;
     const legacyFeedback = and(gte(issueComments.createdAt, source.createdAt),
       linkedIds.length ? notInArray(issueComments.id, linkedIds) : undefined);
-    const linkedFeedback = linkedIds.length && binding.providerKind === "grok_bot" &&
-      issue?.conversationAgentId === binding.agentId && issue.conversationUserId === binding.operatorId &&
-      issue.executionRunId === source.runId && activeRun?.snapshot?.conversationSessionGeneration === issue.generation
-      ? and(inArray(issueComments.id, linkedIds),
-        directGrokChatFeedback(binding, current.issueId, issue.generation))
-      : undefined;
+    const feedback = directChat
+      ? and(or(legacyFeedback, linkedIds.length ? inArray(issueComments.id, linkedIds) : undefined),
+        directChatCommentCondition(binding, current.issueId, issue.generation))
+      : legacyFeedback;
     const candidates = await tx.select({ id: issueComments.id,
-      body: linkedIds.length ? issueComments.body : sql<null>`null`,
-      updatedAt: linkedIds.length ? issueComments.updatedAt : sql<null>`null`,
+      body: directChat ? issueComments.body : sql<null>`null`,
+      updatedAt: directChat ? issueComments.updatedAt : sql<null>`null`,
     }).from(issueComments).where(and(
       eq(issueComments.companyId, source.companyId), eq(issueComments.issueId, current.issueId),
-      inArray(issueComments.id, ids), isNull(issueComments.deletedAt), or(legacyFeedback, linkedFeedback),
+      inArray(issueComments.id, ids), isNull(issueComments.deletedAt), feedback,
       sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${source.agentId})`));
     const delivered = new Map(receiptComments.map(comment => [comment?.id, comment]));
     const comments = candidates.filter(comment => {
-      if (!linkedIds.includes(comment.id)) return true;
+      if (!directChat) return true;
       const read = delivered.get(comment.id);
       if (comment.body === null || read?.body !== comment.body || !comment.updatedAt || isConversationReset(comment.body)) return false;
       const readRevision = typeof read.updatedAt === "string" ? Date.parse(read.updatedAt) : NaN;

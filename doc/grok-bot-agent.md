@@ -150,8 +150,9 @@ When the accepted receipt for a verified direct chat includes `feedback` and
 `paperclip_grok_report_and_finish` action through `paperclip_grok_tool` checks the
 assignment's feedback, submits the report, and finishes through the Runner. It
 uses the outer `requestId` for finish and a separate `reportRequestId` in
-`arguments`. If the call asks for feedback, read `get_task_history` and update
-the report before retrying.
+`arguments`. Use the normal report arguments or fill in the reply template
+when the offer supplies one. If the call asks for feedback, read
+`get_task_history` and update the report before retrying.
 
 For a short self-contained reply without that receipt guidance, check
 `paperclip_grok_inbox` once just before reporting. For longer work, also check
