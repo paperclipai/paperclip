@@ -168,3 +168,27 @@ export function getCachedBoundlessModelContextTokens(modelId: string): number | 
   if (cached.freshUntil <= now) startBackgroundRefresh(now);
   return cached.contextTokensById.get(normalized);
 }
+
+export async function resolveBoundlessModelLimits(
+  modelId: string,
+  options?: { timeoutMs?: number },
+): Promise<{ contextWindow: number } | undefined> {
+  const normalized = modelId.startsWith("paperclip/") ? modelId.slice("paperclip/".length) : modelId;
+  if (!normalized) return undefined;
+  const cachedTokens = getCachedBoundlessModelContextTokens(normalized);
+  if (cachedTokens !== undefined) return { contextWindow: cachedTokens };
+  const timeoutMs = options?.timeoutMs ?? 3_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      listBoundlessModels().catch(() => []),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const resolved = cached?.contextTokensById.get(normalized);
+  return resolved !== undefined ? { contextWindow: resolved } : undefined;
+}

@@ -309,6 +309,7 @@ describe("provider routing", () => {
     expect(opencode.env.PAPERCLIP_AI_PROVIDER_URL).toBe("https://api.inference.boundless.network/v1");
     expect(opencode.env.PAPERCLIP_AI_PROVIDER_KEY).toBe("fixture-boundless-key");
     expect(opencode.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBe("1048576");
+    expect(opencode.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBeUndefined();
     expect(JSON.parse(opencode.env.OPENCODE_CONFIG_CONTENT!)).toMatchObject({
       provider: {
         paperclip: {
@@ -316,6 +317,28 @@ describe("provider routing", () => {
             "deepseek/deepseek-v4.1-flash-1017": {
               name: "deepseek/deepseek-v4.1-flash-1017",
               limit: { context: 1048576, output: 0 },
+            },
+          },
+        },
+      },
+    });
+
+    const openrouterOpenCode = managedProviderRouting(
+      { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] },
+      "opencode_local",
+      "fixture-or-key",
+      "openrouter/openai/gpt-6.2-cyber",
+      { contextWindow: 1050000, outputLimit: 128000 },
+    );
+    expect(openrouterOpenCode.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBe("1050000");
+    expect(openrouterOpenCode.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBe("128000");
+    expect(JSON.parse(openrouterOpenCode.env.OPENCODE_CONFIG_CONTENT!)).toMatchObject({
+      provider: {
+        openrouter: {
+          models: {
+            "openai/gpt-6.2-cyber": {
+              name: "openai/gpt-6.2-cyber",
+              limit: { context: 1050000, output: 128000 },
             },
           },
         },

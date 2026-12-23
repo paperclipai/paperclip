@@ -4436,6 +4436,7 @@ describe("OpenCodeServerDriver", () => {
         PAPERCLIP_AI_PROVIDER_URL: "https://api.inference.boundless.network/v1",
         PAPERCLIP_AI_PROVIDER_KEY: "fixture-key",
         PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
+        PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
       },
       fetch: async (input, init) => String(input).endsWith("/event")
         ? new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; streamOpened(); } }), { headers: { "Content-Type": "text/event-stream" } })
@@ -4449,7 +4450,7 @@ describe("OpenCodeServerDriver", () => {
       ) as { provider: { paperclip: { models: Record<string, { limit?: { context: number; output: number } }> } } };
       expect(config.provider.paperclip.models["boundless/deepseek-v4.1-flash-1214-abliterated"]?.limit).toEqual({
         context: 1048576,
-        output: 0,
+        output: 65536,
       });
 
       const events = collectTurnEvents(session.events());
