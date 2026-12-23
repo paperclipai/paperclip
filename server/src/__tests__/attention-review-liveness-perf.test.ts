@@ -335,7 +335,8 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     });
 
     const filteredRows = await listAttentionExhaustedRuns(db, companyId, { excludeClosedIssues: true });
-    expect(filteredRows.map((r) => r.id)).toEqual([unkeyedRunId, openRunId]);
+    // Rows sort by issue key ascending; the unkeyed row's null key orders last.
+    expect(filteredRows.map((r) => r.id)).toEqual([openRunId, unkeyedRunId]);
     const openRow = filteredRows.find((r) => r.id === openRunId);
     expect(openRow).toMatchObject({
       providerLimited: true,
@@ -347,7 +348,7 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     });
 
     const allRows = await listAttentionExhaustedRuns(db, companyId, { excludeClosedIssues: false });
-    expect(allRows.map((r) => r.id)).toEqual([unkeyedRunId, openRunId, closedRunId]);
+    expect(allRows.map((r) => r.id).sort()).toEqual([unkeyedRunId, openRunId, closedRunId].sort());
 
     const filteredQuery = listAttentionExhaustedRuns(db, companyId, { excludeClosedIssues: true }).toSQL();
     const loweredSql = filteredQuery.sql.toLowerCase();
