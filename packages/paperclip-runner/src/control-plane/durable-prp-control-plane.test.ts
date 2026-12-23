@@ -1369,6 +1369,43 @@ it("adopts a reconnecting runner's acknowledged cursor after losing memory-only 
   }
 });
 
+it("keeps a successor's newer state file when the retired controller drains again", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-retired-drain-"));
+  const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+  const core = new DurablePrpControlPlane(options);
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    sendSecure(client, ordinaryOutput(1));
+    expect(await receiveSecure(client)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 1 } });
+    const token = client.leaseToken!;
+    client.socket.destroy();
+    await core.stop();
+    await core.drainPendingConnectionProcessing();
+    core.retireSemanticToolCallbacks();
+    expect(JSON.parse(readFileSync(core.store.path, "utf8")).ackedSourceSeq).toBe(1);
+    restored = new DurablePrpControlPlane(options);
+    await restored.start();
+    const replacement = (await authenticate(restored, token, identity, expectedRunnerDigest, undefined, false, 1, 1))!;
+    sendSecure(replacement, ordinaryOutput(2));
+    expect(await receiveSecure(replacement)).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 2 } });
+    restored.queueCommand("session.snapshot", {}, "successor-command");
+    const successorState = readFileSync(restored.store.path, "utf8");
+    expect(successorState).toContain('"commandId":"successor-command"');
+    // A repeated drain of the retired controller must not roll the file back
+    // over the successor's durable writes.
+    await core.drainPendingConnectionProcessing();
+    expect(readFileSync(restored.store.path, "utf8")).toBe(successorState);
+    replacement.socket.destroy();
+  } finally {
+    await restored?.stop();
+    await restored?.drainPendingConnectionProcessing();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("excludes streamed output from checkpoints even when the live window is full", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-window-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });

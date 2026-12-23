@@ -3051,6 +3051,7 @@ export class DurablePrpControlPlane {
    * in-flight and failed dispatches remain. */
   #liveDispatchedSemanticCalls = new Set<string>();
   #semanticCallbacksRetired = false;
+  #finalDrainWriteDone = false;
   #queuedCommandResults = new Map<string, { count: number; queuedAt: number }>();
   #inboundFrameSettledAt = 0;
   #eventCommittedAt: number | null = null;
@@ -3855,8 +3856,13 @@ export class DurablePrpControlPlane {
     // Events committed without their own durable write (non-checkpoint
     // streaming) owe the state file one final write before a retiring
     // controller hands the directory to a successor. An indeterminate writer
-    // has nothing new it can durably assert.
-    if (!this.#store.writeIndeterminate) this.#store.save();
+    // has nothing new it can durably assert. The write is once-only and stops
+    // at retirement: a repeated drain after a successor took the directory
+    // must not roll its newer state back.
+    if (!this.#finalDrainWriteDone && !this.#semanticCallbacksRetired && !this.#store.writeIndeterminate) {
+      this.#store.save();
+      this.#finalDrainWriteDone = true;
+    }
   }
 
   /** Retire this journal writer after stopped ingress is fully joined. A late
