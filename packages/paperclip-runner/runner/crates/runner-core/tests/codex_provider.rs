@@ -9654,3 +9654,224 @@ fn durable_codex_usage_keeps_completed_turn_through_reconciled_provider_exit() {
         fs::remove_dir_all(directory).unwrap();
     }
 }
+
+#[test]
+fn same_run_resume_turn_start_expires_calls_left_pending_by_closed_turn() {
+    let directory = temporary_directory("same-run-resume-closed-pending-turn");
+    let config = provider_config(
+        &directory,
+        &[
+            "--require-dynamic-tool",
+            "--emit-tool-call",
+            "--finish-turn-with-pending-tool",
+            "--durable-turn-ids",
+            "--durable-tool-ids",
+        ],
+    );
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    start_turn_with_pending_tool(&mut first, config);
+    let mut first_input_call_id = None;
+    let mut turn_completed = false;
+    let deadline = event_deadline();
+    while !turn_completed && std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut first).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                first_input_call_id = event.payload["semantic_tool"]["callId"]
+                    .as_str()
+                    .map(str::to_owned);
+            } else if event.event_type == "turn.completed" {
+                turn_completed = true;
+            }
+        }
+    }
+    let first_call_id = first_input_call_id.expect("first turn emitted semantic_tool.input");
+    assert!(turn_completed);
+    first.shutdown().unwrap();
+    drop(first);
+
+    let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let opened = resumed
+        .execute(&command("open-resumed", 4, "session.open", json!({})))
+        .expect("session.open resumes the checkpointed session");
+    assert!(opened
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "session.resumed"));
+
+    let started = resumed
+        .execute(&command(
+            "turn-resumed",
+            5,
+            "turn.start",
+            json!({"text": "Continue in the same run after resume."}),
+        ))
+        .expect("turn.start after session.resumed must expire closed-turn pending calls");
+    assert_eq!(started.result["status"], "accepted");
+    assert!(started
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "turn.accepted"));
+
+    let mut resumed_events = Vec::new();
+    let mut second_turn_completed = false;
+    let deadline = event_deadline();
+    while !second_turn_completed && std::time::Instant::now() < deadline {
+        let batch = poll_and_ack(&mut resumed).unwrap();
+        second_turn_completed |= batch
+            .iter()
+            .any(|event| event.event_type == "turn.completed");
+        resumed_events.extend(batch);
+    }
+    assert!(second_turn_completed);
+    let expired = resumed_events
+        .iter()
+        .find(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_result_expired"
+        })
+        .map(|event| event.payload.clone())
+        .expect("expired closed-turn call diagnostic is emitted");
+    assert_eq!(
+        expired["calls"],
+        json!([{"callId": first_call_id, "operationId": "get_task_context"}])
+    );
+    assert_eq!(call_count(&directory, "turn/start"), 2);
+
+    let late = resumed
+        .execute(&command(
+            "late-expired-result",
+            6,
+            "semantic_tool.result",
+            json!({
+                "callId": first_call_id,
+                "operationId": "get_task_context",
+                "result": {"ok": true},
+                "isError": false,
+            }),
+        ))
+        .unwrap_err();
+    assert!(late
+        .to_string()
+        .contains("semantic tool result was rejected"));
+
+    resumed.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn same_run_resume_turn_start_expires_pending_call_after_offline_turn_loss() {
+    let directory = temporary_directory("same-run-offline-loss-pending-turn");
+    let config = provider_config(
+        &directory,
+        &[
+            "--require-dynamic-tool",
+            "--emit-tool-call",
+            "--durable-turn-ids",
+            "--durable-tool-ids",
+        ],
+    );
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    start_turn_with_pending_tool(&mut first, config);
+    let mut first_call_id = None;
+    let deadline = event_deadline();
+    while first_call_id.is_none() && std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut first).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                first_call_id = event.payload["semantic_tool"]["callId"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+        }
+    }
+    let first_call_id = first_call_id.expect("first turn emitted semantic_tool.input");
+    drop(first);
+
+    fs::write(
+        directory.join("fake-state.json"),
+        serde_json::to_vec_pretty(&json!({
+            "threadId": "codex-thread-1",
+            "activeTurnId": null,
+            "nextTurn": 1,
+        }))
+        .unwrap(),
+    )
+    .expect("record that the provider turn ended while offline");
+
+    let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let opened = resumed
+        .execute(&command("open-resumed", 4, "session.open", json!({})))
+        .expect("session.open recovers the ended turn");
+    assert!(opened
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "session.resumed"));
+    let mut observed = Vec::new();
+    for _ in 0..32 {
+        let events = poll_and_ack(&mut resumed).unwrap();
+        if events.is_empty() {
+            break;
+        }
+        observed.extend(events.into_iter().map(|event| event.event_type));
+    }
+    assert!(observed.iter().any(|event| event == "session.reconciled"));
+    assert!(observed.iter().any(|event| event == "turn.failed"));
+    assert!(!observed.iter().any(|event| event == "run.terminal"));
+
+    let started = resumed
+        .execute(&command(
+            "turn-after-loss",
+            5,
+            "turn.start",
+            json!({"text": "Continue after offline turn loss."}),
+        ))
+        .expect("turn.start after offline turn loss must expire closed-turn pending calls");
+    assert_eq!(started.result["status"], "accepted");
+
+    let mut post_start_events = Vec::new();
+    let mut second_call_id = None;
+    let deadline = event_deadline();
+    while second_call_id.is_none() && std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut resumed).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                second_call_id = event.payload["semantic_tool"]["callId"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            post_start_events.push(event);
+        }
+    }
+    let expired = post_start_events
+        .iter()
+        .find(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_result_expired"
+        })
+        .map(|event| event.payload.clone())
+        .expect("expired closed-turn call diagnostic is emitted");
+    assert_eq!(
+        expired["calls"],
+        json!([{"callId": first_call_id, "operationId": "get_task_context"}])
+    );
+
+    let second_call_id = second_call_id.expect("second turn emitted semantic_tool.input");
+    assert_ne!(second_call_id, first_call_id);
+    resumed
+        .execute(&command(
+            "second-result",
+            6,
+            "semantic_tool.result",
+            json!({
+                "callId": second_call_id,
+                "operationId": "get_task_context",
+                "result": {"ok": true, "task": {"id": "task-1"}},
+                "isError": false,
+            }),
+        ))
+        .unwrap();
+    drain_completed_turn(&mut resumed, "recovered continuation turn");
+    assert_eq!(call_count(&directory, "turn/start"), 2);
+    resumed.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
