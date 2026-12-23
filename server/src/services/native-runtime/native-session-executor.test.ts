@@ -36537,6 +36537,17 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           }).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
 
           const [lease1Latest] = await fixture.pgDb.select().from(environmentLeases).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+          const pluginId = String(lease1Latest!.metadata!.pluginId);
+          await fixture.pgDb.update(fixture.dbModule.plugins).set({
+            manifestJson: {
+              capabilities: ["environment.drivers.register", "agents.lifecycle.manage"],
+              resourceLifecycle: ["agent_runtime"],
+              environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+            } as never,
+          }).where(fixture.eq(fixture.dbModule.plugins.id, pluginId));
+          await fixture.pgDb.update(fixture.dbModule.agents).set({
+            lifecycleRequiredPluginIds: [pluginId],
+          }).where(fixture.eq(fixture.dbModule.agents.id, fixture.agentId));
           const lease2 = await envSvc.acquireLease({
             companyId: fixture.companyId,
             environmentId: fixture.environmentId,
@@ -36731,6 +36742,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         let clockOffsetMs = 0;
         const realDateNow = Date.now;
         const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realDateNow() + clockOffsetMs);
+        onTestFinished(() => nowSpy.mockRestore());
         const runnerInstanceId = randomUUID();
         const fixture = await seedReusablePluginLeaseFixture({
           prefix: `settled-warm-retire-unsafe-${mode}`,

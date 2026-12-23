@@ -11605,7 +11605,6 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
   if (!retainedTaskId) {
     return unprovenResult();
   }
-  let description: PluginTaskDescription | undefined;
   try {
     const retired = await retireResumedPluginRunnerTask(runnerTask, {
       expectedTaskId: retainedTaskId,
@@ -11617,10 +11616,16 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
     if (!retired) {
       return unprovenResult(new Error("Plugin Runner retirement cancelled"));
     }
-    // Rotate any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
-    // during `runner.resume.claim_released`) so `describe`'s replacement creation still
-    // receives an active startup context without failing `native_execution_context_target_changed`.
-    const replacementContext = await input.rotateStartupContext();
+  } catch (retirementError) {
+    return unprovenResult(retirementError);
+  }
+  // Rotate any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
+  // during `runner.resume.claim_released`) so `describe`'s replacement creation still
+  // receives an active startup context without failing `native_execution_context_target_changed`.
+  // Rotation runs outside the retirement catch so cancellation/expiry/authority errors propagate directly.
+  const replacementContext = await input.rotateStartupContext();
+  let description: PluginTaskDescription | undefined;
+  try {
     const inspect = () =>
       runnerTask(
         { kind: "describe" },
@@ -11633,8 +11638,8 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
       return unprovenResult();
     }
     description = parsed;
-  } catch (retirementError) {
-    return unprovenResult(retirementError);
+  } catch (describeError) {
+    return unprovenResult(describeError);
   }
   // Once `describe` has rotated the lease to the replacement task, post-retirement
   // filesystem, relaunch, or backend-creation errors must surface directly rather than
@@ -14888,6 +14893,7 @@ async function executePaperclipNativeSessionAttempt(
     }
     const remainingMs = Math.max(1, previous.deadlineAtMs - Date.now());
     const replacement = new NativeExecutionContext(input.execution, remainingMs);
+    replacement.pluginSupported = previous.pluginSupported;
     if (claimedStartupContext && !claimedStartupContextCleared) {
       const previousId = claimedStartupContext.id;
       try {
