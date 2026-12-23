@@ -44,6 +44,11 @@ export {
 } from "./execution_workspace_restore_points.js";
 export { executionWorkspaceRuntimeLeases } from "./execution_workspace_runtime_leases.js";
 export { environments } from "./environments.js";
+export {
+  environmentAccessMembers,
+  type EnvironmentAccessMemberRow,
+  type NewEnvironmentAccessMemberRow,
+} from "./environment_access_members.js";
 export { sandboxCreationOperations } from "./sandbox_creation_operations.js";
 export { environmentLeases } from "./environment_leases.js";
 export { environmentCustomImageTemplates } from "./environment_custom_image_templates.js";

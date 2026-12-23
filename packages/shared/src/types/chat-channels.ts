@@ -272,6 +272,7 @@ export interface ChatEndpoint {
   assignedAgentId: string;
   assignedAgentName?: string | null;
   sponsorUserId?: string | null;
+  ownerTeamId?: string | null;
   providerAccountId?: string | null;
   providerAccountLabel?: string | null;
   botExternalId?: string | null;
