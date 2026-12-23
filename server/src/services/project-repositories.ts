@@ -1,6 +1,6 @@
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
-import { ghFetch } from "./github-fetch.js";
+import { ghFetch, readGitHubResponseJson } from "./github-fetch.js";
 import type { ProjectRepository, ProjectWorkspace } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { isConnectionGrantAudienceAllowed } from "./tool-gateway.js";
@@ -161,11 +161,14 @@ export async function projectRepositoryIsPrivate(
 }
 
 async function fetchPublicProjectRepository(fullName: string, key: string): Promise<boolean> {
-  const response = await ghFetch(`https://api.github.com/repos/${fullName}`, {
+  const url = `https://api.github.com/repos/${fullName}`;
+  const response = await ghFetch(url, {
     headers: { Accept: "application/vnd.github+json" }, redirect: "error", signal: AbortSignal.timeout(10_000),
   });
   if (response.ok) {
-    const result = await response.json() as { full_name?: string; private?: boolean };
+    // The request timeout stays armed while the body streams; the shared reader
+    // turns a stall into the usual 422 instead of a raw AbortError.
+    const result = await readGitHubResponseJson<{ full_name?: string; private?: boolean }>(response, url);
     if (result.full_name?.toLowerCase() === key && result.private === false) {
       setPublicRepoDiscoveryCacheEntry(key, "public");
       return false;

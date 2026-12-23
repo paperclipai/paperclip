@@ -6,7 +6,8 @@ const mocks = vi.hoisted(() => ({
   ghFetch: vi.fn(),
 }));
 
-vi.mock("../services/github-fetch.js", () => ({
+vi.mock("../services/github-fetch.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/github-fetch.js")>()),
   ghFetch: (...args: unknown[]) => mocks.ghFetch(...args),
 }));
 
