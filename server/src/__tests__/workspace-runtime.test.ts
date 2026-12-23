@@ -1126,8 +1126,6 @@ describeEmbeddedPostgres("repository-scoped task worktree preparation", () => {
       recordOperation: async operation => {
         if (!injected && operation.command?.includes("worktree add")) {
           injected = true;
-          // A non-empty directory at the target path makes the checkout step fail
-          // after this attempt has already created the branch.
           await fs.mkdir(worktree, { recursive: true });
           await fs.writeFile(path.join(worktree, "occupied.txt"), "test-owned\n");
         }

@@ -3511,12 +3511,6 @@ async function createTrackedGitWorktree(input: {
   recorder?: WorkspaceOperationRecorder | null;
 }) {
   const { repoRoot, worktreePath, branchName, baseRef, baseRefSha, recorder } = input;
-  // The branch is created in its own step, so that this attempt knows exactly
-  // what it created. If `git branch` fails, the branch may belong to another
-  // process and nothing is rolled back. After it succeeds, the branch is this
-  // attempt's own, and a later failure (checkout, a post-checkout hook, the
-  // upstream setup) removes that branch and any worktree registered at this
-  // attempt's path.
   await recordGitOperation(recorder, {
     phase: "worktree_prepare",
     args: ["branch", "--no-track", branchName, baseRef],
@@ -3554,8 +3548,6 @@ async function rollBackCreatedGitWorktree(input: {
   if (registeredPath) {
     if (await resolvePathForWorktreeComparison(registeredPath)
       !== await resolvePathForWorktreeComparison(worktreePath)) {
-      // Another worktree now uses the branch, so it is no longer only this
-      // attempt's branch. Keep both.
       return;
     }
     await recordGitOperation(recorder, {
