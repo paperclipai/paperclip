@@ -22,7 +22,7 @@ export function PiLocalConfigFields({
 }: AdapterConfigFieldsProps) {
   const { fallbackModel, fallbackThinking } = piLocalFallbackConfigFields;
   const readFallback = (key: keyof typeof piLocalFallbackConfigFields) => String(
-    isCreate ? values?.adapterSchemaValues?.[key] ?? "" : eff("adapterConfig", key, config[key] ?? ""),
+    isCreate ? values?.adapterSchemaValues?.[key] ?? "" : eff("adapterConfig", key, config[key] ?? "") ?? "",
   );
   const writeFallback = (key: keyof typeof piLocalFallbackConfigFields, input: string) => {
     const value = input.trim() || undefined;

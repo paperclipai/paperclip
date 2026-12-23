@@ -831,8 +831,35 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         throw new Error(`Pi fallback failed: ${error instanceof Error ? error.message : String(error)}; primary failed: ${failure.message}`, { cause: error });
       });
       if (!retry) return toResult(primaryAttempt, recoveredSession);
-      const result = toResult(retry, false, "terminal");
-      result.resultJson = { ...result.resultJson, fallbackUsed };
+      const primaryUsage = primaryAttempt.parsed.usage;
+      const fallbackUsage = retry.parsed.usage;
+      const modelUsageEntry = ({ cachedInputTokens, ...usage }: typeof primaryUsage) => ({
+        ...usage,
+        cacheReadInputTokens: cachedInputTokens,
+      });
+      const result: AdapterExecutionResult = {
+        ...toResult(retry, false, "terminal"),
+        provider: retry.selection.provider,
+        biller: resolvePiBiller(runtimeEnv, retry.selection.provider),
+        model: retry.selection.model,
+        billingType: "unknown",
+        usageBasis: "per_run",
+        usage: {
+          inputTokens: primaryUsage.inputTokens + fallbackUsage.inputTokens,
+          outputTokens: primaryUsage.outputTokens + fallbackUsage.outputTokens,
+          cachedInputTokens: primaryUsage.cachedInputTokens + fallbackUsage.cachedInputTokens,
+        },
+        costUsd: primaryUsage.costUsd + fallbackUsage.costUsd,
+      };
+      // The ledger takes run totals; keep the per-model breakdown in result metadata.
+      result.resultJson = {
+        ...result.resultJson,
+        fallbackUsed,
+        modelUsage: {
+          [primaryAttempt.selection.model]: modelUsageEntry(primaryUsage),
+          [retry.selection.model]: modelUsageEntry(fallbackUsage),
+        },
+      };
       if (result.timedOut || result.signal || result.exitCode !== 0) {
         const detail = result.errorMessage || (result.signal ? `Pi stopped with signal ${result.signal}` : `Pi exited with code ${result.exitCode ?? -1}`);
         result.errorMessage = `Pi fallback failed: ${detail}; primary failed: ${failure.message}`;

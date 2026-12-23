@@ -283,13 +283,19 @@ describe("pi-local terminal provider fallback", () => {
     expect(warning?.[1]).not.toContain(vi.mocked(ensurePiSessionFile).mock.calls.at(-1)![1]);
   });
 
-  it("preserves the base primary argv when fallbackModel is unset", async () => {
+  it("preserves the base primary argv and accounting when fallbackModel is unset", async () => {
     const { ctx } = fixture({ fallbackModel: undefined, extraArgs: ["--no-extensions"] });
-    runChildProcess.mockResolvedValueOnce(processResult(success));
+    const stdout = assistantEvents({ stopReason: "stop", usage: { input: 50, output: 5, cacheRead: 2, cost: { total: 0.02 } } });
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
 
     const result = await execute(ctx);
 
-    expect(result).toMatchObject({ exitCode: 0, errorMessage: null });
+    expect(result).toMatchObject({
+      exitCode: 0, errorMessage: null, provider: "primary", model: primaryModel,
+      usage: { inputTokens: 50, outputTokens: 5, cachedInputTokens: 2 }, costUsd: 0.02,
+    });
+    expect(result.usageBasis).toBeUndefined();
+    expect(result.resultJson).toEqual({ stdout, stderr: "" });
     expect(runChildProcess).toHaveBeenCalledTimes(1);
     expect(runChildProcess.mock.calls[0][2]).toEqual([
       "--mode", "json", "-p",
@@ -303,6 +309,41 @@ describe("pi-local terminal provider fallback", () => {
       "--no-extensions",
       "Do the task.",
     ]);
+  });
+
+  it.each(["success", "error", "timeout"] as const)("keeps both models' accounting when the fallback ends in %s", async (outcome) => {
+    const { ctx } = fixture({ timeoutSec: 60 });
+    const retryUsage = { input: 50, output: 5, cacheRead: 2, cost: { total: 0.02 } };
+    const retryStdout = outcome === "error"
+      ? failed("HTTP 429", { usage: retryUsage })
+      : assistantEvents({ stopReason: "stop", usage: retryUsage });
+    runChildProcess.mockResolvedValueOnce(processResult(failed("HTTP 503", {
+      usage: { input: 1000, output: 10, cacheRead: 20, cost: { total: 0.4 } },
+    }), "primary stderr"));
+    const retry = processResult(retryStdout, "fallback stderr");
+    runChildProcess.mockResolvedValueOnce(outcome === "timeout" ? { ...retry, exitCode: 124, timedOut: true } : retry);
+
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({
+      exitCode: outcome === "timeout" ? 124 : outcome === "error" ? 1 : 0,
+      signal: null,
+      timedOut: outcome === "timeout",
+      errorMessage: outcome === "timeout" ? "Pi fallback failed: Timed out after 60s; primary failed: HTTP 503"
+        : outcome === "error" ? "Pi fallback failed: HTTP 429; primary failed: HTTP 503" : null,
+    });
+    expect(result.usage).toEqual({ inputTokens: 1050, outputTokens: 15, cachedInputTokens: 22 });
+    expect(result.costUsd).toBeCloseTo(0.42);
+    expect(result).toMatchObject({ provider: "backup", model: fallbackModel, usageBasis: "per_run" });
+    expect(result.resultJson).toEqual({
+      ...(outcome === "timeout" ? {} : { stdout: retryStdout, stderr: "fallback stderr" }),
+      fallbackUsed: { from: primaryModel, to: fallbackModel, reason: "provider_unavailable" },
+      modelUsage: {
+        [primaryModel]: { inputTokens: 1000, outputTokens: 10, cacheReadInputTokens: 20, costUsd: 0.4 },
+        [fallbackModel]: { inputTokens: 50, outputTokens: 5, cacheReadInputTokens: 2, costUsd: 0.02 },
+      },
+    });
   });
 
   it("reports both failure reasons and never retries the fallback itself", async () => {
