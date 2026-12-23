@@ -323,6 +323,22 @@ describe("agent routes adapter validation", () => {
     expect(mockLogActivity).not.toHaveBeenCalled();
   });
 
+  it("rejects malformed Pi tools on hire without creating an agent or an approval", async () => {
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl)
+        .post("/api/companies/company-1/agent-hires")
+        .send({ name: "Pi", adapterType: "pi_local", adapterConfig: { tools: { read: true } } }),
+    );
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body).toEqual({
+      error: 'Invalid pi_local adapterConfig: Invalid `adapterConfig.tools`: expected a comma-separated string or an array of strings.',
+    });
+    expect(mockAgentService.create).not.toHaveBeenCalled();
+    expect(mockApprovalService.create).not.toHaveBeenCalled();
+  });
+
   describe.each(["create", "update"] as const)("Pi agent %s", (action) => {
     it.each([
       { form: "an object", tools: { read: true } },
