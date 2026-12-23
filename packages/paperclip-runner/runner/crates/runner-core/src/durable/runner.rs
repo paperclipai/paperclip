@@ -529,10 +529,32 @@ impl HostedRunnerControl {
 }
 
 pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
+    config: DurableRunnerConfig,
+    bootstrap_ticket: BootstrapTicket,
+    executor: E,
+    host_control: Option<HostControl>,
+) -> Result<(), DurableRunnerError> {
+    let mut opened = None;
+    let outcome = run_durable_runner_session(
+        config,
+        bootstrap_ticket,
+        executor,
+        host_control,
+        &mut opened,
+    );
+    if let (Err(error), Some(store)) = (&outcome, opened) {
+        store.record_exit_reason(error);
+    }
+    outcome
+}
+
+/// `opened` receives the state store once this Runner owns the state in it.
+fn run_durable_runner_session<E: CommandExecutor>(
     mut config: DurableRunnerConfig,
     bootstrap_ticket: BootstrapTicket,
     mut executor: E,
     #[allow(unused_variables)] host_control: Option<HostControl>,
+    opened: &mut Option<DurableStateStore>,
 ) -> Result<(), DurableRunnerError> {
     #[cfg(unix)]
     let mut host_control = host_control.map(HostedRunnerControl::new);
@@ -560,6 +582,7 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
         executor.observe_fresh_durable_state()?;
     }
     let (mut state, recovered) = store.load_or_create(&config)?;
+    *opened = Some(store.clone());
     #[cfg(unix)]
     if let Some(control) = host_control
         .as_mut()

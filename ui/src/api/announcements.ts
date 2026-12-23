@@ -1,8 +1,8 @@
 import { announcementSchema, type Announcement } from "@paperclipai/shared";
-import { ApiError } from "./client";
+import { ApiError, apiFetch } from "./client";
 
 async function request(path: string, init: RequestInit) {
-  const response = await fetch(`/api/announcements/${path}`, {
+  const response = await apiFetch(`/api/announcements/${path}`, {
     credentials: "same-origin", cache: "no-store", ...init,
   });
   if (!response.ok) throw new ApiError("Announcement request failed", response.status, null);
@@ -11,8 +11,9 @@ async function request(path: string, init: RequestInit) {
 
 export const announcementsApi = {
   // Deliberately not coalesced by URL across account changes.
-  async current(signal: AbortSignal): Promise<Announcement | null> {
-    const response = await request("current", { signal });
+  async current(signal: AbortSignal, companyId?: string): Promise<Announcement | null> {
+    const path = companyId ? `current?${new URLSearchParams({ companyId })}` : "current";
+    const response = await request(path, { signal });
     const payload = await response.json();
     return payload === null ? null : announcementSchema.parse(payload);
   },

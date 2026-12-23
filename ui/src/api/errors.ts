@@ -175,6 +175,11 @@ export function errorCodes(err: unknown): string[] {
   return [...new Set(codes.filter((code): code is string => code !== null))];
 }
 
+/** Read a string field from `error.body.details`, if present. */
+export function errorDetail(err: unknown, key: string): string | null {
+  return stringField(record(record(record(err)?.body)?.details)?.[key]);
+}
+
 function structuredApplicationCodes(err: unknown): string[] {
   const body = record(record(err)?.body);
   if (!body) return [];
@@ -203,17 +208,14 @@ function isRetryableUpstreamBadGateway(err: unknown): boolean {
   });
 }
 
-/**
- * A remote MCP app answered Paperclip with its own outage or rate-limit status
- * (5xx, 408, 425 or 429), which Paperclip relays as a structured 502. The
- * server already treats this as an expected connection failure, not a
- * Paperclip fault; the UI still shows the message.
- */
-export function isRemoteMcpAppUnavailableError(err: unknown): boolean {
+const REMOTE_MCP_APP_CONNECTION_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 405]);
+
+export function isExpectedRemoteMcpAppError(err: unknown): boolean {
   if (!isStructuredUpstreamBadGateway(err)) return false;
   if (!structuredApplicationCodes(err).includes("mcp_remote_http_error")) return false;
   const status = record(record(record(err)?.body)?.details)?.status;
-  return typeof status === "number" && isTransientUpstreamHttpStatus(status);
+  return typeof status === "number"
+    && (isTransientUpstreamHttpStatus(status) || REMOTE_MCP_APP_CONNECTION_STATUSES.has(status));
 }
 
 /**

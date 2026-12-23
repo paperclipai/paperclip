@@ -60,6 +60,13 @@ layer does not get that configuration, so it cannot derive the harness from
 `paperclip_runner`. The emitter sends the resolved value raw. It does not fall
 back to `other`.
 
+For a Paperclip runner agent backed by a hired Microsoft Foundry Hosted Agent
+(`provider: "azure_foundry"`), `agentHarnessType()` resolves the closed literal
+`azure_foundry` on `agent.task_run` and `agent.task_completed`. Foundry project
+endpoints, agent names, conversation identifiers, connection identifiers,
+credentials, and prompt or response content are never emitted in telemetry
+dimensions.
+
 If a dimension is privacy-protected before emission, emit only the protected
 value and its matching public marker as defined by the typed helper or generated
 contract. Do not emit private source material in telemetry dimensions.
@@ -440,12 +447,32 @@ no token material or PII, assign it to `operational_enum_count` in
 `EVENT_RETENTION_CLASS`. If no existing class fits, define a new class in
 `RETENTION_DAYS` and document it here.
 
-## GitHub-synced skills
+## Skills Surface Events
 
-The legacy import endpoint retains `skill.imported` with its existing `source_type`.
-For source-managed GitHub skills, `skill_ref` is omitted, including public sources:
-the saved repository may be private and its key contains user-authored names.
-Source discovery, selection, and refresh add no first-party telemetry events.
-Repository URLs, paths, commits, connection IDs, names, and file contents stay out
-of these telemetry dimensions. Review this suppression in privacy review alongside
-changes to the legacy import caller; the event schema and envelope are unchanged.
+`skill.catalog_viewed`, `skill.catalog_installed`, `skill.created`, `skill.updated`,
+`skill.forked`, `skill.deleted`, `skill.searched`, `skill.agent_synced`,
+`skill.studio_action`, `skill.source_action`, and `skill.used` measure usage of
+the Paperclip Skills Store, company skills library, Skills Studio, skill sources,
+and agent runtime skill access. The server emits all of them through
+`server/src/services/skill-telemetry.ts`.
+
+Privacy rules for skills telemetry:
+
+- `catalog_skill_slug` is emitted **only** for verified first-party Paperclip
+  skills: entries whose `sourceType` is `catalog` with a `catalogId` present in
+  `@paperclipai/skills-catalog`, or server-protected bundled runtime skills
+  (`metadata.sourceKind === "paperclip_bundled"` under `paperclipai/paperclip/`).
+  All user-authored, forked, local, GitHub, URL, skills.sh, and MCP skill names
+  omit `catalog_skill_slug` so customer skill names never leave the installation.
+- `skill.searched` records only booleans (`has_query`, `has_category_filter`),
+  the search surface, and the integer `result_count`. Search query strings never
+  leave the process.
+- `skill.studio_action` and `skill.source_action` record only enums and counts.
+  Test input prompts, templates, comment bodies, file paths, repository URLs,
+  branches, and commits never leave the process.
+- The legacy import endpoint retains `skill.imported` with its existing
+  `source_type`. For source-managed GitHub skills and project workspace scans,
+  `skill_ref` is omitted so private repository or local skill names never leave
+  the installation.
+- All 11 new skills events are assigned to `operational_enum_count` (90 days) in
+  `retention.ts`.

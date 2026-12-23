@@ -96,6 +96,7 @@ const completionClaimSchema = {
     },
     remainingWork: {
       type: "array",
+      description: "Include completionClaim.remainingWork in every report. Use [] when no work remains. Otherwise, list the remaining work and mark each item that blocks completion.",
       items: {
         type: "object",
         additionalProperties: false,
@@ -187,7 +188,7 @@ const waitContinuationProperties = {
   additionalProperties: false,
   required: ["kind", "summary", "idempotencyKey"],
   properties: {
-    kind: { type: "string", enum: ["response_wake", "monitor", "case_handoff"] },
+    kind: { type: "string", enum: ["response_wake", "monitor"] },
     summary: {
       type: "string",
       minLength: 1,
@@ -195,24 +196,12 @@ const waitContinuationProperties = {
         "Internal control-plane reason to wait for the next response. Keep routine waiting and continuation bookkeeping here, not in the top-level user-facing summary. This field is not the answer to the user's request.",
     },
     idempotencyKey: { type: "string", minLength: 1 },
-    handoffId: { type: "string", minLength: 1, description: "Exact server-issued handoff ID; required for case_handoff." },
   },
 } as const;
 
-const waitContinuationCondition = {
-  if: { properties: { kind: { const: "case_handoff" } }, required: ["kind"] },
-  then: { required: ["handoffId"] },
-} as const;
+const waitContinuationSchema = waitContinuationProperties;
 
-const waitContinuationSchema = {
-  ...waitContinuationProperties,
-  allOf: [waitContinuationCondition],
-} as const;
-
-const providerWaitContinuationSchema = {
-  ...waitContinuationProperties,
-  ...waitContinuationCondition,
-} as const;
+const providerWaitContinuationSchema = waitContinuationProperties;
 
 const commonResultProperties = {
   schema: { type: "string", const: "paperclip.run_result.v1" },

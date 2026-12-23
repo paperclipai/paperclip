@@ -1,7 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import nodeFs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, runnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 
@@ -43,6 +44,14 @@ it("rejects changed requirements or prepared configurations for the same identit
       provider: { ...prepared.provider, instructions: "Changed instructions" } }, requirements.identity))
       .toThrow("runner_prepared_launch_recovery_changed");
     expect(store.load(requirements.identity)).toEqual({ requirements, prepared });
+    const replacement = {
+      ...prepared,
+      configurationId: "replaced",
+      provider: { ...prepared.provider, cwd: "/guest/work-2" },
+    };
+    store.save(requirements, replacement, requirements.identity, { replaceExisting: true });
+    expect(store.load(requirements.identity)).toEqual({ requirements, prepared: replacement });
+    expect(JSON.parse(readFileSync(join(root, "launch-preparation.json"), "utf8")).entries).toHaveLength(1);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -77,4 +86,27 @@ it("keeps the active run when multiple new attachment attempts fail", () => {
     expect(store.load(active.requirements.identity)).toEqual(active);
     expect(JSON.parse(readFileSync(join(root, "launch-preparation.json"), "utf8")).entries).toHaveLength(2);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it("serializes concurrent saveAsync calls on the same directory without losing entries or calling fsyncSync", async () => {
+  const root = mkdtempSync(join(tmpdir(), "runner-preparation-concurrent-async-"));
+  const fsyncSpy = vi.spyOn(nodeFs, "fsyncSync");
+  syncBuiltinESMExports();
+  try {
+    const store = new RunnerLaunchPreparationStore(root);
+    const first = preparation("first");
+    const second = preparation("second");
+    await Promise.all([
+      store.saveAsync(first.requirements, first.prepared, first.requirements.identity),
+      store.saveAsync(second.requirements, second.prepared, first.requirements.identity),
+    ]);
+    expect(fsyncSpy).not.toHaveBeenCalled();
+    expect(store.load(first.requirements.identity)).toEqual(first);
+    expect(store.load(second.requirements.identity)).toEqual(second);
+    expect(JSON.parse(readFileSync(join(root, "launch-preparation.json"), "utf8")).entries).toHaveLength(2);
+  } finally {
+    fsyncSpy.mockRestore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

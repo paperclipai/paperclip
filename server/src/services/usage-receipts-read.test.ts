@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, runUsageReceipts, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
@@ -46,7 +46,7 @@ describe.skipIf(!support.supported)("usage receipt PostgreSQL reads", () => {
               if (args[0] === heartbeatRuns) {
                 const execute = query.execute.bind(query);
                 query.execute = async (...executeArgs: Parameters<typeof execute>) => {
-                  expect(query.toSQL().sql).toContain("for update");
+                  expect(query.toSQL().sql).toContain("for no key update");
                   const rows = await execute(...executeArgs); reads.push(rows); return rows;
                 };
               }
@@ -133,6 +133,38 @@ describe.skipIf(!support.supported)("usage receipt PostgreSQL reads", () => {
     expect(seen).toEqual([1, 1]);
     const [current] = await db.select({ seq: heartbeatRuns.nextEventSeq }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     expect(current.seq).toBe(2);
+  });
+
+  it("does not wait behind a foreign key check that holds the run row in an open transaction", async () => {
+    const f = await fixture();
+    const holder = createDb(database.connectionString);
+    let release!: () => void;
+    const released = new Promise<void>(done => { release = done; });
+    let locked!: () => void;
+    const lockHeld = new Promise<void>(done => { locked = done; });
+    const holding = holder.transaction(async tx => {
+      await tx.execute(sql`select id from heartbeat_runs where id = ${f.runId} for key share`);
+      locked();
+      await released;
+    });
+    await lockHeld;
+    try {
+      const outcome: { settled: boolean; error?: unknown } = { settled: false };
+      const persisting = persistUsageReceipt(db, f.receipt(1)).then(
+        () => { outcome.settled = true; },
+        (error: unknown) => { outcome.settled = true; outcome.error = error; },
+      );
+      await vi.waitFor(() => expect(outcome.settled).toBe(true), { timeout: 3_000 });
+      expect(outcome.error).toBeUndefined();
+      await persisting;
+      const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(stored.usageJson).toMatchObject({ preserved: "receipt metadata", accountingReceiptSequence: 1 });
+      expect(await db.select().from(runUsageReceipts).where(eq(runUsageReceipts.runId, f.runId))).toHaveLength(1);
+    } finally {
+      release();
+      await holding;
+      await holder.$client.end({ timeout: 0 });
+    }
   });
 
   it("serializes competing checkpoints and retains replay conflicts and company isolation", async () => {

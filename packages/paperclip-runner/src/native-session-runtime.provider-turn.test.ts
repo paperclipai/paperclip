@@ -623,9 +623,13 @@ describe("the controller consumer with provider-started turn sequences", () => {
   });
 
   it("resumes the wait again after a second restart during a resumed wait", async () => {
-    const startedAtMs = Date.now() - 599_000;
+    const startedAtMs = Date.now() - 590_000;
     const first = await run({
       stream: [], restart: { recovery: afterTerminalRecovery() }, turnTimeoutMs: 10_000, providerTurnWait: { startedAtMs },
+      after: async (control) => {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        control.push("end");
+      },
     });
     expect(first.startTurn).not.toHaveBeenCalled();
     expect(first.checkpoints.length).toBeGreaterThan(0);
@@ -691,5 +695,92 @@ describe("the controller consumer with provider-started turn sequences", () => {
     });
     expect(outcome.outcome).toContain("native event stream closed before a turn terminal fact");
     expect(outcome.elapsedMs).toBeLessThan(5_000);
+  });
+
+  it("clears awaitingProviderTurn when the wait ends so same-run disposition recovery submits a disposition turn and finalizes", async () => {
+    const first = await run({
+      stream: turnOne(true),
+      providerTurnWait: { capMs: 100 },
+    });
+    expect(first.outcome).toContain("native_finalization_missing");
+    expect(first.interrupt).toHaveBeenCalledOnce();
+    expect(first.appended.some(value => value.payload.status === "provider_turn_wait_ended")).toBe(true);
+    const finalCheckpoint = first.checkpoints.at(-1)!;
+    expect(finalCheckpoint.awaitingProviderTurn).toBeUndefined();
+
+    const fresh = [
+      event("turn-fresh", "turn.started", { status: "inProgress" }),
+      event("turn-fresh", "run.result.proposed", result as unknown as Record<string, unknown>),
+      event("turn-fresh", "turn.completed", { status: "completed", error: null }),
+    ];
+    const recovery = {
+      checkpoint: { ...finalCheckpoint, terminalTurns: [completedTerminal("turn-1")], semanticResult: null },
+      snapshot: { ...finalCheckpoint, terminalTurns: [completedTerminal("turn-1")], semanticResult: null },
+      replay: first.appended,
+    };
+    const second = await run({
+      stream: [],
+      restart: { recovery },
+      turnTimeoutMs: 10_000,
+      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      after: async (control) => {
+        await waitFor(() => control.startTurn.mock.calls.length === 1);
+        control.push(...fresh);
+      },
+    });
+    expect(second.startTurn).toHaveBeenCalledOnce();
+    expect(dispositionRequests(second.startTurn)).toBe(1);
+    expect(second.interrupt).not.toHaveBeenCalled();
+    expect(second.outcome).toBe("finalized");
+    expect(second.returned).toMatchObject({ result, turnId: "turn-fresh" });
+  });
+
+  it("submits the disposition-only recovery turn when an older checkpoint kept awaitingProviderTurn after provider_turn_wait_ended was replayed", async () => {
+    const endedReplay = [
+      ...turnOne(true),
+      event("turn-1", "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" }),
+    ];
+    const recovery = afterTerminalRecovery({ replay: endedReplay });
+    const fresh = [
+      event("turn-fresh", "turn.started", { status: "inProgress" }),
+      event("turn-fresh", "run.result.proposed", result as unknown as Record<string, unknown>),
+      event("turn-fresh", "turn.completed", { status: "completed", error: null }),
+    ];
+    const outcome = await run({
+      stream: [],
+      restart: { recovery },
+      turnTimeoutMs: 10_000,
+      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      after: async (control) => {
+        await waitFor(() => control.startTurn.mock.calls.length === 1);
+        control.push(...fresh);
+      },
+    });
+    expect(outcome.startTurn).toHaveBeenCalledOnce();
+    expect(dispositionRequests(outcome.startTurn)).toBe(1);
+    expect(outcome.interrupt).not.toHaveBeenCalled();
+    expect(outcome.outcome).toBe("finalized");
+    expect(outcome.returned).toMatchObject({ result, turnId: "turn-fresh" });
+  });
+
+  it("does not submit a second disposition-only recovery turn when the first disposition turn also ended with provider_turn_wait_ended", async () => {
+    const awaitedTurn = [
+      event("turn-disposition", "turn.started", { status: "inProgress" }),
+      event("turn-disposition", "item.completed", usage),
+      event("turn-disposition", "turn.completed", { status: "completed", error: null, awaitingProviderTurn: true }),
+      event("turn-disposition", "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" }),
+    ];
+    const terminalTurns = [completedTerminal("turn-1"), completedTerminal("turn-disposition")];
+    const waiting = { terminalTurns, semanticResult: null, awaitingProviderTurn: true, dispositionOnlyRecoveryConsumed: true, dispositionOnlyRecoveryTurnId: "turn-disposition" };
+    const recovery = { checkpoint: { ...restartCheckpoint, ...waiting }, snapshot: waiting, replay: [...turnOne(false), ...awaitedTurn] };
+    const outcome = await run({
+      stream: [],
+      restart: { recovery },
+      turnTimeoutMs: 10_000,
+      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+    });
+    expect(outcome.startTurn).not.toHaveBeenCalled();
+    expect(outcome.interrupt).not.toHaveBeenCalled();
+    expect(outcome.outcome).toContain("native_finalization_missing");
   });
 });

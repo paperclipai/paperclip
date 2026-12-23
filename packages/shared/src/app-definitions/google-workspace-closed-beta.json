@@ -1,0 +1,80 @@
+{
+  "experimentalFeatureKey": "enableGoogleWorkspaceSelfManagedConnector",
+  "preferNativeSetup": true,
+  "schemaVersion": 1,
+  "slug": "google-workspace-closed-beta",
+  "name": "Google Workspace Paperclip Closed Beta",
+  "description": "Connect Gmail, Drive, Docs, Sheets, Slides, and Calendar with your own Google OAuth client.",
+  "categories": [
+    "productivity",
+    "communication",
+    "content"
+  ],
+  "featured": true,
+  "branding": {
+    "logoUrl": "/brands/apps/google-people.svg"
+  },
+  "urlPatterns": [
+    "https://console.cloud.google.com/auth/clients/*"
+  ],
+  "setupPrerequisite": {
+    "title": "Google Developer Preview access required",
+    "description": "Google must register the Workspace email and the Cloud project that owns the OAuth client before Google Workspace MCP services can be used.",
+    "actionLabel": "Check preview enrollment",
+    "actionUrl": "https://developers.google.com/workspace/preview"
+  },
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "customer-workspace-oauth",
+      "label": "Use your own Google OAuth app",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "capabilityProfile": {
+        "key": "workspace",
+        "label": "Google Workspace",
+        "description": "Choose services and read or write access before signing in."
+      },
+      "grantKinds": [
+        "user",
+        "organization"
+      ],
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use one customer-owned Google OAuth client for your selected Google services.",
+      "defaults": {
+        "serverUrl": "https://workspacemcp.googleapis.com/mcp/v1",
+        "authorizationEndpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+        "tokenEndpoint": "https://oauth2.googleapis.com/token",
+        "metadataUrl": "https://accounts.google.com/.well-known/openid-configuration",
+        "scopesHint": [
+          "https://www.googleapis.com/auth/gmail.readonly",
+          "https://www.googleapis.com/auth/gmail.compose",
+          "https://www.googleapis.com/auth/drive.readonly",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/documents.readonly",
+          "https://www.googleapis.com/auth/documents",
+          "https://www.googleapis.com/auth/spreadsheets.readonly",
+          "https://www.googleapis.com/auth/spreadsheets",
+          "https://www.googleapis.com/auth/presentations.readonly",
+          "https://www.googleapis.com/auth/presentations",
+          "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+          "https://www.googleapis.com/auth/calendar.events.freebusy",
+          "https://www.googleapis.com/auth/calendar.events.readonly",
+          "https://www.googleapis.com/auth/calendar.events"
+        ],
+        "oauthAuthorizationParams": {
+          "access_type": "offline",
+          "prompt": "consent"
+        }
+      },
+      "guidanceMd": "Enable the Gmail, Drive, Docs, Sheets, Slides, and Calendar APIs in your Google Cloud project and register Paperclip's callback URI. Choose which permissions to grant on Google's consent screen; declined permissions disable only the corresponding actions.",
+      "consoleLinks": {
+        "register": "https://console.cloud.google.com/auth/clients",
+        "docs": "https://developers.google.com/workspace/guides/create-credentials#oauth-client-id"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}

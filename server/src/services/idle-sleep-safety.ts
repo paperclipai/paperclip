@@ -1,6 +1,11 @@
 import { instanceSettingsService } from "./instance-settings.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
 import { nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
+import {
+  prepareIdleMcpBrokerIdentitySnapshot,
+  type IdleMcpBrokerIdentitySnapshot,
+} from "./public-mcp/idle-wake-proof.js";
 import type { McpWakeAdmission } from "./public-mcp/wake-admission.js";
 import { pendingBudgetEvaluationWorkQuery } from "./budget-evaluation-work.js";
 import { createIdleDeadlineInspectionBudget, readIdleDeadlineOwners, deadlineOwnerWorkReplacement, readIdleDeadlineProof, deadlineWorkReplacement, type IdleDeadlineProof } from "./idle-deadline-proof.js";
@@ -148,12 +153,22 @@ const WORK_CHECKS = [
   workCheck("board_api_keys", incomingWakeWorkQuery("board_api_keys")!),
   // Coalescing consumes a request into another run. Retain it as work until
   // both the request and that exact company/agent's run have finished.
-  workCheck("agent_wakeup_requests", `SELECT 1 FROM agent_wakeup_requests w WHERE
-    w.status NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced')
-    OR (w.status = 'coalesced' AND (w.finished_at IS NULL OR NOT EXISTS (
+  // Split into disjoint UNION ALL branches so active, unknown-status,
+  // unfinished-coalesced, and finished-coalesced checks each hit a partial index.
+  workCheck("agent_wakeup_requests", `SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status IN ('queued', 'deferred_issue_execution', 'claimed')
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced', 'queued', 'deferred_issue_execution', 'claimed')
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status = 'coalesced' AND w.finished_at IS NULL
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status = 'coalesced' AND w.finished_at IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM heartbeat_runs r WHERE r.id = w.run_id
         AND r.company_id = w.company_id AND r.agent_id = w.agent_id
-        AND ${finishedRun("r")})))`),
+        AND ${finishedRun("r")})`),
   workCheck("issues", ordinaryIssues),
   // A completed issue can still need its first watchdog review, including a
   // retry after immediate evaluation failed before creating a review/run.
@@ -190,8 +205,11 @@ const WORK_CHECKS = [
         AND COALESCE(w.metadata->'config'->>'teardownCommand', '') = ''
         AND COALESCE(w.metadata->'config'->>'cleanupCommand', '') = ''))
     ) IS NOT TRUE`),
-  workCheck("environment_leases", `SELECT 1 FROM environment_leases l WHERE status NOT IN ('released', 'expired')
-    AND (${finishedFailedLease("l")}) IS NOT TRUE`),
+  workCheck("environment_leases", `SELECT 1 FROM environment_leases l
+    WHERE l.status NOT IN ('released', 'expired', 'failed')
+    UNION ALL
+    SELECT 1 FROM environment_leases l
+    WHERE l.status = 'failed' AND (${finishedFailedLease("l")}) IS NOT TRUE`),
   workCheck("environment_custom_image_setup_sessions", `SELECT 1 FROM environment_custom_image_setup_sessions s WHERE
     (s.status IN ('promoted', 'cancelled', 'timed_out', 'failed') AND s.finished_at IS NOT NULL
       AND s.connection_secret_ref IS NULL AND (${verifiedResourceCleanup('s', 'image_setup')})) IS NOT TRUE`),
@@ -211,8 +229,18 @@ const WORK_CHECKS = [
   // An explicit board escalation has no automatic retry. Retain the visible
   // action and all execution/cleanup checks while the board decides what to do.
   workCheck("issue_recovery_actions", `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled')
-    AND (${passiveBoardRecovery('a')}) IS NOT TRUE`),
+    AND (${passiveBoardRecovery('a')}) IS NOT TRUE ORDER BY a.id LIMIT 1`),
   workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
+  workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
+    JOIN companies c ON c.id = rr.company_id
+    WHERE c.status = 'active' AND rr.next_eval_at IS NOT NULL
+    UNION ALL
+    SELECT 1 FROM routine_event_triggers t
+    JOIN companies c ON c.id = t.company_id
+    JOIN routines r ON r.id = t.routine_id
+    WHERE c.status = 'active' AND t.enabled = true AND r.status = 'active'
+      AND (t.next_flush_at IS NOT NULL OR EXISTS (
+        SELECT 1 FROM routine_trigger_event_buffer b WHERE b.trigger_id = t.id))`),
   workCheck("external_objects", `SELECT 1 FROM external_objects WHERE NOT is_terminal OR next_refresh_at IS NOT NULL`),
   // Login history keeps its provider reference after teardown. A terminal
   // label alone is insufficient: require a finished, unclaimed session and
@@ -374,6 +402,23 @@ export async function readIdleSleepSafety(
       if (prepared !== "none") return report(prepared);
       localBefore = idleWorkSnapshot();
     }
+    let mcpBrokerIdentitySnapshot: IdleMcpBrokerIdentitySnapshot | undefined;
+    if (options.incomingWake?.incomingWake?.routes.includes("mcp-oauth-http-v1") && owned() && localBefore.active === 0) {
+      failureReason = "durable.snapshot";
+      mcpBrokerIdentitySnapshot = await prepareIdleMcpBrokerIdentitySnapshot(db, {
+        now: () => new Date(now()),
+        timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
+      });
+      if (mcpBrokerIdentitySnapshot) {
+        if (!sameQuietHold(before, getDrainStatus(), now())) {
+          diagnostic?.record("inspection.hold", "unknown");
+          diagnostic?.record("durable.snapshot", "not_checked");
+          return report("unknown");
+        }
+        localBefore = idleWorkSnapshot();
+      }
+      failureReason = "local.inspection";
+    }
     const localFirst = await inspectLocalWork(diagnostic?.record);
     diagnostic?.record("local.inspection", localFirst);
     if (localFirst !== "none" && !diagnostic) return report(localFirst);
@@ -413,7 +458,13 @@ export async function readIdleSleepSafety(
       const mcpTasksEnabled = (await instanceSettingsService(db).getExperimentalReadOnly(tx)).enableMcpTasks;
       if (options.incomingWake?.incomingWake) {
         if (!ownerId || ownerId !== before.ownerId) return undefined;
-        incomingProof = await readIdleIncomingWakeProof(tx, { capabilities: options.incomingWake, ownerId, receiverOwner: db, inspectionNow: now() });
+        incomingProof = await readIdleIncomingWakeProof(tx, {
+          capabilities: options.incomingWake,
+          ownerId,
+          receiverOwner: db,
+          inspectionNow: now(),
+          mcpBrokerIdentitySnapshot,
+        });
       }
       if (deadlines) {
         if (!owned() || !scheduledRoutines || !scheduledIssueMonitors) return undefined;
@@ -460,6 +511,15 @@ export async function readIdleSleepSafety(
         WHERE ${companyHoldMismatch()}`));
       checks.push(workCheck("heartbeat_runs.budget_cancellation", pendingBudgetRunCancellationExistsQuery()));
       checks.push(workCheck("native_response_presentation", nativeResponsePresentationPendingQuery()));
+      // A sibling controller process (such as a worker in a multi-process
+      // deployment) may hold stamped or in-flight work before its durable write
+      // commits. Its lease_expires_at is extended into the future only while it
+      // holds work; current-boot, idle/expired, stopped, and fenced rows do not block.
+      checks.push(workCheck("controller_instances.peer_active_lease", sql`SELECT 1 FROM controller_instances
+        WHERE boot_id <> ${currentControllerBootId()}
+          AND stopped_at IS NULL
+          AND fenced_at IS NULL
+          AND lease_expires_at > now()`));
       // Only the current worker's owned runtime drain can exempt a plugin.
       // Missing workers, old SDKs, and newly installed plugins still block.
       checks.push(workCheck("plugins", quietPlugins.length === 0

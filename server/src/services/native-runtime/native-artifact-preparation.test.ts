@@ -1,11 +1,12 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { createRemoteNativeArtifactPreparation } from "./native-session-executor.js";
+import { createRemoteNativeArtifactPreparation, prepareRemoteExternalRunnerArtifact } from "./native-session-executor.js";
 
 type Request = Parameters<CommandManagedRuntimeRunner["execute"]>[0];
 const roots: string[] = [];
@@ -20,6 +21,7 @@ const metadata = {
 
 async function fixture(input: {
   concurrent?: boolean;
+  imageBinInPath?: boolean;
   before?: (request: Request) => Promise<void>;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "native-artifact-preparation-"));
@@ -49,7 +51,7 @@ async function fixture(input: {
           const startedAt = new Date().toISOString();
           const child = execFile(request.command, request.args ?? [], {
             cwd: request.cwd ?? cwd,
-            env: { HOME: home, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+            env: { HOME: home, PATH: [input.imageBinInPath === false ? "" : bin, process.env.PATH ?? "/usr/bin:/bin"].filter(Boolean).join(":") },
             timeout: 10_000,
           }, (error, stdout, stderr) => {
             if (error && typeof error.code !== "number") return reject(error);
@@ -88,6 +90,20 @@ afterEach(async () => {
 });
 
 describe("remote native artifact preparation", () => {
+  it("negotiates package staging from the current binary and drops it after a downgrade", async () => {
+    const f = await fixture();
+    const artifacts = createRemoteNativeArtifactPreparation(f.options);
+    await artifacts.verifyRemoteRunner("listen_ws", f.runnerSource);
+    expect(artifacts.supportsSkillPackages()).toBe(false);
+    await writeFile(f.runnerSource, f.runnerScript.replace(JSON.stringify(metadata),
+      JSON.stringify({ ...metadata, runtimeSkillPackagesVersion: 1 })));
+    await artifacts.verifyRemoteRunner("listen_ws", f.runnerSource);
+    expect(artifacts.supportsSkillPackages()).toBe(true);
+    await writeFile(f.runnerSource, f.runnerScript);
+    await artifacts.verifyRemoteRunner("listen_ws", f.runnerSource);
+    expect(artifacts.supportsSkillPackages()).toBe(false);
+  });
+
   it("overlaps the default runner and harness while retaining both executable checks", async () => {
     const f = await fixture();
     await createRemoteNativeArtifactPreparation(f.options).prepare("listen_ws");
@@ -175,5 +191,159 @@ describe("remote native artifact preparation", () => {
     } });
     await expect(createRemoteNativeArtifactPreparation(f.options).prepare("listen_ws")).rejects.toBe(runnerFailure);
     expect(f.active()).toBe(0);
+  });
+});
+
+async function externalFixture(input: Parameters<typeof fixture>[0] = {}) {
+  const f = await fixture(input);
+  const remoteBinary = join(f.options.target.remoteCwd, ".paperclip-runtime", "paperclip-runner", "bin", "paperclip-runnerd");
+  const runnerBinary = join(dirname(f.options.target.remoteCwd), "controller-runnerd");
+  const script = f.runnerScript.replace(JSON.stringify(metadata),
+    JSON.stringify({ ...metadata, externalProviderCapabilities: ["grok_bot_mcp", "openai_dot_mcp", "muse_external_v1"] }));
+  const expectedDigest = `sha256:${createHash("sha256").update(script).digest("hex")}`;
+  await writeFile(runnerBinary, script, { mode: 0o700 });
+  await writeFile(f.runnerSource, script, { mode: 0o700 });
+  const options: Parameters<typeof prepareRemoteExternalRunnerArtifact>[0] = {
+    target: f.options.target, runner: f.options.runner, runnerBinary, remoteBinary,
+    requiredMode: "listen_ws", requiredProvider: "grok_bot_mcp", expectedDigest,
+    explicitRunnerBinary: true,
+  };
+  return { ...f, options, remoteBinary, script };
+}
+
+describe("remote external Runner artifact preparation", () => {
+  it.each(["grok_bot_mcp", "openai_dot_mcp", "muse_external_v1"] as const)(
+    "keeps the exact retained runnerd for %s without uploading",
+    async requiredProvider => {
+      const f = await externalFixture();
+      await rm(f.runnerSource);
+      const bin = dirname(f.remoteBinary);
+      await mkdir(bin, { recursive: true });
+      await chmod(bin, 0o755);
+      await writeFile(f.remoteBinary, f.script, { mode: 0o700 });
+      const original = await lstat(f.remoteBinary);
+      await prepareRemoteExternalRunnerArtifact({ ...f.options, requiredProvider });
+      expect(f.requests.some(request => request.stdin)).toBe(false);
+      expect((await lstat(f.remoteBinary)).ino).toBe(original.ino);
+    },
+  );
+
+  it("copies the exact image artifact outside PATH to the managed path without uploading or linking", async () => {
+    const f = await externalFixture({ imageBinInPath: false });
+    await prepareRemoteExternalRunnerArtifact(f.options);
+    expect(f.requests.some(request => request.stdin)).toBe(false);
+    expect(await readFile(f.remoteBinary, "utf8")).toBe(f.script);
+    const installed = await lstat(f.remoteBinary);
+    expect(installed.isSymbolicLink()).toBe(false);
+    expect(installed.ino).not.toBe((await lstat(f.runnerSource)).ino);
+    expect(installed.mode & 0o777).toBe(0o700);
+  });
+
+  it.each(["missing", "stale", "symlink", "hardlink", "mode"])("uploads when the sandbox artifact is %s", async state => {
+    const f = await externalFixture();
+    await mkdir(dirname(f.remoteBinary), { recursive: true });
+    await rm(f.runnerSource);
+    if (state === "stale") {
+      await writeFile(f.remoteBinary, f.script.replace("exit 17", "exit 98"), { mode: 0o700 });
+      await writeFile(f.runnerSource, f.script.replace("exit 17", "exit 99"), { mode: 0o700 });
+    } else if (state === "symlink") {
+      await symlink(f.options.runnerBinary, f.remoteBinary);
+      await symlink(f.options.runnerBinary, f.runnerSource);
+    } else if (state === "hardlink") {
+      await link(f.options.runnerBinary, f.remoteBinary);
+    } else if (state === "mode") {
+      await writeFile(f.remoteBinary, f.script, { mode: 0o755 });
+    }
+    await prepareRemoteExternalRunnerArtifact(f.options);
+    expect(f.requests.filter(request => request.stdin)).toHaveLength(1);
+    expect(await readFile(f.remoteBinary, "utf8")).toBe(f.script);
+    const uploaded = await lstat(f.remoteBinary);
+    expect(uploaded.isFile()).toBe(true);
+    expect(uploaded.nlink).toBe(1);
+    expect(uploaded.mode & 0o777).toBe(0o700);
+  });
+
+  it("refuses to stage through a symlinked runtime directory", async () => {
+    const f = await externalFixture();
+    const outside = join(dirname(f.options.target.remoteCwd), "outside");
+    await mkdir(outside);
+    await symlink(outside, join(f.options.target.remoteCwd, ".paperclip-runtime"));
+    await expect(prepareRemoteExternalRunnerArtifact(f.options)).rejects.toThrow("runner_remote_artifact_directory_unsafe");
+    expect(f.requests.some(request => request.stdin)).toBe(false);
+    await expect(lstat(join(outside, "paperclip-runner"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each([0o720, 0o702])("refuses a managed directory writable by other users (%s)", async mode => {
+    const f = await externalFixture();
+    const runtime = dirname(f.remoteBinary);
+    await mkdir(runtime, { recursive: true });
+    await chmod(runtime, mode);
+    await writeFile(f.remoteBinary, f.script, { mode: 0o700 });
+    await expect(prepareRemoteExternalRunnerArtifact(f.options)).rejects.toThrow("runner_remote_artifact_directory_unsafe");
+    expect(f.requests.some(request => request.stdin)).toBe(false);
+  });
+
+  it.each(["malformed", "timed out", "unavailable"])("uploads for a %s reuse probe", async state => {
+    const f = await externalFixture();
+    const original = f.options.runner.execute;
+    const runner = {
+      ...f.options.runner,
+      async execute(request: Request) {
+        if (request.command !== "node") return original(request);
+        if (state === "unavailable") throw new Error("Node unavailable");
+        return { exitCode: 0, timedOut: state === "timed out", signal: null,
+          pid: null, startedAt: new Date().toISOString(), stdout: state === "malformed" ? "garbage" : "retained", stderr: "" };
+      },
+    };
+    await prepareRemoteExternalRunnerArtifact({ ...f.options, runner });
+    expect(f.requests.filter(request => request.stdin)).toHaveLength(1);
+  });
+
+  it("checks provider metadata and the final digest after reuse", async () => {
+    const f = await externalFixture();
+    const oldScript = f.runnerScript;
+    await writeFile(f.runnerSource, oldScript, { mode: 0o700 });
+    await writeFile(f.options.runnerBinary, oldScript, { mode: 0o700 });
+    const expectedDigest = `sha256:${createHash("sha256").update(oldScript).digest("hex")}`;
+    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, expectedDigest }))
+      .rejects.toThrow("runner_remote_dot_capability_missing");
+    expect(f.requests.some(request => request.stdin)).toBe(false);
+
+    await writeFile(f.runnerSource, f.script);
+    await writeFile(f.options.runnerBinary, f.script);
+    const original = f.options.runner.execute;
+    const runner = {
+      ...f.options.runner,
+      async execute(request: Request) {
+        if (request.args?.[2] === "paperclip-dot-artifact") {
+          await writeFile(f.remoteBinary, "changed after metadata");
+        }
+        return original(request);
+      },
+    };
+    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, runner })).rejects.toThrow("digest mismatch");
+    expect(f.requests.some(request => request.stdin)).toBe(false);
+  });
+
+  it("keeps the existing SSH staging path when the image binary matches", async () => {
+    const f = await externalFixture();
+    const remoteCwd = f.options.target.remoteCwd;
+    await prepareRemoteExternalRunnerArtifact({
+      ...f.options,
+      target: { kind: "remote", transport: "ssh", remoteCwd, spec: {
+        host: "test.example", port: 22, username: "runner", remoteWorkspacePath: remoteCwd, remoteCwd,
+        privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+      } },
+    });
+    expect(f.requests.filter(request => request.stdin)).toHaveLength(1);
+    expect(f.requests.some(request => request.command === "node")).toBe(false);
+  });
+
+  it("does not install or upload over an adopted Runner", async () => {
+    const f = await externalFixture();
+    await prepareRemoteExternalRunnerArtifact({ ...f.options, recovery: "reattach_verified" });
+    expect(f.requests).toEqual([]);
+    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, recovery: "reattach_unverified" })).rejects.toBeDefined();
+    expect(f.requests.map(request => request.command)).toEqual([f.remoteBinary]);
   });
 });

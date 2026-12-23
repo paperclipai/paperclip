@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "slug": "gamma",
+  "name": "Gamma",
+  "description": "Generate, edit, search, and export AI presentations, documents, webpages, and social posts through Gamma's official hosted MCP server.",
+  "categories": [
+    "content",
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/gamma.png"
+  },
+  "urlPatterns": [
+    "https://gamma.app/*",
+    "https://mcp.gamma.app/*",
+    "https://public-api.gamma.app/*"
+  ],
+  "docsUrl": "https://developers.gamma.app",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "gamma-default-v1",
+    "version": 1,
+    "text": "When using Gamma, inspect existing workspace folders, themes, and decks before generating new content. Confirm the target format (presentation, document, webpage, or social), theme, and folder before spending Gamma generation credits, and always return clickable Gamma URLs or export links."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://developers.gamma.app",
+    "read": [
+      "get_gamma",
+      "get_gamma_file_urls",
+      "list_folders",
+      "list_themes",
+      "search_gammas"
+    ],
+    "write": [
+      "create_from_template",
+      "edit_gamma",
+      "export_gamma",
+      "generate_gamma"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Gamma",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr",
+        "customer"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Gamma's official hosted MCP server to search decks, list themes and folders, and generate or export presentations.",
+      "defaults": {
+        "serverUrl": "https://mcp.gamma.app/mcp",
+        "discoveryUrl": "https://mcp.gamma.app/.well-known/oauth-protected-resource",
+        "authorizationEndpoint": "https://auth.gamma.app/oauth/authorize",
+        "tokenEndpoint": "https://auth.gamma.app/oauth/token",
+        "scopesHint": [
+          "generate",
+          "gamma:read"
+        ]
+      },
+      "guidanceMd": "Sign in with your Gamma account to authorize MCP access. Local Paperclip instances register automatically via OAuth DCR; on hosted workspaces where Gamma enforces a pre-registered OAuth client, provide your client ID and secret under Advanced or use a Gamma API key.",
+      "warnings": [
+        "Generating, editing, or exporting Gammas spends workspace AI credits."
+      ],
+      "consoleLinks": {
+        "docs": "https://developers.gamma.app"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search and read Gamma workspaces, themes, folders, and decks, and generate, edit, or export presentations, documents, webpages, and social posts."
+      }
+    },
+    {
+      "key": "mcp-api-key",
+      "label": "Connect with Gamma API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Gamma's hosted MCP server using a Gamma API key from a Pro or Ultra workspace.",
+      "defaults": {
+        "serverUrl": "https://mcp.gamma.app/mcp"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Gamma API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk-gamma-...",
+          "secret": true,
+          "helperMd": "Create an API key in Gamma Account Settings -> API keys. Paperclip stores the key in its encrypted vault and sends it via the X-API-KEY header."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-API-KEY",
+        "prefix": null
+      },
+      "guidanceMd": "Paste your Gamma API key (`sk-gamma-...`). Paperclip sends it as the `X-API-KEY` header to `https://mcp.gamma.app/mcp`.",
+      "warnings": [
+        "Gamma API keys require a Pro or Ultra plan and spend workspace AI credits on generation."
+      ],
+      "consoleLinks": {
+        "docs": "https://developers.gamma.app"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search and read Gamma workspaces, themes, folders, and decks, and generate, edit, or export presentations, documents, webpages, and social posts."
+      }
+    }
+  ]
+}

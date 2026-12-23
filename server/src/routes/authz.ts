@@ -3,6 +3,7 @@ import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { responsibleUserAuthzShadowMode } from "../services/authorization.js";
+import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
 import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
@@ -317,6 +318,21 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
   return (req.actor.companyIds ?? []).includes(companyId);
 }
 
+export function resolveBoardFormalApprovalAuthority(
+  req: Request,
+  companyId: string,
+): boolean | undefined {
+  if (req.actor.type !== "board") return false;
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+  if (!(req.actor.companyIds ?? []).includes(companyId)) return false;
+  if (Array.isArray(req.actor.memberships)) {
+    const membership = req.actor.memberships.find((item) => item.companyId === companyId);
+    if (!membership || membership.status !== "active") return false;
+    return Boolean(membership.membershipRole && membership.membershipRole !== "viewer");
+  }
+  return undefined;
+}
+
 /**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
@@ -343,6 +359,8 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
+  // Say why, rather than that the task is missing. Lists leave it out by the same rule.
+  if (resolved && hasCompanyAccess(req, resolved.companyId) && isSkillTestTaskHiddenFrom(req.actor, resolved)) assertNotSupportSession(req.actor);
   if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {
     res.status(404).json(notFoundBody);
     return null;

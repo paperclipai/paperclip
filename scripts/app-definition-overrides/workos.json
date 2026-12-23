@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "slug": "workos",
+  "name": "WorkOS",
+  "description": "Inspect WorkOS organizations, AuthKit users, Enterprise SSO connections, and SCIM directories, and manage organizations or user invitations.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/workos.png"
+  },
+  "urlPatterns": [
+    "https://api.workos.com/*",
+    "https://dashboard.workos.com/*"
+  ],
+  "docsUrl": "https://workos.com/docs/reference",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "workos-default-v1",
+    "version": 1,
+    "text": "Use the connected WorkOS REST tools to inspect organizations, AuthKit users, Enterprise SSO connections, and Directory Sync directories, or create/update organizations and send invitations. Start with workos_list_organizations or workos_list_users to resolve IDs before calling detail or write tools. Confirm target emails and organization IDs before calling workos_send_invitation, and inspect existing organizations before retrying a timed-out write."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a WorkOS API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect with a vaulted WorkOS environment API key from the WorkOS Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.workos.com"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "WorkOS API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk_test_... or sk_live_...",
+          "secret": true,
+          "helperMd": "Copy an environment API key (sk_test_... or sk_live_...) from the WorkOS Dashboard under API Keys. Access is scoped to that WorkOS environment."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Paste your WorkOS environment API key below. Paperclip validates the key against `https://api.workos.com/organizations?limit=1` and scopes all requests to that environment.",
+      "riskTier": "S3",
+      "askFirstRiskLevels": [],
+      "consoleLinks": {
+        "keys": "https://dashboard.workos.com/",
+        "docs": "https://workos.com/docs/reference"
+      }
+    }
+  ]
+}

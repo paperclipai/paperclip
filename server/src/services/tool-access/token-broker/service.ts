@@ -1,3 +1,4 @@
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
@@ -10,6 +11,7 @@ import { connectionSourceSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "../../plugin-app-catalog.js";
 import { secretService } from "../../secrets.js";
 import { toolAccessPolicyService } from "../../tool-access-policy.js";
+import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 import type { ToolAccessAudit } from "../audit.js";
 import { createTokenBrokerAdmission, lockAuthorizedBrokerResponsibleMembership } from "./admission.js";
 import { createTokenIssuanceRecorder } from "./issuance.js";
@@ -38,11 +40,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
   async function getConnectionApplication(
     connection: typeof toolConnections.$inferSelect,
   ) {
-    const [application] = await db
-      .select()
-      .from(toolApplications)
-      .where(eq(toolApplications.id, connection.applicationId));
-    return application ?? null;
+    return readCachedToolApplicationById(db, connection.applicationId);
   }
   return {
     loadBrokerRunContext,
@@ -662,6 +660,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
             },
             tx,
           );
+          await assertCredentialDestination(tx as unknown as Db, connection);
           const minted = await mintExchangeConnectionToken(
             {
               connection: credentialConnection,
