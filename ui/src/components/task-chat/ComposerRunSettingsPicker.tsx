@@ -9,6 +9,7 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
+import { composerModelCacheScope, readCachedComposerModels, writeCachedComposerModels } from "@/lib/composer-model-cache";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
@@ -139,21 +140,40 @@ export function ComposerRunSettingsPicker({
     () => preferenceScope && !hasTaskOverrides ? readRecentTaskRunSettings(preferenceScope) : undefined,
     [preferenceScope, hasTaskOverrides, settings],
   );
-  const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
-  const requestNativeModels = Boolean(nativeCatalog && open && view !== "agents" && !modelOptionsOverride);
+  const modelCacheScope = agent && modelSupported
+    ? composerModelCacheScope({
+      adapterType: agent.adapterType,
+      environmentId: agent.defaultEnvironmentId ?? null,
+      provider,
+      poolId,
+      nativeCatalog,
+      acpxAgent,
+    })
+    : null;
+  const cachedModels = useMemo(
+    () => (modelCacheScope && !modelOptionsOverride ? readCachedComposerModels(companyId, modelCacheScope) : undefined),
+    [companyId, modelCacheScope, modelOptionsOverride],
+  );
+  const requestModelsOnOpen = Boolean(agent && modelSupported && open && view !== "agents" && !modelOptionsOverride);
+  const requestNativeModels = Boolean(nativeCatalog && requestModelsOnOpen);
   const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
     queryKey: agent && modelSupported
       ? [...queryKeys.agents.adapterModels(companyId, agent.adapterType, agent.defaultEnvironmentId ?? null, provider), poolId ?? null, nativeCatalog ?? null, acpxAgent ?? null]
       : ["agents", "composer-models", "none"],
-    queryFn: () => agentsApi.adapterModels(companyId, agent!.adapterType, {
-      environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
-    }),
+    queryFn: async () => {
+      const result = await agentsApi.adapterModels(companyId, agent!.adapterType, {
+        environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
+      });
+      if (modelCacheScope) writeCachedComposerModels(companyId, modelCacheScope, result);
+      return result;
+    },
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
+    ...(cachedModels ? { initialData: cachedModels, initialDataUpdatedAt: 0 } : {}),
     enabled: Boolean(agent && modelSupported && !modelOptionsOverride && (!nativeCatalog || requestNativeModels)),
   });
   useEffect(() => {
-    if (requestNativeModels) void refreshModels();
-  }, [requestNativeModels, nativeCatalogScope, companyId, agent?.defaultEnvironmentId, refreshModels]);
+    if (requestModelsOnOpen) void refreshModels({ cancelRefetch: false });
+  }, [requestModelsOnOpen, modelCacheScope, companyId, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
