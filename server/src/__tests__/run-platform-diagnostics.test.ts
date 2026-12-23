@@ -305,9 +305,22 @@ describe("run platform diagnostics", () => {
     });
   });
 
-  it("emits PII-free platform.diagnostic events exclusively via telemetry.events.subscribe workers and returns false when no subscriber handles them", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
+  it("emits PII-free platform.diagnostic events exclusively via telemetry.events.subscribe workers and makes zero direct HTTP calls even when legacy Cloud diagnostic env vars are set", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_API_ORIGIN", "https://cloud.example.test");
+    vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "tenant.example.test");
+    vi.stubEnv("PAPERCLIP_RUNTIME_DIAGNOSTICS_CAPABILITY", "a".repeat(64));
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response(JSON.stringify({ recorded: 1 }), { status: 200 }));
     try {
+      // Positive control: prove the global fetch spy intercepts outbound calls before testing delivery.
+      await globalThis.fetch("https://cloud.example.test/v1/customer-success/stack/diagnostics", {
+        method: "POST",
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      fetchSpy.mockClear();
+
       const payload = {
         companyId,
         runId: "run-telemetry-none",
