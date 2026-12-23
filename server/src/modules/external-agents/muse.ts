@@ -1,7 +1,7 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { AGENT_CHAT_DIRECTIVE } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
-import { pendingMuseTerminalAssignmentCondition } from "./muse-terminal-settlement.js";
+import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -253,7 +253,10 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
 
   async function fence(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect,reason:string,assignmentId?:string) {
     const live=await tx.select().from(assignments).where(and(eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation),assignmentId?eq(assignments.id,assignmentId):undefined,sql`(${assignments.status} in ('offered','claimed','accepted') or (${assignments.status}='settled' and exists(select 1 from ${holds} where ${holds.assignmentId}=${assignments.id} and ${holds.provider}='muse' and ${holds.releasedAt} is null)))`));
+    const fencedRuns: string[] = [];
     for(const a of live) {
+      if (!assignmentId && await releaseCommittedMuseResult(tx, b, a)) continue;
+      fencedRuns.push(a.runId);
       const [last]=await tx.select({id:operations.requestId}).from(operations).where(eq(operations.assignmentId,a.id)).orderBy(desc(operations.createdAt)).limit(1);
       const boundary:MuseStopBoundary={bindingId:b.id,generation:b.generation,assignmentId:a.id,runId:a.runId,turnId:a.turnId,assignmentRevision:a.revision,stopNonce:randomUUID(),operationBoundary:last?.id??null};
       await tx.update(assignments).set({status:"fenced"}).where(eq(assignments.id,a.id));
@@ -261,7 +264,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if(a.claimedAt) await tx.insert(holds).values({companyId:b.companyId,agentId:b.agentId,provider:"muse",assignmentId:a.id,bindingId:b.id,bindingGeneration:b.generation,runId:a.runId,workerUnknown:true,nativeEffectsUnknown:!!unresolved,stopBoundary:boundary}).onConflictDoUpdate({target:[holds.provider,holds.assignmentId],set:{stopBoundary:boundary,workerUnknown:true,nativeEffectsUnknown:sql`${holds.nativeEffectsUnknown} or ${!!unresolved}`,releasedAt:null,updatedAt:new Date()}});
       await tx.insert(mailbox).values({companyId:b.companyId,bindingId:b.id,bindingGeneration:b.generation,assignmentId:a.id,kind:"authority_revoked",sourceEventId:`muse-stop:${boundary.stopNonce}`,references:{boundary,reason,externalStopConfirmed:false}}).onConflictDoNothing();
     }
-    return live.map(a=>a.runId);
+    return fencedRuns;
   }
   async function revokeOAuthAuthority(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect) {
     if(!b.grantId)return;

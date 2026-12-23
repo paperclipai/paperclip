@@ -2928,6 +2928,62 @@ describe("personal Muse control plane",()=>{
     await expect(f.identity.authenticate(f.credentials.accessToken)).rejects.toThrow("authority");
   });
 
+  it.each(["success", "failed", "running", "uncommitted", "pending operation", "unknown effect", "prior stop"] as const)(
+    "disconnect before Muse maintenance preserves the correct stop state for %s",
+    async outcome => {
+      const f = await active(await oauthFixture(true));
+      try {
+        const command = { version: 1, assignmentId: f.assignment.id } as const;
+        await f.broker.act(f.subject, { ...command, command: "accept", requestId: randomUUID() });
+        await f.broker.act(f.subject, { ...command, command: "finish", requestId: randomUUID(), result: {} });
+        const finishedAt = new Date();
+        if (outcome !== "running") {
+          await db.update(heartbeatRuns).set({ status: outcome === "failed" ? "failed" : "succeeded", finishedAt })
+            .where(eq(heartbeatRuns.id, f.runId));
+          if (outcome !== "uncommitted") {
+            await db.update(nativeRunFinalizations).set({ phase: "committed" })
+              .where(eq(nativeRunFinalizations.runId, f.runId));
+          }
+        }
+        if (outcome === "pending operation") {
+          await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+            requestId: randomUUID(), digest: "pending", command: { action: "tool" }, status: "pending" });
+        }
+        if (outcome === "unknown effect") {
+          await db.update(externalAgentHolds).set({ nativeEffectsUnknown: true })
+            .where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+        }
+        if (outcome === "prior stop") {
+          await db.update(externalAgentHolds).set({ stopBoundary: {
+            bindingId: f.binding.id, generation: f.binding.generation, assignmentId: f.assignment.id,
+            runId: f.runId, turnId: f.assignment.turnId, assignmentRevision: f.assignment.revision,
+            stopNonce: randomUUID(), operationBoundary: null,
+          } }).where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+        }
+        const before = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!;
+        expect(before).toMatchObject({ liveAssignments: 0, stop: { status: outcome === "prior stop" ? "cannot_confirm" : "none" } });
+        await f.broker.revoke(f.company.id, f.agent.id, f.operatorId, {
+          bindingId: f.binding.id, generation: f.binding.generation, expectedRevision: before.revision,
+        });
+        const after = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!;
+        expect(after.status).toBe("revoked");
+        const [hold] = await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+        if (outcome === "success") {
+          expect(after.stop.status).toBe("none");
+          expect(hold).toMatchObject({ releasedAt: expect.any(Date), workerUnknown: false, stopBoundary: null });
+          const [completed] = await db.select().from(assignments).where(eq(assignments.id, f.assignment.id));
+          expect(completed).toMatchObject({ status: "settled", finalizedAt: finishedAt });
+          expect(await db.select().from(mailbox).where(and(eq(mailbox.assignmentId, f.assignment.id),
+            eq(mailbox.kind, "authority_revoked")))).toHaveLength(0);
+        } else {
+          expect(after.stop).toMatchObject({ status: "cannot_confirm", boundary: { runId: f.runId },
+            nativeEffectsUnknown: outcome === "pending operation" || outcome === "unknown effect" });
+          expect(hold.releasedAt).toBeNull();
+        }
+      } finally { await f.detach(); }
+    },
+  );
+
   it("gives a settled result an exact stop boundary when native finalization fails",async()=>{
     const f=await active();try {
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});
