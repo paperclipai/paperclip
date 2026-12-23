@@ -283,6 +283,16 @@ export function evaluateRetainedPluginTaskWorkspaceOwnership(input: {
       owner.agentId !== input.agentId &&
       owner.environmentId === taskWorkspaceOwner.environmentId &&
       owner.driverKey === taskWorkspaceOwner.driverKey;
+    const rawFreshTaskWorkspace = workspace.metadata?.runnerTaskFreshWorkspace;
+    const isFreshTaskDirectory =
+      rawFreshTaskWorkspace === true ||
+      (typeof rawFreshTaskWorkspace === "object" &&
+        rawFreshTaskWorkspace !== null &&
+        !Array.isArray(rawFreshTaskWorkspace) &&
+        (rawFreshTaskWorkspace as Record<string, unknown>).attemptId === workspace.id);
+    const matchesTaskDirectory = rawFreshTaskWorkspace
+      ? isFreshTaskDirectory && workspace.cwd === `/workspaces/${workspace.id}`
+      : workspace.cwd === `/workspaces/${input.issueId}`;
     const movedTaskDirectory =
       Boolean(input.canReplaceTaskDirectory) &&
       Boolean(input.issueId) &&
@@ -295,13 +305,12 @@ export function evaluateRetainedPluginTaskWorkspaceOwnership(input: {
       input.issueExecutionWorkspaceId === workspace.id &&
       workspace.sourceIssueId === input.issueId &&
       workspace.status === "active" &&
-      !workspace.metadata?.runnerTaskFreshWorkspace &&
       !workspace.projectId &&
       !workspace.projectWorkspaceId &&
       !workspace.repoUrl &&
       !workspace.branchName &&
       workspace.strategyType === "project_primary" &&
-      workspace.cwd === `/workspaces/${input.issueId}`;
+      matchesTaskDirectory;
     if (reassigned || movedTaskDirectory) {
       return "detach_and_replace";
     }
