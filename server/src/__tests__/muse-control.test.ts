@@ -2758,6 +2758,32 @@ describe("personal Muse control plane",()=>{
     } finally { unsubscribe(); await f.detach(); }
   });
 
+  it("serializes delayed paperclip_finish competitors and permits retry after definitive rejection", async () => {
+    const f = await active();
+    try {
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const propose = (requestId: string, summary: string) => f.broker.act(f.subject, {
+        version: 1, command: "tool", name: "paperclip_finish", assignmentId: f.assignment.id, requestId, arguments: { summary },
+      });
+      const firstId = randomUUID();
+      await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId: firstId, digest: "original", status: "dispatched",
+        command: { action: "tool", input: { name: "paperclip_finish", arguments: { summary: "Original" } } } });
+      const conflict = "finish proposal is already unresolved or accepted";
+      await expect(propose(randomUUID(), "Corrected")).rejects.toThrow(conflict);
+      const first = and(eq(operations.assignmentId, f.assignment.id), eq(operations.requestId, firstId));
+      await db.update(operations).set({ status: "unknown" }).where(first);
+      await expect(propose(randomUUID(), "Corrected")).rejects.toThrow(conflict);
+
+      await db.update(operations).set({ status: "rejected", outcome: { status: "rejected", isError: true } }).where(first);
+      const retryId = randomUUID();
+      await expect(propose(retryId, "Corrected")).resolves.toMatchObject({ status: "completed" });
+      await expect(propose(retryId, "Corrected")).resolves.toMatchObject({ status: "completed" });
+      await expect(propose(randomUUID(), "Late original")).rejects.toThrow(conflict);
+      expect(f.sent.filter(op => op.action === "tool").map(op => op.requestId)).toEqual([retryId]);
+    } finally { await f.detach(); }
+  });
+
   it("does not rewrite settled Muse terminal history", async () => {
     const f = await active();
     try {

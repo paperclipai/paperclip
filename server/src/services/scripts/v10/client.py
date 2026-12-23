@@ -532,6 +532,35 @@ class Client:
         tool = next((t for t in offer["tools"] if t.get("operationId") == "paperclip_finish"), None)
         return {**result, "completionTool": tool}
 
+    def completion_key(self, assignment, tool):
+        base = key = "native-completion:" + assignment
+        after = 0
+        while self.journal_path(key).exists():
+            journal = json.loads(self.journal_path(key).read_text())
+            if "reviseAfter" not in journal: break
+            cursor = journal["reviseAfter"]
+            if type(cursor) is not int or cursor <= after:
+                raise RuntimeError("Invalid completion phase")
+            mailbox = json.loads((self.directory / "mailbox.json").read_text())
+            if (mailbox.get("bindingId") != self.binding or mailbox.get("generation") != self.generation()
+                    or mailbox["ackedThrough"] < cursor):
+                raise RuntimeError("Handle and acknowledge the correction before completing")
+            if journal["state"] not in ("prepared", "sending") or journal.get("receipt") is not None:
+                raise RuntimeError("Inspect the original proposal before proceeding")
+            old = journal["command"]
+            self.saved_operation(key, {**tool, "arguments": old["arguments"]})
+            if canonical(old["arguments"]) == canonical(tool["arguments"]):
+                raise RuntimeError("Submit a revised proposal after the correction")
+            # A correction starts a distinct phase. Preserve the old request
+            # forever and check again for late admission before creating it.
+            next_key = base + ":after:" + str(cursor)
+            if not self.journal_path(next_key).exists() and journal["state"] == "sending":
+                try: self.receipt(key)
+                except OperationReceiptMissing: pass
+                else: raise RuntimeError("Inspect the original proposal before proceeding")
+            key, after = next_key, cursor
+        return key
+
     def complete(self, assignment, arguments):
         if not input_uuid(assignment) or not isinstance(arguments, dict) or not arguments:
             raise RuntimeError("Supply the assignment and its exact paperclip_finish arguments")
@@ -544,19 +573,20 @@ class Client:
             return {"status": "acceptance_check", "receipt": receipt}
         if not accept or accept.get("receipt", {}).get("status") != "accepted":
             raise RuntimeError("Observe native acceptance before completing work")
-        key = "native-completion:" + assignment
         tool = {"command": "tool", "assignmentId": assignment, "name": "paperclip_finish", "arguments": arguments}
-        # Only check for newer input before the first proposal. Once it was
-        # sent, reconcile that exact effect and never submit a second proposal.
+        key = self.completion_key(assignment, tool)
         previous = self.saved_operation(key, tool)
+        def check_before_proposal():
+            page = self.mailbox()
+            if not page["items"]: return None
+            if previous and any(item.get("kind") in ("follow_up", "input_available")
+                                and item.get("assignmentId") == assignment for item in page["items"]):
+                save(self.journal_path(key), {**previous, "reviseAfter": page["nextCursor"]})
+            return {"status": "mailbox_pending", "mailbox": page}
         if previous is None or previous["state"] == "prepared":
-            page = self.mailbox()
-            if page["items"]: return {"status": "mailbox_pending", "mailbox": page}
-        def replay_completion_if_missing():
-            page = self.mailbox()
-            if page["items"]: return {"status": "mailbox_pending", "mailbox": page}
-            return self.command(key, tool)
-        receipt = self.run_step(key, tool, replay_if_missing=replay_completion_if_missing)
+            pending = check_before_proposal()
+            if pending: return pending
+        receipt = self.run_step(key, tool, replay_if_missing=lambda: check_before_proposal() or self.command(key, tool))
         if receipt.get("status") == "mailbox_pending": return receipt
         if receipt.get("status") in UNSETTLED: return {"step": "paperclip_finish", **receipt}
         result = receipt.get("result")
@@ -655,6 +685,7 @@ class Client:
         digest = hashlib.sha256(canonical(proposed)).hexdigest()
         if path.exists():
             journal = json.loads(path.read_text())
+            if "reviseAfter" in journal: raise RuntimeError("Use complete with a revised proposal after the correction")
             if journal["digest"] != digest: raise RuntimeError("Stable command key reused with different input")
         else:
             journal = {"digest": digest, "command": {**value, "requestId": value.get("requestId", str(uuid.uuid4()))}, "state": "prepared"}

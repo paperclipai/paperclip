@@ -232,7 +232,20 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       }
       const [old]=await tx.execute<Receipt>(sql`select ${receiptColumns} from ${operationTable} where assignment_id=${id}::uuid and request_id=${command.requestId}::uuid`);
       if(old){if(old.digest!==command.digest||old.continuationReceiptId!==(proof?.continuationReceiptId??null))throw conflict("requestId was reused with different arguments.");return {reserved:old, inserted:false};}
-      const [count]=await tx.execute<{count:number}>(sql`select count(*)::int as count from ${operationTable} where assignment_id=${id}::uuid`);if(count&&count.count>=4000)throw conflict("Assignment operation limit reached.");
+      // A lost proposal can arrive after a correction. Serialize distinct
+      // proposals under the assignment lock, after the exact replay check.
+      // Only a definitive rejection frees the slot for a revised proposal.
+      const proposing = provider === "muse" && command.action === "tool" && command.input.name === "paperclip_finish";
+      const blockingProposal = proposing ? sql`coalesce(bool_or(
+        command->>'action' = 'tool' and command->'input'->>'name' = 'paperclip_finish'
+        and status <> 'rejected'
+        and not (status = 'settled' and coalesce(outcome->'isError' = 'true'::jsonb, false))
+      ), false)` : sql`false`;
+      const [count] = await tx.execute<{ count: number; hasBlockingFinish: boolean }>(sql`
+        select count(*)::int as count, ${blockingProposal} as "hasBlockingFinish"
+        from ${operationTable} where assignment_id = ${id}::uuid`);
+      if (count && count.count >= 4000) throw conflict("Assignment operation limit reached.");
+      if (count?.hasBlockingFinish) throw conflict("A finish proposal is already unresolved or accepted for this assignment.");
       if(provider==="muse") {
         if(command.action!=="accept"&&!a.claimedAt)throw conflict("Claim the assignment before running operations.");
         if(command.action==="accept") {

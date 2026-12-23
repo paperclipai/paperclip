@@ -1329,16 +1329,58 @@ class WorkerRoundTrips(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "never reached admission"):
                 self.client.command("native-completion:" + assignment, tool)
         self.reopen()
-        def missing_receipt(url, body=None, token=None):
-            if body.get("query") == "operation.receipt":
-                raise client_module.OperationReceiptMissing("explicit missing receipt marker")
-            raise AssertionError("No command may be sent before the fresh mailbox check")
-        page = {"items": [{"kind": "input_available"}]}
-        with patch.object(client_module, "http", side_effect=missing_receipt) as transport, patch.object(self.client, "mailbox", return_value=page) as mailbox:
+        key = "native-completion:" + assignment
+        original = json.loads(self.client.journal_path(key).read_text())["command"]
+        page = {**self.empty, "items": [{"id": 12, "kind": "follow_up", "assignmentId": assignment,
+                                        "references": {"assignmentId": assignment, "commentId": BINDING}}]}
+        absent = client_module.OperationReceiptMissing("explicit missing receipt marker")
+        with patch.object(client_module, "http", side_effect=[absent, page]) as transport:
             result = self.client.complete(assignment, arguments)
         self.assertEqual(result, {"status": "mailbox_pending", "mailbox": page})
-        mailbox.assert_called_once_with()
-        self.assertEqual(transport.call_count, 1)
+        self.assertEqual([call.args[1]["query"] for call in transport.call_args_list], ["operation.receipt", "mailbox"])
+        self.reopen()
+        with patch.object(client_module, "http") as transport:
+            with self.assertRaisesRegex(RuntimeError, "acknowledge"):
+                self.client.complete(assignment, self.arguments)
+            transport.assert_not_called()
+        self.client.mailbox(acknowledge=page["nextCursor"])
+        self.reopen()
+        with patch.object(client_module, "http") as transport:
+            with self.assertRaisesRegex(RuntimeError, "revised"):
+                self.client.complete(assignment, arguments)
+            with self.assertRaisesRegex(RuntimeError, "revised"):
+                self.client.command(key, tool)
+            transport.assert_not_called()
+        with patch.object(client_module, "http", side_effect=[absent, self.empty, self.tool(), {"status": "completed"}]) as transport:
+            self.assertEqual(self.client.complete(assignment, self.arguments)["status"], "completed")
+        bodies = [call.args[1] for call in transport.call_args_list]
+        self.assertEqual([b.get("command") or b["query"] for b in bodies], ["operation.receipt", "mailbox", "tool", "finish"])
+        self.assertEqual(bodies[0]["requestId"], original["requestId"])
+        self.assertNotEqual(bodies[2]["requestId"], original["requestId"])
+        self.assertEqual(bodies[2]["arguments"], self.arguments)
+        self.assertEqual(bodies[3]["result"], self.report)
+        self.assertEqual(json.loads(self.client.journal_path(key).read_text())["command"], original)
+        self.reopen()
+        with patch.object(client_module, "http") as transport:
+            self.assertEqual(self.client.complete(assignment, self.arguments)["status"], "completed")
+            transport.assert_not_called()
+
+    def test_late_admission_of_superseded_completion_blocks_the_revised_phase(self):
+        self.accepted()
+        missing = client_module.OperationReceiptMissing("absent")
+        page = {**self.empty, "items": [{"id": 13, "kind": "input_available", "assignmentId": ASSIGNMENT}], "nextCursor": 13}
+        with patch.object(client_module, "http", side_effect=[self.empty, TimeoutError(), missing, page]):
+            with self.assertRaises(TimeoutError):
+                self.client.complete(ASSIGNMENT, self.arguments)
+            self.assertEqual(self.client.complete(ASSIGNMENT, self.arguments)["status"], "mailbox_pending")
+        self.client.mailbox(acknowledge=13)
+        revised = {"summary": "Revised after input"}
+        with patch.object(client_module, "http", return_value={"status": "unknown"}) as transport:
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "original proposal"):
+                    self.client.complete(ASSIGNMENT, revised)
+                self.reopen()
+        self.assertEqual([call.args[1]["query"] for call in transport.call_args_list], ["operation.receipt"])
 
     def page(self):
         run = "50000000-0000-4000-8000-000000000001"
