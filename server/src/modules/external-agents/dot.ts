@@ -5,7 +5,7 @@ import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
-import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer } from "./grok-wake-offer.js";
+import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "./grok-wake-offer.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
@@ -150,6 +150,10 @@ const DIRECT_CHAT_INSTRUCTIONS =
 const GROK_DIRECT_CHAT_INSTRUCTIONS =
   "Answer self-contained requests from the supplied current message. After the final inbox drain, if there is no new follow_up for this assignment, make one paperclip_grok_finish call with report.name set to paperclip_finish and the exact reply in report.arguments.summary. Use the completion instructions below if inline reporting is unavailable. " +
   "Paperclip publishes the summary when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
+
+const GROK_DEFERRED_TOOL_INSTRUCTIONS =
+  "For an operation in deferredToolIds, after acceptance call paperclip_grok_read once with the same assignmentId to load the full catalog. " +
+  "For self-contained replies, use the supplied schemas and finish without reading again.";
 
 const GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS =
   "When the only requested deliverable is one exact task comment and posting at completion satisfies the request, put only the requested comment text in the paperclip_finish summary. Paperclip publishes that text when the task completes. " +
@@ -520,12 +524,16 @@ function createBroker(db: Db) {
         ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
       const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
       const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
-        ? { tools: tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME) }
-        : {};
-      const ordinaryGrokTask = grok && issue?.workMode === "standard" && run?.invocationSource === "assignment" &&
-        !isConversation(issue) && issue.originKind !== "chat_channel" && !isExternalChatPresentationContext(run.contextSnapshot) &&
-        run.contextSnapshot?.skipIssueComment !== true && !readNativeReviewAssignmentContext(run.contextSnapshot) &&
+        ? tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
+        : undefined;
+      const standardLowRiskGrok = grok && issue?.workMode === "standard" &&
+        !readNativeReviewAssignmentContext(run?.contextSnapshot) && !isExternalChatPresentationContext(run?.contextSnapshot) &&
         resolveNativeCompletionPolicy(issue).risk === "low";
+      const toolPreview = standardLowRiskGrok && grokTools && assignment.status === "offered" && directChatReply
+        ? previewGrokDirectChatTools(grokTools)
+        : undefined;
+      const ordinaryGrokTask = standardLowRiskGrok && run?.invocationSource === "assignment" &&
+        !isConversation(issue) && issue.originKind !== "chat_channel" && run.contextSnapshot?.skipIssueComment !== true;
       const firstAssignmentMailboxId = grok && ["offered", "accepted"].includes(assignment.status)
         ? await db.transaction(async tx => {
           // Serialize with mailbox writers before choosing an anchor so an
@@ -547,7 +555,7 @@ function createBroker(db: Db) {
         ? ""
         : " For pre-finish feedback on this assignment, call paperclip_grok_inbox({after: assignmentInboxAfter}) and page with its nextCursor. This is an assignment check only: keep your binding-wide cursor separate and use it for normal inbox drains.";
       return { assignmentId, revision: assignment.revision, status: assignment.status,
-        expiresAt: assignment.expiresAt, ...assignment.projection, ...grokTools,
+        expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
         requestOrigin: fromBotConversation ? (grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: (fromBotConversation
@@ -559,7 +567,8 @@ function createBroker(db: Db) {
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {
-          toolUsageInstructions: `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}` +
+          toolUsageInstructions: (toolPreview ? `${GROK_DEFERRED_TOOL_INSTRUCTIONS}\n\n` : "") +
+            `${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\n${GROK_TASK_CREATION_INSTRUCTIONS}` +
             (canLookUpPostedComments ? `\n\n${GROK_POSTED_COMMENT_LOOKUP_INSTRUCTIONS}` : ""),
           taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
         } : {}),
