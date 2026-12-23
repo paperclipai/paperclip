@@ -150,7 +150,10 @@ describe("instanceSettingsService managed overlay", () => {
             && key !== "enableAwsConnector"
             && key !== "enableGitHubReviewBots"
             && key !== "enableDreamdataConnector"
-            && key !== "enableMemoryConnectors")
+            && key !== "enableMemoryConnectors"
+            && key !== "enableExternalObjects"
+            && key !== "enableFastResponses"
+            && key !== "enableInteractiveDecisionViews")
           .map((key) => [key, { managed: true, managedBy: "paperclip-cloud" }])),
       );
       for (const key of Object.keys(features).filter((key) =>
@@ -158,7 +161,10 @@ describe("instanceSettingsService managed overlay", () => {
         && key !== "enableAwsConnector"
         && key !== "enableGitHubReviewBots"
         && key !== "enableDreamdataConnector"
-        && key !== "enableMemoryConnectors")) {
+        && key !== "enableMemoryConnectors"
+        && key !== "enableExternalObjects"
+        && key !== "enableFastResponses"
+        && key !== "enableInteractiveDecisionViews")) {
         await expect(service.updateExperimental({ [key]: false })).rejects.toMatchObject({
           status: 403,
           details: { code: "settings_operator_managed" },
@@ -405,7 +411,7 @@ describe("instanceSettingsService managed overlay", () => {
     const { db, persistedSets } = stubDb(settingsRow({ enableApps: true }));
     const svc = instanceSettingsService(db, { runtimeEnv: managedEnv() });
 
-    const updated = await svc.updateExperimental({ enableDecisions: true });
+    const updated = await svc.updateExperimental({ enableGoalsSidebarLink: true });
 
     expect(persistedSets).toHaveLength(1);
     const persisted = persistedSets[0]!.experimental as Record<string, unknown>;
@@ -414,7 +420,7 @@ describe("instanceSettingsService managed overlay", () => {
     expect(persisted.enableApps).toBe(true);
     // The overlay-added value is not written.
     expect(persisted.enableStatusCards).toBe(false);
-    expect(persisted.enableDecisions).toBe(true);
+    expect(persisted.enableGoalsSidebarLink).toBe(true);
     expect(persisted).not.toHaveProperty("managedKeys");
 
     // The response still reflects the overlay.
