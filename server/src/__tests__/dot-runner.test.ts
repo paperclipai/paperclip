@@ -1958,7 +1958,7 @@ describe("durable Dot Runner integration", () => {
     };
   }
 
-  async function receiveGrokOffer(f: Awaited<ReturnType<typeof fixture>>, assignmentId: string, call: ReturnType<typeof grokTestClient>, includeAssignment = false) {
+  async function receiveGrokOffer(f: Awaited<ReturnType<typeof fixture>>, assignmentId: string, call: ReturnType<typeof grokTestClient>, includeAssignment: boolean | "default" = false) {
     const wakes: Array<{ bindingId: string; bindingGeneration: number; correlationId: string }> = [];
     const sender = grokRoutineService(db, async (_credentials, wake) => {
       if (wake.kind !== "mailbox_updated") throw new Error("Unexpected wake");
@@ -1973,13 +1973,20 @@ describe("durable Dot Runner integration", () => {
     expect(wakes).toHaveLength(1);
     expect(JSON.stringify(wakes)).not.toContain("17 + 25");
     const { bindingId, bindingGeneration, correlationId } = wakes[0]!;
+    const ackArgs = { bindingId, bindingGeneration, correlationId };
     const acknowledge = () => call("paperclip_grok_ack_wake", {
-      bindingId, bindingGeneration, correlationId, ...(includeAssignment ? { includeAssignment } : {}),
+      ...ackArgs, ...(includeAssignment === true ? { includeAssignment } : {}),
     });
     const firstAck = await acknowledge(); // Lose the first response before reading any work.
     const ack = await acknowledge();
     expect(ack).toMatchObject({ status: "acknowledged", offerAvailable: true, assignmentId });
     if (includeAssignment) expect(ack.assignment).toEqual(firstAck.assignment);
+    if (includeAssignment === "default") {
+      expect((await call("paperclip_grok_ack_wake", { ...ackArgs, includeAssignment: true })).assignment).toEqual(ack.assignment);
+      const reference = await call("paperclip_grok_ack_wake", { ...ackArgs, includeAssignment: false });
+      expect(reference).toMatchObject({ assignmentId, offerAvailable: true });
+      expect(reference).not.toHaveProperty("assignment");
+    }
     const work = includeAssignment ? ack.assignment : await call("paperclip_grok_read", { assignmentId: ack.assignmentId });
     return { work, acknowledge };
   }
@@ -1988,7 +1995,7 @@ describe("durable Dot Runner integration", () => {
     prompt: string,
     origin: "paperclip" | "grok" | "task" = "paperclip",
     acceptId = randomUUID(),
-    includeAssignment = false,
+    includeAssignment: boolean | "default" = false,
   ) {
     const f = await fixture({ provider: "grok_bot" });
     const heartbeat = heartbeatService(db);
@@ -2240,29 +2247,40 @@ describe("durable Dot Runner integration", () => {
     const prompt = "What is seventeen plus twenty-five?";
     const answer = "Seventeen plus twenty-five is forty-two.";
     const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
-      await startGrokChatAssignment(prompt, "paperclip", randomUUID(), true);
+      await startGrokChatAssignment(prompt, "paperclip", randomUUID(), "default");
     try {
-      expect(work.assignmentInstructions).toMatch(/supplied current message/i);
-      expect(work.assignmentInstructions).toMatch(/after the final inbox drain.*no new follow_up.*one paperclip_grok_finish call with report.name set to paperclip_finish/i);
+      expect(work).toMatchObject({ offerView: "compact_direct_chat", replyReport: { name: "paperclip_finish" } });
+      expect(work.instructions).toEqual(assignment.projection.instructions);
+      expect(JSON.parse(work.text).completionContract).toEqual(JSON.parse(String(assignment.projection.text)).completionContract);
+      expect(Buffer.byteLength(JSON.stringify(work))).toBeLessThan(16_000);
+      expect(work.completionInstructions).toContain("acceptance receipt supplies feedback status and completionInstructions");
+      expect(work.completionInstructions).toContain("no new follow_up");
       expect(work.assignmentInstructions).not.toMatch(/one exact task comment/i);
       expect(work.tools).not.toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
       expect(work.deferredToolIds).toContain("create_coordinated_tasks");
-      expect(work.tools).toEqual(expect.arrayContaining([
-        "get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
-      ].map(operationId => expect.objectContaining({ operationId, inputSchema: expect.any(Object) }))));
-      expect(work.tools).not.toContainEqual(expect.objectContaining({ operationId: "create_coordinated_tasks" }));
+      expect(work.tools).toEqual([
+        "get_task_context", "get_task_history",
+      ].map(operationId => expect.objectContaining({ operationId, inputSchema: expect.any(Object) })));
+      const toolIds = (assignment.projection.tools as Array<{ operationId: string }>)
+        .map(tool => tool.operationId).filter(id => id !== "read_current_wake_comments");
+      const immediateToolIds = work.tools.map((tool: { operationId: string }) => tool.operationId);
+      expect([...immediateToolIds, ...work.deferredToolIds].sort()).toEqual(toolIds.sort());
       const inbox = await call("paperclip_grok_inbox", {});
       expect(inbox.items).not.toContainEqual(expect.objectContaining({ assignmentId, kind: "follow_up" }));
-      const report = {
-        reportedWorkDisposition: "completed", summary: answer,
-        completionClaim: {
-          contractRevision: work.completionContract.revision, objectiveSatisfied: true,
-          criteria: work.completionContract.criterionIds.map((criterionId: string) => ({
-            criterionId, status: "passed", evidenceRefs: [],
-          })),
-          remainingWork: [],
+      const template = work.replyReport.arguments;
+      const rejectedId = randomUUID();
+      await call("paperclip_grok_tool", { assignmentId, requestId: rejectedId, name: "paperclip_finish",
+        arguments: { ...template, summary: answer },
+      });
+      await vi.waitFor(async () => expect(await status(rejectedId)).toMatchObject({ status: "rejected" }));
+      expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, assignment.runId))).toEqual([]);
+      expect(await db.select().from(issueComments).where(and(
+        eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id),
+      ))).toEqual([]);
+      const report = { ...template, reportedWorkDisposition: "completed", summary: answer,
+        completionClaim: { ...template.completionClaim, objectiveSatisfied: true,
+          criteria: template.completionClaim.criteria.map((criterion: { criterionId: string; evidenceRefs: string[] }) => ({ ...criterion, status: "satisfied" })),
         },
-        evidence: [], verification: [],
       };
       const reportId = randomUUID();
       await call("paperclip_grok_tool", { assignmentId, requestId: reportId, name: "paperclip_finish", arguments: report });
