@@ -1,6 +1,7 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -1401,9 +1402,14 @@ export function selectPermittingProfiles(
   return permitting;
 }
 
-function targetMatches(binding: typeof toolProfileBindings.$inferSelect, ctx: ToolAccessContext): boolean {
+function targetMatches(
+  binding: typeof toolProfileBindings.$inferSelect,
+  ctx: ToolAccessContext,
+  agentTeamIds?: ReadonlySet<string>,
+): boolean {
   if (binding.targetType === "company") return binding.targetId === ctx.companyId;
   if (binding.targetType === "agent") return binding.targetId === ctx.agentId;
+  if (binding.targetType === "team") return Boolean(agentTeamIds?.has(binding.targetId));
   if (binding.targetType === "project") return binding.targetId === ctx.projectId;
   if (binding.targetType === "routine") return binding.targetId === ctx.routineId;
   if (binding.targetType === "issue") return binding.targetId === ctx.issueId;
@@ -2262,8 +2268,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     routineId: string | null;
     issueId: string | null;
     gatewayId: string | null;
+    agentTeamIds?: readonly string[];
   }): string {
-    return `profile-bindings-with-profiles:${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}`;
+    const teamKey = ctx.agentTeamIds && ctx.agentTeamIds.length > 0 ? sortedIdKey(ctx.agentTeamIds) : "\x01";
+    return `profile-bindings-with-profiles:${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${teamKey}`;
   }
 
   function loadProfileBindingsWithProfiles(
@@ -2274,6 +2282,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       routineId: string | null;
       issueId: string | null;
       gatewayId: string | null;
+      agentTeamIds?: readonly string[];
     },
     cache?: ToolAccessDecisionCache,
     cacheState?: DecisionCacheState,
@@ -2284,6 +2293,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const targetConditions = [
       and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, ctx.companyId)),
       ...(ctx.agentId ? [and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, ctx.agentId))] : []),
+      ...(ctx.agentTeamIds && ctx.agentTeamIds.length > 0
+        ? [and(eq(toolProfileBindings.targetType, "team"), inArray(toolProfileBindings.targetId, [...ctx.agentTeamIds]))]
+        : []),
       ...(ctx.projectId ? [and(eq(toolProfileBindings.targetType, "project"), eq(toolProfileBindings.targetId, ctx.projectId))] : []),
       ...(ctx.routineId ? [and(eq(toolProfileBindings.targetType, "routine"), eq(toolProfileBindings.targetId, ctx.routineId))] : []),
       ...(ctx.issueId ? [and(eq(toolProfileBindings.targetType, "issue"), eq(toolProfileBindings.targetId, ctx.issueId))] : []),
@@ -2328,8 +2340,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const cachedGateway = gatewayKey
       ? cacheState?.resolved.get(gatewayKey) as Array<{ defaultProfileMode: string | null }> | undefined
       : undefined;
+    const agentTeamIds = ctx.agentId
+      ? await getActorTeamIds(db, ctx.companyId, "agent", ctx.agentId)
+      : [];
+    const agentTeamIdSet = new Set(agentTeamIds);
     const [bindingRows, gatewayRows] = await Promise.all([
-      loadProfileBindingsWithProfiles(ctx, cache, cacheState),
+      loadProfileBindingsWithProfiles({ ...ctx, agentTeamIds }, cache, cacheState),
       !gatewayId
         ? Promise.resolve<Array<{ defaultProfileMode: string | null }>>([])
         : cachedGateway !== undefined
@@ -2351,7 +2367,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (!isProfileBindingAllowedForTrust(row.binding.targetType, Boolean(ctx.lowTrust))) {
         continue;
       }
-      if (targetMatches(row.binding, ctx)) {
+      if (targetMatches(row.binding, ctx, agentTeamIdSet)) {
         matchingBindings.push(row.binding);
         if (!profilesById.has(row.profile.id)) {
           profilesById.set(row.profile.id, row.profile);

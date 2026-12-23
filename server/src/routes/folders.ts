@@ -11,6 +11,7 @@ import {
 import { validate } from "../middleware/validate.js";
 import { badRequest, forbidden } from "../errors.js";
 import { folderService, logActivity } from "../services/index.js";
+import { isBreakGlassRequested } from "../services/team-break-glass.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 
 export function folderRoutes(db: Db) {
@@ -26,7 +27,25 @@ export function folderRoutes(db: Db) {
   router.get("/companies/:companyId/folders", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    res.json(await svc.list(companyId, parseKind(req.query.kind)));
+    res.json(
+      await svc.list(companyId, parseKind(req.query.kind), req.actor, {
+        breakGlass: isBreakGlassRequested(req.query as Record<string, unknown>),
+      }),
+    );
+  });
+
+  router.get("/companies/:companyId/folders/:folderId", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const folderId = req.params.folderId as string;
+    assertCompanyAccess(req, companyId);
+    const folder = await svc.getById(companyId, folderId, req.actor, {
+      breakGlass: isBreakGlassRequested(req.query as Record<string, unknown>),
+    });
+    if (!folder) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+    res.json(folder);
   });
 
   router.post("/companies/:companyId/folders", validate(createFolderSchema), async (req, res) => {
@@ -80,7 +99,7 @@ export function folderRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const folderId = req.params.folderId as string;
     assertCompanyAccess(req, companyId);
-    const updated = await svc.update(companyId, folderId, req.body);
+    const updated = await svc.update(companyId, folderId, req.body, req.actor);
     if (!updated) {
       res.status(404).json({ error: "Folder not found" });
       return;

@@ -205,7 +205,7 @@ import {
 
 import type { Db } from "@paperclipai/db";
 
-import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, chatTeamsFileTransfers, companyMemberships, heartbeatRuns, issueComments, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
+import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, chatTeamsFileTransfers, companyMemberships, heartbeatRuns, issueAccessGrants, issueComments, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
 import type { ChatEventKind, ChatEndpointSetupState, ChatProvider, ExternalChannelBindingSummary, SafeChatPublicationPayload, ToolCredentialSecretRef } from "@paperclipai/shared";
 import {
   isUuidLike,
@@ -2467,11 +2467,35 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               originKind: "chat_channel",
               originId: `${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
               idempotencyKey: `chat:${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
+              ...(taskEndpoint.ownerTeamId ? { visibility: "private" as const } : {}),
               ...(executionDefaults.projectId !== undefined ? { projectId: executionDefaults.projectId } : {}),
               ...(executionDefaults.workspace ? { workspaceSelection: executionDefaults.workspace, workspaceSelectionSource: "channel" as const } : {}),
             },
             taskTx,
           );
+          if (taskEndpoint.ownerTeamId) {
+            const existingTeamGrant = await taskTx
+              .select({ id: issueAccessGrants.id })
+              .from(issueAccessGrants)
+              .where(
+                and(
+                  eq(issueAccessGrants.issueId, issue.id),
+                  eq(issueAccessGrants.subjectType, "team"),
+                  eq(issueAccessGrants.subjectId, taskEndpoint.ownerTeamId),
+                  isNull(issueAccessGrants.revokedAt),
+                ),
+              )
+              .limit(1);
+            if (existingTeamGrant.length === 0) {
+              await taskTx.insert(issueAccessGrants).values({
+                issueId: issue.id,
+                subjectType: "team",
+                subjectId: taskEndpoint.ownerTeamId,
+                source: "team",
+                grantedByUserId: taskUserId ?? taskEndpoint.sponsorUserId ?? null,
+              });
+            }
+          }
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: issue.id });
           await taskTx
             .insert(chatConversations)

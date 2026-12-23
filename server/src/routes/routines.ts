@@ -22,6 +22,7 @@ import {
 import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
 import { accessService, documentAnnotationService, instanceSettingsService, logActivity, routineService } from "../services/index.js";
+import type { RoutineVisibilityActor } from "../services/routines.js";
 import { instanceSettingsService as experimentSettings } from "../services/instance-settings.js";
 import { dashboardOwner } from "./responsibility-owner.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
@@ -34,6 +35,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 /** Filters for the routine list; all are applied in the query, before any limit. */
 const listRoutinesQuerySchema = z.object({
   projectId: z.string().optional(),
+  ownerTeamId: z.string().guid().optional(),
   q: z.string().trim().min(1).max(200).optional(),
   status: z.enum(ROUTINE_STATUSES).optional(),
   assigneeAgentId: z.string().guid().optional(),
@@ -167,14 +169,43 @@ export function routineRoutes(
     }
   }
 
+  function routineVisibilityActor(req: Request): RoutineVisibilityActor {
+    if (req.actor.type === "board" && req.actor.userId) {
+      return { subjectType: "user", subjectId: req.actor.userId };
+    }
+    if (req.actor.type === "agent" && req.actor.agentId) {
+      return { subjectType: "agent", subjectId: req.actor.agentId };
+    }
+    return null;
+  }
+
+  async function canAccessRoutine(
+    req: Request,
+    routine: Parameters<typeof svc.canActorAccessRoutine>[0],
+  ): Promise<boolean> {
+    if (typeof svc.canActorAccessRoutine !== "function") return true;
+    return svc.canActorAccessRoutine(routine, routineVisibilityActor(req));
+  }
+
   async function assertCanManageExistingRoutine(req: Request, routineId: string) {
     const routine = await svc.get(routineId);
     if (!routine || !hasCompanyAccess(req, routine.companyId)) return null;
+    if (!(await canAccessRoutine(req, routine))) return null;
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
-    // An agent manages its own routines, and those of the person its run works for.
-    if (routine.assigneeAgentId !== req.actor.agentId && !(await agentActsForRoutinePerson(req, routine))) {
+    const isOwnerTeamMember = Boolean(
+      routine.ownerTeamId &&
+      typeof svc.isActorInTeam === "function" &&
+      (await svc.isActorInTeam(routine.companyId, routine.ownerTeamId, routineVisibilityActor(req))),
+    );
+    // An agent manages its own routines, those of the person its run works for,
+    // and team-owned routines for teams it belongs to.
+    if (
+      routine.assigneeAgentId !== req.actor.agentId &&
+      !isOwnerTeamMember &&
+      !(await agentActsForRoutinePerson(req, routine))
+    ) {
       throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
     }
     return routine;
@@ -211,7 +242,13 @@ export function routineRoutes(
       throw responsibilitiesDisabledError();
     }
     const ownerUserId = filters.responsibilityId || unfiled === "true" ? await dashboardOwner(db, req, companyId) : undefined;
-    const listFilters = { ...filters, ownerUserId, ...(q ? { query: q } : {}), ...(unfiled === "true" ? { unfiled: true } : {}) };
+    const listFilters = {
+      ...filters,
+      ownerUserId,
+      ...(q ? { query: q } : {}),
+      ...(unfiled === "true" ? { unfiled: true } : {}),
+      ...(typeof svc.canActorAccessRoutine === "function" ? { visibilityActor: routineVisibilityActor(req) } : {}),
+    };
     if (view === "autocomplete") {
       const result = await svc.listAutocomplete(companyId, listFilters);
       res.json(result);
@@ -269,6 +306,10 @@ export function routineRoutes(
     if (typeof svc.hydrateDetail === "function") {
       const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
       if (!routine) return;
+      if (!(await canAccessRoutine(req, routine))) {
+        res.status(404).json({ error: "Routine not found" });
+        return;
+      }
       const [detail, allowedToChangeResponsibleUser] = await Promise.all([
         svc.hydrateDetail(routine),
         canChangeResponsibleUser(req, routine.companyId),
@@ -278,6 +319,19 @@ export function routineRoutes(
     }
     const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
+    if (!(await canAccessRoutine(req, {
+      companyId: detail.companyId,
+      visibility: detail.visibility ?? "open",
+      ownerTeamId: detail.ownerTeamId ?? null,
+      projectId: detail.projectId,
+      responsibleUserId: detail.responsibleUserId,
+      createdByUserId: detail.createdByUserId,
+      assigneeAgentId: detail.assigneeAgentId,
+      createdByAgentId: detail.createdByAgentId,
+    }))) {
+      res.status(404).json({ error: "Routine not found" });
+      return;
+    }
     res.json({ ...detail, canChangeResponsibleUser: await canChangeResponsibleUser(req, detail.companyId) });
   });
 
@@ -686,6 +740,10 @@ export function routineRoutes(
   router.get("/routines/:id/runs", async (req, res) => {
     const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
     if (!routine) return;
+    if (!(await canAccessRoutine(req, routine))) {
+      res.status(404).json({ error: "Routine not found" });
+      return;
+    }
     const limit = Number(req.query.limit ?? 50);
     const result = await svc.listRunsForRoutine(routine, Number.isFinite(limit) ? limit : 50);
     res.json(result);

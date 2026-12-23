@@ -1,6 +1,7 @@
 import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { textAsUuid } from "../database-id-filter.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
@@ -4493,10 +4494,12 @@ export function createToolGatewayService(
     actingUserId: string | null;
     activeMembership: boolean | null;
     grantsByConnectionId: Map<string, Array<typeof connectionGrants.$inferSelect>>;
-    orgGrantMembersByGrantId: Map<string, string[]>;
+    orgGrantMembersByGrantId: Map<string, Array<{ subjectType: string; subjectId: string }>>;
     delegatedGrantsByConnectionId?: Map<string, Array<typeof connectionGrants.$inferSelect>>;
     managedGitHubSelection?: Promise<Awaited<ReturnType<typeof resolveManagedGitHubIdentitySelection>>>;
     activeMemberRolesByUserId: Map<string, string | null>;
+    agentTeamIds?: string[];
+    userTeamIds?: string[];
   };
 
   type VerifiedRunToolBinding = {
@@ -4617,6 +4620,7 @@ export function createToolGatewayService(
             ? db
                 .select({
                   grantId: connectionGrantMembers.grantId,
+                  subjectType: connectionGrantMembers.subjectType,
                   subjectId: connectionGrantMembers.subjectId,
                 })
                 .from(connectionGrantMembers)
@@ -4629,7 +4633,6 @@ export function createToolGatewayService(
                 )
                 .where(and(
                   eq(connectionGrantMembers.companyId, session.companyId),
-                  eq(connectionGrantMembers.subjectType, "user"),
                   inArray(connectionGrants.connectionId, runCandidateConnectionIds),
                   eq(connectionGrants.kind, "organization"),
                   eq(connectionGrants.isDefault, true),
@@ -4786,13 +4789,13 @@ export function createToolGatewayService(
                     : db
                         .select({
                           grantId: connectionGrantMembers.grantId,
+                          subjectType: connectionGrantMembers.subjectType,
                           subjectId: connectionGrantMembers.subjectId,
                         })
                         .from(connectionGrantMembers)
                         .where(and(
                           eq(connectionGrantMembers.companyId, session.companyId),
                           inArray(connectionGrantMembers.grantId, defaultOrgGrantIds),
-                          eq(connectionGrantMembers.subjectType, "user"),
                         )))
                 : Promise.resolve([]),
               !actingUserId && autonomous && session.agentId
@@ -4827,11 +4830,12 @@ export function createToolGatewayService(
                 : Promise.resolve(undefined),
             ]);
             preloadedEligibleRunConnections = eligibleRunConnections;
-            const orgGrantMembersByGrantId = new Map<string, string[]>();
+            const orgGrantMembersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
             for (const row of orgMemberRows) {
               const list = orgGrantMembersByGrantId.get(row.grantId);
-              if (list) list.push(row.subjectId);
-              else orgGrantMembersByGrantId.set(row.grantId, [row.subjectId]);
+              const entry = { subjectType: row.subjectType, subjectId: row.subjectId };
+              if (list) list.push(entry);
+              else orgGrantMembersByGrantId.set(row.grantId, [entry]);
             }
             let delegatedGrantsByConnectionId: Map<string, Array<typeof connectionGrants.$inferSelect>> | undefined;
             if (delegatedRows !== undefined) {
@@ -4906,6 +4910,33 @@ export function createToolGatewayService(
               const requiredInstructions = authorized.get(tool.connectionId);
               return [requiredInstructions ? { ...tool, requiredInstructions } : tool];
             });
+          } else {
+            // Even outside run-candidate search (e.g. direct discovery), connections
+            // backed exclusively by team grants must remain hidden from non-members
+            // and from agents whose responsibleUser is not in the team.
+            const teamOnlyConnections = connections.filter((connection) => {
+              const active = activeGrantsByConnectionId.get(connection.id) ?? [];
+              return active.some((grant) => grant.kind === "team")
+                && !active.some((grant) => grant.kind === "organization" && grant.isDefault);
+            });
+            if (teamOnlyConnections.length > 0) {
+              const deniedTeamConnectionIds = new Set<string>();
+              await Promise.all(teamOnlyConnections.map(async (connection) => {
+                try {
+                  const grant = await resolveConnectionGrant(session, connection, false, batchContext);
+                  resolvedGrants.set(connection.id, grant);
+                } catch (error) {
+                  if (error instanceof ToolGatewayHttpError && error.status < 500) {
+                    deniedTeamConnectionIds.add(connection.id);
+                    return;
+                  }
+                  throw error;
+                }
+              }));
+              if (deniedTeamConnectionIds.size > 0) {
+                connectedTools = connectedTools.filter((tool) => !tool.connectionId || !deniedTeamConnectionIds.has(tool.connectionId));
+              }
+            }
           }
           if (googleWorkspaceConnections.length) {
             const scopesByConnectionId = new Map(await Promise.all(googleWorkspaceConnections.map(async (connection) => {
@@ -7130,6 +7161,56 @@ export function createToolGatewayService(
         .limit(1);
       return grant;
     };
+    const findTeamGrant = async (): Promise<{
+      grant: typeof connectionGrants.$inferSelect | undefined;
+      hasTeamGrants: boolean;
+    }> => {
+      const teamGrants = batchContext
+        ? (batchContext.grantsByConnectionId.get(connection.id) ?? []).filter(
+            (candidate) => candidate.kind === "team" && candidate.status === "active" && candidate.subjectTeamId,
+          )
+        : await db
+            .select()
+            .from(connectionGrants)
+            .where(
+              and(
+                eq(connectionGrants.companyId, connection.companyId),
+                eq(connectionGrants.connectionId, connection.id),
+                eq(connectionGrants.kind, "team"),
+                eq(connectionGrants.status, "active"),
+              ),
+            );
+      if (teamGrants.length === 0) return { grant: undefined, hasTeamGrants: false };
+      // Anti-confused-deputy: when acting as an agent with a responsibleUserId,
+      // BOTH the agent AND the responsibleUser MUST belong to the grant's team (agent ∩ responsibleUser).
+      if (actingUserId && !(await hasActiveActingUserMembership())) {
+        return { grant: undefined, hasTeamGrants: true };
+      }
+      const agentTeamIds = session.agentId
+        ? (batchContext?.agentTeamIds ?? await getActorTeamIds(db, connection.companyId, "agent", session.agentId))
+        : null;
+      if (batchContext && session.agentId && batchContext.agentTeamIds === undefined) {
+        batchContext.agentTeamIds = agentTeamIds ?? [];
+      }
+      const userTeamIds = actingUserId
+        ? (batchContext?.userTeamIds ?? await getActorTeamIds(db, connection.companyId, "user", actingUserId))
+        : null;
+      if (batchContext && actingUserId && batchContext.userTeamIds === undefined) {
+        batchContext.userTeamIds = userTeamIds ?? [];
+      }
+      const agentTeamSet = agentTeamIds ? new Set(agentTeamIds) : null;
+      const userTeamSet = userTeamIds ? new Set(userTeamIds) : null;
+      // Require at least one principal identity (agent or user) to authorize team grant access.
+      if (!agentTeamSet && !userTeamSet) {
+        return { grant: undefined, hasTeamGrants: true };
+      }
+      const matching = teamGrants.find((candidate) =>
+        Boolean(candidate.subjectTeamId)
+        && (!agentTeamSet || agentTeamSet.has(candidate.subjectTeamId!))
+        && (!userTeamSet || userTeamSet.has(candidate.subjectTeamId!)),
+      );
+      return { grant: matching, hasTeamGrants: true };
+    };
     const findOrganizationGrant = async () => {
       const grant = batchContext
         ? batchContext.grantsByConnectionId
@@ -7149,6 +7230,18 @@ export function createToolGatewayService(
             )
             .limit(1))[0];
       if (!grant) {
+        const teamResult = await findTeamGrant();
+        if (teamResult.grant) return teamResult.grant;
+        if (teamResult.hasTeamGrants) {
+          throw new ToolGatewayHttpError(
+            404,
+            "Team connection grant not found",
+            "team_grant_not_found",
+            {
+              connectionId: connection.id,
+            },
+          );
+        }
         throw new ToolGatewayHttpError(
           409,
           "Organization authorization is required",
@@ -7158,26 +7251,59 @@ export function createToolGatewayService(
           },
         );
       }
-      const memberSubjectIds = batchContext
+      const audienceMembers = batchContext
         ? (batchContext.orgGrantMembersByGrantId.get(grant.id) ?? [])
-        : (await db
-            .select({ subjectId: connectionGrantMembers.subjectId })
+        : await db
+            .select({
+              subjectType: connectionGrantMembers.subjectType,
+              subjectId: connectionGrantMembers.subjectId,
+            })
             .from(connectionGrantMembers)
             .where(
               and(
                 eq(connectionGrantMembers.companyId, connection.companyId),
                 eq(connectionGrantMembers.grantId, grant.id),
-                eq(connectionGrantMembers.subjectType, "user"),
               ),
-            )).map((member) => member.subjectId);
+            );
       const activeAudienceMember = await hasActiveActingUserMembership();
-      if (
-        !isConnectionGrantAudienceAllowed(
+      const hasAgentOrTeamAudience = audienceMembers.some(
+        (member) => member.subjectType === "agent" || member.subjectType === "team",
+      );
+      let audienceAllowed: boolean;
+      if (!hasAgentOrTeamAudience) {
+        const memberSubjectIds = audienceMembers
+          .filter((member) => member.subjectType === "user")
+          .map((member) => member.subjectId);
+        audienceAllowed = isConnectionGrantAudienceAllowed(
           memberSubjectIds,
           actingUserId,
           activeAudienceMember,
-        )
-      ) {
+        );
+      } else if (actingUserId !== null && !activeAudienceMember) {
+        audienceAllowed = false;
+      } else {
+        const userIds = new Set(audienceMembers.filter((m) => m.subjectType === "user").map((m) => m.subjectId));
+        const agentIds = new Set(audienceMembers.filter((m) => m.subjectType === "agent").map((m) => m.subjectId));
+        const teamIds = new Set(audienceMembers.filter((m) => m.subjectType === "team").map((m) => m.subjectId));
+        const [agentTeamIds, userTeamIds] = teamIds.size > 0
+          ? await Promise.all([
+              session.agentId
+                ? (batchContext?.agentTeamIds ?? getActorTeamIds(db, connection.companyId, "agent", session.agentId))
+                : Promise.resolve([] as string[]),
+              actingUserId
+                ? (batchContext?.userTeamIds ?? getActorTeamIds(db, connection.companyId, "user", actingUserId))
+                : Promise.resolve([] as string[]),
+            ])
+          : [[], []];
+        const userAllowed = actingUserId === null
+          || userIds.has(actingUserId)
+          || userTeamIds.some((id) => teamIds.has(id));
+        const agentAllowed = !session.agentId
+          || agentIds.has(session.agentId)
+          || agentTeamIds.some((id) => teamIds.has(id));
+        audienceAllowed = userAllowed && agentAllowed;
+      }
+      if (!audienceAllowed) {
         throw new ToolGatewayHttpError(
           403,
           "The acting user is not in this grant's audience",

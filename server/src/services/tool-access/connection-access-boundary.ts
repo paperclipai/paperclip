@@ -8,6 +8,7 @@ import {
 } from "@paperclipai/db";
 import { DEFAULT_TRUST_PRESET } from "@paperclipai/shared";
 import { isConnectionAccessProfile } from "../tool-profile-binding-precedence.js";
+import { getActorTeamIds } from "../authorization-read-scope.js";
 
 type ReadDb = Pick<Db, "select">;
 
@@ -94,7 +95,7 @@ export async function readConnectionAccessBoundaries(
   if (uniqueIds.length === 0) return result;
 
   const missingConnectionIds = uniqueIds.filter((id) => !input.knownConnections?.has(id));
-  const [connectionRows, installRows, managedProfileRows] = await Promise.all([
+  const [connectionRows, installRows, managedProfileRows, agentTeamIds] = await Promise.all([
     missingConnectionIds.length > 0
       ? db
           .select({
@@ -134,7 +135,11 @@ export async function readConnectionAccessBoundaries(
           sql`${toolProfiles.metadata}->>'source' = 'connection_intent' and (${toolProfiles.metadata}->>'connectionId') = any(${sql.param(uniqueIds)}::text[])`,
         ),
       )),
+    input.agentId
+      ? getActorTeamIds(db, input.companyId, "agent", input.agentId)
+      : Promise.resolve([] as string[]),
   ]);
+  const agentTeamIdSet = new Set(agentTeamIds);
 
   const metaByConnectionId = new Map<string, KnownConnectionAccessMeta>();
   if (input.knownConnections) {
@@ -193,7 +198,8 @@ export async function readConnectionAccessBoundaries(
     const hasAnyInstalls = installs.length > 0;
     const installedDirectlyForAgent = Boolean(
       input.agentId && installs.some((install) =>
-        install.targetType === "agent" && install.targetId === input.agentId,
+        (install.targetType === "agent" && install.targetId === input.agentId)
+        || (install.targetType === "team" && agentTeamIdSet.has(install.targetId)),
       ),
     );
     const installedForAgent = Boolean(
@@ -229,7 +235,7 @@ export async function readConnectionAccessBoundaries(
 export async function defaultConnectionProfileBindingTargets(
   db: ReadDb,
   connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "config">,
-): Promise<Array<{ targetType: "company" | "agent"; targetId: string }>> {
+): Promise<Array<{ targetType: "company" | "agent" | "team"; targetId: string }>> {
   const existingInstalls = await db
     .select({ targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
     .from(toolConnectionInstalls)
@@ -242,8 +248,9 @@ export async function defaultConnectionProfileBindingTargets(
       return [{ targetType: "company", targetId: connection.companyId }];
     }
     return existingInstalls
-      .filter((install) => install.targetType === "agent")
-      .map((install) => ({ targetType: "agent", targetId: install.targetId }));
+      .filter((install): install is { targetType: "agent" | "team"; targetId: string } =>
+        install.targetType === "agent" || install.targetType === "team")
+      .map((install) => ({ targetType: install.targetType, targetId: install.targetId }));
   }
   if (hasAgentAccessConfiguredMarker(connection.config)) {
     return [];

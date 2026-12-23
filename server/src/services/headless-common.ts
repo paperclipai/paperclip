@@ -42,6 +42,7 @@ import {
   issueReadSqlCondition,
   type AuthorizationActor,
 } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import {
   appendBoardEvent,
   appendBoardEvents,
@@ -597,6 +598,7 @@ export async function findInaccessibleChannelIds(
     companyId: string;
     path: string;
     visibility: string;
+    ownerTeamId?: string | null;
     createdByUserId: string | null;
     createdByAgentId: string | null;
   }>,
@@ -608,7 +610,28 @@ export async function findInaccessibleChannelIds(
     ? companyChannels.filter((c) => c.visibility === "private").map((c) => c.id)
     : [];
 
+  const [agentTeamIds, userTeamIds, responsibleUserTeamIds] =
+    privateChannelIds.length > 0
+      ? await Promise.all([
+          actor.agentId
+            ? getActorTeamIds(dbOrTx, companyId, "agent", actor.agentId)
+            : Promise.resolve([]),
+          actor.userId
+            ? getActorTeamIds(dbOrTx, companyId, "user", actor.userId)
+            : Promise.resolve([]),
+          actor.agentId && actor.responsibleUserId && actor.responsibleUserId !== actor.userId
+            ? getActorTeamIds(dbOrTx, companyId, "user", actor.responsibleUserId)
+            : Promise.resolve([]),
+        ])
+      : [[], [], []];
+
+  const actorTeamIdSet = new Set([...agentTeamIds, ...userTeamIds]);
+  const responsibleUserTeamIdSet = new Set(
+    actor.responsibleUserId === actor.userId ? userTeamIds : responsibleUserTeamIds,
+  );
+
   const memberChannelIds = new Set<string>();
+  const responsibleUserMemberChannelIds = new Set<string>();
   if (privateChannelIds.length > 0 && (actor.agentId || actor.userId)) {
     const subjectConditions = [];
     if (actor.agentId) {
@@ -627,6 +650,14 @@ export async function findInaccessibleChannelIds(
         ),
       );
     }
+    if (actorTeamIdSet.size > 0) {
+      subjectConditions.push(
+        and(
+          eq(channelAccessMembers.subjectType, "team"),
+          inArray(channelAccessMembers.subjectId, [...actorTeamIdSet]),
+        ),
+      );
+    }
     const rows = await dbOrTx
       .select({ channelId: channelAccessMembers.channelId })
       .from(channelAccessMembers)
@@ -639,6 +670,36 @@ export async function findInaccessibleChannelIds(
       );
     for (const r of rows) {
       memberChannelIds.add(r.channelId);
+    }
+
+    if (actor.agentId && actor.responsibleUserId) {
+      const respConditions = [
+        and(
+          eq(channelAccessMembers.subjectType, "user"),
+          eq(channelAccessMembers.subjectId, actor.responsibleUserId),
+        ),
+      ];
+      if (responsibleUserTeamIdSet.size > 0) {
+        respConditions.push(
+          and(
+            eq(channelAccessMembers.subjectType, "team"),
+            inArray(channelAccessMembers.subjectId, [...responsibleUserTeamIdSet]),
+          ),
+        );
+      }
+      const respRows = await dbOrTx
+        .select({ channelId: channelAccessMembers.channelId })
+        .from(channelAccessMembers)
+        .where(
+          and(
+            eq(channelAccessMembers.companyId, companyId),
+            inArray(channelAccessMembers.channelId, privateChannelIds),
+            or(...respConditions),
+          ),
+        );
+      for (const r of respRows) {
+        responsibleUserMemberChannelIds.add(r.channelId);
+      }
     }
   }
 
@@ -658,50 +719,67 @@ export async function findInaccessibleChannelIds(
     const isCreator =
       (actor.agentId && ch.createdByAgentId === actor.agentId) ||
       (actor.userId && ch.createdByUserId === actor.userId);
-    if (!isCreator && !memberChannelIds.has(ch.id)) {
+    const isOwnerTeamMember = Boolean(ch.ownerTeamId && actorTeamIdSet.has(ch.ownerTeamId));
+    const actorAllowed = isCreator || isOwnerTeamMember || memberChannelIds.has(ch.id);
+    if (!actorAllowed) {
       inaccessible.push(ch.id);
+      continue;
+    }
+    if (actor.agentId && actor.responsibleUserId) {
+      const respAllowed =
+        ch.createdByUserId === actor.responsibleUserId ||
+        Boolean(ch.ownerTeamId && responsibleUserTeamIdSet.has(ch.ownerTeamId)) ||
+        responsibleUserMemberChannelIds.has(ch.id);
+      if (!respAllowed) {
+        inaccessible.push(ch.id);
+      }
     }
   }
   return inaccessible;
 }
 
-export async function canAccessChannel(
+async function canPrincipalAccessPrivateChannel(
   dbOrTx: DbOrTx,
   channel: {
     id: string;
     companyId: string;
-    visibility: string;
+    ownerTeamId?: string | null;
     createdByUserId: string | null;
     createdByAgentId: string | null;
   },
-  actor: HeadlessActorContext,
+  principal: { subjectType: "user" | "agent"; subjectId: string },
 ): Promise<boolean> {
-  if (channel.companyId !== actor.companyId) return false;
-  if (channel.visibility !== "private") return true;
-  if (actor.isInstanceAdmin || actor.principalType === "local_trusted") {
+  if (principal.subjectType === "agent" && channel.createdByAgentId === principal.subjectId) {
     return true;
   }
-  if (actor.agentId && channel.createdByAgentId === actor.agentId) return true;
-  if (actor.userId && channel.createdByUserId === actor.userId) return true;
+  if (principal.subjectType === "user" && channel.createdByUserId === principal.subjectId) {
+    return true;
+  }
 
-  const subjectConditions = [];
-  if (actor.agentId) {
+  const teamIds = await getActorTeamIds(
+    dbOrTx,
+    channel.companyId,
+    principal.subjectType,
+    principal.subjectId,
+  );
+  if (channel.ownerTeamId && teamIds.includes(channel.ownerTeamId)) {
+    return true;
+  }
+
+  const subjectConditions = [
+    and(
+      eq(channelAccessMembers.subjectType, principal.subjectType),
+      eq(channelAccessMembers.subjectId, principal.subjectId),
+    ),
+  ];
+  if (teamIds.length > 0) {
     subjectConditions.push(
       and(
-        eq(channelAccessMembers.subjectType, "agent"),
-        eq(channelAccessMembers.subjectId, actor.agentId),
+        eq(channelAccessMembers.subjectType, "team"),
+        inArray(channelAccessMembers.subjectId, teamIds),
       ),
     );
   }
-  if (actor.userId) {
-    subjectConditions.push(
-      and(
-        eq(channelAccessMembers.subjectType, "user"),
-        eq(channelAccessMembers.subjectId, actor.userId),
-      ),
-    );
-  }
-  if (subjectConditions.length === 0) return false;
 
   const [member] = await dbOrTx
     .select({ id: channelAccessMembers.id })
@@ -715,6 +793,49 @@ export async function canAccessChannel(
     .limit(1);
 
   return Boolean(member);
+}
+
+export async function canAccessChannel(
+  dbOrTx: DbOrTx,
+  channel: {
+    id: string;
+    companyId: string;
+    visibility: string;
+    ownerTeamId?: string | null;
+    createdByUserId: string | null;
+    createdByAgentId: string | null;
+  },
+  actor: HeadlessActorContext,
+): Promise<boolean> {
+  if (channel.companyId !== actor.companyId) return false;
+  if (channel.visibility !== "private") return true;
+  if (actor.isInstanceAdmin || actor.principalType === "local_trusted") {
+    return true;
+  }
+
+  if (actor.agentId) {
+    const agentAllowed = await canPrincipalAccessPrivateChannel(dbOrTx, channel, {
+      subjectType: "agent",
+      subjectId: actor.agentId,
+    });
+    if (!agentAllowed) return false;
+    if (actor.responsibleUserId) {
+      return canPrincipalAccessPrivateChannel(dbOrTx, channel, {
+        subjectType: "user",
+        subjectId: actor.responsibleUserId,
+      });
+    }
+    return true;
+  }
+
+  if (actor.userId) {
+    return canPrincipalAccessPrivateChannel(dbOrTx, channel, {
+      subjectType: "user",
+      subjectId: actor.userId,
+    });
+  }
+
+  return false;
 }
 
 export async function assertCanonicalIssueAccessForActor(

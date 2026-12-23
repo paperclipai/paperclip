@@ -5,6 +5,7 @@ import {
   recordDatabases,
   records,
   recordViews,
+  teams,
   type Db,
   type RecordColumnRow,
   type RecordDatabaseRow,
@@ -25,7 +26,7 @@ import {
   type UpdateRecordColumnInput,
   type UpdateRecordDatabaseInput,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, notFound } from "../../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
 import {
@@ -306,6 +307,31 @@ export async function createDatabase(
       );
     }
 
+    let resolvedAccessMode = input.accessMode;
+    const ownerTeamId = input.ownerTeamId ?? null;
+    if (ownerTeamId) {
+      const [ownerTeam] = await tx
+        .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (resolvedAccessMode === undefined) {
+        resolvedAccessMode =
+          ownerTeam.defaultResourceVisibility === "team_private"
+            ? "restricted"
+            : "company_open";
+      }
+    }
+
     const now = new Date();
     let createdDb: RecordDatabaseRow;
     try {
@@ -321,7 +347,8 @@ export async function createDatabase(
           instructions: input.instructions ?? null,
           useTitleInNaturalKey: input.useTitleInNaturalKey ?? false,
           naturalKeyColumnIds: [],
-          accessMode: input.accessMode ?? "company_open",
+          accessMode: resolvedAccessMode ?? "company_open",
+          ownerTeamId,
           schemaVersion: 1,
           createdByUserId: actor?.userId ?? null,
           createdByAgentId: actor?.agentId ?? null,
@@ -522,6 +549,23 @@ export async function updateDatabase(
       nextArchivedAt = null;
     }
 
+    if (input.ownerTeamId !== undefined && input.ownerTeamId !== null) {
+      const [ownerTeam] = await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, input.ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+    }
+
     const [updatedDb] = await tx
       .update(recordDatabases)
       .set({
@@ -534,6 +578,7 @@ export async function updateDatabase(
         useTitleInNaturalKey: naturalSpec.useTitleInNaturalKey,
         naturalKeyColumnIds: naturalSpec.naturalKeyColumnIds,
         ...(input.accessMode !== undefined ? { accessMode: input.accessMode } : {}),
+        ...(input.ownerTeamId !== undefined ? { ownerTeamId: input.ownerTeamId } : {}),
         archivedAt: nextArchivedAt,
         updatedAt: now,
       })

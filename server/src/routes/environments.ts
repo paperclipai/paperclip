@@ -62,7 +62,9 @@ import {
 } from "../services/plugin-environment-driver.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { listPluginLoginTargets } from "../services/login-environment.js";
-import { assertBoard, assertBoardOrgAccess, boardAccessRequired, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrgAccess, assertCompanyAccess, boardAccessRequired, getActorInfo } from "./authz.js";
+import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
+import { z } from "zod";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "../services/environment-custom-image-runtime.js";
@@ -772,14 +774,120 @@ export function environmentRoutes(
     return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
   }
 
+  function environmentActorFromReq(req: Request) {
+    if (req.actor.type === "agent") {
+      return {
+        agentId: req.actor.agentId ?? null,
+        responsibleUserId: null as string | null,
+      };
+    }
+    return {
+      userId: req.actor.userId ?? null,
+    };
+  }
+
+  const addEnvironmentAccessMemberSchema = z.object({
+    subjectType: z.enum(["user", "agent", "team"]),
+    subjectId: z.string().min(1),
+  });
+
   router.get("/companies/:companyId/environments", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
+    const companyId = req.params.companyId as string;
     const [rows, managedSandboxOnly] = await Promise.all([
       svc.list({ status: req.query.status as string | undefined, driver: req.query.driver as string | undefined }),
       isManagedSandboxOnlyInstance(),
     ]);
-    const visible = managedSandboxOnly ? rows.filter((row) => row.driver !== "local") : rows;
+    const baseVisible = managedSandboxOnly ? rows.filter((row) => row.driver !== "local") : rows;
+    let visible = baseVisible;
+    if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+      await authorizeAndAuditTeamBreakGlass(db, {
+        companyId,
+        teamId: null,
+        actor: req.actor,
+        resourceType: "environment",
+        resourceId: companyId,
+      });
+    } else {
+      visible = await svc.filterAccessibleEnvironments(companyId, baseVisible, environmentActorFromReq(req));
+    }
     res.json(visible.map((row) => presentEnvironmentForRead(req, row)));
+  });
+
+  router.get("/companies/:companyId/environments/:id/access-members", async (req, res) => {
+    assertCanReadInstanceEnvironments(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const environmentId = req.params.id as string;
+    const environment = await svc.getById(environmentId);
+    if (!environment) {
+      res.status(404).json({ error: "Environment not found" });
+      return;
+    }
+    res.json(await svc.listAccessMembers(companyId, environmentId));
+  });
+
+  router.post(
+    "/companies/:companyId/environments/:id/access-members",
+    validate(addEnvironmentAccessMemberSchema),
+    async (req, res) => {
+      assertBoard(req);
+      assertCanAccessInstanceEnvironments(req);
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      const environmentId = req.params.id as string;
+      const member = await svc.addAccessMember(companyId, environmentId, {
+        subjectType: req.body.subjectType,
+        subjectId: req.body.subjectId,
+        createdByUserId: req.actor.userId ?? null,
+      });
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        action: "environment.access_member_added",
+        entityType: "environment",
+        entityId: environmentId,
+        details: {
+          memberId: member.id,
+          subjectType: member.subjectType,
+          subjectId: member.subjectId,
+        },
+      });
+      res.status(201).json(member);
+    },
+  );
+
+  router.delete("/companies/:companyId/environments/:id/access-members/:memberId", async (req, res) => {
+    assertBoard(req);
+    assertCanAccessInstanceEnvironments(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const environmentId = req.params.id as string;
+    const memberId = req.params.memberId as string;
+    const deleted = await svc.removeAccessMember(companyId, environmentId, memberId);
+    if (!deleted) {
+      res.status(404).json({ error: "Environment access member not found" });
+      return;
+    }
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "environment.access_member_removed",
+      entityType: "environment",
+      entityId: environmentId,
+      details: {
+        memberId: deleted.id,
+        subjectType: deleted.subjectType,
+        subjectId: deleted.subjectId,
+      },
+    });
+    res.json(deleted);
   });
 
   router.get("/environments/:id/delete-blast-radius", async (req, res) => {
@@ -1168,6 +1276,30 @@ export function environmentRoutes(
     if (!environment || (environment.driver === "local" && (await isManagedSandboxOnlyInstance()))) {
       res.status(404).json({ error: "Environment not found" });
       return;
+    }
+    const queryCompanyId = typeof req.query.companyId === "string" && req.query.companyId.trim()
+      ? req.query.companyId.trim()
+      : req.actor.type === "agent"
+        ? req.actor.companyId ?? null
+        : req.actor.companyIds?.[0] ?? null;
+    if (queryCompanyId) {
+      const allowed = await svc.canActorAccessEnvironment(queryCompanyId, environment.id, environmentActorFromReq(req));
+      if (!allowed) {
+        if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+          const members = await svc.listAccessMembers(queryCompanyId, environment.id);
+          const teamMember = members.find((m) => m.subjectType === "team");
+          await authorizeAndAuditTeamBreakGlass(db, {
+            companyId: queryCompanyId,
+            teamId: teamMember?.subjectId ?? null,
+            actor: req.actor,
+            resourceType: "environment",
+            resourceId: environment.id,
+          });
+        } else {
+          res.status(404).json({ error: "Environment not found" });
+          return;
+        }
+      }
     }
     res.json(presentEnvironmentForRead(req, environment));
   });

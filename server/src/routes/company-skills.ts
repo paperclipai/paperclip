@@ -15,7 +15,9 @@ import { once } from "node:events";
 import type { SkillSourceDiscoveryEvent, SkillSourceUpdateDiff } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
+import { z } from "zod";
+import { activityLog, companySkills, companySkillMutationReceipts, companySkillSources } from "@paperclipai/db";
+import { getActorTeamIds } from "../services/authorization-read-scope.js";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { Router, type Request } from "express";
@@ -94,6 +96,11 @@ import {
   type SkillPolicyDecision,
   type SkillPolicyEvaluationResource,
 } from "@paperclipai/shared";
+
+const skillSourceCreateRouteSchema = skillSourceCreateSchema.extend({
+  accessScope: z.enum(["company", "projects", "teams"]).optional(),
+  teamIds: z.array(z.string().uuid()).max(500).optional(),
+});
 
 type SkillTelemetryInput = {
   key: string;
@@ -508,7 +515,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     res.json(await sourceOperation(req, companyId, context => sourceSvc.preview(req.body, context)));
   });
-  router.post("/companies/:companyId/skill-sources", validate(skillSourceCreateSchema), async (req, res) => {
+  router.post("/companies/:companyId/skill-sources", validate(skillSourceCreateRouteSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const created = await sourceOperation(req, companyId, context => sourceSvc.create(companyId, req.body, context));
     emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_connected", skillCount: created.imported?.length ?? created.source?.entries?.length });
@@ -940,13 +947,26 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const skill = await svc.getById(companyId, skillId);
       let skillProjectId: string | undefined;
       if (skill?.accessSourceId) {
-        const bindings = await skillAccessService(db).projectIds(companyId, skill.accessSourceId);
-        const testActor: AuthorizationActor = { type: "agent", agentId: req.body.agentId, companyId, source: "agent_key",
-          onBehalfOfUserId: req.actor.source === "local_implicit" ? null : req.actor.userId ?? req.actor.onBehalfOfUserId };
-        for (const binding of bindings) {
-          if ((await access.decide({ actor: testActor, action: "project:read", resource: { type: "project", companyId, projectId: binding.projectId } })).allowed) { skillProjectId = binding.projectId; break; }
+        const [accessSource] = await db
+          .select({ accessScope: companySkillSources.accessScope })
+          .from(companySkillSources)
+          .where(and(eq(companySkillSources.companyId, companyId), eq(companySkillSources.id, skill.accessSourceId)))
+          .limit(1);
+        if (accessSource?.accessScope === "teams") {
+          const teamBindings = await skillAccessService(db).teamIds(companyId, skill.accessSourceId);
+          const agentTeamIds = new Set(await getActorTeamIds(db, companyId, "agent", req.body.agentId));
+          if (!teamBindings.some((binding) => agentTeamIds.has(binding.teamId))) {
+            throw forbidden("Choose an agent with access to this skill's team.");
+          }
+        } else if (accessSource?.accessScope === "projects") {
+          const bindings = await skillAccessService(db).projectIds(companyId, skill.accessSourceId);
+          const testActor: AuthorizationActor = { type: "agent", agentId: req.body.agentId, companyId, source: "agent_key",
+            onBehalfOfUserId: req.actor.source === "local_implicit" ? null : req.actor.userId ?? req.actor.onBehalfOfUserId };
+          for (const binding of bindings) {
+            if ((await access.decide({ actor: testActor, action: "project:read", resource: { type: "project", companyId, projectId: binding.projectId } })).allowed) { skillProjectId = binding.projectId; break; }
+          }
+          if (!skillProjectId) throw forbidden("Choose an agent with access to this skill's project.");
         }
-        if (!skillProjectId) throw forbidden("Choose an agent with access to this skill's project.");
       }
       const result = await svc.createTestRun(companyId, skillId, req.body, skillActor(req), {
         createHarnessIssue: async (harnessIssue) => {

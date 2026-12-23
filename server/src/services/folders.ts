@@ -1,6 +1,6 @@
-import { and, asc, eq, max, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, max, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySkills, folders, routines } from "@paperclipai/db";
+import { companySkills, folders, routines, teams } from "@paperclipai/db";
 import type {
   CreateFolder,
   Folder,
@@ -11,6 +11,9 @@ import type {
   UpdateFolder,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import type { AuthorizationActor } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
+import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
 
 const MAX_FOLDER_DEPTH = 4;
 const MAX_ANCESTOR_WALK_DEPTH = 64;
@@ -62,6 +65,8 @@ function buildFolderViews(rows: FolderRow[]) {
       parentId: row.parentId ?? null,
       systemKey: row.systemKey ?? null,
       color: row.color ?? null,
+      visibility: (row.visibility === "private" ? "private" : "open"),
+      ownerTeamId: row.ownerTeamId ?? null,
       path: parentView ? `${parentView.path}/${row.slug}` : row.slug,
       depth: (parentView?.depth ?? 0) + 1,
     };
@@ -187,7 +192,75 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return folderRows.map((row) => views.get(row.id)!);
   }
 
-  async function list(companyId: string, kind: FolderKind): Promise<FolderListResult> {
+  async function canActorReadFolder(
+    companyId: string,
+    folder: Pick<Folder, "id" | "visibility" | "ownerTeamId">,
+    actor?: AuthorizationActor,
+    opts?: { breakGlass?: boolean },
+  ): Promise<boolean> {
+    if (!actor || folder.visibility !== "private") return true;
+    if (
+      actor.type === "board" &&
+      (actor.source === "local_implicit" ||
+        (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
+    ) {
+      return true;
+    }
+    if (folder.ownerTeamId) {
+      if (actor.type === "agent" && actor.agentId) {
+        const agentTeams = await getActorTeamIds(db, companyId, "agent", actor.agentId);
+        if (agentTeams.includes(folder.ownerTeamId)) {
+          const responsibleUserIds = [
+            ...new Set(
+              [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+                (id): id is string => Boolean(id),
+              ),
+            ),
+          ];
+          if (responsibleUserIds.length === 0) return true;
+          const respTeamLists = await Promise.all(
+            responsibleUserIds.map((uid) => getActorTeamIds(db, companyId, "user", uid)),
+          );
+          if (respTeamLists.every((list) => list.includes(folder.ownerTeamId!))) {
+            return true;
+          }
+        }
+      } else if (actor.type === "board" && actor.userId) {
+        const userTeams = await getActorTeamIds(db, companyId, "user", actor.userId);
+        if (userTeams.includes(folder.ownerTeamId)) return true;
+      }
+    }
+    if (opts?.breakGlass === true) {
+      await authorizeAndAuditTeamBreakGlass(db, {
+        companyId,
+        teamId: folder.ownerTeamId ?? null,
+        actor,
+        resourceType: "folder",
+        resourceId: folder.id,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async function getById(
+    companyId: string,
+    folderId: string,
+    actor?: AuthorizationActor,
+    opts?: { breakGlass?: boolean },
+  ): Promise<Folder | null> {
+    const folder = await getFolder(companyId, folderId);
+    if (!folder) return null;
+    if (!(await canActorReadFolder(companyId, folder, actor, opts))) return null;
+    return folder;
+  }
+
+  async function list(
+    companyId: string,
+    kind: FolderKind,
+    actor?: AuthorizationActor,
+    opts?: { breakGlass?: boolean },
+  ): Promise<FolderListResult> {
     const [folderRows, countRows] = await Promise.all([
       getRows(companyId, kind),
       kind === "routine" ? routineCounts(companyId) : skillCounts(companyId),
@@ -195,12 +268,18 @@ export function folderService(db: Db, mutationLockHeld = false) {
     const views = buildFolderViews(folderRows);
     const countsByFolderId = new Map<string | null, number>();
     for (const row of countRows) countsByFolderId.set(row.folderId ?? null, Number(row.count ?? 0));
+    const visibleFolders: Array<Folder & { itemCount: number }> = [];
+    for (const row of folderRows) {
+      const view = views.get(row.id)!;
+      if (actor && !(await canActorReadFolder(companyId, view, actor, opts))) continue;
+      visibleFolders.push({
+        ...view,
+        itemCount: countsByFolderId.get(row.id) ?? 0,
+      });
+    }
     return {
       kind,
-      folders: folderRows.map((row) => ({
-        ...views.get(row.id)!,
-        itemCount: countsByFolderId.get(row.id) ?? 0,
-      })),
+      folders: visibleFolders,
       allCount: Array.from(countsByFolderId.values()).reduce((sum, count) => sum + count, 0),
       unfiledCount: countsByFolderId.get(null) ?? 0,
     };
@@ -290,11 +369,42 @@ export function folderService(db: Db, mutationLockHeld = false) {
     }
     await assertNoSlugConflict(companyId, input.kind, parentId, slug);
     const position = input.position ?? await nextPosition(companyId, input.kind, parentId);
+    const ownerTeamId = input.ownerTeamId ?? null;
+    let visibility: "open" | "private" | undefined = input.visibility;
+    if (ownerTeamId) {
+      const [ownerTeam] = await db
+        .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (visibility === undefined) {
+        visibility = ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
+      }
+    }
     let row: FolderRow;
     try {
       row = await db
         .insert(folders)
-        .values({ companyId, kind: input.kind, parentId, name, slug, color: normalizeColor(input.color) ?? null, position })
+        .values({
+          companyId,
+          kind: input.kind,
+          parentId,
+          name,
+          slug,
+          color: normalizeColor(input.color) ?? null,
+          visibility: visibility ?? "open",
+          ownerTeamId,
+          position,
+        })
         .returning()
         .then((rows) => rows[0]!);
     } catch (error) {
@@ -304,12 +414,20 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return (await getFolder(companyId, row.id))!;
   }
 
-  async function update(companyId: string, folderId: string, patch: UpdateFolder): Promise<Folder | null> {
+  async function update(
+    companyId: string,
+    folderId: string,
+    patch: UpdateFolder,
+    actor?: AuthorizationActor,
+  ): Promise<Folder | null> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).update(companyId, folderId, patch));
+      return withCompanyFolderLock(companyId, (lockedDb) =>
+        folderService(lockedDb, true).update(companyId, folderId, patch, actor),
+      );
     }
     const existing = await getFolder(companyId, folderId);
     if (!existing) return null;
+    if (actor && !(await canActorReadFolder(companyId, existing, actor))) return null;
     await assertMutableFolder(companyId, existing);
     const name = patch.name === undefined ? existing.name : normalizeName(patch.name);
     const slug = patch.slug ?? (patch.name === undefined ? existing.slug : normalizeFolderSlug(name));
@@ -317,6 +435,22 @@ export function folderService(db: Db, mutationLockHeld = false) {
       throw forbidden("Reserved skill folders are system-managed");
     }
     await assertNoSlugConflict(companyId, existing.kind, existing.parentId, slug, existing.id);
+    if (patch.ownerTeamId !== undefined && patch.ownerTeamId !== null) {
+      const [ownerTeam] = await db
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, patch.ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+    }
     try {
       await db
         .update(folders)
@@ -324,6 +458,8 @@ export function folderService(db: Db, mutationLockHeld = false) {
           name,
           slug,
           color: patch.color === undefined ? existing.color : normalizeColor(patch.color),
+          ...(patch.visibility !== undefined ? { visibility: patch.visibility } : {}),
+          ...(patch.ownerTeamId !== undefined ? { ownerTeamId: patch.ownerTeamId } : {}),
           position: patch.position ?? existing.position,
           updatedAt: new Date(),
         })
@@ -687,6 +823,8 @@ export function folderService(db: Db, mutationLockHeld = false) {
     deleteFolder,
     moveItem,
     getFolder,
+    getById,
+    canActorReadFolder,
     descendantIds,
     validateSkillFolder,
     ensureMyFolder,
