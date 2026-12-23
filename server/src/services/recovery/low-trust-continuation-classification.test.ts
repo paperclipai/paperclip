@@ -83,7 +83,7 @@ describe("low-trust preflight denial continuation", () => {
       maxAttempts: 0,
       errorCode: code,
     });
-    expect(classifyAdapterFailureForRecovery({ errorCode: code, error: code, resultJson: null, finishedAt: null })).toEqual({
+    expect(classifyAdapterFailureForRecovery({ errorCode: code, error: code, resultJson: null })).toEqual({
       kind: "configuration_incomplete",
     });
     expect(isConfigurationIncompleteFailedRun({ errorCode: code })).toBe(true);

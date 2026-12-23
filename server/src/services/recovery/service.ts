@@ -605,10 +605,10 @@ type LatestIssueRun =
       | "livenessState"
       | "startedAt"
       | "createdAt"
-      | "finishedAt"
     > & {
       resultJson?: unknown;
       rowVersion?: string;
+      finishedAt?: Date | null;
       retryOfRunId?: string | null;
       scheduledRetryReason?: string | null;
       runnerProfileJson?: unknown;
