@@ -110,15 +110,13 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     lowTrust: boolean,
   ): ToolConnection[] {
     if (!lowTrust) return installedConnections;
-    return installedConnections
-      .map((connection) => {
-        const directInstalls = connection.installs?.filter(
-          (install) => install.targetType === "agent" && install.targetId === agentId,
-        );
-        if (!directInstalls || directInstalls.length === 0) return null;
-        return { ...connection, installs: directInstalls };
-      })
-      .filter((connection): connection is ToolConnection => connection !== null);
+    return installedConnections.flatMap((connection) => {
+      const directInstalls = connection.installs?.filter(
+        (install) => install.targetType === "agent" && install.targetId === agentId,
+      );
+      if (!directInstalls || directInstalls.length === 0) return [];
+      return [{ ...connection, installs: directInstalls }];
+    });
   }
 
   async function readEffectiveProfileState(

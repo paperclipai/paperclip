@@ -387,10 +387,10 @@ export function createToolAccessDecisionCache(): ToolAccessDecisionCache {
  * for that id; an existing entry is never replaced.
  */
 export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows: {
-  agent?: { companyId: string; agentId: string };
-  run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
-  issue?: { id: string; companyId: string; projectId: string | null };
-  project?: { id: string; companyId: string };
+  agent?: { companyId: string; agentId: string; permissions?: unknown };
+  run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null; executionPolicy?: unknown };
+  issue?: { id: string; companyId: string; projectId: string | null; executionPolicy?: unknown };
+  project?: { id: string; companyId: string; executionWorkspacePolicy?: unknown };
   connections?: ReadonlyArray<{
     id: string;
     companyId: string;
@@ -429,13 +429,29 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
       cacheState?.resolved.set(key, value);
     }
   };
-  if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId }]);
-  if (rows.run) {
-    const { id, ...run } = rows.run;
-    seed(`run:${id}`, [run]);
+  if (rows.agent && "permissions" in rows.agent) {
+    seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{
+      id: rows.agent.agentId,
+      permissions: rows.agent.permissions ?? null,
+    }]);
   }
-  if (rows.issue) seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
-  if (rows.project) seed(`project:${rows.project.id}`, [{ companyId: rows.project.companyId }]);
+  if (rows.run && "executionPolicy" in rows.run) {
+    const { id, ...run } = rows.run;
+    seed(`run:${id}`, [{ ...run, executionPolicy: run.executionPolicy ?? null }]);
+  }
+  if (rows.issue && "executionPolicy" in rows.issue) {
+    seed(`issue:${rows.issue.id}`, [{
+      companyId: rows.issue.companyId,
+      projectId: rows.issue.projectId,
+      executionPolicy: rows.issue.executionPolicy ?? null,
+    }]);
+  }
+  if (rows.project && "executionWorkspacePolicy" in rows.project) {
+    seed(`project:${rows.project.id}`, [{
+      companyId: rows.project.companyId,
+      executionWorkspacePolicy: rows.project.executionWorkspacePolicy ?? null,
+    }]);
+  }
   if (rows.connections) {
     for (const connection of rows.connections) {
       seed(`connection:${connection.id}`, [{
@@ -3416,6 +3432,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         gatewayId: null,
         connectionTransport: null,
         agentAccessConfigured: false,
+        lowTrust: false,
         applicationId: invocation.applicationId,
         connectionId: invocation.connectionId,
         catalogEntryId: invocation.catalogEntryId,
