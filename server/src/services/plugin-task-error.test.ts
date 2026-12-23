@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { JSONRPC_ERROR_CODES, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
+  classifyPluginTaskRpcError,
   DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE,
   pluginTaskOperationFailureMessage,
+  readPluginRpcErrorCodeName,
 } from "./plugin-task-error.js";
+import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 
 describe("pluginTaskOperationFailureMessage", () => {
   it("returns the runner revision mismatch message instead of the generic unavailable message", () => {
@@ -50,5 +54,94 @@ describe("pluginTaskOperationFailureMessage", () => {
         "storage_grant_unavailable",
       ),
     ).toBe("Project storage access is unavailable or out of date; reconcile the project's storage before retrying");
+  });
+});
+
+describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
+  it("extracts and classifies non-JsonRpcCallError worker, timeout, and transport errors", () => {
+    const workerUnavailable = new PluginWorkerUnavailableError({
+      pluginId: "plugin-1",
+      workerStatus: "stopped",
+      message: "Cannot call \"environmentTask\" — worker is stopped",
+    });
+    expect(readPluginRpcErrorCodeName(workerUnavailable)).toBe("worker_unavailable");
+    expect(classifyPluginTaskRpcError(workerUnavailable, "worker_unavailable", null, null)).toEqual({
+      cause: "worker_unavailable",
+      retryable: true,
+    });
+
+    const wrappedUnavailable = new Error("wrapped", { cause: workerUnavailable });
+    expect(readPluginRpcErrorCodeName(wrappedUnavailable)).toBe("worker_unavailable");
+
+    for (const timeoutError of [
+      new Error("native_execution_startup_expired"),
+      new Error("Task asset preparation timed out"),
+      new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    ]) {
+      const code = readPluginRpcErrorCodeName(timeoutError);
+      expect(code).toBe("timeout");
+      expect(classifyPluginTaskRpcError(timeoutError, code, null, null)).toEqual({
+        cause: "rpc_timeout",
+        retryable: true,
+      });
+    }
+
+    for (const closedOrWorkerError of [
+      new Error("native_execution_startup_completed"),
+      new DOMException("The operation was aborted", "AbortError"),
+      new Error("Plugin worker changed during task preparation"),
+      new Error("Plugin is held for idle sleep"),
+      new Error("Plugin startup group is retiring"),
+      new Error("Provider inspection concurrency limit reached"),
+    ]) {
+      const code = readPluginRpcErrorCodeName(closedOrWorkerError);
+      expect(code).toBe("worker_unavailable");
+      expect(classifyPluginTaskRpcError(closedOrWorkerError, code, null, null)).toEqual({
+        cause: "worker_unavailable",
+        retryable: true,
+      });
+    }
+
+    const sendFailure = new Error('Failed to send "environmentTask" to worker: write EPIPE');
+    expect(readPluginRpcErrorCodeName(sendFailure)).toBe("worker_unavailable");
+    expect(classifyPluginTaskRpcError(sendFailure, "worker_unavailable", null, null)).toEqual({
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+
+    const transportUnavailable = new Error("Plugin task transport unavailable");
+    expect(readPluginRpcErrorCodeName(transportUnavailable)).toBe("unknown");
+    expect(classifyPluginTaskRpcError(transportUnavailable, "unknown", null, null)).toEqual({
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+  });
+
+  it("maps standard JSON-RPC codes on JsonRpcCallError instead of dropping rpcErrorCode", () => {
+    const methodNotFound = new JsonRpcCallError({
+      code: JSONRPC_ERROR_CODES.METHOD_NOT_FOUND,
+      message: "Method not found",
+    });
+    expect(readPluginRpcErrorCodeName(methodNotFound)).toBe("method_not_implemented");
+    expect(classifyPluginTaskRpcError(methodNotFound, "method_not_implemented", null, null)).toEqual({
+      cause: "method_not_implemented",
+      retryable: false,
+    });
+
+    const internalError = new JsonRpcCallError({
+      code: JSONRPC_ERROR_CODES.INTERNAL_ERROR,
+      message: "Internal error",
+    });
+    expect(readPluginRpcErrorCodeName(internalError)).toBe("unknown");
+    expect(classifyPluginTaskRpcError(internalError, "unknown", null, null)).toEqual({
+      cause: "worker_exception",
+      retryable: true,
+    });
+
+    const workerError = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "boom",
+    });
+    expect(readPluginRpcErrorCodeName(workerError)).toBe("worker_error");
   });
 });

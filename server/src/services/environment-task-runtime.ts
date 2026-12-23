@@ -26,11 +26,7 @@ import { resolveReusableLeaseChainLatest } from "./environment-lease-handoff.js"
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
-  environmentTaskErrorCodeData, PluginEnvironmentTaskError, readEnvironmentTaskErrorCode, ENVIRONMENT_TASK_ERROR_CODES,
-  PluginWorkspaceOperationError, readWorkspaceOperationFailureReason, WORKSPACE_OPERATION_FAILURE_REASONS,
-  workspaceOperationErrorData,
-  type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult,
-  type PluginEnvironmentTaskErrorCode, type PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
+  type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
 import { workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -45,12 +41,10 @@ import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
 
 import {
-  classifyPluginTaskRpcError,
-  isNonRetryablePluginTaskError,
+  buildPluginTaskOperationError,
   PLUGIN_TASK_ERROR_CAUSES,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
-  pluginTaskOperationFailureMessage,
   readPluginRpcErrorCodeName,
   readPluginTaskError,
   type PluginTaskErrorCause,
@@ -155,7 +149,14 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if (!(context instanceof NativeExecutionContext) || !run) {
       throw new Error("native_execution_context_unavailable");
     }
-    context.assertScope({ companyId: input.companyId, agentId: run.agentId, runId: run.id });
+    try {
+      context.assertScope({ companyId: input.companyId, agentId: run.agentId, runId: run.id });
+    } catch (error) {
+      if (error instanceof Error && error.message === "native_execution_context_scope_mismatch") {
+        throw error;
+      }
+      throw buildPluginTaskOperationError(operation.kind, error);
+    }
   }
   const taskId = row.lease.providerLeaseId;
   if (input.expectedTaskId !== undefined && input.expectedTaskId !== taskId) throw new Error("Plugin Runner physical task changed");
@@ -831,34 +832,10 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       message: "Plugin Runner source state unavailable",
       data: environmentTaskErrorData({ status: diagnostic.httpStatus, code: diagnostic.errorCode, reason: diagnostic.reason }),
     });
-    // Worker errors and schema diagnostics can contain request credentials.
-    const innerPluginTaskError = readPluginTaskError(error);
-    const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
-    const credentialWritebackDiagnostic = readPluginTaskCredentialWritebackDiagnostic(error);
-    const code = readEnvironmentTaskErrorCode(error);
-    const rpcErrorCode = readPluginRpcErrorCodeName(error);
-    const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
-    const classification = classifyPluginTaskRpcError(error, rpcErrorCode, code, workspaceFailureReason);
-    const pluginTaskError: PluginTaskOperationErrorMetadata = innerPluginTaskError ?? {
-      operation: operation.kind,
-      ...(code ? { errorCode: code } : {}),
-      ...(rpcErrorCode ? { rpcErrorCode } : {}),
-      ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
-      ...(classification.cause ? { cause: classification.cause } : {}),
-      ...(classification.retryable !== undefined ? { retryable: classification.retryable } : {}),
-    };
-    const message = pluginTaskOperationFailureMessage(pluginTaskError, code, workspaceFailureReason);
-    throw Object.assign(new Error(message),
-      {
-        ...(code
-          ? { data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError(code)) }
-          : workspaceFailureReason
-            ? { data: workspaceOperationErrorData(new PluginWorkspaceOperationError(workspaceFailureReason)) }
-            : {}),
-        pluginTaskError,
-        ...(credentialHandoffReason ? { credentialHandoffReason } : {}),
-        ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
-      });
+    throw buildPluginTaskOperationError(operation.kind, error, {
+      credentialHandoffReason: readPluginTaskCredentialHandoffFailureReason(error),
+      credentialWritebackDiagnostic: readPluginTaskCredentialWritebackDiagnostic(error),
+    });
   }
 }
 
