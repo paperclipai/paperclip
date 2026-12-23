@@ -1059,20 +1059,15 @@ export function runtimePerfExcludedStatementMiddleware(telemetry: RuntimePerfTel
     const normalizedPath = req.path.replace(/\/$/, "");
     const isProbe = PROBE_PATHS.has(normalizedPath);
     const statementsBefore = databaseStatementCount();
-    if (isProbe) telemetry.beginExcludedRequest();
+    telemetry.beginExcludedRequest();
     let finalized = false;
     const finalize = () => {
       if (finalized) return;
       finalized = true;
       const delta = Math.max(0, databaseStatementCount() - statementsBefore);
-      if (isProbe) {
-        telemetry.endExcludedRequest(delta);
-        return;
-      }
-      const authenticated = Boolean(req.actor && req.actor.type !== "none");
-      if (!authenticated || res.statusCode >= 400) {
-        telemetry.recordExcludedStatements(delta);
-      }
+      const actorAnonymous = req.actor !== undefined && req.actor.type === "none";
+      const shouldExclude = isProbe || res.statusCode >= 400 || actorAnonymous;
+      telemetry.endExcludedRequest(shouldExclude ? delta : 0);
     };
     res.once("finish", finalize);
     res.once("close", finalize);
