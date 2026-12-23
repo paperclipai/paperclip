@@ -688,9 +688,10 @@ describe("Antigravity ACP elicitation/create contract", () => {
             openCommand: async () => fx.openOptions().command,
           }),
           stageCredential: async () => ({
-            environment: { GEMINI_API_KEY: "test-antigravity-key" },
-            lifetimeFenceFds: null,
-            lifetimeFenceCandidates: ["fence-test"],
+            path: join(fx.root, "auth.json"),
+            mode: "api_key",
+            lifetimeFenceFds: [42, 43],
+            lifetimeFenceCandidates: [60_001, 60_002, 60_003],
             activateLifetimeOwner: async () => undefined,
             close: async () => undefined,
           }),
