@@ -5,36 +5,49 @@ import { museInvitationsApi } from "@/api/museInvitations";
 import { useAccountIdentity } from "@/api/companies-query";
 import type { MuseConnectionState } from "@/components/new-agent/ExternalAgentInviteContent";
 
+const RECEIVER_SILENCE_MS = 60_000;
+
+function receiverStaleAt(connection: MuseConnection | undefined) {
+  const binding = connection?.binding;
+  if (!connection?.enabled || !binding?.lastReceiverContactAt || !binding.paired
+    || binding.credentialState !== "active" || binding.status === "revoked") return NaN;
+  return Date.parse(binding.lastReceiverContactAt) + binding.contactPersistenceLagMs + RECEIVER_SILENCE_MS + 1;
+}
+
 export function museConnectionState(connection: MuseConnection | undefined,
-  { offline = false, promptUnavailable = false }: { offline?: boolean; promptUnavailable?: boolean } = {}): MuseConnectionState {
+  { offline = false, promptUnavailable = false }: { offline?: boolean; promptUnavailable?: boolean } = {},
+  now = Date.now()): MuseConnectionState {
   const b = connection?.binding;
   const passed = !!b?.paired && b.receiverDetected && b.backgroundReplyVerified;
   const finishing = connection?.canConfigureConnection && ["preparing", "verifying"].includes(connection.agentLifecycleState);
   const ready = passed && b.credentialState === "active" && b.status === "ready" && connection?.agentLifecycleState === "ready"
     && connection.canConfigureConnection && connection.enabled && connection.agentStatus !== "pending_approval";
-  const testing = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) > Date.now();
-  const expiredTest = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) <= Date.now();
+  const testing = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) > now;
+  const expiredTest = !!b?.challengeExpiresAt && Date.parse(b.challengeExpiresAt) <= now;
   return {
     paired: b?.paired ?? false, receiverDetected: b?.receiverDetected ?? false,
     backgroundReplyVerified: b?.backgroundReplyVerified ?? false, ready, finishing, testing,
+    receiverContactStale: !offline && now >= receiverStaleAt(connection),
     problem: offline ? "offline" : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
       : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined,
   };
 }
 
-/** Expire the current test even when polling returns unchanged historical evidence. */
 export function useMuseConnectionState(connection: MuseConnection | undefined,
   options: { offline?: boolean; promptUnavailable?: boolean } = {}) {
   const [, updateClock] = useState(0);
-  const expiresAt = connection?.binding?.challengeExpiresAt;
+  const now = Date.now();
+  const expiresAt = Date.parse(connection?.binding?.challengeExpiresAt ?? "");
+  const staleAt = options.offline ? NaN : receiverStaleAt(connection);
+  const pendingTest = expiresAt > now ? expiresAt : NaN;
+  const pendingContact = staleAt > now ? staleAt : NaN;
   useEffect(() => {
-    if (!expiresAt) return;
-    const delay = Date.parse(expiresAt) - Date.now();
-    if (!Number.isFinite(delay) || delay <= 0) return;
-    const timer = window.setTimeout(() => updateClock(value => value + 1), delay);
-    return () => window.clearTimeout(timer);
-  }, [expiresAt]);
-  return museConnectionState(connection, options);
+    const now = Date.now();
+    const timers = [pendingTest, pendingContact].filter(Number.isFinite)
+      .map(deadline => window.setTimeout(() => updateClock(value => value + 1), Math.max(0, deadline - now)));
+    return () => timers.forEach(timer => window.clearTimeout(timer));
+  }, [pendingTest, pendingContact]);
+  return museConnectionState(connection, options, now);
 }
 
 export function museBindingRevision(binding: MuseBinding) {
