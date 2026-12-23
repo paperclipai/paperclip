@@ -10,6 +10,7 @@ import { CLOUD_TRIAL_EXHAUSTED_ERROR_CODE } from "@paperclipai/shared";
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
 import { createCloudTrialInferenceController } from "./cloud-trial-inference.js";
+import { CloudTrialWorkRequiresModelError } from "./cloud-trial-key-store.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 import {
@@ -83,11 +84,15 @@ function createFakeDb(options: {
             where: async () => agentRows,
           };
         }
+        const emptyQuery: Promise<unknown[]> & {
+          orderBy: () => typeof emptyQuery;
+          limit: () => Promise<unknown[]>;
+        } = Object.assign(Promise.resolve([] as unknown[]), {
+          orderBy: () => emptyQuery,
+          limit: async () => [],
+        });
         return {
-          where: () => ({
-            orderBy: async () => [],
-            limit: async () => [],
-          }),
+          where: () => emptyQuery,
         };
       },
     })),
@@ -1202,6 +1207,278 @@ describe("trial-inference-plugin", () => {
         trialInferenceEnabled: true,
         trialModel: "openrouter/openai/gpt-6-luna",
       });
+    });
+
+    it("blocks fast responses when plugin status reports requiresModelForWork: true", async () => {
+      const resolveCredentialsSpy = vi.fn();
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              requiresModelForWork: true,
+              model: "openrouter/openai/gpt-6-luna",
+              fastResponseModel: "openrouter/google/gemini-2.5-flash-lite",
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            resolveCredentialsSpy();
+            return {
+              baseUrl: "https://trial.example.test/v1",
+              apiKey: "sk-or-v1-should-never-be-called",
+              model: "openrouter/google/gemini-2.5-flash-lite",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      // Remote eligibility check sees requiresModelForWork: true -> ineligible.
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-work-model", {
+          allowRemoteFetch: true,
+        }),
+      ).toBe(false);
+
+      // Cached eligibility check (without remote fetch) also stays ineligible.
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-work-model", {
+          allowRemoteFetch: false,
+        }),
+      ).toBe(false);
+
+      // Direct preparation on a fresh company also fetches status, sees requiresModelForWork: true,
+      // throws CloudTrialWorkRequiresModelError, and never resolves credentials.
+      await expect(
+        controller.prepareCloudTrialFastResponse(db, {
+          companyId: "comp-work-model-direct",
+          agentId: "agent-trial-1",
+          requestId: "req-work-model",
+        }),
+      ).rejects.toBeInstanceOf(CloudTrialWorkRequiresModelError);
+      expect(resolveCredentialsSpy).not.toHaveBeenCalled();
+    });
+
+    it("clears local plugin exhaustion on normal getCompanyStatus reads once credits are restored", async () => {
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (_req, res) => {
+        res.status(200).json({ id: "fast-restored", choices: [] });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      let pluginExhausted = true;
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+            "markTrialInferenceExhausted",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: pluginExhausted,
+              exhaustReason: pluginExhausted ? "budget_exhausted" : null,
+              model: "openrouter/openai/gpt-6-luna",
+              fastResponseModel: "openrouter/google/gemini-2.5-flash-lite",
+              remainingBudgetUsd: pluginExhausted ? 0 : 1.0,
+              limitUsd: 1.0,
+              usageUsd: pluginExhausted ? 1.0 : 0,
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-restored-secret",
+              model: "openrouter/google/gemini-2.5-flash-lite",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          if (method === "markTrialInferenceExhausted") {
+            pluginExhausted = true;
+            return { acknowledged: true };
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      // 1. Mark company locally exhausted.
+      await controller.markExhausted(
+        { companyId: "comp-restored", reason: "openrouter_http_402" },
+        db,
+      );
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-restored", {
+          allowRemoteFetch: false,
+        }),
+      ).toBe(false);
+
+      // 2. Credits are restored on the plugin side, and a normal getCompanyStatus read
+      //    (without refreshUsage: true) observes enabled && !exhausted.
+      pluginExhausted = false;
+      const status = await controller.getCompanyStatus(db, "comp-restored");
+      expect(status.enabled).toBe(true);
+      expect(status.status).toBe("active");
+
+      // 3. Local exhaustion is cleared immediately, unblocking fast responses.
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-restored", {
+          allowRemoteFetch: false,
+        }),
+      ).toBe(true);
+      const prepared = await controller.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-restored",
+        agentId: "agent-trial-1",
+        requestId: "req-restored",
+      });
+      expect(prepared.model).toBe("google/gemini-2.5-flash-lite");
+    });
+
+    it("bounds fast-response trial plugin RPCs to the caller's remaining timeout budget and AbortSignal", async () => {
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+
+      const observedCallTimeouts: Array<{ method: string; timeoutMs?: number }> = [];
+      let hangMethod: "getTrialInferenceStatus" | "resolveTrialInferenceCredentials" =
+        "resolveTrialInferenceCredentials";
+      const workerManager = {
+        isRunning: vi.fn((pluginId: string) => pluginId === "plugin-managed"),
+        getWorker: vi.fn((pluginId: string) =>
+          pluginId === "plugin-managed"
+            ? {
+                processToken: Symbol("plugin-managed"),
+                supportedMethods: [
+                  "getTrialInferenceStatus",
+                  "resolveTrialInferenceCredentials",
+                ],
+              }
+            : undefined,
+        ),
+        call: vi.fn(async (_pluginId: string, method: string, _params: unknown, timeoutMs?: number) => {
+          observedCallTimeouts.push({ method, timeoutMs });
+          if (method === hangMethod) {
+            return await new Promise<never>(() => {});
+          }
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              fastResponseModel: "openrouter/google/gemini-2.5-flash-lite",
+            };
+          }
+          return null;
+        }),
+      } as unknown as PluginWorkerManager;
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+        pluginTimeoutMs: 5_000,
+      });
+
+      // 1. Short caller timeoutMs (80ms) bounds resolveTrialInferenceCredentials well below 5s default.
+      const startBudget = Date.now();
+      await expect(
+        controller.prepareCloudTrialFastResponse(db, {
+          companyId: "comp-budget",
+          agentId: "agent-trial-1",
+          requestId: "req-budget",
+          timeoutMs: 80,
+        }),
+      ).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT });
+      expect(Date.now() - startBudget).toBeLessThan(1_000);
+      const credCall = observedCallTimeouts.find((c) => c.method === "resolveTrialInferenceCredentials");
+      expect(credCall?.timeoutMs).toBeDefined();
+      expect(credCall!.timeoutMs!).toBeLessThanOrEqual(80);
+
+      // 2. AbortSignal cancels a hanging getTrialInferenceStatus + skips credential RPC cleanly.
+      observedCallTimeouts.length = 0;
+      hangMethod = "getTrialInferenceStatus";
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      const startAbort = Date.now();
+      await expect(
+        controller.prepareCloudTrialFastResponse(db, {
+          companyId: "comp-abort",
+          agentId: "agent-trial-1",
+          requestId: "req-abort",
+          timeoutMs: 3_000,
+          signal: ac.signal,
+        }),
+      ).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT });
+      expect(Date.now() - startAbort).toBeLessThan(1_000);
+      expect(
+        observedCallTimeouts.some((c) => c.method === "resolveTrialInferenceCredentials"),
+      ).toBe(false);
+
+      // 3. Aborted signal in eligibility check fails closed immediately without hanging.
+      const acElig = new AbortController();
+      setTimeout(() => acElig.abort(), 30);
+      const startElig = Date.now();
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-abort-elig", {
+          allowRemoteFetch: true,
+          timeoutMs: 3_000,
+          signal: acElig.signal,
+        }),
+      ).toBe(false);
+      expect(Date.now() - startElig).toBeLessThan(1_000);
     });
   });
 });

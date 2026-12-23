@@ -667,7 +667,12 @@ export function createCloudTrialProxy(
   async function isCloudTrialFastResponseEligible(
     db: Db,
     companyId: string,
-    options: { checkHeldIssues?: boolean; allowRemoteFetch?: boolean } = {},
+    options: {
+      checkHeldIssues?: boolean;
+      allowRemoteFetch?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<boolean> {
     const pluginEligible = await pluginProxy.tryCheckPluginFastResponseEligible(db, companyId, options);
     if (pluginEligible !== null) return pluginEligible;
@@ -709,6 +714,8 @@ export function createCloudTrialProxy(
       companyId: string;
       agentId?: string | null;
       requestId: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<PreparedCloudTrialFastResponse> {
     await assertCompanyAiBillingPolicyAllowsConnection(
@@ -821,6 +828,7 @@ export function createCloudTrialProxy(
     resolveFastResponseModel: pluginProxy.resolveFastResponseModel,
     getFastResponseModel: pluginProxy.getCachedFastResponseModel,
     recordPluginFastResponseModelFromStatus: pluginProxy.recordFastResponseModelFromStatus,
+    syncPluginStatusState: pluginProxy.syncPluginStatusState,
     proxyOpenRouterRequest,
     revokeAgentTokens,
     clearCompanyTokens,

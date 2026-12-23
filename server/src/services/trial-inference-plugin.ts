@@ -63,16 +63,31 @@ export interface ValidatedTrialInferenceCredentials {
   headers?: Record<string, string>;
 }
 
+export interface TrialInferenceRpcCallOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 export interface TrialInferencePluginClient {
   readonly pluginId: string;
   readonly pluginKey: string;
   readonly processToken: symbol | null;
-  getStatus(params: TrialInferenceGetStatusParams): Promise<TrialInferenceStatusResult | null>;
+  getStatus(
+    params: TrialInferenceGetStatusParams,
+    callOptions?: TrialInferenceRpcCallOptions,
+  ): Promise<TrialInferenceStatusResult | null>;
   resolveCredentials(
     params: TrialInferenceResolveCredentialsParams,
+    callOptions?: TrialInferenceRpcCallOptions,
   ): Promise<ValidatedTrialInferenceCredentials | null>;
-  markExhausted(params: TrialInferenceMarkExhaustedParams): Promise<TrialInferenceAckResult>;
-  onAgentsMigrated(params: TrialInferenceOnAgentsMigratedParams): Promise<TrialInferenceAckResult>;
+  markExhausted(
+    params: TrialInferenceMarkExhaustedParams,
+    callOptions?: TrialInferenceRpcCallOptions,
+  ): Promise<TrialInferenceAckResult>;
+  onAgentsMigrated(
+    params: TrialInferenceOnAgentsMigratedParams,
+    callOptions?: TrialInferenceRpcCallOptions,
+  ): Promise<TrialInferenceAckResult>;
 }
 
 type ReadyTrialInferencePluginRow = {
@@ -420,26 +435,65 @@ export async function resolveAuthorizedTrialInferencePlugin(
   return null;
 }
 
+function resolveEffectiveRpcTimeoutMs(
+  defaultTimeoutMs: number,
+  overrideTimeoutMs?: number,
+): number {
+  const boundedDefault = clampTrialInferenceTimeoutMs(defaultTimeoutMs);
+  if (overrideTimeoutMs === undefined) return boundedDefault;
+  if (typeof overrideTimeoutMs !== "number" || !Number.isFinite(overrideTimeoutMs)) {
+    return boundedDefault;
+  }
+  if (overrideTimeoutMs <= 0) return 0;
+  return Math.min(boundedDefault, Math.max(1, Math.trunc(overrideTimeoutMs)));
+}
+
 async function callTrialInferenceWithTimeout<M extends HostToWorkerMethodName & TrialInferenceMethodName>(
   plugin: AuthorizedTrialInferencePlugin,
   method: M,
   params: HostToWorkerMethods[M][0],
-  timeoutMs: number,
+  defaultTimeoutMs: number,
+  callOptions?: TrialInferenceRpcCallOptions,
 ): Promise<HostToWorkerMethods[M][1]> {
-  const boundedTimeoutMs = clampTrialInferenceTimeoutMs(timeoutMs);
+  const signal = callOptions?.signal;
+  if (signal?.aborted) {
+    throw new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+      message: `Trial inference RPC "${method}" aborted`,
+    });
+  }
+  const effectiveTimeoutMs = resolveEffectiveRpcTimeoutMs(defaultTimeoutMs, callOptions?.timeoutMs);
+  if (effectiveTimeoutMs <= 0) {
+    throw new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+      message: `Trial inference RPC "${method}" timed out after 0ms`,
+    });
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      plugin.workerManager.call(plugin.pluginId, method, params, boundedTimeoutMs),
+      plugin.workerManager.call(plugin.pluginId, method, params, effectiveTimeoutMs),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           reject(
             new JsonRpcCallError({
               code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
-              message: `Trial inference RPC "${method}" timed out after ${boundedTimeoutMs}ms`,
+              message: `Trial inference RPC "${method}" timed out after ${effectiveTimeoutMs}ms`,
             }),
           );
-        }, boundedTimeoutMs);
+        }, effectiveTimeoutMs);
+        if (signal) {
+          onAbort = () => {
+            reject(
+              new JsonRpcCallError({
+                code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+                message: `Trial inference RPC "${method}" aborted`,
+              }),
+            );
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
       }),
     ]);
   } catch (error) {
@@ -467,13 +521,16 @@ async function callTrialInferenceWithTimeout<M extends HostToWorkerMethodName & 
         code: code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
         message:
           code === PLUGIN_RPC_ERROR_CODES.TIMEOUT
-            ? `Trial inference RPC "${method}" timed out after ${boundedTimeoutMs}ms`
+            ? `Trial inference RPC "${method}" timed out after ${effectiveTimeoutMs}ms`
             : `Trial inference RPC "${method}" failed`,
       });
     }
     throw error;
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
@@ -489,46 +546,58 @@ export function createTrialInferencePluginClient(
     pluginKey: plugin.pluginKey,
     processToken: plugin.processToken,
 
-    async getStatus(params: TrialInferenceGetStatusParams): Promise<TrialInferenceStatusResult | null> {
+    async getStatus(
+      params: TrialInferenceGetStatusParams,
+      callOptions?: TrialInferenceRpcCallOptions,
+    ): Promise<TrialInferenceStatusResult | null> {
       const raw = await callTrialInferenceWithTimeout(
         plugin,
         "getTrialInferenceStatus",
         params,
         timeoutMs,
+        callOptions,
       );
       return validateTrialInferenceStatusResult(raw);
     },
 
     async resolveCredentials(
       params: TrialInferenceResolveCredentialsParams,
+      callOptions?: TrialInferenceRpcCallOptions,
     ): Promise<ValidatedTrialInferenceCredentials | null> {
       const raw: TrialInferenceCredentialsResult | null = await callTrialInferenceWithTimeout(
         plugin,
         "resolveTrialInferenceCredentials",
         params,
         timeoutMs,
+        callOptions,
       );
       return validateTrialInferenceCredentials(raw, now());
     },
 
-    async markExhausted(params: TrialInferenceMarkExhaustedParams): Promise<TrialInferenceAckResult> {
+    async markExhausted(
+      params: TrialInferenceMarkExhaustedParams,
+      callOptions?: TrialInferenceRpcCallOptions,
+    ): Promise<TrialInferenceAckResult> {
       const raw = await callTrialInferenceWithTimeout(
         plugin,
         "markTrialInferenceExhausted",
         params,
         timeoutMs,
+        callOptions,
       );
       return { acknowledged: Boolean(isRecord(raw) && raw.acknowledged === true) };
     },
 
     async onAgentsMigrated(
       params: TrialInferenceOnAgentsMigratedParams,
+      callOptions?: TrialInferenceRpcCallOptions,
     ): Promise<TrialInferenceAckResult> {
       const raw = await callTrialInferenceWithTimeout(
         plugin,
         "notifyTrialAgentsMigrated",
         params,
         timeoutMs,
+        callOptions,
       );
       return { acknowledged: Boolean(isRecord(raw) && raw.acknowledged === true) };
     },

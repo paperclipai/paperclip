@@ -106,7 +106,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       });
       return plugin !== null;
     },
-    async getPluginStatus(db, companyId, refreshUsage = false) {
+    async getPluginStatus(db, companyId, refreshUsage = false, callOptions) {
       const client = await resolveTrialInferencePluginClient(db, {
         companyId,
         method: "getTrialInferenceStatus",
@@ -117,7 +117,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       });
       if (!client) return null;
       try {
-        return await client.getStatus({ companyId, refreshUsage });
+        return await client.getStatus({ companyId, refreshUsage }, callOptions);
       } catch (err) {
         logger.warn(
           { companyId, pluginKey: client.pluginKey, err: err instanceof Error ? err.message : String(err) },
@@ -126,7 +126,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
         return null;
       }
     },
-    async resolvePluginCredentials(db, params) {
+    async resolvePluginCredentials(db, params, callOptions) {
       const client = await resolveTrialInferencePluginClient(db, {
         companyId: params.companyId,
         method: "resolveTrialInferenceCredentials",
@@ -136,7 +136,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
         now,
       });
       if (!client) return null;
-      const creds = await client.resolveCredentials(params);
+      const creds = await client.resolveCredentials(params, callOptions);
       if (!creds) return null;
       return {
         ...creds,
@@ -225,10 +225,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       : DEFAULT_ONBOARDING_VARIANT;
 
     if (pluginStatus) {
-      proxy.recordPluginFastResponseModelFromStatus(companyId, pluginStatus);
-    }
-    if (pluginStatus && !pluginStatus.exhausted && options.refreshUsage) {
-      proxy.clearPluginExhausted(companyId);
+      proxy.syncPluginStatusState(companyId, pluginStatus);
     }
 
     const trialAgentRows = companyAgents.filter((a) => isAgentUsingCloudTrialInference(a.runtimeConfig));
@@ -391,7 +388,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
               companyId: options.companyId,
               refreshUsage: Boolean(options.forceRefresh),
             });
-            proxy.recordPluginFastResponseModelFromStatus(options.companyId, status);
+            proxy.syncPluginStatusState(options.companyId, status);
             const trialInferenceEnabled = Boolean(status?.enabled);
             return {
               onboardingVariant: trialInferenceEnabled

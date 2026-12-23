@@ -847,7 +847,11 @@ export function fastResponseService(
     > &
       Partial<Pick<Request, "connectionId" | "grantId" | "model" | "provider">>,
     lockConfiguration = false,
-    resolveOptions: { skipPluginRuntime?: boolean } = {},
+    resolveOptions: {
+      skipPluginRuntime?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
   ) {
     const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
     const usingCloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
@@ -915,10 +919,21 @@ export function fastResponseService(
             throw forbidden("sponsorship_disabled");
           }
           const cloudTrialController = await getCloudTrialController();
+          const trialDeadlineAt =
+            resolveOptions.timeoutMs !== undefined
+              ? Date.now() + resolveOptions.timeoutMs
+              : undefined;
+          const remainingResolveTrialBudgetMs = () =>
+            trialDeadlineAt !== undefined ? Math.max(0, trialDeadlineAt - Date.now()) : undefined;
           const eligible = await cloudTrialController.isCloudTrialFastResponseEligible(
             tx,
             request.companyId,
-            { checkHeldIssues: true, allowRemoteFetch: !lockConfiguration },
+            {
+              checkHeldIssues: true,
+              allowRemoteFetch: !lockConfiguration,
+              ...(trialDeadlineAt !== undefined ? { timeoutMs: remainingResolveTrialBudgetMs() } : {}),
+              ...(resolveOptions.signal ? { signal: resolveOptions.signal } : {}),
+            },
           );
           if (!eligible) {
             throw unprocessable("disabled");
@@ -926,7 +941,11 @@ export function fastResponseService(
           cloudTrialModel = await cloudTrialController.resolveFastResponseModel(
             tx,
             request.companyId,
-            { allowRemoteFetch: !lockConfiguration },
+            {
+              allowRemoteFetch: !lockConfiguration,
+              ...(trialDeadlineAt !== undefined ? { timeoutMs: remainingResolveTrialBudgetMs() } : {}),
+              ...(resolveOptions.signal ? { signal: resolveOptions.signal } : {}),
+            },
           );
           if (request.model && request.model !== cloudTrialModel) {
             throw forbidden("configuration_changed");
@@ -1299,8 +1318,12 @@ export function fastResponseService(
     let pluginFetch: typeof fetch | undefined;
     let secretId: string | undefined,
       secret: typeof companySecrets.$inferSelect | undefined;
+    const remainingTrialBudgetMs = () => Math.max(0, request.expiresAt.getTime() - Date.now());
     try {
-      selected = await resolve(db, request);
+      selected = await resolve(db, request, false, {
+        timeoutMs: remainingTrialBudgetMs(),
+        signal,
+      });
       const [agent] = request.agentId
         ? await db
             .select({ name: agents.name })
@@ -1439,6 +1462,8 @@ export function fastResponseService(
           try {
             const candidate = await resolve(db, request, false, {
               skipPluginRuntime: true,
+              timeoutMs: remainingTrialBudgetMs(),
+              signal,
             });
             if (candidate.mode === "cloud_trial") {
               trialSelected = candidate;
@@ -1457,6 +1482,8 @@ export function fastResponseService(
               companyId: request.companyId,
               agentId: request.agentId,
               requestId: request.id,
+              timeoutMs: remainingTrialBudgetMs(),
+              signal,
             },
           );
           credential = cloudTrial.credential;
@@ -1469,6 +1496,8 @@ export function fastResponseService(
             companyId: request.companyId,
             agentId: request.agentId,
             requestId: request.id,
+            timeoutMs: remainingTrialBudgetMs(),
+            signal,
           },
         );
         credential = cloudTrial.credential;
