@@ -38,6 +38,7 @@ export type NativeRuntimeResolution =
           | "opencode_server"
           | "claude_managed_agents_api"
           | "aws_agentcore_harness_api"
+          | "azure_foundry_agent_api"
           | "acpx_runtime"
           | "openai_dot_mcp"
           | "grok_bot_mcp"
@@ -131,9 +132,9 @@ export function resolveNativeRuntimeMode(input: {
     if (input.dotEnabled !== true) throw ineligible("paperclip_runner_dot_disabled", "Enable OpenAI Dot in experimental settings before assigning new work.");
   } else if (runnerProfile.provider === "grok_bot" && (input.grokEnabled !== true || !input.enabled)) {
     throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot and Paperclip Runner before assigning new work.");
-  } else if (runnerProfile.provider !== "codex" && runnerProfile.provider !== "opencode"
+  } else if (runnerProfile.provider !== "codex" && runnerProfile.provider !== "opencode" && runnerProfile.provider !== "azure_foundry"
     && !(runnerProfile.provider === "acpx"
-      && (["claude", "copilot", "pi", "antigravity"].includes(runnerProfile.acpxAgent ?? "")))
+      && (["claude", "copilot", "pi", "grok", "antigravity"].includes(runnerProfile.acpxAgent ?? "")))
     && !input.enabled) {
     throw ineligible(
       "paperclip_runner_rollout_disabled",
@@ -236,6 +237,8 @@ export function resolveHeartbeatNativeRuntimeMode(input: {
           ? "claude_managed_agents_api"
           : driverKind === "aws_agentcore_harness_api"
             ? "aws_agentcore_harness_api"
+          : driverKind === "azure_foundry_agent_api"
+            ? "azure_foundry_agent_api"
         : driverKind === "muse_external" ? "muse_external"
         : driverKind === "grok_bot_mcp" ? "grok_bot_mcp"
         : driverKind === "openai_dot_mcp" ? "openai_dot_mcp"

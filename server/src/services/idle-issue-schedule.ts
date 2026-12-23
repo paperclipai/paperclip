@@ -4,7 +4,7 @@ import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { AGENT_STATUSES, issueExecutionPolicySchema, issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import type { ScheduledWake } from "./idle-scheduled-work.js";
-import { onboardingFirstTaskAwaitingUserSql } from "./recovery/onboarding-first-task-wait.js";
+import { awaitingFirstUserInputSql } from "./recovery/onboarding-first-task-wait.js";
 import { completedAgentUnblockRequest, responseDrivenIssueWait } from "./idle-work-proof.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { passiveIdleConversation } from "./conversation-idle-proof.js";
@@ -47,7 +47,7 @@ export async function readIdleIssueSchedule(tx: Pick<Db, "execute">, ownerId: st
       (SELECT jsonb_agg(jsonb_build_array(w.id, w.updated_at, w.kind, w.status, w.source_run_id,
           w.effective_resolver_policy, w.continuation_policy, w.addressee_agent_id, w.addressee_user_id) ORDER BY w.id)
         FROM issue_thread_interactions w WHERE w.issue_id = i.id AND w.status = 'pending') AS response_wait_generation,
-      (${onboardingFirstTaskAwaitingUserSql(sql`i.company_id`, sql`i.id`, sql`i.origin_kind`)}
+      ((${awaitingFirstUserInputSql(sql`i.company_id`, sql`i.id`, sql`i.origin_kind`)})
         AND NOT EXISTS (SELECT 1 FROM heartbeat_runs h WHERE h.company_id = i.company_id
           AND (h.context_snapshot ->> 'issueId' = i.id::text OR h.context_snapshot ->> 'taskId' = i.id::text))) AS untouched_onboarding,
       EXISTS (SELECT 1 FROM issue_relations r LEFT JOIN issues b ON b.id = r.issue_id

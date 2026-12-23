@@ -7,8 +7,8 @@ import { startTranslationDomGuard } from "./translation-dom-guard";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-function translateTextNode(textNode: Text, translated: string) {
-  document.documentElement.classList.add("translated-ltr");
+function translateTextNode(textNode: Text, translated: string, { marker = true } = {}) {
+  if (marker) document.documentElement.classList.add("translated-ltr");
   const font = document.createElement("font");
   font.appendChild(document.createTextNode(translated));
   textNode.parentNode!.replaceChild(font, textNode);
@@ -24,8 +24,8 @@ function translateTextNodeInTwoSteps(textNode: Text, translated: string) {
   return font;
 }
 
-function wrapTextNode(textNode: Text) {
-  document.documentElement.classList.add("translated-ltr");
+function wrapTextNode(textNode: Text, { marker = true } = {}) {
+  if (marker) document.documentElement.classList.add("translated-ltr");
   const font = document.createElement("font");
   textNode.parentNode!.replaceChild(font, textNode);
   font.appendChild(textNode);
@@ -57,6 +57,10 @@ function textNodes(element: Element): Text[] {
 
 function Toggle({ show }: { show: boolean }) {
   return <p>{show ? <i>new</i> : null}{"Running"}</p>;
+}
+
+function IssueMention({ loaded }: { loaded: boolean }) {
+  return <a href="/issues/PAP-1">{loaded ? <svg aria-hidden /> : null}{"PAP-1"}</a>;
 }
 
 describe("startTranslationDomGuard", () => {
@@ -166,6 +170,58 @@ describe("startTranslationDomGuard", () => {
     const added = document.createElement("i");
     expect(parent.insertBefore(added, detached)).toBe(added);
     expect(parent.lastChild).toBe(added);
+  });
+
+  it("reproduces the unmarked-translation insertBefore crash without the guard", () => {
+    act(() => root.render(<IssueMention loaded={false} />));
+    translateTextNode(firstTextNode(container.querySelector("a")!), "PAP-1", { marker: false });
+    expectNotFound(() => act(() => root.render(<IssueMention loaded />)));
+  });
+
+  it("inserts before an unmarked translator's replacement of the reference text", () => {
+    stop = startTranslationDomGuard();
+    act(() => root.render(<IssueMention loaded={false} />));
+    const link = container.querySelector("a")!;
+    const font = translateTextNode(firstTextNode(link), "PAP-1", { marker: false });
+    expect(() => act(() => root.render(<IssueMention loaded />))).not.toThrow();
+    expect(link.firstChild).toBe(container.querySelector("svg"));
+    expect(link.lastChild).toBe(font);
+  });
+
+  it("inserts before an unmarked translator's wrapper around the reference text", () => {
+    stop = startTranslationDomGuard();
+    act(() => root.render(<IssueMention loaded={false} />));
+    const link = container.querySelector("a")!;
+    const font = wrapTextNode(firstTextNode(link), { marker: false });
+    act(() => root.render(<IssueMention loaded />));
+    expect(link.firstChild).toBe(container.querySelector("svg"));
+    expect(link.lastChild).toBe(font);
+  });
+
+  it("removes an unmarked translator's replacement when React removes the text", () => {
+    stop = startTranslationDomGuard();
+    act(() => root.render(<Status done={false} />));
+    const font = translateTextNode(firstTextNode(container.querySelector("p")!), "En curso", { marker: false });
+    expect(() => act(() => root.render(<Status done />))).not.toThrow();
+    expect(font.isConnected).toBe(false);
+    expect(container.textContent).toBe("end");
+  });
+
+  it("keeps the native errors on an unmarked page when no translation wrapper moved the node", () => {
+    stop = startTranslationDomGuard();
+    const parent = document.body.appendChild(document.createElement("div"));
+    const span = parent.appendChild(document.createElement("span"));
+    const nested = span.appendChild(document.createTextNode("text"));
+    const detached = document.createTextNode("gone");
+    try {
+      expectNotFound(() => parent.removeChild(nested));
+      expectNotFound(() => parent.insertBefore(document.createElement("i"), nested));
+      expectNotFound(() => parent.removeChild(detached));
+      expectNotFound(() => parent.insertBefore(document.createElement("i"), detached));
+      expect(nested.parentNode).toBe(span);
+    } finally {
+      parent.remove();
+    }
   });
 
   it("keeps the native errors when the page is not translated", () => {

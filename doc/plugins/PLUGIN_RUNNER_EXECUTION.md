@@ -33,10 +33,12 @@ Implement these hooks:
 - `onEnvironmentDestroyLease`
 
 Task execution does not require `onEnvironmentExecute` or
-`onEnvironmentRealizeWorkspace`. The task API has no shell command or file installation
-operation. Use a separate workflow to install agent files. Providers that
-advertise `workspaceFileReadVersion: 1` can return task output files through the
-bounded `read_file` operation for attachments and deliverables.
+`onEnvironmentRealizeWorkspace`. The task API has no shell command. Use a separate
+workflow to install agent files. Providers that advertise `workspaceFileReadVersion: 1`
+can return task output files through the bounded `read_file` operation for
+attachments and deliverables. Providers that advertise `workspaceFileWriteVersion: 1`
+let Core install verified API artifacts (`download_artifact`) into the task
+workspace through the create-only `write_file` operation.
 
 Core supports per-turn workspace sessions with Codex, OpenCode, and ACPX.
 OpenCode and ACPX require the existing qualified provider profiles.
@@ -59,7 +61,8 @@ Keep its original owner, or use the workspace storage provider contract.
 
 1. Return an opaque task ID from lease acquisition as `providerLeaseId`.
 2. Return the installed Runner version and SHA-256 digest from `describe`.
-3. Return `launchPreparationVersion: 1` from `describe`.
+3. Return `launchPreparationVersion: 1` from `describe`. Core describes a new
+   task before it reads the saved state of an earlier task through it.
 4. Handle `prepare` with the [launch preparation contract](../runner-launch-preparation.md).
 5. Save the result under its configuration ID.
 6. Handle `submit` with that ID in `preparedLaunchId`.
@@ -156,6 +159,16 @@ receipts before it supplies `resumeFrom`. Historical controller recovery without
 the durable journal first stops and releases the old task. A failed stop prevents replacement.
 A new run prepares its current assignments. Provider compatibility checks remain
 in the existing backends. Missing or incompatible retained state fails closed.
+
+A driver can refuse a `submit` with `admission_rejected`. Core records the
+reason on the lease and fails the run. When the run supplied `resumeFrom`, the
+saved session cannot be resumed: the account changed after it started
+(`account_binding_mismatch`), or its saved state is unavailable
+(`session_state_unavailable`). Core then schedules one continuation in a fresh
+provider session in the same workspace, and tells the agent which reason
+applied. That run supplies no `resumeFrom`. If the driver refuses it too, or
+refuses a run that did not supply `resumeFrom`, the run fails and automatic
+retries stop.
 
 ## Setup verification
 
@@ -394,8 +407,13 @@ A driver declares `warmTaskVersion: 1`, implements `onEnvironmentResumeLease`,
 and returns `warmTaskVersion: 1` from `describe` only when its execution host
 supports authorized run attachment. Newly hired agents targeting such a driver
 are configured for warm execution. Existing agents keep their explicit policy;
-plugin runs without an explicit policy prefer warm execution. There is no
-provider-specific warm gate or additional setting. Existing runs retain their
+plugin runs without an explicit policy prefer warm execution. This applies to
+Claude and Codex. Any other harness needs the driver's own declaration: list it
+in `warmAdapters`, using its `supportedAdapters` name, once the driver has proven
+it keeps that harness warm. Without it, new runs of that harness, including an
+automatic retry of a failed warm run, use one turn at a time. The saved
+choice is not rewritten, and the agent form shows the lifecycle in effect. There
+is no other provider-specific warm gate or additional setting. Existing runs retain their
 admitted lifecycle policy during restart recovery. The existing
 `runnerIdleTimeoutMs` controls bounded retention. Fresh warm admission requires
 a Core-managed credential identity before lease acquisition. The saved warm
@@ -522,9 +540,11 @@ ambiguous transitions remain fenced by the existing durable recovery checks.
 Changes to account, credential generation, workspace, runtime or process policy
 retire the old owner before recovery. A new authority epoch archives the stopped
 checkpoint under its stable archive key and preserves provider session files.
-Warm status monitoring relies on PRP after startup and does not poll an idle
-Launcher. ACPX uses this task-provider contract; other execution transports retain
-their provider-specific lifecycle policies.
+Live per-turn and warm status monitoring rely on PRP after startup and do not
+poll Launcher while a task is running or idle; Core checks `status` only on PRP
+reconnect, close quiescence, or stop settlement. ACPX uses this task-provider
+contract; other execution transports retain their provider-specific lifecycle
+policies.
 
 ### Operation-time GitHub credentials
 

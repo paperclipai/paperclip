@@ -48,6 +48,74 @@ describe("boardAuthService touchBoardApiKey", () => {
   });
 });
 
+function connectTimeout() {
+  return new Error('Failed query: select "id", "name", "email" from "user" where "user"."id" = $1', {
+    cause: Object.assign(new Error("write CONNECT_TIMEOUT db.example.invalid:5432"), { code: "CONNECT_TIMEOUT" }),
+  });
+}
+
+function boardAccessReadDb(options: { userReadFailures: number; transaction?: boolean }) {
+  let remainingUserFailures = options.userReadFailures;
+  const userReads = vi.fn();
+  const rowsFor = (table: unknown): Promise<unknown[]> => {
+    if (table === authUsers) {
+      userReads();
+      if (remainingUserFailures > 0) {
+        remainingUserFailures -= 1;
+        return Promise.reject(connectTimeout());
+      }
+      return Promise.resolve([{ id: "user-1", name: "Board user", email: "board@example.invalid" }]);
+    }
+    if (table === companyMemberships) {
+      return Promise.resolve([{ companyId: "company-1", membershipRole: "owner", status: "active" }]);
+    }
+    return Promise.resolve([]);
+  };
+  const select = () => {
+    let table: unknown;
+    const builder = {
+      from(source: unknown) { table = source; return builder; },
+      where() { return builder; },
+      then<T>(resolve: (rows: unknown[]) => T, reject?: (error: unknown) => T) {
+        return rowsFor(table).then(resolve, reject);
+      },
+    };
+    return builder;
+  };
+  const db = { select, ...(options.transaction ? { rollback: () => undefined } : {}) } as unknown as Db;
+  return { db, userReads };
+}
+
+describe("boardAuthService resolveBoardAccess", () => {
+  it("replays the read-only access lookup after a pooled connection timeout", async () => {
+    const { db, userReads } = boardAccessReadDb({ userReadFailures: 1 });
+
+    const access = await boardAuthService(db).resolveBoardAccess("user-1");
+
+    expect(access.user).toEqual({ id: "user-1", name: "Board user", email: "board@example.invalid" });
+    expect(access.companyIds).toEqual(["company-1"]);
+    expect(userReads).toHaveBeenCalledTimes(2);
+  });
+
+  it("propagates a persistent connection timeout after the replay budget", async () => {
+    const { db, userReads } = boardAccessReadDb({ userReadFailures: 10 });
+
+    await expect(boardAuthService(db).resolveBoardAccess("user-1")).rejects.toMatchObject({
+      cause: { code: "CONNECT_TIMEOUT" },
+    });
+    expect(userReads).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not replay inside a transaction, whose connection cannot recover", async () => {
+    const { db, userReads } = boardAccessReadDb({ userReadFailures: 1, transaction: true });
+
+    await expect(boardAuthService(db).resolveBoardAccess("user-1")).rejects.toMatchObject({
+      cause: { code: "CONNECT_TIMEOUT" },
+    });
+    expect(userReads).toHaveBeenCalledTimes(1);
+  });
+});
+
 const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const databaseSuite = support.supported ? describe : describe.skip;

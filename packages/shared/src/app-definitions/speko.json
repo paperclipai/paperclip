@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "speko",
   "name": "Speko",
-  "description": "Talk with a Paperclip agent through an experimental hosted voice connection.",
+  "description": "Talk with a Paperclip agent through a hosted voice and phone connection.",
   "categories": [
     "communication"
   ],

@@ -55,6 +55,16 @@ const support = await getEmbeddedPostgresTestSupport();
     const repeated = await svc.replaceRepositories(created.id, [repo("4"), repo("6")]);
     expect(repeated?.workspaces).toHaveLength(updated!.workspaces.length);
   });
+  it("moves the default repo with defaultRepositoryId and leaves it alone when omitted", async () => {
+    const svc = projectService(db);
+    const created = await svc.createWithRepositories(companyId, { name: "Default" }, [repo("40"), repo("41")]);
+    const primaryRepoId = (project: typeof created | null) =>
+      project?.workspaces.filter((workspace) => workspace.isPrimary).map((workspace) => workspace.metadata?.githubRepositoryId);
+    expect(primaryRepoId(created)).toEqual(["40"]);
+    expect(primaryRepoId(await svc.replaceRepositories(created.id, [repo("40"), repo("41")], "41"))).toEqual(["41"]);
+    expect(primaryRepoId(await svc.replaceRepositories(created.id, [repo("40"), repo("41"), repo("42")]))).toEqual(["41"]);
+    expect(primaryRepoId(await svc.replaceRepositories(created.id, [repo("40"), repo("42")], "42"))).toEqual(["42"]);
+  });
   it("handles a repo recreated at the same URL with a new GitHub identity", async () => {
     const svc = projectService(db);
     const original = repo("20");
