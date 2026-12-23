@@ -12961,7 +12961,7 @@ export function issueService(db: Db) {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
         values.id ??= randomUUID();
         await notifyStatusCardIssueChange(tx, companyId);
-        await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
+        await notifyIssueAttentionRetentionWork(tx, { companyId, newIssueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
         const [issue] = await tx.insert(issues).values(values).returning();
         emitTaskCreatedAfterCommit(issue);

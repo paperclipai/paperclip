@@ -41,9 +41,8 @@ function retentionReads(insideTransaction: () => boolean) {
     const statement = new PgDialect().sqlToQuery(query);
     expect(insideTransaction()).toBe(true);
     expect(statement.params).toContain("company-1");
-    expect(statement.params).toContain("issue-1");
-    if (statement.sql.includes("origin_kind")) return [{ id: "issue-1", originKind: null, originId: null }];
-    if (statement.sql.includes("with recursive affected")) return [{ issueId: "issue-1" }];
+    expect(statement.params).toContainEqual(["issue-1"]);
+    if (statement.sql.includes("affected(id) as")) return [{ issueId: "issue-1", isSeed: true, originKind: null, originId: null }];
     throw new Error(`Unexpected work-product fixture query: ${statement.sql}`);
   });
 }
