@@ -158,7 +158,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useToastActions } from "../context/ToastContext";
-import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { DOCUMENT_TITLE_SEPARATOR, useBreadcrumbs } from "../context/BreadcrumbContext";
 import {
   assigneeValueFromSelection,
   formatAssigneeUserLabel,
@@ -6687,6 +6687,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   });
 
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
+  const conversationAgentName = conversationAgent?.name?.trim();
   const breadcrumbParent = issue?.ancestors?.[0];
   const breadcrumbParentRef = breadcrumbParent && !isLockedIssueStub(breadcrumbParent)
     ? breadcrumbParent.identifier ?? breadcrumbParent.id
@@ -6701,7 +6702,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [breadcrumbParentRef, resolvedIssueDetailState, location.state, location.search]);
   useEffect(() => {
     if (isAgentChatRoute) {
-      setBreadcrumbs([{ label: "Chat" }]);
+      setBreadcrumbs([
+        {
+          label: "Chat",
+          documentTitle: conversationAgentName
+            ? `${conversationAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat`
+            : undefined,
+        },
+      ]);
       return;
     }
     setBreadcrumbs([
@@ -6728,6 +6736,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ]);
   }, [
     isAgentChatRoute,
+    conversationAgentName,
     coordinatorWorkspaceEnabled,
     breadcrumbTitle,
     breadcrumbIdentifier,

@@ -1347,14 +1347,6 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   const editingEnvironmentId = mode === "edit" ? routeEnvironmentId ?? null : null;
   const [environmentForm, setEnvironmentForm] = useState<EnvironmentFormState>(createEmptyEnvironmentForm);
   const hasConnectedTailnet = tailscaleConnections.data?.some(connection => connection.status === "connected") ?? false;
-  const foundryConnectionsQuery = useQuery({
-    ...microsoftFoundryConnectionsQuery(selectedCompanyId ?? ""),
-    enabled:
-      isEnvironmentFormPage &&
-      Boolean(selectedCompanyId) &&
-      environmentForm.driver === "sandbox" &&
-      environmentForm.sandboxProvider === "azure-foundry",
-  });
   const environmentVariablesEditorRef = useRef<EnvironmentVariablesEditorHandle | null>(null);
   const initializedFormKeyRef = useRef<string | null>(null);
   // Fingerprint of the form as initialized; null until the form page has loaded its data.
@@ -1392,6 +1384,16 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   const experimentalSettings = experimentalSettingsQuery.data;
   const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
+  const azureFoundryEnabled = experimentalSettings?.enableAzureFoundry === true;
+  const foundryConnectionsQuery = useQuery({
+    ...microsoftFoundryConnectionsQuery(selectedCompanyId ?? ""),
+    enabled:
+      azureFoundryEnabled &&
+      isEnvironmentFormPage &&
+      Boolean(selectedCompanyId) &&
+      environmentForm.driver === "sandbox" &&
+      environmentForm.sandboxProvider === "azure-foundry",
+  });
 
   const environmentsQuery = useQuery(
     companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
@@ -1842,7 +1844,12 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   }
 
   const discoveredPluginSandboxProviders = Object.entries(environmentCapabilities?.sandboxProviders ?? {})
-    .filter(([provider, capability]) => provider !== "fake" && capability.supportsRunExecution)
+    .filter(
+      ([provider, capability]) =>
+        provider !== "fake" &&
+        capability.supportsRunExecution &&
+        (azureFoundryEnabled || provider !== "azure-foundry"),
+    )
     .map(([provider, capability]) => ({
       provider,
       displayName: capability.displayName || provider,
