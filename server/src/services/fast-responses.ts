@@ -162,7 +162,7 @@ export type FastResponseExternalAuthorization = (
 ) => Promise<FastResponsePromptInput>;
 
 const providesOwnChatReplies = sql<boolean>`coalesce(
-  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' in ('openai_dot', 'grok_bot'),
+  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' in ('openai_dot', 'grok_bot', 'muse'),
   false
 )`;
 

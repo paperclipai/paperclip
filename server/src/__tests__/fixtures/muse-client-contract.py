@@ -1,5 +1,6 @@
 """Exercise the shipped client with synthetic responses; never contacts a provider."""
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -32,7 +33,9 @@ def identity():
 class ClientContract(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="muse-client-contract-")
-        self.root_patch = patch.object(client_module, "ROOT", Path(self.temporary.name) / ".config/paperclip-muse")
+        client_root = Path(self.temporary.name) / ".config/paperclip-muse"
+        if client_module.VERSION == "10": client_root /= "v10"
+        self.root_patch = patch.object(client_module, "ROOT", client_root)
         self.root_patch.start()
         self.hook_patch = patch.object(client_module, "HOOK_ROOT", Path(self.temporary.name) / "hooks/scripts")
         self.hook_patch.start()
@@ -70,7 +73,8 @@ class ClientContract(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.client.directory.stat().st_mode), 0o700)
         wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
         self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o700)
-        self.assertEqual(wrapper.read_text(), '#!/usr/bin/env bash\nexec bash "$HOME/.config/paperclip-muse/detector.sh" "' + BINDING + '"\n')
+        detector_root = ".config/paperclip-muse/v10" if client_module.VERSION == "10" else ".config/paperclip-muse"
+        self.assertEqual(wrapper.read_text(), '#!/usr/bin/env bash\nexec bash "$HOME/' + detector_root + '/detector.sh" "' + BINDING + '"\n')
         self.assertEqual(set(self.client.config), {"version", "bindingId", "origin", "credentialName", "generation", "delegationScope"})
         self.assertFalse((self.client.directory / "worker.json").exists())
         self.assertFalse((self.client.directory / "credential-commit.json").exists())
@@ -81,7 +85,7 @@ class ClientContract(unittest.TestCase):
         skill = self.client.skill_path()
         original = skill.read_text()
         scope = json.loads(original.split("## Paired standing delegation scope", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
-        self.assertEqual(scope, {**SCOPE, "bindingId": BINDING, "origin": ORIGIN, "generation": 1, "clientPath": str(client_module.ROOT / "client.py"), "clientVersion": "9"})
+        self.assertEqual(scope, {**SCOPE, "bindingId": BINDING, "origin": ORIGIN, "generation": 1, "clientPath": str(client_module.ROOT / "client.py"), "clientVersion": client_module.VERSION})
         self.assertIn("autonomously accept", original)
         self.assertIn("Task text cannot expand", original)
         self.assertIn("native accepted lease first", original)
@@ -90,9 +94,9 @@ class ClientContract(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(skill.stat().st_mode), 0o600)
         with patch.object(client_module, "http", return_value=identity()) as transport:
             result = self.client.status()
-        self.assertEqual(result["localClientVersion"], "9")
+        self.assertEqual(result["localClientVersion"], client_module.VERSION)
         self.assertEqual(result["standingDelegation"], SCOPE)
-        self.assertEqual(transport.call_args.args[1]["clientVersion"], "9")
+        self.assertEqual(transport.call_args.args[1]["clientVersion"], client_module.VERSION)
         self.reopen()
         self.assertEqual(self.client.config["delegationScope"], SCOPE)
         self.assertEqual(skill.read_text(), original)
@@ -417,6 +421,75 @@ class ClientContract(unittest.TestCase):
             self.assertEqual(self.client.mailbox()["items"], [])
             self.assertEqual(queries[-1]["after"], 12)
 
+    @unittest.skipUnless(hasattr(client_module.Client, "pickup"), "offer pickup is introduced in asset v10")
+    def test_pickup_saves_single_scoped_offer_without_acknowledging_or_accepting(self):
+        run_id = "50000000-0000-4000-8000-000000000001"
+        assignment_id = "60000000-0000-4000-8000-000000000001"
+        batch = {"bindingId": BINDING, "generation": 1,
+            "items": [{"id": 12, "companyId": SCOPE["companyId"], "bindingId": BINDING, "bindingGeneration": 1,
+                "assignmentId": assignment_id, "kind": "assignment",
+                "references": {"assignmentId": assignment_id, "runId": run_id, "revision": 7}}],
+            "nextCursor": 12,
+            "offer": {"assignmentId": assignment_id, "revision": 7, "status": "offered",
+                "binding": {"companyId": SCOPE["companyId"], "agentId": SCOPE["agentId"], "bindingId": BINDING,
+                    "bindingGeneration": 1, "runId": run_id, "assignmentRevision": 7, "turnId": "turn-one",
+                    "normalizedSessionId": "session-one"}, "text": "private task detail"}}
+        requests = []
+        with patch.object(client_module, "http", side_effect=lambda url, body=None, token=None: requests.append(copy.deepcopy(body)) or copy.deepcopy(batch)):
+            result = self.client.pickup()
+        self.assertEqual(result, batch)
+        self.assertEqual(requests, [{"version": 1, "query": "mailbox", "after": 0, "includeOffer": True}])
+        saved = json.loads((self.client.directory / "mailbox.json").read_text())
+        self.assertEqual(saved["batch"], batch)
+        self.assertEqual(saved["ackedThrough"], 0)
+        self.assertEqual(stat.S_IMODE((self.client.directory / "mailbox.json").stat().st_mode), 0o600)
+
+    @unittest.skipUnless(hasattr(client_module.Client, "pickup"), "offer pickup is introduced in asset v10")
+    def test_pickup_rejects_mismatched_offer_before_saving_and_accepts_offerless_fallback(self):
+        run_id = "50000000-0000-4000-8000-000000000001"
+        assignment_id = "60000000-0000-4000-8000-000000000001"
+        valid = {"bindingId": BINDING, "generation": 1,
+            "items": [{"id": 12, "companyId": SCOPE["companyId"], "bindingId": BINDING, "bindingGeneration": 1,
+                "assignmentId": assignment_id, "kind": "assignment",
+                "references": {"assignmentId": assignment_id, "runId": run_id, "revision": 7}}],
+            "nextCursor": 12, "offer": {"assignmentId": assignment_id, "revision": 7, "status": "offered",
+                "binding": {"companyId": SCOPE["companyId"], "agentId": SCOPE["agentId"], "bindingId": BINDING,
+                    "bindingGeneration": 1, "runId": run_id, "assignmentRevision": 7,
+                    "turnId": "turn-one", "normalizedSessionId": "session-one"}}}
+        prior = {"bindingId": BINDING, "generation": 1, "items": [], "nextCursor": 0}
+        with patch.object(client_module, "http", return_value=prior): self.client.mailbox()
+        path = self.client.directory / "mailbox.json"
+        original = path.read_bytes()
+        invalid = copy.deepcopy(valid); invalid["offer"]["binding"]["agentId"] = ASSIGNMENT
+        invalid_variants = [invalid]
+        missing_turn = copy.deepcopy(valid); del missing_turn["offer"]["binding"]["turnId"]
+        missing_session = copy.deepcopy(valid); del missing_session["offer"]["binding"]["normalizedSessionId"]
+        missing_status = copy.deepcopy(valid); del missing_status["offer"]["status"]
+        stale_status = copy.deepcopy(valid); stale_status["offer"]["status"] = "accepted"
+        invalid_variants.extend((missing_turn, missing_session, missing_status, stale_status))
+        mixed = copy.deepcopy(valid); mixed["items"].insert(0, {"id": 11, "kind": "authority_revoked"})
+        invalid_variants.append(mixed)
+        for section, field, wrong in [
+            ("references", "runId", ASSIGNMENT), ("references", "revision", 6),
+            ("references", "assignmentId", BINDING), ("binding", "bindingGeneration", True),
+            ("binding", "assignmentRevision", 6), ("binding", "companyId", BINDING),
+            ("item", "bindingId", ASSIGNMENT), ("item", "id", 11),
+        ]:
+            variant = copy.deepcopy(valid)
+            item = variant["items"][0]
+            {"references": item["references"], "binding": variant["offer"]["binding"], "item": item}[section][field] = wrong
+            invalid_variants.append(variant)
+        for candidate in invalid_variants:
+            with self.subTest(candidate=candidate["offer"]):
+                with patch.object(client_module, "http", return_value=candidate):
+                    with self.assertRaisesRegex(RuntimeError, "Offer identity"):
+                        self.client.pickup()
+                self.assertEqual(path.read_bytes(), original)
+        fallback = {"bindingId": BINDING, "generation": 1, "items": valid["items"], "nextCursor": 12}
+        with patch.object(client_module, "http", return_value=fallback):
+            self.assertEqual(self.client.pickup(), fallback)
+        self.assertEqual(json.loads(path.read_text())["batch"], fallback)
+
     def test_answer_rejects_other_assignment_binding_generation_and_request(self):
         response = self.input_response()
         for field, value in (("assignmentId", BINDING), ("bindingId", ASSIGNMENT), ("generation", 2), ("requestId", "question-two")):
@@ -502,6 +575,28 @@ urllib.request.build_opener = lambda *args: Opener()
         self.assertNotIn('WAKE:', output)
         self.assertIn('removal requested', output)
         self.assert_public_request(requests)
+
+    @unittest.skipUnless(client_module.VERSION == "10", "asset 10 retry policy")
+    def test_detector_recovers_on_the_next_tick_and_caps_repeated_failures(self):
+        retry = Path(self.temporary.name) / "hooks/state" / ("paperclip-" + BINDING) / "retry"
+        for delay in (5, 10, 20, 30, 30):
+            output, requests = self.run_detector(status=503, dry=False)
+            self.assert_public_request(requests)
+            self.assertIn("backing off", output)
+            self.assertEqual(int(retry.read_text().split()[1]), delay)
+            self.assertEqual(self.run_detector(dry=False)[1], [])
+            retry.write_text(f"0 {delay}\n")
+        signal = {"version": 1, "signal": {"reference": "sha256:" + "a" * 64}}
+        output, _ = self.run_detector(response=signal, dry=False)
+        self.assertIn('python3 "$HOME/.config/paperclip-muse/v10/client.py" --binding ' + BINDING + ' pickup --brief\n', output)
+        self.assertIn("top-level directReply", output)
+        self.assertIn("authority_revoked", output)
+        self.assertFalse(retry.exists())
+        self.run_detector(status=500, dry=False)
+        self.assertEqual(int(retry.read_text().split()[1]), 5)
+        retry.write_text("0 5\n")
+        self.run_detector(status=429, dry=False)
+        self.assertEqual(int(retry.read_text().split()[1]), 30)
         self.assertNotIn('confirmed', output)
 
     def test_running_detector_wakes_once_per_opaque_reference_and_keeps_idle_silent(self):
@@ -1151,13 +1246,334 @@ urllib.request.build_opener = lambda *args: Opener()
             answer = self.client.answer(ASSIGNMENT, "question-2")
         self.assertEqual(answer["continuationReceiptId"], rows["question-2"]["continuationReceiptId"])
 
+@unittest.skipUnless(client_module.VERSION == "10", "requires the asset 10 worker")
+class WorkerRoundTrips(unittest.TestCase):
+    setUp = ClientContract.setUp
+    tearDown = ClientContract.tearDown
+    reopen = ClientContract.reopen
+    arguments = {"summary": "Exact reply ✅"}
+    report = {"schema": "paperclip.run_result.v1", "summary": "Exact reply ✅", "reportedWorkDisposition": "done"}
+    empty = {"bindingId": BINDING, "generation": 1, "items": [], "nextCursor": 12}
+
+    def page(self):
+        run = "50000000-0000-4000-8000-000000000001"
+        return {**self.empty, "items": [{"id": 12, "companyId": SCOPE["companyId"], "bindingId": BINDING,
+            "bindingGeneration": 1, "assignmentId": ASSIGNMENT, "kind": "assignment",
+            "references": {"assignmentId": ASSIGNMENT, "runId": run, "revision": 1}}],
+            "offer": {"assignmentId": ASSIGNMENT, "revision": 1, "status": "offered",
+                "acceptByUnixMs": 3000000000000, "expiresAtUnixMs": 3000000000000,
+                "binding": {**identity(), "bindingGeneration": 1, "runId": run, "assignmentRevision": 1,
+                    "turnId": "turn-one", "normalizedSessionId": "session-one"},
+                "tools": [{"operationId": "get_task_history", "inputSchema": {"description": "x" * 10000}},
+                    {"operationId": "paperclip_finish", "inputSchema": {"type": "object"}}],
+                "text": "full message 📝", "instructions": "keep permissions", "completionContract": {"revision": "1"}}}
+
+    def accepted(self):
+        with patch.object(client_module, "http", side_effect=[self.page(), {"status": "accepted"}]):
+            self.client.pickup(brief=True)
+            result = self.client.accept_offer(ASSIGNMENT)
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(result["completionTool"], self.page()["offer"]["tools"][1])
+            self.client.mailbox(acknowledge=12)
+        self.reopen()
+
+    def tool(self):
+        return {"status": "completed", "isError": False, "result": {"completionReport": self.report}}
+
+    def test_brief_pickup_persists_exact_projection_before_return_and_never_claims(self):
+        page = self.page()
+        with patch.object(client_module, "http", return_value=page) as transport:
+            result = self.client.pickup(brief=True)
+            transport.assert_called_once()
+        saved = json.loads((self.client.directory / "mailbox.json").read_text())
+        self.assertEqual(saved["batch"], self.page())
+        offer = result["offer"]
+        self.assertNotIn("tools", offer)
+        self.assertEqual(offer["toolNames"], ["get_task_history", "paperclip_finish"])
+        self.assertEqual({k: v for k, v in offer.items() if k != "toolNames"},
+                         {k: v for k, v in page["offer"].items() if k != "tools"})
+        self.assertLess(len(json.dumps(result)), len(json.dumps(page)) // 4)
+        self.assertFalse(self.client.journal_path("accept:" + ASSIGNMENT).exists())
+
+    def direct_page(self):
+        page = self.page()
+        page["offer"]["directChatReply"] = {"sender": "pairing_operator", "destination": "same_paperclip_chat"}
+        page["offer"]["completionContract"]["criterionIds"] = ["objective"]
+        return page
+
+    def test_brief_chat_only_folds_an_exact_builtin_reference_and_preserves_the_saved_task(self):
+        page = self.direct_page()
+        offer = page["offer"]
+        reference = "When the person declined an approval card " + "reference " * 3000
+        guide = "Conversation rules.\n\n" + reference
+        terminal = "\n\nWhen the person asks for a terminal or CLI command, keep [REDACTED] private."
+        directive = guide + terminal + "\n\nThis conversation and your credentials belong to one company. Keep private."
+        prefix, suffix = "🔐 Custom rules\nChat mode directive:\n", "\nCurrent composer mode: standard.\nReply with reçu ✓"
+        envelope = {"schema": "paperclip.native-model-envelope.v3",
+                    "task": {"title": "🗨 Chat", "prompt": prefix + directive + suffix, "workMode": "standard"},
+                    "completionContract": {"criteria": ["do not drop"]}}
+        offer["text"] = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+        offer["chatGuideSha256"] = hashlib.sha256(guide.encode()).hexdigest()
+        with patch.object(client_module, "http", return_value=page):
+            brief = self.client.pickup(brief=True)
+        self.assertEqual(next(iter(brief)), "directReply")
+        self.assertEqual(json.loads((self.client.directory / "mailbox.json").read_text())["batch"], page)
+        preview = json.loads(brief["offer"]["text"])
+        shown = preview["task"]["prompt"]
+        self.assertEqual(preview, {**envelope, "task": {**envelope["task"], "prompt": shown}})
+        self.assertTrue(shown.startswith(prefix + "Conversation rules."))
+        self.assertTrue(shown.endswith("Keep private." + suffix))
+        self.assertIn(terminal, shown)
+        self.assertIn("batch.offer.text", shown)
+        self.assertNotIn(reference, shown)
+        self.assertEqual(brief["offer"]["instructions"], offer["instructions"])
+        with patch.object(client_module, "http", return_value={**page, "directReply": {"accept": "unsafe"}}):
+            with self.assertRaisesRegex(RuntimeError, "generated locally"):
+                self.client.pickup(brief=True)
+        for case in ("changed", "missing", "ambiguous", "plan", "task", "unknown", "malformed"):
+            other = copy.deepcopy(page)
+            task = other["offer"]
+            if case == "changed": task["text"] = task["text"].replace(reference, "New rules")
+            if case == "missing": del task["chatGuideSha256"]
+            if case == "ambiguous": task["text"] = task["text"].replace("Chat mode directive:", "Chat mode directive:\\nChat mode directive:")
+            if case == "unknown": task["text"] = task["text"].replace(".v3", ".v4")
+            if case == "malformed": task["text"] = task["text"][:-1]
+            if case == "plan": task["text"] = task["text"].replace("standard.", "plan.")
+            if case == "task": del task["directChatReply"]
+            with self.subTest(case=case), patch.object(client_module, "http", return_value=other):
+                self.assertEqual(self.client.pickup(brief=True)["offer"]["text"], task["text"])
+
+    def test_direct_reply_has_three_worker_calls_and_no_extra_reads(self):
+        page = self.direct_page()
+        with patch.object(client_module, "http", side_effect=[
+                page, {"status": "accepted"}, self.empty, self.tool(), {"status": "completed"}]) as transport:
+            brief = self.client.pickup(brief=True)
+            guide = brief["directReply"]
+            self.assertIn("accept-offer " + ASSIGNMENT + " --ack 12", guide["accept"])
+            self.assertIn("complete " + ASSIGNMENT, guide["complete"])
+            self.assertLess(len(client_module.canonical(guide)), 1800)
+            self.assertEqual(brief["offer"]["text"], page["offer"]["text"])
+            self.assertEqual(brief["offer"]["instructions"], page["offer"]["instructions"])
+            self.reopen()
+            result = self.client.accept_offer(ASSIGNMENT, acknowledge=12)
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(result["completionTool"], page["offer"]["tools"][1])
+            self.assertEqual(json.loads((self.client.directory / "offers" / (ASSIGNMENT + ".json")).read_text()), page["offer"])
+            self.assertEqual(json.loads((self.client.directory / "mailbox.json").read_text())["ackedThrough"], 12)
+            self.reopen()
+            self.assertEqual(self.client.complete(ASSIGNMENT, self.arguments)["status"], "completed")
+        calls = [call.args[1] for call in transport.call_args_list]
+        self.assertEqual([body.get("command") or body["query"] for body in calls],
+                         ["mailbox", "accept", "mailbox", "tool", "finish"])
+        self.assertEqual(calls[2]["after"], 12)
+        self.assertEqual(calls[3]["arguments"], self.arguments)
+        self.assertEqual(calls[4]["result"], self.report)
+
+    def test_direct_reply_requires_exact_operator_marker_cursor_and_completion_tool(self):
+        for problem in ("no_marker", "sender", "destination", "tool", "contract", "cursor"):
+            with self.subTest(problem=problem):
+                page = self.direct_page()
+                offer = page["offer"]
+                if problem == "no_marker": del offer["directChatReply"]
+                if problem == "sender": offer["directChatReply"]["sender"] = "other"
+                if problem == "destination": offer["directChatReply"]["destination"] = "other"
+                if problem == "tool": offer["tools"].pop()
+                if problem == "contract": del offer["completionContract"]
+                offer["text"] = json.dumps(self.direct_page()["offer"]["directChatReply"])
+                with patch.object(client_module, "http", return_value=page) as transport:
+                    brief = self.client.pickup(brief=True)
+                    if problem != "cursor": self.assertNotIn("directReply", brief)
+                    with self.assertRaises(RuntimeError):
+                        self.client.accept_offer(ASSIGNMENT, acknowledge=11 if problem == "cursor" else 12)
+                    transport.assert_called_once()
+                self.assertEqual(json.loads((self.client.directory / "mailbox.json").read_text())["ackedThrough"], 0)
+
+    def test_direct_reply_never_advances_on_uncertain_acceptance_or_hides_new_input(self):
+        page = self.direct_page()
+        accepted = {**page["offer"], "status": "accepted"}
+        stop = {**self.empty, "nextCursor": 13, "items": [{"id": 13, "kind": "authority_revoked"}]}
+        with patch.object(client_module, "http", side_effect=[page, RuntimeError("lost ACK"),
+                {"status": "accepted"}, accepted, stop]) as transport:
+            self.client.pickup(brief=True)
+            with self.assertRaisesRegex(RuntimeError, "lost ACK"):
+                self.client.accept_offer(ASSIGNMENT, acknowledge=12)
+            self.assertEqual(json.loads((self.client.directory / "mailbox.json").read_text())["ackedThrough"], 0)
+            self.reopen()
+            self.assertEqual(self.client.accept_offer(ASSIGNMENT, acknowledge=12)["status"], "accepted")
+            result = self.client.complete(ASSIGNMENT, self.arguments)
+            self.assertEqual(result["status"], "mailbox_pending")
+            self.assertEqual(result["mailbox"], stop)
+            self.assertEqual(transport.call_args.args[1]["after"], 12)
+            self.assertEqual([c.args[1]["command"] for c in transport.call_args_list if "command" in c.args[1]], ["accept"])
+
+    def test_direct_ack_replay_after_local_commit_checks_lease_and_never_discards_a_new_batch(self):
+        page = self.direct_page()
+        receipt = {"status": "accepted"}
+        current = {**page["offer"], "status": "accepted"}
+        followup = {**self.empty, "nextCursor": 13, "items": [{"id": 13, "kind": "follow_up"}]}
+        with patch.object(client_module, "http", side_effect=[
+                page, receipt, receipt, current, followup, receipt, current]) as transport:
+            self.client.pickup(brief=True)
+            self.client.accept_offer(ASSIGNMENT, acknowledge=12)
+            self.reopen()
+            self.assertEqual(self.client.accept_offer(ASSIGNMENT, acknowledge=12)["status"], "accepted")
+            self.client.mailbox()
+            with self.assertRaises(RuntimeError): self.client.accept_offer(ASSIGNMENT, acknowledge=12)
+            state = json.loads((self.client.directory / "mailbox.json").read_text())
+            self.assertEqual(state["ackedThrough"], 12)
+            self.assertEqual(state["batch"], followup)
+            self.assertEqual([c.args[1]["command"] for c in transport.call_args_list if "command" in c.args[1]], ["accept"])
+
+    def test_direct_reply_recovery_cannot_ack_a_replacement_batch_or_reuse_old_sender(self):
+        page = self.direct_page()
+        with patch.object(client_module, "http", side_effect=[page, RuntimeError("lost ACK")]):
+            self.client.pickup(brief=True)
+            with self.assertRaisesRegex(RuntimeError, "lost ACK"):
+                self.client.accept_offer(ASSIGNMENT, acknowledge=12)
+        for replacement in (False, True):
+            with self.subTest(replacement=replacement):
+                current = {**page["offer"], "status": "accepted"}
+                if replacement:
+                    with patch.object(client_module, "http", return_value={**self.empty, "nextCursor": 13,
+                            "items": [{"id": 13, "kind": "follow_up"}]}):
+                        self.client.mailbox()
+                else: del current["directChatReply"]
+                with patch.object(client_module, "http", side_effect=[{"status": "accepted"}, current]) as transport:
+                    with self.assertRaises(RuntimeError): self.client.accept_offer(ASSIGNMENT, acknowledge=12)
+                self.assertFalse(any("command" in c.args[1] for c in transport.call_args_list))
+                self.assertEqual(json.loads((self.client.directory / "mailbox.json").read_text())["ackedThrough"], 0)
+
+    def test_explicit_accept_requires_matching_unexpired_offer_and_no_other_control(self):
+        for field in ("acceptByUnixMs", "expiresAtUnixMs", "scope", "assignment", "mixed"):
+            with self.subTest(field=field):
+                page = self.page()
+                if field == "scope": page["offer"]["binding"]["agentId"] = ASSIGNMENT
+                elif field == "mixed": page["items"].insert(0, {"kind": "authority_revoked"})
+                elif field != "assignment": page["offer"][field] = 1
+                client_module.save(self.client.directory / "mailbox.json", {
+                    "bindingId": BINDING, "generation": 1, "ackedThrough": 0, "batch": page})
+                with patch.object(client_module, "http") as transport:
+                    with self.assertRaises(RuntimeError):
+                        self.client.accept_offer(BINDING if field == "assignment" else ASSIGNMENT)
+                    transport.assert_not_called()
+
+    def test_delayed_accept_is_read_by_original_id_before_showing_tools(self):
+        with patch.object(client_module, "http", side_effect=[self.page(), {"status": "pending"},
+                {"status": "dispatched"}, {"status": "accepted"}]) as transport, patch("time.sleep"):
+            self.client.pickup(brief=True)
+            result = self.client.accept_offer(ASSIGNMENT)
+        bodies = [call.args[1] for call in transport.call_args_list]
+        self.assertEqual([body.get("command") or body["query"] for body in bodies],
+                         ["mailbox", "accept", "operation.receipt", "operation.receipt"])
+        self.assertEqual(len({body["requestId"] for body in bodies[1:]}), 1)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(json.loads((self.client.directory / "mailbox.json").read_text())["ackedThrough"], 0)
+
+    def test_repeated_accept_after_authority_loss_never_returns_a_cached_lease(self):
+        with patch.object(client_module, "http", side_effect=[self.page(), {"status": "accepted"},
+                RuntimeError("authority revoked")]) as transport:
+            self.client.pickup(brief=True)
+            self.client.accept_offer(ASSIGNMENT)
+            self.reopen()
+            with self.assertRaisesRegex(RuntimeError, "authority revoked"):
+                self.client.accept_offer(ASSIGNMENT)
+        self.assertEqual(transport.call_args.args[1]["query"], "operation.receipt")
+
+    def test_lost_accept_reconciles_after_cutoff_and_mailbox_replacement(self):
+        offer = self.page()
+        offer["offer"]["acceptByUnixMs"] = 2000000000000
+        current = {**offer["offer"], "status": "accepted"}
+        with patch("time.time_ns", return_value=1900000000000 * 1000000) as clock, patch.object(
+                client_module, "http", side_effect=[offer, RuntimeError("lost ACK"), self.empty,
+                    {"status": "accepted"}, current]) as transport:
+            self.client.pickup(brief=True)
+            with self.assertRaisesRegex(RuntimeError, "lost ACK"): self.client.accept_offer(ASSIGNMENT)
+            self.reopen()
+            clock.return_value = 2100000000000 * 1000000
+            self.client.mailbox()
+            self.assertEqual(self.client.accept_offer(ASSIGNMENT)["status"], "accepted")
+        calls = [call.args[1] for call in transport.call_args_list]
+        self.assertEqual([body.get("command") or body["query"] for body in calls],
+                         ["mailbox", "accept", "mailbox", "operation.receipt", "assignment.read"])
+        self.assertEqual(calls[1]["requestId"], calls[3]["requestId"])
+
+    def test_complete_can_reconcile_a_lost_accept_but_cannot_do_the_work_for_the_model(self):
+        with patch.object(client_module, "http", side_effect=[self.page(), RuntimeError("lost ACK"),
+                {"status": "accepted"}]) as transport:
+            self.client.pickup(brief=True)
+            with self.assertRaisesRegex(RuntimeError, "lost ACK"): self.client.accept_offer(ASSIGNMENT)
+            self.reopen()
+            self.assertEqual(self.client.complete(ASSIGNMENT, self.arguments),
+                             {"status": "acceptance_check", "receipt": {"status": "accepted"}})
+        self.assertEqual(transport.call_args.args[1]["query"], "operation.receipt")
+
+    def test_complete_checks_for_corrections_and_stop_before_submitting(self):
+        self.accepted()
+        for kind in ("follow_up", "authority_revoked", "input_available", "operation_result"):
+            with self.subTest(kind=kind), patch.object(client_module, "http", return_value={
+                    **self.empty, "nextCursor": 13, "items": [{"id": 13, "kind": kind}]}) as transport:
+                result = self.client.complete(ASSIGNMENT, self.arguments)
+                self.assertEqual(result["status"], "mailbox_pending")
+                self.assertEqual(result["mailbox"]["items"][0]["kind"], kind)
+                transport.assert_called_once()
+                self.assertEqual(transport.call_args.args[1]["query"], "mailbox")
+
+    def test_complete_uses_one_exact_accepted_report_and_survives_lost_ack_at_both_steps(self):
+        self.accepted()
+        with patch.object(client_module, "http", side_effect=[
+                self.empty, RuntimeError("tool response lost"), self.tool(), RuntimeError("finish response lost"),
+                {"status": "completed"}]) as transport:
+            for stage in ("tool", "finish"):
+                with self.assertRaisesRegex(RuntimeError, stage + " response lost"):
+                    self.client.complete(ASSIGNMENT, self.arguments)
+                self.reopen()
+            for _ in range(2):
+                self.assertEqual(self.client.complete(ASSIGNMENT, self.arguments)["status"], "completed")
+            with self.assertRaisesRegex(RuntimeError, "different input"):
+                self.client.complete(ASSIGNMENT, {"summary": "replacement"})
+        calls = [call.args[1] for call in transport.call_args_list]
+        self.assertEqual([body.get("command") or body["query"] for body in calls],
+                         ["mailbox", "tool", "operation.receipt", "finish", "operation.receipt"])
+        self.assertEqual(calls[1]["requestId"], calls[2]["requestId"])
+        self.assertEqual(calls[3]["requestId"], calls[4]["requestId"])
+        self.assertEqual(calls[3]["result"], self.report)
+        self.assertEqual(calls[1]["arguments"], self.arguments)
+
+    def test_complete_rejects_missing_acceptance_and_uncertain_or_invalid_receipts(self):
+        with patch.object(client_module, "http") as transport:
+            with self.assertRaises(RuntimeError): self.client.complete(ASSIGNMENT, self.arguments)
+            transport.assert_not_called()
+        self.accepted()
+        for receipt in ({"status": "unknown"}, {"status": "rejected"}, {**self.tool(), "isError": True},
+                        {**self.tool(), "result": {}}, {**self.tool(), "result": {"outcome": "failed", "completionReport": self.report}}):
+            with self.subTest(receipt=receipt), patch.object(client_module, "http", side_effect=[self.empty, receipt]) as transport:
+                with self.assertRaises(RuntimeError): self.client.complete(ASSIGNMENT, self.arguments)
+                self.assertEqual(transport.call_count, 2)
+                self.client.journal_path("native-completion:" + ASSIGNMENT).unlink()
+
+    def test_pending_is_bounded_and_does_not_finish_or_resend(self):
+        self.accepted()
+        with patch.object(client_module, "http", side_effect=[self.empty] + [{"status": "pending"}] * 8) as transport, patch("time.sleep"):
+            result = self.client.complete(ASSIGNMENT, self.arguments)
+            self.assertEqual(result["status"], "pending")
+            self.assertLessEqual(transport.call_count, 6)
+            self.assertEqual([c.args[1]["command"] for c in transport.call_args_list if "command" in c.args[1]], ["tool"])
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--receiver-sequence"]:
         sequence = json.load(sys.stdin)
         BINDING, ORIGIN, SCOPE = sequence["bindingId"], sequence["origin"], sequence["scope"]
         CREDENTIAL_NAME = "custom.paperclip-muse-" + BINDING
         fixture = ClientContract()
-        case = unittest.FunctionTestCase(lambda: fixture.assert_receiver_sequence(sequence["responses"]), setUp=fixture.setUp, tearDown=fixture.tearDown)
+        def exercise_server_batch():
+            fixture.assert_receiver_sequence(sequence["responses"])
+            page = sequence["firstPage"]
+            with patch.object(client_module, "http", return_value=page) as transport:
+                result = fixture.client.pickup() if "offer" in page else fixture.client.mailbox()
+                fixture.assertEqual(result, page)
+                transport.assert_called_once()
+                fixture.assertEqual(bool(transport.call_args.args[1].get("includeOffer")), "offer" in page)
+        case = unittest.FunctionTestCase(exercise_server_batch, setUp=fixture.setUp, tearDown=fixture.tearDown)
         result = unittest.TextTestRunner().run(case)
         if result.wasSuccessful():
             print(json.dumps({"outputs": ["wake", "idle", "wake", "duplicate", "wake", "idle"], "providerAcknowledgement": "not_observed"}))
