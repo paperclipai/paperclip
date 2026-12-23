@@ -1385,6 +1385,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         companyId, runId: sourceRun.id, actorId, reason: "queued_comment_interrupt",
       } });
     }
+    const deliverableStatuses = ["todo", "in_progress", "in_review", "blocked", ...(interrupted ? ["done"] : [])];
+    const [target] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (!target || target.assigneeAgentId !== wake.agentId || !deliverableStatuses.includes(target.status)) return;
     const deliveryPayload = response ? { ...payload } : withQueuedCommentIdsInWakePayload(payload, commentIds);
     delete deliveryPayload.queuedCommentInterrupt;
     await enqueueWakeup(wake.agentId, {
@@ -1397,8 +1401,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }, commentIds),
       requestedByActorType: "user", requestedByActorId: actorId,
       ...(interrupted ? { queuedCommentInterruptId: queueId } : { queuedCommentRequestId: queueId }),
-      issueStateGuard: { assigneeAgentId: wake.agentId,
-        statuses: ["todo", "in_progress", "in_review", "blocked", ...(interrupted ? ["done"] : [])] },
+      issueStateGuard: { assigneeAgentId: wake.agentId, statuses: deliverableStatuses },
       idempotencyKey: `queued-comment-${interrupted ? "interrupt" : "delivery"}:${queueId}`,
     }, queueId);
   }

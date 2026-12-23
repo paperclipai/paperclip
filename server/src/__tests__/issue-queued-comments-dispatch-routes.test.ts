@@ -887,4 +887,38 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
     expect(successor.status).toBe("queued");
     expect(successor.contextSnapshot?.wakeCommentIds).toEqual(seeded.commentIds);
   });
+
+  it.each(["cancelled", "backlog", "unassigned"] as const)("keeps a saved Send held without a refused wake per pass while its task is %s, then delivers it once the task returns", async change => {
+    const seeded = await seedQueue();
+    await db.update(agents).set({ adapterType: "codex_local", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, seeded.agentId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(agentWakeupRequests).set({
+      payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('queuedCommentInterrupt', jsonb_build_object('actorId', 'queue-owner'))`,
+    }).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
+      status: "running", contextSnapshot: { issueId: randomUUID() },
+    });
+    await db.update(issues).set(change === "unassigned"
+      ? { executionRunId: null, assigneeAgentId: null }
+      : { executionRunId: null, status: change }).where(eq(issues.id, seeded.issueId));
+
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedCommentInterrupt(seeded.companyId, seeded.wakeId);
+    await heartbeat.resumeQueuedCommentInterrupt(seeded.companyId, seeded.wakeId);
+    const [held] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    expect(held.status).toBe("deferred_issue_execution");
+    expect(held.runId).toBeNull();
+    expect(await db.select().from(agentWakeupRequests).where(
+      eq(agentWakeupRequests.idempotencyKey, `queued-comment-interrupt:${seeded.wakeId}`),
+    )).toEqual([]);
+
+    await db.update(issues).set({ status: "in_progress", assigneeAgentId: seeded.agentId }).where(eq(issues.id, seeded.issueId));
+    await heartbeat.resumeQueuedCommentInterrupt(seeded.companyId, seeded.wakeId);
+    const [delivered] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
+    expect(delivered.status).toBe("coalesced");
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, delivered.runId!));
+    expect(successor.contextSnapshot?.wakeCommentIds).toEqual(seeded.commentIds);
+  });
 });
