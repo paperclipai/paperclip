@@ -77,7 +77,6 @@ test.describe("Onboarding wizard", () => {
     const organizationName = page.getByRole("textbox", { name: "Name", exact: true });
     await organizationName.fill(COMPANY_NAME);
     delayCompanyListRefetch = true;
-    // Plain-HTTP origins have no crypto.randomUUID; the setup ID must still be a UUID.
     await page.evaluate(() => {
       Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
     });
