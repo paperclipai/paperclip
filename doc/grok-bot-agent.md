@@ -107,6 +107,14 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
+An offered assignment for a verified message from the pairing operator in a
+personal Paperclip chat can include `deferredToolIds`. The `tools` field
+includes the completion, context, history, and progress schemas. For an
+operation listed in `deferredToolIds`, accept the offer and call
+`paperclip_grok_read` once with the same assignment ID to get the full
+catalog. A self-contained reply uses the supplied schemas and can finish
+without a second read.
+
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
 Paperclip keeps new comments and asynchronous operation receipts durable without
