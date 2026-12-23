@@ -78,6 +78,7 @@ describe("instance experimental settings validators", () => {
         enableTaskWatchdogs: false,
         enableIssueGraphLivenessAutoRecovery: true,
         issueGraphLivenessAutoRecoveryLookbackHours: 24,
+        enableFirstTaskPlanProposal: true,
       }),
     ).toEqual({});
   });

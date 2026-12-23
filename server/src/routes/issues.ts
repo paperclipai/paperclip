@@ -14925,18 +14925,12 @@ export function issueRoutes(
           ? null
           : await resolveRunIssueWorkspaceInheritanceSource(companyId, actor);
       // When this is genuinely the onboarding first task, the server owns the task
-      // description: invoke the first-task skill and save the proposal mode the
-      // enableFirstTaskPlanProposal toggle selects, read once here at creation
-      // time, and ignore any client-supplied description. Flipping the toggle
-      // later does not change an existing first task. Best-effort: a read failure
-      // must not fail issue creation.
+      // description: invoke the first-task skill and ignore any client-supplied
+      // description. Best-effort: a read failure must not fail issue creation.
       let onboardingFirstTaskDescription: string | null = null;
       if (isOnboardingFirstTask && !watchdogProductBugFollowUp) {
         try {
-          const experimental = await instanceSettings.getExperimental();
-          onboardingFirstTaskDescription = await buildOnboardingFirstTaskBrief({
-            usePlanProposal: experimental.enableFirstTaskPlanProposal === true,
-          });
+          onboardingFirstTaskDescription = await buildOnboardingFirstTaskBrief();
         } catch (err) {
           logger.warn(
             { err, companyId },
