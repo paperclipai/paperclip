@@ -1,12 +1,12 @@
 import { describeError } from "@/api/errors";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { aiRoutingModel, isAiConnectionCompatible, type Agent, type AiConnectionBinding, type AiConnectionList } from "@paperclipai/shared";
 import { agentsApi, type AdapterModel } from "@/api/agents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
-import { agentConnection, agentDefaultModel, bulkAgentHarness, bulkConnectionName, groupBulkProblems, mapBulkAgents, resolveBulkConnection, sameBinding } from "@/lib/bulk-agent-settings";
+import { agentConnection, agentDefaultModel, bulkAgentHarness, bulkConnectionName, bulkModelCatalog, groupBulkProblems, mapBulkAgents, resolveBulkConnection, sameBinding } from "@/lib/bulk-agent-settings";
 import { modelDisplayLabel, modelDisplayName } from "@/lib/model-display-name";
 import { nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { queryKeys } from "@/lib/queryKeys";
@@ -21,7 +21,6 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 type Catalog = { agent: Agent; accounts: AiConnectionList; binding: AiConnectionBinding | undefined; models: AdapterModel[]; restricted: boolean };
 type Failure = { agent: Agent; message: string };
 
-const readableModel = (model: AdapterModel): AdapterModel => model.label === model.id ? { ...model, label: modelDisplayLabel(model.id) } : model;
 const modelGroup = (model: AdapterModel) => {
   const { name, via } = modelDisplayName(model.id);
   return via && model.label === modelDisplayLabel(model.id) ? { group: via, label: name } : null;
@@ -86,10 +85,11 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
   });
   const rows = catalogs.data?.filter((r): r is Catalog => !("error" in r)) ?? [];
   const loadErrors = catalogs.data?.filter(r => "error" in r) ?? [];
-  const availableModels = [...new Map(rows.flatMap(r => r.models).map(m => [m.id, m])).values()]
-    .filter(m => rows.every(r => !r.restricted || r.models.some(other => other.id === m.id)))
-    .map(readableModel);
-  const modelName = (id: string | null | undefined) => id ? availableModels.find(m => m.id === id)?.label ?? modelDisplayLabel(id) : "Harness default";
+  const { models: availableModels, labels: modelLabels } = useMemo(
+    () => bulkModelCatalog(catalogs.data?.filter((r): r is Catalog => !("error" in r)) ?? []),
+    [catalogs.data],
+  );
+  const modelName = (id: string | null | undefined) => id ? modelLabels.get(id) ?? modelDisplayLabel(id) : "Harness default";
   const connectionName = (value: AiConnectionBinding | ReturnType<typeof agentConnection>, accounts?: AiConnectionList) => {
     const connection = value && value.mode !== "router" && value.mode !== "responsible_user"
       ? accounts?.connections.find(c => c.id === value.connectionId && c.grantId === value.grantId) : undefined;
@@ -113,7 +113,9 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
   const canSave = !saving && !missing && !selectionError && !catalogs.isFetching && !catalogs.error && !loadErrors.length && rows.length === targets.length && !problems.length && changed.length > 0;
   const updateCount = changed.length || agents.length;
   const otherSelected = totalSelected - agents.length;
-  const fieldReportsConnection = Boolean(changeConnection && binding && !isAiConnectionCompatibleForSelection(binding, harness, changeModel ? model : undefined));
+  const fieldAccounts = rows.find(r => r.agent.id === agents[0].id)?.accounts;
+  const fieldConnection = changeConnection && binding && fieldAccounts ? resolveBulkConnection(binding, fieldAccounts) : undefined;
+  const fieldReportsConnection = Boolean(fieldConnection && !isAiConnectionCompatibleForSelection(fieldConnection, harness, changeModel ? model : undefined));
   const shownProblems = fieldReportsConnection ? [] : groupBulkProblems(problems.map(p => ({ name: p.agent.name, message: p.message })), targets.length);
   const currentConnections = [...new Set(agents.map(a => connectionName(agentConnection(a), rows.find(r => r.agent.id === a.id)?.accounts)))];
   const currentModels = [...new Set(agents.map(a => modelName(agentDefaultModel(a))))];
