@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { plugins, toolConnections, type Db } from "@paperclipai/db";
+import { and, eq, ne, sql } from "drizzle-orm";
+import { agents, plugins, toolConnections, type Db } from "@paperclipai/db";
 import {
   AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
   aiConnectionMetadataSchema,
@@ -221,4 +221,70 @@ export async function findExhaustedBoundAiProviderPluginKey(
   } catch {
     return null;
   }
+}
+
+/**
+ * Returns the plugin key when `connection` belongs to an AI provider plugin
+ * configured as a single-agent starter harness (`hideFromProviderPicker: true`
+ * and `onboardingAutoAssign: true`), or `null` otherwise.
+ */
+export async function findSingleAgentStarterPluginKey(
+  db: Db,
+  connection: { config?: Record<string, unknown> | null } | null | undefined,
+): Promise<string | null> {
+  if (!connection?.config || typeof connection.config !== "object") return null;
+  const aiMeta = aiConnectionMetadataSchema.safeParse(
+    (connection.config as Record<string, unknown>).ai,
+  );
+  const pluginKey =
+    aiMeta.success && aiMeta.data.routing?.kind === "plugin"
+      ? aiMeta.data.routing.pluginKey
+      : undefined;
+  if (!pluginKey) return null;
+  const [pluginRow] = await db
+    .select({ manifestJson: plugins.manifestJson })
+    .from(plugins)
+    .where(eq(plugins.pluginKey, pluginKey))
+    .limit(1);
+  const aiProvider = (pluginRow?.manifestJson as { aiProvider?: unknown } | null | undefined)?.aiProvider;
+  const parsed = aiProvider ? aiProviderPluginDescriptorSchema.safeParse(aiProvider) : null;
+  if (
+    parsed?.success &&
+    parsed.data.managedHarness?.hideFromProviderPicker === true &&
+    parsed.data.managedHarness?.onboardingAutoAssign === true
+  ) {
+    return pluginKey;
+  }
+  return null;
+}
+
+/**
+ * Checks whether binding `targetAgentId` to `connection` would violate the
+ * single-agent starter limit (another non-terminated agent already uses a
+ * connection for the same starter plugin).
+ */
+export async function hasConflictingSingleAgentStarterBinding(
+  db: Db,
+  connection: { id: string; config?: Record<string, unknown> | null },
+  targetAgentId: string,
+): Promise<boolean> {
+  const starterPluginKey = await findSingleAgentStarterPluginKey(db, connection);
+  if (!starterPluginKey) return false;
+  const matchingConnections = await db
+    .select({ id: toolConnections.id })
+    .from(toolConnections)
+    .where(
+      sql`${toolConnections.config}->'ai'->'routing'->>'kind' = 'plugin' AND ${toolConnections.config}->'ai'->'routing'->>'pluginKey' = ${starterPluginKey}`,
+    );
+  const connectionIds = new Set(matchingConnections.map((row) => row.id));
+  connectionIds.add(connection.id);
+  const activeAgents = await db
+    .select({ id: agents.id, runtimeConfig: agents.runtimeConfig })
+    .from(agents)
+    .where(ne(agents.status, "terminated"));
+  return activeAgents.some((row) => {
+    if (row.id === targetAgentId) return false;
+    const boundConnectionId = readAgentAiConnectionId(row.runtimeConfig);
+    return boundConnectionId !== null && connectionIds.has(boundConnectionId);
+  });
 }

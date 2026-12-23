@@ -97,6 +97,10 @@ import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRuns, issues as issuesTable, projects as projectsTable } from "@paperclipai/db";
 import { and, desc, eq, sql } from "drizzle-orm";
+import {
+  findSingleAgentStarterPluginKey,
+  hasConflictingSingleAgentStarterBinding,
+} from "../services/ai-provider-exhaustion-signal.js";
 import { sha256Digest } from "../services/feedback-redaction.js";
 import {
   agentSkillSyncSchema,
@@ -2467,7 +2471,20 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const manager = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
       if (!manager || manager.companyId !== companyId) throw forbidden("Hiring agent is unavailable");
       const binding = defaultAiConnectionForHire(adapterType, adapterConfig, manager.runtimeConfig?.aiConnection);
-      if (binding) normalized.aiConnection = binding;
+      if (binding) {
+        let isStarter = false;
+        if (binding.mode !== "responsible_user") {
+          const [row] = await db
+            .select({ config: toolConnections.config })
+            .from(toolConnections)
+            .where(eq(toolConnections.id, binding.connectionId))
+            .limit(1);
+          isStarter = Boolean(await findSingleAgentStarterPluginKey(db, row));
+        }
+        if (!isStarter) {
+          normalized.aiConnection = binding;
+        }
+      }
     }
     // Copilot has no ambient-auth setup path. Omitting a binding still selects
     // the responsible user's saved account and must pass the same metadata
@@ -3581,6 +3598,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw error;
     });
     if (!selection) return undefined;
+    if (await hasConflictingSingleAgentStarterBinding(db, selection.connection, agentId)) {
+      throw unprocessable(
+        "Starter inference is limited to one agent. Connect a model provider to create another agent.",
+        { code: "ai_connection_single_agent_limit" },
+      );
+    }
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
       // Refuse a connection its environment cannot run here, not as a failed run.
       const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType);

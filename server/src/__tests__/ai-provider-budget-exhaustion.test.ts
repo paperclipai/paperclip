@@ -7,6 +7,8 @@ import {
 import {
   AiProviderBudgetExhaustedError,
   findExhaustedBoundAiProviderPluginKey,
+  findSingleAgentStarterPluginKey,
+  hasConflictingSingleAgentStarterBinding,
   isAiProviderBudgetExhaustedError,
   isAiProviderBudgetExhaustedMessage,
   shouldCheckAiProviderBudgetExhaustion,
@@ -351,5 +353,65 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     expect(exhaustedPluginKey).toBe("example.plugin-pooled-ai");
     expect(call).toHaveBeenCalledTimes(1);
     expect(call).toHaveBeenCalledWith("plugin-row-pooled", "getAiProviderCatalog", {});
+  });
+
+  it("enforces single-agent starter limit for hideFromProviderPicker + onboardingAutoAssign plugins", async () => {
+    const starterConnection = {
+      id: "conn-starter-1",
+      config: {
+        ai: {
+          provider: "openai",
+          method: "api_key",
+          routing: {
+            kind: "plugin",
+            pluginKey: "example.starter-ai",
+            protocol: "chat",
+            models: [],
+          },
+        },
+      },
+    };
+    const starterPluginRow = {
+      manifestJson: {
+        capabilities: ["ai.providers.provide"],
+        aiProvider: {
+          name: "Starter AI",
+          description: "Starter inference",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Starter AI",
+            hideFromPlugins: true,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+        },
+      },
+    };
+
+    // Detects starter plugin key.
+    const dbDetect = { select: vi.fn(() => createQueryChain([starterPluginRow])) } as never;
+    expect(await findSingleAgentStarterPluginKey(dbDetect, starterConnection)).toBe("example.starter-ai");
+
+    // Re-saving the same first agent is allowed.
+    const sameAgentQueue: unknown[][] = [
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const dbSame = { select: vi.fn(() => createQueryChain(sameAgentQueue.shift() ?? [])) } as never;
+    expect(await hasConflictingSingleAgentStarterBinding(dbSame, starterConnection, "agent-1")).toBe(false);
+
+    // Binding a second agent conflicts with the existing active starter agent.
+    const secondAgentQueue: unknown[][] = [
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const dbSecond = { select: vi.fn(() => createQueryChain(secondAgentQueue.shift() ?? [])) } as never;
+    expect(await hasConflictingSingleAgentStarterBinding(dbSecond, starterConnection, "agent-2")).toBe(true);
   });
 });
