@@ -191,7 +191,19 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
       driverKey: "second",
     });
 
-    for (const badFresh of [true, null, false, "", { attemptId: randomUUID() }]) {
+    for (const badFresh of [
+      true,
+      null,
+      false,
+      "",
+      { attemptId: randomUUID() },
+      {
+        attemptId: randomUUID(),
+        sourceRunId: randomUUID(),
+        previousWorkspaceId: null,
+        recoverySnapshots: [],
+      },
+    ]) {
       const { agentId, issueId, workspaceId, workspace } = makeFreshWorkspaceFixture({
         runnerTaskFreshWorkspace: badFresh,
       });
