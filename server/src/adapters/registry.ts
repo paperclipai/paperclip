@@ -68,6 +68,14 @@ import {
 } from "@paperclipai/adapter-cursor-cloud/server";
 import { agentConfigurationDoc as cursorCloudAgentConfigurationDoc } from "@paperclipai/adapter-cursor-cloud";
 import {
+  execute as openHandsExecute,
+  getConfigSchema as getOpenHandsConfigSchema,
+  sessionCodec as openHandsSessionCodec,
+  startsNoHostProcess as openHandsStartsNoHostProcess,
+  testEnvironment as openHandsTestEnvironment,
+} from "./openhands/index.js";
+import { agentConfigurationDoc as openHandsAgentConfigurationDoc } from "./openhands/doc.js";
+import {
   execute as geminiExecute,
   listGeminiSkills,
   syncGeminiSkills,
@@ -129,6 +137,7 @@ import {
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
 import { gatewayAdapterNetwork } from "./gateway-network.js";
+import { guardedHttpAdapterFetch } from "./http/remote-fetch.js";
 import { listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
@@ -892,6 +901,30 @@ const cursorCloudAdapter: ServerAdapterModule = {
   getConfigSchema: getCursorCloudConfigSchema,
 };
 
+function openHandsNetworkDeps(): { fetch: (url: string, init: RequestInit) => Promise<Response> } {
+  const network = gatewayAdapterNetwork();
+  if (network) return { fetch: (url, init) => network.fetch(url, init) };
+  return { fetch: (url, init) => guardedHttpAdapterFetch(url, init) };
+}
+
+const openHandsAdapter: ServerAdapterModule = {
+  type: "openhands_agent_server",
+  startsNoHostProcess: openHandsStartsNoHostProcess,
+  needsNoManagedSandbox: true,
+  runtimeToolDelivery: "invocation_context",
+  execute: (ctx) => openHandsExecute(ctx, openHandsNetworkDeps()),
+  testEnvironment: (ctx) => openHandsTestEnvironment(ctx, openHandsNetworkDeps()),
+  sessionCodec: openHandsSessionCodec,
+  sessionManagement: getAdapterSessionManagement("openhands_agent_server") ?? undefined,
+  models: [],
+  supportsLocalAgentJwt: true,
+  supportsInstructionsBundle: true,
+  instructionsPathKey: "instructionsFilePath",
+  requiresMaterializedRuntimeSkills: false,
+  agentConfigurationDoc: openHandsAgentConfigurationDoc,
+  getConfigSchema: getOpenHandsConfigSchema,
+};
+
 const geminiLocalAdapter: ServerAdapterModule = {
   type: "gemini_local",
   runtimeToolDelivery: "environment",
@@ -1093,6 +1126,7 @@ function registerBuiltInAdapters() {
     hermesGatewayAdapter,
     hermesLocalAdapter,
     openclawGatewayAdapter,
+    openHandsAdapter,
     processAdapter,
     httpAdapter,
     headlessAdapter,

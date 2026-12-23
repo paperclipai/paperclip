@@ -157,7 +157,8 @@ describe("adapterStartsNoHostProcess", () => {
   it("is declared only by sources that use no process helper", async () => {
     const repository = path.resolve(import.meta.dirname, "../../..");
     const roots = ["server/src/adapters/http", "packages/adapters/openclaw-gateway/src/server",
-      "packages/adapters/hermes/src/gateway/server", "packages/adapters/cursor-cloud/src/server"];
+      "packages/adapters/hermes/src/gateway/server", "packages/adapters/cursor-cloud/src/server",
+      "server/src/adapters/openhands"];
     for (const root of roots) {
       const files = (await readdir(path.join(repository, root))).filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"));
       expect(files.length, root).toBeGreaterThan(0);

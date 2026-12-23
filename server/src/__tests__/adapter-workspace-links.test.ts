@@ -19,6 +19,7 @@ const NOT_TRIED: Record<string, string> = {
   openclaw_gateway: "The work is on another service.",
   hermes_gateway: "The work is on another service.",
   cursor_cloud: "The work is on Cursor's service. A test in its package covers the instructions file.",
+  openhands_agent_server: "The work is on the OpenHands Agent Server. Paperclip reads only the instructions file, through the shared helper.",
   paperclip_runner: "The Runner has its own file access and tests.",
 };
 const LOCAL_ACP: Record<string, string> = { claude_local: "claude-agent-acp", codex_local: "codex-acp" };

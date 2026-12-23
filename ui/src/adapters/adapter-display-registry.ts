@@ -157,6 +157,11 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     description: "Managed remote Cursor agent",
     icon: MousePointer2,
   },
+  openhands_agent_server: {
+    label: "OpenHands",
+    description: "OpenHands agent through an Agent Server",
+    icon: Bot,
+  },
   openclaw_gateway: {
     label: "OpenClaw Gateway",
     description: "External gateway adapter",
