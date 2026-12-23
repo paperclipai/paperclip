@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { CONFIGURED_ENVIRONMENT_KEYS } from "../../configured-environment.js";
-import { createIsolatedCodexAppServerArgs } from "./codex-security-config.js";
+import { codexExecutableReadOnlyRoots, createIsolatedCodexAppServerArgs } from "./codex-security-config.js";
 import { codexNpmCacheRoot } from "./codex-tool-cache.js";
 import { resolveCodexCommand } from "./codex-command.js";
 
@@ -78,7 +78,9 @@ describe.skipIf(process.platform === "win32")("npm cache for sandboxed Codex com
     const source = withHome();
     const workspace = join(root, "workspace");
     mkdirSync(workspace);
-    const args = createIsolatedCodexAppServerArgs({ ...source, PAPERCLIP_WORKSPACE_CWD: workspace });
+    const args = createIsolatedCodexAppServerArgs(
+      { ...source, PAPERCLIP_WORKSPACE_CWD: workspace }, codexExecutableReadOnlyRoots(source, codex),
+    );
     const launch = args.slice(0, args.lastIndexOf("app-server"));
     const env = { PATH: process.env.PATH, HOME: codexHome, CODEX_HOME: codexHome };
     try {
