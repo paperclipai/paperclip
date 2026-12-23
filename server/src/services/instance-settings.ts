@@ -265,6 +265,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enablePublicMcp: true,
       // The AWS connector graduated from Experimental; ignore historical off values.
       enableAwsConnector: true,
+      enableAzureFoundry: parsed.data.enableAzureFoundry ?? false,
       enableOpenAiDot: parsed.data.enableOpenAiDot ?? false,
       enableMuse: parsed.data.enableMuse ?? false,
       enableGrokBot: parsed.data.enableGrokBot ?? false,
@@ -345,6 +346,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableDreamdataConnector: false,
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
+    enableAzureFoundry: false,
     enableAgentChat: true,
     enableCombinedInboxTasks: false,
     enableArtifactsV1: true,

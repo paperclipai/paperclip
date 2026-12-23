@@ -18,6 +18,12 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { AgentBasicsDialog } from "@/components/new-agent/AgentBasicsDialog";
 import { AgentConfigForm } from "@/components/AgentConfigForm";
 import { NewAgent } from "@/pages/NewAgent";
+import {
+  OnboardingCloudProviderSetup,
+  OnboardingGatewaySetup,
+} from "@/components/onboarding/OnboardingGatewaySetup";
+import { instanceSettingsApi } from "@/api/instanceSettings";
+import { queryKeys } from "@/lib/queryKeys";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,13 +67,20 @@ function makeFoundryAgent(overrides: Partial<Agent> = {}): Agent {
 
 describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface", () => {
   let container: HTMLDivElement;
+  let activeRoot: ReturnType<typeof createRoot> | null = null;
 
   beforeEach(() => {
     container = document.createElement("div");
     document.body.appendChild(container);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    if (activeRoot) {
+      await act(async () => {
+        activeRoot?.unmount();
+      });
+      activeRoot = null;
+    }
     vi.restoreAllMocks();
     container.remove();
   });
@@ -359,7 +372,7 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     });
   });
 
-  it("exposes a visible Hire from Microsoft Foundry button on step 1 of AgentBasicsDialog", async () => {
+  it("exposes a visible Hire from Microsoft Foundry button on step 1 of AgentBasicsDialog when enableAzureFoundry is true", async () => {
     vi.spyOn(companyContextModule, "useCompany").mockReturnValue({
       companies: [],
       selectedCompanyId: "company-1",
@@ -371,11 +384,15 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       reloadCompanies: vi.fn(),
       createCompany: vi.fn(),
     } as never);
+    vi.spyOn(instanceSettingsApi, "getExperimental").mockResolvedValue({
+      enableAzureFoundry: true,
+    } as never);
     const onHireFoundry = vi.fn();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     const root = createRoot(container);
+    activeRoot = root;
 
     await act(async () => {
       root.render(
@@ -393,17 +410,21 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       );
     });
 
-    const foundryBtn = Array.from(document.body.querySelectorAll("button")).find(
-      (btn) => btn.textContent?.trim() === "Hire from Microsoft Foundry",
-    );
-    expect(foundryBtn).toBeDefined();
+    const foundryBtn = await vi.waitFor(() => {
+      const btn = Array.from(document.body.querySelectorAll("button")).find(
+        (candidate) => candidate.textContent?.trim() === "Hire from Microsoft Foundry",
+      );
+      expect(btn).toBeDefined();
+      return btn!;
+    });
     await act(async () => {
-      foundryBtn!.click();
+      foundryBtn.click();
     });
     expect(onHireFoundry).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       root.unmount();
+      activeRoot = null;
     });
   });
 
@@ -520,6 +541,88 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
 
     await act(async () => {
       root.unmount();
+    });
+  });
+
+  it("hides Onboarding and New Agent Foundry entry points when enableAzureFoundry is false and reveals them when true", async () => {
+    vi.spyOn(companyContextModule, "useCompany").mockReturnValue({
+      companies: [],
+      selectedCompanyId: "company-1",
+      selectedCompany: null,
+      selectionSource: "manual",
+      loading: false,
+      error: null,
+      setSelectedCompanyId: vi.fn(),
+      reloadCompanies: vi.fn(),
+      createCompany: vi.fn(),
+    } as never);
+    const getExpSpy = vi
+      .spyOn(instanceSettingsApi, "getExperimental")
+      .mockResolvedValue({ enableAzureFoundry: false } as never);
+
+    const disabledClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+    activeRoot = root;
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={disabledClient}>
+          <MemoryRouter initialEntries={["/agents/new?adapterType=azure_foundry"]}>
+            <BreadcrumbProvider>
+              <TooltipProvider>
+                <div>
+                  <OnboardingGatewaySetup
+                    companyId="company-1"
+                    adapterType="codex_local"
+                    onComplete={vi.fn()}
+                  />
+                  <OnboardingCloudProviderSetup
+                    companyId="company-1"
+                    onComplete={vi.fn()}
+                  />
+                  <NewAgent />
+                </div>
+              </TooltipProvider>
+            </BreadcrumbProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(getExpSpy).toHaveBeenCalled();
+      expect(document.body.textContent).toContain("Meet your next agent");
+    });
+    expect(document.body.textContent).not.toContain("Use Microsoft Foundry");
+    expect(document.body.textContent).toContain(
+      "Use Bedrock or another model gateway",
+    );
+    expect(document.body.textContent).not.toContain(
+      "Hire from Microsoft Foundry",
+    );
+
+    getExpSpy.mockResolvedValue({ enableAzureFoundry: true } as never);
+    await act(async () => {
+      disabledClient.setQueryData(queryKeys.instance.experimentalSettings, {
+        enableAzureFoundry: true,
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Use Microsoft Foundry");
+      expect(document.body.textContent).toContain(
+        "Use Microsoft Foundry, Bedrock, or another model gateway",
+      );
+      expect(document.body.textContent).toContain(
+        "Hire from Microsoft Foundry",
+      );
+    });
+
+    await act(async () => {
+      root.unmount();
+      activeRoot = null;
     });
   });
 });
