@@ -1051,6 +1051,7 @@ describe("durable Dot Runner integration", () => {
       await expect(requestWork()).resolves.toMatchObject({ result: { runId: initial.runId,
         assignment: { id: assignment!.id, status: "offered" },
       } });
+      expect((await requestWork()).result).not.toHaveProperty("offer");
       const readWork = () => tools.callTool(f.principal, "paperclip_grok_request_work", {
         requestId: input.requestId, issueId: initial.issueId, includeAssignment: true,
       });
@@ -2956,7 +2957,18 @@ describe("durable Dot Runner integration", () => {
             assignment: { id: assignment!.id, status: "offered" },
             offer: { assignmentId: assignment!.id, status: "offered" } });
           expect((await requestTurn()).offer).toEqual(pickup.offer);
-          expect(await call("paperclip_grok_request_turn", intake)).not.toHaveProperty("offer");
+          const legacy = await call("paperclip_grok_request_turn", intake);
+          expect(legacy.offer).toMatchObject({
+            assignmentId: assignment!.id, status: "offered", requestOrigin: "grok_conversation",
+            text: pickup.offer.text, instructions: pickup.offer.instructions,
+            toolUsageInstructions: expect.stringContaining("paperclip_grok_read"),
+            deferredToolIds: expect.arrayContaining(["write_document"]),
+            tools: expect.arrayContaining(["get_task_history", "create_task", "paperclip_finish"]
+              .map(operationId => expect.objectContaining({ operationId }))),
+          });
+          expect(JSON.stringify(legacy.offer).length).toBeLessThan(JSON.stringify(pickup.offer).length);
+          expect((await call("paperclip_grok_request_turn", intake)).offer).toEqual(legacy.offer);
+          expect(await call("paperclip_grok_request_turn", { ...intake, includeAssignment: false })).not.toHaveProperty("offer");
           expect(await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.assignmentId, assignment!.id))).toHaveLength(0);
         }
         const work = (proactive ? pickup.offer
@@ -2981,7 +2993,12 @@ describe("durable Dot Runner integration", () => {
           const args = { assignmentId: assignment!.id, requestId: randomUUID() };
           await call("paperclip_grok_accept", args);
           await call("paperclip_grok_accept", args);
-          if (proactive) expect(await requestTurn()).not.toHaveProperty("offer");
+          if (proactive) {
+            expect(await requestTurn()).not.toHaveProperty("offer");
+            expect(await call("paperclip_grok_request_turn", intake)).not.toHaveProperty("offer");
+            const accepted = await call("paperclip_grok_read", { assignmentId: assignment!.id });
+            expect(accepted.tools).toContainEqual(expect.objectContaining({ operationId: "write_document" }));
+          }
           if (grok) expect(await grok.acknowledge()).toMatchObject({ offerAvailable: false });
           const progress = { assignmentId: assignment!.id, requestId: randomUUID(), text: "Checking the arithmetic." };
           await call("paperclip_grok_progress", progress);

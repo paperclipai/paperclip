@@ -2997,13 +2997,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
-  const grokAwaitingPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
-  const waitAction = (grokAwaitingPickup || (conversationMode && tailStatus === "queued"))
-    && tailAgent?.adapterType === "paperclip_runner" && tailAgent.adapterConfig?.provider === "grok_bot"
+  const externalProvider = tailAgent?.adapterType === "paperclip_runner"
+    && (tailAgent.adapterConfig?.provider === "grok_bot" || tailAgent.adapterConfig?.provider === "muse")
+    ? tailAgent.adapterConfig.provider : null;
+  const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
+  const queuedExternalChat = conversationMode && tailStatus === "queued" && !!externalProvider;
+  const providerLabel = externalProvider === "muse" ? "Muse" : "Grok Bot";
+  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
-    ? <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-        {grokAwaitingPickup ? "View Grok Bot connection" : "Check Grok Bot connection"}
-      </Link>
+    ? <>
+        {externalProvider === "muse" && queuedExternalChat && (
+          <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
+        )}
+        {externalProvider === "muse" && delayedExternalPickup && (
+          <span className="text-xs text-muted-foreground">
+            Muse has not accepted this assignment yet. Check{" "}
+            <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
+              Muse’s main chat
+            </a>{" "}
+            for a request or safety notice.
+          </span>
+        )}
+        <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+          {delayedExternalPickup || externalProvider === "muse" ? `View ${providerLabel} connection` : `Check ${providerLabel} connection`}
+        </Link>
+      </>
     : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
   const visibleTailAgentIcon = tailAgent?.icon ?? null;

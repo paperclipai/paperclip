@@ -17,12 +17,17 @@ const GROK_DIRECT_CHAT_TOOLS = new Set([
   "get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
 ]);
 
+function splitGrokTools<T extends { operationId: string }>(tools: readonly T[], immediateIds: ReadonlySet<string>) {
+  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
+  const available = new Set(immediate.map(tool => tool.operationId));
+  if ([...GROK_DIRECT_CHAT_TOOLS].some(id => !available.has(id))) return undefined;
+  const deferredToolIds = tools.filter(tool => !immediateIds.has(tool.operationId)).map(tool => tool.operationId);
+  return { tools: immediate, deferredToolIds };
+}
+
 export function previewGrokDirectChatTools<T extends { operationId: string }>(tools: readonly T[]) {
-  const immediateTools = tools.filter(tool => GROK_DIRECT_CHAT_TOOLS.has(tool.operationId));
-  if (immediateTools.length === tools.length ||
-    new Set(immediateTools.map(tool => tool.operationId)).size !== GROK_DIRECT_CHAT_TOOLS.size) return undefined;
-  const deferredToolIds = tools.filter(tool => !GROK_DIRECT_CHAT_TOOLS.has(tool.operationId)).map(tool => tool.operationId);
-  return { tools: immediateTools, deferredToolIds };
+  const preview = splitGrokTools(tools, GROK_DIRECT_CHAT_TOOLS);
+  return preview?.deferredToolIds.length ? preview : undefined;
 }
 
 const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
@@ -131,10 +136,30 @@ export function grokAssignmentInboxInstructions(after?: number) {
   return `For pre-finish feedback on this assignment, when assignmentInboxAfter is available, call paperclip_grok_inbox({after: ${after ?? "assignmentInboxAfter"}}) and page with its nextCursor. For normal inbox drains, keep your binding-wide cursor separate and page from it.`;
 }
 
+const GROK_INTAKE_TOOLS = new Set([
+  ...GROK_DIRECT_CHAT_TOOLS, "search_tasks", "create_task", "create_coordinated_tasks",
+  "list_agents", "get_agent", "search_api", "call_api",
+]);
+
+function previewConversationOffer(offer: GrokAssignment) {
+  const { tools, toolUsageInstructions } = offer;
+  if (offer.requestOrigin !== "grok_conversation" || typeof toolUsageInstructions !== "string"
+    || !Array.isArray(tools) || !tools.every(tool => typeof tool?.operationId === "string")) return;
+  const preview = splitGrokTools(tools, GROK_INTAKE_TOOLS);
+  if (!preview) return;
+  if (!preview.deferredToolIds.length) return offer;
+  return {
+    ...offer, ...preview,
+    toolUsageInstructions: "Use these schemas directly after acceptance. For any operation in deferredToolIds, " +
+      "call paperclip_grok_read once with the same assignmentId after acceptance to load the full catalog.\n\n" +
+      toolUsageInstructions,
+  };
+}
+
 /** Intake retries reuse the admission receipt. Never replay a cached assignment payload. */
 export async function maybeIncludeGrokIntakeOffer(
   receipt: { assignment?: { id: string; status: string } | null; [key: string]: unknown },
-  includeAssignment: boolean,
+  mode: "reference" | "full" | "compact",
   readAssignment: (id: string) => Promise<GrokAssignment>,
 ) {
   if (!receipt.assignment) return receipt;
@@ -142,15 +167,16 @@ export async function maybeIncludeGrokIntakeOffer(
   if (receipt.assignment.status === "accepted") {
     return { ...receipt, ...instructions("Already accepted. Continue the same assignment without accepting again.") };
   }
-  if (!includeAssignment) {
-    return { ...receipt, ...instructions(
-      "Call paperclip_grok_read with assignmentId set to assignment.id before using tools. Accept the offer with paperclip_grok_accept and a stable UUID. " +
-      grokAssignmentInboxInstructions(),
-    ) };
-  }
-  const offer = await readCurrentOffer(receipt.assignment.id, readAssignment);
-  if (!offer) return { ...receipt, assignment: null, offerAvailable: false,
+  const reference = () => ({ ...receipt, ...instructions(
+    "Call paperclip_grok_read with assignmentId set to assignment.id before using tools. Accept the offer with paperclip_grok_accept and a stable UUID. " +
+    grokAssignmentInboxInstructions(),
+  ) });
+  if (mode === "reference") return reference();
+  const current = await readCurrentOffer(receipt.assignment.id, readAssignment);
+  if (!current) return { ...receipt, assignment: null, offerAvailable: false,
     ...instructions("This offer is no longer available. Stop and check the original run before continuing.") };
+  const offer = mode === "compact" ? previewConversationOffer(current) : current;
+  if (!offer) return reference();
   const after = offer.assignmentInboxAfter;
   const feedback = typeof after === "number" && Number.isSafeInteger(after) && after >= 0
     ? ` ${grokAssignmentInboxInstructions(after)}`

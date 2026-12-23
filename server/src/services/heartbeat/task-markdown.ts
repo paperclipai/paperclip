@@ -1,6 +1,6 @@
 import type { AskUserQuestionsResult } from "@paperclipai/shared";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
-import { AGENT_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { renderAgentChatDirective, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
@@ -328,11 +328,12 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
     if (issue.conversationAgentId) {
+      const chatDirective = renderAgentChatDirective(companyPagePrefix).text;
       lines.push("", "Chat mode directive:", compactGrokChatOffer
         ? "Answer a clear self-contained chat request directly. If you need an app, tool, change, handoff, approval, question card, or deliverable, read the full assignment after acceptance before proceeding. Follow existing authority and approval rules. Keep this chat's task separate from delegated work."
-        : companyPages(input.grokChatOffer === "full"
-          ? AGENT_CHAT_DIRECTIVE.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
-          : AGENT_CHAT_DIRECTIVE), `Current composer mode: ${issue.workMode ?? "standard"}.`);
+        : input.grokChatOffer === "full"
+          ? chatDirective.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
+          : chatDirective, `Current composer mode: ${issue.workMode ?? "standard"}.`);
       if (input.onboardingChat) {
         lines.push("", "Onboarding conversation:",
           input.onboardingStartingPoint === "show_capabilities" ? ONBOARDING_CAPABILITIES_DIRECTIVE : ONBOARDING_CHAT_DIRECTIVE,

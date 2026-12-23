@@ -2,7 +2,7 @@ import { assertSupportSessionMayMintCredentials } from "../services/cloud-suppor
 import express, { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
-import { MUSE_PUBLIC_ROUTES, MUSE_MAX_BODY_BYTES, MUSE_OAUTH_SCOPES, MUSE_RESOURCE_PATH, musePairSchema, museRefreshSchema, museCommandSchema, museQuerySchema, museCleanupSchema, museDetectorCleanupSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
+import { MUSE_ASSET_VERSIONS, MUSE_PUBLIC_ROUTES, MUSE_MAX_BODY_BYTES, MUSE_OAUTH_SCOPES, MUSE_RESOURCE_PATH, musePairSchema, museRefreshSchema, museCommandSchema, museQuerySchema, museCleanupSchema, museDetectorCleanupSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
 import { museExternalAgents } from "../modules/external-agents/index.js";
 import { museIdentity } from "../services/muse-identity.js";
 import { museOAuth } from "../services/muse-oauth.js";
@@ -43,9 +43,11 @@ export function museTransportRoutes(db:Db,publicOrigin?: LiveOrigin<string | und
   for(const route of MUSE_PUBLIC_ROUTES) {
     const handler=async(req:Request,res:express.Response)=>{
       bound(req);
-      const asset = /^\/api\/muse\/v1\/assets\/([123456789])\/(manifest\.json|client\.py|detector\.sh|instructions\.md)$/.exec(route.path);
+      const asset = /^\/api\/muse\/v1\/assets\/([0-9]+)\/(manifest\.json|client\.py|detector\.sh|instructions\.md)$/.exec(route.path);
       if (asset) {
-        const assets = await museReceiverAssets(asset[1] === "1" ? 1 : asset[1] === "2" ? 2 : asset[1] === "3" ? 3 : asset[1] === "4" ? 4 : asset[1] === "5" ? 5 : asset[1] === "6" ? 6 : asset[1] === "7" ? 7 : asset[1] === "8" ? 8 : 9);
+        const version = MUSE_ASSET_VERSIONS.find(value => String(value) === asset[1]);
+        if (!version) return res.sendStatus(404);
+        const assets = await museReceiverAssets(version);
         res.set("Cache-Control", "public, max-age=31536000, immutable");
         if (asset[2] === "manifest.json") res.json(assets.manifest);
         else res.type("text/plain").send(asset[2] === "client.py" ? assets.client : asset[2] === "detector.sh" ? assets.detector : assets.instructions);
@@ -74,7 +76,8 @@ export function museTransportRoutes(db:Db,publicOrigin?: LiveOrigin<string | und
       if(route.path.endsWith("/cleanup")) {const value=museCleanupSchema.parse(req.body);const subject=await authenticateWorker(req,"cleanup",true);res.json(await broker.cleanup(subject,value));return;}
       if(route.path.endsWith("/detector-cleanup")) {const value=museDetectorCleanupSchema.parse(req.body),subject=await authenticateWorker(req,"detector_cleanup");if(value.bindingId!==subject.bindingId||value.generation!==subject.generation)throw forbidden("Detector cleanup identity mismatch.");res.json(await broker.detectorCleanup(subject,"detectorRemoved" in value));return;}
       const query=route.path.endsWith("/queries")?museQuerySchema.safeParse(req.body):null;
-      // Only a validated, content-free mailbox read may use disabled stop auth.
+      // Disabled mailbox access is restricted to stop boundaries in the broker.
+      // Inline task content always requires separate normal work authority.
       const subject=await authenticateWorker(req,"access",!!query?.success&&query.data.query==="mailbox");
       if(route.path.endsWith("/commands"))res.json(await broker.act(subject,museCommandSchema.parse(req.body)));
       else res.json(await broker.inspect(subject,museQuerySchema.parse(req.body)));
