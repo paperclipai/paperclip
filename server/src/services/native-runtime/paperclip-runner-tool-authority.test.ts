@@ -47,7 +47,7 @@ import type { ToolGatewayService } from "../tool-gateway.js";
 import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "./current-wake-comments.js";
 import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from "./chat-attachment-read.js";
 import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
-import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
+import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
@@ -1466,7 +1466,9 @@ describe("PaperclipRunnerToolAuthority", () => {
       );
       expect(advertised.description).not.toContain("mock");
       expect(advertised.description).not.toContain("questionSpec");
-      expect(advertised.inputSchema).toEqual(original.inputSchema);
+      expect(advertised.inputSchema).toEqual(
+        withInteractiveDecisionViewRequestHumanInput(original, true).inputSchema,
+      );
       expect(advertised.inputSchema.properties).toHaveProperty("payload");
       expect(advertised.inputSchema.properties).not.toHaveProperty(
         "questionSpec",
