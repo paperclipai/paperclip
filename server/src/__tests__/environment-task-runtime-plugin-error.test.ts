@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { executionWorkspaces, environmentLeases, issues, type Db } from "@paperclipai/db";
-import { executeEnvironmentTask } from "../services/environment-task-runtime.js";
+import { executeEnvironmentTask, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "../services/environment-task-runtime.js";
 import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
+import { nativeSessionFailureSourceCode } from "../services/native-runtime/native-session-executor.js";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 
 const state = vi.hoisted(() => ({ plugin: {} as any, identity: vi.fn(), config: vi.fn() }));
@@ -129,6 +130,7 @@ describe("executeEnvironmentTask non-RPC pluginTaskError classification", () => 
       cause: "worker_unavailable",
       retryable: true,
     });
+    expect(nativeSessionFailureSourceCode(err)).toBe(PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE);
     expect(JSON.stringify({ ...err, message: err.message })).not.toContain("secret-worker-detail");
   });
 
@@ -307,9 +309,9 @@ describe("executeEnvironmentTask non-RPC pluginTaskError classification", () => 
         executionContext: abortedContext,
       }).catch(caught => caught);
 
-      expect(abortErr.pluginTaskError).toEqual({ operation: "describe" });
-      expect(abortErr.pluginTaskError.retryable).toBeUndefined();
-      expect(abortErr.pluginTaskError.rpcErrorCode).toBeUndefined();
+      expect(abortErr.message).toBe("native_session_lease_lost");
+      expect(abortErr.pluginTaskError).toBeUndefined();
+      expect(nativeSessionFailureSourceCode(abortErr)).toBe("native_session_interrupted");
     } finally {
       abortedContext.finish();
     }
@@ -324,5 +326,31 @@ describe("executeEnvironmentTask non-RPC pluginTaskError classification", () => 
     expect(parseErr.pluginTaskError).toEqual({ operation: "describe" });
     expect(parseErr.pluginTaskError.retryable).toBeUndefined();
     expect(parseErr.pluginTaskError.rpcErrorCode).toBeUndefined();
+    expect(nativeSessionFailureSourceCode(parseErr)).toBe("native_session_interrupted");
+
+    const midCallAborted = new NativeExecutionContext(
+      { binding: { companyId: "company", agentId: "agent", runId: "run" } } as never,
+      1_000,
+    );
+    workers.call.mockImplementationOnce(async (...args: any[]) => {
+      args[5]?.();
+      midCallAborted.abort(new Error("native_session_lease_lost"));
+      return { kind: "description", taskId: "attempt-1", runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } };
+    });
+    try {
+      const midCallAbortErr = await executeEnvironmentTask(makeDb(), workers as never, {
+        companyId: "company",
+        leaseId,
+        operation: { kind: "describe" },
+        executionContext: midCallAborted,
+      }).catch(caught => caught);
+
+      expect(midCallAbortErr.pluginTaskError).toEqual({ operation: "describe" });
+      expect(midCallAbortErr.pluginTaskError.retryable).toBeUndefined();
+      expect(midCallAbortErr.pluginTaskError.rpcErrorCode).toBeUndefined();
+      expect(nativeSessionFailureSourceCode(midCallAbortErr)).toBe("native_session_interrupted");
+    } finally {
+      midCallAborted.finish();
+    }
   });
 });

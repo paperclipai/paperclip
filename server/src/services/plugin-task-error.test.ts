@@ -112,7 +112,6 @@ describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
 
     for (const closedOrWorkerError of [
       new Error("native_execution_startup_completed"),
-      new DOMException("The operation was aborted", "AbortError"),
       new Error("Plugin is held for idle sleep"),
       new Error("Plugin startup group is retiring"),
       new Error("Provider inspection concurrency limit reached"),
@@ -137,6 +136,7 @@ describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
     for (const unknownHostError of [
       new Error("native_session_lease_lost"),
       new Error("Plugin Runner admission receipt is stale"),
+      new DOMException("The operation was aborted", "AbortError"),
     ]) {
       const code = readPluginRpcErrorCodeName(unknownHostError);
       expect(code).toBeNull();

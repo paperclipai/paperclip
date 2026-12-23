@@ -194,7 +194,6 @@ function classifyExternalHostError(current: unknown): HostTaskClassification | n
     return HOST_ERROR_CLASSIFICATIONS.transport_unavailable;
   }
   if (
-    record.name === "AbortError" ||
     record.message === "native_execution_startup_completed" ||
     record.message === "Plugin is held for idle sleep" ||
     record.message === "Plugin startup group is retiring" ||
