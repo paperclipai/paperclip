@@ -349,6 +349,7 @@ export const createRecordDatabaseSchema = z
     naturalKeyColumns: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
     naturalKeyColumnIds: z.array(z.string().guid()).max(16).optional(),
     accessMode: recordDatabaseAccessModeSchema.optional(),
+    ownerTeamId: z.string().guid().nullable().optional(),
   })
   .strict();
 
@@ -364,6 +365,7 @@ export const updateRecordDatabaseSchema = z
     naturalKeyColumns: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
     naturalKeyColumnIds: z.array(z.string().guid()).max(16).optional(),
     accessMode: recordDatabaseAccessModeSchema.optional(),
+    ownerTeamId: z.string().guid().nullable().optional(),
     archived: z.boolean().optional(),
   })
   .strict()

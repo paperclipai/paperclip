@@ -4033,6 +4033,13 @@
       "when": 1798049115078,
       "tag": "0577_empty_stardust",
       "breakpoints": true
+    },
+    {
+      "idx": 578,
+      "version": "7",
+      "when": 1798049967754,
+      "tag": "0578_mighty_wallop",
+      "breakpoints": true
     }
   ]
 }

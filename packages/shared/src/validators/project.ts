@@ -2,6 +2,7 @@ import { z } from "zod";
 import { PROJECT_STATUSES, PROJECT_ICON_NAMES } from "../constants.js";
 import { envConfigSchema } from "./secret.js";
 import { trustAuthorizationPolicySchema } from "./trust-policy.js";
+import { PROJECT_ACCESS_SUBJECT_TYPES } from "../types/project.js";
 import { objectWithoutDefaults } from "./partial.js";
 
 export const projectDiscoverySchema = z.object({
@@ -120,6 +121,7 @@ const projectFields = {
   name: z.string().min(1),
   description: z.string().optional().nullable(),
   visibility: z.enum(["open", "private"]).optional().default("open"),
+  ownerTeamId: z.string().guid().optional().nullable(),
   status: z.enum(PROJECT_STATUSES).optional().default("backlog"),
   leadAgentId: z.string().guid().optional().nullable(),
   // PAP-749 task 1d: the project's decision owner (a user). `null` clears it.
@@ -152,7 +154,7 @@ export const updateProjectSchema = objectWithoutDefaults(
 export type UpdateProject = z.infer<typeof updateProjectSchema>;
 
 export const addProjectAccessMemberSchema = z.object({
-  subjectType: z.enum(["user", "agent"]),
+  subjectType: z.enum(PROJECT_ACCESS_SUBJECT_TYPES),
   subjectId: z.string().min(1),
 });
 
