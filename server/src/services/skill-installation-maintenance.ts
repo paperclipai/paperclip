@@ -7,12 +7,12 @@ import { HttpError } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { classifyInventoryKind, companySkillService, REMOTE_SKILL_SOURCE_UNAVAILABLE, RemoteSkillSourceUnavailableError,
   remoteSourceUnavailable as skillSourceUnavailable, type SkillMissingSourceMarker } from "./company-skills.js";
-import { managedSkillContent } from "./managed-skill-content.js";
+import { skillPublisher } from "../modules/skills/index.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "./skill-package-store.js";
 import { skillPackageMaintenance } from "./skill-package-maintenance.js";
 import { skillPackageManifest } from "./skill-package-files.js";
 import { assertSkillSnapshotPath, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES, skillSnapshotHash, snapshotFile } from "./skill-snapshot.js";
-import { protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
+import { protectedVersions } from "./skill-version-pins.js";
 import { readPinnedCatalogSkillFiles } from "./skills-catalog.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
 
@@ -105,7 +105,7 @@ async function pinnedCatalogFiles(skill: typeof companySkills.$inferSelect, sign
 
 export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
   const store = skillPackageStore(db, storage);
-  const content = managedSkillContent(db, db, storage);
+  const content = skillPublisher(db, db, storage);
   const provider = () => (storage ?? getStorageService()).provider;
   function storedContentFiles(skill: typeof companySkills.$inferSelect, saved: CompanySkillVersionFileInventoryEntry[] | null) {
     const kept = saved ?? [];
@@ -211,7 +211,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
             await skillPackageMaintenance(db, storage).migrateVersions({ id: version.id, apply: true, clearLegacy: false, signal: options.signal });
           }
           const candidate = await content.prepare(skill.companyId, files, options.signal);
-          if (!candidate.packageSnapshotId || !await store.verifyDurable(skill.companyId, candidate.packageSnapshotId, options.signal)) {
+          if (!candidate.packageSnapshotId) {
             throw blocked("snapshot_not_durable", "Final snapshot is not independently recoverable from object storage");
           }
           let originVersionId = typeof skill.metadata?.originVersionId === "string" ? skill.metadata.originVersionId : null;
@@ -222,9 +222,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
           const publications: ActivityPublication[] = [];
           const parsed = parseFrontmatterMarkdown(markdown);
           const { missingSource: _missing, ...metadata } = skill.metadata ?? {};
-          // Object preparation is private. Hold the shared cache lock only for
-          // publication so new run pinning does not wait for network uploads.
-          const result = await withSkillVersionCacheLock(db, skill.companyId, () => content.publish(skill, candidate, {
+          const result = await content.publish(skill, candidate, {
             ...(legacyManaged(skill) ? { sourceType: "managed", sourceLocator: null } : {}), markdown,
             name: typeof parsed.frontmatter.name === "string" ? parsed.frontmatter.name : skill.name,
             description: typeof parsed.frontmatter.description === "string" ? parsed.frontmatter.description : skill.description,
@@ -257,7 +255,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
                 originVersionId = (await companySkillService(db).createVersion(skill.companyId, skill.id,
                   { label: "Original catalog package" }, { type: "system" }, {
                     database: tx, fileInventory: origin, packageSnapshotId: originCandidate.packageSnapshotId,
-                    packageFileMap: originCandidate.packageFileMap, updateCurrentVersion: false, skipInventoryRefresh: true,
+                    packageFileMap: originCandidate.packageFileMap, updateCurrentVersion: false,
                   })).id;
               }
             },
@@ -269,7 +267,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
               if (catalogOrigin) await tx.update(companySkills)
                 .set({ metadata: { ...row.metadata, originVersionId: originVersionId ?? version.id } }).where(eq(companySkills.id, row.id));
             },
-          }));
+          });
           for (const publication of publications) publishActivity(publication);
           return { skillId: skill.id, companyId: skill.companyId, status: "converted", versionId: result.version.id,
             ...(reconstructed ? { reconstructed: true } : {}) };
@@ -294,7 +292,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
       // be between run admission and publishing its immutable skill selection.
       const pins = options.purpose === "startup" ? undefined : await protectedVersions(db, skill.companyId);
       let status = linkedLocal(skill) ? "linked_local" : legacyManaged(skill) ? "legacy_managed" : "version_backed";
-      if (pins?.versions === null) status = "unsupported_active_run";
+      if (pins === null) status = "unsupported_active_run";
       else if (skillSourceUnavailable(skill)) status = "source_unavailable";
       else if (!linkedLocal(skill) && !skill.currentVersionId) status = "missing_current_version";
       else if (skill.sourceType === "catalog" && !skill.metadata?.originVersionId) status = "legacy_catalog_origin";
@@ -336,7 +334,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
                 and status in ('queued', 'running') and skill_version_id = ${version.id}
               union all select 1 from agents where company_id = ${version.companyId}
                 and adapter_config::text like ${`%${version.id}%`} limit 1`);
-            if (!protectedRow && active.versions && !active.versions.has(version.id)
+            if (!protectedRow && active && !active.has(version.id)
               && Date.now() - receipt.createdAt.getTime() >= 30 * 24 * 60 * 60_000) {
               await store.recoveryRecipe(version.companyId, packageId);
               status = "expired_git_history";

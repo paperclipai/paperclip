@@ -94,6 +94,15 @@ describe("issue filters", () => {
     expect(countActiveIssueFilters({ ...defaultIssueFilterState, showAgentCreatedTasks: true }, true)).toBe(1);
   });
 
+  it("keeps agent-created board handoffs visible by default when scope is set", () => {
+    const handoff = makeIssue({ id: "handoff", scope: "board", createdByAgentId: "agent" });
+    const agentTask = makeIssue({ id: "agent-scoped", scope: "agent", createdByAgentId: "agent" });
+    const channelPost = makeIssue({ id: "channel", scope: "channel", createdByUserId: "person" });
+    const issues = [handoff, agentTask, channelPost];
+    expect(applyIssueFilters(issues, defaultIssueFilterState, null, true).map((issue) => issue.id)).toEqual(["handoff"]);
+    expect(applyIssueFilters(issues, { ...defaultIssueFilterState, showAgentCreatedTasks: true }, null, true).map((issue) => issue.id)).toEqual(["handoff", "agent-scoped", "channel"]);
+  });
+
   it("selects only routine executions even when automatic tasks are hidden", () => {
     const routine = makeIssue({ id: "routine", originKind: "routine_execution", createdByUserId: "person" });
     const issues = [makeIssue({ id: "manual", createdByUserId: "person" }), routine,

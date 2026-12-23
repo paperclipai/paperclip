@@ -233,7 +233,8 @@ mod tests {
 
     #[test]
     fn candidate_record_is_strict_and_pinned_to_native_host_and_time() {
-        assert!(antigravity_native_closure("darwin", "x64").is_none());
+        assert!(antigravity_native_closure("darwin", "x64").is_some());
+        assert!(antigravity_native_closure("win32", "x64").is_none());
         let pending = pending_antigravity_profile();
         for (platform, architecture, os, host_arch) in ANTIGRAVITY_HOSTS {
             let candidate = antigravity_admission(platform, architecture);

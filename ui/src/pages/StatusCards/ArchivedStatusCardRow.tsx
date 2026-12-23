@@ -1,9 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 
-import { statusCardsApi } from "@/api/statusCards";
 import { Button } from "@/components/ui/button";
-import { queryKeys } from "@/lib/queryKeys";
+import { statusCardUpdatesQuery } from "@/lib/status-cards-queries";
 import { formatDateTime } from "@/lib/utils";
 import { formatCents, formatTokens, rollupUpdates } from "./format";
 import type { StatusCardView } from "./types";
@@ -25,10 +24,7 @@ export function ArchivedStatusCardRow({
   restorePending?: boolean;
 }) {
   // Lifetime cost is a rollup of the card's full update ledger (live P1 data).
-  const updatesQuery = useQuery({
-    queryKey: queryKeys.statusCards.updates(card.id),
-    queryFn: () => statusCardsApi.updates(card.id),
-  });
+  const updatesQuery = useQuery(statusCardUpdatesQuery(card.id));
   const rollup = updatesQuery.data ? rollupUpdates(updatesQuery.data) : null;
 
   return (

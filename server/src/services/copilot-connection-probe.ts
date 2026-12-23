@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
@@ -21,7 +22,7 @@ export async function probeCopilotConnection(db: Db, companyId: string, token: s
     const kubernetes = await environments.findKubernetesEnvironment(companyId);
     if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
     environmentId = kubernetes.id;
-  } else if (experimental.enableManagedSandboxOnly && (!environmentId || (await environments.getById(environmentId))?.driver === "local")) {
+  } else if (managedSandboxRequired(experimental) && (!environmentId || (await environments.getById(environmentId))?.driver === "local")) {
     const managed = await environments.findManagedSandboxEnvironment(companyId);
     if (!managed) throw unprocessable("The managed environment is unavailable.", { code: "copilot_environment_unavailable" });
     environmentId = managed.id;

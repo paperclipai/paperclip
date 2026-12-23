@@ -88,6 +88,17 @@ names the owner action, and run-failure reporting does not send it to Sentry.
 A task that moves to another project keeps its selected source, so the source
 project's storage still decides compatibility.
 
+When an agent delegates a new subtask or follow-up task without specifying an
+explicit `projectId` or workspace selection, and the inherited project's
+repository storage cannot serve the assigned agent's execution environment,
+Paperclip keeps the organizational `projectId` and defaults the new task's
+workspace selection to its own `task_directory` instead of inheriting the
+incompatible repository source. When an agent explicitly requests a `projectId`
+whose repository storage cannot serve the assigned agent's environment—or calls
+`reassign_task` to hand an existing repository- or remote-workspace-bound task
+to an agent in an incompatible environment—the tool or route refuses the write
+with `409` before creating a doomed task or interrupting active execution.
+
 ## Project Configuration
 
 Storage is fixed when the project is created. `PATCH /api/projects/:id` rejects a
@@ -105,3 +116,7 @@ Runs use the agent default, then the instance default, then local execution. An
 operator-selected low-trust task sandbox and enforced sandbox policies retain
 precedence. A project does not change run placement. Older clients may still send
 `executionWorkspacePolicy.environmentId`; the service drops it.
+
+## Cross-storage completion reviews
+
+`native_completion_review` runs do not require project repository access (`get_workspace`, `list_workspaces`, `select_workspace`, and `prepare_repository` are not advertised to the reviewer). When the bound reviewer's environment cannot mount the task's project storage or retained worker workspace, `selectHeartbeatEnvironment` and `prepareHeartbeatWorkspace` detach the review run into a review-only `task_directory` in the reviewer's own environment without modifying the task's `executionWorkspaceId`, `projectWorkspaceId`, or `workspaceSelection`. Same-storage completion reviews continue to use the project's storage provider and preserve the worker's issue workspace binding.

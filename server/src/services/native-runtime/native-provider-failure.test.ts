@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage } from "@paperclipai/shared";
-import { createNativeProviderFailureObservation, nativeAcceptedResultOutlivesProviderFailure, nativeProviderUsageLimitFromEvent, NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC, NATIVE_MODEL_REJECTION_DIAGNOSTIC, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { createNativeProviderFailureObservation, nativeAcceptedResultOutlivesProviderFailure, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC, NATIVE_MODEL_REJECTION_DIAGNOSTIC, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 
 const model = "test-model";
 const response = {
@@ -209,6 +209,29 @@ describe("native provider failure observation", () => {
     expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
   });
 
+  it.each(["opencode_turn_stalled", "opencode_retry_stalled"] as const)(
+    "preserves %s as a recognized OpenCode runner failure code",
+    (code) => {
+      const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+      observed.observe({
+        ...event,
+        payload: {
+          status: "failed",
+          providerTerminalObserved: false,
+          error: { code, message: "OpenCode turn stalled with private details" },
+        },
+      });
+      expect(observed.forTerminal("turn", terminal)).toBeNull();
+      const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+      expect(diagnostic).toEqual({
+        provider: "opencode",
+        category: "turn_failed",
+        runnerFailureCode: code,
+      });
+      expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    },
+  );
+
   it("still identifies an OpenCode turn that failed with no structured cause", () => {
     const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
     observed.observe({ ...event, payload: { status: "failed", error: null } });
@@ -231,6 +254,72 @@ describe("native provider failure observation", () => {
       provider: "opencode", category: "turn_failed", streamFailure: "private", exitCode: 137,
     })).toEqual({ provider: "opencode", category: "turn_failed" });
     expect(readNativeTurnFailureDiagnostic({ provider: "opencode", category: "server_overloaded" })).toBeNull();
+  });
+
+  it("keeps the kernel memory evidence for a killed OpenCode server", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+    observed.observe({ ...event, payload: { status: "failed", error: {
+      code: "opencode_server_exited",
+      opencodeFailure: { kind: "server_exited", signal: "SIGKILL", memoryKill: "observed",
+        memoryLimitBytes: 8_589_934_592, memoryPeakBytes: 8_400_000_000 },
+    } } });
+    const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+    expect(diagnostic).toEqual({
+      provider: "opencode", category: "turn_failed", runnerFailureCode: "opencode_server_exited",
+      streamFailure: "server_exited", signal: "SIGKILL", memoryKill: "observed",
+      memoryLimitBytes: 8_589_934_592, memoryPeakBytes: 8_400_000_000,
+    });
+    expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    const base = { provider: "opencode", category: "turn_failed", streamFailure: "server_exited" };
+    expect(readNativeTurnFailureDiagnostic({ ...base, memoryKill: "private text", memoryLimitBytes: -1,
+      memoryPeakBytes: "8000" })).toEqual(base);
+  });
+
+  it("keeps the memory attribution sample for a killed OpenCode server", () => {
+    const attribution = {
+      opencodeRssBytes: 7_168_000_000, opencodePeakRssBytes: 7_680_000_000,
+      cgroupAnonBytes: 7_600_000_000, cgroupShmemBytes: 0, cgroupFileBytes: 500_000_000,
+      largestProcessName: "node", largestProcessRssBytes: 307_200_000, memorySampleAgeMs: 750,
+    };
+    const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+    observed.observe({ ...event, payload: { status: "failed", error: {
+      code: "opencode_server_exited",
+      opencodeFailure: { kind: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...attribution },
+    } } });
+    const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+    expect(diagnostic).toEqual({
+      provider: "opencode", category: "turn_failed", runnerFailureCode: "opencode_server_exited",
+      streamFailure: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...attribution,
+    });
+    expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    const base = { provider: "opencode", category: "turn_failed", streamFailure: "server_exited" };
+    expect(readNativeTurnFailureDiagnostic({ ...base, opencodeRssBytes: -1, cgroupAnonBytes: 1.5,
+      largestProcessName: "/home/user/secret project", largestProcessRssBytes: "9", memorySampleAgeMs: null }))
+      .toEqual(base);
+  });
+
+  it("keeps the model traffic counts for a killed OpenCode server", () => {
+    const traffic = {
+      providerRequests: 4, providerResponsesCompleted: 2, providerResponsesInterrupted: 1,
+      providerRequestBytes: 120_000, providerResponseBytes: 9_000_000, providerInflightResponses: 1,
+      providerInflightResponseBytes: 8_000_000, providerInflightMs: 46_500,
+      providerInterruptedResponseBytes: 700_000, providerInterruptedMs: 3_000,
+    };
+    const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+    observed.observe({ ...event, payload: { status: "failed", error: {
+      code: "opencode_server_exited",
+      opencodeFailure: { kind: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...traffic },
+    } } });
+    const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+    expect(diagnostic).toEqual({
+      provider: "opencode", category: "turn_failed", runnerFailureCode: "opencode_server_exited",
+      streamFailure: "server_exited", signal: "SIGKILL", memoryKill: "observed", ...traffic,
+    });
+    expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    const base = { provider: "opencode", category: "turn_failed", streamFailure: "server_exited" };
+    expect(readNativeTurnFailureDiagnostic({ ...base, providerRequests: -1, providerResponseBytes: 2.5,
+      providerInflightMs: "46500", providerRequestBytes: Number.MAX_VALUE, providerResponsesInterrupted: -2,
+      providerInterruptedResponseBytes: 1.5, providerInterruptedMs: [] })).toEqual(base);
   });
 
   it("records only known signal names for a lost OpenCode server", () => {
@@ -352,6 +441,59 @@ describe("Google Antigravity provider failures", () => {
     const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "claude", model: "m" });
     observed.observe(failed({ provider: "claude", category: "overloaded", message: "Overloaded", httpStatus: 529, retryability: "transient" }));
     expect(observed.forTerminal("turn", terminal)).toBeNull();
+  });
+});
+
+describe("a usage limit followed by a later attempt error", () => {
+  // Staging PAPERCLIP-BACKEND-6G: an Antigravity quota failed the turn, then the
+  // post-turn agent-directory checkpoint met a busy lock. The run kept
+  // native_provider_usage_limit but lost the typed failure and showed the lock error.
+  const quota = {
+    schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "turn", category: "quota_exhausted",
+    message: "Google Antigravity reached its quota limit. Resets in 6h21m15s.",
+    retryAt: "2026-12-12T21:51:59.159Z", retryability: "requires_action",
+  };
+  const busy = "Agent directory operation is already active";
+  const quotaTurn = (providerFailure: Record<string, unknown>): PrpEvent =>
+    ({ ...event, payload: { status: "failed", error: { code: "ANTIGRAVITY_PROVIDER_REFUSED", providerFailure } } });
+
+  it("remembers the first typed usage limit a failed turn reported", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "m" });
+    expect(observed.usageLimitFailure()).toBeNull();
+    observed.observe({ ...quotaTurn(quota), sourceKind: "control_plane" });
+    expect(observed.usageLimitFailure()).toBeNull();
+    observed.observe(quotaTurn(quota));
+    expect(observed.usageLimitFailure()).toEqual(quota);
+    observed.observe({ ...quotaTurn({ ...quota, category: "rate_limit", message: "later" }), turnId: "turn-2" });
+    expect(observed.usageLimitFailure()).toEqual(quota);
+  });
+
+  it("does not remember a failure that is not a usage limit", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "m" });
+    observed.observe(quotaTurn({ ...quota, category: "authentication", message: "API key not valid." }));
+    expect(observed.usageLimitFailure()).toBeNull();
+  });
+
+  it("keeps the observed limit and its message when the attempt ends on an error without one", () => {
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: null, observedUsageLimit: quota as never, errorMessage: busy,
+    })).toEqual({ providerFailure: quota, message: quota.message });
+  });
+
+  it("prefers the error's own provider failure and message", () => {
+    const own = { ...quota, message: "Quota from the error" };
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: own as never, observedUsageLimit: quota as never, errorMessage: "error text",
+    })).toEqual({ providerFailure: own, message: "error text" });
+  });
+
+  it("leaves other failure codes and unobserved limits unchanged", () => {
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_session_interrupted", errorFailure: null, observedUsageLimit: quota as never, errorMessage: busy,
+    })).toEqual({ providerFailure: null, message: busy });
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: null, observedUsageLimit: null, errorMessage: busy,
+    })).toEqual({ providerFailure: null, message: busy });
   });
 });
 

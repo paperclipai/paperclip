@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { JourneyError } from "./product-journeys/types.js";
 import { sendChatMessage } from "./chat-flow.js";
 import { hireHandoffMentions } from "./product-journeys/hire-delegate-flow.js";
 import { sendHireHandoffMessage } from "./product-journeys/hire-delegate-composer.js";
@@ -27,23 +29,150 @@ test("raw fill escapes mention syntax in the real production composer", async ({
 for (const [review, mode] of [[false, "production"], [true, "streamlined"]] as const) {
   test(`normal mention controls preserve the exact ${review ? "review" : "checklist"} body in ${mode} composer`, async ({ page }) => {
     const key = mode; await open(page, key, "valid", mode); const text = message(review);
-    await sendHireHandoffMessage(page, text, references, Date.now() + 10_000);
+    let intentSaved = false;
+    await sendHireHandoffMessage(page, text, references, Date.now() + 10_000, async () => {
+      expect(await saved(page, key)).toEqual([]);
+      await expect(page.locator('a[data-mention-kind]')).toHaveCount(2);
+      intentSaved = true;
+    });
+    expect(intentSaved).toBe(true);
     await expect.poll(async () => (await saved(page, key)).length).toBe(1);
     expect(await saved(page, key)).toEqual([{ id: "1", body: text }]);
   });
 }
+
+test("reuse completes the exact draft when individual keystrokes are slow", async ({ page }) => {
+  const key = "slow-review-typing";
+  await open(page, key, "valid", "streamlined");
+  await page.locator('[contenteditable="true"]').evaluate(editor => {
+    editor.addEventListener("keydown", event => {
+      if ((event as KeyboardEvent).key.length !== 1 || editor.querySelectorAll("a[data-mention-kind]").length !== 2) return;
+      const busyUntil = performance.now() + 8;
+      while (performance.now() < busyUntil) continue;
+    });
+  });
+  page.setDefaultTimeout(1_000);
+  const text = `Have the existing ${references.teammate} review the checklist on QA-1 and write a separate saved review. Create exactly one task in ${references.project}, already assigned to that same teammate when it is created. Include the actual checklist in the handoff. Preserve the original checklist and task. Link the completed review here. Do not hire another agent.`;
+  await sendHireHandoffMessage(page, text, references, Date.now() + 10_000, async () => {
+    expect(await saved(page, key)).toEqual([]);
+    await expect(page.locator("a[data-mention-kind]")).toHaveCount(2);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("checklist handoff completes when a batch of plain-text keystrokes would time out", async ({ page }) => {
+  const key = "slow-checklist-draft";
+  await open(page, key, "valid", "streamlined");
+  await page.locator('[contenteditable="true"]').evaluate(editor => {
+    editor.addEventListener("keydown", event => {
+      if ((event as KeyboardEvent).key.length !== 1) return;
+      const busyUntil = performance.now() + 350;
+      while (performance.now() < busyUntil) continue;
+    });
+  });
+
+  page.setDefaultTimeout(5_000);
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 15_000, async () => {
+    expect(await saved(page, key)).toEqual([]);
+    await expect(page.locator("a[data-mention-kind]")).toHaveCount(2);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("handoff waits for the composer when chat history takes more than five seconds to reveal", async ({ page }) => {
+  const key = "slow-history";
+  await open(page, key, "valid", "streamlined");
+  const composer = page.getByTestId("task-chat-composer-input");
+  await composer.evaluate(element => {
+    element.style.visibility = "hidden";
+    window.setTimeout(() => { element.style.visibility = ""; }, 6_000);
+  });
+  await expect(composer).toBeHidden();
+
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000, async () => {
+    expect(await saved(page, key)).toEqual([]);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("handoff preserves the journey deadline while waiting for the editor", async ({ page }, testInfo) => {
+  const key = "history-deadline";
+  await open(page, key);
+  await page.getByTestId("task-chat-composer-input").evaluate(element => {
+    element.style.visibility = "hidden";
+    window.setTimeout(() => { element.style.visibility = ""; }, 2_000);
+  });
+
+  let intentSaved = false;
+  const failure = await sendHireHandoffMessage(page, message(), references, Date.now() + 500, async () => {
+    intentSaved = true;
+  }).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ code: "journey_operation_failed", retainFailure: expect.any(Function) });
+  if (!(failure instanceof JourneyError)) throw failure;
+  const directory = testInfo.outputPath("private");
+  await failure.retainFailure!(directory);
+  expect(JSON.parse(await readFile(`${directory}/hire-handoff-failure.json`, "utf8"))).toEqual({
+    operation: "wait-for-editor", cause: "timeout",
+  });
+  expect(intentSaved).toBe(false);
+  expect(await saved(page, key)).toEqual([]);
+});
+
 for (const variant of ["wrong-agent", "duplicate", "missing-project"] as const) {
-  test(`normal mention controls reject ${variant} without sending`, async ({ page }) => {
+  test(`normal mention controls reject ${variant} without sending`, async ({ page }, testInfo) => {
     await open(page, variant, variant);
-    const send = sendHireHandoffMessage(page, message(), references, Date.now() + (variant === "missing-project" ? 5_000 : 10_000));
+    let intentSaved = false;
+    const send = sendHireHandoffMessage(page, message(), references, Date.now() + (variant === "missing-project" ? 5_000 : 10_000), async () => { intentSaved = true; });
     if (variant !== "missing-project") await expect(send).rejects.toMatchObject({
       code: variant === "wrong-agent" ? "hire_handoff_mention_mismatch" : "hire_handoff_mention_ambiguous",
     });
     else {
-      await expect(send).rejects.toThrow();
+      const error = await send.catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ outcome: "failed", code: "journey_operation_failed",
+        retainFailure: expect.any(Function) });
+      const directory = testInfo.outputPath("private");
+      if (!(error instanceof JourneyError)) throw error;
+      await error.retainFailure!(directory);
+      expect(JSON.parse(await readFile(`${directory}/hire-handoff-failure.json`, "utf8"))).toEqual({
+        operation: "select-project-mention", cause: "timeout",
+      });
       await expect(page.locator('a[data-mention-kind="agent"]')).toHaveCount(1);
       await expect(page.locator('a[data-mention-kind="project"]')).toHaveCount(0);
     }
+    expect(intentSaved).toBe(false);
     expect(await saved(page, variant)).toEqual([]);
   });
 }
+
+test("a failed intent save stops submission after valid composer preparation", async ({ page }) => {
+  await open(page, "intent-save-failed");
+  const failure = new Error("intent_save_failed");
+  let attempts = 0;
+  await expect(sendHireHandoffMessage(page, message(true), references, Date.now() + 10_000, async () => {
+    attempts++;
+    throw failure;
+  })).rejects.toBe(failure);
+  expect(attempts).toBe(1);
+  expect(await saved(page, "intent-save-failed")).toEqual([]);
+});
+
+test("page loss after intent persistence keeps the intent without replaying Send", async ({ page }) => {
+  await open(page, "page-loss-after-intent");
+  const intents: string[] = [];
+  await expect(sendHireHandoffMessage(page, message(true), references, Date.now() + 10_000, async () => {
+    intents.push("review");
+    await page.close();
+  })).rejects.toMatchObject({ code: "journey_operation_failed" });
+  expect(intents).toEqual(["review"]);
+  expect(await saved(page, "page-loss-after-intent")).toEqual([]);
+});
+
+test("checklist selects the hire when mention options arrive after the query", async ({ page }) => {
+  const key = "late-options";
+  await open(page, key, key);
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 10_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});

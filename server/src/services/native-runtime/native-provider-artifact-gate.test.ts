@@ -75,6 +75,33 @@ describe("shared provider artifact capture", () => {
     expect(signals[1]!.aborted).toBe(false);
   });
 
+  it("starts the second capture when the hedge deadline passes between admission and waiting", async () => {
+    const key = `company:${Math.random()}`;
+    const hung = deferred<string>();
+    const fast = deferred<string>();
+    let ready = false;
+    const reuse = vi.fn(async () => ready ? "reused" : null);
+    const capture = vi.fn()
+      .mockImplementationOnce(() => hung.promise)
+      .mockImplementationOnce(() => fast.promise);
+    const clock = vi.spyOn(Date, "now").mockReturnValueOnce(0).mockReturnValueOnce(9).mockReturnValue(10);
+    const slow = shareNativeProviderArtifactCapture({ key, signal: new AbortController().signal, reuse, capture, hedgeAfterMs: 10 });
+    const other = shareNativeProviderArtifactCapture({ key, signal: new AbortController().signal, reuse, capture, hedgeAfterMs: 10 });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(capture).toHaveBeenCalledTimes(2);
+      ready = true;
+      fast.resolve("captured");
+      await expect(other).resolves.toBe("captured");
+      await expect(slow).resolves.toBe("reused");
+    } finally {
+      hung.resolve("captured");
+      fast.resolve("captured");
+      await Promise.allSettled([slow, other]);
+      clock.mockRestore();
+    }
+  });
+
   it("uses a saved artifact when the run's own capture fails after another run saved one", async () => {
     const key = `company:${Math.random()}`;
     let ready = false;
