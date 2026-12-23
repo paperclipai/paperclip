@@ -76,7 +76,7 @@ it("uses the native request, exact question command ID and durable answer receip
   let send: ((operation: ExternalProviderOperation) => Promise<void>) | undefined;
   let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
   const deliveries: Array<{ sourceEventId: string; payload: Record<string, unknown> }> = [];
-  const settlements = new Map<string, unknown>();
+  const settlements: Array<{ requestId: string; outcome: unknown }> = [];
   let controllerPort = 0;
   const options: RunnerdMuseDriverOptions = {
     execution: input, stateDirectory: join(root, "state"), runnerBinary: resolve("runner/target/debug/paperclip-runnerd"),
@@ -85,7 +85,7 @@ it("uses the native request, exact question command ID and durable answer receip
     onSpawn: async process => { spawned = process; },
     controlPlaneRegistration: async authority => { await authority.start(controllerPort); controllerPort = Number(new URL(authority.connectUrl).port);
       return { connectUrl: authority.connectUrl, release: () => authority.stop() }; },
-    port: { dispatch: async () => {}, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+    port: { dispatch: async () => {}, settle: async event => { settlements.push({ requestId: String(event.payload.requestId), outcome: event.payload.outcome }); },
       inputAvailable: async event => { deliveries.push(event); }, attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
@@ -141,9 +141,18 @@ it("uses the native request, exact question command ID and durable answer receip
     expect(await session.read!()).toMatchObject({ unconsumedInputs: 1 });
     const consume = operation("consume_input", { requestId, inputDigest });
     await send!(consume);
-    await vi.waitFor(() => expect(settlements.get(consume.requestId)).toMatchObject({ status: "consumed", requestId, inputDigest }), { timeout: 10000 });
+    const consumeReceipts = () => settlements.filter(item => item.requestId === consume.requestId);
+    await vi.waitFor(() => expect(consumeReceipts()).toMatchObject([
+      { outcome: { status: "consumed", requestId, inputDigest } },
+    ]), { timeout: 10000 });
     expect(await session.read!()).toMatchObject({ unconsumedInputs: 0 });
+    // Replaying the durable command after a lost reply must not emit another settlement.
+    await send!(consume);
+    expect(await session.read!()).toMatchObject({ unconsumedInputs: 0 });
+    expect(consumeReceipts()).toHaveLength(1);
+    expect(deliveries).toHaveLength(1);
     const checkpoint = JSON.parse(await readFile(join(root, "state/runner/muse-provider-state.json"), "utf8"));
+    expect(checkpoint.operations[consume.requestId].outcome).toEqual(consumeReceipts()[0]!.outcome);
     expect(checkpoint).toMatchObject({ schema: "paperclip.runner.muse-provider-state.v1", runtimeInputs: { [requestId]: { consumed: true, inputDigest } } });
   } finally {
     commandSpy.mockRestore();
@@ -363,6 +372,9 @@ it("keeps the exact Muse question and assignment alive past the native live wind
     expect(await nativeSession!.capabilities()).toMatchObject({ runtimeRequestResolution: true, runtimeRequestHandoff: true });
     await send!(operation("accept", {}));
     stage = "durable-question-handoff";
+    const progress = operation("progress", { text: "Checking the environment…" });
+    await send!(progress);
+    await send!(progress);
     const requestId = "delayed-native-question";
     const questionSet = { schema: "paperclip.question_set.v1", questions: [{ id: "environment", prompt: "Which environment?", required: true,
       answerMode: "single_select", options: [{ id: "test", label: "Test" }] }] };
@@ -397,6 +409,11 @@ it("keeps the exact Muse question and assignment alive past the native live wind
     stage = "native-finalization";
     await expect(running).resolves.toMatchObject({ result: { reportedWorkDisposition: "done" } });
     expect(completed).toBe(true);
+    expect(events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage")
+      .map(event => event.payload)).toMatchObject([
+      { channel: "progress", text: progress.input.text },
+      { channel: "final", text: result.summary },
+    ]);
     expect(events.some(event => event.eventType === "runtime_request.expired")).toBe(false);
     expect(handoffSpy).toHaveBeenCalledOnce();
   } catch (error) {

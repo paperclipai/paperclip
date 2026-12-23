@@ -1431,6 +1431,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // Grok's task attachment grants use Paperclip storage independently of the Runner sandbox.
       controllerOnly: !persistedExecutionWorkspace && (
         nativeExecution?.provider.kind === "grok_bot"
+        || nativeExecution?.provider.kind === "muse"
         || (nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
           && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true)
       ),

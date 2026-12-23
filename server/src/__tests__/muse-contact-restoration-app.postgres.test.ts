@@ -236,12 +236,17 @@ describe.skipIf(!databaseUrl).each(["permission", "lifecycle"] as const)("normal
 
     stage = "sole-contact-before-parking";
     const broker = museRunnerBroker(owner);
+    // First contact now commits on the signal request. Hold only the verifier
+    // until the real permission change or pause has won the post-commit race.
+    let releaseVerification!: () => void;
+    const verificationGate = new Promise<void>(resolve => { releaseVerification = resolve; });
     const realVerify = broker.verify;
     const observed = vi.spyOn(broker, "verify").mockImplementation(async (...args) => {
       verifyCalls++;
       const current = args[0] === companyId && args[1] === createdAgentId
         && args[2].bindingId === paired.bindingId && args[2].generation === paired.generation;
       if (!current) otherVerifyCalls++;
+      else await verificationGate;
       try {
         const result = await realVerify(...args);
         if (current) committedVerifications++;
@@ -256,23 +261,29 @@ describe.skipIf(!databaseUrl).each(["permission", "lifecycle"] as const)("normal
       }
     });
     restoreVerify = () => observed.mockRestore();
-    const signal = await request(currentApp()).get("/api/muse/v1/signal").set("Host", host).set("X-Paperclip-Muse-Binding", paired.bindingId);
-    expect(signal.status).toBe(200); expect(signal.body.version).toBe(1); expect(signal.body.signal).toBeNull();
     const member = await accessService(owner).getMembership(companyId, "user", userId);
     if (!member) throw new Error("Missing normally authorized Muse operator membership");
-    if (mode === "permission") {
-      const demote = await request(currentApp()).patch(`/api/companies/${companyId}/members/${member.id}`)
-        .set("Host", host).set("Origin", origin).set("x-muse-test-operator", restorerId)
-        .send({ membershipRole: "viewer", status: "active" });
-      expect(demote.status).toBe(200);
-      expect(demote.body).toMatchObject({ principalId: userId, membershipRole: "viewer", status: "active" });
-    } else {
-      const pauseAgent = await request(currentApp()).post(`/api/agents/${createdAgentId}/pause`)
-        .set("Host", host).set("Origin", origin).set("x-muse-test-operator", restorerId).send({});
-      expect(pauseAgent.status).toBe(200);
+    const signal = request(currentApp()).get("/api/muse/v1/signal")
+      .set("Host", host).set("X-Paperclip-Muse-Binding", paired.bindingId).then(response => response);
+    try {
+      await vi.waitFor(() => { expect(contactSettled).toBeGreaterThan(0); }, { timeout: 10_000, interval: 25 });
+      if (mode === "permission") {
+        const demote = await request(currentApp()).patch(`/api/companies/${companyId}/members/${member.id}`)
+          .set("Host", host).set("Origin", origin).set("x-muse-test-operator", restorerId)
+          .send({ membershipRole: "viewer", status: "active" });
+        expect(demote.status).toBe(200);
+        expect(demote.body).toMatchObject({ principalId: userId, membershipRole: "viewer", status: "active" });
+      } else {
+        const pauseAgent = await request(currentApp()).post(`/api/agents/${createdAgentId}/pause`)
+          .set("Host", host).set("Origin", origin).set("x-muse-test-operator", restorerId).send({});
+        expect(pauseAgent.status).toBe(200);
+      }
+    } finally {
+      releaseVerification();
+      const response = await signal;
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ version: 1, signal: null });
     }
-    // Wait only on the real commit-bound contact notification; no flush/Verify kick.
-    await vi.waitFor(() => { expect(contactSettled).toBeGreaterThan(0); }, { timeout: 45_000, interval: 25 });
     if (mode === "permission") {
       await vi.waitFor(() => { expect(deniedVerifications).toBeGreaterThan(0); }, { timeout: 10_000, interval: 25 });
     }

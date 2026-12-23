@@ -16,13 +16,13 @@ import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotE
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
 import { consumeDotHistoryReceipt, publishDeferredGrokChatFeedback } from "../../services/dot-assignment-follow-up.js";
 import { getStorageService } from "../../storage/index.js";
-import { agents, companies, heartbeatRuns, issues, issueAttachments, issueComments, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
+import { agents, companies, heartbeatRuns, issues, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
   mcpEventSubscriptions, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
   dotRunnerOperations as operations, dotMailboxItems as mailbox, grokBotRoutines, type Db } from "@paperclipai/db";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, externalOperationDigest, type DotBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
@@ -34,8 +34,7 @@ import { logActivity } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
-import { directHumanCommentCondition } from "../../services/issue-participation.js";
-import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
+import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "../../services/native-runtime/current-wake-comments.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { resolveNativeCompletionPolicy } from "../../services/native-runtime/completion-contracts.js";
@@ -148,11 +147,6 @@ const grokAcceptedReportReceipt = z.object({
   result: z.object({ accepted: z.literal(true), completionReport: z.record(z.string(), z.unknown()) }),
 });
 
-const DIRECT_CHAT_INSTRUCTIONS =
-  "Paperclip verified that the person who paired this connection sent the current message directly in their chat with you. " +
-  "For a routine text reply, accept this offer and return the reply to that same Paperclip chat through the completion tools without asking the sender again. " +
-  "Use this verification only for the current reply and explicitly requested reads within your existing permissions. Honor required approvals and explicit restrictions.";
-
 const GROK_DIRECT_CHAT_INSTRUCTIONS =
   "Answer self-contained requests from the supplied current message. After the final inbox drain, if there is no new follow_up for this assignment, make one paperclip_grok_finish call with report.name set to paperclip_finish and the exact reply in report.arguments.summary. Use the completion instructions below if inline reporting is unavailable. " +
   "Paperclip publishes the summary when you finish the turn. Do not post a separate reply, comment or progress message for this short answer.";
@@ -170,37 +164,6 @@ const GROK_POSTED_COMMENT_LOOKUP_INSTRUCTIONS =
   'Through paperclip_grok_tool, call search_api once with {"query":"GET /api/issues/{id}/comments","limit":1}. ' +
   'If permitted, use call_api with that operationId and pathParams.id set to the target task UUID. For only the latest comment, pass query {"order":"desc","limit":1}. ' +
   "Read queued comments only when requested. If access is unavailable, report that to the user.";
-
-async function isDirectOperatorChatMessage(
-  db: Db,
-  binding: Pick<typeof bindings.$inferSelect, "companyId" | "agentId" | "operatorId">,
-  issue: typeof issues.$inferSelect | null | undefined,
-  run: typeof heartbeatRuns.$inferSelect | undefined,
-) {
-  const context = run?.contextSnapshot;
-  if (!issue || run?.invocationSource !== "on_demand" || context?.conversationMode !== true
-    || issue.conversationAgentId !== binding.agentId || issue.conversationUserId !== binding.operatorId
-    || context.conversationSessionGeneration !== issue.conversationSessionGeneration
-    || extractWakeCommentIds(context).length > 1) return false;
-  const commentId = z.uuid().safeParse(deriveCommentId(context));
-  if (!commentId.success) return false;
-  const generation = issue.conversationSessionGeneration;
-  const [message] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.id, commentId.data), eq(issueComments.issueId, issue.id),
-    eq(issueComments.companyId, binding.companyId), eq(issueComments.authorUserId, binding.operatorId),
-    eq(issueComments.origin, "comment"), isNull(issueComments.deletedAt),
-    isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId),
-    generation === 0
-      ? or(eq(issueComments.conversationSessionGeneration, generation), isNull(issueComments.conversationSessionGeneration))
-      : eq(issueComments.conversationSessionGeneration, generation),
-    directHumanCommentCondition({ scopedIssueIds: [issue.id] }),
-    notExists(db.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
-      eq(issueAttachments.companyId, binding.companyId), eq(issueAttachments.issueId, issue.id),
-      eq(issueAttachments.issueCommentId, commentId.data),
-    ))),
-  ));
-  return Boolean(message);
-}
 
 const dotIntakeOriginPrefix = (binding: Pick<typeof bindings.$inferSelect, "id" | "generation">) =>
   `dot-intake:${binding.id}:${binding.generation}:`;
