@@ -75,8 +75,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
   let sourceAttachmentId2: string;
 
   async function assertRunRowUnlocked(): Promise<void> {
-    // Mirrors appendRunEventBatch locking and updating heartbeat_runs on a
-    // separate connection while storage I/O is in flight.
     await db.transaction(async (tx) => {
       const [locked] = await tx
         .select({ id: heartbeatRuns.id })
@@ -142,7 +140,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
       .set({ executionRunId: runId })
       .where(eq(issues.id, issueId));
 
-    // Set up external chat conversation + two historical attachments for reuse_chat_attachment tests.
     const applicationId = randomUUID();
     const connectionId = randomUUID();
     await db.insert(toolApplications).values({
@@ -377,7 +374,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
     let firstResult: { disposition: string; attachmentId: string };
     try {
       await waitForGateEntry(putEntered.promise, execPromise, "register_deliverable putFile");
-      // While storage.putFile is blocked, heartbeat_runs MUST NOT be locked.
       await assertRunRowUnlocked();
     } finally {
       putRelease.resolve();
@@ -388,7 +384,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
     expect(firstResult.disposition).toBe("applied");
     expect(putCalls).toBe(1);
 
-    // Idempotent replay MUST NOT re-upload to S3.
     const replayResult = (await authority.execute({
       tool: "register_deliverable",
       callId: "call-deliv-1-replay",
@@ -399,7 +394,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
   });
 
   it("register_deliverable cleans up staged S3 object on transaction failure and on concurrent receipt race", async () => {
-    // 1. Transaction failure cleanup (run transitions to failed while putFile is in flight)
     const bodyFail = Buffer.from("fail cleanup payload\n", "utf8");
     const shaFail = createHash("sha256").update(bodyFail).digest("hex");
     await writeFile(path.join(workspaceRoot, "fail-cleanup.txt"), bodyFail);
@@ -462,7 +456,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
         .where(eq(heartbeatRuns.id, runId));
     }
 
-    // 2. Concurrent receipt race cleanup (another call commits the receipt while putFile is in flight)
     const bodyRace = Buffer.from("race cleanup payload\n", "utf8");
     const shaRace = createHash("sha256").update(bodyRace).digest("hex");
     await writeFile(path.join(workspaceRoot, "race-cleanup.txt"), bodyRace);
@@ -506,7 +499,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
 
     try {
       await waitForGateEntry(putEnteredRace.promise, racePromise, "register_deliverable race putFile");
-      // Simulate a concurrent retry winning the receipt commit while our upload was in flight.
       const [runRow] = await db
         .select({ resultJson: heartbeatRuns.resultJson })
         .from(heartbeatRuns)
@@ -590,12 +582,10 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
     });
 
     try {
-      // While storage.getObject is blocked, heartbeat_runs MUST NOT be locked.
       await waitForGateEntry(getEntered.promise, execPromise, "reuse_chat_attachment getObject");
       await assertRunRowUnlocked();
       getRelease.resolve();
 
-      // While storage.putFile is blocked, heartbeat_runs MUST NOT be locked.
       await waitForGateEntry(putEntered.promise, execPromise, "reuse_chat_attachment putFile");
       await assertRunRowUnlocked();
     } finally {
@@ -612,7 +602,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
     expect(getCalls).toBe(1);
     expect(putCalls).toBe(1);
 
-    // Idempotent replay MUST NOT re-read or re-upload to S3.
     const replayResult = (await authority.execute({
       tool: "reuse_chat_attachment",
       callId: "call-reuse-1-replay",
@@ -622,7 +611,6 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
     expect(getCalls).toBe(1);
     expect(putCalls).toBe(1);
 
-    // Failed transaction MUST clean up staged S3 object.
     const putEnteredFail = deferred<void>();
     const putReleaseFail = deferred<void>();
     let uploadedKeyFail: string | null = null;
