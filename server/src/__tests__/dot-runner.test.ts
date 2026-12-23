@@ -2094,6 +2094,48 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
+  it("returns Grok split-report and task-context receipts from their connected tool calls", async () => {
+    const requestId = randomUUID();
+    const held = holdGrokOperation(requestId);
+    const { issueId, assignmentId, call, work, close } =
+      await startGrokChatAssignment("What is thirteen plus twenty-nine?").catch(error => {
+        held.close();
+        throw error;
+      });
+    try {
+      const summary = "Thirteen plus twenty-nine is forty-two.";
+      const report = { assignmentId, requestId, name: "paperclip_finish", arguments: {
+        reportedWorkDisposition: "completed", summary, completionClaim: {
+          contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+          criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+          remainingWork: [],
+        }, evidence: [], verification: [],
+      } };
+      const [reported] = await Promise.all([
+        call("paperclip_grok_tool", report),
+        (async () => {
+          try {
+            await held.waitForForward();
+            await delay(1_800); // test-budget:allow-sleep: Hold the real Runner past the short receipt deadline.
+          } finally {
+            held.release();
+          }
+        })(),
+      ]);
+      expect(reported).toMatchObject({ status: "completed", isError: false,
+        result: { accepted: true, completionReport: { summary } } });
+      const context = await call("paperclip_grok_tool", { assignmentId, requestId: randomUUID(), name: "get_task_context", arguments: {} });
+      expect(context).toMatchObject({ status: "completed", isError: false, result: { activeTask: { id: issueId } } });
+      expect(await db.select({ pending: dotRunnerOperations.pendingReturnedAt, observed: dotRunnerOperations.observedAt })
+        .from(dotRunnerOperations).where(and(eq(dotRunnerOperations.assignmentId, assignmentId),
+          eq(dotRunnerOperations.requestId, requestId)))).toEqual([{ pending: null, observed: expect.any(Date) }]);
+      expect(await call("paperclip_grok_tool", report)).toEqual(reported);
+    } finally {
+      held.close();
+      await close();
+    }
+  }, 30_000);
+
   it("publishes one exact ordinary task comment from the accepted Grok finish summary", async () => {
     const answer = "17 + 25 = 42";
     const prompt = `Post exactly one task comment with this one line: ${answer}. Mark the task Done.`;
