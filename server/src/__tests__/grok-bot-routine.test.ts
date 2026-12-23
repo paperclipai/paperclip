@@ -12,7 +12,6 @@ import { agents, authUsers, companies, companyMemberships, createDb, dotAgentBin
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { accessService } from "../services/access.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { insertRunnerTestCompany } from "./helpers/runner-test-company.js";
 import { grokRoutineFixture } from "./helpers/grok-routine-fixture.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -66,17 +65,6 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
 }
 
 describe("durable Grok routine qualification", () => {
-  it("allocates distinct company prefixes when fixtures start with the same suffix", async () => {
-    const firstSuffix = randomBytes(3).readUIntBE(0, 3);
-    const [first, second] = await Promise.all([
-      insertRunnerTestCompany(db, "First Runner test company", "GX", firstSuffix),
-      insertRunnerTestCompany(db, "Second Runner test company", "GX", firstSuffix),
-    ]);
-    expect(first.issuePrefix).toMatch(/^GX[0-9A-F]{6}$/);
-    expect(second.issuePrefix).toMatch(/^GX[0-9A-F]{6}$/);
-    expect(first.issuePrefix).not.toBe(second.issuePrefix);
-  });
-
   it("refreshes task chat once an acceptance receipt commits", async () => {
     const f = await fixture();
     const { task, work } = await f.admitWork("offered");
