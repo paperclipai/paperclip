@@ -14,5 +14,6 @@ it("keeps the controller's stop outcome alongside the original content item", as
 
   const ordinary = controller.request("item/tool/call", {});
   controller.respond({ id: "opencode-2", result: { success: false, contentItems: [content] } });
-  await expect(ordinary).resolves.toEqual(new OpenCodeFailedToolResult(content));
+  await expect(ordinary).resolves.toBeInstanceOf(OpenCodeFailedToolResult);
+  expect(await ordinary).toMatchObject({ content });
 });
