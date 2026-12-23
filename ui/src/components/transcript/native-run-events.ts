@@ -1286,7 +1286,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         const content = output ?? (nativeToolItem
           ? serializedNativeToolResult(nativeToolItem)
           : "");
-        const isError = payload.status === "failed" || nativeToolItem?.isError === true;
+        const failedResult = payload.status === "failed" || nativeToolItem?.isError === true;
         const existingResult = completedToolResults.get(executionId);
         if (!existingResult) {
           const resultEntry: Extract<TranscriptEntry, { kind: "tool_result" }> = {
@@ -1295,7 +1295,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
             toolUseId: executionId,
             toolName: presentation.name,
             content,
-            isError,
+            isError: failedResult,
           };
           completedToolResults.set(executionId, resultEntry);
           entries.push(resultEntry);
@@ -1304,7 +1304,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
             existingResult.content = content;
             existingResult.ts = ts;
           }
-          if (isError && !existingResult.isError) {
+          if (failedResult && !existingResult.isError) {
             existingResult.isError = true;
             existingResult.ts = ts;
           }
