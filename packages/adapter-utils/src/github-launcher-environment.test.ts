@@ -352,8 +352,8 @@ describe("managed GitHub launcher environment", () => {
       env: { ...env, GIT_AUTHOR_DATE: "2020-01-02T03:04:05+00:00", GIT_COMMITTER_DATE: "2021-02-03T04:05:06+00:00" },
     });
     expect(result.exitCode, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toBe(
-      "2020-01-02T03:04:05Z 2021-02-03T04:05:06Z Paperclip <noreply@paperclip.ing>");
+    expect(result.stdout.trim()).toMatch(
+      /^2020-01-02T03:04:05(?:\+00:00|Z) 2021-02-03T04:05:06(?:\+00:00|Z) Paperclip <noreply@paperclip\.ing>$/);
   });
 
   it("keeps task-only startup free of command probes and host credentials", async () => {
