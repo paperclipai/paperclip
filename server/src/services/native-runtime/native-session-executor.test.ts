@@ -18777,6 +18777,74 @@ describe("native session bounded recovery", () => {
     expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
   });
 
+  it("preserves an acknowledged operator Stop when executeEnvironmentTask throws lease-not-active", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const stop: Record<string, unknown> = {};
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      Object.assign(stop, {
+        cancelledByActorType: "user",
+        cancelledByUserId: "board",
+        cancellation: {
+          reason: "Cancelled by user",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "user", id: "board" },
+          recordedAt: new Date().toISOString(),
+        },
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1",
+          ...execution.binding,
+          scope: "run",
+          reasonCode: "cancellation_run_only",
+          dispatched: true,
+          dispatchState: "acknowledged",
+          intentAuditId: "intent",
+          acknowledgementAuditId: "ack",
+        },
+      });
+      throw new Error("Plugin-provided Runner execution lease is not active");
+    });
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({
+      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
+    } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, stop, updates),
+        execution,
+        runnerInstanceId: "operator-stop-lease-inactive-race",
+      })).rejects.toThrow("native_cancellation_pending_recovery");
+      expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_session_interrupted")).toBe(false);
+      expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+    } finally {
+      service.mockRestore();
+    }
+  });
+
+  it("still fails as native_session_interrupted on lease-not-active when no stop receipt exists", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const failure = new Error("Plugin-provided Runner execution lease is not active");
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({
+      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
+    } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, {}, updates),
+        execution,
+        runnerInstanceId: "lease-inactive-without-stop",
+      })).rejects.toBe(failure);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(false);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_session_interrupted")).toBe(true);
+      expect(state.upsertRecoveryAction).toHaveBeenCalledOnce();
+    } finally {
+      service.mockRestore();
+    }
+  });
+
   it("waits for an in-flight governance pause Stop to save its acknowledgement before judging a missing result", async () => {
     let releaseCleanup!: () => void, endTurn!: () => void, opened!: () => void;
     const turnEnded = new Promise<void>(resolve => { endTurn = resolve; });
