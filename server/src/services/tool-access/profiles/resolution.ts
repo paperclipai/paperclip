@@ -4,6 +4,7 @@ import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, to
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
+import { readCachedToolProfileEntriesByProfileIds } from "../../tool-access-read-cache.js";
 import { isConnectionBlockedForAgent, isProfileBindingAllowedForTrust, readConnectionAccessBoundaries } from "../connection-access-boundary.js";
 import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveConnectionsCatalogColumns, profileEffectiveSummaryCatalogColumns, profileSummaryEntryColumns, projectEffectiveToolProfileConnections, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type EffectiveConnectionSummary, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
@@ -307,16 +308,9 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     }
     const activeProfileIds = activeProfiles.map((profile) => profile.id);
     const [entries, catalog, agentIds, installedConnections] = await Promise.all([
-      db
-        .select()
-        .from(toolProfileEntries)
-        .where(
-          and(
-            eq(toolProfileEntries.companyId, companyId),
-            inArray(toolProfileEntries.profileId, activeProfileIds),
-          ),
-        )
-        .orderBy(asc(toolProfileEntries.createdAt)),
+      readCachedToolProfileEntriesByProfileIds(db, companyId, activeProfileIds).then((rows) =>
+        [...rows].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
+      ),
       loadCatalog(),
       resolveCompanyAgentIdsForBindings(companyId, agentId, bindings),
       installedConnectionsPromise,
@@ -543,18 +537,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     }
     const activeProfileIds = activeProfiles.map((profile) => profile.id);
     const [entries, installedConnections] = await Promise.all([
-      db
-        .select({
-          profileId: toolProfileEntries.profileId,
-          ...profileSummaryEntryColumns,
-        })
-        .from(toolProfileEntries)
-        .where(
-          and(
-            eq(toolProfileEntries.companyId, companyId),
-            inArray(toolProfileEntries.profileId, activeProfileIds),
-          ),
-        ),
+      readCachedToolProfileEntriesByProfileIds(db, companyId, activeProfileIds),
       installedConnectionsPromise,
     ]);
 
