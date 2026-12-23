@@ -1,15 +1,11 @@
-// token-extraction: allowlisted — intentional one-off decoration (DECISION-SHEET.md B1
-// user ruling). The bg-[...gradient...] / shadow-[...] literals in this demo/UX-lab page
-// are deliberate one-off decoration, reverted from --gradient-extract-*/--shadow-extract-*
-// tokens; the file is on the check-token-gates allowlist in ui/src/index.css.
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { cn, formatDateTime } from "../lib/utils";
-import { Identity } from "../components/Identity";
-import { StatusBadge } from "../components/StatusBadge";
-import { RunTranscriptView, type TranscriptDensity, type TranscriptMode } from "../components/transcript/RunTranscriptView";
-import { runTranscriptFixtureEntries, runTranscriptFixtureMeta } from "../fixtures/runTranscriptFixtures";
+import { cn, formatDateTime } from "@/lib/utils";
+import { Identity } from "@/components/Identity";
+import { StatusBadge } from "@/components/StatusBadge";
+import { RunTranscriptView, type TranscriptDensity, type TranscriptMode } from "@/components/transcript/RunTranscriptView";
+import { runTranscriptFixtureEntries, runTranscriptFixtureMeta } from "@/fixtures/runTranscriptFixtures";
 import { ExternalLink, FlaskConical, LayoutPanelLeft, MonitorCog, PanelsTopLeft, RadioTower } from "lucide-react";
 
 type SurfaceId = "detail" | "live" | "dashboard";
@@ -79,7 +75,7 @@ function RunDetailPreview({
           Transcript ({runTranscriptFixtureEntries.length})
         </div>
       </div>
-      <div className="max-h-(--sz-720px) overflow-y-auto bg-[radial-gradient(circle_at_top_left,rgba(8,145,178,0.08),transparent_36%),radial-gradient(circle_at_bottom_right,rgba(245,158,11,0.10),transparent_28%)] p-5">
+      <div className="max-h-[720px] overflow-y-auto bg-[radial-gradient(circle_at_top_left,rgba(8,145,178,0.08),transparent_36%),radial-gradient(circle_at_bottom_right,rgba(245,158,11,0.10),transparent_28%)] p-5">
         <RunTranscriptView
           entries={runTranscriptFixtureEntries}
           mode={mode}
@@ -127,7 +123,7 @@ function LiveWidgetPreview({
             <ExternalLink className="h-3 w-3" />
           </Badge>
         </div>
-        <div className="max-h-(--sz-460px) overflow-y-auto pr-1">
+        <div className="max-h-[460px] overflow-y-auto pr-1">
           <RunTranscriptView
             entries={previewEntries("live")}
             mode={mode}
