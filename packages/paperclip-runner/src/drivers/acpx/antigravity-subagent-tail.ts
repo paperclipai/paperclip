@@ -22,9 +22,9 @@ import {
   canonicalChildToolCallId,
   DEFAULT_INITIAL_POLL_MS,
   DEFAULT_MAX_POLL_MS,
+  evaluateChildToolEmission,
   formatToolActionSummary,
   isTerminalState,
-  isTerminalToolStatus,
   mapToolKind,
   MAX_CHILD_TOOLS_PER_DELEGATION,
   MAX_DRAIN_CATCHUP_PASSES,
@@ -32,6 +32,7 @@ import {
   MAX_TRACKED_DELEGATIONS,
   normalizeUpdateStatus,
   parseDelegationToolUpdate,
+  record,
   shortText,
   SWARM_BOOKKEEPING_TOOLS,
   type TrackedDelegation,
@@ -174,38 +175,53 @@ export function createAntigravitySubagentTail(
     }
     const dedupeKey =
       call.callId ?? `${call.name}:${call.target ?? ""}:${call.summary ?? ""}:${sequenceIndex}`;
-    const prevStatus = delegation.emittedChildTools.get(dedupeKey);
-    if (prevStatus === call.status) return false;
-    if (prevStatus && isTerminalToolStatus(prevStatus) && !isTerminalToolStatus(call.status)) {
+    const prev = delegation.emittedChildTools.get(dedupeKey);
+    if (!prev && delegation.emittedChildTools.size >= MAX_CHILD_TOOLS_PER_DELEGATION) {
       return false;
     }
-    if (!prevStatus && delegation.emittedChildTools.size >= MAX_CHILD_TOOLS_PER_DELEGATION) {
-      return false;
-    }
-    delegation.emittedChildTools.set(dedupeKey, call.status);
-
-    const syntheticCallId = `${delegation.delegationId}:child:${delegation.emittedChildTools.size}`;
-    const toolCallId = call.callId
-      ? canonicalChildToolCallId(delegation.delegationId, call.callId)
-      : syntheticCallId;
+    const toolCallId =
+      prev?.toolCallId ??
+      (call.callId
+        ? canonicalChildToolCallId(delegation.delegationId, call.callId)
+        : `${delegation.delegationId}:child:${delegation.emittedChildTools.size + 1}`);
     const subject = formatToolActionSummary(call.name, call.summary, call.target);
+    const locations =
+      call.target && !call.target.startsWith("/") && !call.target.includes("..")
+        ? [{ path: call.target }]
+        : undefined;
+    const rawOutput = call.output ?? undefined;
+    const kind = mapToolKind(call.name);
+    const detail = { toolName: call.name, subject };
+    const decision = evaluateChildToolEmission(prev, {
+      toolCallId,
+      status: call.status,
+      source: "artifact",
+      toolName: call.name,
+      kind,
+      subject,
+      rawOutput,
+      content: undefined,
+      locations,
+      rawInput: undefined,
+      detail,
+    });
+    if (!decision.emit) return false;
+    delegation.emittedChildTools.set(dedupeKey, decision.nextState);
     const meta: AntigravitySwarmDelegationMeta = {
       action: "child_tool",
       delegationId: delegation.delegationId,
     };
     const event = {
       type: "tool_call",
-      tag: prevStatus ? "tool_call_update" : "tool_call",
-      toolCallId,
-      kind: mapToolKind(call.name),
+      tag: prev ? "tool_call_update" : "tool_call",
+      toolCallId: decision.nextState.toolCallId,
+      kind,
       title: subject,
       text: subject,
-      status: call.status === "running" ? "in_progress" : call.status,
-      ...(call.target && !call.target.startsWith("/") && !call.target.includes("..")
-        ? { locations: [{ path: call.target }] }
-        : {}),
-      ...(call.output ? { rawOutput: call.output } : {}),
-      paperclipToolDetail: { toolName: call.name, subject },
+      status: decision.effectiveStatus === "running" ? "in_progress" : decision.effectiveStatus,
+      ...(locations ? { locations } : {}),
+      ...(rawOutput ? { rawOutput } : {}),
+      paperclipToolDetail: detail,
       paperclipAntigravitySwarm: meta,
     } as unknown as AcpRuntimeEvent;
     options.pushEvent(event);
@@ -716,33 +732,62 @@ export function createAntigravitySubagentTail(
         if (linkedDelegationId && event && event.type === "tool_call") {
           const delegation = delegations.get(linkedDelegationId);
           const incomingStatus = normalizeUpdateStatus(update.status ?? event.status);
-          const prevStatus = delegation?.emittedChildTools.get(parsedChild.callId);
+          const prev = delegation?.emittedChildTools.get(parsedChild.callId);
           if (
-            prevStatus &&
-            isTerminalToolStatus(prevStatus) &&
-            (!isTerminalToolStatus(incomingStatus) || prevStatus === incomingStatus)
-          ) {
-            return true;
-          }
-          if (
-            !prevStatus &&
+            !prev &&
             delegation &&
             delegation.emittedChildTools.size >= MAX_CHILD_TOOLS_PER_DELEGATION
           ) {
             return true;
           }
-          delegation?.emittedChildTools.set(parsedChild.callId, incomingStatus);
-
+          const canonicalId =
+            prev?.toolCallId ?? canonicalChildToolCallId(linkedDelegationId, parsedChild.callId);
+          const rawEvent = event as unknown as Record<string, unknown>;
+          const eventDetail = record(rawEvent.paperclipToolDetail);
           const detail = antigravityToolDetail(update);
-          const subject = sanitizeAntigravityArtifactText(
+          const incomingSubject =
             detail?.subject ??
-              shortText(update.title, 240) ??
-              detail?.toolName ??
-              rawName ??
-              "tool",
+            shortText(eventDetail.subject, 240) ??
+            shortText(update.title, 240) ??
+            detail?.toolName ??
+            shortText(eventDetail.toolName, 160) ??
+            (rawName || null);
+          const subject = sanitizeAntigravityArtifactText(
+            incomingSubject ?? prev?.subject ?? "tool",
             workspaceVariants,
             240,
           );
+          const mergedToolName =
+            detail?.toolName ??
+            shortText(eventDetail.toolName, 160) ??
+            (rawName || prev?.toolName || undefined);
+          const mergedKind =
+            (typeof rawEvent.kind === "string" && rawEvent.kind) || prev?.kind || undefined;
+          const mergedDetail =
+            Object.keys(eventDetail).length > 0 || detail || mergedToolName
+              ? {
+                  ...eventDetail,
+                  ...(detail ?? {}),
+                  ...(mergedToolName ? { toolName: mergedToolName } : {}),
+                  subject,
+                }
+              : undefined;
+          const decision = evaluateChildToolEmission(prev, {
+            toolCallId: canonicalId,
+            status: incomingStatus,
+            source: "live",
+            toolName: mergedToolName ?? null,
+            kind: mergedKind ?? null,
+            subject,
+            rawOutput: rawEvent.rawOutput ?? update.rawOutput,
+            content: rawEvent.content ?? update.content,
+            locations: rawEvent.locations ?? update.locations,
+            rawInput: rawEvent.rawInput ?? update.rawInput,
+            detail: mergedDetail,
+          });
+          if (!decision.emit) return true;
+          delegation?.emittedChildTools.set(parsedChild.callId, decision.nextState);
+
           if (delegation && !isTerminalState(delegation.state)) {
             delegation.progress = subject;
             emitProgressIfChanged(delegation);
@@ -751,14 +796,18 @@ export function createAntigravitySubagentTail(
             action: "child_tool",
             delegationId: linkedDelegationId,
           };
-          const canonicalId = canonicalChildToolCallId(linkedDelegationId, parsedChild.callId);
           options.pushEvent({
             ...event,
             toolCallId: canonicalId,
-            tag: prevStatus ? "tool_call_update" : event.tag,
+            tag: prev ? "tool_call_update" : event.tag,
+            status:
+              decision.effectiveStatus === "running"
+                ? "in_progress"
+                : decision.effectiveStatus,
+            ...(mergedKind ? { kind: mergedKind } : {}),
             text: subject,
             title: subject,
-            ...(detail ? { paperclipToolDetail: { ...detail, subject } } : {}),
+            ...(mergedDetail ? { paperclipToolDetail: mergedDetail } : {}),
             paperclipAntigravitySwarm: meta,
           } as unknown as AcpRuntimeEvent);
           return true;

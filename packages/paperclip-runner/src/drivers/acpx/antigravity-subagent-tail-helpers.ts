@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AcpxSubagentState } from "../../claude-subagent-lineage.js";
 import type {
   AntigravitySwarmBoardEntry,
@@ -21,6 +22,41 @@ export const SWARM_BOOKKEEPING_TOOLS = new Set([
 ]);
 
 export type ChildToolStatus = "running" | "completed" | "failed" | "interrupted";
+export type ChildToolSource = "artifact" | "live";
+
+export interface EmittedChildToolState {
+  toolCallId: string;
+  status: ChildToolStatus;
+  hasLiveTerminal: boolean;
+  toolName: string | null;
+  kind: string | null;
+  subject: string;
+  rawOutputSignature: string;
+  contentSignature: string;
+  locationsSignature: string;
+  rawInputSignature: string;
+  detailSignature: string;
+}
+
+export interface IncomingChildToolSnapshot {
+  toolCallId: string;
+  status: ChildToolStatus;
+  source: ChildToolSource;
+  toolName: string | null;
+  kind: string | null;
+  subject: string;
+  rawOutput: unknown;
+  content: unknown;
+  locations: unknown;
+  rawInput: unknown;
+  detail: unknown;
+}
+
+export interface ChildToolEmissionDecision {
+  emit: boolean;
+  effectiveStatus: ChildToolStatus;
+  nextState: EmittedChildToolState;
+}
 
 export interface TrackedDelegation {
   delegationId: string;
@@ -34,7 +70,7 @@ export interface TrackedDelegation {
   state: AcpxSubagentState;
   result: string | null;
   lastEmittedSignature: string;
-  emittedChildTools: Map<string, ChildToolStatus>;
+  emittedChildTools: Map<string, EmittedChildToolState>;
 }
 
 export type TrackedDelegationSeed = Omit<
@@ -123,6 +159,155 @@ export function normalizeUpdateStatus(value: unknown): ChildToolStatus {
 
 export function canonicalChildToolCallId(delegationId: string, callId: string): string {
   return `${delegationId}:${callId}`.slice(0, 160);
+}
+
+export function boundedPayloadSignature(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") {
+    if (value.length === 0) return "";
+    return createHash("sha256").update("s:").update(value).digest("hex");
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "";
+    try {
+      const serialized = JSON.stringify(value);
+      if (!serialized || serialized === "[]") return "";
+      return createHash("sha256").update("a:").update(serialized).digest("hex");
+    } catch {
+      return "";
+    }
+  }
+  if (typeof value === "object") {
+    if (Object.keys(value).length === 0) return "";
+    try {
+      const serialized = JSON.stringify(value);
+      if (!serialized || serialized === "{}") return "";
+      return createHash("sha256").update("o:").update(serialized).digest("hex");
+    } catch {
+      return "";
+    }
+  }
+  return createHash("sha256").update("p:").update(String(value)).digest("hex");
+}
+
+export function evaluateChildToolEmission(
+  prev: EmittedChildToolState | undefined,
+  incoming: IncomingChildToolSnapshot,
+): ChildToolEmissionDecision {
+  const rawOutputSignature = boundedPayloadSignature(incoming.rawOutput);
+  const contentSignature = boundedPayloadSignature(incoming.content);
+  const locationsSignature = boundedPayloadSignature(incoming.locations);
+  const rawInputSignature = boundedPayloadSignature(incoming.rawInput);
+  const detailSignature = boundedPayloadSignature(incoming.detail);
+  const isLive = incoming.source === "live";
+
+  if (!prev) {
+    return {
+      emit: true,
+      effectiveStatus: incoming.status,
+      nextState: {
+        toolCallId: incoming.toolCallId,
+        status: incoming.status,
+        hasLiveTerminal: isLive && isTerminalToolStatus(incoming.status),
+        toolName: incoming.toolName,
+        kind: incoming.kind,
+        subject: incoming.subject,
+        rawOutputSignature,
+        contentSignature,
+        locationsSignature,
+        rawInputSignature,
+        detailSignature,
+      },
+    };
+  }
+
+  const prevTerminal = isTerminalToolStatus(prev.status);
+  const incomingTerminal = isTerminalToolStatus(incoming.status);
+
+  if (prevTerminal && !incomingTerminal) {
+    const hasNewRichContent =
+      isLive &&
+      ((rawOutputSignature !== "" && rawOutputSignature !== prev.rawOutputSignature) ||
+        (contentSignature !== "" && contentSignature !== prev.contentSignature));
+    if (!hasNewRichContent) {
+      return { emit: false, effectiveStatus: prev.status, nextState: prev };
+    }
+    return {
+      emit: true,
+      effectiveStatus: prev.status,
+      nextState: {
+        toolCallId: prev.toolCallId,
+        status: prev.status,
+        hasLiveTerminal: prev.hasLiveTerminal,
+        toolName: incoming.toolName ?? prev.toolName,
+        kind: incoming.kind ?? prev.kind,
+        subject: incoming.subject || prev.subject,
+        rawOutputSignature: rawOutputSignature || prev.rawOutputSignature,
+        contentSignature: contentSignature || prev.contentSignature,
+        locationsSignature: locationsSignature || prev.locationsSignature,
+        rawInputSignature: rawInputSignature || prev.rawInputSignature,
+        detailSignature: detailSignature || prev.detailSignature,
+      },
+    };
+  }
+
+  const allowStatusChange = !prevTerminal
+    ? incomingTerminal
+    : incoming.status !== prev.status && (isLive || prev.status === "completed");
+  const effectiveStatus = allowStatusChange ? incoming.status : prev.status;
+  const statusChanged = effectiveStatus !== prev.status;
+
+  let hasNewContent = false;
+  if (isLive) {
+    hasNewContent =
+      (rawOutputSignature !== "" && rawOutputSignature !== prev.rawOutputSignature) ||
+      (contentSignature !== "" && contentSignature !== prev.contentSignature) ||
+      (locationsSignature !== "" && locationsSignature !== prev.locationsSignature) ||
+      (rawInputSignature !== "" && rawInputSignature !== prev.rawInputSignature) ||
+      (detailSignature !== "" && detailSignature !== prev.detailSignature) ||
+      (incoming.subject !== "" && incoming.subject !== prev.subject);
+  } else if (prev.hasLiveTerminal) {
+    hasNewContent = rawOutputSignature !== "" && prev.rawOutputSignature === "";
+  } else {
+    hasNewContent =
+      (rawOutputSignature !== "" && rawOutputSignature !== prev.rawOutputSignature) ||
+      (locationsSignature !== "" && locationsSignature !== prev.locationsSignature) ||
+      (prev.rawOutputSignature === "" &&
+        incoming.subject !== "" &&
+        incoming.subject !== prev.subject &&
+        incoming.subject.length > prev.subject.length);
+  }
+
+  if (!statusChanged && !hasNewContent) {
+    return { emit: false, effectiveStatus, nextState: prev };
+  }
+
+  const preferIncomingMetadata = isLive || !prev.hasLiveTerminal;
+  return {
+    emit: true,
+    effectiveStatus,
+    nextState: {
+      toolCallId: prev.toolCallId,
+      status: effectiveStatus,
+      hasLiveTerminal: prev.hasLiveTerminal || (isLive && isTerminalToolStatus(effectiveStatus)),
+      toolName: preferIncomingMetadata
+        ? (incoming.toolName ?? prev.toolName)
+        : (prev.toolName ?? incoming.toolName),
+      kind: preferIncomingMetadata
+        ? (incoming.kind ?? prev.kind)
+        : (prev.kind ?? incoming.kind),
+      subject: preferIncomingMetadata
+        ? (incoming.subject || prev.subject)
+        : (prev.subject || incoming.subject),
+      rawOutputSignature: rawOutputSignature || prev.rawOutputSignature,
+      contentSignature: contentSignature || prev.contentSignature,
+      locationsSignature: locationsSignature || prev.locationsSignature,
+      rawInputSignature: rawInputSignature || prev.rawInputSignature,
+      detailSignature: preferIncomingMetadata
+        ? (detailSignature || prev.detailSignature)
+        : (prev.detailSignature || detailSignature),
+    },
+  };
 }
 
 export function applySwarmMemberSnapshot(

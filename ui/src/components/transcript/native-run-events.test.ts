@@ -1497,6 +1497,37 @@ describe("edit diffs", () => {
     expect(entries.filter((entry) => entry.kind === "diff" && entry.changeType === "file_header")).toHaveLength(1);
   });
 
+  it("merges later completed output and fileChanges onto an earlier empty completed tool result", () => {
+    const entries = nativeRunEventsToTranscript([
+      event(1, "tool.execution.completed", {
+        ...execution("completed"),
+        output: "",
+        outputBytes: 0,
+      }),
+      event(2, "tool.execution.completed", {
+        ...execution("completed", [change("@@ -1 +1 @@\n-a\n+b\n", 1, 1)]),
+        output: "Updated src/price.js",
+        outputBytes: 20,
+      }),
+    ]);
+    const results = entries.filter((entry) => entry.kind === "tool_result");
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({
+      toolUseId: "edit-1",
+      content: "Updated src/price.js",
+      isError: false,
+    });
+    expect(entries.filter((entry) => entry.kind === "diff" && entry.changeType === "file_header")).toHaveLength(1);
+
+    const [tool] = transcriptToTaskChatItems(entries, { runId: RUN_ID, running: false });
+    expect(tool).toMatchObject({
+      kind: "tool",
+      status: "completed",
+      detail: "Updated src/price.js",
+      diff: { path: "src/price.js", added: 1, removed: 1 },
+    });
+  });
+
   it("projects the harness change set and ends the turn with it", () => {
     const entries = nativeRunEventsToTranscript([
       event(1, "workspace.change.updated", {

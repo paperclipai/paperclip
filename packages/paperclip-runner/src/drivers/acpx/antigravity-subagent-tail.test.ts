@@ -26,10 +26,11 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-function createProjectionPipeline() {
+function createProjectionPipeline(workingDirectory?: string) {
   const projectTool = createAntigravityToolEventProjection();
   const normalize = createAcpxToolEventNormalizer<AcpRuntimeEventShape>({ now: () => 0 });
   const track = createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>();
+  const context = workingDirectory ? { workingDirectory } : {};
   const map = (raw: AcpRuntimeEvent | null) => {
     if (!raw) return [];
     const projected = projectTool(raw);
@@ -38,11 +39,12 @@ function createProjectionPipeline() {
       track(normalize(projected as AcpRuntimeEventShape)),
       "fallback",
       "turn-1",
+      context,
     );
   };
   map.settle = () =>
     track.settle().flatMap((event) =>
-      canonicalProviderEventsFromAcpxRuntimeEvent(event, "fallback", "turn-1"),
+      canonicalProviderEventsFromAcpxRuntimeEvent(event, "fallback", "turn-1", context),
     );
   return map;
 }
@@ -868,5 +870,111 @@ rl.on("line", (line) => {
       paperclipAntigravitySwarm?: { result?: string | null };
     };
     expect(lastProgress?.paperclipAntigravitySwarm?.result).toBe("Completed all 270 steps");
+  });
+
+  it("merges later live completed output and fileChanges after an artifact planner call and dedupes sparser repeats", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-merge-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-merge-1";
+    const childUuid = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    const swarmDir = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
+    const childLogs = join(stateDir, "antigravity-cli", "brain", childUuid, ".system_generated", "logs");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+    await mkdir(childLogs, { recursive: true });
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          editor: { conversation_id: childUuid, wake_mode: "working", killed: false },
+        },
+      }),
+    );
+    await writeFile(
+      join(childLogs, "transcript.jsonl"),
+      `${JSON.stringify({
+        PLANNER_RESPONSE: {
+          model: "gemini-4-neon-high",
+          tool_calls: [
+            { id: "edit_1", name: "edit_file", args: { Path: `${workspace}/mod.ts` } },
+            { id: "read_2", name: "read_file", args: { Path: `${workspace}/spec.ts` } },
+          ],
+        },
+      })}\n`,
+    );
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+    });
+    const map = createProjectionPipeline(workspace);
+
+    const addUpdate = {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_swarm_merge",
+      name: "swarm",
+      args: { action: "add", name: "editor", brief: "Edit mod.ts" },
+      rawInput: { action: "add", name: "editor", brief: "Edit mod.ts" },
+      status: "in_progress",
+      kind: "other",
+      title: "Run swarm",
+    };
+    const addEvent = antigravitySwarmEvent(addUpdate, workspace)!;
+    tail.handleSessionUpdate(addUpdate, addEvent);
+    const canonical = [...map(addEvent)];
+
+    await tail.refreshNow();
+
+    const liveCompleted = {
+      sessionUpdate: "tool_call_update",
+      toolCallId: `${childUuid}:edit_1`,
+      name: "edit_file",
+      title: `Edit ${workspace}/mod.ts`,
+      kind: "edit",
+      status: "completed",
+      rawOutput: "Updated mod.ts",
+      locations: [{ path: `${workspace}/mod.ts`, line: 1 }],
+      content: [{ type: "diff", path: `${workspace}/mod.ts`, oldText: "const v = 1;\n", newText: "const v = 2;\n" }],
+    };
+    tail.handleSessionUpdate(liveCompleted, antigravitySwarmEvent(liveCompleted, workspace));
+    const countAfterLive = emitted.length;
+
+    tail.handleSessionUpdate(liveCompleted, antigravitySwarmEvent(liveCompleted, workspace));
+    expect(emitted.length).toBe(countAfterLive);
+
+    await appendFile(
+      join(childLogs, "transcript.jsonl"),
+      `${JSON.stringify({ tool_name: "edit_file", tool_call_id: "edit_1", args: { Path: `${workspace}/mod.ts` }, status: "completed" })}\n` +
+        `${JSON.stringify({ tool_name: "read_file", tool_call_id: "read_2", args: { Path: `${workspace}/spec.ts` }, status: "completed", output: "spec contents" })}\n`,
+    );
+    await tail.refreshNow();
+    await tail.stop();
+
+    for (const evt of emitted) canonical.push(...map(evt));
+    const childTools = canonical.filter(
+      (evt) =>
+        evt.payload.schema === "paperclip.tool.execution.v1" &&
+        evt.payload.parentItemId === "call_swarm_merge",
+    );
+    for (const evt of childTools) expect(validateCanonical(evt).ok).toBe(true);
+
+    const editEvents = childTools.filter((evt) => evt.payload.executionId === "call_swarm_merge:edit_1");
+    expect(editEvents).toHaveLength(2);
+    expect(editEvents.every((evt) => evt.payload.status === "completed")).toBe(true);
+    expect(editEvents[1]!.payload.output).toBe("Updated mod.ts");
+    expect(editEvents[1]!.payload.fileChanges).toEqual([
+      expect.objectContaining({ path: "mod.ts", additions: 1, deletions: 1 }),
+    ]);
+
+    const readEvents = childTools.filter((evt) => evt.payload.executionId === "call_swarm_merge:read_2");
+    expect(readEvents).toHaveLength(2);
+    expect(readEvents[1]!.payload.output).toBe("spec contents");
   });
 });
