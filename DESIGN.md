@@ -1109,10 +1109,11 @@ and spacing use the shared tokens; toggling off restores the ordinary header.
 In the refreshed desktop Tasks view, the collection heading keeps its position
 and typography when it becomes the link back to the list. A fresh selection
 opens at the editable title. Message links and restored reading positions take
-precedence. As the thread scrolls, the title scales into the bar, the status
-picker moves to its left, and the ID and any Live badge appear on the right.
-The compact title uses the available width. Titles that cannot fit on one
-line switch in place. Opening a task uses the slow pane reveal and returning
+precedence. The status picker precedes the editable title. Both scroll behind
+the fixed bar at full size. As the last line passes the divider, a separate
+status picker and compact title rise and fade in together beside Tasks.
+The ID and any Live badge switch to the right when their row reaches the bar.
+The compact title truncates to fit. Opening a task uses the slow pane reveal and returning
 to the list uses the base duration. Reduced motion skips both transitions
 and switches the title in place.
 

@@ -8464,7 +8464,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const issueStatusControl = (
     <StatusIcon
       {...taskStatusIconProps(issue)}
-      size={proposedTaskHeader ? "md" : "lg"}
+      size={proposedTaskHeader && !animateTaskHeader ? "md" : "lg"}
       blockerAttention={issue.blockerAttention}
       onChange={handleIssueStatusChange}
     />
@@ -8491,8 +8491,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ) : null}
           <div
             data-slot="task-detail-title"
-            className="flex min-w-0 flex-1 items-baseline gap-2"
+            className={cn("flex min-w-0 flex-1 gap-2", animateTaskHeader ? "items-start focus-within:visible" : "items-baseline")}
           >
+            {animateTaskHeader && <span className="mt-1.5 flex shrink-0">{issueStatusControl}</span>}
             <InlineEditor
               value={issue.title}
               replayContent="work"
@@ -8523,16 +8524,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         data-slot={animateTaskHeader ? "task-detail-metadata" : undefined}
         className={cn(
           "flex min-w-0 flex-wrap items-center gap-2",
+          animateTaskHeader && "pl-7",
           streamlinedTaskDetailEnabled &&
             (proposedTaskHeader ? "gap-x-6 gap-y-2" : "gap-x-3 gap-y-2 md:gap-x-6 md:pl-7"),
         )}
       >
         {proposedTaskHeader ? (
-          <div className="flex shrink-0 items-center gap-2">
-            {animateTaskHeader ? <span data-slot="task-detail-status" className="inline-flex">{issueStatusControl}</span> : issueStatusControl}
+          <div
+            data-slot={animateTaskHeader ? "task-detail-identity" : undefined}
+            className={cn("flex shrink-0 items-center", animateTaskHeader ? "gap-6" : "gap-2")}
+          >
+            {!animateTaskHeader && issueStatusControl}
             <span data-slot="task-title-identifier" className="font-mono text-sm text-muted-foreground">
               {issue.identifier ?? issue.id.slice(0, 8)}
             </span>
+            {showLiveInBar && <TaskLiveBadge motionSafe />}
           </div>
         ) : null}
         {streamlinedTaskDetailEnabled && !proposedTaskHeader ? (
@@ -8560,8 +8566,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           <span className="shrink-0" data-testid="issue-header-waiting">
             <AgentQueueWaitChip queue={headerAgentQueue} />
           </span>
-        ) : hasLiveRuns && (
-          <TaskLiveBadge motionSafe={animateTaskHeader} />
+        ) : hasLiveRuns && !showLiveInBar && (
+          <TaskLiveBadge motionSafe={false} />
         )}
 
         {originRoutineId && (
