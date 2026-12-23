@@ -699,7 +699,7 @@ export function createCloudTrialPluginProxyHelper(
 
     let activeCreds = creds;
     const defaultOpenRouterBase = "https://openrouter.ai/api/v1";
-    const guardedFetch: typeof fetch = async (url, init) => {
+    const assertNoTrialStops = () => {
       if (pluginRequiresModelForWorkCompanies.has(input.companyId)) {
         throw new CloudTrialWorkRequiresModelError(undefined, {
           companyId: input.companyId,
@@ -715,6 +715,9 @@ export function createCloudTrialPluginProxyHelper(
           runId: `fast-response:${input.requestId}`,
         });
       }
+    };
+    const guardedFetch: typeof fetch = async (url, init) => {
+      assertNoTrialStops();
 
       let refreshedCredential = false;
       if (!isCredentialUnexpired(activeCreds)) {
@@ -747,6 +750,7 @@ export function createCloudTrialPluginProxyHelper(
         } catch {
           refreshed = null;
         }
+        assertNoTrialStops();
         if (
           !refreshed
           || !isCredentialUnexpired(refreshed)

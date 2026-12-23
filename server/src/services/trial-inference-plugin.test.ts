@@ -1828,7 +1828,8 @@ describe("trial-inference-plugin", () => {
 
       let fakeNow = Date.parse("2026-12-22T00:00:00.000Z");
       const shortExpiry = new Date(fakeNow + 1_000).toISOString();
-      let resolveMode: "initial" | "refresh_fail" | "refresh_ok" = "initial";
+      let resolveMode: "initial" | "refresh_fail" | "refresh_stopped" | "refresh_ok" = "initial";
+      let statusRequiresModel = false;
 
       const db = createFakeDb({
         pluginRows: [
@@ -1842,6 +1843,7 @@ describe("trial-inference-plugin", () => {
         agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
       });
 
+      let controller!: ReturnType<typeof createCloudTrialInferenceController>;
       const workerManager = createFakeWorkerManager({
         runningIds: ["plugin-managed"],
         supportedMethodsByPlugin: {
@@ -1855,6 +1857,7 @@ describe("trial-inference-plugin", () => {
             return {
               enabled: true,
               exhausted: false,
+              requiresModelForWork: statusRequiresModel,
               model: "openrouter/openai/gpt-6-luna",
               fastResponseModel: "openrouter/google/gemini-2.5-flash-lite",
             };
@@ -1866,6 +1869,17 @@ describe("trial-inference-plugin", () => {
                 apiKey: "sk-or-v1-short-lived-fast",
                 model: "openrouter/google/gemini-2.5-flash-lite",
                 expiresAt: shortExpiry,
+              };
+            }
+            if (resolveMode === "refresh_stopped") {
+              // Simulate another request recording a work-gate stop while refresh is in flight.
+              statusRequiresModel = true;
+              await controller.getCompanyStatus(db, "comp-fast-expiry");
+              return {
+                baseUrl: `${upstream.baseUrl}/api/v1`,
+                apiKey: "sk-or-v1-refreshed-while-stopped",
+                model: "openrouter/google/gemini-2.5-flash-lite",
+                expiresAt: "2099-01-01T00:00:00.000Z",
               };
             }
             if (resolveMode === "refresh_ok") {
@@ -1882,7 +1896,7 @@ describe("trial-inference-plugin", () => {
         },
       });
 
-      const controller = createCloudTrialInferenceController({
+      controller = createCloudTrialInferenceController({
         env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
         workerManager,
         now: () => fakeNow,
@@ -1912,7 +1926,25 @@ describe("trial-inference-plugin", () => {
       ).rejects.toThrow(/expired/i);
       expect(seenAuthHeaders).toEqual([]);
 
-      // 3. When refresh succeeds within remaining budget, ONLY the refreshed key is sent to upstream.
+      // 3. If a trial stop arrives while refresh is in flight, guardedFetch re-checks stops and never calls upstream.
+      resolveMode = "refresh_stopped";
+      await expect(
+        prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${prepared.credential}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: prepared.model, messages: [] }),
+        }),
+      ).rejects.toThrow(CloudTrialWorkRequiresModelError);
+      expect(seenAuthHeaders).toEqual([]);
+
+      // Clear the stop via a fresh status read and verify refresh succeeds cleanly afterward.
+      statusRequiresModel = false;
+      await controller.getCompanyStatus(db, "comp-fast-expiry");
+
+      // 4. When refresh succeeds within remaining budget, ONLY the refreshed key is sent to upstream.
       resolveMode = "refresh_ok";
       const refreshedRes = await prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
