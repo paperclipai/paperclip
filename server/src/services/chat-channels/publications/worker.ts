@@ -1,9 +1,9 @@
-import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT } from "../progress-reasons.js";
+import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT, SLACK_NATIVE_STATUS_PROGRESS } from "../progress-reasons.js";
 import {
   classifyOutboundChatMessageKind,
   emitChatChannelMessageAfterCommit,
 } from "../telemetry.js";
-import { slackAnswerNeedsFreshReply, enqueueSlackProgressCompletion } from "../slack/public-progress.js";
+import { slackAnswerNeedsFreshReply, enqueueSlackProgressCompletion, slackGenericProgressSupersessionReason } from "../slack/public-progress.js";
 import { notifyChatNativeProgress } from "../../chat-native-progress-notifications.js";
 import type { ChatPublicationPreparationWait } from "./preparation.js";
 import { notifyChatResponseAvailability } from "../../chat-response-availability.js";
@@ -636,15 +636,21 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
           ((await progressSupersededByFastResponse(publication)) ? CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT : null) ??
           ((await runProgressSupersededByPublishedInteraction(publication))
             ? "Run progress was superseded by its provider interaction"
+            : null) ??
+          (recordForLease.endpoint.provider === "slack"
+            ? slackGenericProgressSupersessionReason(publication)
             : null);
         if (progressSupersessionReason) {
           await publicationLease.assertOwned();
           await db.transaction(async (tx) => {
             await notifyChatPublicationWork(tx, publication);
-            if (progressSupersessionReason === CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT) {
+            if (
+              progressSupersessionReason === CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT ||
+              progressSupersessionReason === SLACK_NATIVE_STATUS_PROGRESS
+            ) {
               await notifyChatNativeProgress(tx, { companyId: publication.companyId, issueId: publication.issueId });
             }
-            return tx
+            const updated = await tx
               .update(chatPublications)
               .set({
                 state: "cancelled",
@@ -659,7 +665,24 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                   eq(chatPublications.state, "streaming"),
                   eq(chatPublications.attempts, publication.attempts + 1),
                 ),
-              );
+              )
+              .returning({ id: chatPublications.id });
+            if (
+              updated.length > 0 &&
+              progressSupersessionReason === SLACK_NATIVE_STATUS_PROGRESS &&
+              !isExplicitOperatorPublication(publication) &&
+              !parseInboundWakePublicationKey(publication.idempotencyKey) &&
+              !publication.idempotencyKey.startsWith("control:status:")
+            ) {
+              await stageSlackSessionSync(tx, {
+                companyId: publication.companyId,
+                endpointId: publication.endpointId,
+                conversationId: publication.conversationId,
+                runtimeGeneration: currentPublicationRuntimeContext.generation,
+                credentialFingerprint:
+                  currentPublicationRuntimeContext.credentialFingerprint,
+              });
+            }
           });
           return;
         }

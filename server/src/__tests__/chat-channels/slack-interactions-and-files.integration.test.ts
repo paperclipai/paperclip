@@ -2481,12 +2481,9 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     if (!providerRuntime) throw new Error("Expected Slack provider runtime");
     const workingPublication = await readChatPublicationsByIdempotencyKey(`run:${sourceRunId}:working:${endpoint.id}`)
       .then((rows) => rows[0]);
-    if (!workingPublication?.providerMessageId) {
-      throw new Error("Expected Slack working publication");
-    }
     expect(workingPublication).toMatchObject({
-      state: "published",
-      providerMessageId: expect.any(String),
+      state: "cancelled",
+      providerMessageId: null,
     });
     const interaction = await issueThreadInteractionService(db).create(
       { id: conversation.issueId, companyId: fixture.companyId },
@@ -2616,17 +2613,16 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       .then((rows) => rows[0]);
     expect(originalPrompt).toMatchObject({
       state: "published",
-      providerMessageId: workingPublication.providerMessageId,
+      providerMessageId: expect.any(String),
       payload: {
         interactionId: interaction.id,
         progressState: "waiting_for_input",
         card: { kind: "question", title: "Which color should we use?" },
       },
     });
-    expect(providerRuntime.posts).toHaveLength(postCountBeforePrompt);
-    expect(providerRuntime.edits.at(-1)).toMatchObject({
+    expect(providerRuntime.posts).toHaveLength(postCountBeforePrompt + 1);
+    expect(providerRuntime.posts.at(-1)).toMatchObject({
       threadId: channel.thread.id,
-      messageId: workingPublication.providerMessageId,
       text: expect.stringContaining("Which color should we use?"),
     });
     await expect(
@@ -2639,13 +2635,13 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
             eq(chatMessageLinks.conversationId, conversation.id),
             eq(
               chatMessageLinks.providerMessageId,
-              workingPublication.providerMessageId,
+              originalPrompt!.providerMessageId!,
             ),
           ),
         ),
     ).resolves.toEqual([{ publicationId: originalPrompt.id }]);
     const renderedProviderMessages = new Map([
-      [workingPublication.providerMessageId, providerRuntime.posts[0]?.text],
+      [originalPrompt!.providerMessageId!, providerRuntime.posts.at(-1)?.text],
     ]);
     for (const edit of providerRuntime.edits) {
       renderedProviderMessages.set(edit.messageId, edit.text);

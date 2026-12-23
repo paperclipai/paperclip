@@ -1,4 +1,5 @@
 import type { DbOrTransaction } from "../runtime-types.js";
+import { SLACK_NATIVE_STATUS_PROGRESS } from "../progress-reasons.js";
 import { hasChatRunOwnedProviderInteraction } from "../../chat-interaction-arbitration.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import type { SafeChatPublicationPayload } from "@paperclipai/shared";
@@ -37,6 +38,19 @@ export function slackAnswerNeedsFreshReply(
 
 export function isSlackPublicProgress(publication: Pick<typeof chatPublications.$inferSelect, "idempotencyKey">) {
   return publication.idempotencyKey.includes(":native:public:");
+}
+
+export function slackGenericProgressSupersessionReason(
+  publication: Pick<typeof chatPublications.$inferSelect, "commentId" | "idempotencyKey" | "payload">,
+): string | null {
+  if (publication.commentId !== null) return null;
+  if (publication.payload.progressState !== "queued" && publication.payload.progressState !== "working") {
+    return null;
+  }
+  if (isSlackPublicProgress(publication)) return null;
+  return /^run:[^:]+:(?:queued|working):/.test(publication.idempotencyKey)
+    ? SLACK_NATIVE_STATUS_PROGRESS
+    : null;
 }
 
 export async function slackPublicProgressSupersessionReason(
