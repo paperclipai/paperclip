@@ -31,11 +31,11 @@ describe("task transcript focus", () => {
   function render(
     kind: boolean | "agent",
     scrollingHistory?: ScrollingHistory,
-    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean; startAtTitle?: boolean; hash?: string },
+    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean; startAtTitle?: boolean; restore?: boolean; hash?: string },
   ) {
     act(() => root.render(
       <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"}>
-        <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: entry.hash ?? "", startAtTitle: entry.startAtTitle, restore: false, pathname: entry.visiblePath ?? entry.pathname } : null}>
+        <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: entry.hash ?? "", startAtTitle: entry.startAtTitle, restore: entry.restore ?? false, pathname: entry.visiblePath ?? entry.pathname } : null}>
           <TaskChatScrollReady.Provider value={entry?.ready ?? true}>
             <TaskMessageScroller contentKey="fixture" transcriptKind={kind === true ? "task" : kind === "agent" ? "agent" : undefined} entryFocusBlocked={entry?.blocked} scrollingHistory={scrollingHistory}>
               <p>Saved findings</p>
@@ -54,16 +54,20 @@ describe("task transcript focus", () => {
     act(() => { target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, ...init })); });
   }
 
-  it.each([24, 700])("holds the title on a fresh Tasks open with %i pixels of overflow", (overflow) => {
+  it.each([24, 700])("holds the title on a fresh Tasks open and Back with %i pixels of overflow", (overflow) => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(300 + overflow);
     const entry = { pathname: "/PAP/issues/PAP-7", startAtTitle: true };
     render(true, undefined, { ...entry, ready: false });
     const scroller = render(true, undefined, { ...entry, ready: true });
     expect(scroller.scrollTop).toBe(0);
+    expect(container.querySelector('button[aria-label="Scroll to latest"]')).not.toBeNull();
+    act(() => root.render(null));
+    const restored = render(true, undefined, { pathname: entry.pathname, ready: true, restore: true });
+    expect(restored.scrollTop).toBe(0);
     const latest = container.querySelector<HTMLButtonElement>('button[aria-label="Scroll to latest"]')!;
     click(latest);
-    expect(scroller.scrollTop).toBeGreaterThan(0);
+    expect(restored.scrollTop).toBeGreaterThan(0);
   });
 
   it("keeps a message link ahead of the initial title position", () => {

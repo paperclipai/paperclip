@@ -45,7 +45,7 @@ test("Desktop Tasks keeps its heading while the title and status move into the b
     const scroll = async (top: number) => scroller.evaluate((el, value) => { el.scrollTop = value; }, top);
     const fullWidth = await expanded.evaluate(el => {
       const style = getComputedStyle(el);
-      return el.offsetWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      return el.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
     });
     const scale = () => compact.evaluate(el => new DOMMatrix(getComputedStyle(el).transform).a);
     await scroll(1);
