@@ -6,7 +6,7 @@ import { describeRunnerdMuseDriver } from "../drivers/muse/runnerd-muse-driver.j
 import { createCodexTaskEnvelope } from "../contracts/codex.js";
 import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
 import { QUALIFIED_ACPX_VERSION } from "../drivers/acpx/generated-profiles.js";
-import { NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10 } from "../contracts/native-execution.js";
+import { boundInlineCompletionCriteria, NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10 } from "../contracts/native-execution.js";
 import type { NativeExecutionInput } from "../contracts/native-execution.js";
 import type { PersistedHarnessSession } from "../contracts/harness-driver.js";
 import type {
@@ -211,7 +211,7 @@ function createTransportBackedNativeSessionBackend(
       taskEnvelope: createCodexTaskEnvelope({
         objective: input.completionContract.contract.objective,
         contractRevision: input.completionContract.contract.revision,
-        criteria: input.completionContract.contract.criteria,
+        criteria: boundInlineCompletionCriteria(input),
         constraints,
       }),
       conversationMode: preparedContext ? "prepared" : "task",
