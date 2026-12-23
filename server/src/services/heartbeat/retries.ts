@@ -552,8 +552,18 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
-    if (["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
-        || ["openai_dot", "muse"].includes(String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind))) {
+    // Pre-turn runner revision mismatches settle before any external Dot/Muse
+    // provider turn starts, so waiting for the Runner update cannot duplicate
+    // external work. Keep refusing all other outcomes and unconfirmed stops.
+    const executionRecovery = parseObject(run.resultJson?.executionRecovery);
+    const preTurnRunnerRevisionWait =
+      run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
+      opts?.retryReason === RUNNER_REVISION_WAIT_RETRY_REASON &&
+      executionRecovery.kind === "bootstrap" &&
+      executionRecovery.providerWorkStarted === false;
+    if (!preTurnRunnerRevisionWait
+        && (["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
+          || ["openai_dot", "muse"].includes(String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind)))) {
       return { outcome: "not_scheduled" as const, reason: "Dot external execution must be reconciled before a new assignment; Paperclip cannot confirm its external stop.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
     if (run.errorCode === NATIVE_SANDBOX_DISK_FULL) {

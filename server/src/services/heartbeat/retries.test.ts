@@ -555,6 +555,69 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId: "interaction-1", retryReason: "runner_revision_wait" });
   });
 
+  it.each(["muse", "openai_dot"] as const)(
+    "schedules runner_revision_wait for %s when runner_revision_mismatch stopped before provider work",
+    async (provider) => {
+      const { run, agent } = await fixture();
+      const [externalAgent] = await db.update(agents).set({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider },
+      }).where(eq(agents.id, agent.id)).returning();
+      const [failed] = await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        errorCode: "runner_revision_mismatch",
+        runnerProfileJson: {
+          adapterDispatch: { adapterType: "paperclip_runner" },
+          nativeExecutionInput: { provider: { kind: provider } },
+        },
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        },
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+
+      const scheduled = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, externalAgent!, { now });
+      expect(scheduled).toMatchObject({ outcome: "scheduled", attempt: 1, maxAttempts: 10 });
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+      expect(successor).toMatchObject({
+        status: "scheduled_retry",
+        scheduledRetryReason: "runner_revision_wait",
+        scheduledRetryAttempt: 1,
+      });
+    },
+  );
+
+  it.each([
+    { label: "providerWorkStarted is true", errorCode: "runner_revision_mismatch", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } },
+    { label: "executionRecovery is absent", errorCode: "runner_revision_mismatch", resultJson: {} },
+    { label: "executionRecovery is non-bootstrap", errorCode: "runner_revision_mismatch", resultJson: { executionRecovery: { kind: "interrupted", providerWorkStarted: false } } },
+    { label: "non-revision-mismatch failure", errorCode: "reusable_sandbox_resume_failed", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } },
+  ])(
+    "keeps external-execution refusal for muse/openai_dot when $label",
+    async ({ errorCode, resultJson }) => {
+      const { run, agent } = await fixture();
+      const [externalAgent] = await db.update(agents).set({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "muse" },
+      }).where(eq(agents.id, agent.id)).returning();
+      const [failed] = await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        errorCode,
+        runnerProfileJson: {
+          adapterDispatch: { adapterType: "paperclip_runner" },
+          nativeExecutionInput: { provider: { kind: "muse" } },
+        },
+        resultJson,
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+
+      const result = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, externalAgent!, { now });
+      expect(result).toMatchObject({
+        outcome: "not_scheduled",
+        reason: "Dot external execution must be reconciled before a new assignment; Paperclip cannot confirm its external stop.",
+      });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id))).toEqual([]);
+    },
+  );
+
   it("waits out a storage outage in its own lane without spending failure retries", async () => {
     const { run, agent } = await fixture();
     const ledger = { executionRetryAccounting: { version: 1, failureRetries: 1, maxTurnContinuations: 0 } };
