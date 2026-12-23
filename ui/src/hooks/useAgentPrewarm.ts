@@ -14,6 +14,7 @@ export interface UseAgentPrewarmOptions {
   agentId: string | null | undefined;
   companyId?: string | null;
   projectId?: string | null;
+  issueId?: string | null;
   mentionedSkillKeys?: readonly string[] | null;
   source: AgentPrewarmSource;
   mode?: AgentPrewarmMode;
@@ -114,6 +115,7 @@ export function useAgentPrewarm({
   agentId,
   companyId,
   projectId,
+  issueId,
   mentionedSkillKeys,
   source,
   mode,
@@ -125,6 +127,7 @@ export function useAgentPrewarm({
     agentId: string;
     companyId: string | undefined;
     projectId: string | undefined;
+    issueId: string | undefined;
     skillsSignature: string;
     mode: AgentPrewarmMode;
   } | null>(null);
@@ -140,6 +143,7 @@ export function useAgentPrewarm({
     const trimmedAgentId = agentId?.trim() ?? "";
     const normalizedCompanyId = companyId?.trim() || undefined;
     const normalizedProjectId = projectId?.trim() || undefined;
+    const normalizedIssueId = issueId?.trim() || undefined;
     if (!enabled || !trimmedAgentId) {
       lastPrewarmedRef.current = null;
       return;
@@ -150,6 +154,7 @@ export function useAgentPrewarm({
         agentId: trimmedAgentId,
         companyId: normalizedCompanyId,
         projectId: normalizedProjectId,
+        issueId: normalizedIssueId,
         skillsSignature: "",
         mode: normalizedMode,
       };
@@ -162,6 +167,7 @@ export function useAgentPrewarm({
       previous.agentId === trimmedAgentId &&
       previous.companyId === normalizedCompanyId &&
       previous.projectId === normalizedProjectId &&
+      previous.issueId === normalizedIssueId &&
       previous.skillsSignature === skillsSignature;
     if (
       sameTargetAndScope &&
@@ -176,6 +182,7 @@ export function useAgentPrewarm({
         previous.agentId === trimmedAgentId &&
         previous.companyId === normalizedCompanyId &&
         previous.projectId === normalizedProjectId &&
+        previous.issueId === normalizedIssueId &&
         previous.mode === normalizedMode &&
         previous.skillsSignature !== skillsSignature);
 
@@ -192,6 +199,7 @@ export function useAgentPrewarm({
         agentId: trimmedAgentId,
         companyId: normalizedCompanyId,
         projectId: normalizedProjectId,
+        issueId: normalizedIssueId,
         skillsSignature,
         mode: normalizedMode,
       };
@@ -200,6 +208,7 @@ export function useAgentPrewarm({
       if (mode) body.mode = mode;
       if (previousAgentId) body.previousAgentId = previousAgentId;
       if (normalizedProjectId) body.projectId = normalizedProjectId;
+      if (normalizedIssueId) body.issueId = normalizedIssueId;
       if (normalizedSkills.length > 0) body.mentionedSkillKeys = normalizedSkills;
 
       void Promise.resolve(
@@ -213,5 +222,5 @@ export function useAgentPrewarm({
     }
 
     firePrewarm();
-  }, [agentId, companyId, projectId, skillsSignature, source, mode, normalizedMode, enabled, onlyOnMentionedSkills, skillDebounceMs]);
+  }, [agentId, companyId, projectId, issueId, skillsSignature, source, mode, normalizedMode, enabled, onlyOnMentionedSkills, skillDebounceMs]);
 }
