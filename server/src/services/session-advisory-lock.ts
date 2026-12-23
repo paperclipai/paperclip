@@ -1,4 +1,5 @@
 import {
+  drizzleOnPostgresClient,
   hasDirectDedicatedConnection,
   recordDatabaseStatement,
   withDedicatedDbConnection,
@@ -6,7 +7,6 @@ import {
   type DedicatedDbConnectionOptions,
 } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/postgres-js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 
 type ReservedSql = Awaited<ReturnType<Db["$client"]["reserve"]>>;
@@ -140,9 +140,10 @@ function createReservedSessionDb(
   (dedicated.$client as unknown as { begin: typeof runBegin }).begin = runBegin;
 
   const fullSchema = (dedicated as unknown as { _?: { fullSchema?: Record<string, unknown> } })._?.fullSchema;
-  const reservedDb = (fullSchema
-    ? drizzle(reserved as unknown as typeof dedicated.$client, { schema: fullSchema, logger: reservedStatementLogger })
-    : drizzle(reserved as unknown as typeof dedicated.$client, { logger: reservedStatementLogger })) as unknown as Db;
+  const reservedDb = drizzleOnPostgresClient(reserved as unknown as typeof dedicated.$client, {
+    schema: fullSchema,
+    logger: reservedStatementLogger,
+  }) as unknown as Db;
 
   reservedDb.transaction = dedicated.transaction.bind(dedicated);
   return {
