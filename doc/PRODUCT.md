@@ -169,6 +169,8 @@ shortcut without opening the project. Project star and join/leave controls appea
 only in the Classic workspace.
 In Recents and pinned navigation, clicking a project row opens or closes its
 folder to show up to 12 recently updated tasks. Each task links to its detail page.
+**Open project** appears after the tasks and opens the project's Tasks tab.
+For an empty project, the expanded folder shows only this link.
 The task list loads when expanded and keeps the task status and unread markers.
 
 Agent-owned tasks show **In Progress** only while a task-linked run is queued
