@@ -575,7 +575,6 @@ export async function createApp(
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   const runtimePerfTelemetry = startRuntimePerfTelemetry(db);
-  app.use("/api", runtimePerfActivityMiddleware(runtimePerfTelemetry));
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
@@ -767,6 +766,7 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  app.use("/api", runtimePerfActivityMiddleware(runtimePerfTelemetry));
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));

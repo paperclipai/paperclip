@@ -883,7 +883,7 @@ export class RuntimePerfTelemetry {
         };
         return snapshot;
       } finally {
-        this.recordExcludedStatements(Math.max(0, this.probes.statementCount() - selfStatementsBefore));
+        this.recordExcludedStatements(Math.min(2, Math.max(0, this.probes.statementCount() - selfStatementsBefore)));
         this.inFlightDiagnostics = null;
       }
     })();
@@ -935,7 +935,7 @@ export class RuntimePerfTelemetry {
           this.emitSpans(snapshot);
           return true;
         } finally {
-          this.recordExcludedStatements(Math.max(0, this.probes.statementCount() - selfStatementsBefore));
+          this.recordExcludedStatements(Math.min(2, Math.max(0, this.probes.statementCount() - selfStatementsBefore)));
         }
       });
     } catch (err) {
@@ -1061,8 +1061,7 @@ export function runtimePerfActivityMiddleware(telemetry: RuntimePerfTelemetry): 
         return;
       }
       const authenticated = Boolean(req.actor && req.actor.type !== "none");
-      const rejected = res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 404;
-      if (!authenticated || rejected) {
+      if (!authenticated || res.statusCode >= 400) {
         telemetry.recordExcludedStatements(delta);
         return;
       }
