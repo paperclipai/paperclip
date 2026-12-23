@@ -594,6 +594,7 @@ import {
   providerSessionReplaceableAfterStateLoss,
   NATIVE_HARNESS_STATE_MISMATCH,
   restoreRemoteSuspendedRunnerCheckpoint,
+  retireAndRelaunchSettledWarmPluginTask,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 
@@ -36560,10 +36561,16 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           await fixture.pgDb.update(fixture.dbModule.issues).set({ executionRunId: fixture.run2Id })
             .where(fixture.eq(fixture.dbModule.issues.id, fixture.issueId));
           const target2 = await fixture.resolveTarget(lease2);
+          let prefetchContextId: string | undefined;
+          let replacementDescribeContextId: string | undefined;
           if (target2?.kind === "remote" && target2.transport === "sandbox" && target2.runnerTask) {
             const originalTask = target2.runnerTask;
             (target2 as { runnerTask: typeof originalTask }).runnerTask = async (operation, context) => {
               const kind = (operation as { kind?: string }).kind;
+              const execContextId = (context as { executionContext?: { id?: string } } | undefined)?.executionContext?.id;
+              if (kind === "connection" && resumedTask1) {
+                prefetchContextId = execContextId;
+              }
               if (kind === "describe" && resumedTask1 && (!stoppedAfterResume || !completedAfterResume)) {
                 return {
                   kind: "description",
@@ -36578,7 +36585,17 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
                   runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
                 };
               }
-              return originalTask(operation, context);
+              const result = await originalTask(operation, context);
+              if (
+                kind === "describe" &&
+                resumedTask1 &&
+                stoppedAfterResume &&
+                completedAfterResume &&
+                (result as { taskId?: string } | undefined)?.taskId === "task-2"
+              ) {
+                replacementDescribeContextId ??= execContextId;
+              }
+              return result;
             };
           }
           await chmod(root1, 0o700);
@@ -36679,6 +36696,9 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           })).resolves.toMatchObject({ exitCode: 0 });
           expect(replacementBackendVerified).toBe(true);
           expect(postStopStatusReads).toBeGreaterThanOrEqual(2);
+          expect(prefetchContextId).toEqual(expect.any(String));
+          expect(replacementDescribeContextId).toEqual(expect.any(String));
+          expect(replacementDescribeContextId).not.toBe(prefetchContextId);
           expect(ownerSpy.mock.calls.at(-1)?.[0]).toMatchObject({ taskId: "task-2", resumeFrom: "task-1" });
           const resumeIdx = recordedOps.findIndex(entry => entry.kind === "resume" && entry.taskId === "task-1");
           const stopIdx = recordedOps.findIndex((entry, idx) => idx > resumeIdx && entry.kind === "stop" && entry.taskId === "task-1");
@@ -36967,18 +36987,30 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
             };
           });
 
-          await expect(executePaperclipNativeSession({
-            db: fixture.pgDb,
-            execution: fixture.next,
-            runnerInstanceId: randomUUID(),
-            useRunnerd: true,
-            runnerIngressAuthorized: true,
-            managedAiCredentialIdentity: "rev-1",
-            managedAiAccountIdentity: "acct-1",
-            managedAiCredentialHome: fixture.credHome,
-            runnerEnvironment: runnerEnv,
-            runnerExecutionTarget: target2,
-          })).rejects.toThrow(NativePredecessorRetirementUnprovenError);
+          let rejectedError: unknown;
+          try {
+            await executePaperclipNativeSession({
+              db: fixture.pgDb,
+              execution: fixture.next,
+              runnerInstanceId: randomUUID(),
+              useRunnerd: true,
+              runnerIngressAuthorized: true,
+              managedAiCredentialIdentity: "rev-1",
+              managedAiAccountIdentity: "acct-1",
+              managedAiCredentialHome: fixture.credHome,
+              runnerEnvironment: runnerEnv,
+              runnerExecutionTarget: target2,
+            });
+          } catch (error) {
+            rejectedError = error;
+          }
+          expect(rejectedError).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+          expect(readRemoteRunnerRecoveryError(rejectedError)).toMatchObject({
+            stage: "process_verification",
+            reason: "process_not_running",
+            runnerLifecycle: "ready",
+            runnerSettled: true,
+          });
           expect(stopAttempted).toBe(true);
           expect(completeCalled).toBe(false);
           expect(acquireCalled).toBe(false);
@@ -36992,6 +37024,68 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
       },
       60_000,
     );
+
+    it("propagates post-retirement createBackend failures without wrapping as NativePredecessorRetirementUnprovenError", async () => {
+      const postRetirementBoom = new Error("post_retirement_backend_failed");
+      const runnerTask = vi.fn(async (operation: unknown) => {
+        const kind = (operation as { kind?: string }).kind;
+        if (kind === "status") {
+          return {
+            kind: "status",
+            taskId: "task-1",
+            phase: "failed",
+            exitCode: 1,
+            executionStopped: true,
+            sessionStateAvailable: true,
+          };
+        }
+        if (kind === "describe") {
+          return {
+            kind: "description",
+            taskId: "task-2",
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+          };
+        }
+        return { kind: "accepted", taskId: "task-1" };
+      });
+      await expect(
+        retireAndRelaunchSettledWarmPluginTask({
+          target: {
+            kind: "remote",
+            transport: "sandbox",
+            environmentId: "env-1",
+            leaseId: "lease-2",
+            remoteCwd: ".",
+            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "task-1" },
+            runnerTask,
+          } as never,
+          warmConfigDigest: "digest-1",
+          pluginTaskDescriptionTaskId: "task-1",
+          recovery: {
+            identity: { runId: "run-1" } as never,
+            portableSourceTaskId: undefined,
+            remote: { providerLeaseId: "task-1", remoteCwd: "." },
+          },
+          failureCause: new RemoteRunnerRecoveryError({
+            stage: "process_verification",
+            reason: "process_not_running",
+            runnerLifecycle: "ready",
+            runnerSettled: true,
+          }),
+          controlPlaneStatePath: undefined,
+          preRecoveryControlPlaneStateBytes: null,
+          rotateStartupContext: async () => undefined,
+          activateRelaunch: async () => undefined,
+          createBackend: async () => {
+            throw postRetirementBoom;
+          },
+          pollMs: 1,
+        }),
+      ).rejects.toBe(postRetirementBoom);
+    });
 
     it.each([
       "unsettled_outbox",

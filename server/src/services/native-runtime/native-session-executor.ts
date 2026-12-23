@@ -102,9 +102,9 @@ import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@pa
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
   createPluginRunnerTaskOwner,
-  retireResumedPluginRunnerTask,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
+import { retireResumedPluginRunnerTask } from "./plugin-runner-task-retirement.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
@@ -11544,7 +11544,7 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
   failureCause: unknown;
   controlPlaneStatePath: string | null | undefined;
   preRecoveryControlPlaneStateBytes: Buffer | null;
-  finishStartupContext: () => Promise<void>;
+  rotateStartupContext: () => Promise<NativeExecutionContext | undefined>;
   activateRelaunch: (options: {
     resumeFrom: string;
     replacementDescription: PluginTaskDescription;
@@ -11569,28 +11569,43 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
   const runnerTask = input.target.runnerTask;
   const retainedTaskId =
     input.pluginTaskDescriptionTaskId ?? input.target.sandboxLeaseAcquisition?.providerLeaseId;
-  const unprovenResult = (errorOverride?: unknown): { kind: "unproven"; error: Error } => ({
-    kind: "unproven",
-    error: createRemoteWarmSessionUnprovenError(
-      input.recovery,
-      errorOverride !== undefined
-        ? {
-            reason: errorOverride instanceof Error ? errorOverride.message : String(errorOverride),
-            cause: errorOverride,
-          }
-        : input.recovered ?? {
-            reason: input.failureCause instanceof Error ? input.failureCause.message : String(input.failureCause),
+  const unprovenResult = (retirementError?: unknown): { kind: "unproven"; error: Error } => {
+    const priorReason =
+      input.recovered?.reason ??
+      (input.failureCause instanceof Error ? input.failureCause.message : input.failureCause !== undefined ? String(input.failureCause) : "");
+    if (retirementError === undefined) {
+      return {
+        kind: "unproven",
+        error: createRemoteWarmSessionUnprovenError(
+          input.recovery,
+          input.recovered ?? {
+            reason: priorReason,
             cause: input.failureCause,
           },
-    ),
-  });
+        ),
+      };
+    }
+    const retirementMsg = retirementError instanceof Error ? retirementError.message : String(retirementError);
+    const wrapped = new Error(priorReason ? `${retirementMsg}; prior_exit: ${priorReason}` : retirementMsg, {
+      cause: retirementError,
+    });
+    const preservedDiagnostic =
+      readRemoteRunnerRecoveryError(retirementError) ?? readRemoteRunnerRecoveryError(input.failureCause);
+    if (preservedDiagnostic) {
+      attachRemoteRunnerRecoveryDiagnostic(wrapped, preservedDiagnostic);
+    }
+    return {
+      kind: "unproven",
+      error: createRemoteWarmSessionUnprovenError(input.recovery, {
+        reason: wrapped.message,
+        cause: wrapped,
+      }),
+    };
+  };
   if (!retainedTaskId) {
     return unprovenResult();
   }
-  // Release any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
-  // during `runner.resume.claim_released`) and explicitly retire the resumed/exited
-  // task before `describe` replaces it.
-  await input.finishStartupContext();
+  let description: PluginTaskDescription | undefined;
   try {
     const retired = await retireResumedPluginRunnerTask(runnerTask, {
       expectedTaskId: retainedTaskId,
@@ -11602,28 +11617,43 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
     if (!retired) {
       return unprovenResult(new Error("Plugin Runner retirement cancelled"));
     }
-    const description = environmentTaskResultSchema.parse(await runnerTask({ kind: "describe" }));
-    if (description.kind !== "description" || description.taskId === retainedTaskId) {
+    // Rotate any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
+    // during `runner.resume.claim_released`) so `describe`'s replacement creation still
+    // receives an active startup context without failing `native_execution_context_target_changed`.
+    const replacementContext = await input.rotateStartupContext();
+    const inspect = () =>
+      runnerTask(
+        { kind: "describe" },
+        replacementContext ? { executionContext: replacementContext } : undefined,
+      );
+    const parsed = environmentTaskResultSchema.parse(
+      await (replacementContext ? replacementContext.wait(inspect) : inspect()),
+    );
+    if (parsed.kind !== "description" || parsed.taskId === retainedTaskId) {
       return unprovenResult();
     }
-    if (input.controlPlaneStatePath) {
-      if (input.preRecoveryControlPlaneStateBytes) {
-        mkdirSync(dirname(input.controlPlaneStatePath), { recursive: true, mode: 0o700 });
-        const temporary = `${input.controlPlaneStatePath}.${randomUUID()}.tmp`;
-        writeFileSync(temporary, input.preRecoveryControlPlaneStateBytes, { flag: "wx", mode: 0o600 });
-        renameSync(temporary, input.controlPlaneStatePath);
-      } else {
-        rmSync(input.controlPlaneStatePath, { force: true });
-      }
-    }
-    await input.activateRelaunch({
-      resumeFrom: retainedTaskId,
-      replacementDescription: description,
-    });
-    return { kind: "relaunched", backend: await input.createBackend() };
+    description = parsed;
   } catch (retirementError) {
     return unprovenResult(retirementError);
   }
+  // Once `describe` has rotated the lease to the replacement task, post-retirement
+  // filesystem, relaunch, or backend-creation errors must surface directly rather than
+  // being misclassified as `NativePredecessorRetirementUnprovenError`.
+  if (input.controlPlaneStatePath) {
+    if (input.preRecoveryControlPlaneStateBytes) {
+      mkdirSync(dirname(input.controlPlaneStatePath), { recursive: true, mode: 0o700 });
+      const temporary = `${input.controlPlaneStatePath}.${randomUUID()}.tmp`;
+      writeFileSync(temporary, input.preRecoveryControlPlaneStateBytes, { flag: "wx", mode: 0o600 });
+      renameSync(temporary, input.controlPlaneStatePath);
+    } else {
+      rmSync(input.controlPlaneStatePath, { force: true });
+    }
+  }
+  await input.activateRelaunch({
+    resumeFrom: retainedTaskId,
+    replacementDescription: description,
+  });
+  return { kind: "relaunched", backend: await input.createBackend() };
 }
 
 /**
@@ -14849,6 +14879,51 @@ async function executePaperclipNativeSessionAttempt(
     executionContext = undefined;
     startupForAdmission!.executionContext = undefined;
   };
+  const rotateStartupContextForReplacement = async (): Promise<NativeExecutionContext | undefined> => {
+    const previous = executionContext;
+    if (!previous) return undefined;
+    previous.assertOpen();
+    if (startupForAdmission?.stopRequested) {
+      throw new Error("native_session_cancelled");
+    }
+    const remainingMs = Math.max(1, previous.deadlineAtMs - Date.now());
+    const replacement = new NativeExecutionContext(input.execution, remainingMs);
+    if (claimedStartupContext && !claimedStartupContextCleared) {
+      const previousId = claimedStartupContext.id;
+      try {
+        await previous.wait(async () => {
+          const updated = await input.db.update(heartbeatRuns).set({
+            runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeStartupContext}', (${heartbeatRuns.runnerProfileJson}->'nativeStartupContext') || ${JSON.stringify({
+              contextId: replacement.id,
+              deadlineAtMs: replacement.deadlineAtMs,
+            })}::jsonb)`,
+          }).where(and(
+            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+            eq(heartbeatRuns.id, input.execution.binding.runId),
+            eq(heartbeatRuns.status, "running"),
+            sql`coalesce(${heartbeatRuns.resultJson}->'nativeStartupCleanup'->>'state', '') != 'pending'`,
+            sql`${heartbeatRuns.runnerProfileJson}->'nativeStartupContext'->>'contextId' = ${previousId}`,
+            sql`${heartbeatRuns.runnerProfileJson}->'nativeStartupContext'->>'leaseOwner' = ${leaseOwner}`,
+            sql`${heartbeatRuns.runnerProfileJson}->'nativeStartupContext'->>'controllerGeneration' = ${String(controllerGeneration)}`,
+          )).returning({ id: heartbeatRuns.id });
+          if (updated.length !== 1) {
+            throw new Error("Native startup fallback lost authority");
+          }
+        });
+      } catch (error) {
+        replacement.finish();
+        throw error;
+      }
+      claimedStartupContext = replacement;
+      claimedStartupContextCleared = false;
+    }
+    previous.finish();
+    executionContext = replacement;
+    if (startupForAdmission) {
+      startupForAdmission.executionContext = replacement;
+    }
+    return replacement;
+  };
   const retireUnretainedRemoteControllerState = async () => {
     if (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote" || otherSandboxPredecessorEnded) return;
     let migration: Awaited<ReturnType<typeof migrateRunnerdStateRootForExecution>>;
@@ -16580,7 +16655,7 @@ async function executePaperclipNativeSessionAttempt(
             failureCause,
             controlPlaneStatePath,
             preRecoveryControlPlaneStateBytes,
-            finishStartupContext: finishStartupContextForFallback,
+            rotateStartupContext: rotateStartupContextForReplacement,
             activateRelaunch: ({ resumeFrom, replacementDescription }) =>
               activateSettledWarmPluginTaskRelaunch({
                 recovery,
@@ -22069,9 +22144,13 @@ async function createRunnerdBackendWithinSessionClaim(
       && !input.relaunchReleased) {
       if (!prefetched?.resumedStopApplied) {
         // A new logical session (including fresh retries) cannot inherit the old process authority.
-        await timeController("plugin_task_resumed_reset", () =>
+        const retired = await timeController("plugin_task_resumed_reset", () =>
           retireResumedPluginRunnerTask(pluginTask, { signal: input.executionContext?.signal }),
         );
+        if (!retired) {
+          input.executionContext?.signal.throwIfAborted();
+          throw new Error("Plugin Runner termination cancelled; reconcile the saved task");
+        }
       }
       priorDescription = undefined;
     }
