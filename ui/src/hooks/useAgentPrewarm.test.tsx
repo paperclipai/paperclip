@@ -21,6 +21,7 @@ function Probe({
   agentId,
   companyId,
   projectId,
+  issueId,
   mentionedSkillKeys,
   source = "composer",
   mode,
@@ -31,6 +32,7 @@ function Probe({
   agentId: string | null | undefined;
   companyId?: string | null;
   projectId?: string | null;
+  issueId?: string | null;
   mentionedSkillKeys?: readonly string[] | null;
   source?: AgentPrewarmSource;
   mode?: AgentPrewarmMode;
@@ -42,6 +44,7 @@ function Probe({
     agentId,
     companyId,
     projectId,
+    issueId,
     mentionedSkillKeys,
     source,
     mode,
@@ -120,6 +123,17 @@ describe("useAgentPrewarm", () => {
 
     await renderProbe({ agentId: "agent-a", companyId: "co-1", source: "composer", mode: "memory_only", enabled: true });
     expect(prewarmSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the prewarmed standby when a brand-new chat gains its issueId on first send", async () => {
+    const prewarmSpy = vi.spyOn(agentsApi, "prewarm").mockResolvedValue({ status: "accepted", agentId: "agent-a" });
+
+    await renderProbe({ agentId: "agent-a", companyId: "co-1", issueId: null, source: "composer", mode: "full", enabled: true });
+    expect(prewarmSpy).toHaveBeenCalledTimes(1);
+    expect(prewarmSpy).toHaveBeenLastCalledWith("agent-a", { source: "composer", mode: "full" }, "co-1");
+
+    await renderProbe({ agentId: "agent-a", companyId: "co-1", issueId: "issue-newly-created", source: "composer", mode: "full", enabled: true });
+    expect(prewarmSpy).toHaveBeenCalledTimes(1);
   });
 
   it("immediately passes previousAgentId when switching agents in the same company", async () => {

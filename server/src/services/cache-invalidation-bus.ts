@@ -13,6 +13,7 @@ export const CACHE_INVALIDATION_SCOPES = [
   "company_secrets",
   "tool_applications",
   "tool_connections",
+  "tool_profile_entries",
   "decisions",
 ] as const;
 
