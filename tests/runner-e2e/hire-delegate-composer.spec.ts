@@ -177,13 +177,14 @@ test("checklist selects the hire when mention options arrive after the query", a
   await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
 });
 
-test("saved hire result waits for client navigation before reloading", async ({ page }) => {
+for (const compact of [false, true]) test(`saved hire result waits for client navigation before reloading with a ${compact ? "compact" : "full"} header`, async ({ page }) => {
   const origin = "https://qa.example.test";
   const path = "/QA/issues/QA-2";
   await page.route(origin + "/**", route => route.fulfill({
     contentType: "text/html",
     body: new URL(route.request().url()).pathname === path
-      ? '<div data-testid="issue-detail-header"><h2>Saved review</h2></div>'
+      ? `<div data-testid="issue-detail-header" ${compact ? "hidden" : ""}><h2>Saved review</h2></div>
+         <nav data-task-header="desktop" ${compact ? "" : "hidden"}><div aria-current="page"><h2>Saved review</h2></div></nav>`
       : `<div id="comment-reply"><a href="${path}" onclick="event.preventDefault();
           setTimeout(() => history.pushState({}, '', this.href), 300)">Review</a></div>`,
   }));

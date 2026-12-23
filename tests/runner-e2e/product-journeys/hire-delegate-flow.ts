@@ -308,7 +308,8 @@ export async function openSavedHireResult(page: Page, origin: string, issuePrefi
         await page.reload({ timeout: timeout() });
         await expect(page).toHaveURL(atTask, { timeout: timeout() });
         failure = "hire_result_title_missing";
-        await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: task.title, exact: true }))
+        const header = page.getByTestId("issue-detail-header").or(page.locator('[data-task-header] [aria-current="page"]'));
+        await expect(header.getByRole("heading", { name: task.title, exact: true }))
           .toBeVisible({ timeout: timeout() });
       } catch (cause) {
         const error = new JourneyError("failed", failure);
