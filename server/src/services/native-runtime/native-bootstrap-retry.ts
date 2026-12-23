@@ -9,13 +9,16 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { inspectUnclaimedBootstrapState, parseNativeExecutionInput,
-  type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+  type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
-import { loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
+import { runnerdStateHasNoProviderTurn, runnerdStateIsUnconnectedAuthority } from "./native-bootstrap-proof.js";
+import { NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT } from "./native-restart-recovery.js";
+import { loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { isUnusedNativeSessionBootstrap, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { readNativeSessionResumptionAgent } from "./native-session-resumption-admission.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
 
 export type NativeBootstrapAdmission = {
   execution: NativeExecutionInput;
@@ -32,6 +35,60 @@ export function nativeBootstrapExecutionMatches(stored: unknown, input: NativeBo
     && (!prepared || executionSha256 === prepared.preparedSha256);
 }
 
+function recordValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function sameRunBootstrapRetryClaimHolds(coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {
+  const latestClaim = Array.isArray(coordinator.recoveryHistory)
+    ? recordValue(coordinator.recoveryHistory.at(-1))
+    : {};
+  if (latestClaim.disposition !== SAME_RUN_RESUME_DISPOSITION) return false;
+  const evidence = recordValue(latestClaim.evidence);
+  return evidence.recoveryMode === "bootstrap_retry"
+    && evidence.recoverable === true
+    && evidence.providerSessionEstablished === false
+    && evidence.checkpointExists === false
+    && !evidence.successorRunId
+    && !evidence.replacementDenied
+    && !evidence.waitingForOwner;
+}
+
+async function loadVerifiedBootstrapRetryRow(
+  tx: Db,
+  input: NativeBootstrapAdmission & { leaseOwner: string; requireSameRunClaim?: boolean; lockRows?: boolean },
+): Promise<{
+  coordinator: typeof nativeRunFinalizations.$inferSelect;
+  run: typeof heartbeatRuns.$inferSelect;
+} | null> {
+  const { binding } = input.execution;
+  const issueQuery = tx.select().from(issues).where(and(
+    eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId)));
+  const [issue] = await (input.lockRows ? issueQuery.for("update") : issueQuery);
+  const coordQuery = tx.select().from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.runId, binding.runId), eq(nativeRunFinalizations.companyId, binding.companyId),
+    eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
+    eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId)));
+  const [coordinator] = await (input.lockRows ? coordQuery.for("update") : coordQuery);
+  const runQuery = tx.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId)));
+  const [run] = await (input.lockRows ? runQuery.for("update") : runQuery);
+  if (!issue || !coordinator || !run || coordinator.attempt < 1 || coordinator.attempt >= NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT
+    || !coordinator.leaseExpiresAt || coordinator.leaseExpiresAt.getTime() <= Date.now()
+    || run.runtimeMode !== "native" || run.status !== "running" || run.finishedAt !== null
+    || !run.runnerInstanceId || !run.nativeSessionId || run.nativeSessionId !== input.execution.session.normalizedSessionId
+    || isNativeRunnerOwnershipHeld(run) || run.resultJson?.nativeCancellation != null
+    || run.resultJson?.startupCancellation != null
+    || !isUnusedNativeSessionBootstrap(run, (await nativeSessionProviderEvidence(tx, [run.id])).has(run.id))) return null;
+  if (input.requireSameRunClaim && !sameRunBootstrapRetryClaimHolds(coordinator)) return null;
+  if (!await readNativeSessionResumptionAgent(tx, { issue, run, coordinator })) return null;
+  if (!nativeBootstrapExecutionMatches(run.runnerProfileJson?.nativeExecutionInput, input)) return null;
+  return { coordinator, run };
+}
+
 export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapAdmission & {
   db: Db;
   leaseOwner: string;
@@ -40,31 +97,86 @@ export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapA
   const { binding } = input.execution;
   return input.db.transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
-    const [issue] = await tx.select().from(issues).where(and(
-      eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
-    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.runId, binding.runId), eq(nativeRunFinalizations.companyId, binding.companyId),
-      eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
-      eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId))).for("update");
-    const [run] = await tx.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
-      eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId))).for("update");
-    if (!issue || !coordinator || !run || coordinator.attempt < 1 || coordinator.attempt >= 3
-      || !coordinator.leaseExpiresAt || coordinator.leaseExpiresAt.getTime() <= Date.now()
-      || run.runtimeMode !== "native" || run.status !== "running" || run.finishedAt !== null
-      || !run.runnerInstanceId || !run.nativeSessionId || run.nativeSessionId !== input.execution.session.normalizedSessionId
-      || isNativeRunnerOwnershipHeld(run) || run.resultJson?.nativeCancellation != null
-      || run.resultJson?.startupCancellation != null
-      || !isUnusedNativeSessionBootstrap(run, (await nativeSessionProviderEvidence(tx, [run.id])).has(run.id))) return false;
-    if (!await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator })) return false;
-    if (!nativeBootstrapExecutionMatches(run.runnerProfileJson?.nativeExecutionInput, input)) return false;
-    const identity = { runnerInstanceId: run.runnerInstanceId, environmentLeaseId: binding.executionWorkspaceId,
-      runId: binding.runId, normalizedSessionId: run.nativeSessionId, turnId: `turn-${binding.runId}`, itemId: `item-${binding.runId}` };
+    const verified = await loadVerifiedBootstrapRetryRow(tx as unknown as Db, {
+      ...input,
+      lockRows: true,
+    });
+    if (!verified) return false;
+    const { run } = verified;
+    const identity = { runnerInstanceId: run.runnerInstanceId!, environmentLeaseId: binding.executionWorkspaceId,
+      runId: binding.runId, normalizedSessionId: run.nativeSessionId!, turnId: `turn-${binding.runId}`, itemId: `item-${binding.runId}` };
     const canonical = await loadNativeUnclaimedBootstrapCheckpoint(tx, binding, identity);
     if (!canonical) return false;
     return inspectUnclaimedBootstrapState(input.localStateContents, identity,
       { version: canonical.runnerVersion, digest: canonical.runnerDigest })?.fingerprint === canonical.fingerprint;
   });
+}
+
+export async function admitPreProviderRemoteBootstrapRetry(input: NativeBootstrapAdmission & {
+  db: Db;
+  leaseOwner: string;
+  localStateContents: string;
+}): Promise<{ kind: "unauthenticated" | "pre_turn"; runnerInstanceId: string } | null> {
+  if (Buffer.byteLength(input.localStateContents, "utf8") > 8 * 1024 * 1024) return null;
+  let parsedState: unknown;
+  try {
+    parsedState = JSON.parse(input.localStateContents);
+  } catch {
+    return null;
+  }
+  const localState = recordValue(parsedState);
+  const localIdentity = recordValue(localState.identity);
+  const environmentLeaseId = typeof localIdentity.environmentLeaseId === "string"
+    && localIdentity.environmentLeaseId.trim().length > 0
+    ? localIdentity.environmentLeaseId
+    : null;
+  if (!environmentLeaseId) return null;
+  const { binding } = input.execution;
+  return input.db.transaction(async tx => {
+    await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
+    const verified = await loadVerifiedBootstrapRetryRow(tx as unknown as Db, {
+      ...input,
+      requireSameRunClaim: true,
+      lockRows: true,
+    });
+    if (!verified) return null;
+    const { run } = verified;
+    const identity: DurableRecoveryIdentity = {
+      runnerInstanceId: run.runnerInstanceId!,
+      environmentLeaseId,
+      runId: binding.runId,
+      normalizedSessionId: run.nativeSessionId!,
+      turnId: `turn-${binding.runId}`,
+      itemId: `item-${binding.runId}`,
+    };
+    if (!(Object.keys(identity) as Array<keyof DurableRecoveryIdentity>).every(
+      key => localIdentity[key] === identity[key],
+    )) {
+      return null;
+    }
+    if (runnerdStateIsUnconnectedAuthority(localState, identity)
+      && await nativeRunnerNeverAuthenticated(tx, binding, identity)) {
+      return { kind: "unauthenticated", runnerInstanceId: run.runnerInstanceId! };
+    }
+    if (runnerdStateHasNoProviderTurn(localState)) {
+      const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(tx, binding, run.nativeSessionId!);
+      if (evidence && evidence.runnerInstanceId === run.runnerInstanceId) {
+        return { kind: "pre_turn", runnerInstanceId: run.runnerInstanceId! };
+      }
+    }
+    return null;
+  });
+}
+
+export async function hasScheduledRemoteBootstrapRetryProofInDb(input: NativeBootstrapAdmission & {
+  db: Db;
+  leaseOwner: string;
+}): Promise<boolean> {
+  return (await loadVerifiedBootstrapRetryRow(input.db, {
+    ...input,
+    requireSameRunClaim: true,
+    lockRows: false,
+  })) !== null;
 }
 
 /**

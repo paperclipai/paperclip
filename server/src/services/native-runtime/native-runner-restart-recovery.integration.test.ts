@@ -67,10 +67,12 @@ import {
   closeIdleWarmNativeSessionsForRestart,
   detachNativeSessionsForRestart,
   executePaperclipNativeSession,
+  migrateRunnerdStateRootForExecution,
   NativeControllerDetachedForRestartError,
   restoreRemoteBootstrapCheckpointForRecovery,
   runnerdStateProvesIncompleteBootstrap,
   runnerdStateProvesNoRemoteProviderTurn,
+  scopedRunnerdStateRoot,
   verifyRemoteRunnerOrSettledExit,
 } from "./native-session-executor.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -5180,6 +5182,254 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       ),
     ).toBe(true);
   }, 30_000);
+
+  describe("scheduled remote bootstrap_retry state migration", () => {
+    async function seedTicketedRemoteBootstrapRetry(label: string, options: {
+      connectedPreTurn?: boolean;
+      hasTurnCommand?: boolean;
+      hasProviderEvent?: boolean;
+      hasSessionCheckpoint?: boolean;
+      recoveryMode?: "bootstrap_retry" | "exact_checkpoint_resume";
+    } = {}) {
+      const fixture = await seedRun(`REMOTE-BOOTSTRAP-RETRY-MIGRATE-${label}`);
+      const execution = buildNativeExecutionInput({
+        companyId,
+        agentId,
+        runId: fixture.runId,
+        issue: { id: fixture.issueId, identifier: null, title: "Restart bootstrap", description: null, workMode: "standard" },
+        taskPrompt: "Restart bootstrap",
+        provider: "opencode",
+        model: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        workspace: { id: fixture.runId, cwd: runtimeRoot, repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId: fixture.native.normalizedSessionId,
+        runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: {
+          id: randomUUID(),
+          sha256: `sha256:${"a".repeat(64)}`,
+          schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Restart bootstrap", criteria: [{ id: "result", requirement: "Complete work" }] },
+        },
+      });
+      const scoped = scopedRunnerdStateRoot(execution);
+      await rm(scoped, { recursive: true, force: true });
+      const identity = {
+        runnerInstanceId: fixture.native.runnerInstanceId,
+        environmentLeaseId: fixture.runId,
+        runId: fixture.runId,
+        normalizedSessionId: fixture.native.normalizedSessionId,
+        turnId: `turn-${fixture.runId}`,
+        itemId: `item-${fixture.runId}`,
+      };
+      const bootId = randomUUID();
+      const attempt2LeaseOwner = `${bootId}:2:${randomUUID()}`;
+      await fixture.db.update(nativeRunFinalizations).set({
+        attempt: 2,
+        controllerGeneration: 1,
+        controllerBootId: bootId,
+        controllerHostHash: await knownFixtureControllerHostHash(),
+        controllerPid: 2_000_000_001,
+        controllerProcessStartedAt: new Date(Date.now() - 60_000),
+        leaseOwner: attempt2LeaseOwner,
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(heartbeatRuns).set({
+        runnerProfileJson: {
+          nativeExecutionInput: execution,
+          nativeWorkspaceSync: remotePreparedWorkspace(),
+          ...(options.hasSessionCheckpoint ? {
+            sessionCheckpoint: {
+              identity: { companyId, agentId, issueId: fixture.issueId, runId: fixture.runId, sessionId: fixture.native.normalizedSessionId },
+              providerSessionId: "provider-sess-1",
+            },
+          } : {}),
+        },
+        runnerInstanceId: fixture.native.runnerInstanceId,
+        processPid: null,
+        processStartedAt: null,
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      const core = new DurablePrpControlPlane({
+        stateDirectory: resolve(scoped, "control-plane"),
+        identity,
+        expectedRunnerVersion: "0.3.0",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      try {
+        const template = { provider: { provider: "opencode", command: "fixture" }, authorizedTools: {} };
+        core.persistRunAttachTemplate(template);
+        core.queueCommand("run.prepare", template);
+        core.queueCommand("session.open", { reuse: "same_session" });
+        core.issueBootstrapTicket();
+        if (options.connectedPreTurn) {
+          core.store.state.connectionCount = 1;
+          core.store.state.committedEvents.push({
+            sourceSeq: 1,
+            sourceEventId: `evt-${randomUUID()}`,
+            eventType: "runner.connected",
+            priority: 1,
+            envelope: { eventType: "runner.connected", runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId },
+            deliveryCount: 1,
+            logicalEffectCount: 1,
+          });
+          core.store.state.ackedSourceSeq = 1;
+        }
+        if (options.hasTurnCommand) {
+          core.queueCommand("turn.start", { prompt: "Prior turn work must remain protected." });
+        }
+        core.setCheckpointPersistence(nativeRunnerCheckpointWriter(fixture.db, {
+          companyId,
+          issueId: fixture.issueId,
+          runId: fixture.runId,
+          authorityRunId: fixture.runId,
+          bootId,
+          leaseOwner: attempt2LeaseOwner,
+          generation: 1,
+        }));
+        await core.flushCheckpoint();
+      } finally {
+        await core.stop();
+      }
+      if (options.hasProviderEvent) {
+        await fixture.db.insert(heartbeatRunEvents).values({
+          companyId,
+          runId: fixture.runId,
+          agentId,
+          seq: 902,
+          stream: "system",
+          level: "info",
+          eventType: "session.started",
+          sourceEventId: `provider-${randomUUID()}`,
+        });
+      }
+      const recoveryMode = options.recoveryMode ?? "bootstrap_retry";
+      await fixture.db.update(nativeRunFinalizations).set({
+        attempt: 2,
+        phase: "retryable_failure",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: new Date(Date.now() - 1_000),
+        failureCode: "native_runner_process_exited",
+        failureDetail: {
+          message: "runner_ingress_unavailable: runnerd process failed: runner_harness_state_mismatch: resumed_not_suspended",
+          recoverable: true,
+          recoveryMode,
+          runnerExitConfirmed: true,
+          providerSessionEstablished: recoveryMode !== "bootstrap_retry",
+          providerEventsExist: Boolean(options.hasProviderEvent),
+          checkpointExists: Boolean(options.hasSessionCheckpoint),
+          originalFailureCode: "native_runner_process_exited",
+        },
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(heartbeatRuns).set({
+        status: "failed",
+        finishedAt: new Date(),
+        errorCode: "native_runner_process_exited",
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+
+      const claims = await claimNativeSessionResumptions({
+        db: fixture.db,
+        runnerInstanceId: randomUUID(),
+        runIds: [fixture.runId],
+      });
+      return { fixture, execution, scoped, claim: claims[0] ?? null };
+    }
+
+    it.each([
+      { label: "ticketed unauthenticated", connectedPreTurn: false },
+      { label: "connected pre-turn", connectedPreTurn: true },
+    ])("migrates and archives pre-provider remote bootstrap_retry state (%s)", async ({ connectedPreTurn }) => {
+      const { fixture, execution, scoped, claim } = await seedTicketedRemoteBootstrapRetry(
+        connectedPreTurn ? "CONNECTED" : "TICKETED",
+        { connectedPreTurn },
+      );
+      expect(claim).not.toBeNull();
+      try {
+        await expect(migrateRunnerdStateRootForExecution({
+          db: fixture.db,
+          execution,
+          allowVerifiedBackup: true,
+          allowLocalRecovery: false,
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/workspace",
+            environmentId: randomUUID(),
+            leaseId: fixture.runId,
+            providerKey: "daytona",
+            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sbx-retry" },
+            runner: {
+              execute: vi.fn(async (request: { args: string[] }) => {
+                const script = request.args[1] ?? "";
+                const tag = request.args[2] ?? "";
+                if (tag === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
+                  return {
+                    exitCode: 0,
+                    timedOut: false,
+                    stderr: "",
+                    stdout: `nonce\n1806\n2026-11-13T08:30:36.187Z\n${fixture.native.runnerInstanceId}\nlinux:abcd-1234:100\n`,
+                  };
+                }
+                return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+              }),
+              syncIn: vi.fn(async () => undefined),
+            },
+          } as never,
+          bootstrapRetryLeaseOwner: claim!.leaseOwner,
+        })).resolves.toBeDefined();
+        expect(existsSync(resolve(scoped, "control-plane"))).toBe(false);
+      } finally {
+        await rm(scoped, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      { label: "turn.start command exists", options: { hasTurnCommand: true } },
+      { label: "provider event arrives after claim", options: {}, postClaimProviderEvent: true },
+      { label: "sessionCheckpoint exists in DB", options: { hasSessionCheckpoint: true } },
+      { label: "recoveryMode is exact_checkpoint_resume", options: { recoveryMode: "exact_checkpoint_resume" as const, hasSessionCheckpoint: true } },
+    ])("fails closed with authority_indeterminate when $label", async ({ label, options, postClaimProviderEvent }) => {
+      const { fixture, execution, scoped, claim } = await seedTicketedRemoteBootstrapRetry(
+        label.replace(/\W+/g, "-"),
+        options,
+      );
+      expect(claim).not.toBeNull();
+      if (postClaimProviderEvent) {
+        await fixture.db.insert(heartbeatRunEvents).values({
+          companyId,
+          runId: fixture.runId,
+          agentId,
+          seq: 903,
+          stream: "system",
+          level: "info",
+          eventType: "session.started",
+          sourceEventId: `provider-${randomUUID()}`,
+        });
+      }
+      try {
+        await expect(migrateRunnerdStateRootForExecution({
+          db: fixture.db,
+          execution,
+          allowVerifiedBackup: true,
+          allowLocalRecovery: false,
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/workspace",
+            environmentId: randomUUID(),
+            leaseId: fixture.runId,
+            providerKey: "daytona",
+            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sbx-retry" },
+            runner: {
+              execute: vi.fn(async () => ({ exitCode: 45, timedOut: false, stderr: "", stdout: "" })),
+              syncIn: vi.fn(async () => undefined),
+            },
+          } as never,
+          bootstrapRetryLeaseOwner: claim!.leaseOwner,
+        })).rejects.toThrow("runner_state_identity_mismatch: authority_indeterminate");
+      } finally {
+        await rm(scoped, { recursive: true, force: true });
+      }
+    });
+  });
 });
 
 enableRunFailureReporting();

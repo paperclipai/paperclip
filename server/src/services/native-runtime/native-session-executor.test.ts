@@ -68,6 +68,7 @@ import { basename, dirname, join, posix, relative } from "node:path";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import {
   activityLog,
+  agents,
   budgetReservations,
   heartbeatRuns,
   environmentLeases,
@@ -593,9 +594,11 @@ import {
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
   NATIVE_HARNESS_STATE_MISMATCH,
+  captureClaimTimeRemoteBootstrapProof,
   restoreRemoteSuspendedRunnerCheckpoint,
   retireAndRelaunchSettledWarmPluginTask,
 } from "./native-session-executor.js";
+import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 
 beforeEach(() => {
@@ -25743,6 +25746,323 @@ describe("runnerd provider runtime wiring", () => {
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
   });
 
+  describe("scheduled remote bootstrap_retry resumed_not_suspended handling", () => {
+    async function runScheduledBootstrapRetryRestore(options: {
+      sandboxRunnerRunId?: string;
+      sandboxProcessedCommands?: Record<string, unknown>;
+      sandboxOutbox?: Array<Record<string, unknown>>;
+      sandboxPendingTerminalDelivery?: Record<string, unknown> | null;
+      sandboxCompactedCommandCount?: number;
+      sandboxRunnerAliveAndUnstoppable?: boolean;
+      dbHasProviderEvent?: boolean;
+      dbHasSessionCheckpoint?: boolean;
+      sandboxProviderState?: Record<string, unknown>;
+    } = {}) {
+      const targetExecution = parseNativeExecutionInput({
+        ...scopedNativeExecution(`scheduled-bootstrap-retry-${randomUUID()}`),
+        schema: "paperclip.native-execution-input.v5",
+        executionMode: "default",
+        planningContext: null,
+        runtimeContext: nativeRuntimeContextFixture(),
+        provider: { ...execution.provider, approvalPolicy: "never" },
+        session: { ...execution.session, normalizedSessionId: `session-${randomUUID()}`, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      } as unknown as NativeExecutionInput);
+      const leaseOwner = `boot-3:1:${randomUUID()}`;
+      const sandboxRunId = options.sandboxRunnerRunId ?? targetExecution.binding.runId;
+      const sandboxRunnerState = {
+        schema: "paperclip.runner.durable.state.v1",
+        runnerInstanceId: "attempt-1-runner",
+        environmentLeaseId: "lease-attempt-1",
+        runId: sandboxRunId,
+        normalizedSessionId: targetExecution.session.normalizedSessionId!,
+        turnId: `turn-${sandboxRunId}`,
+        itemId: `item-${sandboxRunId}`,
+        lifecycle: "ready",
+        nextSourceSeq: 1,
+        ackedSourceSeq: 0,
+        lastControllerCommandSeq: 1,
+        reconnectCount: 0,
+        maxOutboxBytes: 65536,
+        peakOutboxBytes: 0,
+        outbox: options.sandboxOutbox ?? [],
+        processedCommands: options.sandboxProcessedCommands ?? {
+          "cmd-prepare": { commandId: "cmd-prepare", commandType: "run.prepare", status: "completed", logicalEffectCount: 1, result: {} },
+        },
+        compactedCommandFilter: "",
+        compactedCommandCount: options.sandboxCompactedCommandCount ?? 0,
+        diagnostics: [],
+        backpressure: false,
+        recoverableFailure: null,
+        unrecoverableOutcome: null,
+        harnessGeneration: 1,
+        stopAfterFlush: false,
+        pendingTerminalDelivery: options.sandboxPendingTerminalDelivery ?? null,
+        pendingProviderCleanup: null,
+        warmTransition: null,
+      };
+      const db = {
+        transaction: async <T>(fn: (tx: Db) => Promise<T>) => fn(db as unknown as Db),
+        execute: async () => [],
+        select: (fields?: Record<string, unknown>) => ({
+          from: (table: unknown) => {
+            const isCompetingRunLookup = table === heartbeatRuns && fields !== undefined && Object.keys(fields).length === 1 && "id" in fields;
+            const rows = table === nativeRunFinalizations
+              ? [{
+                  runId: targetExecution.binding.runId,
+                  companyId: targetExecution.binding.companyId,
+                  issueId: targetExecution.binding.issueId,
+                  phase: "observed",
+                  attempt: 2,
+                  leaseOwner,
+                  leaseExpiresAt: new Date(Date.now() + 60_000),
+                  resultId: null,
+                  recoveryHistory: [
+                    sameRunResumeClaimEntry({
+                      at: new Date(),
+                      controllerBootId: "boot-3",
+                      providerAttempt: 2,
+                      failureDetail: {
+                        recoveryMode: "bootstrap_retry",
+                        recoverable: true,
+                        providerSessionEstablished: false,
+                        checkpointExists: false,
+                      },
+                    }),
+                  ],
+                }]
+              : table === heartbeatRuns && !isCompetingRunLookup
+                ? [{
+                    id: targetExecution.binding.runId,
+                    agentId: targetExecution.binding.agentId,
+                    companyId: targetExecution.binding.companyId,
+                    nativeIssueId: targetExecution.binding.issueId,
+                    nativeSessionId: targetExecution.session.normalizedSessionId!,
+                    runnerInstanceId: "attempt-2-runner",
+                    completionContractId: targetExecution.completionContract.id,
+                    completionContractSha256: targetExecution.completionContract.sha256,
+                    resultJson: {},
+                    runnerProfileJson: {
+                      nativeExecutionInput: targetExecution,
+                      ...(options.dbHasSessionCheckpoint ? { sessionCheckpoint: { providerSessionId: "sess-1" } } : {}),
+                    },
+                    runtimeMode: "native",
+                    status: "running",
+                    finishedAt: null,
+                    processPid: null,
+                    processGroupId: null,
+                    processStartedAt: null,
+                  }]
+                : table === issues
+                  ? [{
+                      id: targetExecution.binding.issueId,
+                      companyId: targetExecution.binding.companyId,
+                      assigneeAgentId: targetExecution.binding.agentId,
+                      status: "in_progress",
+                      executionRunId: targetExecution.binding.runId,
+                      checkoutRunId: null,
+                    }]
+                  : table === agents
+                    ? [{
+                        id: targetExecution.binding.agentId,
+                        companyId: targetExecution.binding.companyId,
+                        status: "active",
+                      }]
+                    : table === heartbeatRunEvents && options.dbHasProviderEvent
+                      ? [{ id: randomUUID(), runId: targetExecution.binding.runId, seq: 1, eventType: "session.started", sourceEventId: "evt-1" }]
+                      : [];
+            const query = {
+              then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+              innerJoin: () => query,
+              leftJoin: () => query,
+              unionAll: () => query,
+              where: () => query,
+              groupBy: () => query,
+              orderBy: () => query,
+              for: () => query,
+              limit: () => query,
+            };
+            return query;
+          },
+        }),
+      } as unknown as Db;
+
+      let sessionRootPresent = true;
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        const tag = request.args[2] ?? "";
+        if (request.args[0] === "--build-metadata") {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: JSON.stringify({
+              schema: "paperclip-runner/runnerd-build-metadata/v1",
+              binaryName: "paperclip-runnerd",
+              packageName: "@paperclipai/paperclip-runner",
+              binaryContractVersion: 2,
+              durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+              prpTransportModes: ["listen_ws"],
+            }),
+          };
+        }
+        if (request.args[0] === "--version") {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "codex-cli 0.177.4" };
+        }
+        if (tag === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "nonce\n1806\n2026-11-13T08:30:36.187Z\nattempt-1-runner\nlinux:abcd-1234:100\n" };
+        }
+        if (tag === "paperclip-runner-recovery-check") {
+          return options.sandboxRunnerAliveAndUnstoppable
+            ? { exitCode: 0, timedOut: false, stderr: "", stdout: "" }
+            : { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (tag === "paperclip-runner-recovery-signal") {
+          return options.sandboxRunnerAliveAndUnstoppable
+            ? { exitCode: 1, timedOut: false, stderr: "signal failed", stdout: "" }
+            : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (script.includes("provider-state") && script.includes("runner-state")) {
+          if (!options.sandboxProviderState) {
+            return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+          }
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(sandboxRunnerState)).toString("base64") };
+        }
+        if (script.includes("provider-state")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: Buffer.from(JSON.stringify(options.sandboxProviderState ?? {})).toString("base64"),
+          };
+        }
+        if (script.includes("base64")) {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(sandboxRunnerState)).toString("base64") };
+        }
+        if (tag === "paperclip-runner-bootstrap-restart") {
+          sessionRootPresent = false;
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (tag === "paperclip-runner-claim-unstarted-session") {
+          return sessionRootPresent
+            ? { exitCode: 1, timedOut: false, stderr: "mkdir: cannot create directory: File exists", stdout: "" }
+            : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        }
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      });
+
+      const artifactDir = await mkdtemp(join(tmpdir(), "paperclip-bootstrap-retry-art-"));
+      const artifactBin = join(artifactDir, "paperclip-runnerd");
+      await writeFile(artifactBin, "#!/bin/sh\nexit 0\n");
+
+      const target = {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        environmentId: "environment",
+        leaseId: "lease-attempt-3",
+        providerKey: "daytona",
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
+        runner: { execute, syncIn: vi.fn(async () => undefined) },
+      } as never;
+
+      try {
+        await captureClaimTimeRemoteBootstrapProof({
+          db,
+          execution: targetExecution,
+          runnerExecutionTarget: target,
+          bootstrapRetryLeaseOwner: leaseOwner,
+        });
+
+        state.createBackend.mockClear();
+        state.createTransport.mockClear();
+        await createRunnerdBackend({
+          db,
+          execution: targetExecution,
+          runnerInstanceId: "attempt-3-runner",
+          leaseOwner,
+          runnerRemoteBinaryPath: artifactBin,
+          runnerRemoteCodexPath: artifactBin,
+          runnerIngressAuthorized: true,
+          runnerExecutionTarget: target,
+        } as never);
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportOptions = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+        const stateRoot = transportOptions.stateDirectory!;
+        await mkdir(join(stateRoot, "control-plane"), { recursive: true });
+        await writeFile(join(stateRoot, "control-plane", "control-plane-state.json"), JSON.stringify({
+          schema: "paperclip.runner.durable.control-plane-state.v2",
+          identity: {
+            runnerInstanceId: "attempt-3-runner",
+            environmentLeaseId: targetExecution.binding.executionWorkspaceId,
+            runId: targetExecution.binding.runId,
+            normalizedSessionId: targetExecution.session.normalizedSessionId!,
+            turnId: `turn-${targetExecution.binding.runId}`,
+            itemId: `item-${targetExecution.binding.runId}`,
+          },
+          connectionCount: 0,
+          committedEvents: [],
+          commands: [
+            { type: "run.prepare", status: "pending" },
+            { type: "session.open", status: "pending" },
+          ],
+        }));
+        try {
+          await transportOptions.prepareExternalRunnerState();
+        } finally {
+          await rm(stateRoot, { recursive: true, force: true });
+        }
+        return { execute };
+      } finally {
+        await rm(artifactDir, { recursive: true, force: true });
+      }
+    }
+
+    it("moves aside stale pre-turn same-run sandbox state during scheduled bootstrap_retry", async () => {
+      const { execute } = await runScheduledBootstrapRetryRestore();
+      expect(execute.mock.calls.some(([req]) => req.args[2] === "paperclip-runner-bootstrap-restart")).toBe(true);
+    });
+
+    it("moves aside stale same-run sandbox state with unopened provider-state across rotated runnerInstanceId", async () => {
+      const { execute } = await runScheduledBootstrapRetryRestore({
+        sandboxProviderState: {
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "prepared",
+          threadId: null,
+          providerSessionId: null,
+          activeProviderTurnId: null,
+          ambiguousTurnStartPending: false,
+        },
+      });
+      expect(execute.mock.calls.some(([req]) => req.args[2] === "paperclip-runner-bootstrap-restart")).toBe(true);
+    });
+
+    it("fails closed with runner_identity when rotated sandbox provider-state has an opened thread", async () => {
+      await expect(runScheduledBootstrapRetryRestore({
+        sandboxProviderState: {
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "session_open",
+          threadId: "opened-thread-1",
+          providerSessionId: "sess-1",
+          activeProviderTurnId: null,
+        },
+      })).rejects.toThrow("runner_harness_state_mismatch: runner_identity");
+    });
+
+    it.each([
+      { label: "foreign runId", options: { sandboxRunnerRunId: "foreign-run-id" } },
+      { label: "turn.start in processedCommands", options: { sandboxProcessedCommands: { c1: { commandId: "c1", commandType: "turn.start", status: "completed" } } } },
+      { label: "turn.started in outbox", options: { sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }] } },
+      { label: "pendingTerminalDelivery set", options: { sandboxPendingTerminalDelivery: { eventId: "evt" } } },
+      { label: "compactedCommandCount non-zero", options: { sandboxCompactedCommandCount: 1 } },
+      { label: "live stale runner cannot be stopped", options: { sandboxRunnerAliveAndUnstoppable: true } },
+      { label: "DB has provider event", options: { dbHasProviderEvent: true } },
+      { label: "DB has sessionCheckpoint", options: { dbHasSessionCheckpoint: true } },
+    ])("fails closed when $label", async ({ options }) => {
+      await expect(runScheduledBootstrapRetryRestore(options)).rejects.toThrow("runner_harness_state_mismatch: resumed_");
+    });
+  });
+
   it.each(["claude", "codex"].flatMap(provider => (["per_turn", "warm"] as const).flatMap(policy => ["canonical", "suspend-ack-lost", "suspend-ack-unproven", "suspend-ack-journal-changed", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "quarantined", "empty-runner", "empty-runner-quarantined", "nonempty-runner", "wrong-identity", "active", "foreign-scope", "no-stop-proof", "not-suspended", "pending-outbox", "pending-command", "missing-terminal", "ambiguous", "contradictory"].filter(mode => policy === "per_turn" || !mode.startsWith("resumed")).map(mode => [provider, policy, mode] as const))))(
     "recovers a blocked %s %s plugin checkpoint on a replacement lease: %s", async (provider, policy, mode) => {
       const { permissionPolicy: _permissionPolicy, ...claudeProfile } = QUALIFIED_ACPX_PROFILES.claude;
@@ -27630,8 +27950,11 @@ describe("runnerd provider runtime wiring", () => {
             const rows = [currentLease, rootLease];
             const query = {
               then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+              innerJoin: () => query,
               leftJoin: () => query,
+              unionAll: () => query,
               where: () => query,
+              groupBy: () => query,
               orderBy: () => query,
               for: () => query,
               limit: () => query,
