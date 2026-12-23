@@ -21,11 +21,13 @@ const DEFAULT_GATEWAY_TIMEOUT_MS = 2_000;
 
 const gatewayLimitsCache = new Map<
   string,
-  { expiresAt: number; limitsById: Map<string, OpenCodeModelLimits> }
+  { expiresAt: number; ok: boolean; limitsById: Map<string, OpenCodeModelLimits> }
 >();
+const gatewayInFlight = new Map<string, Promise<Map<string, OpenCodeModelLimits>>>();
 
 export function resetGatewayModelLimitsCacheForTest(): void {
   gatewayLimitsCache.clear();
+  gatewayInFlight.clear();
 }
 
 function validContextWindow(value: unknown): number | undefined {
@@ -86,7 +88,16 @@ function gatewayCacheKey(baseUrl: string, auth: AiProviderRouting["auth"], crede
   return `${baseUrl}\0${auth}\0${digest}`;
 }
 
-function storeGatewayCache(cacheKey: string, limitsById: Map<string, OpenCodeModelLimits>, ttlMs: number): void {
+function storeGatewayCache(
+  cacheKey: string,
+  limitsById: Map<string, OpenCodeModelLimits>,
+  ttlMs: number,
+  ok: boolean,
+): void {
+  const existing = gatewayLimitsCache.get(cacheKey);
+  if (!ok && existing && existing.ok && existing.expiresAt > Date.now()) {
+    return;
+  }
   if (gatewayLimitsCache.has(cacheKey)) {
     gatewayLimitsCache.delete(cacheKey);
   } else if (gatewayLimitsCache.size >= GATEWAY_CACHE_MAX_ENTRIES) {
@@ -95,6 +106,7 @@ function storeGatewayCache(cacheKey: string, limitsById: Map<string, OpenCodeMod
   }
   gatewayLimitsCache.set(cacheKey, {
     expiresAt: Date.now() + ttlMs,
+    ok,
     limitsById,
   });
 }
@@ -113,43 +125,55 @@ async function fetchGatewayModelLimits(input: {
   if (cached && cached.expiresAt > now) {
     return cached.limitsById;
   }
-  const limitsById = new Map<string, OpenCodeModelLimits>();
-  const headers: Record<string, string> = {};
-  if (input.auth === "bearer" && input.credential) {
-    headers.Authorization = `Bearer ${input.credential}`;
-  } else if (input.auth === "api_key" && input.credential) {
-    headers["x-api-key"] = input.credential;
+  const existingFlight = gatewayInFlight.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
   }
-  const fetchFn = input.fetchImpl ?? fetch;
-  try {
-    const response = await fetchFn(`${normalizedBase}/models`, {
-      redirect: "error",
-      headers,
-      signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      storeGatewayCache(cacheKey, limitsById, GATEWAY_FAILURE_BACKOFF_MS);
+  const request = (async () => {
+    const limitsById = new Map<string, OpenCodeModelLimits>();
+    const headers: Record<string, string> = {};
+    if (input.auth === "bearer" && input.credential) {
+      headers.Authorization = `Bearer ${input.credential}`;
+    } else if (input.auth === "api_key" && input.credential) {
+      headers["x-api-key"] = input.credential;
+    }
+    const fetchFn = input.fetchImpl ?? fetch;
+    try {
+      const response = await fetchFn(`${normalizedBase}/models`, {
+        redirect: "error",
+        headers,
+        signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        storeGatewayCache(cacheKey, limitsById, GATEWAY_FAILURE_BACKOFF_MS, false);
+        return limitsById;
+      }
+      const body = await response.json() as unknown;
+      const entries = Array.isArray(body)
+        ? body
+        : Array.isArray(record(body).data)
+          ? (record(body).data as unknown[])
+          : [];
+      for (const raw of entries) {
+        const entry = record(raw);
+        if (typeof entry.id !== "string" || !entry.id.trim()) continue;
+        const limits = extractEntryLimits(entry);
+        if (limits) limitsById.set(entry.id.trim(), limits);
+      }
+      storeGatewayCache(cacheKey, limitsById, GATEWAY_CACHE_TTL_MS, true);
+    } catch {
+      storeGatewayCache(cacheKey, limitsById, GATEWAY_FAILURE_BACKOFF_MS, false);
       return limitsById;
     }
-    const body = await response.json() as unknown;
-    const entries = Array.isArray(body)
-      ? body
-      : Array.isArray(record(body).data)
-        ? (record(body).data as unknown[])
-        : [];
-    for (const raw of entries) {
-      const entry = record(raw);
-      if (typeof entry.id !== "string" || !entry.id.trim()) continue;
-      const limits = extractEntryLimits(entry);
-      if (limits) limitsById.set(entry.id.trim(), limits);
-    }
-    storeGatewayCache(cacheKey, limitsById, GATEWAY_CACHE_TTL_MS);
-  } catch {
-    storeGatewayCache(cacheKey, limitsById, GATEWAY_FAILURE_BACKOFF_MS);
     return limitsById;
-  }
-  return limitsById;
+  })().finally(() => {
+    if (gatewayInFlight.get(cacheKey) === request) {
+      gatewayInFlight.delete(cacheKey);
+    }
+  });
+  gatewayInFlight.set(cacheKey, request);
+  return request;
 }
 
 export async function resolveOpenCodeModelLimits(input: {

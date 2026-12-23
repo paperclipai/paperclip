@@ -184,3 +184,44 @@ it("ends cold Boundless and OpenRouter catalog waits cleanly at their launch dea
   });
   expect(openrouter).toBeUndefined();
 });
+
+it("coalesces concurrent gateway /models probes for the same cache key", async () => {
+  let resolveResponse!: (value: unknown) => void;
+  const fetchMock = vi.fn().mockImplementation(
+    () => new Promise((resolve) => { resolveResponse = resolve; }),
+  );
+  const route = {
+    kind: "gateway" as const,
+    protocol: "chat" as const,
+    baseUrl: "https://coalesce.example/v1",
+    auth: "bearer" as const,
+    models: [],
+  };
+  const firstPromise = resolveOpenCodeModelLimits({
+    route,
+    baseUrl: "https://coalesce.example/v1",
+    credential: "shared-key",
+    model: "paperclip/custom/model-a",
+    fetchImpl: fetchMock as unknown as typeof fetch,
+  });
+  const secondPromise = resolveOpenCodeModelLimits({
+    route,
+    baseUrl: "https://coalesce.example/v1",
+    credential: "shared-key",
+    model: "paperclip/custom/model-b",
+    fetchImpl: fetchMock as unknown as typeof fetch,
+  });
+  resolveResponse({
+    ok: true,
+    json: async () => ({
+      data: [
+        { id: "custom/model-a", context_length: 262144 },
+        { id: "custom/model-b", context_length: 65536 },
+      ],
+    }),
+  });
+  const [first, second] = await Promise.all([firstPromise, secondPromise]);
+  expect(first).toEqual({ contextWindow: 262144 });
+  expect(second).toEqual({ contextWindow: 65536 });
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
