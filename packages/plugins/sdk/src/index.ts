@@ -568,3 +568,4 @@ export { environmentTaskAssetsSchema } from "./environment-tasks.js";
 export type { PluginEnvironmentTaskAssets, PluginEnvironmentRunnerLaunchRequirements, PluginEnvironmentPreparedLaunch } from "./environment-tasks.js";
 
 export * from "./workspace-provider.js";
+export { describeThrownValue } from "./describe-thrown-value.js";
