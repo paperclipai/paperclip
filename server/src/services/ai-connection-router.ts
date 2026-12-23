@@ -12,6 +12,10 @@ import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict, unprocessable } from "../errors.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { resolvePaperclipRunnerProviderProfile, resolvePaperclipRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
+import {
+  findPoolSingleAgentStarterPluginKey,
+  SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
+} from "./ai-provider-exhaustion-signal.js";
 
 const usageCache = new Map<string, { expires: number; value: AiConnectionUsage }>();
 const usageInFlight = new Map<string, Promise<AiConnectionUsage | undefined>>();
@@ -147,6 +151,18 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
     for (const member of config.members) {
       if (!visible.some((v) => v.id === member.binding.connectionId && v.grantId === member.binding.grantId)) throw forbidden("Choose an account you may use in this company");
       poolMemberRuntimeConfig(member, "paperclip_runner");
+    }
+    if (
+      await findPoolSingleAgentStarterPluginKey(
+        db,
+        input.companyId,
+        config.members.map((member) => member.binding.connectionId),
+      )
+    ) {
+      throw unprocessable(
+        "Starter inference connections cannot be added to a connection pool.",
+        { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+      );
     }
     const id = input.id ?? randomUUID();
     await managementContext?.reauthorize();

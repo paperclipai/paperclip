@@ -20,6 +20,7 @@ import {
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import {
   buildManagedAiHarnessAdapterConfig,
@@ -3509,10 +3510,7 @@ function OnboardingWizardInner({
                               queryClient.fetchQuery(aiConnectionsQueryOptions(targetCompanyId)),
                               resolvedHasExistingAgents
                                 ? Promise.resolve([])
-                                : queryClient.fetchQuery({
-                                    queryKey: queryKeys.agents.list(targetCompanyId),
-                                    queryFn: () => agentsApi.list(targetCompanyId),
-                                  }),
+                                : queryClient.fetchQuery(companyAgentsQuery(targetCompanyId)),
                             ]);
                             resolvedHasExistingAgents =
                               resolvedHasExistingAgents ||

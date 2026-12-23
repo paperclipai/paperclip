@@ -98,8 +98,10 @@ import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRuns, issues as issuesTable, projects as projectsTable } from "@paperclipai/db";
 import { and, desc, eq, sql } from "drizzle-orm";
 import {
+  findPoolSingleAgentStarterPluginKey,
   findSingleAgentStarterPluginKey,
   hasConflictingSingleAgentStarterBinding,
+  SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
 } from "../services/ai-provider-exhaustion-signal.js";
 import { sha256Digest } from "../services/feedback-redaction.js";
 import {
@@ -3564,6 +3566,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (!(await settings.instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) throw unprocessable("Ask your instance operator to enable AI connection routing.");
       const pool = (await aiConnectionRouterService(db).selectable(companyId, responsibleUserForAiRequest(req) ?? "")).find((p) => p.id === binding.connectionId && p.enabled);
       if (!pool) throw unprocessable("Enable the selected connection pool");
+      if (
+        await findPoolSingleAgentStarterPluginKey(
+          db,
+          companyId,
+          pool.members.map((member) => member.binding.connectionId),
+        )
+      ) {
+        throw unprocessable(
+          "Starter inference connections cannot be used in a connection pool.",
+          { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+        );
+      }
       const userId = responsibleUserForAiRequest(req);
       const memberConnectionIds = new Set<string>();
       let compatible = false;
@@ -3576,8 +3590,20 @@ function inlineAgentFileMimeType(filename: string): string | null {
           const selection = await aiConnectionService(db).select({ companyId, agentId, userId, adapterType, binding: member.binding,
             model: runtime.config.model, runnerProvider: runtime.config.provider, acpxAgent: runtime.config.acpxAgent,
             allowUninstalledPersonal: newAgent, allowUninstalledShared });
+          if (await findSingleAgentStarterPluginKey(db, selection.connection)) {
+            throw unprocessable(
+              "Starter inference connections cannot be used in a connection pool.",
+              { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+            );
+          }
           memberConnectionIds.add(selection.connection.id);
         } catch (error) {
+          if (
+            error instanceof HttpError &&
+            asRecord(error.details)?.code === SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE
+          ) {
+            throw error;
+          }
           if (!(error instanceof HttpError && [403, 422].includes(error.status))) throw error;
         }
       }
@@ -3598,10 +3624,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw error;
     });
     if (!selection) return undefined;
-    if (await hasConflictingSingleAgentStarterBinding(db, selection.connection, agentId)) {
+    if (await hasConflictingSingleAgentStarterBinding(db, companyId, selection.connection, agentId)) {
       throw unprocessable(
         "Starter inference is limited to one agent. Connect a model provider to create another agent.",
-        { code: "ai_connection_single_agent_limit" },
+        { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
       );
     }
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {

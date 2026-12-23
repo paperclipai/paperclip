@@ -12,6 +12,7 @@ import {
 
 const mockAdaptersList = vi.fn();
 const mockAiConnectionsList = vi.fn();
+const mockAgentsList = vi.fn();
 
 vi.mock("@/api/adapters", () => ({
   adaptersApi: {
@@ -22,6 +23,12 @@ vi.mock("@/api/adapters", () => ({
 vi.mock("@/api/ai-connections", () => ({
   aiConnectionsApi: {
     list: () => mockAiConnectionsList(),
+  },
+}));
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    list: (...args: unknown[]) => mockAgentsList(...args),
   },
 }));
 
@@ -38,11 +45,18 @@ vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
 let capturedCredentialProps: {
   companyId?: string;
   provider?: string;
+  environmentId?: string;
   loginAgentId?: string;
   agentIds?: string[];
   ownership?: string;
   onOtherModels?: () => void;
   onComplete?: (result: { connectionId: string; grantId: string; method: "subscription" | "api_key" }) => void;
+} = {};
+
+let capturedGatewayProps: {
+  companyId?: string;
+  agentId?: string;
+  environmentId?: string;
 } = {};
 
 let credentialMountCount = 0;
@@ -77,24 +91,28 @@ vi.mock("../onboarding/OnboardingGatewaySetup", () => ({
   OnboardingCloudProviderSetup: (props: {
     companyId: string;
     agentId?: string;
+    environmentId?: string;
     onComplete: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) => void;
-  }) => (
-    <button
-      type="button"
-      data-testid="mock-gateway-setup"
-      onClick={() =>
-        props.onComplete({
-          provider: "openrouter",
-          method: "api_key",
-          mode: "shared",
-          connectionId: "conn-gw-1",
-          grantId: "grant-gw-1",
-        })
-      }
-    >
-      Use Microsoft Foundry, Bedrock, or another model gateway
-    </button>
-  ),
+  }) => {
+    capturedGatewayProps = props;
+    return (
+      <button
+        type="button"
+        data-testid="mock-gateway-setup"
+        onClick={() =>
+          props.onComplete({
+            provider: "openrouter",
+            method: "api_key",
+            mode: "shared",
+            connectionId: "conn-gw-1",
+            grantId: "grant-gw-1",
+          })
+        }
+      >
+        Use Microsoft Foundry, Bedrock, or another model gateway
+      </button>
+    );
+  },
 }));
 
 vi.mock("./AiProviderSetup", () => ({
@@ -109,7 +127,16 @@ describe("AiProviderConnectHostDialog", () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     capturedCredentialProps = {};
+    capturedGatewayProps = {};
     credentialMountCount = 0;
+    mockAgentsList.mockResolvedValue([
+      {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Ada",
+        defaultEnvironmentId: "env-agent-1",
+      },
+    ]);
     mockAdaptersList.mockResolvedValue([
       { type: "claude_local", disabled: false },
       { type: "codex_local", disabled: false },
@@ -186,6 +213,8 @@ describe("AiProviderConnectHostDialog", () => {
     expect(document.body.textContent).toContain("Claude");
     expect(document.body.textContent).toContain("OpenAI");
     expect(document.body.querySelector("[data-testid='mock-gateway-setup']")).not.toBeNull();
+    expect(capturedGatewayProps.agentId).toBe("agent-1");
+    expect(capturedGatewayProps.environmentId).toBe("env-agent-1");
 
     // Pick Claude tile -> transitions to AiConnectionCredentialStep (ProviderAuthStep).
     const claudeTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
@@ -199,6 +228,7 @@ describe("AiProviderConnectHostDialog", () => {
     expect(document.body.querySelector("[data-testid='mock-credential-step']")).not.toBeNull();
     expect(capturedCredentialProps.companyId).toBe("company-1");
     expect(capturedCredentialProps.provider).toBe("anthropic");
+    expect(capturedCredentialProps.environmentId).toBe("env-agent-1");
     expect(capturedCredentialProps.loginAgentId).toBe("agent-1");
     expect(capturedCredentialProps.ownership).toBe("shared");
 

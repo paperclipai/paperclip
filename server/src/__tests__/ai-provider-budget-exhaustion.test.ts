@@ -6,12 +6,15 @@ import {
 } from "@paperclipai/shared";
 import {
   AiProviderBudgetExhaustedError,
+  assertSingleAgentStarterBindingInTransaction,
   findExhaustedBoundAiProviderPluginKey,
+  findPoolSingleAgentStarterPluginKey,
   findSingleAgentStarterPluginKey,
   hasConflictingSingleAgentStarterBinding,
   isAiProviderBudgetExhaustedError,
   isAiProviderBudgetExhaustedMessage,
   shouldCheckAiProviderBudgetExhaustion,
+  SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
 } from "../services/ai-provider-exhaustion-signal.js";
 import {
   aiProviderPluginService,
@@ -396,22 +399,82 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     const dbDetect = { select: vi.fn(() => createQueryChain([starterPluginRow])) } as never;
     expect(await findSingleAgentStarterPluginKey(dbDetect, starterConnection)).toBe("example.starter-ai");
 
-    // Re-saving the same first agent is allowed.
+    // Re-saving the same first agent in the same company is allowed.
     const sameAgentQueue: unknown[][] = [
       [starterPluginRow],
       [{ id: "conn-starter-1" }],
       [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
     ];
     const dbSame = { select: vi.fn(() => createQueryChain(sameAgentQueue.shift() ?? [])) } as never;
-    expect(await hasConflictingSingleAgentStarterBinding(dbSame, starterConnection, "agent-1")).toBe(false);
+    expect(await hasConflictingSingleAgentStarterBinding(dbSame, "company-1", starterConnection, "agent-1")).toBe(false);
 
-    // Binding a second agent conflicts with the existing active starter agent.
+    // Binding a second agent in the same company conflicts with the existing active starter agent.
     const secondAgentQueue: unknown[][] = [
       [starterPluginRow],
       [{ id: "conn-starter-1" }],
       [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
     ];
     const dbSecond = { select: vi.fn(() => createQueryChain(secondAgentQueue.shift() ?? [])) } as never;
-    expect(await hasConflictingSingleAgentStarterBinding(dbSecond, starterConnection, "agent-2")).toBe(true);
+    expect(await hasConflictingSingleAgentStarterBinding(dbSecond, "company-1", starterConnection, "agent-2")).toBe(true);
+
+    // Transactional assertion acquires a company+plugin advisory lock and rejects a second agent.
+    const txQueue: unknown[][] = [
+      [starterConnection],
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const execute = vi.fn().mockResolvedValue(undefined);
+    const tx = {
+      select: vi.fn(() => createQueryChain(txQueue.shift() ?? [])),
+      execute,
+    } as never;
+    await expect(
+      assertSingleAgentStarterBindingInTransaction(tx, {
+        companyId: "company-1",
+        targetAgentId: "agent-2",
+        runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } },
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // Connection pools containing a starter connection are detected and rejected.
+    const poolDetectQueue: unknown[][] = [[starterConnection], [starterPluginRow]];
+    const dbPoolDetect = { select: vi.fn(() => createQueryChain(poolDetectQueue.shift() ?? [])) } as never;
+    expect(await findPoolSingleAgentStarterPluginKey(dbPoolDetect, "company-1", ["conn-starter-1"])).toBe(
+      "example.starter-ai",
+    );
+
+    const poolTxQueue: unknown[][] = [
+      [{ id: "pool-1", config: { aiRouter: { pluginKey: "example.router" } } }],
+      [
+        {
+          config: {
+            members: [
+              { id: "m1", binding: { connectionId: "conn-starter-1", grantId: "grant-1", provider: "openai", method: "api_key", mode: "shared" } },
+            ],
+          },
+        },
+      ],
+      [starterConnection],
+      [starterPluginRow],
+    ];
+    const poolTx = {
+      select: vi.fn(() => createQueryChain(poolTxQueue.shift() ?? [])),
+      execute: vi.fn().mockResolvedValue(undefined),
+    } as never;
+    await expect(
+      assertSingleAgentStarterBindingInTransaction(poolTx, {
+        companyId: "company-1",
+        targetAgentId: "agent-2",
+        runtimeConfig: { aiConnection: { mode: "router", connectionId: "pool-1" } },
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+    });
   });
 });

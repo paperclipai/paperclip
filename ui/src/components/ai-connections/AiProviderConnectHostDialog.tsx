@@ -15,6 +15,7 @@ import {
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
@@ -101,11 +102,18 @@ function Step2ConnectModelContent({
   const cloud = useCloudInstance();
   const harnessPolicy = useCloudHarnessPolicy();
 
+  const targetAgentIds = agentIds ?? [];
+  const primaryAgentId = targetAgentIds[0];
+
   const adaptersQuery = useQuery({
     queryKey: queryKeys.adapters.all,
     queryFn: () => adaptersApi.list(),
   });
   const accountsQuery = useQuery(aiConnectionsQueryOptions(companyId));
+  const agentsQuery = useQuery({
+    ...companyAgentsQuery(companyId),
+    enabled: Boolean(primaryAgentId),
+  });
 
   const recommendedSources = useMemo(() => {
     const listed = adaptersQuery.data;
@@ -136,10 +144,16 @@ function Step2ConnectModelContent({
 
   const canManageConnections = Boolean(accountsQuery.data?.canManageConnections);
   const ownership: "shared" | "personal" = canManageConnections ? "shared" : "personal";
-  const targetAgentIds = agentIds ?? [];
-  const primaryAgentId = targetAgentIds[0];
+  const targetAgent = primaryAgentId
+    ? agentsQuery.data?.find((agent) => agent.id === primaryAgentId)
+    : undefined;
+  const targetEnvironmentId = targetAgent?.defaultEnvironmentId ?? undefined;
+  const resolvedLoginAgentId = targetAgent ? targetAgent.id : undefined;
 
-  if (adaptersQuery.isPending && !adaptersQuery.data) {
+  if (
+    (adaptersQuery.isPending && !adaptersQuery.data) ||
+    (Boolean(primaryAgentId) && agentsQuery.isPending && !agentsQuery.data)
+  ) {
     return (
       <div className="flex items-center justify-center py-8 text-sm text-muted-foreground" role="status">
         <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" />
@@ -153,6 +167,7 @@ function Step2ConnectModelContent({
       <AiProviderSetup
         companyId={companyId}
         initialAgentIds={agentIds}
+        environmentId={targetEnvironmentId}
         providerGrid
         hideCancel
         hideProviderHeading
@@ -177,7 +192,8 @@ function Step2ConnectModelContent({
         ownership={ownership}
         allAgents={canManageConnections}
         agentIds={targetAgentIds}
-        loginAgentId={primaryAgentId}
+        environmentId={targetEnvironmentId}
+        loginAgentId={resolvedLoginAgentId}
         onOtherModels={() => setSelectedAdapter(null)}
         onCancel={() => setSelectedAdapter(null)}
         onComplete={(result) => {
@@ -212,7 +228,8 @@ function Step2ConnectModelContent({
       />
       <OnboardingCloudProviderSetup
         companyId={companyId}
-        agentId={primaryAgentId}
+        agentId={resolvedLoginAgentId}
+        environmentId={targetEnvironmentId}
         onComplete={onComplete}
       />
     </div>

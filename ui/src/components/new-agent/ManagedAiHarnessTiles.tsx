@@ -4,8 +4,8 @@ import { Check } from "lucide-react";
 import type { Agent, AgentAppearance } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
-import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import {
@@ -57,8 +57,7 @@ export function useOnboardingAutoAssignManagedHarness({
     aiConnectionsQueryOptions(companyId, { enabled: open && !otherCompaniesExist }),
   );
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(companyId ?? ""),
-    queryFn: () => agentsApi.list(companyId!),
+    ...companyAgentsQuery(companyId ?? ""),
     enabled: open && Boolean(companyId) && !otherCompaniesExist,
   });
   const isLoading =
@@ -74,10 +73,11 @@ export function useOnboardingAutoAssignManagedHarness({
         connection.status === "connected" &&
         !isManagedPluginConnection(connection, pluginProviders),
     );
-    const companyAgents = agentsQuery.data ?? [];
+    const agentsResolved = !otherCompaniesExist && agentsQuery.isSuccess;
     const hasExistingAgents =
       otherCompaniesExist ||
-      companyAgents.some(
+      !agentsResolved ||
+      agentsQuery.data.some(
         (agent) =>
           agent.id !== excludeAgentId &&
           agent.status !== "terminated" &&
@@ -92,6 +92,7 @@ export function useOnboardingAutoAssignManagedHarness({
     aiConnectionsQuery.data?.connections,
     aiConnectionsQuery.data?.pluginProviders,
     agentsQuery.data,
+    agentsQuery.isSuccess,
     availableBaseHarnesses,
     excludeAgentId,
     isLoading,
