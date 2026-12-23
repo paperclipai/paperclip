@@ -7689,7 +7689,34 @@ async function rollBackUnconnectedContinuationRotation(input: {
       ? retiredPriorArchiveIdentities(root, execution)
       : new Map<string, RunnerdDurableIdentity[]>();
     retiredPriorArchive = retiredPriorIdentities.size > 0;
-    if (retiredPriorArchive) {
+    if (!diskEpoch && !retiredPriorArchive && localTarget) return false;
+    recovered = diskEpoch || retiredPriorArchive
+      ? null
+      : await resolveNativeControllerRecovery(input.db, {
+          ...execution.binding,
+          currentRunId: execution.binding.runId,
+          normalizedSessionId: nativeSessionKey(execution),
+        });
+    if (!diskEpoch && !retiredPriorArchive && recovered?.kind !== "recoverable") return false;
+    let matchingPriorIdentities = retiredPriorArchive ? retiredPriorIdentities : null;
+    if (!diskEpoch && !retiredPriorArchive && replacementBootstrap && recovered?.kind === "recoverable") {
+      const ownCheckpoint = await loadNativeRunnerCheckpoint(input.db, execution.binding);
+      if (ownCheckpoint && ownCheckpoint.predecessor === null) {
+        retiredReplacementWithoutLocalArchive = true;
+        const priorStage = mkdtempSync(resolve(dirname(root), `.prior-identity-${basename(root)}-`));
+        let priorIdentity: Record<string, unknown> | null = null;
+        try {
+          recovered.checkpoint.restoreSessionDirectory(priorStage);
+          priorIdentity = readRunnerdDurableIdentity(priorStage);
+        } finally {
+          rmSync(priorStage, { recursive: true, force: true });
+        }
+        matchingPriorIdentities = typeof priorIdentity?.runId === "string"
+          ? new Map([[priorIdentity.runId, [priorIdentity as RunnerdDurableIdentity]]])
+          : new Map();
+      }
+    }
+    if (retiredPriorArchive || retiredReplacementWithoutLocalArchive) {
       const pluginReceiptPath = resolve(root, "plugin-runner-state.json");
       const pluginReceiptStats = lstatSync(pluginReceiptPath, { throwIfNoEntry: false });
       if (pluginReceiptStats) {
@@ -7698,7 +7725,7 @@ async function rollBackUnconnectedContinuationRotation(input: {
           readBoundedNativeFile(pluginReceiptPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8"),
         ));
         const matchingArchived = typeof pluginState.runId === "string"
-          ? retiredPriorIdentities.get(pluginState.runId) ?? []
+          ? matchingPriorIdentities?.get(pluginState.runId) ?? []
           : [];
         if (pluginState.schema !== RUNNERD_STATE_SCHEMA
           || pluginState.lifecycle !== "suspended"
@@ -7721,21 +7748,6 @@ async function rollBackUnconnectedContinuationRotation(input: {
       ]);
       if (readdirSync(root).some(entry => !allowedReplacementEntries.has(entry))) {
         return false;
-      }
-    }
-    if (!diskEpoch && !retiredPriorArchive && localTarget) return false;
-    recovered = diskEpoch || retiredPriorArchive
-      ? null
-      : await resolveNativeControllerRecovery(input.db, {
-          ...execution.binding,
-          currentRunId: execution.binding.runId,
-          normalizedSessionId: nativeSessionKey(execution),
-        });
-    if (!diskEpoch && !retiredPriorArchive && recovered?.kind !== "recoverable") return false;
-    if (!diskEpoch && !retiredPriorArchive && replacementBootstrap && recovered?.kind === "recoverable") {
-      const ownCheckpoint = await loadNativeRunnerCheckpoint(input.db, execution.binding);
-      if (ownCheckpoint && ownCheckpoint.predecessor === null) {
-        retiredReplacementWithoutLocalArchive = true;
       }
     }
 
@@ -9439,13 +9451,16 @@ function neverOpenedRunnerdOwner(root: string, execution: NativeExecutionInput):
     && (state.commands as unknown[]).map(record).every(command => command.status === "pending" && command.result == null) ? owner : null;
 }
 
-function archiveRunnerdStateKeepingBackup(root: string): void {
+function archiveRunnerdStateKeepingBackup(root: string, extraEntries: readonly string[] = []): void {
   const archivedAt = Date.now();
   const archiveRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
   mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
   if (!isSafeNativeStateDirectory(archiveRoot)) throw new Error("runner_state_directory_unsafe");
   noteNativeRunnerEvidence(archivedAt);
-  const entries = NATIVE_CONTINUITY_STATE_ENTRIES.filter(name => name !== basename(harnessBackupRoot(root)));
+  const entries = [
+    ...NATIVE_CONTINUITY_STATE_ENTRIES.filter(name => name !== basename(harnessBackupRoot(root))),
+    ...extraEntries,
+  ];
   for (const name of [...entries.filter(name => name !== "control-plane"), "control-plane"]) {
     const source = resolve(root, name);
     if (existsSync(source)) renameSync(source, resolve(archiveRoot, name));
@@ -9996,17 +10011,53 @@ async function restoreWarmRunnerdController(input: {
       if (ownCheckpoint.recoveryEvidence.normalizedSessionId !== nativeSessionKey(input.execution)) {
         throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
       }
-      if (ownCheckpoint.predecessor === null) {
+      const scratch = mkdtempSync(join(tmpdir(), "paperclip-own-warm-controller-"));
+      let ownIdentity: Record<string, unknown> | null = null;
+      let ownControlState: Record<string, unknown> | null = null;
+      try {
+        ownCheckpoint.restoreSessionDirectory(scratch);
+        ownIdentity = readRunnerdDurableIdentity(scratch);
+        ownControlState = readSafeRunnerdControlPlaneState(scratch);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+      const bootstrapHistory = ownControlState ? record(ownControlState.bootstrapHistory) : {};
+      const originIdentity = record(bootstrapHistory.originIdentity);
+      const continuityReplaced = ownCheckpoint.predecessor === null
+        && bootstrapHistory.schema === "paperclip.runner.bootstrap-history.v1"
+        && originIdentity.runId === input.execution.binding.runId
+        && bootstrapHistory.adopted === false;
+      const verifiedOwnIdentity = ownIdentity !== null
+        && durableIdentityMatchesExecution(ownIdentity, input.execution)
+        && typeof ownIdentity.runnerInstanceId === "string"
+        ? ownIdentity as RunnerdDurableIdentity
+        : null;
+      const ownBackup = verifiedOwnIdentity
+        ? verifyNativeHarnessBackup({
+            root,
+            execution: input.execution,
+            runnerInstanceId: verifiedOwnIdentity.runnerInstanceId,
+          })
+        : null;
+      const hasOwnHarnessBackup = ownBackup !== null
+        && verifiedOwnIdentity !== null
+        && runnerdAuthorityLifecycle(ownBackup.root, verifiedOwnIdentity) !== "absent";
+      if (continuityReplaced) {
         const pluginReceiptPath = resolve(root, "plugin-runner-state.json");
         const stalePluginReceipt = existsSync(pluginReceiptPath)
           && readPluginRunnerReceiptRunId(root) !== input.execution.binding.runId;
-        if (existsSync(root) && (reference !== null || existsSync(resolve(root, "control-plane"))
+        if (existsSync(root) && ((reference !== null && reference.runId !== input.execution.binding.runId)
+          || existsSync(resolve(root, "control-plane"))
           || existsSync(resolve(root, "runner")) || stalePluginReceipt)) {
-          const archivedAt = Date.now();
-          noteNativeRunnerEvidence(archivedAt);
-          const breakRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
-          mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
-          moveNativeContinuityState(root, breakRoot, stalePluginReceipt ? ["plugin-runner-state.json"] : []);
+          if (hasOwnHarnessBackup) {
+            archiveRunnerdStateKeepingBackup(root, stalePluginReceipt ? ["plugin-runner-state.json"] : []);
+          } else {
+            const archivedAt = Date.now();
+            noteNativeRunnerEvidence(archivedAt);
+            const breakRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
+            mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
+            moveNativeContinuityState(root, breakRoot, stalePluginReceipt ? ["plugin-runner-state.json"] : []);
+          }
         }
       } else if (identity && durableIdentityMatchesSession(identity, input.execution)
         && identity.runId !== input.execution.binding.runId) {

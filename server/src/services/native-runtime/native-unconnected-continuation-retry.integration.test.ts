@@ -1297,6 +1297,153 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     },
   );
 
+  it("preserves current run's verified harness backup during warm restore when adopted continuation ownCheckpoint has predecessor === null and disk holds prior controller", async () => {
+    const f = await setupContinuationRetry({
+      target: "remote_sandbox",
+      shape: "connected",
+      lifecycleMode: "warm",
+      withDiskEpoch: false,
+      withDbOwnCheckpoint: false,
+    });
+    const curTmp = await mkdtemp(join(tmpdir(), "adopted-cont-cp-"));
+    roots.push(curTmp);
+    const curCp = new DurablePrpControlPlane({
+      stateDirectory: join(curTmp, "control-plane"),
+      identity: f.identityFor(f.currentRunId),
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    curCp.persistRunAttachTemplate(template);
+    curCp.queueCommand("run.attach", template);
+    const curState = JSON.parse(JSON.stringify(curCp.store.state));
+    await curCp.stop();
+    curState.connectionCount = 1;
+    curState.bootstrapHistory = {
+      schema: "paperclip.runner.bootstrap-history.v1",
+      originIdentity: f.identityFor(f.priorRunId),
+      credentialsIssued: 1,
+      adopted: true,
+    };
+    const ownCheckpoint = captureLegacyDurablePrpCheckpoint(
+      JSON.stringify(curState),
+      f.identityFor(f.currentRunId),
+      { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+    );
+    expect(ownCheckpoint.predecessor).toBeNull();
+    await db.transaction((tx) =>
+      insertMigratedNativeRunnerCheckpoint(
+        tx,
+        { companyId: f.companyId, issueId: f.issueId, runId: f.currentRunId },
+        ownCheckpoint,
+      ),
+    );
+
+    await rm(f.root, { recursive: true, force: true });
+    await mkdir(join(f.root, "control-plane"), { recursive: true, mode: 0o700 });
+    await writeFile(join(f.root, "control-plane/control-plane-state.json"), f.priorBytes, { mode: 0o600 });
+
+    vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
+    vi.spyOn(harnessStorage, "restoreDurableNativeHarnessBackup").mockImplementation(async (request) => {
+      const currentDir = join(request.backupRoot, "current");
+      for (const directory of resolveNativeHarnessPersistenceProfile(f.currentExec).directories) {
+        await mkdir(join(currentDir, directory.name), { recursive: true, mode: 0o700 });
+      }
+      await writeFile(
+        join(currentDir, "runner/runner-state.json"),
+        JSON.stringify({ schema: "paperclip.runner.durable.state.v1", ...f.identityFor(f.currentRunId), lifecycle: "suspended" }),
+        { mode: 0o600 },
+      );
+      await writeFile(
+        join(currentDir, "runner/codex-provider-state.json"),
+        JSON.stringify({
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "prepared",
+          threadId: "provider-thread",
+          providerSessionId: "provider-thread",
+          activeProviderTurnId: null,
+          config: { provider: "codex", driver: "codex_app_server" },
+        }),
+        { mode: 0o600 },
+      );
+      await writeFile(
+        join(currentDir, "manifest.json"),
+        JSON.stringify(
+          buildNativeHarnessBackupManifest({
+            backupRoot: currentDir,
+            execution: f.currentExec,
+            runnerInstanceId: f.runnerInstanceId,
+            sourceProviderLeaseId: `sandbox-${f.leaseId}`,
+            providerSessionIdentity: {
+              providerSessionId: "provider-thread",
+              providerBackendSessionId: null,
+              providerSessionIdentity: null,
+            },
+          }),
+        ),
+        { mode: 0o600 },
+      );
+      return true;
+    });
+
+    await expect(f.migrate()).resolves.toMatchObject({ priorOwnerRetired: false });
+    expect(await f.ownerOnDisk()).toBe(f.currentRunId);
+    expect(existsSync(join(f.root, "failover-backups/current/manifest.json"))).toBe(true);
+    expect(existsSync(join(f.root, "continuity-breaks"))).toBe(false);
+  });
+
+  it("archives matching prior plugin-runner-state.json when rolling back unconnected replacement bootstrap without a local archive", async () => {
+    const f = await setupContinuationRetry({
+      target: "remote_sandbox",
+      shape: "overlap_empty",
+      lifecycleMode: "warm",
+      withDiskEpoch: false,
+      withDbOwnCheckpoint: false,
+    });
+    await rm(f.root, { recursive: true, force: true });
+    const curCp = new DurablePrpControlPlane({
+      stateDirectory: join(f.root, "control-plane"),
+      identity: f.identityFor(f.currentRunId),
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    curCp.persistRunAttachTemplate(template);
+    curCp.queueCommand("run.prepare", template);
+    curCp.queueCommand("session.open", { reuse: "same_session" });
+    curCp.issueBootstrapTicket(60_000);
+    const curStateBytes = JSON.stringify(curCp.store.state);
+    await curCp.flushCheckpoint();
+    await curCp.stop();
+
+    const ownCheckpoint = captureLegacyDurablePrpCheckpoint(
+      curStateBytes,
+      f.identityFor(f.currentRunId),
+      { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+    );
+    await db.transaction((tx) =>
+      insertMigratedNativeRunnerCheckpoint(
+        tx,
+        { companyId: f.companyId, issueId: f.issueId, runId: f.currentRunId },
+        ownCheckpoint,
+      ),
+    );
+    await writeFile(
+      join(f.root, "plugin-runner-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.state.v1",
+        ...f.identityFor(f.priorRunId),
+        lifecycle: "suspended",
+      }),
+      { mode: 0o600 },
+    );
+
+    await expect(f.migrate()).resolves.toMatchObject({ priorOwnerRetired: true });
+    expect(existsSync(join(f.root, "control-plane"))).toBe(false);
+    expect(existsSync(join(f.root, "plugin-runner-state.json"))).toBe(false);
+    expect(existsSync(join(f.root, "continuity-breaks"))).toBe(true);
+  });
+
   it("classifies pre-session runnerd failure with carried predecessor sessionCheckpoint and unauthenticated own bootstrap checkpoint as bootstrap_retry", async () => {
     const f = await setupContinuationRetry({
       target: "remote_sandbox",
