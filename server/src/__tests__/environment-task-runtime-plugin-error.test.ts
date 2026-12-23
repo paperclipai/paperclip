@@ -294,8 +294,6 @@ describe("executeEnvironmentTask non-RPC pluginTaskError classification", () => 
     });
     expect(JSON.stringify({ ...replacementErr, message: replacementErr.message })).not.toContain("secret-replacement-token");
 
-    // When the worker manager rejects with a fresh INTERNAL_ERROR after observe() fails,
-    // the original observeError must still propagate without retryable classification.
     const observeWorkers = makeWorker();
     observeWorkers.call
       .mockResolvedValueOnce({ kind: "status", taskId: "attempt-1", phase: "completed", executionStopped: true, sessionStateAvailable: false })

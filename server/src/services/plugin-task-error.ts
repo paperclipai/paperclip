@@ -142,7 +142,6 @@ export type PluginTaskHostErrorCode =
   | "transport_unavailable"
   | "replacement_unavailable";
 
-/** Structured host-side failure metadata for `executeEnvironmentTask` throw sites. */
 export class PluginTaskHostError extends Error {
   readonly hostCode: PluginTaskHostErrorCode;
 
@@ -227,7 +226,6 @@ export function readPluginRpcErrorCodeName(error: unknown): PluginTaskRpcErrorCo
   return readHostTaskClassification(error)?.rpcErrorCode ?? null;
 }
 
-/** True when `error` already carries a structured RPC, host, task, or workspace classification. */
 export function hasClassifiedPluginTaskFailure(error: unknown): boolean {
   return (
     readPluginRpcError(error) !== null ||
@@ -369,7 +367,6 @@ export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMet
   return null;
 }
 
-/** Builds a redacted, closed-enum error for a failed plugin task operation. */
 export function buildPluginTaskOperationError(
   operationKind: PluginEnvironmentTaskOperation["kind"],
   error: unknown,
@@ -378,7 +375,6 @@ export function buildPluginTaskOperationError(
     credentialWritebackDiagnostic?: unknown;
   },
 ): Error {
-  // Worker errors and schema diagnostics can contain request credentials.
   const innerPluginTaskError = readPluginTaskError(error);
   const code = readEnvironmentTaskErrorCode(error);
   const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
