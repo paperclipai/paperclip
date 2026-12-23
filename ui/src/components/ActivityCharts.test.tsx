@@ -78,4 +78,18 @@ describe("countCreatedSince", () => {
     const items = [{ createdAt: "2026-03-01T23:00:00.000Z" }, { createdAt: "2026-03-02T01:00:00.000Z" }];
     expect(countCreatedSince(items, "2026-03-02")).toBe(1);
   });
+
+  it("reads each of thousands of tasks only once", () => {
+    const size = 5000;
+    let reads = 0;
+    const items = Array.from({ length: size }, (_, index) => ({
+      get createdAt() {
+        reads += 1;
+        if (reads > size) throw new Error("countCreatedSince read more than once per task");
+        return index % 2 === 0 ? "2026-03-01T12:00:00.000Z" : "2026-03-02T12:00:00.000Z";
+      },
+    }));
+    expect(countCreatedSince(items, "2026-03-02")).toBe(size / 2);
+    expect(reads).toBe(size);
+  });
 });
