@@ -1,9 +1,9 @@
-import type { CompanySearchQuery } from "@paperclipai/shared";
-
 /**
  * Legacy type definitions retained solely for frozen chat-catalog eval fixtures
  * after Status Cards were removed from Paperclip Core.
  */
+export type LegacyCompanySearchQuery = Record<string, unknown>;
+
 export interface StatusCardRefreshPolicy {
   mode: "manual" | "interval" | "reactive";
   intervalMinutes?: number;
@@ -32,7 +32,7 @@ export interface StatusCard {
   title: string | null;
   titlePinned: boolean;
   interestPrompt: string;
-  queries: CompanySearchQuery[];
+  queries: LegacyCompanySearchQuery[];
   queryVersion: number;
   queryCompiledAt: string | null;
   queryCompiledByAgentId: string | null;
