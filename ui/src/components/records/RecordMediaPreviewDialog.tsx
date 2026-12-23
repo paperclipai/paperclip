@@ -140,6 +140,7 @@ export function RecordMediaPreviewDialog({
 
   const formattedSize = formatRecordByteSize(current.byteSize);
   const formattedCreatedAt = formatAttachmentTimestamp(current.createdAt);
+  const isVisualMedia = current.mediaKind === "image" || current.mediaKind === "video";
   const metadataParts = [
     contextLabel?.trim() || null,
     current.contentType || null,
@@ -151,7 +152,10 @@ export function RecordMediaPreviewDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className={cn(
-          "flex max-h-(--agent-detail-dialog-max-h) flex-col gap-4 overflow-y-auto sm:max-w-4xl",
+          "flex flex-col gap-3 p-4 sm:max-w-4xl sm:gap-4 sm:p-6",
+          isVisualMedia
+            ? "h-(--sz-calc-3) overflow-hidden"
+            : "max-h-(--sz-calc-18) overflow-y-auto",
           ANALYTICS_WORK_CONTENT_CLASS,
         )}
         aria-describedby={undefined}
@@ -189,7 +193,13 @@ export function RecordMediaPreviewDialog({
           ) : null}
         </DialogHeader>
 
-        <div className="flex min-h-48 flex-1 items-center justify-center gap-2 overflow-hidden rounded-lg border border-border bg-muted/20 p-3">
+        <div
+          data-media-preview-stage
+          className={cn(
+            "flex min-h-0 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-lg border border-border bg-muted/20 p-2 sm:gap-2 sm:p-3",
+            !isVisualMedia && "min-h-48",
+          )}
+        >
           {hasMultiple ? (
             <Button
               type="button"
@@ -198,19 +208,22 @@ export function RecordMediaPreviewDialog({
               onClick={goPrev}
               aria-label="Previous file"
               title="Previous file (←)"
-              className="shrink-0 rounded-full bg-background/80"
+              className="size-8 shrink-0 rounded-full bg-background/80 sm:size-9"
             >
               <ChevronLeft className="size-4" />
             </Button>
           ) : null}
 
-          <div className="flex h-full min-h-0 min-w-0 flex-1 items-center justify-center">
+          <div
+            data-media-preview-frame
+            className="flex h-full min-h-0 min-w-0 flex-1 self-stretch items-center justify-center overflow-hidden"
+          >
             {current.mediaKind === "image" ? (
               <img
                 key={current.assetId}
                 src={current.contentPath}
                 alt={current.filename}
-                className="max-h-full w-auto max-w-full rounded-md object-contain"
+                className="h-auto max-h-full w-auto max-w-full rounded-md object-contain"
               />
             ) : current.mediaKind === "video" ? (
               <video
@@ -229,7 +242,7 @@ export function RecordMediaPreviewDialog({
                   }
                 }}
                 aria-label={`Video player for ${current.filename}`}
-                className="max-h-full w-full rounded-md bg-muted/40"
+                className="h-auto max-h-full w-auto max-w-full rounded-md bg-muted/40 object-contain"
               />
             ) : current.mediaKind === "audio" ? (
               <audio
@@ -264,7 +277,7 @@ export function RecordMediaPreviewDialog({
               onClick={goNext}
               aria-label="Next file"
               title="Next file (→)"
-              className="shrink-0 rounded-full bg-background/80"
+              className="size-8 shrink-0 rounded-full bg-background/80 sm:size-9"
             >
               <ChevronRight className="size-4" />
             </Button>
@@ -316,7 +329,7 @@ export function RecordMediaPreviewDialog({
           </div>
         ) : null}
 
-        <DialogFooter className="shrink-0 flex-row items-center justify-between gap-3 border-t border-border pt-4 sm:flex-row sm:justify-between">
+        <DialogFooter className="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-border pt-3 sm:flex-row sm:justify-between sm:gap-3 sm:pt-4">
           <div className="flex items-center gap-2">
             <Button
               type="button"

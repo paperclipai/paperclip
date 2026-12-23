@@ -366,6 +366,73 @@ describe("RecordMediaPreviewDialog gallery", () => {
     expect(dialog.querySelector("[data-gallery-counter]")?.textContent).toBe("3 / 3");
   });
 
+  it("constrains visual media within a definite-height flex stage so video controls are not clipped", async () => {
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={SAMPLE_ATTACHMENTS}
+          initialIndex={2}
+          open
+          onOpenChange={vi.fn()}
+          contextLabel="File"
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]')!;
+    const stage = dialog.querySelector<HTMLElement>("[data-media-preview-stage]");
+    const mediaFrame = dialog.querySelector<HTMLElement>("[data-media-preview-frame]");
+    const video = dialog.querySelector<HTMLVideoElement>(
+      'video[aria-label="Video player for walkthrough.mp4"]',
+    )!;
+
+    // Dialog establishes a definite viewport-bounded height and prevents clipping scroll conflicts
+    expect(dialog.className).toContain("overflow-hidden");
+    expect(dialog.className).toContain("h-(--sz-calc-3)");
+
+    // Stage and inner media frame can shrink below intrinsic media dimensions
+    expect(stage).not.toBeNull();
+    expect(stage!.className).toContain("min-h-0");
+    expect(stage!.className).not.toContain("min-h-48");
+    expect(mediaFrame).not.toBeNull();
+    expect(mediaFrame!.className).toContain("self-stretch");
+    expect(mediaFrame!.className).toContain("min-h-0");
+
+    // Video scales proportionally within both bounds instead of forcing w-full
+    expect(video.className).toContain("max-h-full");
+    expect(video.className).toContain("max-w-full");
+    expect(video.className).toContain("object-contain");
+    expect(video.className.split(/\s+/)).not.toContain("w-full");
+  });
+
+  it("keeps non-visual attachments compact instead of forcing visual-media dialog height", async () => {
+    const docAttachment: RecordHydratedAttachment = {
+      id: "att-doc",
+      assetId: "11111111-1111-4111-8111-111111111199",
+      columnId: "col-files",
+      filename: "report.pdf",
+      contentType: "application/pdf",
+      byteSize: 42000,
+      mediaKind: "document",
+      contentPath: "/api/assets/11111111-1111-4111-8111-111111111199/content",
+      createdAt: "2026-12-16T13:35:00.000Z",
+    };
+
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachment={docAttachment}
+          open
+          onOpenChange={vi.fn()}
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]')!;
+    expect(dialog.className).not.toContain("h-(--sz-calc-3)");
+    expect(dialog.className).toContain("max-h-(--sz-calc-18)");
+  });
+
   it("uses one unified notes gallery in RecordDocumentSection excluding unrelated column files", async () => {
     const notesAttachments: RecordHydratedAttachment[] = [
       {
