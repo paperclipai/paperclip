@@ -41,10 +41,10 @@ const PLANNING_CLASSES = {
 };
 
 const SKILL_TEST_CLASSES = {
-  chip: uiStyle("border-violet-500/60 bg-violet-500/15 text-violet-800 hover:bg-violet-500/25 dark:border-violet-500/50 dark:bg-violet-500/15 dark:text-violet-200 dark:hover:bg-violet-500/25", brandChipBadge.violet),
-  container: "border-violet-500/60 bg-violet-50/60 supports-[backdrop-filter]:bg-violet-50/40 dark:border-violet-500/50 dark:bg-violet-500/[0.07] dark:supports-[backdrop-filter]:bg-violet-500/[0.07]",
-  menuItem: "text-violet-700 dark:text-violet-300",
-  badge: uiStyle("border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300", brandChipBadge.violet),
+  chip: uiStyle("border-review/40 bg-review-surface text-review hover:bg-review/15", brandChipBadge.violet),
+  container: "border-review/40 bg-review-surface/60 supports-[backdrop-filter]:bg-review-surface/40",
+  menuItem: "text-review",
+  badge: uiStyle("border-review/40 bg-review-surface text-review", brandChipBadge.violet),
 };
 
 const SKILL_TEST_META: WorkModeMeta = {
