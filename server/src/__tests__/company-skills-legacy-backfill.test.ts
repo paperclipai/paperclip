@@ -1,3 +1,4 @@
+import http from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import { backfillLegacySkillVersions, companySkillService } from "../services/company-skills.js";
 
@@ -254,6 +255,139 @@ describe("backfillLegacySkillVersions", () => {
       expect(Buffer.from(imageEntry!.content, "base64").equals(Buffer.from(pngBytes))).toBe(true);
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("cancels a stalled HTTP response on shutdown signal and per-file deadline without committing partial versions", async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    let stalledConnections = 0;
+    let closedStalledConnections = 0;
+    const stalledClosePromises: Array<Promise<void>> = [];
+    let releaseStarted!: () => void;
+    let stalledStarted = new Promise<void>((resolve) => {
+      releaseStarted = resolve;
+    });
+
+    const server = http.createServer((req, res) => {
+      if (req.url?.includes("/stalled/")) {
+        stalledConnections += 1;
+        res.writeHead(200, { "content-type": "image/png" });
+        res.write(Buffer.from([0x89, 0x50]));
+        stalledClosePromises.push(
+          new Promise<void>((resolveClose) => {
+            res.once("close", () => {
+              closedStalledConnections += 1;
+              resolveClose();
+            });
+          }),
+        );
+        releaseStarted();
+        return;
+      }
+      res.writeHead(200, { "content-type": "image/png" });
+      res.end(Buffer.from(pngBytes));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    const originalFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      return originalFetch(`http://127.0.0.1:${port}${url.pathname}`, init);
+    });
+    const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+
+    try {
+      const stalledSkill = makeLegacySkillRow({
+        id: "skill-stalled",
+        companyId: "co-1",
+        key: "acme/repo/stalled",
+        slug: "stalled",
+        sourceType: "github",
+        fileInventory: [
+          { path: "SKILL.md", kind: "skill" },
+          { path: "assets/icon.png", kind: "asset" },
+        ],
+        metadata: { owner: "acme", repo: "repo", repoSkillDir: "stalled" },
+      });
+      const healthySkill = makeLegacySkillRow({
+        id: "skill-healthy",
+        companyId: "co-1",
+        key: "acme/repo/healthy",
+        slug: "healthy",
+        sourceType: "github",
+        fileInventory: [
+          { path: "SKILL.md", kind: "skill" },
+          { path: "assets/icon.png", kind: "asset" },
+        ],
+        metadata: { owner: "acme", repo: "repo", repoSkillDir: "healthy" },
+      });
+
+      const svc = companySkillService(makeFakeDb([]));
+      const createVersionShutdown = vi.fn(async () => ({}) as never);
+      const shutdownController = new AbortController();
+      const shutdownPromise = backfillLegacySkillVersions(
+        makeFakeDb([stalledSkill, healthySkill]),
+        {
+          service: {
+            captureLegacyInstallation: svc.captureLegacyInstallation,
+            createVersion: createVersionShutdown,
+          },
+          signal: shutdownController.signal,
+        },
+      );
+
+      await stalledStarted;
+      shutdownController.abort(new Error("Server closing"));
+      const shutdownResult = await shutdownPromise;
+      await Promise.all(stalledClosePromises);
+      expect(shutdownResult.scanned).toBe(2);
+      expect(shutdownResult.converted).toBe(0);
+      expect(createVersionShutdown).not.toHaveBeenCalled();
+
+      stalledStarted = new Promise<void>((resolve) => {
+        releaseStarted = resolve;
+      });
+      const deadlineController = new AbortController();
+      timeoutSpy.mockImplementationOnce(() => deadlineController.signal);
+      const createVersionDeadline = vi.fn(async () => ({}) as never);
+      const deadlinePromise = backfillLegacySkillVersions(
+        makeFakeDb([stalledSkill, healthySkill]),
+        {
+          service: {
+            captureLegacyInstallation: svc.captureLegacyInstallation,
+            createVersion: createVersionDeadline,
+          },
+        },
+      );
+      await stalledStarted;
+      const controlledTimer = originalTimeout(10);
+      controlledTimer.addEventListener("abort", () => deadlineController.abort(controlledTimer.reason), { once: true });
+      const deadlineResult = await deadlinePromise;
+      await Promise.all(stalledClosePromises);
+
+      expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+      expect(stalledConnections).toBe(2);
+      expect(closedStalledConnections).toBe(2);
+      expect(deadlineResult.scanned).toBe(2);
+      expect(deadlineResult.converted).toBe(1);
+      expect(deadlineResult.failed).toHaveLength(1);
+      expect(deadlineResult.failed[0]).toMatchObject({ skillId: "skill-stalled" });
+      expect(createVersionDeadline).toHaveBeenCalledTimes(1);
+      expect(createVersionDeadline).toHaveBeenCalledWith(
+        "co-1",
+        "skill-healthy",
+        { expectedVersionId: null, label: "Legacy conversion" },
+        { type: "system" },
+        expect.objectContaining({
+          skill: expect.objectContaining({ id: "skill-healthy" }),
+        }),
+      );
+    } finally {
+      timeoutSpy.mockRestore();
+      fetchSpy.mockRestore();
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     }
   });
 });

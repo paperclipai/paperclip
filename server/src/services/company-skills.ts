@@ -6422,16 +6422,30 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         if (!response.ok) throw unprocessable(`Could not acquire installed file ${entry.path}: ${response.status}`);
         if (!response.body) throw unprocessable("Installed file response has no body.");
         const reader = response.body.getReader();
+        const onAbort = () => {
+          void reader.cancel(requestSignal.reason).catch(() => undefined);
+        };
+        requestSignal.addEventListener("abort", onAbort, { once: true });
         const chunks: Uint8Array[] = [];
         try {
           while (true) {
+            if (requestSignal.aborted) {
+              throw requestSignal.reason ?? new DOMException("The operation was aborted", "AbortError");
+            }
             const part = await reader.read();
+            if (requestSignal.aborted) {
+              throw requestSignal.reason ?? new DOMException("The operation was aborted", "AbortError");
+            }
             if (part.done) break;
             bytes += part.value.byteLength;
             if (bytes > MAX_SKILL_SNAPSHOT_BYTES) throw unprocessable("Skill exceeds package limits.");
             chunks.push(part.value);
           }
-        } finally { await reader.cancel(); reader.releaseLock(); }
+        } finally {
+          requestSignal.removeEventListener("abort", onAbort);
+          await reader.cancel().catch(() => undefined);
+          reader.releaseLock();
+        }
         files.push(snapshotFile(entry.path, entry.kind, Buffer.concat(chunks)));
       }
       snapshots.set(skill.key, files);
