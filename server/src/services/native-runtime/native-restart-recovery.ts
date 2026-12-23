@@ -16,6 +16,7 @@ import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
+import { hasProvenNoNativeProviderWork, settleUnclaimedNativeCoordinatorRow, UNCLAIMED_PRE_DISPATCH_FAILURE_CODE } from "./unclaimed-coordinator.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
   nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
@@ -1631,40 +1632,25 @@ export async function claimNativeRestartRecoveries(input: {
           row.coordinator.leaseOwner === null &&
           row.coordinator.controllerBootId === null &&
           row.coordinator.resultId === null &&
-          !(await hasNativeExecutionStartEvidence(tx as unknown as Db, { companyId: row.run.companyId, id: row.run.id }))
+          (await hasProvenNoNativeProviderWork(tx, row.run.id))
         ) {
-          const settled = await tx
-            .update(nativeRunFinalizations)
-            .set({
-              phase: "terminal_failure",
-              failureCode: row.run.errorCode ?? "native_pre_dispatch_failure",
-              recoveryState: null,
-              nextAttemptAt: null,
-              controlDeadlineAt: null,
-              updatedAt: now,
-            })
-            .where(
-              and(
-                eq(nativeRunFinalizations.companyId, row.run.companyId),
-                eq(nativeRunFinalizations.runId, row.run.id),
-                eq(nativeRunFinalizations.phase, "observed"),
-                eq(nativeRunFinalizations.attempt, 0),
-                isNull(nativeRunFinalizations.leaseOwner),
-                isNull(nativeRunFinalizations.controllerBootId),
-                isNull(nativeRunFinalizations.resultId),
-              ),
-            )
-            .returning({ runId: nativeRunFinalizations.runId });
-          if (settled.length === 1) {
-            await notifyExecutionRunWork(tx as unknown as Db, {
-              companyId: row.run.companyId,
-              runId: row.issueExecutionRunId ?? row.run.id,
-            });
+          // Register wake intent before the settlement write in the same transaction
+          // (sleep-aware-background-work rule).
+          await notifyExecutionRunWork(tx, {
+            companyId: row.run.companyId,
+            runId: row.issueExecutionRunId ?? row.run.id,
+          });
+          const settled = await settleUnclaimedNativeCoordinatorRow(tx, {
+            companyId: row.run.companyId,
+            runId: row.run.id,
+            failureCode: row.run.errorCode ?? UNCLAIMED_PRE_DISPATCH_FAILURE_CODE,
+            now,
+          });
+          if (settled) {
             return {
               kind: "blocked",
               runId: row.run.id,
               reason: "unclaimed_failed_predecessor_settled",
-              transitionUnchanged: true,
             } as const;
           }
         }

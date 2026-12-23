@@ -5659,7 +5659,6 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
         kind: "blocked",
         runId: fixture.runId,
         reason: "unclaimed_failed_predecessor_settled",
-        transitionUnchanged: true,
       }]);
       const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
         .where(eq(nativeRunFinalizations.runId, fixture.runId));
