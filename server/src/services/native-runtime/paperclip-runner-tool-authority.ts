@@ -5189,6 +5189,7 @@ export class PaperclipRunnerToolAuthority {
       envelope = await executePaperclipScript({
         input,
         tools: availableTools,
+        scopeKey: `${this.binding.companyId}:${this.binding.runId}`,
         signal: this.#scriptAbortController.signal,
         checkNotStopped: async () => {
           await this.#scriptRunState();

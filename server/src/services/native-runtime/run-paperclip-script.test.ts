@@ -8,15 +8,20 @@ import {
   SCRIPT_CHILD_HEAP_MIB,
   SCRIPT_MAX_LOG_BYTES,
   SCRIPT_MAX_TOOL_CALLS,
+  SCRIPT_WORKER_POOL_MAX_IDLE,
   buildScriptChildLaunchSpec,
   executePaperclipScript,
+  getPaperclipScriptWorkerPoolStats,
   parseAuthenticatedScriptFrame,
+  releasePaperclipScriptWorker,
+  shutdownPaperclipScriptWorkers,
 } from "./run-paperclip-script.js";
 
 const SANDBOX_TEST_TIMEOUT_MS = 15_000;
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  shutdownPaperclipScriptWorkers();
 });
 
 function baseTools() {
@@ -1222,6 +1227,271 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(err?.message).toContain("approval_required:");
       expect(err?.message).toContain(instructions);
       expect(RUN_PAPERCLIP_SCRIPT_DEFINITION.description).toContain("Promise.allSettled");
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+});
+
+describe("run_paperclip_script run-scoped warm worker pool", () => {
+  it(
+    "reuses the same child PID for sequential scripts in the same scopeKey with clean VM isolation",
+    async () => {
+      const scopeKey = "company-a:run-1";
+      const before = getPaperclipScriptWorkerPoolStats();
+
+      const first = await executePaperclipScript({
+        scopeKey,
+        tools: baseTools(),
+        input: {
+          code: `
+            globalThis.leakedGlobal = "from-first-script";
+            Object.prototype.pollutedProp = "polluted";
+            console.log("first-log");
+            const ctx = await paperclip.get_task_context({ step: 1 });
+            return { seen: ctx.step, argsVal: args.v };
+          `,
+          args: { v: "one" },
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async ({ arguments: toolArgs }) => ({ step: toolArgs.step }),
+      });
+
+      expect(first.result).toEqual({ seen: 1, argsVal: "one" });
+      expect(first.logs).toEqual(["first-log"]);
+      const afterFirst = getPaperclipScriptWorkerPoolStats();
+      const firstPid = afterFirst.pidsByScope[scopeKey];
+      expect(typeof firstPid).toBe("number");
+      expect(afterFirst.totalSpawns - before.totalSpawns).toBe(1);
+      expect(afterFirst.totalReuses - before.totalReuses).toBe(0);
+
+      const second = await executePaperclipScript({
+        scopeKey,
+        tools: baseTools(),
+        input: {
+          code: `
+            const leakedType = typeof globalThis.leakedGlobal;
+            const pollutedVal = ({}).pollutedProp;
+            console.log("second-log");
+            const ctx = await paperclip.get_task_context({ step: 2 });
+            return { seen: ctx.step, argsVal: args.v, leakedType, pollutedVal: pollutedVal ?? null };
+          `,
+          args: { v: "two" },
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async ({ arguments: toolArgs }) => ({ step: toolArgs.step }),
+      });
+
+      expect(second.result).toEqual({
+        seen: 2,
+        argsVal: "two",
+        leakedType: "undefined",
+        pollutedVal: null,
+      });
+      expect(second.logs).toEqual(["second-log"]);
+      const afterSecond = getPaperclipScriptWorkerPoolStats();
+      expect(afterSecond.pidsByScope[scopeKey]).toBe(firstPid);
+      expect(afterSecond.totalSpawns - before.totalSpawns).toBe(1);
+      expect(afterSecond.totalReuses - before.totalReuses).toBe(1);
+
+      releasePaperclipScriptWorker(scopeKey);
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[scopeKey]).toBeUndefined();
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "never shares child PIDs across different scopeKeys or unscoped executions",
+    async () => {
+      const scopeA = "company-a:run-alpha";
+      const scopeB = "company-b:run-beta";
+      const before = getPaperclipScriptWorkerPoolStats();
+
+      await executePaperclipScript({
+        scopeKey: scopeA,
+        tools: baseTools(),
+        input: { code: "return 'a';", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      await executePaperclipScript({
+        scopeKey: scopeB,
+        tools: baseTools(),
+        input: { code: "return 'b';", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      const statsScoped = getPaperclipScriptWorkerPoolStats();
+      const pidA = statsScoped.pidsByScope[scopeA];
+      const pidB = statsScoped.pidsByScope[scopeB];
+      expect(typeof pidA).toBe("number");
+      expect(typeof pidB).toBe("number");
+      expect(pidA).not.toBe(pidB);
+      expect(statsScoped.totalSpawns - before.totalSpawns).toBe(2);
+      expect(statsScoped.totalReuses - before.totalReuses).toBe(0);
+
+      // Unscoped execution never reuses or populates the pool.
+      const unscoped = await executePaperclipScript({
+        tools: baseTools(),
+        input: { code: "return 'ephemeral';", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(unscoped.result).toBe("ephemeral");
+      const statsAfterUnscoped = getPaperclipScriptWorkerPoolStats();
+      expect(statsAfterUnscoped.totalSpawns - before.totalSpawns).toBe(3);
+      expect(statsAfterUnscoped.totalReuses - before.totalReuses).toBe(0);
+      expect(statsAfterUnscoped.idleCount).toBe(2);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "evicts and kills the worker on timeout, abort, error, crash, max executions, idle TTL, and LRU cap",
+    async () => {
+      // 1. Timeout evicts and spawns fresh child on next call.
+      const timeoutScope = "company-a:run-timeout";
+      await executePaperclipScript({
+        scopeKey: timeoutScope,
+        tools: baseTools(),
+        input: { code: "return 1;", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      const pidBeforeTimeout = getPaperclipScriptWorkerPoolStats().pidsByScope[timeoutScope];
+      expect(typeof pidBeforeTimeout).toBe("number");
+
+      const timeoutErr = await executePaperclipScript({
+        scopeKey: timeoutScope,
+        tools: baseTools(),
+        input: { code: "while (true) {}", timeoutMs: 150 },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(timeoutErr?.message).toContain("paperclip_runner_script_timeout:");
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[timeoutScope]).toBeUndefined();
+
+      await executePaperclipScript({
+        scopeKey: timeoutScope,
+        tools: baseTools(),
+        input: { code: "return 2;", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      const pidAfterTimeout = getPaperclipScriptWorkerPoolStats().pidsByScope[timeoutScope];
+      expect(typeof pidAfterTimeout).toBe("number");
+      expect(pidAfterTimeout).not.toBe(pidBeforeTimeout);
+
+      // 1b. Uncaught script error evicts the worker and spawns a fresh child next time.
+      const errResult = await executePaperclipScript({
+        scopeKey: timeoutScope,
+        tools: baseTools(),
+        input: { code: 'throw new Error("boom");', timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(errResult?.message).toContain("boom");
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[timeoutScope]).toBeUndefined();
+      await executePaperclipScript({
+        scopeKey: timeoutScope,
+        tools: baseTools(),
+        input: { code: "return 3;", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      const pidAfterError = getPaperclipScriptWorkerPoolStats().pidsByScope[timeoutScope];
+      expect(typeof pidAfterError).toBe("number");
+      expect(pidAfterError).not.toBe(pidAfterTimeout);
+
+      // 2. External AbortSignal eviction kills idle worker immediately.
+      const abortScope = "company-a:run-abort";
+      const controller = new AbortController();
+      await executePaperclipScript({
+        scopeKey: abortScope,
+        signal: controller.signal,
+        tools: baseTools(),
+        input: { code: "return 'ok';", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(typeof getPaperclipScriptWorkerPoolStats().pidsByScope[abortScope]).toBe("number");
+      controller.abort(new Error("Authority closed"));
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[abortScope]).toBeUndefined();
+
+      // 3. External crash (SIGKILL) of idle worker is detected and next call spawns fresh.
+      const crashScope = "company-a:run-crash";
+      await executePaperclipScript({
+        scopeKey: crashScope,
+        tools: baseTools(),
+        input: { code: "return 'before-crash';", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      const crashedPid = getPaperclipScriptWorkerPoolStats().pidsByScope[crashScope];
+      expect(typeof crashedPid).toBe("number");
+      process.kill(crashedPid!, "SIGKILL");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[crashScope]).toBeUndefined();
+      const recovered = await executePaperclipScript({
+        scopeKey: crashScope,
+        tools: baseTools(),
+        input: { code: "return 'after-crash';", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(recovered.result).toBe("after-crash");
+      const recoveredPid = getPaperclipScriptWorkerPoolStats().pidsByScope[crashScope];
+      expect(typeof recoveredPid).toBe("number");
+      expect(recoveredPid).not.toBe(crashedPid);
+
+      // 4. Max executions cap retires the worker cleanly after N scripts.
+      const capScope = "company-a:run-cap";
+      await executePaperclipScript({
+        scopeKey: capScope,
+        workerMaxExecutions: 2,
+        tools: baseTools(),
+        input: { code: "return 1;", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      const capPid1 = getPaperclipScriptWorkerPoolStats().pidsByScope[capScope];
+      expect(typeof capPid1).toBe("number");
+      await executePaperclipScript({
+        scopeKey: capScope,
+        workerMaxExecutions: 2,
+        tools: baseTools(),
+        input: { code: "return 2;", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      // After 2nd execution (reaching cap=2), worker is retired and not returned to pool.
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[capScope]).toBeUndefined();
+      await executePaperclipScript({
+        scopeKey: capScope,
+        workerMaxExecutions: 2,
+        tools: baseTools(),
+        input: { code: "return 3;", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      const capPid2 = getPaperclipScriptWorkerPoolStats().pidsByScope[capScope];
+      expect(typeof capPid2).toBe("number");
+      expect(capPid2).not.toBe(capPid1);
+
+      // 5. Short idle TTL evicts worker automatically.
+      const ttlScope = "company-a:run-ttl";
+      await executePaperclipScript({
+        scopeKey: ttlScope,
+        workerIdleTtlMs: 100,
+        tools: baseTools(),
+        input: { code: "return 'ttl';", timeoutMs: 10_000 },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(typeof getPaperclipScriptWorkerPoolStats().pidsByScope[ttlScope]).toBe("number");
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      expect(getPaperclipScriptWorkerPoolStats().pidsByScope[ttlScope]).toBeUndefined();
+
+      // 6. Global idle pool cap enforces LRU eviction.
+      shutdownPaperclipScriptWorkers();
+      const totalScopes = SCRIPT_WORKER_POOL_MAX_IDLE + 2;
+      await Promise.all(
+        Array.from({ length: totalScopes }, (_, idx) =>
+          executePaperclipScript({
+            scopeKey: `company-lru:run-${idx}`,
+            tools: baseTools(),
+            input: { code: `return ${idx};`, timeoutMs: 10_000 },
+            dispatchToolCall: async () => ({}),
+          }),
+        ),
+      );
+      expect(getPaperclipScriptWorkerPoolStats().idleCount).toBeLessThanOrEqual(
+        SCRIPT_WORKER_POOL_MAX_IDLE,
+      );
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );

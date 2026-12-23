@@ -875,36 +875,37 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   const MAX_LOG_BYTES = ${SCRIPT_MAX_LOG_BYTES};
   const MAX_BUFFER_BYTES = ${SCRIPT_CHILD_HEAP_MIB * 1024 * 1024};
   const MAX_CHILD_RSS_BYTES = 256 * 1024 * 1024;
+  const MAX_REUSE_RSS_BYTES = 128 * 1024 * 1024;
+  const MAX_REUSE_HEAP_BYTES = 32 * 1024 * 1024;
+  const MAX_REUSE_ARRAY_BUFFERS_BYTES = 16 * 1024 * 1024;
   const MAX_LINE_BYTES = ${SCRIPT_MAX_STDIN_LINE_BYTES};
   const DEFAULT_MAX_TOOL_CALLS = 50;
 
+  let processHalted = false;
+  let active = false;
+  let currentInvocationId = 0;
   let frameToken = null;
-  let initialized = false;
-  let halted = false;
+  let persistentMode = false;
+  let invocationHalted = false;
   let maxToolCalls = DEFAULT_MAX_TOOL_CALLS;
   let totalCallsAttempted = 0;
   let nextCallId = 1;
   let logsBytes = 2; // Account for JSON array wrapper "[]".
   let logsTruncated = false;
-  const logs = [];
+  let logs = [];
   const pendingCalls = new Map();
-  let vmApi = null;
+  let memWatchdog = null;
 
-  const sendFrame = (payload) => {
-    if (!frameToken || halted) return;
-    stdoutWrite(JSON.stringify({ ...payload, token: frameToken }) + "\\n");
+  const stopMemWatchdog = () => {
+    if (memWatchdog !== null) {
+      clearInterval(memWatchdog);
+      memWatchdog = null;
+    }
   };
 
-  const finishWithFrame = (payload, exitCode) => {
-    if (halted) return;
-    halted = true;
-    pendingCalls.clear();
-    if (!frameToken) {
-      exit(exitCode);
-      return;
-    }
-    const line = JSON.stringify({ ...payload, token: frameToken }) + "\\n";
-    stdoutWrite(line, () => exit(exitCode));
+  const sendFrame = (payload, invocationId) => {
+    if (processHalted || invocationHalted || !frameToken || invocationId !== currentInvocationId) return;
+    stdoutWrite(JSON.stringify({ ...payload, token: frameToken }) + "\\n");
   };
 
   const memoryExceeded = () => {
@@ -914,6 +915,41 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       usage.external > MAX_BUFFER_BYTES * 2 ||
       usage.rss > MAX_CHILD_RSS_BYTES
     );
+  };
+
+  const canReuseProcess = () => {
+    if (!persistentMode || processHalted) return false;
+    const usage = memoryUsage();
+    return (
+      usage.arrayBuffers <= MAX_REUSE_ARRAY_BUFFERS_BYTES &&
+      usage.external <= MAX_BUFFER_BYTES &&
+      usage.heapUsed <= MAX_REUSE_HEAP_BYTES &&
+      usage.rss <= MAX_REUSE_RSS_BYTES
+    );
+  };
+
+  const finishWithFrame = (payload, exitCode, allowReuse = false) => {
+    if (processHalted || invocationHalted) return;
+    invocationHalted = true;
+    active = false;
+    stopMemWatchdog();
+    pendingCalls.clear();
+    const token = frameToken;
+    frameToken = null;
+    if (!token) {
+      processHalted = true;
+      exit(exitCode);
+      return;
+    }
+    const reusable = Boolean(allowReuse && canReuseProcess());
+    const out = reusable ? { ...payload, reusable: true, token } : { ...payload, token };
+    const line = JSON.stringify(out) + "\\n";
+    if (reusable) {
+      stdoutWrite(line);
+    } else {
+      processHalted = true;
+      stdoutWrite(line, () => exit(exitCode));
+    }
   };
 
   const failMemoryLimit = () => {
@@ -926,15 +962,18 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       },
       logs,
       logsTruncated,
-    }, 0);
+    }, 0, false);
   };
 
-  const memWatchdog = setInterval(() => {
-    if (!halted && memoryExceeded()) {
-      failMemoryLimit();
-    }
-  }, 25);
-  memWatchdog.unref();
+  const startMemWatchdog = () => {
+    stopMemWatchdog();
+    memWatchdog = setInterval(() => {
+      if (!processHalted && active && !invocationHalted && memoryExceeded()) {
+        failMemoryLimit();
+      }
+    }, 25);
+    memWatchdog.unref();
+  };
 
   const appendLog = (level, text) => {
     if (logsTruncated) return;
@@ -969,8 +1008,8 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
     logsTruncated = true;
   };
 
-  const rawBridge = Object.setPrototypeOf((op, payloadJson, onOk, onErr) => {
-    if (halted) return false;
+  const createRawBridge = (invocationId) => Object.setPrototypeOf((op, payloadJson, onOk, onErr) => {
+    if (processHalted || invocationHalted || invocationId !== currentInvocationId) return false;
     if (memoryExceeded()) {
       failMemoryLimit();
       if (typeof onErr === "function") {
@@ -1009,7 +1048,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
           error: limitErr,
           logs,
           logsTruncated,
-        }, 0);
+        }, 0, false);
         if (typeof onErr === "function") {
           onErr(JSON.stringify(limitErr));
         }
@@ -1029,14 +1068,14 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
         id,
         tool: parsed.tool,
         args: parsed.args,
-      });
+      }, invocationId);
       return true;
     }
     return true;
   }, null);
 
-  const runScript = async (initFrame) => {
-    let script;
+  const runScript = async (initFrame, invocationId) => {
+    let vmApi = null;
     try {
       const context = vm.createContext({}, { codeGeneration: { strings: false, wasm: false } });
       const setupFactory = vm.compileFunction(${JSON.stringify(VM_SETUP_SOURCE)}, [], {
@@ -1044,11 +1083,12 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       });
       const setup = setupFactory();
       vmApi = setup(
-        rawBridge,
+        createRawBridge(invocationId),
         JSON.stringify(Array.isArray(initFrame.tools) ? initFrame.tools : []),
         JSON.stringify(initFrame.args && typeof initFrame.args === "object" ? initFrame.args : {}),
         MAX_BUFFER_BYTES
       );
+      let script;
       try {
         script = new vm.Script(
           '"use strict";\\n(async function(paperclip, args, console) {\\n"use strict";\\n' +
@@ -1057,6 +1097,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
           { filename: "paperclip-script.js" }
         );
       } catch (syntaxErr) {
+        vmApi = null;
         finishWithFrame({
           type: "error",
           error: {
@@ -1065,7 +1106,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
           },
           logs,
           logsTruncated,
-        }, 0);
+        }, 0, false);
         return;
       }
       const userFn = script.runInContext(context);
@@ -1073,21 +1114,25 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
         throw new SyntaxError("Invalid script body");
       }
       const resultJson = await vmApi.run(userFn);
+      if (invocationId !== currentInvocationId) return;
+      vmApi = null;
       const result = JSON.parse(resultJson);
-      finishWithFrame({ type: "return", result, logs, logsTruncated }, 0);
+      finishWithFrame({ type: "return", result, logs, logsTruncated }, 0, true);
     } catch (err) {
+      if (invocationId !== currentInvocationId) return;
       let errorInfo;
       try {
         errorInfo = vmApi ? vmApi.extractError(err) : { name: err?.name, message: String(err?.message ?? err) };
       } catch {
         errorInfo = { message: "Script error" };
       }
-      finishWithFrame({ type: "error", error: errorInfo, logs, logsTruncated }, 0);
+      vmApi = null;
+      finishWithFrame({ type: "error", error: errorInfo, logs, logsTruncated }, 0, false);
     }
   };
 
   const handleLine = (line) => {
-    if (!line) return;
+    if (!line || processHalted) return;
     let frame;
     try {
       frame = JSON.parse(line);
@@ -1095,17 +1140,39 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       return;
     }
     if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
-    if (!initialized) {
-      if (typeof frame.token !== "string" || frame.token.length < 32 || typeof frame.code !== "string") {
+    if (!active) {
+      if (frame.type === "response") return;
+      if (
+        frame.type !== "init" ||
+        typeof frame.token !== "string" ||
+        frame.token.length < 32 ||
+        typeof frame.code !== "string"
+      ) {
+        processHalted = true;
         exit(1);
         return;
       }
-      initialized = true;
+      active = true;
+      invocationHalted = false;
+      currentInvocationId += 1;
       frameToken = frame.token;
-      if (typeof frame.maxToolCalls === "number" && Number.isInteger(frame.maxToolCalls) && frame.maxToolCalls > 0) {
-        maxToolCalls = frame.maxToolCalls;
-      }
-      void runScript(frame);
+      persistentMode = frame.persistent === true;
+      maxToolCalls =
+        typeof frame.maxToolCalls === "number" && Number.isInteger(frame.maxToolCalls) && frame.maxToolCalls > 0
+          ? frame.maxToolCalls
+          : DEFAULT_MAX_TOOL_CALLS;
+      totalCallsAttempted = 0;
+      logsBytes = 2;
+      logsTruncated = false;
+      logs = [];
+      pendingCalls.clear();
+      startMemWatchdog();
+      void runScript(frame, currentInvocationId);
+      return;
+    }
+    if (frame.type === "init") {
+      processHalted = true;
+      exit(1);
       return;
     }
     if (frame.token !== frameToken || frame.type !== "response") return;
@@ -1118,6 +1185,17 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       pending.onErr(JSON.stringify(frame.error || { message: "Tool call failed" }));
     }
   };
+
+  stdin.on("end", () => {
+    processHalted = true;
+    stopMemWatchdog();
+    exit(0);
+  });
+  stdin.on("close", () => {
+    processHalted = true;
+    stopMemWatchdog();
+    exit(0);
+  });
 
   let buffered = Buffer.alloc(0);
   stdin.on("data", (chunk) => {
