@@ -115,7 +115,7 @@ describe("managed install commands", () => {
     expect(runCommand.mock.calls[0]?.[0]).toBe(process.execPath);
   });
 
-  const createGitCheckoutRunCommand = (sha: string) =>
+  const createGitCheckoutRunCommand = (sha: string, bundleServer = false) =>
     vi.fn(async (file: string, args: string[], _options?: Parameters<CommandRunner>[2]) => {
       if (file === "curl" && !args.includes("--output")) return { stdout: JSON.stringify({ sha }), stderr: "" };
       if (file === "curl") { fs.writeFileSync(args[args.indexOf("--output") + 1], "archive"); return { stdout: "", stderr: "" }; }
@@ -124,7 +124,7 @@ describe("managed install commands", () => {
         const packages = [
           { dir: "packages/shared", name: "@paperclipai/shared", packageJson: { name: "@paperclipai/shared", version: "0.3.1" } },
           { dir: "packages/db", name: "@paperclipai/db", packageJson: { name: "@paperclipai/db", version: "0.3.1", dependencies: { "@paperclipai/shared": "workspace:*" }, bundleDependencies: ["embedded-postgres"] } },
-          { dir: "server", name: "@paperclipai/server", packageJson: { name: "@paperclipai/server", version: "0.3.1", dependencies: { "@paperclipai/db": "workspace:*" } } },
+          { dir: "server", name: "@paperclipai/server", packageJson: { name: "@paperclipai/server", version: "0.3.1", dependencies: { "@paperclipai/db": "workspace:*" }, ...(bundleServer ? { bundleDependencies: ["fixture-dependency"] } : {}) } },
         ];
         fs.mkdirSync(path.join(checkout, "cli"), { recursive: true });
         fs.writeFileSync(path.join(checkout, "cli", "package.json"), JSON.stringify({ version: "0.3.1" }));
@@ -137,6 +137,11 @@ describe("managed install commands", () => {
         return { stdout: "", stderr: "" };
       }
       if (file === "corepack") {
+        if (args.includes("prepare:ui-dist")) {
+          const ui = path.join(String(_options?.cwd), "server", "ui-dist");
+          fs.mkdirSync(ui, { recursive: true });
+          fs.writeFileSync(path.join(ui, "index.html"), "UI fixture");
+        }
         if (args.includes("pack")) {
           const destination = args[args.indexOf("--pack-destination") + 1];
           const packageDir = args[args.indexOf("--dir") + 1];
@@ -147,12 +152,13 @@ describe("managed install commands", () => {
       }
       if (file === "bash") return { stdout: "", stderr: "" };
       if (file === "npm" && args[0] === "pack") {
-        const packageName = args[1]?.includes("workspace-package-") ? "paperclipai-db" : "paperclipai";
+        const packageName = args[1]?.endsWith("workspace-package-2") ? "paperclipai-server" : args[1]?.includes("workspace-package-") ? "paperclipai-db" : "paperclipai";
         fs.writeFileSync(path.join(args[args.indexOf("--pack-destination") + 1], `${packageName}-0.3.1.tgz`), "package");
         return { stdout: "", stderr: "" };
       }
       if (file === "npm" && args[0] === "install") { const prefix = args[args.indexOf("--prefix") + 1]; const packageRoot = path.join(prefix, "node_modules", "paperclipai"); fs.mkdirSync(path.join(packageRoot, "dist"), { recursive: true }); fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ version: "0.3.1" })); fs.writeFileSync(path.join(packageRoot, "dist", "index.js"), "#!/usr/bin/env node\n"); return { stdout: "", stderr: "" }; }
       if (file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs")) {
+        if (args[1]?.endsWith("/server")) expect(fs.readFileSync(path.join(args[1], "ui-dist/index.html"), "utf8")).toBe("UI fixture");
         fs.mkdirSync(args[2], { recursive: true });
         fs.writeFileSync(path.join(args[2], "package.json"), JSON.stringify({ name: "@paperclipai/db", version: "0.3.1" }));
         return { stdout: "", stderr: "" };
@@ -178,6 +184,35 @@ describe("managed install commands", () => {
     expect(installCall?.[1].filter((arg) => arg.endsWith(".tgz"))).toHaveLength(4);
   });
 
+  it("prepares server UI before staging bundled workspace packages", async () => {
+    const runCommand = createGitCheckoutRunCommand("e".repeat(40), true);
+    await installGitPayload("paperclipai/paperclip", "e".repeat(40), runCommand, resolveInstallStorePaths());
+    const calls = runCommand.mock.calls;
+    const prepare = calls.findIndex(([file, args]) => file === "corepack" && args.includes("prepare:ui-dist"));
+    const stage = calls.findIndex(([file, args]) => file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs") && args[1]?.endsWith("/server"));
+    expect(prepare).toBeGreaterThan(-1);
+    expect(prepare).toBeLessThan(stage);
+  });
+
+  it("stops before packaging when server UI preparation fails", async () => {
+    const base = createGitCheckoutRunCommand("f".repeat(40));
+    const runCommand = vi.fn(async (...args: Parameters<typeof base>) => {
+      if (args[0] === "corepack" && args[1].includes("prepare:ui-dist")) throw new Error("UI build failed");
+      return base(...args);
+    });
+    await expect(installGitPayload("paperclipai/paperclip", "f".repeat(40), runCommand, resolveInstallStorePaths())).rejects.toThrow("UI build failed");
+    expect(runCommand.mock.calls.some(([file, args]) => file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs"))).toBe(false);
+  });
+
+  it("does not re-run producer lifecycle scripts for prepared bundled packages", async () => {
+    const runCommand = createGitCheckoutRunCommand("1".repeat(40));
+    await installGitPayload("paperclipai/paperclip", "1".repeat(40), runCommand, resolveInstallStorePaths());
+    const bundledPack = runCommand.mock.calls.find(([file,args]) => file === "npm" && args[0] === "pack" && args[1]?.includes("workspace-package-"));
+    expect(bundledPack?.[1]).toContain("--ignore-scripts");
+    const cliPack = runCommand.mock.calls.find(([file,args]) => file === "npm" && args[0] === "pack" && !args[1]?.includes("workspace-package-"));
+    expect(cliPack?.[1]).not.toContain("--ignore-scripts");
+  });
+
   it("builds git checkouts with NODE_ENV cleared so ambient production mode keeps devDependencies", async () => {
     process.env.NODE_ENV = "production";
     const sha = "d".repeat(40);
@@ -188,7 +223,7 @@ describe("managed install commands", () => {
       file === "corepack" ||
       (file === "npm" && args[0] === "pack") ||
       (file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs")));
-    expect(buildCalls).toHaveLength(9);
+    expect(buildCalls).toHaveLength(10);
     for (const call of buildCalls) {
       const env = call[2]?.env;
       expect(env, `${call[0]} ${call[1].join(" ")} must run with an explicit env`).toBeDefined();
