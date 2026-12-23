@@ -106,6 +106,13 @@ export interface TaskChatRecordActivityItem {
 export interface BuildRecordActivityOptions {
   failedRecordErrors?: ReadonlyMap<string, string>;
   omittedRecordIds?: ReadonlySet<string>;
+  /**
+   * Record IDs currently in flight in an updated batch hydration while
+   * placeholder data from the previous batch keeps earlier cards stable.
+   * Excluded from `readableEntries` until hydrated so existing cards do not
+   * briefly morph into "Limited preview" states mid-fetch.
+   */
+  pendingRecordIds?: ReadonlySet<string>;
   onRetry?: () => Promise<void> | void;
 }
 
@@ -690,6 +697,7 @@ export function buildRecordActivityItems(
 ): TaskChatRecordActivityItem[] {
   const failedRecordErrors = options?.failedRecordErrors;
   const omittedRecordIds = options?.omittedRecordIds;
+  const pendingRecordIds = options?.pendingRecordIds;
   const onRetry = options?.onRetry;
   const receipts = extractRecordActivityReceipts(events);
   const bursts = groupReceiptsIntoBursts(receipts);
@@ -738,9 +746,12 @@ export function buildRecordActivityItems(
       continue;
     }
 
+    const unhydratedCountedEntries = pendingRecordIds
+      ? pendingEntries.filter((entry) => !pendingRecordIds.has(entry.recordId))
+      : pendingEntries;
     const readableEntries: MergedRecordMutation[] =
       hydrated.length > 0
-        ? [...hydrated.map((pair) => pair.entry), ...omittedEntries, ...pendingEntries]
+        ? [...hydrated.map((pair) => pair.entry), ...omittedEntries, ...unhydratedCountedEntries]
         : omittedEntries;
 
     if (readableEntries.length > 0) {

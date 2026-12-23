@@ -407,6 +407,7 @@ function ComposerEditor({ draft, value, companyId, assigneeAgentId, prewarmEnabl
   useAgentPrewarm({
     agentId: assigneeAgentId,
     companyId,
+    issueId: props.currentIssueId ?? null,
     mentionedSkillKeys,
     source: "composer",
     enabled: prewarmEnabled,
@@ -1495,7 +1496,7 @@ export function TaskChatComposer({
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
-            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
+            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}

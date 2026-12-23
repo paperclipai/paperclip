@@ -241,6 +241,33 @@ export function RecordRelationTableSection({
     ),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) => {
+      if (visibleItems.length === 0 || !previousData) return undefined;
+      const prevKey = previousQuery?.queryKey;
+      const prevParams =
+        Array.isArray(prevKey) && typeof prevKey[4] === "object" && prevKey[4] !== null
+          ? (prevKey[4] as Record<string, unknown>)
+          : null;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "records" &&
+        prevKey[1] === companyId &&
+        prevKey[2] === "query" &&
+        prevKey[3] === targetDbRef &&
+        prevParams?.relationParentRecordId === record.id &&
+        prevParams?.relationColumnId === column.id
+      ) {
+        const readableIds = new Set(visibleItems.map((i) => i.id));
+        return {
+          ...previousData,
+          pages: previousData.pages.map((page) => ({
+            ...page,
+            records: page.records.filter((r) => readableIds.has(r.id)),
+          })),
+        };
+      }
+      return undefined;
+    },
   });
   const linkedRecordsQueryView = useQueryView(linkedRecordsQuery);
 
@@ -258,6 +285,24 @@ export function RecordRelationTableSection({
     enabled: Boolean(linkPopoverOpen && companyId && targetDbRef),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey;
+      const prevParams =
+        Array.isArray(prevKey) && typeof prevKey[4] === "object" && prevKey[4] !== null
+          ? (prevKey[4] as Record<string, unknown>)
+          : null;
+      if (
+        Array.isArray(prevKey) &&
+        prevKey[0] === "records" &&
+        prevKey[1] === companyId &&
+        prevKey[2] === "query" &&
+        prevKey[3] === targetDbRef &&
+        prevParams?.picker === true
+      ) {
+        return previousData;
+      }
+      return undefined;
+    },
   });
 
   const candidates = useMemo(
@@ -462,6 +507,7 @@ export function RecordRelationTableSection({
   );
 
   const loadedRecords = useMemo(() => {
+    if (visibleItems.length === 0) return [];
     const pages = linkedRecordsQuery.data?.pages ?? [];
     if (pages.length === 0) return [];
     const seen = new Set<string>();
@@ -474,7 +520,7 @@ export function RecordRelationTableSection({
       }
     }
     return flattened;
-  }, [linkedRecordsQuery.data?.pages]);
+  }, [linkedRecordsQuery.data?.pages, visibleItems.length]);
 
   const hasLoadedRecords = loadedRecords.length > 0;
   const resolvedRecords = hasLoadedRecords ? loadedRecords : fallbackRecords;

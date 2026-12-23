@@ -162,6 +162,7 @@ describe("instance settings service", () => {
       enableDreamdataConnector: false,
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
+      enableAzureFoundry: false,
       enableConferenceRoomChat: false,
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
