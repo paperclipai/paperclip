@@ -97,7 +97,7 @@ Use 36px controls for a fine pointer and 44px controls on small or touch screens
 
 Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
 
-With UI Refresh enabled, keep pending questions and confirmations anchored above the composer while the conversation scrolls independently. After 78px of upward scrolling, wait 60ms (`--motion-question-fold-delay`) before folding. On the way down, start opening as soon as the last row appears above the folded card and any controls stacked above it. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Both transitions finish in 400ms with `--motion-question-fold` and `--motion-ease-question-fold`, even if scrolling stops. Keep the manual controls available and switch instantly with reduced motion.
+With UI Refresh enabled, keep pending questions and confirmations anchored above the composer over an invariant resting-height spacer while the conversation scrolls independently. Fold and unfold the card 1:1 with scroll distance across its expanded-minus-compact height so the bottom of the latest message is never covered by the card while scrolling up or down. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Keep the manual controls available and snap cleanly with reduced motion.
 
 ## Elevation & Depth
 
