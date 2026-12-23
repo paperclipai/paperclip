@@ -54,6 +54,7 @@ function isFutureAssignmentTime(value:unknown):boolean {
  * invoke whole domain operations; they cannot assemble lifecycle primitives. */
 export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:Identity<S>) {
   const receiptSignals = createReceiptSignals();
+  const grokOfferSignals = createReceiptSignals();
   const store=STORES[provider];
   const bindingTable=sql.raw(store.binding),assignmentTable=sql.raw(store.assignment),operationTable=sql.raw(store.operation),mailboxTable=sql.raw(store.mailbox);
   const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>;isRunnerConnected?:()=>boolean}>();
@@ -387,7 +388,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           }
           return binding.providerKind === "grok_bot" && !old;
         }));
-        if (offered) publishAssignmentProgress();
+        if (offered) {
+          grokOfferSignals.committed(runId);
+          publishAssignmentProgress();
+        }
       },
       settle:async event=>{
         const p=event.payload,b=eventBinding(p),requestId=z.uuid().parse(p.requestId),outcome=z.record(z.string(),z.unknown()).parse(p.outcome);
@@ -459,6 +463,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   }
   return {
     operation, operationStatus, port,
+    observeGrokOffer: grokOfferSignals.observe,
     submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>) =>
       operation(subject, assignmentId, requestId, "tool", report, undefined, true),
     revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},
