@@ -1,7 +1,6 @@
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import {
   Inbox,
-  ListChecks,
   CircleDot,
   Target,
   LayoutDashboard,
@@ -35,7 +34,6 @@ import { useCompany } from "../context/CompanyContext";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { queryKeys } from "../lib/queryKeys";
-import { useCoordinatorAttentionCount } from "../hooks/useCoordinatorAttentionCount";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useResponsibilitiesEnabled } from "../hooks/useResponsibilitiesEnabled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
@@ -81,15 +79,6 @@ export function Sidebar() {
   const showRecords = experimentalSettings?.enableRecords === true;
   const goalsLinkPending = experimentalSettings === undefined;
   const showGoalsLink = experimentalSettings?.enableGoalsSidebarLink === true;
-  // Decisions (attention home) is an experimental surface (PAP-13481): the nav
-  // item is hidden entirely until the flag is enabled (same no-flash pattern as
-  // showWorkspacesLink — it defaults hidden, so no placeholder is needed).
-  const showDecisions = experimentalSettings?.enableDecisions === true;
-  // The shared "For you" badge: reuses cached feed counts on Decisions /
-  // Needs Attention and uses the lightweight summary endpoint off-surface.
-  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, showDecisions, {
-    refetchInterval: 60_000,
-  });
   // Streamlined left navigation (top-level Projects link + starred children) is
   // now the standard product sidebar (PAP-12472). The former experimental
   // opt-out was retired; classic per-project collapsible mode is no longer
@@ -151,15 +140,6 @@ export function Sidebar() {
             badgeTone={inboxBadge.failedRuns > 0 ? "danger" : "default"}
             alert={inboxBadge.failedRuns > 0}
           />
-          {showDecisions ? (
-            <SidebarNavItem
-              to="/decisions"
-              label="Decisions"
-              icon={ListChecks}
-              badge={attentionCount}
-              badgeLabel="decisions"
-            />
-          ) : null}
           {showStatusCards ? (
             <SidebarNavItem to="/status" label="Status" icon={LayoutGrid} textBadge="beta" />
           ) : null}

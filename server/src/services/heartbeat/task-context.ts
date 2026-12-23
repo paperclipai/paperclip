@@ -611,7 +611,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
   context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
-  context.paperclipInteractiveDecisionViewsEnabled = experimentalInstanceSettings.enableInteractiveDecisionViews === true;
+  context.paperclipInteractiveDecisionViewsEnabled = true;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.

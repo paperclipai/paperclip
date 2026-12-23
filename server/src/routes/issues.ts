@@ -4233,8 +4233,6 @@ export function issueRoutes(
     }) ?? noopTaskWatchdogService();
   const externalObjectsSvc = externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-    enabled: async () =>
-      (await instanceSettings.getExperimental()).enableExternalObjects === true,
   });
   const queuedCommentQueue = createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
@@ -20300,12 +20298,6 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (req.body.kind === "request_decision_view") {
-        const experimental = await instanceSettings.getExperimental();
-        if (experimental.enableInteractiveDecisionViews !== true) {
-          throw notFound("Interactive decision views are not enabled");
-        }
-      }
       if (req.actor.type === "agent") {
         if (
           !(await assertAgentIssueMutationAllowed(req, res, issue, {

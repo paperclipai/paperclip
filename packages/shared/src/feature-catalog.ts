@@ -307,12 +307,12 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableExternalObjects: {
-    title: "External Objects",
+    title: "External Objects (compatibility)",
     description:
-      "Detect external URLs in issues and show resolved status for pull requests, tickets, and other referenced work objects.",
+      "Deprecated compatibility key. External Objects are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableSmokeLab: {
     title: "Smoke Lab",
@@ -346,28 +346,28 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableDecisions: {
-    title: "Decisions",
+    title: "Decisions (compatibility)",
     description:
-      "Show the Decisions item in the main sidebar — the attention home that surfaces tasks awaiting input.",
+      "Deprecated compatibility key. The Decisions sidebar link is retired; stored values are ignored.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
   },
   enableInteractiveDecisionViews: {
-    title: "Interactive Decision Views",
+    title: "Interactive Decision Views (compatibility)",
     description:
-      "Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled.",
+      "Deprecated compatibility key. Interactive Decision Views are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableFastResponses: {
-    title: "Experimental fast responses",
+    title: "Fast responses (compatibility)",
     description:
-      "Allow short acknowledgements while agents begin work. Configure them in Settings → Connections.",
+      "Deprecated compatibility key. Fast responses are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableDecisionPrioritization: {
     title: "Personalized Decisions Prioritization",

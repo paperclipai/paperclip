@@ -108,6 +108,7 @@ export interface InstanceExperimentalSettings {
   enableLegacyComposerSubmit: boolean;
   enableIssuePlanDecompositions: boolean;
   enableExperimentalFileViewer: boolean;
+  /** @deprecated Compatibility key only. External objects are always enabled. */
   enableExternalObjects: boolean;
   enableSmokeLab: boolean;
   enableBuiltInAgents: boolean;
@@ -118,8 +119,9 @@ export interface InstanceExperimentalSettings {
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  /** @deprecated Compatibility key only. The Decisions sidebar link is retired; /decisions remains reachable directly. */
   enableDecisions: boolean;
-  /** Show company connection settings and allow contextual fast-response acknowledgements. */
+  /** @deprecated Compatibility key only. Fast responses are always enabled. */
   enableFastResponses: boolean;
   /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
   enableDecisionPrioritization: boolean;
@@ -182,11 +184,7 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
-  /**
-   * Allow agents to attach sandboxed interactive HTML/JS review and decision
-   * surfaces (`request_decision_view`) to task decisions. Agents only receive
-   * the decision view tool when enabled.
-   */
+  /** @deprecated Compatibility key only. Interactive decision views are always enabled. */
   enableInteractiveDecisionViews: boolean;
   /**
    * Expose the sandboxed `run_paperclip_script` tool (Code Mode) to Paperclip

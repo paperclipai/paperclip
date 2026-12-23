@@ -342,37 +342,12 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(on.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining(tools));
   });
 
-  it("gates request_human_input decision_view behind interactiveDecisionViewsEnabled", async () => {
-    const off = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
-    const offDef = off.definitions().find((tool) => tool.name === "request_human_input")!;
-    const offEnum = ((offDef.inputSchema as { properties?: { interactionKind?: { enum?: string[] } } }).properties?.interactionKind?.enum) ?? [];
-    expect(offEnum).not.toContain("decision_view");
-    expect(String(offDef.description)).not.toContain("decision_view");
-
-    await expect(
-      off.execute({
-        tool: "request_human_input",
-        callId: randomUUID(),
-        arguments: {
-          idempotencyKey: "dv-off-1",
-          interactionKind: "decision_view",
-          title: "Review replies",
-          prompt: "Review drafted customer replies",
-          continuationPolicy: "wake_assignee",
-          payload: { html: "<div>Hello</div>" },
-        },
-      }),
-    ).rejects.toMatchObject({
-      status: 404,
-      message: "Interactive decision views are not enabled on this instance",
-    });
-
+  it("always exposes and executes request_human_input decision_view", async () => {
     const on = new PaperclipRunnerToolAuthority(db, {
       companyId,
       agentId,
       issueId,
       runId,
-      interactiveDecisionViewsEnabled: true,
     });
     const onDef = on.definitions().find((tool) => tool.name === "request_human_input")!;
     const onEnum = ((onDef.inputSchema as { properties?: { interactionKind?: { enum?: string[] } } }).properties?.interactionKind?.enum) ?? [];

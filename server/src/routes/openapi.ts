@@ -8102,11 +8102,11 @@ registry.registerPath({
 // ─── Instance settings ────────────────────────────────────────────────────────
 
 // Agents cannot read or write experimental settings; the person turns a feature on in the UI.
-const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Decisions via enableDecisions) are turned on or off by an instance admin in "
+const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Status Cards via enableStatusCards) are turned on or off by an instance admin in "
   + "Experimental settings at /<prefix>/company/settings/instance/experimental. Agent credentials cannot read or change these settings, "
   + "so do not claim a change: link that page as [Experimental settings](/<prefix>/company/settings/instance/experimental), name the feature's setting, and reply.";
 // When the hosting operator hides the Experimental page, it redirects away, so name the operator instead.
-const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Decisions via enableDecisions) are controlled by the hosting operator on this instance, "
+const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Status Cards via enableStatusCards) are controlled by the hosting operator on this instance, "
   + "so no Paperclip page offers that change. Agent credentials cannot read or change these settings, "
   + "so do not claim a change or search for another route: reply that the hosting operator controls it.";
 

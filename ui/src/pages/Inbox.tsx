@@ -966,7 +966,6 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
 
   useEffect(() => {
     setBreadcrumbs([{ label: surfaceLabel }]);
@@ -1959,15 +1958,6 @@ function StreamlinedInbox({
       issueFilters: { ...previous.issueFilters, ...patch },
     }));
   }, [updateFilterPreferences]);
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || issueFilters.externalObjectStatuses.length === 0) return;
-    updateIssueFilters({ externalObjectStatuses: [] });
-  }, [
-    experimentalSettingsLoaded,
-    externalObjectsEnabled,
-    issueFilters.externalObjectStatuses.length,
-    updateIssueFilters,
-  ]);
   const updateAllCategoryFilter = useCallback((value: InboxCategoryFilter) => {
     updateFilterPreferences((previous) => ({ ...previous, allCategoryFilter: value }));
   }, [updateFilterPreferences]);
@@ -2856,7 +2846,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly
@@ -2961,7 +2951,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly

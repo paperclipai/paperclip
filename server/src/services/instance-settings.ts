@@ -16,7 +16,6 @@ import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
-import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { setResolvedCloudTrialInferenceEnabled } from "./cloud-posthog-cohort.js";
 import type { Db } from "@paperclipai/db";
@@ -287,7 +286,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
-      enableExternalObjects: parsed.data.enableExternalObjects ?? false,
+      // External Objects graduated from Experimental; ignore historical off values.
+      enableExternalObjects: true,
       enableSmokeLab: parsed.data.enableSmokeLab ?? false,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
       enableBetaSkills: parsed.data.enableBetaSkills ?? false,
@@ -295,8 +295,10 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableStatusCards: parsed.data.enableStatusCards ?? false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
       enableRecords: parsed.data.enableRecords ?? false,
-      enableDecisions: parsed.data.enableDecisions ?? false,
-      enableFastResponses: parsed.data.enableFastResponses ?? false,
+      // Decisions sidebar link was retired; ignore historical on values.
+      enableDecisions: false,
+      // Fast responses graduated from Experimental; ignore historical off values.
+      enableFastResponses: true,
       enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
       enableServerInfoDebugView: parsed.data.enableServerInfoDebugView ?? false,
@@ -312,7 +314,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
-      enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
+      // Interactive decision views graduated from Experimental; ignore historical off values.
+      enableInteractiveDecisionViews: true,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
@@ -356,7 +359,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
-    enableExternalObjects: false,
+    enableExternalObjects: true,
     enableSmokeLab: false,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
@@ -365,7 +368,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableResponsibilities: false,
     enableRecords: false,
     enableDecisions: false,
-    enableFastResponses: false,
+    enableFastResponses: true,
     enableDecisionPrioritization: false,
     enableGoalsSidebarLink: false,
     enableServerInfoDebugView: false,
@@ -378,7 +381,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableOwnerInstanceAdmin: false,
     enableSandboxDuplexBridge: false,
     enableMcpTasks: false,
-    enableInteractiveDecisionViews: false,
+    enableInteractiveDecisionViews: true,
     enableCodeMode: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
@@ -414,7 +417,8 @@ export function applyManagedExperimentalOverlay(
   >) {
     // Existing Cloud stack configs may still carry retired flags. Accept the
     // document during rollout, but never let retired flags disable Apps, Agent Chat, MCP aggregators,
-    // Assistant connections (MCP), the AWS connector, GitHub review bots, Dreamdata, or memory connectors.
+    // Assistant connections (MCP), the AWS connector, GitHub review bots, Dreamdata, memory connectors,
+    // External Objects, Fast responses, or Interactive Decision Views.
     if (
       key === "enableApps"
       || key === "enableAgentChat"
@@ -424,6 +428,9 @@ export function applyManagedExperimentalOverlay(
       || key === "enableGitHubReviewBots"
       || key === "enableDreamdataConnector"
       || key === "enableMemoryConnectors"
+      || key === "enableExternalObjects"
+      || key === "enableFastResponses"
+      || key === "enableInteractiveDecisionViews"
     ) continue;
     next[key] = value;
     managedKeys[key] = { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY };
@@ -700,6 +707,9 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableGitHubReviewBots"
           || key === "enableDreamdataConnector"
           || key === "enableMemoryConnectors"
+          || key === "enableExternalObjects"
+          || key === "enableFastResponses"
+          || key === "enableInteractiveDecisionViews"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {
           throw forbidden(`${key} is enabled by Paperclip Cloud and cannot be disabled on this instance`, {
@@ -762,7 +772,6 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
         if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse || toExperimentalView(current.experimental).enableNativeRunner !== toExperimentalView(nextExperimental).enableNativeRunner) await notifyMuseContactVerification(tx);
-        if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {
           await notifyRunDispatch(tx);
