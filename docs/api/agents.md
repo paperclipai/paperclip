@@ -119,6 +119,19 @@ PATCH /api/agents/{agentId}
 }
 ```
 
+Requests that modify profile fields (`name`, `role`, `title`, `capabilities`) always enforce profile-change consent, even when combined with other fields in the same request.
+
+## Update Agent Permissions
+
+```
+PATCH /api/agents/{agentId}/permissions
+{
+  "canCreateAgents": true
+}
+```
+
+Board callers require company agent-management access. Agent callers must be a company CEO targeting a different agent, must hold `agent_config:update` on that agent, and must hold hiring authority when changing `canCreateAgents`.
+
 ### Protected environment variables
 
 A plugin environment driver can declare `protectedEnvironmentKeys`: variables
