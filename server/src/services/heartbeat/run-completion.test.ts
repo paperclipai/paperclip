@@ -3284,6 +3284,119 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       attemptCount: 1, evidence: { runId: "other-run" } });
   });
 
+  it.each([
+    {
+      label: "HTTP 502 JsonRpcCallError",
+      cause: () => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Request failed with status code 502" }),
+      expectedCategory: "overloaded",
+      expectedHttpStatus: 502,
+    },
+    {
+      label: "PLUGIN_RPC_ERROR_CODES.TIMEOUT JsonRpcCallError",
+      cause: () => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: 'RPC call "environmentSyncIn" timed out after 300000ms' }),
+      expectedCategory: "timeout",
+      expectedHttpStatus: undefined,
+    },
+  ] as const)("classifies retryable RemoteWorkspaceRestoreError wrapping $label as environment_provider_unavailable and defers Sentry reporting", async ({ cause, expectedCategory, expectedHttpStatus }) => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Restore outage task",
+      status: "blocked",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, f.run.id));
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+    const error = new RemoteWorkspaceRestoreError("sandbox_restore", true, cause());
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "environment_provider_unavailable",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        remoteWorkspaceRestore: { step: "sandbox_restore", retryable: true },
+        providerFailure: {
+          phase: "startup",
+          category: expectedCategory,
+          retryability: "transient",
+          ...(expectedHttpStatus !== undefined ? { httpStatus: expectedHttpStatus } : {}),
+        },
+      },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String), expect.objectContaining({ keepIdleOnFailure: true }));
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id))).toHaveLength(0);
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).toMatchObject({ phase: "setup", environmentProviderRetry: "pending" });
+    expect(reportRunFailure).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "environment_provider_unavailable" }),
+      expect.objectContaining({ phase: "setup", error, environmentProviderRetry: "scheduled" }),
+    );
+  });
+
+  it("keeps non-retryable RemoteWorkspaceRestoreError wrapping HTTP 502 JsonRpcCallError as remote_workspace_restore_failed without auto-retry", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Dirty restore refusal",
+      status: "blocked",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, f.run.id));
+    const rpc502 = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Request failed with status code 502" });
+    const error = new RemoteWorkspaceRestoreError("sandbox_restore", false, rpc502);
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "remote_workspace_restore_failed",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        remoteWorkspaceRestore: { step: "sandbox_restore", retryable: false },
+      },
+    });
+    expect(failed.resultJson).not.toHaveProperty("providerFailure");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).not.toHaveProperty("environmentProviderRetry");
+    expect(write?.[3]).not.toHaveProperty("remoteWorkspaceRestoreRetry");
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id));
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ cause: "remote_workspace_restore_failed" });
+  });
+
+  it.each(["scheduled", "not_scheduled"] as const)("defers Sentry reporting for a retryable non-RPC RemoteWorkspaceRestoreError until retry is %s", async scenario => {
+    const f = await fixture();
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(
+      scenario === "scheduled"
+        ? ({ outcome: "scheduled" } as never)
+        : ({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 } as never),
+    );
+    const error = new RemoteWorkspaceRestoreError(
+      "sandbox_restore",
+      true,
+      new RemoteWorkspaceOperationError("remote_workspace_operation_failed: operation=restore exit=1; remote_workspace_restore_failed: stage=extract code=EIO exit=1"),
+    );
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).toMatchObject({ phase: "setup", remoteWorkspaceRestoreRetry: "pending" });
+    expect(reportRunFailure).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "remote_workspace_restore_failed" }),
+      expect.objectContaining({ phase: "setup", error, remoteWorkspaceRestoreRetry: scenario }),
+    );
+  });
+
   it("records a lease lost before dispatch as a retryable host stop, not an opaque setup failure", async () => {
     const f = await fixture();
     f.controller.abort(new LegacyControllerLeaseLostError("renewal_rejected"));
