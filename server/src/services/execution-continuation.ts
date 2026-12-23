@@ -19,6 +19,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { isProviderInputLimitError } from "./provider-input-limit.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
 const maxRequeueChain = 32;
@@ -454,7 +455,8 @@ export async function buildExecutionContinuation(input: {
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot })
+          .select({ context: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status,
+            errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
           .from(heartbeatRuns)
           .where(
             and(
@@ -467,8 +469,17 @@ export async function buildExecutionContinuation(input: {
       )[0]
     : null;
   const priorEnvelope = object(previousRun?.context?.executionContinuation);
+  const priorInputRejected = previousRun?.status === "failed" &&
+    isProviderInputLimitError(previousRun.errorCode, previousRun.error);
+  const priorDelta = object(priorEnvelope.resumeDelta).messages;
+  // A rejected turn adds nothing to provider history. Only its earlier baseline
+  // can still be present in the provider session.
+  const rejectedMessageIds = priorInputRejected && Array.isArray(priorDelta)
+    ? new Set(priorDelta.map(message => object(message).id))
+    : null;
   const deliveredMessages = Array.isArray(priorEnvelope.messages)
-    ? priorEnvelope.messages.map(object)
+    ? priorEnvelope.messages.map(object).filter(message =>
+        !priorInputRejected || (rejectedMessageIds !== null && !rejectedMessageIds.has(message.id)))
     : null;
   const resumeDelta =
     deliveredMessages && input.previousContextRunId
