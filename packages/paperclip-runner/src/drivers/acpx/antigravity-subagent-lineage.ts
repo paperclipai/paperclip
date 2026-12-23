@@ -45,6 +45,20 @@ export type AntigravitySwarmDelegationMeta =
   | {
       action: "stop";
       name: string;
+    }
+  | {
+      action: "progress";
+      delegationId: string;
+      name?: string | null;
+      model?: string | null;
+      summary?: string | null;
+      progress?: string | null;
+      state?: AcpxSubagentState | null;
+      result?: string | null;
+    }
+  | {
+      action: "child_tool";
+      delegationId: string;
     };
 
 export interface AntigravitySwarmEventAnnotation {
@@ -198,7 +212,9 @@ export interface AntigravitySubagentLineageTracker<
 
 export function createAntigravitySubagentLineageTracker<
   T extends AcpRuntimeEventShape & AntigravitySwarmEventAnnotation,
->(): AntigravitySubagentLineageTracker<T> {
+>(
+  projectToolCallId: (toolCallId: string) => string = (id) => id,
+): AntigravitySubagentLineageTracker<T> {
   const invokeSubagents = new Map<string, AcpxSubagentIdentity>();
   const swarmSubagents = new Map<string, { helperKey: string; identity: AcpxSubagentIdentity }>();
   const swarmBatchIds = new Map<string, string[]>();
@@ -208,6 +224,75 @@ export function createAntigravitySubagentLineageTracker<
   const track = (event: T): T & AcpxSubagentAnnotations => {
     if (event.type !== "tool_call" || typeof event.toolCallId !== "string" || !event.toolCallId) {
       return event;
+    }
+    const annotatedMeta = event.paperclipAntigravitySwarm;
+    if (annotatedMeta?.action === "child_tool") {
+      const parentId = shortText(annotatedMeta.delegationId, 160);
+      if (!parentId) return event;
+      return { ...event, paperclipParentToolCallId: projectToolCallId(parentId) };
+    }
+    if (annotatedMeta?.action === "progress") {
+      const targetId = shortText(annotatedMeta.delegationId, 160);
+      if (!targetId) return { ...event, paperclipSuppressToolExecution: true };
+      const nextProgress = shortText(annotatedMeta.progress, 240);
+      const nextModel = shortText(annotatedMeta.model, 240);
+      const nextSummary = shortText(annotatedMeta.summary, 4_000);
+      const nextResult = boundedResult(shortText(annotatedMeta.result, MAX_RESULT_CHARS));
+      const trackedSwarm = swarmSubagents.get(targetId);
+      if (trackedSwarm) {
+        const previous = trackedSwarm.identity;
+        const nextState =
+          previous.state === "completed" || previous.state === "failed" || previous.state === "interrupted"
+            ? previous.state
+            : (annotatedMeta.state ?? previous.state ?? "running");
+        const updated: AcpxSubagentIdentity = {
+          ...previous,
+          delegationId: targetId,
+          model: nextModel ?? previous.model,
+          description: nextSummary ?? previous.description,
+          progress: nextProgress ?? previous.progress,
+          state: nextState,
+          result: nextResult ?? previous.result,
+        };
+        remember(swarmSubagents, targetId, { helperKey: trackedSwarm.helperKey, identity: updated });
+        if (nextState === "completed" || nextState === "failed" || nextState === "interrupted") {
+          if (activeSwarmHelpers.get(trackedSwarm.helperKey) === targetId) {
+            activeSwarmHelpers.delete(trackedSwarm.helperKey);
+          }
+        }
+        return {
+          ...event,
+          toolCallId: targetId,
+          paperclipSubagent: updated,
+          paperclipSuppressToolExecution: true,
+        };
+      }
+      const trackedInvoke = invokeSubagents.get(targetId);
+      if (trackedInvoke) {
+        const nextState =
+          trackedInvoke.state === "completed" ||
+          trackedInvoke.state === "failed" ||
+          trackedInvoke.state === "interrupted"
+            ? trackedInvoke.state
+            : (annotatedMeta.state ?? trackedInvoke.state ?? "running");
+        const updated: AcpxSubagentIdentity = {
+          ...trackedInvoke,
+          delegationId: targetId,
+          model: nextModel ?? trackedInvoke.model,
+          description: nextSummary ?? trackedInvoke.description,
+          progress: nextProgress ?? trackedInvoke.progress,
+          state: nextState,
+          result: nextResult ?? trackedInvoke.result,
+        };
+        remember(invokeSubagents, targetId, updated);
+        return {
+          ...event,
+          toolCallId: targetId,
+          paperclipSubagent: updated,
+          paperclipSuppressToolExecution: true,
+        };
+      }
+      return { ...event, paperclipSuppressToolExecution: true };
     }
     const toolCallId = event.toolCallId;
     const status = normalizedStatus(event.status);
@@ -367,7 +452,7 @@ export function createAntigravitySubagentLineageTracker<
     const settledEvents: Array<AcpRuntimeEventShape & AcpxSubagentAnnotations> = [];
     for (const [helperKey, spawnToolCallId] of activeSwarmHelpers) {
       const tracked = swarmSubagents.get(spawnToolCallId);
-      if (!tracked || tracked.identity.state !== "running") continue;
+      if (!tracked || (tracked.identity.state !== "running" && tracked.identity.state !== "waiting")) continue;
       const settled: AcpxSubagentIdentity = {
         ...tracked.identity,
         delegationId: spawnToolCallId,
@@ -385,7 +470,7 @@ export function createAntigravitySubagentLineageTracker<
     activeSwarmHelpers.clear();
     pendingStopCalls.clear();
     for (const [callId, identity] of invokeSubagents) {
-      if (!identity.async || identity.state !== "running") continue;
+      if (!identity.async || (identity.state !== "running" && identity.state !== "waiting")) continue;
       const settled: AcpxSubagentIdentity = {
         ...identity,
         delegationId: callId,

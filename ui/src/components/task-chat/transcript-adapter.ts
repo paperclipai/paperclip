@@ -629,15 +629,18 @@ function mergeDelegationChildren(
     const summary = child.summary ?? prev.summary;
     const prompt = child.prompt ?? prev.prompt;
     const result = child.result ?? prev.result;
+    const activeStatus = child.status === "running" || child.status === "waiting";
+    const progress = child.progress ?? (activeStatus ? prev.progress : undefined);
     return {
       ...child,
       title: role ?? (child.title !== "Subagent" ? child.title : prev.title),
       role,
       model,
       summary,
+      progress,
       prompt,
       result,
-      metadata: [model, child.progress].filter(Boolean).join(" · ") || undefined,
+      metadata: [model, progress].filter(Boolean).join(" · ") || undefined,
     };
   });
 }
@@ -2107,17 +2110,17 @@ function subagentStatus(
   if (raw === "completed" || raw === "closed") return "completed";
   if (raw === "failed") return "failed";
   if (raw === "interrupted" || raw === "cancelled") return "cancelled";
-  // A child still running after its run settled was cut off.
+  if (raw === "waiting") return running ? "waiting" : "cancelled";
   return running ? "running" : "cancelled";
 }
 
-/** One subagent per delegation child; the first child owns nested tools. */
 function subagentsFromDelegation(
   item: TaskChatProviderActivityItem,
   running: boolean,
 ): TaskChatSubagent[] {
   return item.children.map((child) => {
     const status = subagentStatus(child.status, running);
+    const active = status === "running" || status === "waiting";
     return {
       id: `${item.id}:${child.id}`,
       agentType: child.role ?? child.title ?? "Subagent",
@@ -2125,13 +2128,11 @@ function subagentsFromDelegation(
       prompt: child.prompt,
       model: child.model,
       status,
-      progressSummary: status === "running" ? child.progress : undefined,
+      progressSummary: active ? child.progress : undefined,
       startedAtMs: item.startedAtMs ?? null,
-      finishedAtMs: status === "running" ? null : (item.updatedAtMs ?? null),
+      finishedAtMs: active ? null : (item.updatedAtMs ?? null),
       activity: [],
-      // Providers without a dedicated result (Cursor) keep their activity
-      // text in `activitySummary`; keep it readable once the child settles.
-      result: child.result ?? (status === "running" ? undefined : child.progress),
+      result: child.result ?? (active ? undefined : child.progress),
     };
   });
 }
@@ -2202,8 +2203,9 @@ export function buildTurnTimelineRows(
     if (item.kind === "tool" && item.parentToolUseId) {
       const parent = subagentByExecutionId.get(item.parentToolUseId);
       if (parent) {
+        const parentActive = parent.status === "running" || parent.status === "waiting";
         parent.activity.push(
-          parent.status === "running" || item.status !== "in_progress"
+          parentActive || item.status !== "in_progress"
             ? item
             : { ...item, status: parent.status === "failed" ? "failed" : "completed" },
         );
@@ -2220,8 +2222,9 @@ export function buildTurnTimelineRows(
         ? subagentByExecutionId.get(item.parentToolUseId)
         : undefined;
       if (parent) {
+        const parentActive = parent.status === "running" || parent.status === "waiting";
         parent.activity.push(
-          parent.status === "running" || item.status !== "running"
+          parentActive || item.status !== "running"
             ? item
             : { ...item, status: parent.status === "failed" ? "failed" : "completed" },
         );

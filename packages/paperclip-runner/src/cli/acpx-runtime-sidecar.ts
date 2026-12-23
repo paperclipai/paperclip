@@ -821,7 +821,7 @@ function createRuntimeEventStep(
   // swarm annotations before they are dropped at this boundary. Only display
   // data leaves: a schema-checked delegation rich event and any child parent id.
   const antigravitySubagents = initializedAgent === "antigravity"
-    ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>()
+    ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
     : null;
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
