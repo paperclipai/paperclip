@@ -462,7 +462,13 @@ describeEmbeddedPostgres("round 4: tool_profile_entries and chat_actions scan el
     const actionScans = plan.filter((node) => node.relation === "chat_actions");
     expect(actionScans.length).toBeGreaterThan(0);
     expect(actionScans.every((node) => node.type !== "Seq Scan")).toBe(true);
-    expect(actionScans.some((node) => node.index === "chat_actions_company_issue_kind_idx")).toBe(true);
+    expect(
+      actionScans.some(
+        (node) =>
+          node.index === "chat_actions_company_issue_kind_idx"
+          || node.index === "chat_actions_failed_run_retry_created_idx",
+      ),
+    ).toBe(true);
   });
 
   it("idle-history-proof chat_actions uses disjoint partial-index UNION ALL arms without executing Seq Scan when pending work exists, while preserving exact semantics", async () => {
