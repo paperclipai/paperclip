@@ -413,7 +413,7 @@ function StatusBox({ label, value }: { label: string; value: string }) {
 
 function GrokBotSetting({ runnerHidden }: { runnerHidden: boolean }) {
   const client = useQueryClient();
-  const query = useQuery(experimentalSettingsQueryOptions);
+  const query = useQuery({ ...experimentalSettingsQueryOptions, refetchOnWindowFocus: true });
   const view = useQueryView(query);
   const update = useMutation({
     mutationFn: (enabled: boolean) => instanceSettingsApi.updateExperimental({ enableGrokBot: enabled }),
