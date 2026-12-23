@@ -167,7 +167,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       )}
 
       {!hidesExperimentalSetting(hiddenSettings, "enableGrokBot") && (
-        <GrokBotSetting runnerHidden={hidesExperimentalSetting(hiddenSettings, "enableNativeRunner")} />
+        <GrokBotSetting />
       )}
 
       {showCensorUsernameInLogs && (
@@ -411,7 +411,7 @@ function StatusBox({ label, value }: { label: string; value: string }) {
   );
 }
 
-function GrokBotSetting({ runnerHidden }: { runnerHidden: boolean }) {
+function GrokBotSetting() {
   const client = useQueryClient();
   const query = useQuery({ ...experimentalSettingsQueryOptions, refetchOnWindowFocus: true });
   const view = useQueryView(query);
@@ -439,26 +439,18 @@ function GrokBotSetting({ runnerHidden }: { runnerHidden: boolean }) {
     );
   }
   if (!query.data) return <p className="text-sm text-muted-foreground">Loading Grok Bot settings...</p>;
-  const { enableGrokBot, enableNativeRunner, managedKeys } = query.data;
+  const { enableGrokBot, managedKeys } = query.data;
   const managed = managedKeys?.enableGrokBot?.managed === true;
-  const runnerManaged = runnerHidden || managedKeys?.enableNativeRunner?.managed === true;
   return (
     <section className="flex items-start justify-between gap-4">
       <div className="space-y-1.5">
         <h2 className="text-sm font-semibold">Grok Bot</h2>
         <p className="max-w-2xl text-sm text-muted-foreground">
-          Allow organizations on this instance to connect an existing Grok Bot. Requires authenticated public HTTPS
-          and Paperclip Runner. Grok does not report usage or costs. Turning this off stops new assignments and
-          blocks calls from connected Bots.
+          Allow organizations on this instance to connect an existing Grok Bot. Requires authenticated public HTTPS.
+          Grok does not report usage or costs. Turning this off stops new assignments and blocks calls from connected
+          Bots.
         </p>
         {managed && <p className="text-sm text-muted-foreground">Managed by your hosting operator.</p>}
-        {!enableNativeRunner && (
-          <p className="text-sm text-muted-foreground">
-            {runnerManaged
-              ? "Contact your hosting operator to enable Paperclip Runner."
-              : "Enable Paperclip Runner in Settings → Experimental."}
-          </p>
-        )}
         {update.error && <p role="alert" className="text-sm text-destructive">{describeError(update.error).body}</p>}
       </div>
       <ToggleSwitch

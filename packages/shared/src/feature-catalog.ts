@@ -56,14 +56,11 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed", cloudDefault: false, selfHostedDefault: false,
   },
   enableNativeRunner: {
-    title: "Paperclip Runner",
+    title: "Paperclip Runner (Deprecated)",
     description:
-      "Allow explicitly configured local Codex, OpenCode, and qualified ACPX agents to use the experimental Rust Paperclip Runner, including authenticated sandbox ingress when required. Onboarding remains on legacy adapters.",
+      "Compatibility-only key retained for older stored settings and managed configs. Paperclip Runner is always enabled.",
     tier: "managed",
-    cloudDefault: false,
-    // On by default for self-hosted instances. Requires a Rust toolchain (or
-    // PAPERCLIP_RUNNER_BINARY) for `pnpm dev`, which builds runnerd whenever
-    // this is on.
+    cloudDefault: true,
     selfHostedDefault: true,
   },
   enableManagedSandboxOnly: {
@@ -467,7 +464,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableRunnerPreviewIngress: {
     title: "Runner Preview Ingress (Deprecated)",
     description:
-      "Compatibility-only key retained for older managed configs. Runner ingress follows the Paperclip Runner setting.",
+      "Compatibility-only key retained for older managed configs. Runner ingress is always enabled with Paperclip Runner.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

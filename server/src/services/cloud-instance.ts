@@ -24,7 +24,6 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableIsolatedWorkspacesByDefault",
   "enableIssuePlanDecompositions",
   "enableMuse",
-  "enableNativeRunner",
   "enableOpenAiDot",
   "enablePaperclipDeveloperMode",
   "enableRecords",

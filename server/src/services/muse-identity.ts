@@ -173,7 +173,7 @@ export function museIdentity(db: Db) {
   async function enabled(queryOwner?: Pick<Db, "select">) {
     const settings = instanceSettingsService(db);
     const s = queryOwner ? await settings.getExperimentalReadOnly(queryOwner) : await settings.getExperimental();
-    return s.enableMuse && s.enableNativeRunner;
+    return s.enableMuse;
   }
   async function issue(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, familyId: string=randomUUID()): Promise<MuseCredentials> {
     const accessToken=token(), refreshToken=token(), cleanupToken=token(), detectorCleanupToken=token();

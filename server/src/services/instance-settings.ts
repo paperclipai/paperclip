@@ -248,7 +248,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
   if (parsed.success) {
     return {
       enableEnvironments: parsed.data.enableEnvironments ?? false,
-      enableNativeRunner: parsed.data.enableNativeRunner ?? true,
+      // Paperclip Runner graduated from Experimental; ignore historical off values.
+      enableNativeRunner: true,
       enableAiConnectionRouters: parsed.data.enableAiConnectionRouters ?? false,
       enableManagedSandboxOnly: parsed.data.enableManagedSandboxOnly ?? false,
       enableIsolatedWorkspaces: parsed.data.enableIsolatedWorkspaces ?? false,
@@ -417,13 +418,14 @@ export function applyManagedExperimentalOverlay(
   >) {
     // Existing Cloud stack configs may still carry retired flags. Accept the
     // document during rollout, but never let retired flags disable Apps, Agent Chat, MCP aggregators,
-    // Assistant connections (MCP), the AWS connector, GitHub review bots, Dreamdata, memory connectors,
-    // External Objects, Fast responses, or Interactive Decision Views.
+    // Assistant connections (MCP), Paperclip Runner, the AWS connector, GitHub review bots, Dreamdata,
+    // memory connectors, External Objects, Fast responses, or Interactive Decision Views.
     if (
       key === "enableApps"
       || key === "enableAgentChat"
       || key === "enableMcpAggregators"
       || key === "enablePublicMcp"
+      || key === "enableNativeRunner"
       || key === "enableAwsConnector"
       || key === "enableGitHubReviewBots"
       || key === "enableDreamdataConnector"
@@ -490,7 +492,7 @@ export function applyCloudCatalogDefaults(
  * `updateExperimental` persists the whole normalized object, and the schema
  * normalizes an omitted flag to its self-hosted default. Without this step an
  * unrelated experimental write (say, turning on Decisions) would store
- * `enableNativeRunner: true` or `enableChatConnectors: false` on a managed
+ * `enableChatConnectors: false` on a managed
  * instance whose tenant row had never mentioned the flag; every later read
  * would then treat the stored boolean as an explicit tenant choice and stop
  * re-asserting the Cloud default.
@@ -703,6 +705,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
         if (
           key === "enablePublicMcp"
+          || key === "enableNativeRunner"
           || key === "enableAwsConnector"
           || key === "enableGitHubReviewBots"
           || key === "enableDreamdataConnector"
@@ -771,7 +774,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-        if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse || toExperimentalView(current.experimental).enableNativeRunner !== toExperimentalView(nextExperimental).enableNativeRunner) await notifyMuseContactVerification(tx);
+        if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse) await notifyMuseContactVerification(tx);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {
           await notifyRunDispatch(tx);

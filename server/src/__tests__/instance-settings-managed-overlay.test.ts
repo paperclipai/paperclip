@@ -147,6 +147,7 @@ describe("instanceSettingsService managed overlay", () => {
             key !== "enableApps"
             && key !== "enableMcpAggregators"
             && key !== "enablePublicMcp"
+            && key !== "enableNativeRunner"
             && key !== "enableAwsConnector"
             && key !== "enableGitHubReviewBots"
             && key !== "enableDreamdataConnector"
@@ -158,6 +159,7 @@ describe("instanceSettingsService managed overlay", () => {
       );
       for (const key of Object.keys(features).filter((key) =>
         key !== "enablePublicMcp"
+        && key !== "enableNativeRunner"
         && key !== "enableAwsConnector"
         && key !== "enableGitHubReviewBots"
         && key !== "enableDreamdataConnector"
@@ -218,7 +220,7 @@ describe("instanceSettingsService managed overlay", () => {
     const runtimeEnv = {
       ...managedEnv(JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
-        features: { enableStatusCards: true, enableChatConnectors: false, enableNativeRunner: true },
+        features: { enableStatusCards: true, enableChatConnectors: false, enableEnvironments: true },
         plugins: { autoInstall: [] },
       })),
       PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
@@ -226,10 +228,10 @@ describe("instanceSettingsService managed overlay", () => {
     const service = instanceSettingsService(db, { runtimeEnv });
     const managedKeys = {
       enableStatusCards: { managed: true, managedBy: "paperclip-cloud" },
-      enableNativeRunner: { managed: true, managedBy: "paperclip-cloud" },
+      enableEnvironments: { managed: true, managedBy: "paperclip-cloud" },
     };
     expect(await service.getExperimental()).toMatchObject({
-      enableStatusCards: true, enableChatConnectors: false, enableNativeRunner: true, managedKeys,
+      enableStatusCards: true, enableChatConnectors: false, enableEnvironments: true, managedKeys,
     });
     expect(persistedSets).toHaveLength(0);
 
@@ -237,7 +239,7 @@ describe("instanceSettingsService managed overlay", () => {
       const updated = await service.updateExperimental({ enableChatConnectors: enabled });
       Object.assign(row, persistedSets.at(-1));
       const expected = {
-        enableStatusCards: true, enableChatConnectors: enabled, enableNativeRunner: true, managedKeys,
+        enableStatusCards: true, enableChatConnectors: enabled, enableEnvironments: true, managedKeys,
       };
       expect(updated.experimental).toMatchObject(expected);
       const restored = instanceSettingsService(db, { runtimeEnv });
@@ -246,24 +248,24 @@ describe("instanceSettingsService managed overlay", () => {
       expect(row.experimental).not.toHaveProperty("managedKeys");
       expect(row.experimental).not.toHaveProperty("enableStatusCards");
     }
-    expect((await service.updateExperimental({ enableNativeRunner: true })).experimental.enableNativeRunner).toBe(true);
+    expect((await service.updateExperimental({ enableEnvironments: true })).experimental.enableEnvironments).toBe(true);
 
     const changedDefaults = instanceSettingsService(db, { runtimeEnv: {
       ...runtimeEnv,
       PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
-        features: { enableStatusCards: false, enableChatConnectors: true, enableNativeRunner: true },
+        features: { enableStatusCards: false, enableChatConnectors: true, enableEnvironments: true },
         plugins: { autoInstall: [] },
       }),
     } });
     expect(await changedDefaults.getExperimental()).toMatchObject({
-      enableStatusCards: false, enableChatConnectors: true, enableNativeRunner: true,
+      enableStatusCards: false, enableChatConnectors: true, enableEnvironments: true,
     });
 
     const production = instanceSettingsService(db, { runtimeEnv: { ...runtimeEnv, PAPERCLIP_PRIMARY_HOST: "team.paperclip.app" } });
     expect(await production.getExperimental()).toMatchObject({
-      enableChatConnectors: false, enableNativeRunner: true,
-      managedKeys: { enableChatConnectors: { managed: true }, enableNativeRunner: { managed: true } },
+      enableChatConnectors: false, enableEnvironments: true,
+      managedKeys: { enableChatConnectors: { managed: true }, enableEnvironments: { managed: true } },
     });
   });
 
@@ -339,6 +341,34 @@ describe("instanceSettingsService managed overlay", () => {
     })) });
     expect(await service.updateExperimental({ enableDreamdataConnector: false, enableMemoryConnectors: false }))
       .toMatchObject({ experimental: { enableDreamdataConnector: true, enableMemoryConnectors: true } });
+  });
+
+  it.each([{}, { enableNativeRunner: false }])(
+    "keeps Paperclip Runner on with legacy stored and managed values: %j",
+    async (stored) => {
+      const { db } = stubDb(settingsRow(stored));
+      const service = instanceSettingsService(db, { runtimeEnv: managedEnv(JSON.stringify({
+        v: 1, mode: "cloud", catalogVersion: "legacy",
+        features: { enableNativeRunner: false },
+        plugins: { autoInstall: [] },
+      })) });
+      const experimental = await service.getExperimental();
+      expect(experimental.enableNativeRunner).toBe(true);
+      expect(experimental.managedKeys).not.toHaveProperty("enableNativeRunner");
+      expect(await service.updateExperimental({ enableNativeRunner: false }))
+        .toMatchObject({ experimental: { enableNativeRunner: true } });
+    },
+  );
+
+  it("accepts an old client's write of the retired Paperclip Runner key while Cloud lists it as on", async () => {
+    const { db } = stubDb(settingsRow({}));
+    const service = instanceSettingsService(db, { runtimeEnv: managedEnv(JSON.stringify({
+      v: 1, mode: "cloud", catalogVersion: "test",
+      features: { enableNativeRunner: true },
+      plugins: { autoInstall: [] },
+    })) });
+    expect(await service.updateExperimental({ enableNativeRunner: false }))
+      .toMatchObject({ experimental: { enableNativeRunner: true } });
   });
 
   it("persists chat connector opt-in and reads it back after service reconstruction", async () => {
