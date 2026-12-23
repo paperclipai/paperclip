@@ -81,6 +81,7 @@ const apiPrefixes: Record<string, string> = {
   "inbox-dismissals.ts": "/api",
   "instance-database-backups.ts": "/api",
   "instance-server-metrics.ts": "/api",
+  "runtime-perf-diagnostics.ts": "/api",
   "instance-settings.ts": "/api",
   "issues.ts": "/api",
   "issue-document-batch.ts": "/api",
@@ -105,9 +106,8 @@ const apiPrefixes: Record<string, string> = {
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
-  "summary-slots.ts": "/api",
-  "status-cards.ts": "/api",
   "records.ts": "/api",
+  "records-export.ts": "/api",
   "records-history.ts": "/api",
   "records-trust.ts": "/api",
   "coordination.ts": "/api",
@@ -771,7 +771,7 @@ describe("openapi routes", () => {
     for (const operation of [experimental.get, experimental.patch]) {
       expect(operation.description).toContain("[Experimental settings](/<prefix>/company/settings/instance/experimental)");
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
-      expect(operation.description).toContain("Decisions via enableDecisions");
+      expect(operation.description).toContain("Status Cards via enableStatusCards");
     }
   });
 
@@ -782,24 +782,6 @@ describe("openapi routes", () => {
       expect(operation.description).toContain("controlled by the hosting operator");
       expect(operation.description).not.toContain("/instance/experimental");
     }
-  });
-
-  it("tells agents that archiving keeps a status card and where a person restores it", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const patch = res.body.paths["/api/status-cards/{id}"].patch;
-    expect(patch.description).toContain("it is not deleted");
-    expect(patch.description).toContain("give them the returned href as a Markdown link");
-    expect(patch.description).toContain("Restoring (archived: false) starts a fresh full summary");
-  });
-
-  it("tells agents that creating or refreshing a status card only queues the summarizer, so they reply now with its link", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const create = res.body.paths["/api/companies/{companyId}/status-cards"].post;
-    expect(create.description).toContain("The response is returned before any summary exists");
-    expect(create.description).toContain("reply now with the returned href as a Markdown link");
-    const refresh = res.body.paths["/api/status-cards/{id}/refresh"].post;
-    expect(refresh.description).toContain("Queues a refresh; it does not return a new summary");
-    expect(refresh.description).toContain("Do not sleep or poll for it: reply now that the refresh is queued, with the returned card.href");
   });
 
   it("documents exact failed-run selection and durable accepted retry responses", async () => {

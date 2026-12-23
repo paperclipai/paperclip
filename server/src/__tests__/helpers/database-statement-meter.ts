@@ -62,6 +62,16 @@ export function meterDatabaseStatements(db: Db, databaseUrl: string) {
         return pending;
       };
     }
+    const reserve = target.reserve;
+    if (typeof reserve === "function") {
+      target.reserve = function (this: unknown, ...args: unknown[]) {
+        const pending = Reflect.apply(reserve, this, args) as PromiseLike<unknown>;
+        return Promise.resolve(pending).then((reserved) => {
+          visit(reserved, false);
+          return reserved;
+        });
+      } satisfies Method;
+    }
     for (const method of ["begin", "savepoint"]) {
       const original = target[method];
       if (typeof original !== "function") continue;

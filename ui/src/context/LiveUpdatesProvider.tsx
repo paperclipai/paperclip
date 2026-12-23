@@ -2942,34 +2942,6 @@ function invalidateActivityQueries(
     return;
   }
 
-  if (entityType === "summary_slot") {
-    // The Summarizer's authoritative PUT logs `summary_slot.write`; refresh the
-    // affected slot + its revisions so the finished summary lands instantly
-    // instead of waiting for the card's 3s generating poll tick.
-    const scopeKind = readString(details?.scopeKind);
-    const slotKey = readString(details?.slotKey);
-    const scopeId = readString(details?.scopeId);
-    if (scopeKind && slotKey) {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.summarySlots.detail(
-          companyId,
-          scopeKind,
-          slotKey,
-          scopeId,
-        ),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.summarySlots.revisions(
-          companyId,
-          scopeKind,
-          slotKey,
-          scopeId,
-        ),
-      });
-    }
-    return;
-  }
-
   if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }

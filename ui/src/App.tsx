@@ -10,7 +10,6 @@ import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
-import { StatusCardsExperimentalGate } from "./components/StatusCardsExperimentalGate";
 import { instanceSettingsApi } from "./api/instanceSettings";
 import { queryKeys } from "./lib/queryKeys";
 import { CloudManagedPageGate } from "./components/CloudManagedPageGate";
@@ -86,7 +85,6 @@ const ProjectWorkspaceDetail = lazy(() => import("./pages/ProjectWorkspaceDetail
 const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ default: module.Workspaces })));
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
-const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
 import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
@@ -124,6 +122,7 @@ const ChatEndpointSetup = lazy(() => import("./pages/apps/chat/ChatEndpointSetup
 const ChatEndpointDetail = lazy(() => import("./pages/apps/chat/ChatEndpointDetail").then((module) => ({ default: module.ChatEndpointDetail })));
 const AppsReview = lazy(() => import("./pages/apps/AppsReview").then((module) => ({ default: module.AppsReview })));
 const AppDetail = lazy(() => import("./pages/apps/AppDetail").then((module) => ({ default: module.AppDetail })));
+import { AppConnectionOrSlugRoute } from "./pages/apps/AppSlugRedirect";
 const AppNotConnected = lazy(() => import("./pages/apps/AppNotConnected").then((module) => ({ default: module.AppNotConnected })));
 const GatewaysList = lazy(() => import("./pages/apps/gateways/GatewaysList").then((module) => ({ default: module.GatewaysList })));
 const GatewayDetail = lazy(() => import("./pages/apps/gateways/GatewayDetail").then((module) => ({ default: module.GatewayDetail })));
@@ -256,8 +255,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="apps/advanced/:tab" element={<AdvancedToolsRoute />} />
       <Route path="apps/app/:applicationId" element={<AppNotConnected />} />
       <Route path="apps/app/:applicationId/:tab" element={<AppNotConnected />} />
-      <Route path="apps/:connectionId" element={<Navigate to="permissions" replace />} />
-      <Route path="apps/:connectionId/:tab" element={<AppDetail />} />
+      <Route path="apps/:connectionId" element={<AppConnectionOrSlugRoute fallback={<Navigate to="permissions" replace />} />} />
+      <Route path="apps/:connectionId/:tab" element={<AppConnectionOrSlugRoute fallback={<AppDetail />} />} />
       <Route path="company/settings/instance" element={<Navigate to="/company/settings" replace />} />
       <Route element={<HiddenSettingsPageGate pageKey="instance.profile" />}>
         <Route path="company/settings/instance/profile" element={<ProfileSettings />} />
@@ -354,17 +353,6 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
       ) : null}
       <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
-      <Route
-        path="status"
-        element={<StatusCardsExperimentalGate><StatusCards /></StatusCardsExperimentalGate>}
-      />
-      <Route
-        path="status/:cardId"
-        element={<StatusCardsExperimentalGate><StatusCards /></StatusCardsExperimentalGate>}
-      />
-      {/* Back-compat: the board lived at /status-cards before PAP-15223. */}
-      <Route path="status-cards" element={<StatusCardsLegacyRedirect />} />
-      <Route path="status-cards/:cardId" element={<StatusCardsLegacyRedirect />} />
       <Route
         path="records"
         element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
@@ -686,13 +674,6 @@ function CompanyRootRedirect() {
   return <Navigate to={`/${targetCompany.issuePrefix}${home.path}`} replace />;
 }
 
-function StatusCardsLegacyRedirect() {
-  const { cardId } = useParams<{ cardId?: string }>();
-  const prefix = useActiveCompanyPrefix();
-  const base = prefix ? `/${prefix}` : "";
-  return <Navigate to={`${base}/status${cardId ? `/${cardId}` : ""}`} replace />;
-}
-
 function AuditCompatibilityRedirect({
   to,
   forceAgentMode = false,
@@ -895,10 +876,6 @@ export function App() {
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
-          <Route path="status" element={<UnprefixedBoardRedirect />} />
-          <Route path="status/:cardId" element={<UnprefixedBoardRedirect />} />
-          <Route path="status-cards" element={<UnprefixedBoardRedirect />} />
-          <Route path="status-cards/:cardId" element={<UnprefixedBoardRedirect />} />
           <Route path="records" element={<UnprefixedBoardRedirect />} />
           <Route path="records/*" element={<UnprefixedBoardRedirect />} />
           <Route path="requirements/:requirementId" element={<UnprefixedBoardRedirect />} />

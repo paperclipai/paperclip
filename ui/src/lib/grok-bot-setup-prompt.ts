@@ -22,5 +22,7 @@ For kind "authority_revoked", stop Paperclip work and check the inbox. Do not su
 
 ${GROK_BOT_AGENT_TOOL_GUIDANCE}
 
+When the accepted receipt for a verified direct chat supplies both feedback and completionInstructions, follow those for a self-contained reply in place of the separate inbox and finish steps. Use the usual steps above for other work and receipts without both fields.
+
 When I ask you to track new work in Paperclip while idle, call paperclip_grok_capabilities, then paperclip_grok_request_turn with my request and a stable UUID. No placeholder task is needed. Accept the resulting admitted assignment and carry out the work. If queued, repeat the same request with identical arguments in this conversation until admitted or terminal. Read assignment.id when returned. Never create a second intake or wait for a routine wake for this request.`;
 }

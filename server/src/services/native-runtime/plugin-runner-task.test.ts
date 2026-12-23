@@ -8,6 +8,7 @@ import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
+import { retireResumedPluginRunnerTask } from "./plugin-runner-task-retirement.js";
 import { readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
@@ -2623,5 +2624,92 @@ describe("sendStopOnce retry behavior", () => {
       timerDelays.onDelay = null;
       timerDelays.capture = null;
     }
+  });
+});
+
+describe("retireResumedPluginRunnerTask", () => {
+  it("stops, polls status until executionStopped is true, and completes", async () => {
+    const ops: string[] = [];
+    let statusCalls = 0;
+    const task = vi.fn(async (op: unknown, opts?: { expectedTaskId?: string }) => {
+      expect(opts).toEqual({ expectedTaskId: "task-1" });
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        statusCalls += 1;
+        return {
+          kind: "status",
+          taskId: "task-1",
+          phase: statusCalls < 2 ? "running" : "failed",
+          ...(statusCalls >= 2 ? { exitCode: 1 } : {}),
+          executionStopped: statusCalls >= 2,
+          sessionStateAvailable: true,
+        };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, {
+        expectedTaskId: "task-1",
+        requireRetainedSession: true,
+        pollMs: 1,
+        stopTimeoutMs: 500,
+      }),
+    ).resolves.toBe(true);
+    expect(ops).toEqual(["stop", "status", "status", "complete"]);
+  });
+
+  it("throws when executionStopped stays false past the deadline without completing", async () => {
+    const ops: string[] = [];
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        return { kind: "status", taskId: "task-1", phase: "running", executionStopped: false, sessionStateAvailable: true };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, { expectedTaskId: "task-1", pollMs: 1, stopTimeoutMs: 5 }),
+    ).rejects.toThrow("Plugin Runner termination is unconfirmed; reconcile the saved task");
+    expect(ops).not.toContain("complete");
+  });
+
+  it("throws when requireRetainedSession is true and sessionStateAvailable is false without completing", async () => {
+    const ops: string[] = [];
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        return { kind: "status", taskId: "task-1", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, { expectedTaskId: "task-1", requireRetainedSession: true, pollMs: 1 }),
+    ).rejects.toThrow("Plugin Runner retained session state is unavailable after stop");
+    expect(ops).toEqual(["stop", "status"]);
+  });
+
+  it("returns false and skips complete when aborted during polling", async () => {
+    const ac = new AbortController();
+    const ops: string[] = [];
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        ac.abort();
+        return { kind: "status", taskId: "task-1", phase: "running", executionStopped: false, sessionStateAvailable: true };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, { expectedTaskId: "task-1", signal: ac.signal, pollMs: 1, stopTimeoutMs: 500 }),
+    ).resolves.toBe(false);
+    expect(ops).toEqual(["stop", "status"]);
   });
 });

@@ -3,10 +3,10 @@ import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
 import {
   controllerInstances,
   dedicatedDbConnectionStats,
-  withDedicatedDbConnection,
   type Db,
 } from "@paperclipai/db";
 import { currentControllerBootId } from "./controller-process-identity.js";
+import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 
 /**
  * Sleep-aware PostgreSQL leader election and mutual exclusion for singleton
@@ -600,14 +600,6 @@ export function createSingletonLeaderElector(
   function runLockTransaction<T>(
     action: (tx: SingletonLeaderTransaction) => Promise<T>,
   ): Promise<T> {
-    // Use Paperclip's shared dedicated-connection facility for `createDb`
-    // clients so holding the transaction-scoped advisory lock across `fn`
-    // cannot deadlock when `fn` queries the main `db` pool with `maxConnections: 1`.
-    if (dedicatedDbConnectionStats(db as Db) !== null) {
-      return withDedicatedDbConnection(db as Db, (dedicated) =>
-        dedicated.transaction(action),
-      );
-    }
     return db.transaction(action);
   }
 
@@ -692,6 +684,159 @@ export function createSingletonLeaderElector(
       const lockKey = singletonLeaderAdvisoryLockKey(normalizedScope);
       const eligibleBootIds = resolveBootIdFilter(options.eligibleBootIds);
       const excludeBootIds = resolveBootIdFilter(options.excludeBootIds);
+
+      if (dedicatedDbConnectionStats(db as Db) !== null) {
+        const fullDb = db as Db;
+        if (requireElected) {
+          const checkElected = async (queryDb: SingletonLeaderDb): Promise<
+            | { ok: true; leaderBootId: string | null }
+            | { ok: false; result: SingletonLeadershipResult<T> }
+          > => {
+            const rows = await queryOwnAndLiveCandidates(queryDb, bootId);
+            const evaluation = evaluateRows(
+              rows,
+              bootId,
+              normalizedScope,
+              strategy,
+              allowStandaloneFallback,
+              eligibleBootIds,
+              excludeBootIds,
+              requireExplicitWorkerEligibility,
+            );
+            if (!evaluation.isLeader) {
+              const skipReason: SingletonLeadershipSkipReason =
+                evaluation.reason === "role_ineligible"
+                  ? "role_ineligible"
+                  : evaluation.reason === "boot_stopped"
+                    ? "boot_stopped"
+                    : evaluation.reason === "boot_fenced"
+                      ? "boot_fenced"
+                      : evaluation.reason === "no_live_candidates"
+                        ? "no_live_candidates"
+                        : "peer_is_leader";
+              return {
+                ok: false,
+                result: {
+                  acquired: false,
+                  reason: skipReason,
+                  leaderBootId:
+                    skipReason === "boot_stopped"
+                    || skipReason === "boot_fenced"
+                    || skipReason === "role_ineligible"
+                      ? null
+                      : evaluation.leaderBootId,
+                },
+              };
+            }
+            return { ok: true, leaderBootId: evaluation.leaderBootId };
+          };
+
+          return withSingleAdvisoryLock<SingletonLeadershipResult<T>>(
+            fullDb,
+            lockKey,
+            {
+              tryOnly: true,
+              onBusy: async (lock) => {
+                const check = await checkElected(lock);
+                if (!check.ok) return check.result;
+                return {
+                  acquired: false,
+                  reason: "lock_contended",
+                  leaderBootId: check.leaderBootId,
+                };
+              },
+            },
+            async ({ lock }) => {
+              const check = await checkElected(lock);
+              if (!check.ok) return check.result;
+              const value = await fn({
+                scope: normalizedScope,
+                bootId,
+                tx: lock as unknown as SingletonLeaderTransaction,
+              });
+              return {
+                acquired: true,
+                reason: "acquired",
+                value,
+                leaderBootId: bootId,
+              };
+            },
+          );
+        }
+
+        if (
+          (eligibleBootIds !== undefined && !eligibleBootIds.includes(bootId))
+          || (excludeBootIds !== undefined && excludeBootIds.includes(bootId))
+        ) {
+          return { acquired: false, reason: "role_ineligible", leaderBootId: null };
+        }
+
+        const checkOwnGate = async (queryDb: Db): Promise<SingletonLeadershipResult<T> | null> => {
+          const gateRows = readExecutedRows<{
+            bootStopped: boolean;
+            bootFenced: boolean;
+            roleIneligible: boolean;
+          }>(
+            await queryDb.execute(sql`
+              with own as (
+                select
+                  stopped_at,
+                  fenced_at,
+                  not (${SINGLETON_ELIGIBLE_ROLE_SQL}) as role_ineligible
+                from controller_instances
+                where boot_id = ${bootId}
+              )
+              select
+                coalesce((select stopped_at is not null from own limit 1), false) as "bootStopped",
+                coalesce((select fenced_at is not null from own limit 1), false) as "bootFenced",
+                coalesce((select role_ineligible from own limit 1), false) as "roleIneligible"
+            `),
+          );
+          const gate = gateRows[0];
+          if (gate?.roleIneligible) {
+            return { acquired: false, reason: "role_ineligible", leaderBootId: null };
+          }
+          if (gate?.bootStopped) {
+            return { acquired: false, reason: "boot_stopped", leaderBootId: null };
+          }
+          if (gate?.bootFenced) {
+            return { acquired: false, reason: "boot_fenced", leaderBootId: null };
+          }
+          return null;
+        };
+
+        return withSingleAdvisoryLock<SingletonLeadershipResult<T>>(
+          fullDb,
+          lockKey,
+          {
+            tryOnly: true,
+            onBusy: async (lock) => {
+              const blocked = await checkOwnGate(lock);
+              if (blocked) return blocked;
+              return {
+                acquired: false,
+                reason: "lock_contended",
+                leaderBootId: null,
+              };
+            },
+          },
+          async ({ lock }) => {
+            const blocked = await checkOwnGate(lock);
+            if (blocked) return blocked;
+            const value = await fn({
+              scope: normalizedScope,
+              bootId,
+              tx: lock as unknown as SingletonLeaderTransaction,
+            });
+            return {
+              acquired: true,
+              reason: "acquired",
+              value,
+              leaderBootId: bootId,
+            };
+          },
+        );
+      }
 
       return runLockTransaction(async (tx): Promise<SingletonLeadershipResult<T>> => {
         if (requireElected) {

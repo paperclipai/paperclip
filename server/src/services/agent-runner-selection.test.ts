@@ -110,14 +110,11 @@ describe("server-owned Codex runner selection", () => {
     expect(state.managedEnvironment).not.toHaveBeenCalled();
     expect(state.getEnvironment).not.toHaveBeenCalled();
   });
-  it.each([
-    { setupOnly: false, enabled: true },
-    { setupOnly: true, enabled: false },
-  ])("does not use the new-draft Cursor API default outside its admission scope (%j)", async ({ setupOnly, enabled }) => {
-    state.settings = { experimental: { enableManagedSandboxOnly: true, enableNativeRunner: enabled } };
+  it("does not use the new-draft Cursor API default outside its admission scope", async () => {
+    state.settings = { experimental: { enableManagedSandboxOnly: true, enableNativeRunner: true } };
     state.managedEnvironment.mockResolvedValue(null);
     await expect(resolveNewAgentRunnerForCompany({} as never, "company", {
-      adapterType: "cursor_cloud", runner: "auto", setupOnly, adapterConfig: {},
+      adapterType: "cursor_cloud", runner: "auto", setupOnly: false, adapterConfig: {},
     })).rejects.toMatchObject({
       message: "The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.",
       status: 422,

@@ -34,6 +34,7 @@ POST   /api/companies/{companyId}/record-databases
 POST   /api/companies/{companyId}/record-databases/folders/rename
 GET    /api/companies/{companyId}/record-databases/{dbRef}
 PATCH  /api/companies/{companyId}/record-databases/{dbRef}
+POST   /api/companies/{companyId}/record-databases/{dbRef}/export
 ```
 
 - `GET /record-databases` supports `prefix`, `search`, and `includeArchived=true`, returning `{ databases, folders }` where lazy folder trees are derived from active database `path` prefixes (`^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$`, max 4 segments).
@@ -41,6 +42,11 @@ PATCH  /api/companies/{companyId}/record-databases/{dbRef}
 - `POST /record-databases/folders/rename` atomically rewrites active database paths under `{ fromPrefix, toPrefix }` after checking `manage_schema` on every affected database and verifying POSIX prefix exclusivity (`409` on collision).
 - `GET /record-databases/{dbRef}` (optional `?includeArchivedColumns=true`) returns full database metadata including active `columns`, `views`, `naturalKeyColumnIds`, `useTitleInNaturalKey`, `effectivePermissions`, and `derivedJsonSchema` (`2020-12` JSON Schema derived from active columns).
 - `PATCH /record-databases/{dbRef}` updates database metadata, `path`, natural-key settings, `accessMode`, or `archived` (`true` to archive, `false` to restore).
+- `POST /record-databases/{dbRef}/export` requires `read` permission and downloads the database in Notion-style formats:
+  - **Request body:** `{ format?: "markdown_csv" | "csv" | "json", includeContent?: "everything" | "no_files", viewScope?: "current_view" | "all", includeArchived?: boolean, search?: string, filters?: RecordFilterClause[], sorts?: RecordSortClause[], visibleColumnIds?: string[] | null }`. Defaults: `format: "markdown_csv"`, `includeContent: "everything"`, `viewScope: "all"`, `includeArchived: false`.
+  - **Formats:** `markdown_csv` returns `application/zip` containing `<Database Name>.csv`, `<Database Name>/<Record Title> <shortId>.md` pages (with offline-rewritten attachment links), and optional bundled attachments (`_export_notes.txt` lists any skipped attachments); `csv` returns `text/csv; charset=utf-8` with UTF-8 BOM and spreadsheet formula neutralization; `json` returns `application/json; charset=utf-8` with schema, formatted properties, filtered raw properties, and record bodies.
+  - **Response headers:** `Content-Disposition` (RFC 5987 UTF-8 filename), `Cache-Control: no-store`, `X-Export-Record-Count`, and `X-Export-Skipped-Attachments`.
+  - **Limits:** Up to 10,000 records, 50 MiB total record text (`413` if exceeded), 25 MiB per attachment, 100 MiB total attachments, 65,535 ZIP entries, and 2 concurrent exports per actor (`429` if exceeded).
 
 ## Columns, Views & Permissions
 
