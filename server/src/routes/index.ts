@@ -9,6 +9,7 @@ export { summarySlotRoutes } from "./summary-slots.js";
 export { statusCardRoutes } from "./status-cards.js";
 export { recordRoutes } from "./records.js";
 export { teamsCatalogRoutes } from "./teams-catalog.js";
+export { teamRoutes } from "./teams.js";
 export { agentRoutes } from "./agents.js";
 export { projectRoutes } from "./projects.js";
 export { issueRoutes } from "./issues.js";

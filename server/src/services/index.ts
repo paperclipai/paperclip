@@ -123,6 +123,14 @@ export { sidebarBadgeService } from "./sidebar-badges.js";
 export { sidebarPreferenceService } from "./sidebar-preferences.js";
 export { recentTaskService } from "./recent-tasks.js";
 export { resourceMembershipService, type ResourceMembershipPolicyHook } from "./resource-memberships.js";
+export {
+  teamService,
+  type TeamPolicyAction,
+  type TeamPolicyDecision,
+  type TeamPolicyHook,
+  type TeamPolicyHookInput,
+  type TeamServiceOptions,
+} from "./teams.js";
 export { inboxDismissalService } from "./inbox-dismissals.js";
 export { accessService } from "./access.js";
 export {

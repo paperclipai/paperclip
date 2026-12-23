@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { RequestHandler, Response } from "express";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import type { Db } from "@paperclipai/db";
+import { teamMembers, teams } from "@paperclipai/db";
 
 export const AUTHORIZATION_READ_MAX_AGE_MS = 2_000;
 
@@ -217,4 +221,75 @@ export function readOncePerRequest<T>(key: string, read: () => Promise<T>): Prom
     if (scope.entries.get(key) === entry) scope.entries.delete(key);
   });
   return entry.value as Promise<T>;
+}
+
+/**
+ * Request-scoped active team IDs for a user or agent in a company.
+ * Intentionally never cached across requests so membership removal revokes
+ * team-private access immediately on the next request.
+ */
+export function getActorTeamIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  subjectType: "user" | "agent",
+  subjectId: string,
+): Promise<string[]> {
+  return readOncePerRequest(
+    `actor-teams:${companyId}:${subjectType}:${subjectId}`,
+    async () => {
+      const rows = await db
+        .select({ teamId: teamMembers.teamId })
+        .from(teamMembers)
+        .innerJoin(
+          teams,
+          and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+        )
+        .where(
+          and(
+            eq(teamMembers.companyId, companyId),
+            eq(teamMembers.subjectType, subjectType),
+            eq(teamMembers.subjectId, subjectId),
+            isNull(teams.archivedAt),
+          ),
+        );
+      return rows.map((row) => row.teamId);
+    },
+  );
+}
+
+/**
+ * Sargable EXISTS predicate checking whether a principal belongs to an active
+ * (non-archived) team. Targets `team_members_subject_lookup_idx`
+ * `(company_id, subject_type, subject_id, team_id)`.
+ */
+export function actorHasTeamMembershipSql(input: {
+  companyIdColumn: SQL | AnyPgColumn;
+  teamIdColumn: SQL | AnyPgColumn;
+  subjectType: "user" | "agent";
+  subjectId: string;
+}): SQL<boolean> {
+  return sql<boolean>`exists (
+    select 1
+    from ${teamMembers} tm
+    inner join ${teams} t
+      on t.id = tm.team_id
+      and t.company_id = tm.company_id
+    where tm.company_id = ${input.companyIdColumn}
+      and tm.subject_type = ${input.subjectType}
+      and tm.subject_id = ${input.subjectId}
+      and tm.team_id = ${input.teamIdColumn}
+      and t.archived_at is null
+  )`;
+}
+
+/**
+ * Convenience predicate for matching a team_id column against pre-fetched
+ * request-scoped team IDs from `getActorTeamIds`.
+ */
+export function actorInTeamIdsSql(
+  teamIdColumn: AnyPgColumn,
+  teamIds: readonly string[],
+): SQL<boolean> {
+  if (teamIds.length === 0) return sql<boolean>`false`;
+  return inArray(teamIdColumn, [...teamIds]);
 }
