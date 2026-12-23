@@ -195,8 +195,10 @@ export function RecordMediaPreviewDialog({
 
         <div
           className={cn(
-            "flex min-h-0 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-lg border border-border bg-muted/20 p-2 sm:gap-2 sm:p-3",
-            !isVideo && "min-h-48",
+            "flex items-center justify-center gap-1.5 rounded-lg border border-border bg-muted/20 p-2 sm:gap-2 sm:p-3",
+            isVideo
+              ? "min-h-0 flex-1 overflow-hidden"
+              : "min-h-48 shrink-0",
           )}
         >
           {hasMultiple ? (
@@ -215,8 +217,8 @@ export function RecordMediaPreviewDialog({
 
           <div
             className={cn(
-              "flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden",
-              isVideo && "h-full self-stretch",
+              "flex min-w-0 flex-1 items-center justify-center",
+              isVideo && "h-full min-h-0 self-stretch overflow-hidden",
             )}
           >
             {current.mediaKind === "image" ? (

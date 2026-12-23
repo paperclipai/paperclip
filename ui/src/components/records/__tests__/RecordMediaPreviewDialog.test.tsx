@@ -389,13 +389,19 @@ describe("RecordMediaPreviewDialog gallery", () => {
     expect(video.className.split(/\s+/)).not.toContain("w-full");
     expect(video.className).toContain("object-contain");
 
-    // Navigating to an image switches back to the content-sized max-height dialog
+    // Navigating to an image switches back to the content-sized scrolling dialog without clipping the stage
     const nextBtn = dialog.querySelector<HTMLButtonElement>('button[aria-label="Next file"]')!;
     await act(async () => {
       nextBtn.click();
     });
+    const image = dialog.querySelector<HTMLImageElement>('img[alt="pr-artifacts-prompt-instructions.png"]')!;
+    const imageFrame = image.parentElement!;
+    const imageStage = imageFrame.parentElement!;
     expect(dialog.className).not.toContain("h-(--record-media-dialog-video-h)");
     expect(dialog.className).toContain("max-h-(--record-media-dialog-max-h)");
+    expect(imageStage.className).toContain("shrink-0");
+    expect(imageStage.className).not.toContain("overflow-hidden");
+    expect(imageFrame.className).not.toContain("overflow-hidden");
   });
 
   it("keeps non-video attachments compact with a safe-area-bounded max height", async () => {
