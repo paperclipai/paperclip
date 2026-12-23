@@ -98,7 +98,7 @@ import { logActivity } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
-import { sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -3155,6 +3155,72 @@ export function routineService(
         return { ...routine, previousRevisionId, previousRevisionNumber };
       });
       return updatedRoutine ? { ...updatedRoutine, previousResponsibleUserId } : null;
+    },
+
+    releaseDeletedAgentRoutines: async (executor: Db, companyId: string, agentId: string) => {
+      await notifyDeliveryWork(executor, DELIVERY_QUEUES.routineSchedules);
+      const released = await executor
+        .update(routines)
+        .set({
+          assigneeAgentId: null,
+          status: sql`case when ${routines.status} = 'active' then 'paused' else ${routines.status} end`,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(routines.companyId, companyId), eq(routines.assigneeAgentId, agentId)))
+        .returning();
+      if (released.length === 0) return;
+      // One read, one insert and one update for every released routine. The
+      // description is unchanged, so its document needs no new revision.
+      const releasedIds = released.map((routine) => routine.id);
+      const triggers = await executor
+        .select()
+        .from(routineTriggers)
+        .where(and(
+          eq(routineTriggers.companyId, companyId),
+          inUuidArray(routineTriggers.routineId, releasedIds),
+          eq(routineTriggers.archived, false),
+        ))
+        .orderBy(asc(routineTriggers.createdAt), asc(routineTriggers.id));
+      const triggersByRoutine = new Map<string, RoutineTriggerRow[]>();
+      for (const trigger of triggers) {
+        const list = triggersByRoutine.get(trigger.routineId) ?? [];
+        list.push(trigger);
+        triggersByRoutine.set(trigger.routineId, list);
+      }
+      const pluginOrigin = currentPluginInteractionOrigin();
+      const now = new Date();
+      const revisions = await executor
+        .insert(routineRevisions)
+        .values(released.map((routine) => {
+          const snapshot: RoutineRevisionSnapshotV1 = {
+            version: 1,
+            routine: routineRevisionSnapshotRoutine(routine),
+            triggers: (triggersByRoutine.get(routine.id) ?? []).map(routineRevisionSnapshotTrigger),
+          };
+          return {
+            companyId: routine.companyId,
+            routineId: routine.id,
+            revisionNumber: routine.latestRevisionId ? routine.latestRevisionNumber + 1 : 1,
+            title: snapshot.routine.title,
+            description: snapshot.routine.description,
+            snapshot,
+            responsibleUserId: snapshot.routine.responsibleUserId ?? null,
+            changeSummary: "Default agent deleted",
+            createdByAgentId: pluginOrigin?.agentId ?? null,
+            createdByUserId: null,
+            createdByRunId: pluginOrigin?.runId ?? null,
+            createdAt: now,
+          };
+        }))
+        .returning({ id: routineRevisions.id });
+      await executor.execute(sql`
+        update ${routines}
+        set latest_revision_id = released_revision.id,
+          latest_revision_number = released_revision.revision_number,
+          updated_at = ${now.toISOString()}::timestamptz
+        from ${routineRevisions} released_revision
+        where released_revision.id = any(${sql.param(revisions.map((revision) => revision.id))}::uuid[])
+          and ${routines.id} = released_revision.routine_id`);
     },
 
     createTrigger: async (
