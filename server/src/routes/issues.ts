@@ -13325,6 +13325,7 @@ export function issueRoutes(
           documentId: doc.id,
           title: doc.title,
           format: doc.format,
+          revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
           ...summarizeIssueReferenceActivityDetails({
@@ -13966,6 +13967,7 @@ export function issueRoutes(
         documentId: doc.id,
         title: doc.title,
         format: doc.format,
+        revisionId: doc.latestRevisionId,
         revisionNumber: doc.latestRevisionNumber,
         workProductId: workProduct.id,
         artifactReviewDocument: true,

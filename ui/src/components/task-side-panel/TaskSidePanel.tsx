@@ -615,14 +615,20 @@ function TaskSidePanelForScope({
     const documentIssueId = target?.documentIssueId && target.documentIssueId !== issue.id ? target.documentIssueId : undefined;
     if (
       documentDeepLink.documentKey === "plan" &&
-      planDocument === null && !target?.revisionId && !documentIssueId
+      planDocument === null && !target?.revisionId && !target?.revisionNumber && !documentIssueId
     ) return;
     const document = documentIssueId ? undefined : documents.find((candidate) => candidate.key === documentDeepLink.documentKey);
     const label = document ? documentDisplayTitle(document) : documentDeepLink.documentKey === "plan" ? "Plan" : documentDeepLink.documentKey;
     // A refresh must not replay a link after the user selects another tab.
     handledDocumentRequestRef.current = documentDeepLink.requestId;
     if (coordinatorWorkspaceEnabled) userInteractedRef.current = true;
-    const tab = taskPanelDocumentTab(documentDeepLink.documentKey, label, target?.revisionId, documentIssueId);
+    const tab = taskPanelDocumentTab(
+      documentDeepLink.documentKey,
+      label,
+      target?.revisionId,
+      documentIssueId,
+      target?.revisionNumber,
+    );
     if (documentDeepLink.focusActivePlan && documentDeepLink.documentKey === "plan" && tab.id === controller.activeTabId) focusPlanPane(bodyRef.current);
     controller.openTab(tab);
   }, [controller.activeTabId, controller.openTab, documentDeepLink, documents, planDocument, location.hash, issue.id]);
@@ -1063,19 +1069,27 @@ function TaskSidePanelForScope({
       if (viewer.state || viewer.browse) viewer.close();
     }}><IssuePropertiesArtifactsTab issue={issue} documentEditor={documentEditor ?? {}} onOpenDocument={openDocument} uploadState={artifactUploads} /></TextAttachmentContext.Provider>;
   } else if (activeTab.payload.kind === "issue-document") {
-    const { documentKey, revisionId, documentIssueId } = activeTab.payload;
+    const { documentKey, revisionId, revisionNumber, documentIssueId } = activeTab.payload;
     const sourceTask = documentIssueId ?? issue.identifier ?? issue.id;
-    const documentBody = documentKey === "plan" && !revisionId && !documentIssueId ? (
-      <IssuePropertiesPlansTab issue={issue} inline={inline} />
+    const documentBody = documentKey === "plan" && !revisionId && revisionNumber == null && !documentIssueId ? (
+      <IssuePropertiesPlansTab
+        issue={issue}
+        inline={inline}
+        agentMap={documentEditor?.agentMap}
+        userProfileMap={documentEditor?.userProfileMap}
+      />
     ) : (
       <TaskDocumentPanel
         companyId={issue.companyId}
         issueId={documentIssueId ?? issue.id}
         documentKey={documentKey}
         revisionId={revisionId}
+        revisionNumber={revisionNumber}
         documentIssueId={documentIssueId}
         currentIssueId={issue.id}
         initialDocument={!documentIssueId || documentIssueId === issue.id ? fullDocumentByKey.get(documentKey) : undefined}
+        agentMap={documentEditor?.agentMap}
+        userProfileMap={documentEditor?.userProfileMap}
       />
     );
     content = showDocumentSourceTask ? (
