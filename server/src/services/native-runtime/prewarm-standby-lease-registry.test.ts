@@ -106,10 +106,12 @@ describe("PrewarmStandbyLeaseRegistry", () => {
   });
 
   afterEach(() => {
+    delete process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
     vi.restoreAllMocks();
   });
 
   it("releases a standby lease immediately if aborted while acquireStandbyPluginEnvironmentLease is in flight", async () => {
+    process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = "true";
     const registry = new PrewarmStandbyLeaseRegistry();
     const workerToken = Symbol("worker-abort");
     let resolveAcquire!: (value: { providerLeaseId: string }) => void;
@@ -188,6 +190,7 @@ describe("PrewarmStandbyLeaseRegistry", () => {
   });
 
   it("releases late allocations arriving after timeoutMs and rejects short-lived provider expiries", async () => {
+    process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = "true";
     const registry = new PrewarmStandbyLeaseRegistry();
     const workerToken = Symbol("worker-timeout");
     let resolveLateAcquire!: (value: { providerLeaseId: string; expiresAt?: string }) => void;
@@ -375,6 +378,7 @@ describe("PrewarmStandbyLeaseRegistry", () => {
   });
 
   it("claims a prewarmed standby lease in environmentRuntime.acquireRunLease with 0 extra RPCs and enforces actingUserId", async () => {
+    process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = "true";
     await defaultPrewarmStandbyLeaseRegistry.shutdown();
     const workerToken = Symbol("worker-e2e");
     const longExpiry = new Date(Date.now() + 60 * 60_000).toISOString();
@@ -503,7 +507,9 @@ describe("PrewarmStandbyLeaseRegistry", () => {
     const previousTtl = process.env.PAPERCLIP_PREWARM_STANDBY_TTL_MS;
     try {
       expect(PREWARM_STANDBY_LEASE_TTL_MS).toBe(90_000);
-      expect(isPrewarmStandbyLeasesEnabled({})).toBe(true);
+      expect(isPrewarmStandbyLeasesEnabled({})).toBe(false);
+      expect(isPrewarmStandbyLeasesEnabled({ PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED: "1" })).toBe(true);
+      expect(isPrewarmStandbyLeasesEnabled({ PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED: "true" })).toBe(true);
       expect(isPrewarmStandbyLeasesEnabled({ PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED: "0" })).toBe(false);
       expect(isPrewarmStandbyLeasesEnabled({ PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED: "false" })).toBe(false);
       expect(resolvePrewarmStandbyLeaseTtlMs({})).toBe(90_000);

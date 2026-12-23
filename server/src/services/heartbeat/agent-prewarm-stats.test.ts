@@ -239,7 +239,7 @@ describePg("GET /api/companies/:companyId/prewarm-stats auth and tenant isolatio
         standbyClaimed: 0,
         hitRate: 0,
         config: {
-          standbyEnabled: true,
+          standbyEnabled: false,
           standbyTtlMs: 90_000,
           maxPerUser: 2,
         },
@@ -280,9 +280,11 @@ describePg("prewarmPluginEnvironment standby selection vs explicit issueId resum
   });
 
   it("acquires a claimable standby lease on brand-new prewarm even when unrelated retained leases exist, lets Turn 1 claim it, and resumes only on exact issueId", async () => {
+    const previousStandbyEnabled = process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
     await defaultPrewarmStandbyLeaseRegistry.shutdown();
     const database = await startEmbeddedPostgresTestDatabase("agent-prewarm-standby-sel-");
     try {
+      delete process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
       const db = createDb(database.connectionString);
       const companyId = randomUUID();
       const userId = randomUUID();
@@ -418,6 +420,37 @@ describePg("prewarmPluginEnvironment standby selection vs explicit issueId resum
       });
 
       expect(resumeMock).not.toHaveBeenCalled();
+      expect(acquireCalls).toHaveLength(0);
+      expect(probeMock).toHaveBeenCalledTimes(1);
+      probeMock.mockClear();
+
+      process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = "true";
+
+      await prewarmPluginEnvironment({
+        db,
+        workerManager,
+        environmentsSvc: realEnvironmentsSvc,
+        selectedEnvironmentForConfig: savedEnv,
+        agent: {
+          id: agentId,
+          companyId,
+          adapterType: "paperclip_runner",
+          adapterConfig: { provider: "codex" },
+          runtimeConfig: { aiConnection: { connectionId: "conn-1" } },
+        },
+        userId,
+        source: "composer",
+        projectId: null,
+        issueId: null,
+        timeoutMs: 5_000,
+        signal: new AbortController().signal,
+        standbyLeaseRegistry: defaultPrewarmStandbyLeaseRegistry,
+        resumePluginEnvironmentLease: resumeMock,
+        describePluginEnvironmentTaskForPrewarm: describeMock,
+        probePluginEnvironmentDriver: probeMock,
+      });
+
+      expect(resumeMock).not.toHaveBeenCalled();
       expect(probeMock).not.toHaveBeenCalled();
       expect(acquireCalls).toHaveLength(1);
       expect(defaultPrewarmStandbyLeaseRegistry.getStatsForCompany(companyId)).toMatchObject({
@@ -498,6 +531,8 @@ describePg("prewarmPluginEnvironment standby selection vs explicit issueId resum
       );
       expect(acquireCalls).toHaveLength(1);
     } finally {
+      if (previousStandbyEnabled === undefined) delete process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED;
+      else process.env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED = previousStandbyEnabled;
       await defaultPrewarmStandbyLeaseRegistry.shutdown();
       await database.cleanup();
     }
