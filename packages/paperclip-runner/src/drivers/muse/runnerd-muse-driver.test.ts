@@ -252,6 +252,125 @@ it("bounds default Muse question answer command IDs at the native queue boundary
   }
 }, 45000);
 
+it("submits the same native completion after controller replacement with a settled Muse finish", async () => {
+  const root = await mkdtemp(join(tmpdir(), "muse-driver-finish-recovery-"));
+  await writeFile(join(root, "AGENTS.md"), "Use only first-party tools.");
+  const input = execution(root);
+  const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
+    normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-" + input.binding.runId, itemId: "item-" + input.binding.runId };
+  const result = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Recovered the stored answer.",
+    completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [] }], remainingWork: [] },
+    evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+  let send: ((operation: ExternalProviderOperation) => Promise<void>) | undefined;
+  let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
+  let controllerPort = 0;
+  let session: NativeSession | undefined;
+  let dispatchCount = 0;
+  let checkpoint: Parameters<NonNullable<ControlPlanePort["checkpointSession"]>>[0] | undefined;
+  const settlements = new Map<string, unknown>();
+  const events = new Map<string, PrpEvent>();
+  const publish = vi.fn<ControlPlanePort["completeRun"]>();
+  const originalCompletion = Promise.withResolvers<Parameters<ControlPlanePort["completeRun"]>[0]>();
+  const originalAbort = new AbortController();
+  const runnerOptions: RunnerdMuseDriverOptions = {
+    execution: input, stateDirectory: join(root, "state"), identity,
+    runnerBinary: resolve("runner/target/debug/paperclip-runnerd"),
+    onSpawn: async process => { spawned = process; },
+    controlPlaneRegistration: async authority => {
+      await authority.start(controllerPort);
+      controllerPort = Number(new URL(authority.connectUrl).port);
+      return { connectUrl: authority.connectUrl, release: () => authority.stop() };
+    },
+    port: { dispatch: async () => { dispatchCount += 1; }, inputAvailable: async () => {},
+      settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+      attach: async callback => { send = callback; return async () => { send = undefined; }; } },
+  };
+  const port: ControlPlanePort = {
+    async openRun() {},
+    async checkpointSession(snapshot) { checkpoint = structuredClone(snapshot); },
+    async appendEvent(event) {
+      if (!("sourceEventId" in event)) throw new Error("Expected a PRP event");
+      const prior = events.get(event.sourceEventId);
+      if (prior) expect(event).toEqual(prior);
+      else events.set(event.sourceEventId, structuredClone(event));
+      return { cursor: events.size, highestContiguousSourceSeq: event.sourceSeq, disposition: prior ? "duplicate" : "committed" };
+    },
+    async replayEvents(query) {
+      const replay = [...events.values()].filter(event => event.sourceInstanceId === query.sourceInstanceId && event.sourceSeq > query.afterSourceSeq);
+      return { events: replay, highestContiguousSourceSeq: replay.at(-1)?.sourceSeq ?? query.afterSourceSeq };
+    },
+    completeRun: publish,
+  };
+  const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
+    requestId: randomUUID(), bindingId: input.provider.binding.bindingId, bindingGeneration: 1, runId: input.binding.runId,
+    normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, assignmentRevision: 1,
+    action, input: args, digest: externalOperationDigest(action, args),
+  });
+  const execute = (options: Partial<Parameters<typeof executeNativeSession>[0]>) => executeNativeSession({
+    input, backend: new HarnessDriverBackend(new RunnerdMuseDriver(runnerOptions)), controlPlane: port,
+    runnerInstanceId: identity.runnerInstanceId, controlPlaneInstanceId: `${identity.runnerInstanceId}:control`, timeoutMs: 15000,
+    requireSessionCloseBeforeReturn: true, onSession: value => { if (value) session = value; }, ...options,
+  });
+  const running = execute({
+    signal: originalAbort.signal,
+    controlPlane: {
+      ...port,
+      async completeRun(completion) {
+        originalCompletion.resolve(completion);
+        originalAbort.signal.throwIfAborted();
+        await new Promise<never>((_, reject) => {
+          originalAbort.signal.addEventListener("abort", () => reject(originalAbort.signal.reason), { once: true });
+        });
+      },
+    },
+  });
+  void running.catch(() => undefined);
+  try {
+    await Promise.race([vi.waitFor(() => expect(dispatchCount).toBe(1), { timeout: 10000 }), running]);
+    await send!(operation("accept", {}));
+    const proposal = operation("tool", { name: "paperclip_finish", arguments: result });
+    await send!(proposal);
+    await vi.waitFor(() => expect(settlements.get(proposal.requestId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
+    const finish = operation("finish", { result });
+    await send!(finish);
+    await vi.waitFor(() => expect(settlements.get(finish.requestId)).toEqual({ status: "completed" }), { timeout: 10000 });
+    const beforeRestart = await Promise.race([originalCompletion.promise, running]);
+    expect(beforeRestart).toMatchObject({ turnId: identity.turnId });
+    expect(checkpoint).toMatchObject({ activeTurnId: null, terminal: { runTerminalState: "succeeded" },
+      terminalTurns: [{ turnId: identity.turnId, fingerprint: expect.any(String) }] });
+    expect(publish).not.toHaveBeenCalled();
+
+    await session!.detachControllerForRestart!();
+    originalAbort.abort(new Error("Original controller replaced"));
+    await expect(running).rejects.toThrow("Original controller replaced");
+
+    const adopted = new RunnerdMuseDriver({
+      ...runnerOptions,
+      adoptExistingRunner: {
+        ...spawned!,
+        isAlive: () => {
+          process.kill(spawned!.pid, 0);
+          return true;
+        },
+      },
+    });
+    await expect(execute({ backend: new HarnessDriverBackend(adopted), persistedSession: checkpoint })).resolves.toMatchObject({
+      turnId: identity.turnId, result: { reportedWorkDisposition: "done", summary: result.summary },
+    });
+    expect(publish).toHaveBeenCalledOnce();
+    expect(publish.mock.calls[0]?.[0]).toEqual(beforeRestart);
+    expect(dispatchCount).toBe(1);
+    expect([...events.values()].filter(event => event.eventType === "item.completed" && event.payload.channel === "final")
+      .map(event => event.payload.text)).toEqual([result.summary]);
+  } finally {
+    originalAbort.abort(new Error("Test cleanup"));
+    await running.catch(() => undefined);
+    await session?.detachControllerForRestart?.().catch(() => {});
+    if (spawned) { try { process.kill(spawned.pid, "SIGTERM"); } catch {} }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45000);
+
 it("rejects bridge-unsupported questions at native admission without a stored request or created event", async () => {
   const root = await mkdtemp(join(tmpdir(), "muse-question-admission-"));
   await writeFile(join(root, "AGENTS.md"), "Use only first-party tools.");

@@ -3702,6 +3702,24 @@ export async function executeNativeSession(
             "native_finalization_missing: session returned no semantic result",
           );
         }
+        if (
+          recovered &&
+          input.provider.kind === "muse" &&
+          settledCompletion.turnId === null &&
+          completionSnapshot?.semanticResult &&
+          completionSnapshot.terminal &&
+          completionSnapshot.terminalTurns?.length === 1
+        ) {
+          const observed = await session.result();
+          signal.throwIfAborted();
+          if (
+            observed?.turnId === completionSnapshot.terminalTurns[0]!.turnId &&
+            canonicalJson(observed.result) === canonicalJson(settledCompletion.result) &&
+            canonicalJson(observed.terminal) === canonicalJson(settledCompletion.terminal)
+          ) {
+            settledCompletion = { ...settledCompletion, turnId: observed.turnId };
+          }
+        }
         let terminal: PrpTerminalState;
         if (consumed.governedResult !== null) {
           terminal = settledCompletion.terminal;
