@@ -215,8 +215,6 @@ export async function loadConnectionGrantsPayload<
     : [];
   const visibleGrants = grants.filter((grant) =>
     grant.kind === "organization"
-    // A dedicated agent identity is configuration, not a coworker's personal
-    // consent: whoever may configure the connection needs it to reconnect.
     || (grant.kind === "agent" && capabilities.canConfigure)
     || capabilities.canViewOtherPersonalIdentities
     || (grantContext.userId !== null && grant.subjectUserId === grantContext.userId));

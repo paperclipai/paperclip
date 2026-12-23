@@ -205,7 +205,6 @@ describe("connection management with production default agents", () => {
     }
     expect(actual.get("manager")).toMatchObject({ status: 200, body: { capabilities: { canConfigure: true, canViewOtherPersonalIdentities: true, editableAgentIds: expect.arrayContaining(candidateIds) } } });
     expect(actual.get("manager")!.body.grants).toHaveLength(5);
-    // The creator cannot browse coworkers' personal grants but must see the dedicated agent identity to reconnect it.
     expect(actual.get("creator")!.body.grants.map((grant: { id: string }) => grant.id)).toContain(grants[4].id);
     expect(actual.get("creator")!.body.capabilities).toMatchObject({ canConfigure: true, canViewOtherPersonalIdentities: false });
     expect(actual.get("creator")!.body.members.length).toBeGreaterThan(0);

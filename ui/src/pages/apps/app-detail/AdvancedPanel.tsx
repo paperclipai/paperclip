@@ -192,7 +192,6 @@ export function ReconnectCard({
   const workspaceGate = useGoogleWorkspaceServiceGate();
   const [startError, setStartError] = useState<string | null>(null);
   const reconnectOAuth = useMutation({
-    // Reconnect preserves the existing identity rather than choosing a new one.
     mutationFn: (workspaceServices?: GoogleWorkspaceServiceSelection) => {
       setStartError(null);
       const services = workspaceServices ? { workspaceServices } : {};
