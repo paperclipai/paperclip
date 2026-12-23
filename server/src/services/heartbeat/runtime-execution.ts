@@ -24,6 +24,7 @@ import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } fr
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { boundRunIssueId } from "../run-task-binding.js";
+import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -670,6 +671,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runId: run.id,
               expectedAssignmentDigest: expectedNativeMcpDigest,
+              lowTrust: resolveCoreTrustPreset({
+                companyId: agent.companyId,
+                agent,
+                run: { companyId: agent.companyId, executionPolicy: context.executionPolicy },
+              }).kind !== "standard",
               runIdentity: {
                 issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
                 responsibleUserId: run.responsibleUserId ?? null,
@@ -992,6 +998,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         db,
         agent,
         runId: run.id,
+        lowTrust: resolveCoreTrustPreset({
+          companyId: agent.companyId,
+          agent,
+          run: { companyId: agent.companyId, executionPolicy: context.executionPolicy },
+        }).kind !== "standard",
         runIdentity: {
           issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
           responsibleUserId: run.responsibleUserId ?? null,

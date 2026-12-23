@@ -3,11 +3,12 @@ import type { Db } from "@paperclipai/db";
 import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
-import { readConnectionAccessBoundaries } from "../connection-access-boundary.js";
+import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
+import { isConnectionBlockedForAgent, isProfileBindingAllowedForTrust, readConnectionAccessBoundaries } from "../connection-access-boundary.js";
 import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveConnectionsCatalogColumns, profileEffectiveSummaryCatalogColumns, profileSummaryEntryColumns, projectEffectiveToolProfileConnections, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type EffectiveConnectionSummary, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
-  assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
-  resolveInstalledConnectionsForAgent(companyId: string, agentId: string, options?: { agentVerified?: boolean; view?: "full" | "connections" }): Promise<ToolConnection[]>;
+  assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<{ id: string; permissions: unknown } | void>;
+  resolveInstalledConnectionsForAgent(companyId: string, agentId: string, options?: { agentVerified?: boolean; view?: "full" | "connections"; lowTrust?: boolean }): Promise<ToolConnection[]>;
   toCatalogEntry(row: typeof toolCatalogEntries.$inferSelect): ToolCatalogEntry;
 };
 
@@ -103,8 +104,27 @@ function resolveCatalogAccess(
 }
 
 export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry }: ProfileAssignmentDependencies) {
-  async function readEffectiveProfileState(companyId: string, agentId: string) {
-    const [, matchingBindings] = await Promise.all([
+  function filterInstalledConnectionsForTrust(
+    agentId: string,
+    installedConnections: ToolConnection[],
+    lowTrust: boolean,
+  ): ToolConnection[] {
+    if (!lowTrust) return installedConnections;
+    return installedConnections.flatMap((connection) => {
+      const directInstalls = connection.installs?.filter(
+        (install) => install.targetType === "agent" && install.targetId === agentId,
+      );
+      if (!directInstalls || directInstalls.length === 0) return [];
+      return [{ ...connection, installs: directInstalls }];
+    });
+  }
+
+  async function readEffectiveProfileState(
+    companyId: string,
+    agentId: string,
+    options?: { lowTrust?: boolean },
+  ) {
+    const [agentRow, rawMatchingBindings] = await Promise.all([
       assertOptionalAgent(
         companyId,
         agentId,
@@ -122,8 +142,12 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
           asc(toolProfileBindings.createdAt),
         ),
     ]);
+    const lowTrust = Boolean(options?.lowTrust) || permissionsImplyLowTrust(agentRow?.permissions);
+    const matchingBindings = lowTrust
+      ? rawMatchingBindings.filter((binding) => isProfileBindingAllowedForTrust(binding.targetType, lowTrust))
+      : rawMatchingBindings;
     const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
-    if (candidateProfileIds.length === 0) return { bindings: [], activeProfiles: [] };
+    if (candidateProfileIds.length === 0) return { bindings: [], activeProfiles: [], lowTrust };
     const candidateProfiles = await db
       .select()
       .from(toolProfiles)
@@ -146,7 +170,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       .filter((profile): profile is typeof toolProfiles.$inferSelect =>
         Boolean(profile && profile.status === "active"),
       );
-    return { bindings, activeProfiles };
+    return { bindings, activeProfiles, lowTrust };
   }
 
   async function readBlockedConnectionIds(
@@ -154,12 +178,14 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     agentId: string,
     connectionIds: readonly string[],
     installedConnections: ReadonlyArray<Pick<EffectiveConnectionSummary, "id">>,
+    lowTrust = false,
   ): Promise<Set<string>> {
     const installedIds = new Set(installedConnections.map((connection) => connection.id));
     const uninstalledConnectionIds = [...new Set(
       connectionIds.filter((connectionId) => !installedIds.has(connectionId)),
     )];
     if (uninstalledConnectionIds.length === 0) return new Set();
+    if (lowTrust) return new Set(uninstalledConnectionIds);
     const boundaries = await readConnectionAccessBoundaries(db, {
       companyId,
       agentId,
@@ -167,7 +193,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     });
     const blockedConnectionIds = new Set<string>();
     for (const [connectionId, boundary] of boundaries.entries()) {
-      if (boundary.requiresInstall && !boundary.installedForAgent) {
+      if (isConnectionBlockedForAgent(boundary, lowTrust)) {
         blockedConnectionIds.add(connectionId);
       }
     }
@@ -179,6 +205,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     agentId: string,
     catalog: T[],
     installedConnections: ToolConnection[],
+    lowTrust = false,
   ): Promise<T[]> {
     if (catalog.length === 0) return catalog;
     const blockedConnectionIds = await readBlockedConnectionIds(
@@ -186,6 +213,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       agentId,
       catalog.map((entry) => entry.connectionId),
       installedConnections,
+      lowTrust,
     );
     if (blockedConnectionIds.size === 0) return catalog;
     return catalog.filter((entry) => !blockedConnectionIds.has(entry.connectionId));
@@ -209,16 +237,24 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     return [verifiedAgentId];
   }
 
-  async function loadEffectiveProfileStateWithInstalled(companyId: string, agentId: string) {
+  async function loadEffectiveProfileStateWithInstalled(
+    companyId: string,
+    agentId: string,
+    options?: { lowTrust?: boolean },
+  ) {
     const installedConnectionsPromise = resolveInstalledConnectionsForAgent(
       companyId,
       agentId,
-      { agentVerified: true },
+      { agentVerified: true, ...(options?.lowTrust ? { lowTrust: true } : {}) },
     );
     installedConnectionsPromise.catch(() => undefined);
     try {
-      const state = await readEffectiveProfileState(companyId, agentId);
-      return { ...state, installedConnectionsPromise };
+      const state = await readEffectiveProfileState(companyId, agentId, options);
+      const filteredInstalledConnectionsPromise = installedConnectionsPromise.then((connections) =>
+        filterInstalledConnectionsForTrust(agentId, connections, state.lowTrust),
+      );
+      filteredInstalledConnectionsPromise.catch(() => undefined);
+      return { ...state, installedConnectionsPromise: filteredInstalledConnectionsPromise };
     } catch (error) {
       await installedConnectionsPromise.catch(() => undefined);
       throw error;
@@ -232,12 +268,14 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     entries: Array<ProfileEntryMatch & { profileId: string; effect: string }>;
     catalog: TEntry[];
     installedConnections: ToolConnection[];
+    lowTrust: boolean;
   }) {
     const eligibleCatalog = await filterCatalogByConnectionInstalls(
       input.companyId,
       input.agentId,
       input.catalog,
       input.installedConnections,
+      input.lowTrust,
     );
     const { allowedCatalogIds, allowedToolNames } = resolveCatalogAccess(
       input.activeProfiles,
@@ -252,9 +290,10 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     agentId: string,
     loadCatalog: () => PromiseLike<TEntry[]>,
     toAllowedTool: (entry: TEntry) => TAllowedTool,
+    options?: { lowTrust?: boolean },
   ): Promise<Omit<ToolProfileEffectiveSummary, "allowedTools"> & { allowedTools: TAllowedTool[] }> {
-    const { bindings, activeProfiles, installedConnectionsPromise } =
-      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
+    const { bindings, activeProfiles, lowTrust, installedConnectionsPromise } =
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId, options);
     if (activeProfiles.length === 0) {
       return {
         agentId,
@@ -307,6 +346,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       entries,
       catalog,
       installedConnections,
+      lowTrust,
     });
     const getCatalogById = createCatalogById(eligibleCatalog);
     const details: ToolProfileWithDetails[] = activeProfiles.map((profile) =>
@@ -335,7 +375,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     };
   }
   async function getConnectionAssignmentsForAgent(companyId: string, agentId: string, connectionIds: string[]) {
-    const { activeProfiles, installedConnectionsPromise } =
+    const { activeProfiles, lowTrust, installedConnectionsPromise } =
       await loadEffectiveProfileStateWithInstalled(companyId, agentId);
     if (activeProfiles.length === 0 || connectionIds.length === 0) {
       return { allowedConnectionIds: [], installedConnections: await installedConnectionsPromise };
@@ -366,6 +406,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       entries,
       catalog,
       installedConnections,
+      lowTrust,
     });
     return {
       allowedConnectionIds: [...new Set(eligibleCatalog.filter(entry => allowedCatalogIds.has(entry.id)).map(entry => entry.connectionId))],
@@ -389,6 +430,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     agentId: string,
     candidateConnectionIds: readonly string[],
     installedConnections: ReadonlyArray<Pick<EffectiveConnectionSummary, "id">>,
+    lowTrust = false,
   ): Promise<string[]> {
     const uniqueCandidates = [...new Set(candidateConnectionIds)];
     if (uniqueCandidates.length === 0) return [];
@@ -397,6 +439,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       agentId,
       uniqueCandidates,
       installedConnections,
+      lowTrust,
     );
     if (blockedConnectionIds.size === 0) return uniqueCandidates;
     return uniqueCandidates.filter((connectionId) => !blockedConnectionIds.has(connectionId));
@@ -410,7 +453,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     );
     installedConnectionsPromise.catch(() => undefined);
     try {
-      const [, joinedRows] = await Promise.all([
+      const [agentRow, rawJoinedRows] = await Promise.all([
         assertOptionalAgent(
           companyId,
           agentId,
@@ -445,8 +488,12 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
             asc(toolProfileBindings.createdAt),
           ),
       ]);
+      const lowTrust = permissionsImplyLowTrust(agentRow?.permissions);
+      const joinedRows = lowTrust
+        ? rawJoinedRows.filter((row) => isProfileBindingAllowedForTrust(row.targetType, lowTrust))
+        : rawJoinedRows;
       if (joinedRows.length === 0) {
-        return { activeProfiles: [], installedConnectionsPromise };
+        return { activeProfiles: [], lowTrust, installedConnectionsPromise };
       }
       const profilesById = new Map<
         string,
@@ -473,7 +520,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         .filter((profile): profile is Pick<typeof toolProfiles.$inferSelect, "id" | "profileKey" | "metadata" | "status" | "defaultAction"> =>
           Boolean(profile && profile.status === "active"),
         );
-      return { activeProfiles, installedConnectionsPromise };
+      return { activeProfiles, lowTrust, installedConnectionsPromise };
     } catch (error) {
       await installedConnectionsPromise.catch(() => undefined);
       throw error;
@@ -484,7 +531,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     companyId: string,
     agentId: string,
   ): Promise<ToolProfileEffectiveConnectionsView> {
-    const { activeProfiles, installedConnectionsPromise } =
+    const { activeProfiles, lowTrust, installedConnectionsPromise } =
       await readEffectiveProfileConnectionsStateWithInstalled(companyId, agentId);
     if (activeProfiles.length === 0) {
       return projectEffectiveToolProfileConnections({
@@ -602,6 +649,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       agentId,
       candidateAllowedConnectionIds,
       installedConnections,
+      lowTrust,
     );
 
     return projectEffectiveToolProfileConnections({
@@ -687,12 +735,17 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     getConnectionAssignmentsForAgent,
     getEffectiveProfilesForAgent,
 
-    getEffectiveToolAssignmentsForAgent: (companyId: string, agentId: string) =>
+    getEffectiveToolAssignmentsForAgent: (
+      companyId: string,
+      agentId: string,
+      options?: { lowTrust?: boolean },
+    ) =>
       resolveEffectiveProfiles(
         companyId,
         agentId,
         () => loadActiveProfileCatalog(companyId),
         ({ id, applicationId, connectionId, toolName }) => ({ id, applicationId, connectionId, toolName }),
+        options,
       )
   };
 }

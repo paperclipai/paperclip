@@ -985,6 +985,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "name">;
   runId: string;
   expectedAssignmentDigest?: string | null;
+  lowTrust?: boolean;
   runIdentity?: {
     issueId: string | null;
     responsibleUserId: string | null;
@@ -1022,6 +1023,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     access.getEffectiveToolAssignmentsForAgent(
       input.agent.companyId,
       input.agent.id,
+      input.lowTrust ? { lowTrust: true } : undefined,
     ),
     input.runIdentity !== undefined
       ? Promise.resolve(input.runIdentity)
