@@ -20,12 +20,12 @@ export async function notifyAttentionRetentionWork(transaction: object, scope: A
   }));
 }
 
-function readIssueAttentionRetentionGraph(database: Db, companyId: string, seedIds: string[], source: "issue" | "recovery") {
-  const seeds = source === "issue"
-    ? sql`select unnest(${sql.param(seedIds)}::uuid[])`
-    : sql`select id from issues where company_id = ${companyId}::uuid and id = any(${sql.param(seedIds)}::uuid[])`;
-  return database.execute<{ issueId: string; originKind: string | null; originId: string | null }>(sql`
-    with recursive seed(id) as (${seeds}), affected(id) as (
+function readIssueAttentionRetentionGraph(database: Db, companyId: string, seedIds: string[]) {
+  return database.execute<{ issueId: string; isSeed: boolean; originKind: string | null; originId: string | null }>(sql`
+    with recursive seed as (
+      select id, origin_kind, origin_id from issues
+      where company_id = ${companyId}::uuid and id = any(${sql.param(seedIds)}::uuid[])
+    ), affected(id) as (
       select id from seed
       union
       select parent.id from affected current cross join lateral (
@@ -35,15 +35,18 @@ function readIssueAttentionRetentionGraph(database: Db, companyId: string, seedI
           and id = current.id and parent_id is not null
       ) parent
     )
-    select bounded.id::text as "issueId", origin.origin_kind as "originKind", origin.origin_id as "originId"
+    select bounded.id::text as "issueId", seed.id is not null as "isSeed",
+      seed.origin_kind as "originKind", seed.origin_id as "originId"
     from (select id from affected limit ${ATTENTION_RETENTION_MAX_ISSUE_IDS + 1}) bounded
-    left join issues origin on origin.id = bounded.id and origin.company_id = ${companyId}::uuid
-      and origin.id in (select id from seed)
+    left join seed on seed.id = bounded.id
   `);
 }
 
 export async function notifyIssueAttentionRetentionWork(transaction: object,
-  scope: { companyId: string; issueId?: string; parentId?: string | null; runId?: string; originKind?: string | null; originId?: string | null }) {
+  scope: { companyId: string; parentId?: string | null; originKind?: string | null; originId?: string | null } & (
+    { issueId?: string; runId?: string; newIssueId?: never }
+    | { newIssueId: string; issueId?: never; runId?: never }
+  )) {
   const database = transaction as Db;
   const seeds = [scope.issueId, scope.parentId].filter((id): id is string => Boolean(id));
   if (!seeds.length && scope.runId) {
@@ -58,13 +61,17 @@ export async function notifyIssueAttentionRetentionWork(transaction: object,
       where run.company_id = ${scope.companyId}::uuid and run.id = ${scope.runId}::uuid`);
     for (const row of rows) seeds.push(row.id as string);
   }
-  if (!seeds.length) return notifyAttentionRetentionWork(transaction, { companyId: scope.companyId });
-  const affected = await readIssueAttentionRetentionGraph(database, scope.companyId, seeds, "issue");
+  if (!seeds.length && !scope.newIssueId) return notifyAttentionRetentionWork(transaction, { companyId: scope.companyId });
+  const affected = seeds.length > 0 ? await readIssueAttentionRetentionGraph(database, scope.companyId, seeds) : [];
   if (affected.length > ATTENTION_RETENTION_MAX_ISSUE_IDS) {
     return notifyAttentionRetentionWork(transaction, { companyId: scope.companyId });
   }
-  const current = affected.find(source => source.issueId === scope.issueId);
-  const origins = [...affected, { originKind: scope.originKind ?? current?.originKind, originId: scope.originId ?? current?.originId }];
+  const seedOrigins = new Map(affected.filter(row => row.isSeed).map(row => [row.issueId, row]));
+  if (seeds.some(id => !seedOrigins.has(id.toLowerCase()))) {
+    return notifyAttentionRetentionWork(transaction, { companyId: scope.companyId });
+  }
+  const current = scope.issueId ? seedOrigins.get(scope.issueId.toLowerCase()) : undefined;
+  const origins = [...seedOrigins.values(), { originKind: scope.originKind ?? current?.originKind, originId: scope.originId ?? current?.originId }];
   const references: string[] = [];
   for (const source of origins) {
     if (source.originKind === RECOVERY_ORIGIN_KINDS.strandedIssueRecovery && typeof source.originId === "string") {
@@ -75,13 +82,12 @@ export async function notifyIssueAttentionRetentionWork(transaction: object,
     if (incident?.companyId === scope.companyId) references.push(incident.issueId, incident.leafIssueId);
   }
   const ids = new Set(affected.map(row => row.issueId));
+  if (scope.newIssueId) ids.add(scope.newIssueId);
   const newReferences = references.filter(id => isCanonicalUuid(id) && !ids.has(id));
   if (newReferences.length > 0) {
-    const recovery = await readIssueAttentionRetentionGraph(database, scope.companyId, newReferences, "recovery");
+    const recovery = await readIssueAttentionRetentionGraph(database, scope.companyId, newReferences);
     for (const row of recovery) ids.add(row.issueId);
   }
-  // The sentinel means the affected set is incomplete. Reconstruct the whole
-  // company through the existing paged authority instead of dropping ancestors.
   await notifyAttentionRetentionWork(transaction, { companyId: scope.companyId,
     issueIds: ids.size <= ATTENTION_RETENTION_MAX_ISSUE_IDS ? [...ids] : undefined,
   });

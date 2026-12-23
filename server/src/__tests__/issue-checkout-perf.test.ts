@@ -18,7 +18,7 @@ import { eq, inArray } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { issueService } from "../services/issues.js";
 import { buildIssueGraphLivenessIncidentKey, RECOVERY_ORIGIN_KINDS } from "../services/recovery/origins.js";
-import { ATTENTION_RETENTION_MAX_ISSUE_IDS } from "../services/retention-work-notifications.js";
+import { ATTENTION_RETENTION_MAX_ISSUE_IDS, notifyIssueAttentionRetentionWork } from "../services/retention-work-notifications.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
@@ -248,7 +248,13 @@ describe.skipIf(!support.supported)("issue checkout stale-lock consolidation and
 
   it("publishes the scoped attention-retention hint in one read during checkout", async () => {
     const f = await seedIssueFixture({ provider: "muse" });
-    const [parent] = await db.insert(issues).values({ companyId: f.companyId, title: "Parent" }).returning({ id: issues.id });
+    const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Other task" }).returning({ id: issues.id });
+    const [parent] = await db.insert(issues).values({
+      companyId: f.companyId,
+      title: "Parent",
+      originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
+      originId: other!.id,
+    }).returning({ id: issues.id });
     await db.update(issues).set({ parentId: parent!.id }).where(eq(issues.id, f.issueId));
 
     const meter = meterDatabaseStatements(db, database.connectionString);
@@ -313,15 +319,74 @@ describe.skipIf(!support.supported)("issue checkout stale-lock consolidation and
     }
   });
 
-  it("publishes a company-wide retention hint when the checkout graph exceeds its issue limit", async () => {
+  it.each(["root", "child"] as const)("publishes a scoped retention hint when creating a %s task", async (kind) => {
     const f = await seedIssueFixture();
-    const dependents = await db.insert(issues).values(Array.from({ length: ATTENTION_RETENTION_MAX_ISSUE_IDS }, (_, i) => ({
+    const settledHints: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.attentionRetention, (event, hints) => {
+      if (event === "settled") settledHints.push(...hints ?? []);
+    });
+    try {
+      const task = await issueService(db).create(f.companyId, {
+        title: "New task",
+        parentId: kind === "child" ? f.issueId : undefined,
+      });
+      expect(settledHints.map((hint) => JSON.parse(hint))).toEqual([
+        kind === "child"
+          ? { companyId: f.companyId, issueIds: [task.id, f.issueId].sort() }
+          : { companyId: f.companyId, issueId: task.id },
+      ]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it.each(["foreign", "deleted"] as const)("publishes a company-wide retention hint for a %s original issue", async (kind) => {
+    const f = await seedIssueFixture();
+    const original = await seedIssueFixture();
+    if (kind === "deleted") {
+      await db.delete(issues).where(eq(issues.id, original.issueId));
+    }
+
+    const settledHints: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.attentionRetention, (event, hints) => {
+      if (event === "settled") settledHints.push(...hints ?? []);
+    });
+    try {
+      await db.transaction(tx => notifyIssueAttentionRetentionWork(tx, {
+        companyId: kind === "foreign" ? f.companyId : original.companyId,
+        issueId: original.issueId,
+        parentId: kind === "foreign" ? f.issueId : undefined,
+      }));
+      expect(settledHints.map((hint) => JSON.parse(hint))).toEqual([{
+        companyId: kind === "foreign" ? f.companyId : original.companyId,
+      }]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it.each(["checkout", "recovery"] as const)("publishes a company-wide retention hint when the %s graph exceeds its issue limit", async (graph) => {
+    const f = await seedIssueFixture();
+    let sourceIssueId = f.issueId;
+    if (graph === "recovery") {
+      const [referenced] = await db.insert(issues).values({
+        companyId: f.companyId,
+        title: "Recovery source",
+      }).returning({ id: issues.id });
+      sourceIssueId = referenced!.id;
+      await db.update(issues).set({
+        originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
+        originId: sourceIssueId,
+      }).where(eq(issues.id, f.issueId));
+    }
+    const dependentCount = ATTENTION_RETENTION_MAX_ISSUE_IDS - (graph === "recovery" ? 1 : 0);
+    const dependents = await db.insert(issues).values(Array.from({ length: dependentCount }, (_, i) => ({
       companyId: f.companyId,
       title: `Dependent ${i}`,
     }))).returning({ id: issues.id });
     await db.insert(issueRelations).values(dependents.map(({ id }) => ({
       companyId: f.companyId,
-      issueId: f.issueId,
+      issueId: sourceIssueId,
       relatedIssueId: id,
       type: "blocks" as const,
     })));
