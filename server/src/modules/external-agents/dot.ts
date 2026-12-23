@@ -7,6 +7,7 @@ import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
 import {
+  compactGrokChatOffer,
   grokAssignmentInboxInstructions,
   maybeIncludeGrokIntakeOffer,
   maybeIncludeGrokWakeOffer,
@@ -516,7 +517,7 @@ function createBroker(db: Db) {
         return { bindingId: b.id, generation: b.generation, items, nextCursor: paused ? after : items.at(-1)?.id ?? after };
       });
     },
-    async read(principal: McpPrincipal, assignmentId: string) {
+    async read(principal: McpPrincipal, assignmentId: string, options: { compactChatOffer?: boolean } = {}) {
       const { binding, assignment, issue, run } = await authorizeAssignment(principal, assignmentId);
       const grok = binding.providerKind === "grok_bot";
       const toolPrefix = grok ? "paperclip_grok" : "paperclip_dot";
@@ -560,6 +561,9 @@ function createBroker(db: Db) {
       const assignmentInboxInstructions = assignmentInboxAfter === undefined
         ? ""
         : ` ${grokAssignmentInboxInstructions()}`;
+      const compact = options.compactChatOffer && toolPreview && grokTools && assignmentInboxAfter !== undefined
+        ? compactGrokChatOffer({ projection: assignment.projection, context: run?.contextSnapshot, tools: grokTools, assignmentInboxAfter })
+        : undefined;
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
@@ -578,7 +582,9 @@ function createBroker(db: Db) {
             (canLookUpPostedComments ? `\n\n${GROK_POSTED_COMMENT_LOOKUP_INSTRUCTIONS}` : ""),
           taskLinkBaseUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/`, principal.grant.resource).href,
         } : {}),
-        accounting: { usage: null, cost: null } };
+        accounting: { usage: null, cost: null },
+        ...(compact ? { ...compact, assignmentInstructions: DIRECT_CHAT_INSTRUCTIONS } : {}),
+      };
     },
     async grokCompletionReport(principal: McpPrincipal, assignmentId: string, reportRequestId: string) {
       const { assignment, binding } = await authorizeAcceptedGrokAssignment(principal, assignmentId);
@@ -1004,7 +1010,7 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
   }));
   const offerOption = { includeAssignment: z.boolean().optional() };
   const grokAck = grokWakeAcknowledgementSchema.extend(offerOption);
-  grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo correlationId, bindingId and bindingGeneration. For verification also echo the challenge. For mailbox_updated set includeAssignment to true to read the current offer in this response. If only assignmentId is returned, use paperclip_grok_read. This records contact only. Accept offered work separately. Never repeat accepted, settled or fenced work.", schema: grokAck });
+  grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo correlationId, bindingId and bindingGeneration. For verification also echo the challenge. For mailbox_updated, includeAssignment=true requests the inline offer. Eligible direct chat offers may be inline by default. If only assignmentId is returned, use paperclip_grok_read. Accept offered work separately. Never repeat accepted, settled or fenced work.", schema: grokAck });
   if (transfers) grokDefinitions.push(
     { name: "paperclip_grok_get_upload_url", description: "Get a bounded ten-minute grant to attach exact file bytes to this accepted work session's task. Use your own HTTP/file tools, not a Paperclip filesystem. Compute SHA-256 and size, PUT those bytes, and cite the returned publication.evidenceRef in your completion report. Keep requestId stable after a lost response. Revocation, pause, expiry and reassignment invalidate the grant.", schema: uploadSchema.omit({ companyId: true }).extend({ assignmentId: z.uuid() }) },
     { name: "paperclip_grok_get_download_url", description: "Get a ten-minute download grant for one attachment of this accepted work session's task. Current session authority is rechecked on download; the grant is not a general file credential.", schema: z.object({ assignmentId: z.uuid(), attachmentId: z.uuid() }).strict() },
@@ -1037,11 +1043,11 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
       // The wake receipt verifies the binding and records contact atomically.
       if (name === "paperclip_grok_ack_wake") {
         const { includeAssignment, ...wake } = grokAck.parse(raw);
-        const receipt = await grokRoutineService(db).acknowledge(principal, wake);
+        const { receipt, compactOfferCandidate } = await grokRoutineService(db).acknowledgeWithOfferHint(principal, wake);
         return { outcome: "completed", result: await maybeIncludeGrokWakeOffer(
           receipt,
-          includeAssignment ?? false,
-          (assignmentId) => broker.read(principal, assignmentId),
+          includeAssignment ?? (compactOfferCandidate ? "compact" : false),
+          (assignmentId) => broker.read(principal, assignmentId, { compactChatOffer: true }),
         ) };
       }
       if (provider === "grok_bot") {

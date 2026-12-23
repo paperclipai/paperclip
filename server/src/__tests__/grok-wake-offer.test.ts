@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
-import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "../modules/external-agents/grok-wake-offer.js";
+import { compactGrokChatOffer, maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "../modules/external-agents/grok-wake-offer.js";
 
 describe("Grok direct chat tool preview", () => {
   const coreTools = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress"]
@@ -21,10 +21,53 @@ describe("Grok direct chat tool preview", () => {
   it("leaves the complete catalog in place when there is nothing to defer", () => {
     expect(previewGrokDirectChatTools(coreTools)).toBeUndefined();
   });
+
+  const notes = {
+    paperclipTaskMarkdownAssignment: "Full end note",
+    paperclipGrokChatOfferMarkdown: "Short end note",
+  };
+  const history = "The user quoted Full end note from a prior message. This history stays.";
+  const model = {
+    schema: "paperclip.native-model-envelope.v3",
+    task: { prompt: `${history}\n\n${notes.paperclipTaskMarkdownAssignment}` },
+    completionContract: { objective: "Use the same criterion", criteria: [{ id: "A", requirement: "User criteria" }] },
+  };
+  const projectCompact = (prompt: string, tools = coreTools) => compactGrokChatOffer({
+    context: notes, tools, assignmentInboxAfter: 10,
+    projection: {
+      text: JSON.stringify({ ...model, task: { prompt } }),
+      completionContract: { revision: "2", criterionIds: ["A"] },
+    },
+  });
+
+  it("replaces only the rendered task-note suffix and preserves user context and completion criteria", () => {
+    const offer = projectCompact(model.task.prompt);
+    expect(JSON.parse(offer!.text)).toEqual({
+      ...model, task: { prompt: `${history}\n\n${notes.paperclipGrokChatOfferMarkdown}` },
+    });
+    expect(offer?.deferredToolIds).toEqual(["paperclip_block", "paperclip_finish", "report_progress"]);
+    expect(offer?.replyReport.arguments.completionClaim).toMatchObject({
+      contractRevision: "2", criteria: [{ criterionId: "A", status: "passed" }],
+    });
+  });
+
+  it("keeps the full offer for supplemental context or missing required tools", () => {
+    expect(projectCompact(`${model.task.prompt}\n\nSupplemental inputs`)).toBeUndefined();
+    expect(projectCompact(model.task.prompt, coreTools.slice(1))).toBeUndefined();
+  });
 });
 
 describe("maybeIncludeGrokWakeOffer", () => {
   const receipt = { status: "acknowledged", assignmentId: "assignment-1", offerAvailable: true };
+
+  it("uses the default only for a compact direct chat offer", async () => {
+    const ordinary = { assignmentId: "assignment-1", status: "offered" };
+    await expect(maybeIncludeGrokWakeOffer(receipt, "compact", async () => ordinary)).resolves.toEqual(receipt);
+    const compact = { ...ordinary, offerView: "compact_direct_chat" };
+    await expect(maybeIncludeGrokWakeOffer(receipt, "compact", async () => compact)).resolves.toEqual({
+      ...receipt, assignment: compact,
+    });
+  });
 
   it("returns the offered assignment after the authorized read", async () => {
     const read = vi.fn().mockResolvedValue({ assignmentId: "assignment-1", status: "offered" });

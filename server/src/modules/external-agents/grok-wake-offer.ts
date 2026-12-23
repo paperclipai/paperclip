@@ -22,6 +22,75 @@ export function previewGrokDirectChatTools<T extends { operationId: string }>(to
   return { tools: immediateTools, deferredToolIds };
 }
 
+const COMPACT_DIRECT_CHAT_VIEW = "compact_direct_chat";
+const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
+
+export function hasGrokChatOfferMarkdown(context: Record<string, unknown> | null | undefined) {
+  return typeof context?.paperclipGrokChatOfferMarkdown === "string" && context.paperclipGrokChatOfferMarkdown.trim().length > 0;
+}
+
+export function compactGrokChatOffer<T extends { operationId: string }>(input: {
+  projection: Record<string, unknown>;
+  context: Record<string, unknown> | null | undefined;
+  tools: readonly T[];
+  assignmentInboxAfter: number;
+}) {
+  const { projection, context, tools } = input;
+  const fullNote = context?.paperclipTaskMarkdownAssignment;
+  const compactNote = context?.paperclipGrokChatOfferMarkdown;
+  if (typeof projection.text !== "string" || typeof fullNote !== "string" || !fullNote.trim()
+    || typeof compactNote !== "string" || !compactNote.trim()) return undefined;
+
+  let envelope: unknown;
+  try { envelope = JSON.parse(projection.text); } catch { return undefined; }
+  if (!envelope || typeof envelope !== "object" || !("schema" in envelope)
+    || envelope.schema !== "paperclip.native-model-envelope.v3"
+    || !("task" in envelope) || !envelope.task || typeof envelope.task !== "object"
+    || !("prompt" in envelope.task) || typeof envelope.task.prompt !== "string") return undefined;
+
+  const suffix = `\n\n${fullNote.trim()}`;
+  if (!envelope.task.prompt.endsWith(suffix)) return undefined;
+  const prompt = envelope.task.prompt.slice(0, -suffix.length) + `\n\n${compactNote.trim()}`;
+
+  const contract = projection.completionContract;
+  if (!contract || typeof contract !== "object" || !("revision" in contract) || typeof contract.revision !== "string"
+    || !("criterionIds" in contract) || !Array.isArray(contract.criterionIds) || contract.criterionIds.length === 0
+    || !contract.criterionIds.every((id): id is string => typeof id === "string" && id.length > 0)) return undefined;
+
+  const contextTools = tools.filter(tool => COMPACT_CHAT_CONTEXT_TOOLS.has(tool.operationId));
+  if (new Set(contextTools.map(tool => tool.operationId)).size !== COMPACT_CHAT_CONTEXT_TOOLS.size
+    || !tools.some(tool => tool.operationId === "paperclip_finish")) return undefined;
+
+  return {
+    offerView: COMPACT_DIRECT_CHAT_VIEW,
+    text: JSON.stringify({ ...envelope, task: { ...envelope.task, prompt } }),
+    tools: contextTools,
+    deferredToolIds: tools.filter(tool => !COMPACT_CHAT_CONTEXT_TOOLS.has(tool.operationId)).map(tool => tool.operationId),
+    completionInstructions: "If the acceptance receipt supplies feedback status and completionInstructions, follow them. Otherwise check feedback before finishing. " +
+      grokAssignmentInboxInstructions(input.assignmentInboxAfter) +
+      " For a self-contained text reply with no new follow_up and all criteria met, put the exact reply in replyReport.arguments.summary. " +
+      "Call paperclip_grok_finish with assignmentId, distinct stable UUIDs for requestId and reportRequestId, and replyReport as report. " +
+      "Paperclip posts the summary in this chat. Submit only this reply. For pending results, check paperclip_grok_operation_status using the report or finish UUID for that phase. " +
+      "For blocking, evidence, or other work, load the full accepted assignment.",
+    toolUsageInstructions: "After acceptance, use replyReport directly with paperclip_grok_finish. For another workflow, native app, or deferred operation, call paperclip_grok_read once with this assignmentId first to load the full context and catalog. Incorporate new feedback with get_task_history. Honor existing permissions and approvals.",
+    replyReport: {
+      name: "paperclip_finish",
+      arguments: {
+        reportedWorkDisposition: "completed",
+        summary: "",
+        completionClaim: {
+          contractRevision: contract.revision,
+          objectiveSatisfied: true,
+          criteria: contract.criterionIds.map(criterionId => ({ criterionId, status: "passed", evidenceRefs: [] })),
+          remainingWork: [],
+        },
+        evidence: [],
+        verification: [],
+      },
+    },
+  };
+}
+
 async function readCurrentOffer(
   assignmentId: string,
   readAssignment: (id: string) => Promise<GrokAssignment>,
@@ -38,13 +107,17 @@ async function readCurrentOffer(
 /** Attach an offer only while the acknowledged wake still has current authority. */
 export async function maybeIncludeGrokWakeOffer<TReceipt extends GrokWakeReceipt, TAssignment extends GrokAssignment>(
   receipt: TReceipt,
-  includeAssignment: boolean,
+  includeAssignment: boolean | "compact",
   readAssignment: (assignmentId: string) => Promise<TAssignment>,
 ): Promise<Record<string, unknown>> {
   if (!includeAssignment || !receipt.assignmentId) return receipt;
 
   const assignment = await readCurrentOffer(receipt.assignmentId, readAssignment);
-  if (assignment) return { ...receipt, assignment };
+  if (assignment) {
+    return includeAssignment === "compact" && assignment.offerView !== COMPACT_DIRECT_CHAT_VIEW
+      ? receipt
+      : { ...receipt, assignment };
+  }
   const { assignmentId: _assignmentId, ...contact } = receipt;
   return { ...contact, offerAvailable: false };
 }

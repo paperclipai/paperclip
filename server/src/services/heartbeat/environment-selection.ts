@@ -176,6 +176,9 @@ export function applyConcurrentWorkspaceNoteToContext(
       context.paperclipTaskMarkdownAssignmentCompact,
     );
   }
+  if (typeof context.paperclipGrokChatOfferMarkdown === "string") {
+    context.paperclipGrokChatOfferMarkdown = appendConcurrentWorkspaceNote(context.paperclipGrokChatOfferMarkdown);
+  }
 }
 
 export async function executeParallelTaskAndEnvironmentPreparation<

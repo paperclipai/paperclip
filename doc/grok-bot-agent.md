@@ -99,9 +99,10 @@ that requires a file output.
 
 An assignment wake requests a Grok routine. The authenticated
 `paperclip_grok_ack_wake` receipt supplies `assignmentId` for a current offer.
-For a mailbox wake, set `includeAssignment` to true when the tool supports it.
-The authenticated response then includes the same authorized `assignment` as
-`paperclip_grok_read`, saving one tool call. The webhook carries only references.
+For a mailbox wake, set `includeAssignment` to true when the tool supports it
+to request an inline offer. A verified direct message from the pairing operator
+can include a compact offer even when this field is omitted. Set it to false
+to request a receipt without the offer. The webhook carries only references.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
 separately with `paperclip_grok_accept`. When the Runner is connected,
 Paperclip can wait up to twelve seconds for the acceptance receipt. If the
@@ -109,13 +110,13 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
-An offered assignment for a verified message from the pairing operator in a
-personal Paperclip chat can include `deferredToolIds`. The `tools` field
-includes the completion, context, history, and progress schemas. For an
-operation listed in `deferredToolIds`, accept the offer and call
-`paperclip_grok_read` once with the same assignment ID to get the full
-catalog. A self-contained reply uses the supplied schemas and can finish
-without a second read.
+A compact direct chat offer includes the conversation context, agent
+instructions, a reply report, and the context and history schemas. For a
+self-contained reply, follow the acceptance receipt's completion instructions
+when present. Otherwise check the inbox and submit the exact reply in the
+supplied report. For a request that needs another workflow or a deferred
+operation, accept the offer and call `paperclip_grok_read` once with the same
+assignment ID to get the full context, guidance, and tool catalog.
 
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
