@@ -1,4 +1,5 @@
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
+import { absoluteRoots, gitFilesystemRoots, usesExternalRunnerSandbox } from "../../sandbox-roots.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { resolve, isAbsolute, join, dirname, delimiter, relative, sep } from "node:path";
 import { closeSync, constants, existsSync, fstatSync, openSync, realpathSync, readFileSync, statSync } from "node:fs";
@@ -16,9 +17,7 @@ export function codexNetworkReadOnlyRoots(source: NodeJS.ProcessEnv): string[] {
   if (source.PAPERCLIP_RUNNER_NETWORK_ROOTS !== undefined) {
     try {
       const projected: unknown = JSON.parse(source.PAPERCLIP_RUNNER_NETWORK_ROOTS);
-      if (Array.isArray(projected)) for (const root of projected) {
-        if (typeof root === "string" && isAbsolute(root) && resolve(root) !== "/") roots.add(resolve(root));
-      }
+      if (Array.isArray(projected)) for (const root of absoluteRoots(projected)) roots.add(root);
     } catch { /* A malformed controller projection must not expand access. */ }
   } else {
     for (const file of ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl/certs", "/etc/ssl/cert.pem"]) {
@@ -158,34 +157,10 @@ export function codexNetworkAccess(source: NodeJS.ProcessEnv = process.env): boo
   return source.PAPERCLIP_RUNNER_NETWORK_ACCESS === "enabled";
 }
 
-function gitFilesystemRoots(source: NodeJS.ProcessEnv): { read: string[]; write: string[] } {
-  const read: string[] = [];
-  const write: string[] = [];
-  try {
-    const roots: unknown = JSON.parse(source.PAPERCLIP_GIT_METADATA_ROOTS ?? "[]");
-    if (Array.isArray(roots)) for (const root of roots) {
-      if (typeof root === "string" && isAbsolute(root) && resolve(root) !== "/") write.push(resolve(root));
-    }
-  } catch { /* Older controllers do not project Git metadata roots. */ }
-  if (source.PAPERCLIP_GITHUB_AUTH_MODE === "host" && source.PAPERCLIP_GITHUB_HOST_HOME) {
-    for (const relative of [".gitconfig", ".git-credentials", ".config/git", ".config/gh", ".ssh"]) {
-      read.push(join(source.PAPERCLIP_GITHUB_HOST_HOME, relative));
-    }
-    for (const root of [source.GH_CONFIG_DIR, source.GIT_CONFIG_GLOBAL, source.GIT_CONFIG_SYSTEM, source.SSH_AUTH_SOCK]) {
-      if (root && isAbsolute(root) && resolve(root) !== "/") read.push(resolve(root));
-    }
-  }
-  return { read: [...new Set(read)], write: [...new Set(write)] };
-}
-
 export const CODEX_PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS: readonly string[] = [
   "OPENAI_API_KEY", "CODEX_API_KEY", "PAPERCLIP_AI_PROVIDER_KEY",
   "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
 ];
-
-export function usesExternalRunnerSandbox(source: NodeJS.ProcessEnv): boolean {
-  return source.PAPERCLIP_RUNNER_EXTERNAL_SANDBOX === "1";
-}
 
 const SKILLLESS_BASE_CONFIG = {
   "skills.include_instructions": false,

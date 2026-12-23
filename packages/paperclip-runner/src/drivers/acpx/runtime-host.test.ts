@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { createPiLaunchSpec } from "./pi-acp-runtime.js";
 import { createCopilotToolEvidence } from "./copilot-tool-evidence.js";
 import { readNativeSemanticReceipt, type SemanticToolResult } from "../semantic-tool-receipt.js";
@@ -23,6 +23,7 @@ import {
 } from "../../contracts/runtime-context.js";
 import { releaseMaterializedNativeRuntimeSkills } from "../runtime-context-materializer.js";
 import { openQualifiedAcpxRuntime } from "./acpx-runtime-adapter.js";
+import { claudeSandboxRequired } from "./claude-sandbox.js";
 import { acpxSidecarErrorCode } from "../../cli/acpx-sidecar-input.js";
 import { stageManagedCodexCredential } from "./codex-credentials.js";
 import type {
@@ -1091,21 +1092,28 @@ describe("ACPX runtime host", () => {
     expect(fixture.commandClose).toHaveBeenCalledOnce();
   });
 
-  it.each(["claude", "codex", "copilot"] as const)("preloads essential task tools only for Claude through the host (%s)", async agent => {
+  it.each([["claude", false], ["claude", true], ["codex", false], ["copilot", false]] as const)("preloads essential task tools only for Claude through the host (%s, external sandbox: %s)", async (agent, externalSandbox) => {
     const fixture = await hostFixture();
     const model = agent === "claude" ? "claude-opus-5-5" : "gpt-5.6-sol";
     let bridge: Extract<AcpxRuntimePortOpenOptions["mcpServers"][number], { url: string }> | undefined;
-    const environment = agent === "claude" ? { ANTHROPIC_API_KEY: "fixture-not-a-real-credential" }
-      : agent === "copilot" ? { COPILOT_GITHUB_TOKEN: "fixture-not-a-real-credential" }
-        : { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: "{}" };
+    const environment = {
+      ...(agent === "claude" ? { ANTHROPIC_API_KEY: "fixture-not-a-real-credential" }
+        : agent === "copilot" ? { COPILOT_GITHUB_TOKEN: "fixture-not-a-real-credential" }
+          : { PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET: "{}" }),
+      ...(externalSandbox ? { PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1" } : {}),
+    };
+    const sandboxed = claudeSandboxRequired(agent, environment);
     const host = await AcpxRuntimeHost.open({
       ...fixture.options, agent, model, permissionMode: "deny-all", environment,
       semanticTools: { tools: [{ name: "set_task_title", inputSchema: { type: "object", properties: {} } }], handler: async () => ({}) },
     }, fixture.dependencies({ openRuntime: async options => {
       bridge = options.mcpServers.find((server): server is NonNullable<typeof bridge> => "url" in server && server.runnerOwned);
+      expect(() => options.command.spawn()).toThrow("test command is not spawnable");
       return runtimePort({ getStatus: async () => ({ models: { currentModelId: model, availableModelIds: [model] } }) });
     } }));
     try {
+      // Only Claude starts inside bubblewrap, and not when the Runner is already inside an external sandbox.
+      expect(fixture.commandSpawn.mock.calls[0]![3]?.command).toBe(sandboxed ? "/usr/bin/bwrap" : undefined);
       const response = await fetch(bridge!.url, {
         method: "POST", headers: { Authorization: `Bearer ${bridge!.bearerToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
@@ -2267,15 +2275,23 @@ describe("ACPX runtime host", () => {
     expect(host.isClosed()).toBe(true);
   });
 
-  it("closes a command lease that resolves after admission is aborted", async () => {
+  // The Claude sandbox case runs only where Claude is sandboxed.
+  it.each(["command", ...(process.platform === "linux" ? ["sandbox"] : [])])("closes a %s that resolves after admission is aborted", async (late) => {
     const fixture = await hostFixture();
-    const commandAdmission = deferred<VerifiedAcpxCommandLease>();
-    const commandAdmissionStarted = deferred<void>();
-    const lateCommandClose = vi.fn(async () => undefined);
-    const openCommand = vi.fn(() => {
-      commandAdmissionStarted.resolve(undefined);
-      return commandAdmission.promise;
-    });
+    const lateClose = vi.fn(async () => undefined);
+    // Stands in for the late command lease or the late sandbox.
+    const lateResource = {
+      spawn: (): never => { throw new Error("late command must not spawn"); },
+      launch: (): never => { throw new Error("late sandbox must not launch"); },
+      close: lateClose,
+    };
+    const lateAdmission = deferred<typeof lateResource>();
+    const admissionStarted = deferred<void>();
+    const openLate = () => {
+      admissionStarted.resolve(undefined);
+      return lateAdmission.promise;
+    };
+    const openCommand = vi.fn(() => late === "command" ? openLate() : Promise.resolve({ spawn: fixture.commandSpawn, close: fixture.commandClose }));
     const openRuntime = vi.fn(async () => runtimePort());
     const controller = trackedAdmissionController();
     const cancellation = new Error("command admission cancelled");
@@ -2307,23 +2323,19 @@ describe("ACPX runtime host", () => {
             return sandbox;
           },
           openRuntime,
+          openClaudeSandbox: openLate,
           retainAdmissionCleanup: trackAdmissionCleanup,
           reportRetainedCleanupFailure: vi.fn(),
         },
       ),
     );
-    await commandAdmissionStarted.promise;
+    await admissionStarted.promise;
 
     controller.abort(cancellation);
     await expect(opening).rejects.toBe(cancellation);
-    commandAdmission.resolve({
-      spawn: () => {
-        throw new Error("late command must not spawn");
-      },
-      close: lateCommandClose,
-    });
+    lateAdmission.resolve(lateResource);
 
-    await waitForAcpxOperation(() => expect(lateCommandClose).toHaveBeenCalledOnce());
+    await waitForAcpxOperation(() => expect(lateClose).toHaveBeenCalledOnce());
     expect(openRuntime).not.toHaveBeenCalled();
   }, ACPX_LONG_WAIT_TEST_TIMEOUT_MS);
 
@@ -2875,15 +2887,17 @@ async function hostFixture() {
   const workingDirectory = join(root, "workspace");
   await Promise.all([mkdir(runtimeDirectory), mkdir(workingDirectory)]);
   const commandClose = vi.fn(async () => undefined);
+  const commandSpawn = vi.fn((..._args: Parameters<VerifiedAcpxCommandLease["spawn"]>): never => {
+    throw new Error("test command is not spawnable");
+  });
   const command: VerifiedAcpxCommandLease = {
-    spawn: () => {
-      throw new Error("test command is not spawnable");
-    },
+    spawn: commandSpawn,
     close: commandClose,
   };
   return {
     root,
     commandClose,
+    commandSpawn,
     options: {
       runtimeDirectory,
       normalizedSessionId: "normalized-session-1",
@@ -2924,6 +2938,12 @@ async function hostFixture() {
           if (input.reuseSandbox) reusedSandbox = sandbox;
           return sandbox;
         }),
+        // The real sandbox is covered by the installation-integrity tests, where bubblewrap is available.
+        openClaudeSandbox: async () => {
+          const launch = { command: "/usr/bin/bwrap", args: () => [], runtime: (executable: string) => executable,
+            kill: (child: ChildProcess) => child.kill.bind(child), release: () => undefined };
+          return { launch: () => launch, close: async () => undefined };
+        },
         retainAdmissionCleanup: trackAdmissionCleanup,
         reportRetainedCleanupFailure:
           input.reportRetainedCleanupFailure ?? vi.fn(),

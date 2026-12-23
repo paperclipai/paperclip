@@ -8,8 +8,9 @@ import {
   spawn as spawnChildProcess,
   type ChildProcess,
   type SpawnOptionsWithoutStdio,
+  type IOType,
 } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import {
   lstat,
   open,
@@ -531,12 +532,12 @@ export async function verifyNativeAcpxInstallation(
         null, null, native.snapshot,
       );
       return {
-        spawn(args = [], options = {}, lifetime) {
+        spawn(args = [], options = {}, lifetime, sandbox) {
           if (args.length !== 0) throw new Error("Native ACPX distribution accepts only its fixed profile arguments");
           return lease.spawn([], { ...options, env: {
             ...(options.env ?? process.env),
             PAPERCLIP_ACPX_NATIVE_GUARDED: lifetime === undefined ? "0" : "1",
-          } }, lifetime);
+          } }, lifetime, sandbox);
         },
         close: () => lease.close(),
       };
@@ -554,8 +555,19 @@ export interface VerifiedAcpxCommandLease {
     args?: readonly string[],
     options?: SpawnOptionsWithoutStdio,
     lifetime?: VerifiedAcpxProviderLifetime,
+    sandbox?: VerifiedAcpxSandboxLaunch,
   ): ChildProcess;
   close(): Promise<void>;
+}
+
+export interface VerifiedAcpxSandboxLaunch {
+  command: string;
+  /** The runtime to start inside the sandbox; sourceFd is set when the verified runtime is a descriptor. */
+  runtime(executable: string, sourceFd: number | null): string;
+  /** The sandbox command line up to the runtime, which the launch arguments follow. */
+  args(fdCount: number, readablePaths: readonly string[], runtimeExecutable: string): string[];
+  /** Replaces the launched child's kill, since the sandbox forwards no signals itself. */
+  kill(child: ChildProcess): ChildProcess["kill"];
 }
 
 export interface VerifiedAcpxProviderLifetime {
@@ -1633,6 +1645,7 @@ function commandLease(
       args: readonly string[] = [],
       options: SpawnOptionsWithoutStdio = {},
       lifetime?: VerifiedAcpxProviderLifetime,
+      sandbox?: VerifiedAcpxSandboxLaunch,
     ): ChildProcess {
       if (consumed) throw new Error("Verified ACPX command lease is closed");
       consumed = true;
@@ -1695,8 +1708,7 @@ function commandLease(
           environment[VERIFIED_PROVIDER_RUNTIME_TARGET_ENV] =
             providerRuntimeEnvironmentVariable;
         }
-        child = spawnedChild = spawnChildProcess(
-          runtimeHandoff.executable,
+        const launchArgs =
           guarded
             ? [
                 // Keep resolved module URLs on the retained descriptor paths
@@ -1726,17 +1738,9 @@ function commandLease(
                 JSON.stringify(dependencyAncestorFormats),
                 String(providerRuntimeExecutableCount),
                 ...args,
-              ],
-          {
-            ...options,
-            // In production this process is a persistent sentinel and group
-            // leader. It arms owner-death before spawning provider code, keeps
-            // both credential quorum listeners inherited, and pins the PGID
-            // until its single whole-group reap.
-            detached: process.platform !== "win32",
-            env: environment,
-            shell: false,
-            stdio: guarded
+              ];
+        const stdio: Array<IOType | number> =
+            guarded
               ? [
                   "pipe",
                   "pipe",
@@ -1768,10 +1772,38 @@ function commandLease(
                   ...(runtimeHandoff.sourceFd === null
                     ? []
                     : [runtimeHandoff.sourceFd]),
-                ],
+                ];
+        let launchCommand = runtimeHandoff.executable;
+        let launchArgv = launchArgs;
+        if (sandbox !== undefined) {
+          const sandboxRuntime = sandbox.runtime(runtimeHandoff.executable, runtimeHandoff.sourceFd);
+          const verifiedLaunchPaths = [
+            ...(privateSnapshot?.roots ?? []),
+            ...[commandDirectory, ...dependencyAncestors, ...(providerRuntimeExecutable ? [providerRuntimeExecutable] : [])]
+              .map((handle) => readlinkSync(`/proc/self/fd/${handle.fd}`)),
+          ];
+          launchCommand = sandbox.command;
+          launchArgv = [...sandbox.args(stdio.length, verifiedLaunchPaths, sandboxRuntime), ...launchArgs];
+          if (environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] !== undefined) environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] = sandboxRuntime;
+        }
+        child = spawnedChild = spawnChildProcess(
+          launchCommand,
+          launchArgv,
+          {
+            ...options,
+            // In production this process is a persistent sentinel and group
+            // leader. It arms owner-death before spawning provider code, keeps
+            // both credential quorum listeners inherited, and pins the PGID
+            // until its single whole-group reap.
+            detached: process.platform !== "win32",
+            env: environment,
+            shell: false,
+            stdio,
           },
         );
         spawnedChild = child;
+        // Before protectProviderGroupKill, which signals the guardian through this kill.
+        if (sandbox !== undefined) child.kill = sandbox.kill(child);
         if (privateSnapshot !== null) {
           childExit = new Promise<void>((resolve) => {
             child.once("exit", () => resolve());

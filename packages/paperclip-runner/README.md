@@ -1318,6 +1318,39 @@ the host restarts that resource with a new socket. Do not remove its lock marker
 while daemon work might still be running. The socket and its parent must be private,
 canonical paths owned by the same account. Local stdio assignment requires Unix;
 other platforms retain the HTTP path.
+Under [the Claude sandbox on Linux](#claude-sandbox-on-linux), Claude starts
+these servers inside the sandbox.
+
+## Claude sandbox on Linux
+
+On Linux, Runner starts Claude through ACPX inside bubblewrap, the boundary Codex
+uses for its commands. The whole provider process runs inside the sandbox, so
+Claude's Read, Write and Edit tools are confined as well as Bash.
+
+- **Requirements:** `/usr/bin/bwrap` with `--disable-userns` (bubblewrap 0.8 or
+  later), on a host that allows unprivileged user namespaces. Ubuntu 24.04 needs
+  the stock `bwrap-userns-restrict` AppArmor profile, as Codex does. Before the
+  first Claude launch Runner checks that bubblewrap can start the sandbox. If it
+  cannot, Claude fails with `claude_sandbox_unavailable` and bubblewrap's error.
+  There is no unconfined fallback.
+- **Writable:** the workspace, the run's own directories, a preconfigured or
+  prepared home, the instructions working copy, Git metadata roots, the brokered
+  `GH_CONFIG_DIR`, the folder of each assigned stdio MCP server's
+  `serialResource`, and a private, empty `/tmp`. `TMPDIR`, `TMP` and `TEMP`
+  point there unless they name a writable folder.
+- **Read-only:** system folders, skill and instruction bundles, package-manager
+  trees on `PATH`, host-mode Git and GitHub files, the GitHub launcher, the stdio
+  MCP proxy and servers, and configured CA files. The rest of the host is hidden.
+- **Read-only tasks:** the workspace and Git metadata are read-only, and no stdio
+  MCP servers start.
+- **Network:** the sandbox shares the host network. Runner's network setting does
+  not apply to Claude.
+- **Local MCP servers:** assigned stdio MCP servers start inside the sandbox, so
+  a server that reads files outside these folders fails.
+
+A Runner that already runs inside an external sandbox
+(`PAPERCLIP_RUNNER_EXTERNAL_SANDBOX=1`, as on Daytona) does not nest bubblewrap.
+Claude on macOS runs without this sandbox.
 
 ## Kimi Code
 

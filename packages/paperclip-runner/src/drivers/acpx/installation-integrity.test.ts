@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { closeSync, constants, openSync, realpathSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { fork, type ChildProcess } from "node:child_process";
+import { fork, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import {
   chmod,
@@ -16,13 +16,14 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type AddressInfo, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { claudeSandboxAvailable, openClaudeSandbox, processDescendants, withClaudeSandbox } from "./claude-sandbox.js";
 import {
   verifyProvisionedGrokExecutable,
   builtinGrokLauncherPath,
@@ -66,6 +67,8 @@ afterEach(async () => {
       .map((directory) => rm(directory, { force: true, recursive: true })),
   );
 });
+
+const claudeSandboxReady = process.platform === "linux" && await claudeSandboxAvailable();
 
 describe("ACPX installation integrity", () => {
   it.each([["linux", "x64"], ["linux", "arm64"], ["darwin", "arm64"], ["darwin", "x64"]] as const)(
@@ -941,6 +944,88 @@ describe("ACPX installation integrity", () => {
 
     await expectPinnedOutput(lease.spawn(), "verified");
   });
+
+  it.runIf(claudeSandboxReady)(
+    "launches verified and guarded bytes inside the Claude sandbox, which hides host files but opens assigned MCP and CA paths",
+    async () => {
+      const fixture = await installationFixture();
+      const installation = await verifyQualifiedAcpxInstallation(fixture.profile, fixture.resolve);
+      const hostDirectory = await realpath(await mkdtemp(join(tmpdir(), "paperclip-sandbox-host-")));
+      const secret = join(hostDirectory, "secret.txt");
+      const ca = join(hostDirectory, "ca", "company.pem");
+      const mcpCommand = join(hostDirectory, "tools", "mcp-server");
+      const mcpState = join(hostDirectory, "state");
+      await Promise.all([mkdir(dirname(ca)), mkdir(dirname(mcpCommand)), mkdir(mcpState, { mode: 0o700 })]);
+      await Promise.all([writeFile(secret, "secret"), writeFile(ca, "ca"), writeFile(mcpCommand, "#!/bin/sh\n", { mode: 0o755 })]);
+      const sandbox = await openClaudeSandbox({ writablePaths: [], environment: {
+        NODE_EXTRA_CA_CERTS: ca, TMPDIR: hostDirectory, TMP: mcpState,
+        PAPERCLIP_NATIVE_MCP_STDIO: JSON.stringify([{ name: "local_tools", command: mcpCommand, args: [], env: {},
+          sha256: `sha256:${createHash("sha256").update("#!/bin/sh\n").digest("hex")}`, serialResource: join(mcpState, "service.sock") }]),
+      } });
+      const server = await listenOnLoopback();
+      const port = (server.address() as AddressInfo).port;
+      const inside = async (script: string, directory?: string) => {
+        const directoryFd = directory === undefined ? undefined : openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+        const stdio = ["ignore", "pipe", "ignore", ...(directoryFd === undefined ? [] : [directoryFd])] as const;
+        const launch = sandbox.launch();
+        const child = spawn(launch.command, [...launch.args(stdio.length, directory ? [directory] : [], realpathSync(process.execPath)),
+          "-e", script], { env: { PATH: "/usr/bin:/bin", TMPDIR: hostDirectory, TMP: mcpState }, stdio: [...stdio] });
+        if (directoryFd !== undefined) closeSync(directoryFd);
+        let stdout = "";
+        child.stdout?.on("data", (chunk) => (stdout += chunk));
+        await once(child, "exit");
+        return stdout.trim();
+      };
+      const expectGuardedInsideSandbox = async () => {
+        const persistent = await persistentInstallationFixture();
+        const pidFile = join(persistent.root, "provider-exit-proof.pid");
+        const fences = await Promise.all([listenOnLoopback(), listenOnLoopback()]);
+        const fenceFds = fences.map((fence) => (fence as Server & { _handle?: { fd?: number } })._handle?.fd);
+        const guardedSandbox = await openClaudeSandbox({ environment: {}, writablePaths: [persistent.root] });
+        const guardian = withClaudeSandbox(await (await verifyQualifiedAcpxInstallation(persistent.profile, persistent.resolve)).openCommand(), guardedSandbox)
+          .spawn([], { env: { ...process.env, PAPERCLIP_PROVIDER_PID_FILE: pidFile } },
+            { credentialFenceFds: [fenceFds[0]!, fenceFds[1]!], activateCredentialFenceOwner: async () => undefined });
+        try {
+          await awaitVerifiedAcpxProviderOwnership(guardian);
+          await waitForFile(pidFile);
+          const providerExit = awaitVerifiedAcpxProviderExit(guardian);
+          // Bubblewrap forwards no signals, so a guardian stopped inside the sandbox
+          // must still be resumed by cleanup to observe owner-pipe EOF.
+          for (const pid of processDescendants(guardian.pid!)) process.kill(pid, "SIGSTOP");
+          expect(guardian.kill("SIGKILL")).toBe(true);
+          expect(guardian.kill("SIGKILL")).toBe(true);
+          await providerExit;
+        } finally {
+          if (guardian.exitCode === null && guardian.signalCode === null) guardian.kill("SIGKILL");
+          await guardedSandbox.close();
+          await Promise.all(fences.map(closeServer));
+        }
+      };
+      const read = (path: string) => `try { console.log(require("node:fs").readFileSync(${JSON.stringify(path)}, "utf8")); } catch (error) { console.log(error.code); }`;
+      try {
+        await expectPinnedOutput(withClaudeSandbox(await installation.openCommand(), sandbox).spawn(), "verified");
+        await expectGuardedInsideSandbox();
+        expect(await inside(read(secret))).toBe("ENOENT");
+        // The hidden host TMPDIR is replaced by the sandbox's own /tmp; the writable TMP is kept.
+        expect(await inside(`const os = require("node:os"); require("node:fs").mkdtempSync(os.tmpdir() + "/x-"); console.log(os.tmpdir(), process.env.TMP);`)).toBe(`/tmp ${mcpState}`);
+        expect(await inside(read(ca))).toBe("ca");
+        expect(await inside(`require("node:fs").writeFileSync(${JSON.stringify(join(mcpState, ".lock"))}, ""); console.log("locked");`)).toBe("locked");
+        // Claude shares the host network, as Codex commands with Runner network access do.
+        expect(await inside(`require("node:net").connect(${port}, "127.0.0.1").on("connect", () => { console.log("connected"); process.exit(0); });`)).toBe("connected");
+        const visible = join(hostDirectory, "visible");
+        await mkdir(visible);
+        expect(await inside(`const fs = require("node:fs");
+          const escapes = fs.readdirSync("/proc").filter((pid) => /^[0-9]+$/.test(pid)).flatMap((pid) => {
+            try { return fs.readdirSync("/proc/" + pid + "/fd").map((fd) => "/proc/" + pid + "/fd/" + fd + "/../secret.txt"); } catch { return []; }
+          }).filter((path) => { try { fs.readFileSync(path); return true; } catch { return false; } });
+          console.log(fs.readdirSync("/proc/self/fd/3").length + " " + escapes.length);`, visible)).toBe("0 0");
+      } finally {
+        await sandbox.close();
+        await closeServer(server);
+        await rm(hostDirectory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("launches the lexical verified snapshot after symlink replacement", async () => {
     const fixture = await installationFixture();
