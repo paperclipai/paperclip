@@ -8,6 +8,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   activityLog,
   adapterAuthSessions,
+  agentRuntimeState,
   agents,
   companies,
   companySecretBindings,
@@ -258,6 +259,7 @@ describeEmbeddedPostgres("agent service Claude OAuth binding claim", () => {
     await db.delete(userSecretDefinitions);
     await db.delete(adapterAuthSessions);
     await db.delete(principalPermissionGrants);
+    await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(environments);
     await db.delete(companies);
