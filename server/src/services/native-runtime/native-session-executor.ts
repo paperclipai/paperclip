@@ -11534,6 +11534,23 @@ function formatRemoteWarmSessionUnprovenDetail(
   return redactSensitiveText(parts.join(" ")).trim();
 }
 
+async function retireSettledPluginRunnerTask(
+  runnerTask: PluginRunnerTask,
+  taskId: string,
+): Promise<void> {
+  await runnerTask({ kind: "stop" }, { expectedTaskId: taskId });
+  const stopped = environmentTaskResultSchema.parse(
+    await runnerTask({ kind: "status" }, { expectedTaskId: taskId }),
+  );
+  if (stopped.kind !== "status" || stopped.executionStopped !== true) {
+    throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
+  }
+  if (stopped.sessionStateAvailable === false) {
+    throw new Error("Plugin Runner retained session state is unavailable after stop");
+  }
+  await runnerTask({ kind: "complete" }, { expectedTaskId: taskId });
+}
+
 /**
  * Builds the error thrown when `remoteWarmRecovery` fails to adopt the idle
  * warm Runner (`recoverSession` returned `{ recovered: false }`).
@@ -16480,9 +16497,39 @@ async function executePaperclipNativeSessionAttempt(
         const target = input.runnerExecutionTarget;
         if (settledExitState && warmConfigDigest !== null && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask) {
           const retainedTaskId = pluginTaskDescription?.taskId ?? target.sandboxLeaseAcquisition?.providerLeaseId;
-          const inspect = () => target.runnerTask!({ kind: "describe" }, executionContext ? { executionContext } : undefined);
-          const description = environmentTaskResultSchema.parse(await (executionContext ? executionContext.wait(inspect) : inspect()));
-          if (description.kind === "description" && retainedTaskId && description.taskId !== retainedTaskId) {
+          const failRemoteWarmSessionUnproven = (errorOverride?: unknown): never => {
+            throw createRemoteWarmSessionUnprovenError(
+              recovery,
+              errorOverride !== undefined
+                ? {
+                    recovered: false,
+                    reason: errorOverride instanceof Error ? errorOverride.message : String(errorOverride),
+                    cause: errorOverride,
+                  }
+                : recovered ?? {
+                    recovered: false,
+                    reason: failureCause instanceof Error ? failureCause.message : String(failureCause),
+                    cause: failureCause,
+                  },
+            );
+          };
+          if (!retainedTaskId) {
+            failRemoteWarmSessionUnproven();
+          }
+          const activeRetainedTaskId = retainedTaskId!;
+          // Release any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
+          // during `runner.resume.claim_released`) and explicitly retire the resumed/exited
+          // task before `describe` replaces it.
+          await finishStartupContextForFallback();
+          const description = await (async () => {
+            try {
+              await retireSettledPluginRunnerTask(target.runnerTask!, activeRetainedTaskId);
+              return environmentTaskResultSchema.parse(await target.runnerTask!({ kind: "describe" }));
+            } catch (retirementError) {
+              return failRemoteWarmSessionUnproven(retirementError);
+            }
+          })();
+          if (description.kind === "description" && description.taskId !== activeRetainedTaskId) {
             if (controlPlaneStatePath) {
               if (preRecoveryControlPlaneStateBytes) {
                 mkdirSync(dirname(controlPlaneStatePath), { recursive: true, mode: 0o700 });
@@ -16495,20 +16542,13 @@ async function executePaperclipNativeSessionAttempt(
             }
             await activateSettledWarmPluginTaskRelaunch({
               recovery,
-              resumeFrom: retainedTaskId,
+              resumeFrom: activeRetainedTaskId,
               replacementDescription: description,
             });
             runnerdBackend = await createExecutionBackend();
             settledWarmRunnerRelaunchBackends.add(runnerdBackend);
           } else {
-            throw createRemoteWarmSessionUnprovenError(
-              recovery,
-              recovered ?? {
-                recovered: false,
-                reason: failureCause instanceof Error ? failureCause.message : String(failureCause),
-                cause: failureCause,
-              },
-            );
+            failRemoteWarmSessionUnproven();
           }
         } else if (recoverThrown !== undefined) {
           throw recoverThrown;
