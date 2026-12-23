@@ -424,6 +424,15 @@
   --sz-record-drawer-viewport-margin: 48px;
   --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
   --sz-record-popover-max-h: 80dvh;
+  /* Record media preview dialog sizing: subtract DialogContent's mobile top
+     offset (`max(1rem, env(safe-area-inset-top))`) and bottom safe area so
+     footer actions and native video controls stay inside the viewport on
+     notched devices and installed PWAs (`viewport-fit=cover`). */
+  --record-media-dialog-max-h: calc(
+    100dvh - max(1rem, env(safe-area-inset-top)) - max(1rem, env(safe-area-inset-bottom))
+  );
+  --record-media-dialog-video-h: min(840px, var(--record-media-dialog-max-h));
+  --record-media-dialog-image-max-h: max(12rem, calc(var(--record-media-dialog-max-h) - 13rem));
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height

@@ -140,7 +140,7 @@ export function RecordMediaPreviewDialog({
 
   const formattedSize = formatRecordByteSize(current.byteSize);
   const formattedCreatedAt = formatAttachmentTimestamp(current.createdAt);
-  const isVisualMedia = current.mediaKind === "image" || current.mediaKind === "video";
+  const isVideo = current.mediaKind === "video";
   const metadataParts = [
     contextLabel?.trim() || null,
     current.contentType || null,
@@ -153,9 +153,9 @@ export function RecordMediaPreviewDialog({
       <DialogContent
         className={cn(
           "flex flex-col gap-3 p-4 sm:max-w-4xl sm:gap-4 sm:p-6",
-          isVisualMedia
-            ? "h-(--sz-calc-3) overflow-hidden"
-            : "max-h-(--sz-calc-18) overflow-y-auto",
+          isVideo
+            ? "h-(--record-media-dialog-video-h) overflow-hidden"
+            : "max-h-(--record-media-dialog-max-h) overflow-y-auto",
           ANALYTICS_WORK_CONTENT_CLASS,
         )}
         aria-describedby={undefined}
@@ -194,10 +194,9 @@ export function RecordMediaPreviewDialog({
         </DialogHeader>
 
         <div
-          data-media-preview-stage
           className={cn(
             "flex min-h-0 flex-1 items-center justify-center gap-1.5 overflow-hidden rounded-lg border border-border bg-muted/20 p-2 sm:gap-2 sm:p-3",
-            !isVisualMedia && "min-h-48",
+            !isVideo && "min-h-48",
           )}
         >
           {hasMultiple ? (
@@ -215,15 +214,17 @@ export function RecordMediaPreviewDialog({
           ) : null}
 
           <div
-            data-media-preview-frame
-            className="flex h-full min-h-0 min-w-0 flex-1 self-stretch items-center justify-center overflow-hidden"
+            className={cn(
+              "flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden",
+              isVideo && "h-full self-stretch",
+            )}
           >
             {current.mediaKind === "image" ? (
               <img
                 key={current.assetId}
                 src={current.contentPath}
                 alt={current.filename}
-                className="h-auto max-h-full w-auto max-w-full rounded-md object-contain"
+                className="h-auto max-h-(--record-media-dialog-image-max-h) w-auto max-w-full rounded-md object-contain"
               />
             ) : current.mediaKind === "video" ? (
               <video

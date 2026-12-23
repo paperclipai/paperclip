@@ -58,12 +58,26 @@ export const TableFilesAndMediaPreview: Story = {
       name: /control-plane-walkthrough\.mp4/i,
     });
     const dialogScope = within(dialog);
-    await expect(
-      dialogScope.getByLabelText("Video player for control-plane-walkthrough.mp4"),
-    ).toBeInTheDocument();
-    await expect(
-      dialogScope.getByRole("link", { name: /Download/i }),
-    ).toBeInTheDocument();
+    const video = dialogScope.getByLabelText("Video player for control-plane-walkthrough.mp4");
+    const downloadLink = dialogScope.getByRole("link", { name: /Download/i });
+    await expect(video).toBeInTheDocument();
+    await expect(downloadLink).toBeInTheDocument();
+
+    // Verify rendered bounding boxes keep both the video controls and footer inside the viewport
+    const view = canvasElement.ownerDocument.defaultView;
+    if (view && dialog.getBoundingClientRect().height > 0) {
+      await waitFor(() => {
+        const dialogRect = dialog.getBoundingClientRect();
+        const videoRect = video.getBoundingClientRect();
+        const downloadRect = downloadLink.getBoundingClientRect();
+
+        expect(dialogRect.top).toBeGreaterThanOrEqual(0);
+        expect(dialogRect.bottom).toBeLessThanOrEqual(view.innerHeight + 1);
+        expect(videoRect.top).toBeGreaterThanOrEqual(dialogRect.top - 1);
+        expect(videoRect.bottom).toBeLessThanOrEqual(downloadRect.top + 1);
+        expect(downloadRect.bottom).toBeLessThanOrEqual(view.innerHeight + 1);
+      });
+    }
   },
 };
 
