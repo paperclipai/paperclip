@@ -1142,11 +1142,30 @@ export class PaperclipRunnerToolAuthority {
       return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation);
     }
     if (isConnectorTool(call.tool)) {
-      if (!this.#hasAssignedConnectorTool(call.tool)) throw forbidden("Connector tool is not available to this run");
-      const { run } = await this.#boundContext({ tool: call.tool, includeChatWake: call.tool.startsWith("agentmail_") });
-      const snapshot = record(run.contextSnapshot);
-      if (call.tool.startsWith("agentmail_") && (isPaperclipExternalChatContractTurn(snapshot.paperclipWake) || String(snapshot.source ?? "").startsWith("chat:") || snapshot.paperclipExternalChatQuestionResponse)) throw forbidden("Restricted chat runs cannot use email actions");
-      return executeConnectorTool(this.db, this.binding, call.tool, call.arguments);
+      try {
+        if (!this.#hasAssignedConnectorTool(call.tool)) throw forbidden("Connector tool is not available to this run", { code: "connector_tool_unavailable" });
+        const { run } = await this.#boundContext({ tool: call.tool, includeChatWake: call.tool.startsWith("agentmail_") });
+        const snapshot = record(run.contextSnapshot);
+        if (call.tool.startsWith("agentmail_") && (isPaperclipExternalChatContractTurn(snapshot.paperclipWake) || String(snapshot.source ?? "").startsWith("chat:") || snapshot.paperclipExternalChatQuestionResponse)) throw forbidden("Restricted chat runs cannot use email actions", { code: "agentmail_restricted_chat_denied" });
+        return await executeConnectorTool(this.db, this.binding, call.tool, call.arguments);
+      } catch (error) {
+        if (error instanceof ToolGatewayHttpError) {
+          throw formatAssignedToolGatewayError(error);
+        }
+        if (error instanceof HttpError && error.status >= 400 && error.status < 500) {
+          const details = record(error.details);
+          const code =
+            typeof details.code === "string" && details.code.trim().length > 0
+              ? details.code.trim()
+              : null;
+          if (code) {
+            throw formatAssignedToolGatewayError(
+              new ToolGatewayHttpError(error.status, error.message, code, details),
+            );
+          }
+        }
+        throw error;
+      }
     }
     if (RUNTIME_CONNECTION_TOOL_DEFINITIONS.some((tool) => tool.name === call.tool)) {
       await this.#boundContext({ tool: call.tool });

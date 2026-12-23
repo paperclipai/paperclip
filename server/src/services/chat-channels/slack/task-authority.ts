@@ -57,11 +57,11 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
 
   const authorize = async (binding: SlackTaskBinding, includeRevision = false) => {
     if (!(await measureRunPhase("connectors.slack.settings", () => instanceSettingsService(db).getExperimental())).enableChatConnectors)
-      throw forbidden("Chat connectors are disabled");
+      throw forbidden("Chat connectors are disabled", { code: "slack_chat_connectors_disabled" });
     const identity = await measureRunPhase("connectors.slack.identity", () => slackRunOrigin(db, binding));
     const run = identity.run;
     if (boundRunIssueId(run) !== binding.issueId || !run.responsibleUserId)
-      throw forbidden("Slack tools require the bound task and an accepted linked user");
+      throw forbidden("Slack tools require the bound task and an accepted linked user", { code: "slack_task_binding_required" });
     const resolved = await measureRunTransaction(db, "connectors.slack.authority", async (tx) => {
       const [action] = await tx.select().from(chatActions).where(and(
         eq(chatActions.companyId, binding.companyId),
@@ -109,17 +109,17 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
         ]);
         const [message] = messageRows;
         if (identity.sourceMessageId && (!message || message.authorType !== "user" || message.authorUserId !== run.responsibleUserId))
-          throw forbidden("Slack tools require the current task requester's identity");
+          throw forbidden("Slack tools require the current task requester's identity", { code: "slack_requester_mismatch" });
         // An external participant may not acquire unrelated bot connections by
         // falling back to ordinary-task access after source admission fails.
         if (identity.sourceMessageId && externalRows.length > 0)
-          throw forbidden("External messages require their originating Slack connection");
-        if (endpoints.length !== 1) throw forbidden("Select an active Slack connection assigned to this agent");
+          throw forbidden("External messages require their originating Slack connection", { code: "slack_origin_connection_required" });
+        if (endpoints.length !== 1) throw forbidden("Select an active Slack connection assigned to this agent", { code: "slack_connection_not_assigned" });
         const endpoint = endpoints[0]!;
         const [issue] = issueRows;
-        if (!issue) throw forbidden("Slack tools require a task assigned to this agent");
+        if (!issue) throw forbidden("Slack tools require a task assigned to this agent", { code: "slack_task_not_assigned" });
         const [member] = memberRows;
-        if (!member) throw forbidden("The responsible user must be an active company operator");
+        if (!member) throw forbidden("The responsible user must be an active company operator", { code: "slack_operator_required" });
         const [links, conversations] = await Promise.all([
           tx.select({ principal: chatExternalPrincipals }).from(chatIdentityLinks)
             .innerJoin(chatExternalPrincipals, and(eq(chatExternalPrincipals.id, chatIdentityLinks.principalId), eq(chatExternalPrincipals.companyId, binding.companyId)))
@@ -133,13 +133,13 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
             eq(chatConversations.issueId, binding.issueId),
           )).limit(2),
         ]);
-        if (links.length !== 1) throw forbidden("Link your Slack account to this connection before using it from tasks or routines");
-        if (conversations.length > 1) throw forbidden("The task's Slack conversation boundary is ambiguous");
+        if (links.length !== 1) throw forbidden("Link your Slack account to this connection before using it from tasks or routines", { code: "slack_account_not_linked" });
+        if (conversations.length > 1) throw forbidden("The task's Slack conversation boundary is ambiguous", { code: "slack_conversation_ambiguous" });
         return { endpoint, issue, conversation: conversations[0] ? { ...conversations[0], communicationGuidance: null } : null, delivery: null, principalId: links[0]!.principal.id, slackUserId: links[0]!.principal.externalId };
       }
       if (action.payload.requestedByActorType !== "user" || action.payload.requestedByActorId !== run.responsibleUserId ||
           (binding.endpointId && action.endpointId !== binding.endpointId))
-        throw forbidden("Slack tools require a verified linked Slack request");
+        throw forbidden("Slack tools require a verified linked Slack request", { code: "slack_request_unverified" });
       // This standalone resolver does not own the scheduler's issue lock. Use
       // the ingress lock order (endpoint, then issue) so a normal webhook or
       // endpoint update cannot turn tool setup into a NOWAIT failure. The
@@ -149,7 +149,7 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
         eq(chatEndpoints.id, action.endpointId),
       )).for("no key update");
       const source = await authorizeInboundWakeup(tx, action);
-      if (source.endpoint.provider !== "slack") throw forbidden("This is not a Slack task");
+      if (source.endpoint.provider !== "slack") throw forbidden("This is not a Slack task", { code: "slack_task_required" });
       const [principal] = await tx.select().from(chatExternalPrincipals).where(and(
         eq(chatExternalPrincipals.companyId, binding.companyId),
         eq(chatExternalPrincipals.id, action.principalId!),
@@ -157,7 +157,7 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
         eq(chatExternalPrincipals.providerAccountId, source.endpoint.providerAccountId!),
         eq(chatExternalPrincipals.isBot, false),
       ));
-      if (!principal) throw forbidden("Slack sender is no longer available");
+      if (!principal) throw forbidden("Slack sender is no longer available", { code: "slack_sender_unavailable" });
       return { ...source, principalId: principal.id, slackUserId: principal.externalId };
     });
     const [credentials, revisionDigest] = await Promise.all([
@@ -174,7 +174,7 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
           ))
         : Promise.resolve(undefined),
     ]);
-    if (!credentials.botToken) throw forbidden("Slack bot credential is unavailable");
+    if (!credentials.botToken) throw forbidden("Slack bot credential is unavailable", { code: "slack_bot_credential_unavailable" });
     return {
       authority: {
         endpoint: resolved.endpoint, issueId: binding.issueId, conversation: resolved.conversation,

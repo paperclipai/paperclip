@@ -46,6 +46,7 @@ async function slackAssignedEndpoint(
   binding: Partial<SlackTaskBinding> & { companyId: string; agentId: string },
   endpoint: { id: string; connectionId: string },
   preloaded?: { catalogCurrent: boolean; enabledProfile: { id: string } | null },
+  onAuthorityDenial?: (error: unknown) => void,
 ) {
   if (!binding.runId || !binding.issueId) return [];
   let cachedAuthority: Awaited<ReturnType<typeof resolveSlackTaskAuthority>> | null | undefined;
@@ -56,6 +57,7 @@ async function slackAssignedEndpoint(
       return cachedAuthority;
     } catch (error) {
       if (error && typeof error === "object" && "status" in error && error.status === 403) {
+        onAuthorityDenial?.(error);
         cachedAuthority = null;
         return null;
       }
@@ -67,6 +69,7 @@ async function slackAssignedEndpoint(
       return await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthorization(db, binding as SlackTaskBinding));
     } catch (error) {
       if (error && typeof error === "object" && "status" in error && error.status === 403) {
+        onAuthorityDenial?.(error);
         return null;
       }
       throw error;
@@ -147,6 +150,7 @@ async function slackAssignedEndpoint(
 export async function slackAssignedResource(
   db: Db,
   binding: Partial<SlackTaskBinding> & { companyId: string; agentId: string },
+  options?: { throwOnAuthorityDenial?: boolean },
 ) {
   const endpoints = await measureRunPhase("connectors.slack.candidates", () => slackEndpointCandidates(db, binding));
   if (endpoints.length === 0 || !binding.runId || !binding.issueId) return [];
@@ -191,13 +195,22 @@ export async function slackAssignedResource(
       enabledProfileByEndpointId.set(row.endpointId, { id: row.profileId });
     }
   }
-  return prepareSlackEndpoints(endpoints, endpoint => slackAssignedEndpoint(db, {
+  let authorityDenial: unknown;
+  const resources = await prepareSlackEndpoints(endpoints, endpoint => slackAssignedEndpoint(db, {
     ...binding,
     endpointId: endpoint.id,
   }, endpoint, {
     catalogCurrent: hasProfileByEndpointId.has(endpoint.id) && entriesCurrentByConnection.get(endpoint.connectionId) === true,
     enabledProfile: enabledProfileByEndpointId.get(endpoint.id) ?? null,
-  }));
+  }, options?.throwOnAuthorityDenial
+    ? (error) => {
+        if (authorityDenial === undefined) authorityDenial = error;
+      }
+    : undefined));
+  if (resources.length === 0 && options?.throwOnAuthorityDenial && authorityDenial !== undefined) {
+    throw authorityDenial;
+  }
+  return resources;
 }
 
 const messageView = (
@@ -248,11 +261,13 @@ export async function executeSlackTool(
   invocationId?: string,
 ) {
   const tool = SLACK_TOOLS.find((entry) => entry.name === name);
-  if (!tool) throw forbidden("Unknown Slack tool");
+  if (!tool) throw forbidden("Unknown Slack tool", { code: "slack_unknown_tool" });
   const { endpointId, ...args } = tool.schema.parse(value) as SlackObject;
   if (endpointId !== undefined) {
     if (binding.endpointId && binding.endpointId !== endpointId)
-      throw forbidden("Slack connection selector does not match this tool");
+      throw forbidden("Slack connection selector does not match this tool", {
+        code: "slack_connection_mismatch",
+      });
     binding = { ...binding, endpointId: String(endpointId) };
   }
   const authority = await resolveSlackTaskAuthority(db, binding);
@@ -312,6 +327,7 @@ export async function executeSlackTool(
     if (args.cursor && channels.length !== 1)
       throw badRequest(
         "Continue one channel at a time using its returned cursor",
+        { code: "slack_search_cursor_single_channel_only" },
       );
     // A deliberately bounded scan is also available when native RTS is not
     // qualified for the current runtime's transcript-retention behavior.
@@ -487,7 +503,9 @@ export async function executeSlackTool(
         url.password ||
         url.port
       )
-        throw forbidden("Unsupported Slack file download destination");
+        throw forbidden("Unsupported Slack file download destination", {
+          code: "slack_file_download_destination_unsupported",
+        });
       const response = await fetchImpl(url, {
         redirect: "error",
         signal: AbortSignal.timeout(20_000),
@@ -495,7 +513,9 @@ export async function executeSlackTool(
       });
       if (!response.ok) {
         await response.body?.cancel();
-        throw forbidden("Slack file content is unavailable");
+        throw forbidden("Slack file content is unavailable", {
+          code: "slack_file_content_unavailable",
+        });
       }
       const reader = response.body?.getReader();
       if (reader) {
@@ -507,7 +527,9 @@ export async function executeSlackTool(
             if (part.done) break;
             size += part.value.length;
             if (size > 256 * 1024)
-              throw forbidden("Slack text file exceeds the read limit");
+              throw forbidden("Slack text file exceeds the read limit", {
+                code: "slack_file_read_limit_exceeded",
+              });
             chunks.push(part.value);
           }
         } finally {
@@ -557,7 +579,9 @@ export async function executeSlackTool(
         (await api(tool.method, { channel_id: channel })).bookmarks,
       ).map((b) => ({ id: b.id, title: b.title, link: b.link })),
     };
-  throw forbidden("Unsupported Slack operation");
+  throw forbidden("Unsupported Slack operation", {
+    code: "slack_unsupported_operation",
+  });
 }
 
 /** Both native and CLI calls enter the same existing policy/approval gateway. */
@@ -568,11 +592,13 @@ export async function executeGovernedSlackTool(
   value: unknown,
 ) {
   const tool = SLACK_TOOLS.find((t) => t.name === name);
-  if (!tool) throw forbidden("Unknown Slack tool");
+  if (!tool) throw forbidden("Unknown Slack tool", { code: "slack_unknown_tool" });
   const { endpointId, ...args } = tool.schema.parse(value) as SlackObject;
   if (endpointId !== undefined) {
     if (binding.endpointId && binding.endpointId !== endpointId)
-      throw forbidden("Slack connection selector does not match this task");
+      throw forbidden("Slack connection selector does not match this task", {
+        code: "slack_connection_mismatch",
+      });
     binding = { ...binding, endpointId: String(endpointId) };
   }
   const authority = await resolveSlackTaskAuthority(db, binding);
@@ -582,7 +608,9 @@ export async function executeGovernedSlackTool(
     binding.workMode !== "standard" &&
     tool.risk !== "read"
   )
-    throw forbidden("Slack writes require standard work mode");
+    throw forbidden("Slack writes require standard work mode", {
+      code: "slack_write_requires_standard_mode",
+    });
   const { createToolGatewayService } = await import("../tool-gateway.js");
   const gateway = createToolGatewayService(db);
   const session = await gateway.createSession(binding);

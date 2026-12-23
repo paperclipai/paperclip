@@ -27,7 +27,9 @@ export async function fetchTransientSlackSearch(input: {
   const { authority, args, authorizeChannel } = input;
   const channels = args.channels as string[];
   if (args.cursor && channels.length !== 1)
-    throw forbidden("Continue native search one channel at a time");
+    throw forbidden("Continue native search one channel at a time", {
+      code: "slack_search_cursor_single_channel_only",
+    });
   const results: SlackObject[] = [];
   const pages: SlackObject[] = [];
   for (const channelId of channels) {
@@ -36,6 +38,7 @@ export async function fetchTransientSlackSearch(input: {
     if (channel.is_im || channel.is_mpim)
       throw forbidden(
         "Use history for direct messages; native search does not request DM permissions",
+        { code: "slack_search_dm_unsupported" },
       );
     const privateChannel = channel.is_private === true;
     let token = authority.botToken;
@@ -49,6 +52,7 @@ export async function fetchTransientSlackSearch(input: {
       )
         throw forbidden(
           "Connect Slack search with the required channel and file permissions",
+          { code: "slack_search_scopes_missing" },
         );
       token = grant.token;
     }

@@ -4,6 +4,8 @@ import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres
 import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { ToolGatewayHttpError, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
+import * as connectorRuntime from "../connector-runtime.js";
+import { forbidden } from "../../errors.js";
 
 describe("PaperclipRunnerToolAuthority assigned-tool gateway error boundary", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>> | null = null;
@@ -210,6 +212,68 @@ describe("PaperclipRunnerToolAuthority assigned-tool gateway error boundary", ()
       });
     } finally {
       cleanup();
+    }
+  });
+
+  it("prefixes 4xx connector tool refusals with their stable code for ACPX", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+      connectorAssignments: [
+        {
+          tools: [
+            {
+              name: "slack_post_message",
+              description: "Post a Slack message",
+              inputSchema: { type: "object", properties: {} },
+            },
+          ],
+        },
+      ],
+    });
+    const spy = vi
+      .spyOn(connectorRuntime, "executeConnectorTool")
+      .mockRejectedValueOnce(
+        new ToolGatewayHttpError(
+          403,
+          "Slack writes require standard work mode",
+          "slack_write_requires_standard_mode",
+          { code: "slack_write_requires_standard_mode" },
+        ),
+      )
+      .mockRejectedValueOnce(
+        forbidden("Responses are disabled in this channel. Enable it in connection Settings first.", {
+          code: "slack_channel_responses_disabled",
+        }),
+      );
+    try {
+      await expect(
+        authority.execute({
+          tool: "slack_post_message",
+          callId: "call-slack-mode",
+          arguments: { channel: "C1", text: "hi", idempotencyKey: "k1" },
+        }),
+      ).rejects.toMatchObject({
+        status: 403,
+        reasonCode: "slack_write_requires_standard_mode",
+        message: "slack_write_requires_standard_mode: Slack writes require standard work mode",
+      });
+      await expect(
+        authority.execute({
+          tool: "slack_post_message",
+          callId: "call-slack-disabled",
+          arguments: { channel: "C1", text: "hi", idempotencyKey: "k2" },
+        }),
+      ).rejects.toMatchObject({
+        status: 403,
+        reasonCode: "slack_channel_responses_disabled",
+        message:
+          "slack_channel_responses_disabled: Responses are disabled in this channel. Enable it in connection Settings first.",
+      });
+    } finally {
+      spy.mockRestore();
     }
   });
 });

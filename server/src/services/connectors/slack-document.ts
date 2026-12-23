@@ -131,13 +131,17 @@ async function resolveVerifiedSlackForwardedFile(
         error.status === 422 &&
         SLACK_FILE_DENIAL_CODES.has(String(object(error.details).code))
       ) {
-        throw forbidden("Forwarded Slack file is not accessible");
+        throw forbidden("Forwarded Slack file is not accessible", {
+          code: "slack_file_not_accessible",
+        });
       }
       throw error;
     }
   }
   if (file.id !== input.fileId) {
-    throw forbidden("Slack did not verify the requested document");
+    throw forbidden("Slack did not verify the requested document", {
+      code: "slack_document_unverified",
+    });
   }
   const destinations = extractSlackFileShareChannels(file);
   if (destinations.includes(input.destinationChannel)) {
@@ -170,6 +174,7 @@ async function resolveVerifiedSlackForwardedFile(
       dmBoundaryError ??
       forbidden(
         "Forwarded document is not accessible to the linked requester in any shared channel",
+        { code: "slack_forwarded_document_not_accessible" },
       )
     );
   }
@@ -233,7 +238,9 @@ async function downloadVerifiedSlackFile(
   }
   if (!response.ok) {
     await response.body?.cancel();
-    throw forbidden("Slack file content is unavailable");
+    throw forbidden("Slack file content is unavailable", {
+      code: "slack_file_content_unavailable",
+    });
   }
   if (
     isUnexpectedSlackDownloadContentType(
@@ -244,6 +251,7 @@ async function downloadVerifiedSlackFile(
     await response.body?.cancel();
     throw forbidden(
       "Slack returned an unexpected content type instead of file content",
+      { code: "slack_file_unexpected_content_type" },
     );
   }
   const reader = response.body?.getReader();
@@ -258,7 +266,9 @@ async function downloadVerifiedSlackFile(
       if (part.done) break;
       size += part.value.byteLength;
       if (size > MAX_ATTACHMENT_BYTES) {
-        throw unprocessable("Slack file exceeds attachment size limit");
+        throw unprocessable("Slack file exceeds attachment size limit", {
+          code: "slack_file_size_limit_exceeded",
+        });
       }
       chunks.push(part.value);
     }
@@ -290,7 +300,9 @@ export async function prepareSlackForwardedAttachment(input: {
 }> {
   const fileId = input.attachment.fetchMetadata?.fileId;
   if (!fileId || !/^[A-Za-z0-9]+$/.test(fileId)) {
-    throw forbidden("Forwarded Slack file is missing a verifiable file ID");
+    throw forbidden("Forwarded Slack file is missing a verifiable file ID", {
+      code: "slack_file_id_invalid",
+    });
   }
   const context = await input.resolveContext();
   const { file: rawVerified, authorizedSourceChannel } =
@@ -300,11 +312,15 @@ export async function prepareSlackForwardedAttachment(input: {
     });
   const verified = normalizeSlackFile(rawVerified);
   if (!verified || verified.id !== fileId) {
-    throw forbidden("Slack did not verify the forwarded file metadata");
+    throw forbidden("Slack did not verify the forwarded file metadata", {
+      code: "slack_file_metadata_unverified",
+    });
   }
   const downloadUrl = verified.url_private_download ?? verified.url_private;
   if (!downloadUrl) {
-    throw forbidden("Slack did not provide a verifiable file download URL");
+    throw forbidden("Slack did not provide a verifiable file download URL", {
+      code: "slack_file_download_url_missing",
+    });
   }
   return {
     attachment: {
@@ -360,7 +376,9 @@ export async function authorizeSlackDocument(
   let linkedTopLevel = false;
   if (!created) {
     if (!args.ts)
-      throw forbidden("Supply the message that links this document");
+      throw forbidden("Supply the message that links this document", {
+        code: "slack_document_message_required",
+      });
     const message = await slackMessage(api, args);
     const topLevelFiles = message
       ? extractSlackMessageFiles(message, { includeForwarded: false })
@@ -373,11 +391,15 @@ export async function authorizeSlackDocument(
           )
         : false;
     if (!message || (!linkedTopLevel && !linkedForwarded))
-      throw forbidden("Document must be linked from the authorized message");
+      throw forbidden("Document must be linked from the authorized message", {
+        code: "slack_document_not_linked",
+      });
   }
   const file = object((await api("files.info", { file: args.file })).file);
   if (file.id !== args.file)
-    throw forbidden("Slack did not verify the requested document");
+    throw forbidden("Slack did not verify the requested document", {
+      code: "slack_document_unverified",
+    });
   if (!write && !created && !linkedTopLevel) {
     await verifySlackForwardedFileAccess(db, authority, api, {
       fileId: String(args.file),
@@ -401,6 +423,7 @@ export async function authorizeSlackDocument(
     if (privateSource)
       throw forbidden(
         "Slack does not expose a complete document sharing audience. Deliver private research as a message or upload in its source channel or your DM instead.",
+        { code: "slack_private_research_boundary" },
       );
     const shares = object(file.shares);
     const destinations = [
@@ -408,7 +431,9 @@ export async function authorizeSlackDocument(
       ...Object.keys(object(shares.private)),
     ];
     if (!created && !destinations.includes(String(args.channel)))
-      throw forbidden("Slack did not provide verifiable document destinations");
+      throw forbidden("Slack did not provide verifiable document destinations", {
+        code: "slack_document_destinations_unverified",
+      });
     for (const channel of destinations)
       await authorizeSlackWrite(db, authority, api, channel);
   }

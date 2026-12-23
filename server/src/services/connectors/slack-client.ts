@@ -30,7 +30,9 @@ export function slackClient(token: string, fetchImpl = fetch) {
     args: SlackObject = {},
   ): Promise<SlackObject> => {
     if (!METHODS.has(method) || Object.hasOwn(args, "token"))
-      throw forbidden("Unsupported Slack method");
+      throw forbidden("Unsupported Slack method", {
+        code: "slack_unsupported_method",
+      });
     let response: Response;
     try {
       response = await fetchImpl(`https://slack.com/api/${method}`, {
@@ -75,7 +77,10 @@ export function slackClient(token: string, fetchImpl = fetch) {
       });
     }
     const reader = response.body?.getReader();
-    if (!reader) throw unprocessable("Slack returned an empty response");
+    if (!reader)
+      throw unprocessable("Slack returned an empty response", {
+        code: "slack_empty_response",
+      });
     let size = 0;
     const chunks: Uint8Array[] = [];
     try {
@@ -86,6 +91,7 @@ export function slackClient(token: string, fetchImpl = fetch) {
         if (size > 4 * 1024 * 1024)
           throw unprocessable(
             "Slack response too large; request a smaller page",
+            { code: "slack_response_too_large" },
           );
         chunks.push(part.value);
       }
@@ -97,7 +103,9 @@ export function slackClient(token: string, fetchImpl = fetch) {
     try {
       result = object(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     } catch {
-      throw unprocessable("Slack returned an invalid response");
+      throw unprocessable("Slack returned an invalid response", {
+        code: "slack_invalid_response",
+      });
     }
     if (result.ok !== true) {
       const code =

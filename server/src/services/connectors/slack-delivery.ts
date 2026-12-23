@@ -36,7 +36,9 @@ export async function slackDelivery(
       ),
     );
   if (!action)
-    throw forbidden("Slack delivery does not belong to this requester's task");
+    throw forbidden("Slack delivery does not belong to this requester's task", {
+      code: "slack_delivery_not_found",
+    });
   if (
     action.status === "processing" &&
     Date.now() - action.updatedAt.getTime() > 5 * 60_000
