@@ -578,6 +578,7 @@ import {
   runtimeQuestionFallbackFromEvent,
   resolveNativeRuntimeRequest,
   resolveNativeHarnessPersistenceProfile,
+  prepareNativeSessionOpenTimeoutRetry,
   runnerdStateProvesIncompleteBootstrap,
   semanticProviderPlanMarkdown,
   sha256DirectoryTree,
@@ -18299,6 +18300,134 @@ describe("native session bounded recovery", () => {
       } finally {
         service.mockRestore();
       }
+    }
+  });
+  it("admits remote session.open timeout bootstrap_retry when controller state proves incomplete bootstrap without quarantining remote state", async () => {
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-remote-open-timeout-"));
+    const previousStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateBase;
+    const remoteExecution: NativeExecutionInput = {
+      ...execution,
+      binding: { ...execution.binding, runId: `remote-open-timeout-${randomUUID()}` },
+    };
+    const scoped = scopedRunnerdStateRoot(remoteExecution);
+    const controlPlanePath = join(scoped, "control-plane", "control-plane-state.json");
+    const baseState = {
+      schema: "paperclip.runner.durable.control-plane-state.v2",
+      identity: {
+        runnerInstanceId: "runner-1",
+        environmentLeaseId: remoteExecution.binding.executionWorkspaceId,
+        runId: remoteExecution.binding.runId,
+        normalizedSessionId: `session-${remoteExecution.binding.runId}`,
+        turnId: `turn-${remoteExecution.binding.runId}`,
+        itemId: `item-${remoteExecution.binding.runId}`,
+      },
+      connectionCount: 1,
+      ackedSourceSeq: 0,
+      committedEvents: [],
+      commands: [
+        { type: "run.prepare", status: "completed" },
+        { type: "session.open", status: "pending" },
+      ],
+    };
+    const remoteTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: "/workspace",
+      environmentId: "env-1",
+      leaseId: "lease-1",
+    };
+    try {
+      await mkdir(join(scoped, "control-plane"), { recursive: true, mode: 0o700 });
+      await writeFile(controlPlanePath, JSON.stringify(baseState));
+      expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).toBe(true);
+      expect(existsSync(controlPlanePath)).toBe(true);
+
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const failure = new Error("runner_ingress_unavailable: PRP command session.open timed out (runner connected; pending ahead 0; last runner event none)");
+      state.execute.mockReset().mockRejectedValueOnce(failure);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(remoteExecution, {}, {}, updates),
+          execution: remoteExecution,
+          runnerInstanceId: "runner-1",
+          runnerExecutionTarget: remoteTarget,
+        })).rejects.toBe(failure);
+        const finalizationUpdate = updates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "retryable_failure",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            originalFailureCode: "provider_session_open_timeout",
+            recoveryMode: "bootstrap_retry",
+            recoverable: true,
+            providerSessionEstablished: false,
+            providerEventsExist: false,
+            checkpointExists: false,
+          },
+        });
+        expect(finalizationUpdate?.nextAttemptAt).toBeInstanceOf(Date);
+        expect(updateIssue).not.toHaveBeenCalled();
+        expect(existsSync(controlPlanePath)).toBe(true);
+      } finally {
+        service.mockRestore();
+      }
+
+      // Fail-closed negative cases: committed events, completed session.open, turn commands, adopted state, or mismatched runId.
+      for (const unsafeState of [
+        { ...baseState, committedEvents: [{ sourceSeq: 1, eventType: "session.started" }], ackedSourceSeq: 1 },
+        { ...baseState, commands: [{ type: "run.prepare", status: "completed" }, { type: "session.open", status: "completed" }] },
+        { ...baseState, commands: [{ type: "run.prepare", status: "completed" }, { type: "session.open", status: "pending" }, { type: "turn.start", status: "pending" }] },
+        { ...baseState, bootstrapHistory: { adopted: true } },
+        { ...baseState, identity: { ...baseState.identity, runId: "other-run" } },
+      ]) {
+        await writeFile(controlPlanePath, JSON.stringify(unsafeState));
+        expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).toBe(false);
+      }
+
+      // End-to-end fail-closed check when committed events exist in the local controller root.
+      await writeFile(controlPlanePath, JSON.stringify({
+        ...baseState,
+        committedEvents: [{ sourceSeq: 1, eventType: "session.started" }],
+        ackedSourceSeq: 1,
+      }));
+      const failClosedUpdates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const failClosedError = new Error("runner_ingress_unavailable: PRP command session.open timed out");
+      state.execute.mockReset().mockRejectedValueOnce(failClosedError);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const failClosedUpdateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const failClosedService = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: failClosedUpdateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(remoteExecution, {}, {}, failClosedUpdates),
+          execution: remoteExecution,
+          runnerInstanceId: "runner-1",
+          runnerExecutionTarget: remoteTarget,
+        })).rejects.toBe(failClosedError);
+        const finalizationUpdate = failClosedUpdates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "terminal_failure",
+          failureCode: "native_session_interrupted",
+          nextAttemptAt: null,
+          failureDetail: {
+            recoveryMode: "ambiguous_state",
+          },
+        });
+        expect(failClosedUpdateIssue).toHaveBeenCalledWith(remoteExecution.binding.issueId, { status: "blocked" }, expect.anything());
+      } finally {
+        failClosedService.mockRestore();
+      }
+    } finally {
+      if (previousStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDir;
+      await rm(stateBase, { recursive: true, force: true });
     }
   });
   it("blocks a denied Cursor task and gives recovery to the operator without another provider attempt", async () => {

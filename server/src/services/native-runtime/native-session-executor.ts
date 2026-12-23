@@ -8729,19 +8729,21 @@ export async function restoreRemoteBootstrapCheckpointForRecovery(input: {
 /**
  * A session.open timeout leaves an indeterminate root: the runner may have
  * opened a provider session after the controller stopped waiting. A same-run
- * bootstrap retry may start only from an empty root. A local root that proves
- * no turn began (the restart-recovery proof) is quarantined; any other root,
- * and any remote runner, keeps the run fail-closed.
+ * bootstrap retry may start only from an empty root (or, on a remote runner,
+ * a controller root whose journal proves no turn or event was ever committed
+ * so the retry can admit and stop any stale remote runner before restarting).
+ * A local root that proves no turn began (the restart-recovery proof) is
+ * quarantined; a remote controller root is preserved for retry admission; any
+ * other root keeps the run fail-closed.
  */
 export function prepareNativeSessionOpenTimeoutRetry(execution: NativeExecutionInput, localRunner: boolean): boolean {
-  if (!localRunner) return false;
   const root = scopedRunnerdStateRoot(execution);
   if (!lstatSync(root, { throwIfNoEntry: false })) return true;
   if (!isSafeNativeStateDirectory(root)) return false;
   const identity = readRunnerdDurableIdentity(root);
   if (!identity || identity.runId !== execution.binding.runId) return false;
-  if (!runnerdStateProvesIncompleteBootstrap(root, { localProcesses: true })) return false;
-  quarantineRunnerdStateRoot(root, "identity_indeterminate");
+  if (!runnerdStateProvesIncompleteBootstrap(root, { localProcesses: localRunner })) return false;
+  if (localRunner) quarantineRunnerdStateRoot(root, "identity_indeterminate");
   return true;
 }
 
