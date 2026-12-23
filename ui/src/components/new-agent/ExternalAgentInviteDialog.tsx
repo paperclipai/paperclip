@@ -39,10 +39,8 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const { hidden: hiddenSettings } = useHiddenSettings();
   const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: instanceSettingsApi.getExperimental });
   const dotHidden = hidesExperimentalSetting(hiddenSettings, "enableOpenAiDot");
-  const grokManaged = (["enableGrokBot", "enableNativeRunner"] as const).some(
-    (key) => !experimental.data?.[key]
-      && (hidesExperimentalSetting(hiddenSettings, key) || experimental.data?.managedKeys?.[key]?.managed),
-  );
+  const grokManaged = hidesExperimentalSetting(hiddenSettings, "enableGrokBot") || experimental.data?.managedKeys?.enableGrokBot?.managed;
+  const runnerManaged = hidesExperimentalSetting(hiddenSettings, "enableNativeRunner") || experimental.data?.managedKeys?.enableNativeRunner?.managed;
   const museHidden = (!experimental.data?.enableMuse && hidesExperimentalSetting(hiddenSettings, "enableMuse"))
     || (!experimental.data?.enableNativeRunner && hidesExperimentalSetting(hiddenSettings, "enableNativeRunner"));
   const dotDisabledReason = experimental.isPending ? "Loading available agents…"
@@ -54,10 +52,13 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
       : undefined;
   const grokDisabledReason = experimental.isPending ? "Loading available agents…"
     : experimental.error ? "Unable to load Grok Bot settings. Try again after refreshing."
-    : grokManaged ? "Grok Bot is managed by your hosting operator. Contact support to request access."
     : [
-        !experimental.data?.enableGrokBot && "Enable Grok Bot in Settings → General.",
-        !experimental.data?.enableNativeRunner && "Enable Paperclip Runner in Settings → Experimental.",
+        !experimental.data?.enableGrokBot && (grokManaged
+          ? "Grok Bot is managed by your hosting operator. Contact support to request access."
+          : "Enable Grok Bot in Settings → General."),
+        !experimental.data?.enableNativeRunner && (runnerManaged
+          ? "Contact your hosting operator to enable Paperclip Runner."
+          : "Enable Paperclip Runner in Settings → Experimental."),
       ].filter(Boolean).join(" ") || undefined;
   const museDisabledReason = museHidden
     ? "Muse is managed by your hosting operator. Contact support to request access."

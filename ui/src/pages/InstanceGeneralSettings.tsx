@@ -415,6 +415,7 @@ function GrokBotSetting({ runnerHidden }: { runnerHidden: boolean }) {
   const client = useQueryClient();
   const query = useQuery({ ...experimentalSettingsQueryOptions, refetchOnWindowFocus: true });
   const view = useQueryView(query);
+  usePageContentReady(isQueryViewSettled(view.kind));
   const update = useMutation({
     mutationFn: (enabled: boolean) => instanceSettingsApi.updateExperimental({ enableGrokBot: enabled }),
     onSuccess: async (settings) => {

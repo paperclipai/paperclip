@@ -327,6 +327,28 @@ describe("Settings pages content readiness", () => {
     expect(state.getHealth).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for the visible Grok Bot settings after the rest of General paints", async () => {
+    const request = deferred<ReturnType<typeof instanceExperimentalSettingsSchema.parse>>();
+    state.getExperimental.mockReturnValue(request.promise);
+
+    await renderElement(<InstanceGeneralSettings />);
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Loading Grok Bot settings...");
+      expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
+    });
+    expect(readPageContentGates().pendingContentCount).toBe(1);
+
+    await act(async () => {
+      request.resolve(instanceExperimentalSettingsSchema.parse({}));
+      await request.promise;
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Allow Grok Bot agents"]')).toBeTruthy();
+      expect(readPageContentGates().pendingContentCount).toBe(0);
+    });
+  });
+
   it("lets an operator enable just Grok Bot in General and refreshes the shared setting", async () => {
     const updated = instanceExperimentalSettingsSchema.parse({ enableGrokBot: true });
     state.updateExperimental.mockImplementation(async () => {
@@ -389,6 +411,16 @@ describe("Settings pages content readiness", () => {
     await renderElement(<InstanceGeneralSettings />);
     await vi.waitFor(() => expect(container.textContent).toContain("Managed by your hosting operator"));
     expect(container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]')?.disabled).toBe(true);
+  });
+
+  it("points to the hosting operator when Paperclip Runner is managed and disabled", async () => {
+    state.getExperimental.mockResolvedValue({
+      ...instanceExperimentalSettingsSchema.parse({ enableNativeRunner: false }),
+      managedKeys: { enableNativeRunner: { managed: true } },
+    });
+    await renderElement(<InstanceGeneralSettings />);
+    await vi.waitFor(() => expect(container.textContent).toContain("Contact your hosting operator to enable Paperclip Runner."));
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]')?.disabled).toBe(false);
   });
 
   it("InstanceExperimentalSettings signals ready on settle and preserves production 5-minute cache default beyond 30s", async () => {
