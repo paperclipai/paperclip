@@ -2120,18 +2120,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativePreDispatchRetry?.outcome === "scheduled" ||
           fallbackRetry?.outcome === "scheduled";
         if (
-          autoRetryScheduled &&
           livenessRun.runtimeMode === "native" &&
           nativeTerminalFailureCode === null &&
           runnerRevisionWait?.outcome !== "scheduled"
         ) {
-          const settledCode = storageWait?.outcome === "scheduled"
+          const settledCode = storageWait !== null
             ? STORAGE_UNAVAILABLE_CODE
-            : workspaceStorageWait?.outcome === "scheduled" && livenessRun.errorCode
-              ? livenessRun.errorCode
-              : NATIVE_PRE_DISPATCH_FAILURE_CODE;
+            : runnerRevisionWait !== null
+              ? RUNNER_REVISION_MISMATCH_CODE
+              : workspaceStorageWait !== null && livenessRun.errorCode
+                ? livenessRun.errorCode
+                : NATIVE_PRE_DISPATCH_FAILURE_CODE;
           await settleUnclaimedNativeCoordinatorIfProvenNoWork(livenessRun, settledCode).catch((settleError) => {
-            logger.warn({ err: settleError, runId: livenessRun.id }, "could not close unclaimed native coordinator after scheduling bounded retry");
+            logger.warn({ err: settleError, runId: livenessRun.id }, "could not close unclaimed native coordinator after native failure");
           });
         }
         await settleStorageWaitMessage(livenessRun, fallbackRetry?.outcome === "scheduled" ? fallbackRetry : storageWait, err);
@@ -2680,14 +2681,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativePreDispatchRetryScheduled = retry?.outcome === "scheduled" && isNativePreDispatchTransientFailure(livenessRun);
         }
       }
-      if (setupRetryScheduled && livenessRun.runtimeMode === "native") {
+      if (livenessRun.runtimeMode === "native") {
         const setupCode = livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
           || livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
           || (livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode))
           ? livenessRun.errorCode
           : NATIVE_PRE_DISPATCH_FAILURE_CODE;
         await settleUnclaimedNativeCoordinatorIfProvenNoWork(livenessRun, setupCode).catch((settleError) => {
-          logger.warn({ err: settleError, runId: livenessRun.id }, "could not close unclaimed native coordinator after scheduling setup retry");
+          logger.warn({ err: settleError, runId: livenessRun.id }, "could not close unclaimed native coordinator after setup failure");
         });
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);

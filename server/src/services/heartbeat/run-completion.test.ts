@@ -4547,6 +4547,52 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(await hasPendingRunCleanup(db, f.run.companyId, f.run.id)).toBe(false);
   });
 
+  it("settles an unclaimed observed native coordinator even when bounded retry is exhausted", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Pre-claim runner mismatch retry exhausted",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "observed",
+      attempt: 0,
+      leaseOwner: null,
+      controllerBootId: null,
+      resultId: null,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "retry_exhausted",
+      attempt: 10,
+      maxAttempts: 10,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      recoveryState: null,
+    });
+    const { hasPendingRunCleanup } = await import("../execution-blocker.js");
+    expect(await hasPendingRunCleanup(db, f.run.companyId, f.run.id)).toBe(false);
+  });
+
   it("does not overwrite a claimed native coordinator during pre-claim retry settlement", async () => {
     const f = await fixture({ runtimeMode: "native" });
     const [issue] = await db.insert(issues).values({
