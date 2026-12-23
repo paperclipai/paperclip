@@ -2,7 +2,6 @@ import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Check,
-  ChevronsUpDown,
   GripVertical,
   LogOut,
   Plus,
@@ -38,10 +37,12 @@ import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCompanyOrder } from "@/hooks/useCompanyOrder";
 import { useSignOut } from "@/hooks/useSignOut";
 import { queryKeys } from "@/lib/queryKeys";
-import { cn, SIDEBAR_RAIL_HIDDEN_LABEL } from "@/lib/utils";
+import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useSidebar } from "../context/SidebarContext";
 import { CompanyPatternIcon } from "./CompanyPatternIcon";
 
+import { TruncatedText } from "./TruncatedText";
 import { PluginOrganizationSwitcher } from "./PluginOrganizationSwitcher";
 
 interface SidebarCompanyMenuProps {
@@ -158,8 +159,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
   const { companies, selectedCompany, setSelectedCompanyId, companyListUnavailable, retryCompanies } =
     useCompany();
   const { openOnboarding } = useDialogActions();
-  const { isMobile, setSidebarOpen, collapsed, peeking } = useSidebar();
-  const rail = collapsed && !peeking;
+  const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
   const navigate = useNavigate();
   const open = controlledOpen ?? internalOpen;
@@ -179,7 +179,6 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    retry: false,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const { orderedCompanies, persistOrder } = useCompanyOrder({
@@ -257,38 +256,26 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
       <DropdownMenuTrigger asChild>
         <Button
           variant="ghost"
-          // The nav icon column sits at nav px-3 + item mx-2 + item px-2.
-          // Match that inset with wrapper px-3 + trigger px-4. Override the
-          // Button's direct-SVG padding too so the expanded chevron cannot pull
-          // the avatar four pixels left of the nav icons.
-          // `min-w-0` on every link of the flex chain (button → label row → label)
-          // is what lets the name truncate: a flex item's default `min-width:auto`
-          // floors it at its content width, so without it a long name widens the
-          // trigger past the sidebar and pushes the chevron out of bounds.
-          className="h-9 min-w-0 flex-1 justify-start gap-2 px-4 text-left hover:bg-accent/50 hover:text-foreground has-[>svg]:px-4 dark:hover:bg-accent/50"
+          // Wrapper px-3 and trigger px-4 align the avatar with the nav icons.
+          // Keep the label shrinkable so long names leave room for adjacent controls.
+          className="h-9 min-w-0 flex-1 justify-start gap-2 px-4 text-left hover:bg-accent/50 hover:text-foreground dark:hover:bg-accent/50"
           aria-label={
             currentName
               ? `Open ${currentName} ${switcherNoun} switcher`
               : `Open ${switcherNoun} switcher`
           }
         >
-          <span className="flex min-w-0 flex-1 items-center gap-2">
+          {/* Customer data: the organization name stays masked in session replay. */}
+          <span className={cn("flex min-w-0 flex-1 items-center gap-2", ANALYTICS_MASK_CLASS)}>
             {selectedCompany ? <WorkspaceIcon company={selectedCompany} /> : null}
-            {/* The header has room for ~110px of name beside the collapse
-                control (~142px on mobile, which hides it) — search moved to
-                the nav to buy that width. A name that still
-                truncates stays hover-recoverable via title. */}
-            <span
-              className={cn(
-                "min-w-0 truncate text-sm font-bold text-foreground",
-                rail && SIDEBAR_RAIL_HIDDEN_LABEL,
-              )}
-              title={currentName ?? undefined}
+            <TruncatedText
+              marquee
+              marqueeResetKey={open}
+              className="min-w-0 flex-1 truncate text-sm font-bold text-foreground"
             >
               {currentName ?? `Select ${switcherNoun}`}
-            </span>
+            </TruncatedText>
           </span>
-          {!rail && <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent

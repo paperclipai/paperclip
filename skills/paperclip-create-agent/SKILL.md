@@ -14,15 +14,16 @@ Use this skill when you are asked to hire/create an agent.
 
 You need either:
 
-- board access, or
+- user access, or
 - agent permission `can_create_agents=true` in your company
 
 If you do not have this permission, keep the current task assigned to yourself
 and identify the missing hiring authority. A CEO or manager title does not grant
 hiring permission. Do not reassign the task or create an escalation task to bypass
 the denial. Use the applicable approval flow when available; otherwise save a
-human-input interaction on the current task with `resolverPolicy: "human_only"`
-and `continuationPolicy: "wake_assignee"`, then leave it `in_review`. Use the
+human-input interaction on the current task with `continuationPolicy: "wake_assignee"`
+(omit `resolverPolicy` for `ask_user_questions`; use `resolverPolicy: "human_only"`
+only for confirmations/reviews), then leave it `in_review`. Use the
 complete human-input payload in the `paperclip` skill; when the requesting user
 owns the decision, address it with their actual `addresseeUserId`. A human answer
 does not itself grant permission: recheck authorization before any hire.
@@ -133,7 +134,7 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
     "capabilities": "Owns technical roadmap, architecture, staffing, execution",
     "desiredSkills": ["vercel-labs/agent-browser/agent-browser"],
     "adapterType": "codex_local",
-    "adapterConfig": {"cwd": "/abs/path/to/repo", "model": "o4-mini"},
+    "adapterConfig": {"model": "o4-mini"},
     "instructionsBundle": {"files": {"AGENTS.md": "You are the CTO..."}},
     "runtimeConfig": {"heartbeat": {"enabled": false, "wakeOnDemand": true}},
     "sourceIssueId": "<issue-id>"
@@ -144,7 +145,7 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
 
 - if the response has `approval`, the hire is `pending_approval`
 - monitor and discuss on the approval thread
-- when the board approves, you will be woken with `PAPERCLIP_APPROVAL_ID`; read linked issues and close/comment follow-up
+- when a user approves, you will be woken with `PAPERCLIP_APPROVAL_ID`; read linked issues and close/comment follow-up
 
 ```sh
 curl -sS "$PAPERCLIP_API_URL/api/approvals/<approval-id>" \
@@ -191,13 +192,20 @@ For each linked issue, either:
 
 Choose the underlying harness in `adapterType`, such as `codex_local` or
 `claude_local`. New Codex agents use Paperclip Runner automatically on supported
-execution targets. Other harnesses retain their existing adapters. The saved
-response may therefore have `adapterType: paperclip_runner` and `provider: codex`;
+execution targets. New Claude Code agents use Paperclip Runner on Apple Silicon,
+Intel Mac, Linux x64 and Linux ARM64 with supported glibc. Unknown or unsupported
+targets retain Legacy. Darwin SSH also defaults to Legacy; native execution
+requires an explicit runner choice and matching remote assets. The native Claude profile is
+`provider: acpx`, `acpxAgent: claude`, with ordinary model `claude-opus-5-5`.
+Explicit models and existing saved runners remain intact. The saved response
+may therefore have `adapterType: paperclip_runner` and a resolved provider;
 use that returned configuration for later reads and edits.
 
 The optional creation field `runner` accepts `auto`, `paperclip`, or `legacy`.
-Use `legacy` when the user needs custom Codex CLI settings the native runtime
-cannot honor. Setup and authentication errors never silently change runners.
+Use `legacy` when the user needs CLI settings the native runtime cannot honor.
+For Claude this includes Chrome, custom commands/state paths, warm-process
+controls, confinement and turn limits. Native Claude uses existing API-key and
+subscription connections. Its configured effort requires provider acknowledgment. Setup and authentication errors never silently change runners.
 Existing agents keep their saved execution after unrelated edits. An approved
 hire uses the configuration reviewed by the board. `inheritRuntimeFrom: caller`
 keeps its existing runtime inheritance and credential restrictions.

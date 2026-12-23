@@ -1,5 +1,10 @@
-import { createAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
+import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
+import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -8,6 +13,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq, inArray } from "drizzle-orm";
 import {
+  companies as companiesTable,
   builtInManagedResources,
   issueRelations,
   principalPermissionGrants,
@@ -89,7 +95,9 @@ import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
+import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { assertDotWorkspaceAccessAllowed } from "./managed-sandbox-host-floor.js";
 import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
@@ -113,8 +121,10 @@ import {
   PaperclipRunnerProviderProfileError,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
+  validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
+import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -757,9 +767,15 @@ type ImportPlanInternal = {
 type ImportMode = "board_full" | "agent_safe";
 
 type ImportBehaviorOptions = {
+  actorAgentId?: string | null;
+  actorAgentCompanyId?: string | null;
+  interactionTransaction?: boolean;
+  interactionPublications?: ActivityPublication[];
   mode?: ImportMode;
   sourceCompanyId?: string | null;
   pauseAutomations?: boolean;
+  /** Runs before writes when the import would create agents; throws to refuse. */
+  assertCanCreateAgents?: () => Promise<void>;
 };
 
 type AgentLike = {
@@ -793,7 +809,6 @@ const RUNTIME_DEFAULT_RULES: Array<{ path: string[]; value: unknown }> = [
   { path: ["heartbeat", "wakeOnAssignment"], value: true },
   { path: ["heartbeat", "wakeOnAutomation"], value: true },
   { path: ["heartbeat", "wakeOnDemand"], value: true },
-  { path: ["heartbeat", "maxConcurrentRuns"], value: AGENT_DEFAULT_MAX_CONCURRENT_RUNS },
 ];
 
 const ADAPTER_DEFAULT_RULES_BY_TYPE: Record<string, Array<{ path: string[]; value: unknown }>> = {
@@ -1319,13 +1334,14 @@ function parseFiniteNumberLike(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown) {
+function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRuntimeConfig?: Record<string, unknown>) {
   const next = clonePortableRecord(runtimeConfig) ?? {};
   delete next.modelProfiles;
   const heartbeat = isPlainRecord(next.heartbeat) ? { ...next.heartbeat } : {};
   heartbeat.enabled = false;
-  if (parseFiniteNumberLike(heartbeat.maxConcurrentRuns) == null) {
-    heartbeat.maxConcurrentRuns = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
+  if (existingRuntimeConfig && parseFiniteNumberLike(heartbeat.maxConcurrentRuns) == null) {
+    const existingHeartbeat = isPlainRecord(existingRuntimeConfig.heartbeat) ? existingRuntimeConfig.heartbeat : {};
+    heartbeat.maxConcurrentRuns = existingHeartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
   }
   next.heartbeat = heartbeat;
   if (isPlainRecord(next.debug)) {
@@ -1381,51 +1397,7 @@ function derivePortableProjectWorkspaceKey(
   return uniqueSlug(baseKey, usedKeys);
 }
 
-function exportPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: unknown,
-  workspaceKeyById: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceId = asString(next.defaultProjectWorkspaceId);
-  if (defaultWorkspaceId) {
-    const defaultWorkspaceKey = workspaceKeyById.get(defaultWorkspaceId);
-    if (defaultWorkspaceKey) {
-      next.defaultProjectWorkspaceKey = defaultWorkspaceKey;
-    } else {
-      warnings.push(`Project ${projectSlug} default workspace ${defaultWorkspaceId} was omitted from export because that workspace is not portable.`);
-    }
-    delete next.defaultProjectWorkspaceId;
-  }
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function importPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: Record<string, unknown> | null | undefined,
-  workspaceIdByKey: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceKey = asString(next.defaultProjectWorkspaceKey);
-  if (defaultWorkspaceKey) {
-    const defaultWorkspaceId = workspaceIdByKey.get(defaultWorkspaceKey);
-    if (defaultWorkspaceId) {
-      next.defaultProjectWorkspaceId = defaultWorkspaceId;
-    } else {
-      warnings.push(`Project ${projectSlug} references missing workspace key ${defaultWorkspaceKey}; imported execution workspace policy without a default workspace.`);
-    }
-  }
-  delete next.defaultProjectWorkspaceKey;
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function stripPortableProjectExecutionWorkspaceRefs(policy: Record<string, unknown> | null | undefined) {
+function stripPortableProjectExecutionWorkspaceRefs(policy: unknown) {
   const next = clonePortableRecord(policy);
   if (!next) return null;
   delete next.defaultProjectWorkspaceId;
@@ -3569,7 +3541,7 @@ export function parseGitHubSourceUrl(rawUrl: string) {
 export function companyPortabilityService(db: Db, storage?: StorageService) {
   const companies = companyService(db);
   const agents = agentService(db);
-  const agentsLifecycle = createAgentLifecycle(db);
+  const agentsLifecycle = () => createAgentLifecycle(db);
   const assetRecords = assetService(db);
   const instructions = agentInstructionsService(db);
   const access = accessService(db);
@@ -3618,12 +3590,24 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     companyId: string,
     adapterType: string,
     adapterConfig: Record<string, unknown>,
+    defaultEnvironmentId?: string | null,
   ) {
     if (adapterType === "paperclip_runner") {
       let profile;
       try {
+        if (adapterConfig.provider === "muse") {
+          validatePaperclipRunnerMuseConfig(adapterConfig, false);
+          return;
+        }
         if (adapterConfig.provider === "openai_dot") {
           validatePaperclipRunnerDotConfig(adapterConfig, false);
+          await assertDotWorkspaceAccessAllowed({
+            adapterType,
+            adapterConfig,
+            instanceSettings: instanceSettingsService(db),
+            environments: environmentService(db),
+            defaultEnvironmentId,
+          });
           return;
         }
         profile = resolvePaperclipRunnerProviderProfile(adapterConfig);
@@ -3692,6 +3676,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       companyId,
       effectiveAdapterType,
       normalizedAdapterConfig,
+      defaultEnvironmentId,
     );
     return {
       adapterType: effectiveAdapterType,
@@ -4201,7 +4186,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             const fileDetail = await companySkills
               .readFile(companyId, skill.id, inventoryEntry.path)
               .catch(() => null);
-            if (!fileDetail) return null;
+            if (!fileDetail) return inventoryEntry.path === "SKILL.md" ? withSkillSourceMetadata(skill, skill.markdown) : null;
             return inventoryEntry.path === "SKILL.md"
               ? withSkillSourceMetadata(skill, fileDetail.content)
               : fileDetail.content;
@@ -4227,7 +4212,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
       const agentInstructionsById = new Map(
         await mapWithConcurrency(agentRows, EXPORT_READ_CONCURRENCY, async (agent) => (
-          [agent.id, await instructions.exportFiles(agent)] as const
+          // One agent with unmigrated files must not block the whole package.
+          [agent.id, await instructions.exportFiles(agent, { savedRevisionsWhenFilesUnavailable: true })] as const
         )),
       );
       for (const agent of agentRows) {
@@ -4258,6 +4244,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           },
         ) as Record<string, unknown>;
         const portablePermissions = pruneDefaultLikeValue(agent.permissions ?? {}, { dropFalseBooleans: true }) as Record<string, unknown>;
+        if (Object.hasOwn(agent.permissions ?? {}, "interactions")) {
+          delete portablePermissions.interactions;
+          warnings.push(`Agent ${slug} interaction restrictions are not copied by company packages; configure them through the interaction-permissions CLI after import.`);
+        }
+        // A CEO's recorded hiring denial is a board choice, so it survives the
+        // round trip even though export otherwise drops false values.
+        const exportedHiringDenial = agent.role === "ceo" ? ceoHiringDenial(agent.permissions) : null;
+        if (exportedHiringDenial) Object.assign(portablePermissions, { canCreateAgents: false, [CEO_HIRING_DENIAL_KEY]: exportedHiringDenial });
         const portablePermissionGrants = permissionGrantsByAgentId.get(agent.id) ?? [];
         const agentEnvInputs = dedupeEnvInputs(
           envInputs
@@ -4343,12 +4337,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         color: project.color ?? null,
         icon: project.icon ?? null,
         status: project.status,
-        executionWorkspacePolicy: exportPortableProjectExecutionWorkspacePolicy(
-          slug,
-          project.executionWorkspacePolicy,
-          portableWorkspaces.workspaceKeyById,
-          warnings,
-        ) ?? undefined,
+        executionWorkspacePolicy: stripPortableProjectExecutionWorkspaceRefs(project.executionWorkspacePolicy) ?? undefined,
         workspaces: portableWorkspaces.extension,
       });
       if (isPlainRecord(extension) && projectEnvInputs.length > 0) {
@@ -5258,10 +5247,45 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     // the declared count is the only signal that distinguishes it from a
     // deliberately small bundle. Reject the fragment rather than importing it.
     assertInlineSourceComplete(input.source);
+    const origin = currentPluginInteractionOrigin();
+    const actorAgentId = origin?.agentId ?? options?.actorAgentId;
+    const actorAgentCompanyId = origin?.companyId ?? options?.actorAgentCompanyId ?? options?.sourceCompanyId;
+    if (actorAgentId && !options?.interactionTransaction) {
+      const publications: ActivityPublication[] = [];
+      const result = await db.transaction(async tx => {
+        const companyIds = [actorAgentCompanyId, input.target.mode === "existing_company" ? input.target.companyId : null]
+          .filter((id): id is string => Boolean(id));
+        await tx.select({ id: companiesTable.id }).from(companiesTable).where(inArray(companiesTable.id, companyIds)).orderBy(companiesTable.id).for("no key update");
+        return companyPortabilityService(tx as unknown as Db, storage).importBundle(input, actorUserId, {
+          ...options, actorAgentId, actorAgentCompanyId, interactionTransaction: true, interactionPublications: publications,
+        });
+      });
+      for (const publication of publications) publishActivity(publication);
+      for (const agent of result.agents) if (agent.action === "created" && agent.id) scheduleAgentLifecycle(db, agent.id);
+      return result;
+    }
+    // The importing board user brings a CEO's recorded hiring denial with the
+    // package; create and configuration writes never take one from input.
+    // Like the permissions toggle, the denial also removes an explicit
+    // agents:create grant, and the package's grants cannot restore one.
+    const applyImportedCeoHiringDenial = async <T extends { id: string; role: string }>(companyId: string, agent: T, permissions: unknown) => {
+      if (agent.role !== "ceo" || !ceoHiringDenial(permissions)) return null;
+      const updated = await agents.updatePermissions(agent.id, { canCreateAgents: false, [CEO_HIRING_DENIAL_KEY]: {
+        actorType: "user", actorId: actorUserId ?? null, at: new Date().toISOString(),
+      } }) as T | null;
+      await access.setPrincipalPermission(companyId, "agent", agent.id, "agents:create", false, null);
+      return updated;
+    };
+    const importedGrants = (agent: { role: string }, manifestAgent: { permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) =>
+      (manifestAgent.permissionGrants ?? []).filter(grant =>
+        !(agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)));
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
+    }
+    if (options?.assertCanCreateAgents && plan.preview.plan.agentPlans.some((entry) => entry.action === "create")) {
+      await options.assertCanCreateAgents();
     }
     if (
       mode === "agent_safe"
@@ -5274,7 +5298,32 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       throw unprocessable("Safe import routes only allow create or skip actions.");
     }
 
+    const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
+      ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
+      : agents.update(...args);
     const sourceManifest = plan.source.manifest;
+    if (actorAgentId && actorAgentCompanyId) {
+      const texts: string[] = [];
+      const paths = new Set<string>();
+      if (plan.include.issues) for (const issue of sourceManifest.issues) {
+        texts.push(JSON.stringify(issue));
+        paths.add(issue.path);
+        for (const document of issue.documents ?? []) paths.add(document.path);
+      }
+      if (plan.include.agents) for (const entry of plan.preview.plan.agentPlans) {
+        if (entry.action === "skip") continue;
+        const agent = plan.selectedAgents.find(agent => agent.slug === entry.slug);
+        if (!agent) continue;
+        texts.push(JSON.stringify(agent), JSON.stringify(input.adapterOverrides?.[entry.slug] ?? {}));
+        paths.add(agent.path);
+        for (const path of Object.keys(plan.source.files)) if (path.startsWith(`agents/${entry.slug}/`)) paths.add(path);
+      }
+      for (const path of paths) {
+        const text = readPortableTextFile(plan.source.files, path);
+        if (text !== null) texts.push(text);
+      }
+      await assertAgentInteraction(db, { companyId: actorAgentCompanyId, actorAgentId, operation: "mention", texts, lock: "update" });
+    }
     const pauseAutomations = options?.pauseAutomations === true;
     const importedAutomationPausedAt = pauseAutomations ? new Date() : null;
     const warnings = [...plan.preview.warnings];
@@ -5295,12 +5344,19 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const experimental = await instanceSettingsService(db).getExperimental();
         for (const agent of runnerSelections) {
           const config = input.adapterOverrides?.[agent.slug]?.adapterConfig ?? agent.adapterConfig;
-          if (config.provider === "openai_dot") {
+          if (config.provider === "muse") {
+            if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse and Paperclip Runner must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
+          } else if (config.provider === "openai_dot") {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
               { code: "paperclip_runner_dot_disabled" },
             );
-          } else if (config.provider !== "codex" && config.provider !== undefined && experimental.enableNativeRunner !== true) {
+          } else if (config.provider === "azure_foundry") {
+            if (experimental.enableAzureFoundry !== true) throw unprocessable(
+              "Azure Foundry is experimental and disabled on this instance.",
+              { code: "paperclip_runner_azure_foundry_disabled" },
+            );
+          } else if (config.provider !== "codex" && config.provider !== "opencode" && config.provider !== undefined && !["claude_local", "pi_local", "grok_local"].includes(agentHarnessType("paperclip_runner", config)) && experimental.enableNativeRunner !== true) {
             throw unprocessable(
               "Paperclip Runner is experimental and disabled on this instance.",
               { code: "paperclip_runner_rollout_disabled" },
@@ -5644,7 +5700,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               runner = agentRunner(existingImportAgent.adapterType);
             }
           }
-          const retainedNative = runner === "paperclip" && selectedHarness === "codex_local"
+          const retainedNative = runner === "paperclip" && Boolean(paperclipRunnerProfileForHarness(selectedHarness))
             ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "paperclip_runner"
               && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
             : undefined;
@@ -5673,7 +5729,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             reportsTo: null,
             adapterType: normalizedAdapter.adapterType,
             adapterConfig: normalizedAdapter.adapterConfig,
-            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig),
+            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, existingImportAgent?.runtimeConfig),
             budgetMonthlyCents: manifestAgent.budgetMonthlyCents,
             permissions: manifestAgent.permissions,
             metadata: manifestAgent.metadata,
@@ -5691,10 +5747,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             : {};
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
-            if (pauseAutomations) await agentsLifecycle.pauseAgent(planAgent.existingAgentId, "import");
-            let updated = await agents.update(planAgent.existingAgentId, {
+            if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
+            let updated = await updateImportedAgent(planAgent.existingAgentId, {
               ...patch,
             });
+            if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
               warnings.push(`Skipped update for missing agent ${planAgent.existingAgentId}.`);
               resultAgents.push({
@@ -5711,14 +5768,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 clearLegacyPromptTemplate: true,
                 replaceExisting: true,
               });
-              updated = await agents.update(updated.id, { adapterConfig: materialized.adapterConfig }) ?? updated;
+              updated = await updateImportedAgent(updated.id, { adapterConfig: materialized.adapterConfig }) ?? updated;
             } catch (err) {
               warnings.push(`Failed to materialize instructions bundle for ${manifestAgent.slug}: ${err instanceof Error ? err.message : String(err)}`);
             }
             await applyImportedAgentPermissionGrants(
               targetCompany.id,
               updated.id,
-              manifestAgent.permissionGrants ?? [],
+              importedGrants(updated, manifestAgent),
               actorUserId ?? null,
             );
             agentStatusById.set(updated.id, updated.status ?? agentStatusById.get(updated.id) ?? null);
@@ -5739,12 +5796,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             continue;
           }
 
-          let created = await agentsLifecycle.requestHire(targetCompany.id, {
+          const requestHire = options?.interactionTransaction
+            ? (...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) => requestAgentHireInTransaction(db, options.interactionPublications ?? [], ...args)
+            : (...args: Parameters<ReturnType<typeof createAgentLifecycle>["requestHire"]>) => agentsLifecycle().requestHire(...args);
+          let created = await requestHire(targetCompany.id, {
             ...patch,
             runner: agentRunner(patch.adapterType),
             ...automationPausePatch,
             status: pauseAutomations ? "paused" : "idle",
-          }, { createdByUserId: actorUserId });
+          }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId, createdByAgentCompanyId: actorAgentCompanyId ?? undefined });
+          created = await applyImportedCeoHiringDenial(targetCompany.id, created, manifestAgent.permissions) ?? created;
           await access.ensureMembership(targetCompany.id, "agent", created.id, "member", "active");
           await access.setPrincipalPermission(
             targetCompany.id,
@@ -5759,14 +5820,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               clearLegacyPromptTemplate: true,
               replaceExisting: true,
             });
-            created = await agents.update(created.id, { adapterConfig: materialized.adapterConfig }) ?? created;
+            created = await updateImportedAgent(created.id, { adapterConfig: materialized.adapterConfig }) ?? created;
           } catch (err) {
             warnings.push(`Failed to materialize instructions bundle for ${manifestAgent.slug}: ${err instanceof Error ? err.message : String(err)}`);
           }
           await applyImportedAgentPermissionGrants(
             targetCompany.id,
             created.id,
-            manifestAgent.permissionGrants ?? [],
+            importedGrants(created, manifestAgent),
             actorUserId ?? null,
           );
           agentStatusById.set(created.id, created.status ?? (pauseAutomations ? "paused" : "idle"));
@@ -5809,7 +5870,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               : null);
           if (!managerId || managerId === agentId) continue;
           try {
-            await agents.update(agentId, { reportsTo: managerId });
+            await updateImportedAgent(agentId, { reportsTo: managerId });
           } catch {
             const managerRef =
               managerSlug
@@ -5932,16 +5993,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           }
           importedProjectWorkspaceIdByProjectSlug.set(planProject.slug, projectWorkspaceIdByKey);
 
-          const hydratedProjectExecutionWorkspacePolicy = importPortableProjectExecutionWorkspacePolicy(
-            planProject.slug,
-            manifestProject.executionWorkspacePolicy,
-            projectWorkspaceIdByKey,
-            warnings,
-          );
-          if (hydratedProjectExecutionWorkspacePolicy) {
-            await projects.update(projectId, {
-              executionWorkspacePolicy: hydratedProjectExecutionWorkspacePolicy,
-            });
+          // Packages exported before the policy default was folded into isPrimary still carry this key.
+          const legacyDefaultWorkspaceKey = asString(manifestProject.executionWorkspacePolicy?.defaultProjectWorkspaceKey);
+          if (legacyDefaultWorkspaceKey) {
+            const legacyDefaultWorkspaceId = projectWorkspaceIdByKey.get(legacyDefaultWorkspaceKey);
+            if (legacyDefaultWorkspaceId) {
+              await projects.updateWorkspace(projectId, legacyDefaultWorkspaceId, { isPrimary: true });
+            } else {
+              warnings.push(`Project ${planProject.slug} references missing workspace key ${legacyDefaultWorkspaceKey}; imported without changing the primary workspace.`);
+            }
           }
         }
       }
@@ -6054,6 +6114,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               variables: null,
               triggers: [],
             };
+            // `requester: null` below is safe: the import routes refuse support sessions, and
+            // "agent_safe" mode, which a catalog team uses, allows nobody a webhook trigger.
             const createdRoutine = await routines.create(targetCompany.id, {
               projectId,
               goalId: null,
@@ -6079,7 +6141,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   : "skip_missed",
               variables: routineDefinition.variables ?? [],
             }, {
-              agentId: null,
+              agentId: actorAgentId ?? null,
+              agentCompanyId: actorAgentCompanyId ?? undefined,
               userId: actorUserId ?? null,
             });
             resultRoutines.push({
@@ -6101,8 +6164,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   cronExpression: trigger.cronExpression!,
                   timezone: trigger.timezone!,
                 }, {
-                  agentId: null,
+                  agentId: actorAgentId ?? null,
+                  agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6117,8 +6182,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                       : "bearer",
                   replayWindowSec: trigger.replayWindowSec ?? 300,
                 }, {
-                  agentId: null,
+                  agentId: actorAgentId ?? null,
+                  agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6127,8 +6194,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 label: trigger.label,
                 enabled: trigger.enabled,
               }, {
-                agentId: null,
+                agentId: actorAgentId ?? null,
+                agentCompanyId: actorAgentCompanyId ?? undefined,
                 userId: actorUserId ?? null,
+                requester: null,
               });
             }
             continue;
@@ -6399,7 +6468,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         // statements, turning what used to be one round-trip per row into a
         // handful per table. Empty buffers are skipped so an issues-free import
         // (e.g. routines only) issues no writes at all.
-        if (issueRows.length > 0) await issues.importIssues(targetCompany.id, issueRows);
+        if (issueRows.length > 0) await issues.importIssues(targetCompany.id, issueRows, actorAgentId, actorAgentCompanyId);
         // Imported issues are historical work, not new inbox items. Seed a
         // per-user inbox archive for the importing board user so a large import
         // (a real 1,418-task company shipped every task to the inbox) does not
@@ -6413,9 +6482,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             actorUserId,
           );
         }
-        if (commentRows.length > 0) await issues.addImportedComments(commentRows);
+        if (commentRows.length > 0) await issues.addImportedComments(commentRows, actorAgentId, actorAgentCompanyId);
         if (documentRows.length > 0) await documentsSvc.createIssueDocumentsForImport(documentRows);
-        if (workProductRows.length > 0) await workProductsSvc.createManyForImport(workProductRows);
+        if (workProductRows.length > 0) await workProductsSvc.createManyForImport(workProductRows, actorAgentId, actorAgentCompanyId);
         if (attachmentRows.length > 0) await issues.addImportedAttachments(attachmentRows);
 
         if (blockedByBySlug.size > 0) {
@@ -6458,7 +6527,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           }
           if (relationRows.length > 0) {
             const relationCompanyId = targetCompany.id;
-            await db
+            await db.transaction(async tx => {
+              await notifyAttentionRetentionWork(tx, { companyId: relationCompanyId });
+              await notifyIssueRecovery(tx, { companyId: relationCompanyId, everyTask: true });
+              await tx
               .insert(issueRelations)
               .values(relationRows.map((row) => ({
                 companyId: relationCompanyId,
@@ -6469,6 +6541,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 createdByUserId: actorUserId ?? null,
               })))
               .onConflictDoNothing();
+            });
           }
         }
 

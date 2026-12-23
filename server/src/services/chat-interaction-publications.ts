@@ -1,3 +1,18 @@
+import { notifyChatContinuationWork } from "./chat-continuation-notifications.js";
+import { chatInteractionForm } from "./chat-interaction-forms.js";
+import { slackInteractionRequiresBoard } from "./chat-channels/slack/cards.js";
+import {
+  planTelegramInteractionPublication,
+  TELEGRAM_CALLBACK_DATA_LIMIT_BYTES,
+  telegramCallbackDataByteLength,
+  telegramChatSdkCallbackData,
+} from "./chat-channels/telegram/publication-plan.js";
+export {
+  TELEGRAM_CALLBACK_DATA_LIMIT_BYTES,
+  telegramCallbackDataByteLength,
+  telegramChatSdkCallbackData,
+};
+import { answeredChatQuestionBody, chatInteractionPresentation } from "./chat-interaction-presentation.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { nativePhotonInteraction } from "./photon/interactions.js";
 import { randomBytes } from "node:crypto";
@@ -16,6 +31,8 @@ import type {
   AskUserQuestionsQuestion,
   IssueThreadInteraction,
   RequestConfirmationInteraction,
+  RequestCheckboxConfirmationInteraction,
+  SuggestTasksInteraction,
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
@@ -29,7 +46,6 @@ const MAX_NATIVE_QUESTION_OPTIONS = 12;
 const QUESTION_ACTION_PREFIX = "pcq:";
 const QUESTION_ACTION_TOKEN_BYTES = 16;
 export const CHAT_QUESTION_ACTION_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
-export const TELEGRAM_CALLBACK_DATA_LIMIT_BYTES = 64;
 
 type ChatPublicationDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
 
@@ -68,7 +84,38 @@ function terminalNativeInteractionCopy(
     }
     return null;
   }
-  if (interaction.kind !== "ask_user_questions") return null;
+  if (interaction.kind === "request_checkbox_confirmation" && interaction.status === "accepted") {
+    const labels = interaction.payload.options.filter(option => interaction.result?.selectedOptionIds?.includes(option.id)).map(option => option.label);
+    const body = labels.length ? `Saved checks: ${labels.join("; ")}` : "Saved checks: none selected.";
+    return { body, text: body };
+  }
+  if (interaction.kind === "request_item_verdicts" && interaction.status === "answered") {
+    const body = interaction.payload.items.map(item => {
+      const result = interaction.result?.items.find(result => result.id === item.id);
+      return `${item.label}: ${result?.verdict ?? "pending"}${result?.reason ? ` — ${result.reason}` : ""}`;
+    }).join("\n\n");
+    return { body, text: body };
+  }
+  if (interaction.kind === "request_decision_view" && interaction.status === "answered") {
+    const body = interaction.result?.summary?.trim() || "Decision submitted in Paperclip.";
+    return { body, text: body };
+  }
+  if (interaction.kind === "suggest_tasks" && (interaction.status === "accepted" || interaction.status === "rejected")) {
+    const body = interaction.status === "rejected" ? "Dismissed — no tasks created." :
+      (interaction.result?.createdTasks ?? []).map(task => {
+        const url = publicChatTaskUrl(task.issueId);
+        return `Created: ${task.identifier ?? "Task"} — ${task.title}${url ? `\n${url}` : ""}`;
+      }).join("\n\n");
+    return { body, text: body };
+  }
+  if (interaction.kind === "connection_intent" && (interaction.status === "accepted" || interaction.status === "rejected")) {
+    const body = interaction.status === "accepted" ? `Connected: ${interaction.payload.serviceName}` : `Declined: ${interaction.payload.serviceName}. No access was granted.`;
+    return { body, text: body };
+  }
+  if (interaction.kind !== "ask_user_questions") {
+    const body = ({ accepted: "Accepted", rejected: "Rejected", answered: "Answered", cancelled: "Cancelled in Paperclip", expired: "Expired in Paperclip" } as Record<string, string>)[interaction.status];
+    return body ? { body, text: `${body}.` } : null;
+  }
   if (interaction.status === "answered") {
     const question = nativeChatQuestion(interaction);
     const answer = question
@@ -82,7 +129,7 @@ function terminalNativeInteractionCopy(
             (candidate) => candidate.id === answer.optionIds[0],
           )
         : null;
-    const body = option ? `Answered: ${option.label}.` : "Answered.";
+    const body = option ? `Answered: ${option.label}.` : answeredChatQuestionBody(interaction);
     return { body, text: body };
   }
   if (interaction.status === "cancelled") {
@@ -127,35 +174,16 @@ export function createChatConfirmationActionToken(): string {
 }
 
 /** Mirrors the pinned Chat SDK Telegram adapter's exact wire envelope. */
-export function telegramChatSdkCallbackData(
-  actionId: string,
-  value?: string,
-): string {
-  return `chat:${JSON.stringify({
-    a: actionId,
-    ...(typeof value === "string" ? { v: value } : {}),
-  })}`;
-}
-
-export function telegramCallbackDataByteLength(
-  actionId: string,
-  value?: string,
-): number {
-  return Buffer.byteLength(
-    telegramChatSdkCallbackData(actionId, value),
-    "utf8",
-  );
-}
-
 export function nativeChatQuestion(
   interaction: AskUserQuestionsInteraction,
+  maxOptions = MAX_NATIVE_QUESTION_OPTIONS,
 ): AskUserQuestionsQuestion | null {
   if (interaction.payload.questions.length !== 1) return null;
   const question = interaction.payload.questions[0];
   if (
     question.selectionMode !== "single" ||
     question.allowOther === true ||
-    question.options.length > MAX_NATIVE_QUESTION_OPTIONS ||
+    question.options.length > maxOptions ||
     question.options.some((option) => option.freeText === true)
   ) {
     return null;
@@ -163,13 +191,36 @@ export function nativeChatQuestion(
   return question;
 }
 
+export function nativeChatCustomQuestion(interaction: AskUserQuestionsInteraction): AskUserQuestionsQuestion | null {
+  const question = interaction.payload.questions[0];
+  if (interaction.payload.questions.length !== 1 || !question || question.selectionMode !== "single" || !question.allowOther ||
+      !interaction.payload.questionSet?.questions[0]?.customAnswer?.enabled) return null;
+  const options = question.options.filter(option => !option.freeText);
+  return options.length > 0 && options.length <= 100 ? { ...question, options } : null;
+}
+
+export function nativeChatMultiQuestion(interaction: AskUserQuestionsInteraction): AskUserQuestionsQuestion | null {
+  const question = interaction.payload.questions[0];
+  if (interaction.payload.questions.length !== 1 || !question || question.selectionMode !== "multi" || question.allowOther || question.options.length === 0 || question.options.length > 100 || question.options.some(option => option.freeText)) return null;
+  return question;
+}
+
+export function nativeChatSuggestions(interaction: IssueThreadInteraction): SuggestTasksInteraction | null {
+  return interaction.kind === "suggest_tasks" && interaction.payload.tasks.filter(task => !task.hiddenInPreview).length > 0 && interaction.payload.tasks.length <= 100 ? interaction : null;
+}
+
+export function nativeChatCheckbox(interaction: IssueThreadInteraction): RequestCheckboxConfirmationInteraction | null {
+  return interaction.kind === "request_checkbox_confirmation" && !interaction.payload.rejectRequiresReason &&
+    interaction.payload.target?.type !== "issue_document" && interaction.payload.options.length <= 100 ? interaction : null;
+}
+
 /**
- * Telegram can safely render ordinary binary confirmations as inline buttons.
+ * Slack and Telegram can render ordinary binary confirmations as inline buttons.
  * Confirmations that collect a rejection reason or authorize a credential,
  * connection, or tool side effect stay in Paperclip, where the complete
  * governed review UI and permission checks are available.
  */
-export function nativeTelegramConfirmation(
+export function nativeChatConfirmation(
   interaction: IssueThreadInteraction,
 ): RequestConfirmationInteraction | null {
   if (interaction.kind !== "request_confirmation") return null;
@@ -185,38 +236,6 @@ export function nativeTelegramConfirmation(
   return interaction;
 }
 
-function textForQuestionInteraction(
-  interaction: AskUserQuestionsInteraction,
-  taskUrl: string | null,
-): string {
-  const lines = [
-    interaction.payload.title ?? interaction.title ?? "Input needed",
-    "",
-  ];
-  for (const question of interaction.payload.questions) {
-    lines.push(question.prompt);
-    for (const option of question.options) lines.push(`- ${option.label}`);
-    lines.push("");
-  }
-  lines.push(
-    taskUrl
-      ? `Open the task in Paperclip to respond: ${taskUrl}`
-      : "Open the task in Paperclip to respond.",
-  );
-  return lines.join("\n");
-}
-
-function genericInteractionText(taskUrl: string | null): string {
-  return [
-    "This task needs an authorized response in Paperclip.",
-    taskUrl
-      ? `Open the task in Paperclip to respond: ${taskUrl}`
-      : "Open the task in Paperclip to respond.",
-  ]
-    .filter((value): value is string => Boolean(value))
-    .join("\n\n");
-}
-
 /**
  * Enqueues one immutable outbox item per live external task binding. A lone
  * closed single-select question receives compact executable buttons. Slack and
@@ -228,17 +247,9 @@ export async function enqueueIssueInteractionChatPublications(
   interaction: IssueThreadInteraction,
 ) {
   if (interaction.status !== "pending") return [];
-  // The first native-chat wave intentionally externalizes only questions and
-  // confirmations. Other governance interactions have richer partial and
-  // terminal semantics that are authoritative in Paperclip; projecting a
-  // generic link card without complete settlement/recovery would leave stale
-  // provider prompts after a board decision.
-  if (
-    interaction.kind !== "ask_user_questions" &&
-    interaction.kind !== "request_confirmation"
-  ) {
-    return [];
-  }
+  if (interaction.kind === "request_confirmation"
+    && interaction.payload.target?.type === "custom"
+    && interaction.payload.target.key === "native_completion_review") return [];
   // An endpoint is one immutable provider bot identity. Never externalize a
   // user/system-authored interaction, or let one agent speak through another
   // agent's endpoint. If the interaction names a source run, verify that run's
@@ -283,30 +294,72 @@ export async function enqueueIssueInteractionChatPublications(
   if (bindings.length === 0) return [];
 
   const taskUrl = publicChatInteractionTaskUrl(interaction.issueId);
-  const question =
-    interaction.kind === "ask_user_questions"
-      ? nativeChatQuestion(interaction)
-      : null;
   const inserted: Array<typeof chatPublications.$inferSelect> = [];
   for (const { conversation, endpoint } of bindings) {
     if (endpoint.assignedAgentId !== interaction.createdByAgentId) continue;
-    const formDraft =
+    // Routine offers are accepted in Paperclip only; chat actions cannot create routines.
+    if (interaction.kind === "suggest_routine") continue;
+    // Bar proposals are accepted in Paperclip only, by someone who may edit the responsibility.
+    if (interaction.kind === "propose_responsibility_bar") continue;
+    // Automation proposals are accepted in Paperclip only, by someone who may set up routines.
+    if (interaction.kind === "propose_automation") continue;
+    // Dashboard changes are applied in Paperclip only, by someone who may edit that person's responsibilities.
+    if (interaction.kind === "propose_dashboard_changes") continue;
+    if (endpoint.provider !== "slack" && endpoint.provider !== "telegram" && endpoint.provider !== "imessage-photon" && interaction.kind !== "ask_user_questions" && interaction.kind !== "request_confirmation") continue;
+    const isRichActionProvider = endpoint.provider === "slack" || endpoint.provider === "telegram";
+    let connectionDecline = isRichActionProvider && endpoint.capabilities.actions && interaction.kind === "connection_intent" ? interaction : null;
+    let suggestions = isRichActionProvider && endpoint.capabilities.actions ? nativeChatSuggestions(interaction) : null;
+    const suggestedOptions = suggestions?.payload.tasks.filter(task => !task.hiddenInPreview).map(task => ({ actionId: createChatQuestionOptionActionToken(), option: { id: task.clientKey, label: task.title, description: task.description } })) ?? [];
+    let checklist = isRichActionProvider && endpoint.capabilities.actions ? nativeChatCheckbox(interaction) : null;
+    const checklistOptions = checklist?.payload.options.map(option => ({ actionId: createChatQuestionOptionActionToken(), option })) ?? [];
+    const customQuestion =
       interaction.kind === "ask_user_questions" &&
+      ((endpoint.provider === "slack" && endpoint.capabilities.modals === true) ||
+        (endpoint.provider === "telegram" && endpoint.capabilities.actions === true))
+        ? nativeChatCustomQuestion(interaction)
+        : null;
+    const multipleQuestion = isRichActionProvider && interaction.kind === "ask_user_questions" ? nativeChatMultiQuestion(interaction) : null;
+    const telegramPlan =
+      endpoint.provider === "telegram"
+        ? planTelegramInteractionPublication({
+            interaction,
+            supportsActions: endpoint.capabilities.actions === true,
+            customQuestion,
+            createActionToken: createChatQuestionOptionActionToken,
+          })
+        : null;
+    const question = interaction.kind === "ask_user_questions"
+      ? multipleQuestion ?? customQuestion ?? nativeChatQuestion(interaction, isRichActionProvider ? 100 : MAX_NATIVE_QUESTION_OPTIONS) : null;
+    const inlineSelection =
+      (endpoint.provider === "slack" && Boolean(question && (multipleQuestion !== null || question.options.length > 5))) ||
+      (telegramPlan !== null && Boolean(question && (multipleQuestion !== null || question.options.length > telegramPlan.inlineSelectionThreshold)));
+    const multipleActionId = multipleQuestion ? createChatQuestionOptionActionToken() : null;
+    const presentation = chatInteractionPresentation(interaction, { compactChoices: Boolean(inlineSelection || checklist || suggestedOptions.length > 1), nativeCustomAnswer: Boolean(customQuestion) });
+    const presentationBody = telegramPlan ? telegramPlan.formatBody(presentation.body) : presentation.body;
+    const requiresBoard = endpoint.provider === "slack" && slackInteractionRequiresBoard(presentationBody);
+    if (requiresBoard) {
+      connectionDecline = null;
+      suggestions = null;
+      checklist = null;
+    }
+    const formInteraction = chatInteractionForm(interaction, endpoint.provider);
+    const formDraft =
+      !requiresBoard && (!inlineSelection || customQuestion) && formInteraction &&
       (endpoint.provider === "slack" ||
         endpoint.provider === "discord" ||
         endpoint.provider === "microsoft-teams") &&
       endpoint.capabilities.actions === true &&
       endpoint.capabilities.modals === true
         ? createChatQuestionFormDraft(
-            interaction,
-            endpoint.provider === "discord"
-              ? { nativeProvider: "discord" }
+            formInteraction,
+            (endpoint.provider === "discord" || endpoint.provider === "slack")
+              ? { nativeProvider: endpoint.provider }
               : {},
           )
         : null;
     const supportsCallbacks =
-      endpoint.provider !== "imessage-photon" &&
-      formDraft === null &&
+      !requiresBoard && endpoint.provider !== "imessage-photon" &&
+      (formDraft === null || customQuestion !== null) &&
       question !== null &&
       endpoint.capabilities.actions === true;
     const questionActionTokens = supportsCallbacks
@@ -316,66 +369,91 @@ export async function enqueueIssueInteractionChatPublications(
         }))
       : [];
     const confirmation =
-      endpoint.provider === "telegram" && endpoint.capabilities.actions === true
-        ? nativeTelegramConfirmation(interaction)
+      !requiresBoard && (endpoint.provider === "telegram" || endpoint.provider === "slack") && endpoint.capabilities.actions === true
+        ? nativeChatConfirmation(interaction) ?? checklist
         : null;
-    const confirmationActionTokens = confirmation
-      ? (["accept", "reject"] as const).map((decision) => ({
+    const confirmationActionTokens = confirmation || suggestions || connectionDecline
+      ? (connectionDecline ? ["reject"] as const : ["accept", "reject"] as const).map((decision) => ({
           actionId: createChatConfirmationActionToken(),
           decision,
         }))
       : [];
-    if (
-      endpoint.provider === "telegram" &&
-      [...questionActionTokens, ...confirmationActionTokens].some(
-        ({ actionId }) =>
-          telegramCallbackDataByteLength(actionId) >
-          TELEGRAM_CALLBACK_DATA_LIMIT_BYTES,
-      )
-    ) {
-      throw new Error("Generated Telegram question action exceeds 64 bytes");
-    }
+    const selectionOptionCount = suggestions && suggestedOptions.length > 1
+      ? suggestedOptions.length
+      : checklist
+        ? checklistOptions.length
+        : inlineSelection && supportsCallbacks
+          ? questionActionTokens.length
+          : 0;
+    const telegramPaginationTokens =
+      telegramPlan?.planPaginationTokens(selectionOptionCount) ?? null;
+    telegramPlan?.assertActionDataLimits([
+      ...questionActionTokens.map((item) => item.actionId),
+      ...confirmationActionTokens.map((item) => item.actionId),
+      ...suggestedOptions.map((item) => item.actionId),
+      ...checklistOptions.map((item) => item.actionId),
+      ...(multipleActionId ? [multipleActionId] : []),
+      ...(telegramPlan.customAnswerActionId
+        ? [telegramPlan.customAnswerActionId]
+        : []),
+      ...(telegramPaginationTokens
+        ? [
+            telegramPaginationTokens.prevActionId,
+            telegramPaginationTokens.nextActionId,
+          ]
+        : []),
+    ]);
     const actions: SafeExternalChatCardAction[] = formDraft
       ? [
+          ...(customQuestion && !inlineSelection ? questionActionTokens.map(({ actionId, option }) => ({ type: "callback" as const, actionId, label: option.label })) : []),
           {
             type: "callback" as const,
             actionId: formDraft.openActionId,
-            label: "Respond",
-            style: "primary" as const,
+            label: customQuestion ? "Other…" : interaction.kind === "request_item_verdicts" ? "Review decisions" : "Respond",
+            style: customQuestion ? "default" as const : "primary" as const,
           },
         ]
       : supportsCallbacks
-        ? questionActionTokens.map(({ actionId, option }) => ({
-            type: "callback" as const,
-            actionId,
-            label: option.label,
-          }))
-        : confirmation
-          ? confirmationActionTokens.map(({ actionId, decision }) => ({
+        ? [
+            ...(inlineSelection ? [] : questionActionTokens).map(({ actionId, option }) => ({
+              type: "callback" as const,
+              actionId,
+              label: option.label,
+            })),
+            ...(telegramPlan?.extraCallbackActions({ inlineSelection, taskUrl }) ?? []),
+          ]
+        : confirmation || suggestions || connectionDecline
+          ? confirmationActionTokens.filter(item => !(checklist || suggestedOptions.length > 1) || item.decision !== "accept").map(({ actionId, decision }) => ({
               type: "callback" as const,
               actionId,
               label:
                 decision === "accept"
-                  ? (confirmation.payload.acceptLabel ?? "Accept")
-                  : (confirmation.payload.rejectLabel ?? "Reject"),
+                  ? (suggestions ? "Create task" : confirmation!.payload.acceptLabel ?? "Accept")
+                  : (connectionDecline ? "Not now" : suggestions ? "Dismiss" : confirmation!.payload.rejectLabel ?? "Reject"),
               style:
                 decision === "accept"
                   ? ("primary" as const)
-                  : ("danger" as const),
+                  : (connectionDecline || suggestions ? "default" as const : "danger" as const),
             }))
           : taskUrl
             ? [
                 {
                   type: "link" as const,
-                  label: "Open in Paperclip",
+                  label:
+                    interaction.kind === "request_decision_view"
+                      ? "Open interactive review in Paperclip"
+                      : interaction.kind === "request_item_verdicts"
+                        ? "Review decisions in Paperclip"
+                        : interaction.kind === "request_confirmation"
+                          ? "Review in Paperclip"
+                          : "Open in Paperclip",
                   url: taskUrl,
                 },
               ]
             : [];
-    const text =
-      interaction.kind === "ask_user_questions"
-        ? textForQuestionInteraction(interaction, taskUrl)
-        : genericInteractionText(taskUrl);
+    if (connectionDecline && taskUrl) actions.unshift({ type: "link", label: "Review connection", url: taskUrl });
+    if (suggestions && taskUrl) actions.push({ type: "link", label: "Revise in Paperclip", url: taskUrl });
+    const text = [presentation.title, presentationBody, taskUrl ? `Open the task in Paperclip to respond: ${taskUrl}` : "Open the task in Paperclip to respond."].join("\n\n");
     const payload = projectSafeChatPublication({
       classification: "external",
       source: "issue_interaction",
@@ -390,22 +468,32 @@ export async function enqueueIssueInteractionChatPublications(
               : interaction.kind === "request_confirmation"
                 ? "confirmation"
                 : "status",
-          title:
-            interaction.kind === "ask_user_questions"
-              ? (question?.prompt ??
-                interaction.payload.title ??
-                interaction.title ??
-                "Input needed")
-              : interaction.kind === "request_confirmation"
-                ? interaction.payload.prompt
-                : "Response needed in Paperclip",
-          body:
-            interaction.kind === "ask_user_questions"
-              ? (question?.helpText ?? undefined)
-              : interaction.kind === "request_confirmation"
-                ? (interaction.payload.detailsMarkdown ?? undefined)
-                : "Open the task in Paperclip to review and respond.",
+          title: interaction.kind === "ask_user_questions" && (question ?? telegramPlan?.textQuestion) ? (question ?? telegramPlan?.textQuestion)!.prompt : presentation.title,
+          body: presentationBody,
           actions,
+          ...(suggestions && suggestedOptions.length > 1 ? { selection: {
+            actionId: confirmationActionTokens.find(item => item.decision === "accept")!.actionId,
+            label: "Select tasks to create", multiple: true, submitLabel: "Create selected",
+            ...(telegramPaginationTokens ?? {}),
+            options: suggestedOptions.map(({ actionId, option }) => ({ actionId, label: option.label, ...(option.description ? { description: option.description } : {}) })),
+          } } : {}),
+          ...(checklist ? { selection: {
+            actionId: confirmationActionTokens.find(item => item.decision === "accept")!.actionId,
+            label: "Select checks", multiple: true, submitLabel: checklist.payload.acceptLabel ?? "Save checks",
+            ...(telegramPaginationTokens ?? {}),
+            options: checklistOptions.map(({ actionId, option }) => ({ actionId, label: option.label,
+              ...(option.description ? { description: option.description } : {}),
+              selected: checklist.payload.defaultSelectedOptionIds?.includes(option.id) ?? false })),
+          } } : {}),
+          ...(inlineSelection && supportsCallbacks ? { selection: {
+            actionId: multipleActionId ?? `pcs:${interaction.id}`,
+            label: multipleQuestion ? "Choose one or more" : "Choose an answer",
+            ...(multipleQuestion ? { multiple: true, submitLabel: "Submit answer" } : {}),
+            ...(telegramPaginationTokens ?? {}),
+            options: questionActionTokens.map(({ actionId, option }) => ({ actionId,
+              label: option.label + (interaction.kind === "ask_user_questions" && interaction.payload.questionSet?.questions.find(item => item.id === question.id)?.options?.find(item => item.id === option.id)?.recommended ? " (recommended)" : ""),
+              ...(option.description ? { description: option.description } : {}) })),
+          } } : {}),
         },
       },
     });
@@ -440,6 +528,15 @@ export async function enqueueIssueInteractionChatPublications(
             publicationId: publication.id,
           }),
         );
+      }
+      if (publication && supportsCallbacks && multipleQuestion && multipleActionId) {
+        await tx.insert(chatActions).values({
+          companyId: interaction.companyId, endpointId: endpoint.id, conversationId: conversation.id,
+          kind: "question_answer", providerActionId: multipleActionId, status: "issued",
+          payload: { version: 1, publicationId: publication.id, interactionId: interaction.id, questionId: multipleQuestion.id,
+            selectionOptions: questionActionTokens.map(({ actionId, option }) => ({ value: actionId, optionId: option.id })),
+            expiresAt: new Date(publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS).toISOString() },
+        });
       } else if (publication && question && questionActionTokens.length > 0) {
         const expiresAt = new Date(
           publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS,
@@ -464,7 +561,7 @@ export async function enqueueIssueInteractionChatPublications(
         );
       } else if (
         publication &&
-        confirmation &&
+        (confirmation || suggestions || connectionDecline) &&
         confirmationActionTokens.length > 0
       ) {
         const expiresAt = new Date(
@@ -482,11 +579,38 @@ export async function enqueueIssueInteractionChatPublications(
               publicationId: publication.id,
               interactionId: interaction.id,
               decision,
+              ...(suggestions ? { selectionOptions: suggestedOptions.map(({ actionId, option }) => ({ value: actionId, optionId: option.id })) } : {}),
+              ...(checklist ? { selectionOptions: checklistOptions.map(({ actionId, option }) => ({ value: actionId, optionId: option.id })) } : {}),
               expiresAt,
             },
             status: "issued",
           })),
         );
+      }
+      if (publication && telegramPlan) {
+        const expiresAt = new Date(
+          publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS,
+        ).toISOString();
+        const multiToggleTokens = multipleQuestion
+          ? questionActionTokens.map((item) => item.actionId)
+          : checklist
+            ? checklistOptions.map((item) => item.actionId)
+            : suggestions && suggestedOptions.length > 1
+              ? suggestedOptions.map((item) => item.actionId)
+              : [];
+        const telegramRows = telegramPlan.buildActionRows({
+          companyId: interaction.companyId,
+          endpointId: endpoint.id,
+          conversationId: conversation.id,
+          publicationId: publication.id,
+          interactionId: interaction.id,
+          expiresAt,
+          paginationTokens: telegramPaginationTokens,
+          multiToggleTokens,
+        });
+        if (telegramRows.length) {
+          await tx.insert(chatActions).values(telegramRows);
+        }
       }
       return rows;
     });
@@ -548,7 +672,9 @@ export async function enqueueTerminalIssueInteractionChatPublications(
           "question_form_open",
           "question_form_submit",
           "confirmation_response",
-          "photon_interaction",
+          "telegram_card_control",
+          "telegram_reply_question",
+          "telegram_reply_prompt",
         ]),
         eq(chatActions.status, "issued"),
         eq(
@@ -618,6 +744,7 @@ export async function enqueueTerminalIssueInteractionChatPublications(
   const resolutionOutcome = (interaction.result as { outcome?: unknown } | null)
     ?.outcome;
   const continuationWakeRequired =
+    (interaction.kind === "ask_user_questions" || interaction.kind === "request_confirmation" || interaction.kind === "request_item_verdicts") &&
     interaction.status !== "expired" &&
     resolutionOutcome !== "skipped" &&
     !(
@@ -662,51 +789,54 @@ export async function enqueueTerminalIssueInteractionChatPublications(
         interaction.resolvedByAgentId === issue.assigneeAgentId
       )
     ) {
-      await db
-        .insert(chatActions)
-        .values({
-          companyId: interaction.companyId,
-          endpointId: wakeBinding.endpointId,
-          conversationId: wakeBinding.conversationId,
-          kind: "interaction_wakeup",
-          providerActionId: `interaction_wakeup:${interaction.id}`,
-          payload: {
-            version: 1,
-            interactionId: interaction.id,
-            interactionKind: interaction.kind,
-            interactionStatus: interaction.status,
-            issueId: interaction.issueId,
-            agentId: issue.assigneeAgentId,
-            sourceCommentId: interaction.sourceCommentId ?? null,
-            sourceRunId: interaction.sourceRunId ?? null,
-            requestedByActorType,
-            requestedByActorId,
-            ...(planTarget
-              ? {
-                  planReviewInteraction: {
-                    id: interaction.id,
-                    kind: interaction.kind,
-                    status: interaction.status,
-                    target: planTarget,
-                    acceptedTargetRevision:
-                      interaction.status === "accepted" ? planTarget : null,
-                    result: interaction.result,
-                  },
-                }
-              : {}),
-            ...(interaction.status === "accepted" && planTarget
-              ? {
-                  forceFreshSession: true,
-                  workspaceRefreshReason: "accepted_plan_confirmation",
-                }
-              : {}),
-            ...(interaction.resolvedByUserId
-              ? { requestedByUserId: interaction.resolvedByUserId }
-              : {}),
-          },
-          status: "issued",
-        })
-        .onConflictDoNothing();
+      await db.transaction(async tx => {
+        await notifyChatContinuationWork(tx, { companyId: interaction.companyId, issueId: interaction.issueId });
+        await tx
+          .insert(chatActions)
+          .values({
+            companyId: interaction.companyId,
+            endpointId: wakeBinding.endpointId,
+            conversationId: wakeBinding.conversationId,
+            kind: "interaction_wakeup",
+            providerActionId: `interaction_wakeup:${interaction.id}`,
+            payload: {
+              version: 1,
+              interactionId: interaction.id,
+              interactionKind: interaction.kind,
+              interactionStatus: interaction.status,
+              issueId: interaction.issueId,
+              agentId: issue.assigneeAgentId,
+              sourceCommentId: interaction.sourceCommentId ?? null,
+              sourceRunId: interaction.sourceRunId ?? null,
+              requestedByActorType,
+              requestedByActorId,
+              ...(planTarget
+                ? {
+                    planReviewInteraction: {
+                      id: interaction.id,
+                      kind: interaction.kind,
+                      status: interaction.status,
+                      target: planTarget,
+                      acceptedTargetRevision:
+                        interaction.status === "accepted" ? planTarget : null,
+                      result: interaction.result,
+                    },
+                  }
+                : {}),
+              ...(interaction.status === "accepted" && planTarget
+                ? {
+                    forceFreshSession: true,
+                    workspaceRefreshReason: "accepted_plan_confirmation",
+                  }
+                : {}),
+              ...(interaction.resolvedByUserId
+                ? { requestedByUserId: interaction.resolvedByUserId }
+                : {}),
+            },
+            status: "issued",
+          })
+          .onConflictDoNothing();
+      });
     }
   }
 
@@ -776,6 +906,9 @@ export async function cancelPendingIssueInteractionChatPublications(
           "question_form_submit",
           "confirmation_response",
           "photon_interaction",
+          "telegram_card_control",
+          "telegram_reply_question",
+          "telegram_reply_prompt",
         ]),
         eq(chatActions.status, "issued"),
         inArray(sql<string>`${chatActions.payload}->>'interactionId'`, [

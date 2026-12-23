@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ToolMcpGatewayContextScopeType, ToolProfileWithDetails } from "@paperclipai/shared";
 import { toolsApi } from "@/api/tools";
+import { toolProfilesQuery } from "@/lib/tools-queries";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -13,8 +14,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useToast } from "@/context/ToastContext";
-import { queryKeys } from "@/lib/queryKeys";
 import { allowedToolsLabel } from "./gateway-helpers";
+import { describeError } from "@/api/errors";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export const gatewaysQueryKey = (companyId: string) => ["tools", "gateways", companyId] as const;
 
@@ -41,8 +44,7 @@ export function NewGatewayDialog({
   const [profileId, setProfileId] = useState("");
 
   const profilesQuery = useQuery({
-    queryKey: queryKeys.tools.profiles(companyId),
-    queryFn: () => toolsApi.listProfiles(companyId),
+    ...toolProfilesQuery(companyId),
     enabled: open,
   });
   const activeProfiles = (profilesQuery.data?.profiles ?? []).filter(
@@ -73,7 +75,7 @@ export function NewGatewayDialog({
     onError: (error) => {
       pushToast({
         title: "Gateway was not created",
-        body: error instanceof Error ? error.message : String(error),
+        body: describeError(error).body,
         tone: "error",
       });
     },
@@ -90,7 +92,7 @@ export function NewGatewayDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className={cn("sm:max-w-lg", ANALYTICS_MASK_CLASS)}>
         <DialogHeader>
           <DialogTitle>New gateway</DialogTitle>
           <DialogDescription>

@@ -62,6 +62,10 @@ const APP_COPY: Record<string, AppCopy> = {
     tagline: "Send and read messages in your team's channels.",
     short: "Send and read messages in your channels.",
   },
+  slackbot: {
+    tagline: "Let people start and continue Paperclip work with an agent from Slack.",
+    short: "Chat with an agent in Slack.",
+  },
   notion: {
     tagline: "Read and update pages in your workspace.",
     short: "Read and update pages in your workspace.",
@@ -73,6 +77,14 @@ const APP_COPY: Record<string, AppCopy> = {
   posthog: {
     tagline: "Explore product usage, errors, flags, and experiments.",
     short: "Sign in with PostHog. Project pinning and access controls are optional.",
+  },
+  ditto: {
+    tagline: "Reuse approved product copy and follow your style guide.",
+    short: "Sign in with Ditto. API keys are optional.",
+  },
+  circleback: {
+    tagline: "Search meeting notes, transcripts, and action items.",
+    short: "Sign in with Circleback. Meetings appear as cards in chat.",
   },
   gauge: {
     tagline: "Track your brand in AI answers and run content workflows.",
@@ -175,6 +187,7 @@ export function credentialFieldLabel(
   rawLabel: string,
   fieldCount: number,
 ): string {
+  if (/^Paste your\b/.test(rawLabel)) return sanitizeProsumerCopy(rawLabel);
   if (fieldCount <= 1) return `Your ${appName} key`;
   const cleaned = sanitizeProsumerCopy(rawLabel);
   return cleaned || `Your ${appName} key`;

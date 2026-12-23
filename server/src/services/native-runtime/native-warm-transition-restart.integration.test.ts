@@ -116,13 +116,15 @@ vi.mock("../../realtime/runner-prp-ws.js", () => ({
   registerRunnerPrpAuthority: seam.register,
 }));
 vi.mock("./paperclip-runner-tool-authority.js", () => ({
+  nativeToolTelemetryOperation: () => "other",
   PaperclipRunnerToolAuthority: class {
     definitions() {
       return Promise.resolve([]);
     }
   },
 }));
-vi.mock("./current-wake-comments.js", () => ({
+vi.mock("./current-wake-comments.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./current-wake-comments.js")>(),
   resolveCurrentWakeCommentsBinding: async () => null,
   assertCurrentWakeCommentsRead: async () => undefined,
 }));

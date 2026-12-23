@@ -1,15 +1,16 @@
 import type { DbOrTransaction } from "../runtime-types.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { alias, union } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, chatActions, chatDeliveries, chatMessageLinks, chatPublications, issueComments } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, issueComments, issues } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { NativeChatReviewPresentationContentionError } from "../../native-runtime/native-chat-review-presentation.js";
 import { isExternalChatWaitAuthorizationContention } from "../../native-runtime/chat-attachment-reuse.js";
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import { inboundWakePublicationKey, inboundWakePublicationText, parseInboundWakePublicationKey, resolveInboundWakeReceipt } from "../../chat-inbound-wakeup-publications.js";
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
+import { SILENT_CHAT_WAKE_SETTLEMENT_KEY } from "../../durable-chat-wakeup.js";
 import type { createChatFailedRunRetry } from "../failed-run-retry.js";
 type NoticeOptions = {
   authorizeInboundWakeup: ReturnType<typeof createInboundWakeAuthority>["authorizeInboundWakeup"];
@@ -18,9 +19,13 @@ type NoticeOptions = {
   isExternalActionAuthorizationChange: (error: unknown) => boolean;
   isShuttingDown: () => boolean;
 };
+export type InboundWakeNoticeScope = { companyId: string; issueId?: string };
+export type InboundWakeNoticeCursor = { createdAt: string; id: string };
+type NoticeCandidate = { action: typeof chatActions.$inferSelect; cursorCreatedAt: string };
+
 export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
   const { authorizeInboundWakeup, enqueueFailedChatRetryPublications, authorizeRetainedChatSourcePublication, isExternalActionAuthorizationChange } = options;
-  let inboundWakeNoticeCursor: { createdAt: Date; id: string } | null = null;
+  let inboundWakeNoticeCursor: InboundWakeNoticeCursor | null = null;
   async function currentInboundWakeNotice(
     tx: DbOrTransaction,
     action: typeof chatActions.$inferSelect,
@@ -130,40 +135,193 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     return Boolean(link);
   }
 
-  async function enqueueInboundWakeupPublications(limit = 50): Promise<number> {
-    if (options.isShuttingDown()) return 0;
-    const retryInserted = await enqueueFailedChatRetryPublications(limit);
+  function noticeCandidateSeedCte(cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope) {
+    const deferredOwner = alias(agentWakeupRequests, "chat_notice_deferred_owner");
+    const coalescedReceipt = alias(agentWakeupRequests, "chat_notice_coalesced_receipt");
+    const cursorFilter = cursor
+      ? sql`(${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
+      : undefined;
+    // Narrow global/company notice sweeps from the two tiny live candidate sets
+    // (active deferred_issue_execution owners, and published :queued: notices
+    // that still have a visible outbound link) before joining historical
+    // chat_actions / agent_wakeup_requests rows and lateral subqueries.
+    const uncoalescedDeferred = db
+      .select({ id: chatActions.id })
+      .from(deferredOwner)
+      .innerJoin(chatActions, eq(chatActions.id, deferredOwner.id))
+      .where(
+        and(
+          sql`${deferredOwner.status} = 'deferred_issue_execution'`,
+          isNull(deferredOwner.runId),
+          scope ? eq(deferredOwner.companyId, scope.companyId) : undefined,
+          eq(chatActions.companyId, deferredOwner.companyId),
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
+          sql`${chatActions.status} in ('processed', 'failed')`,
+          cursorFilter,
+        ),
+      );
+    const coalescedDeferred = db
+      .select({ id: chatActions.id })
+      .from(deferredOwner)
+      .innerJoin(
+        chatActions,
+        and(
+          eq(chatActions.companyId, deferredOwner.companyId),
+          sql`${chatActions.payload}->>'issueId' = ${deferredOwner.payload}->>'issueId'`,
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
+          sql`${chatActions.status} in ('processed', 'failed')`,
+        ),
+      )
+      .innerJoin(
+        coalescedReceipt,
+        and(
+          eq(coalescedReceipt.id, chatActions.id),
+          sql`${coalescedReceipt.payload}->>'coalescedIntoWakeupRequestId' = ${deferredOwner.id}::text`,
+        ),
+      )
+      .where(
+        and(
+          sql`${deferredOwner.status} = 'deferred_issue_execution'`,
+          isNull(deferredOwner.runId),
+          sql`${deferredOwner.payload}->>'issueId' is not null`,
+          scope ? eq(deferredOwner.companyId, scope.companyId) : undefined,
+          cursorFilter,
+        ),
+      );
+    const visibleQueuedReceipt = alias(agentWakeupRequests, "chat_notice_visible_receipt");
+    const visibleQueuedOwner = alias(agentWakeupRequests, "chat_notice_visible_owner");
+    const visibleCoalescedOwnerId = sql`${visibleQueuedReceipt.payload}->>'coalescedIntoWakeupRequestId'`;
+    const visiblePayloadUuid = (value: SQL) =>
+      sql<string>`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
+    const visibleQueuedNotices = db
+      .select({ id: chatActions.id })
+      .from(chatPublications)
+      .innerJoin(
+        chatMessageLinks,
+        and(
+          eq(chatMessageLinks.publicationId, chatPublications.id),
+          eq(chatMessageLinks.companyId, chatPublications.companyId),
+          eq(chatMessageLinks.endpointId, chatPublications.endpointId),
+          eq(chatMessageLinks.conversationId, chatPublications.conversationId),
+          eq(chatMessageLinks.providerMessageId, chatPublications.providerMessageId),
+          sql`${chatMessageLinks.direction} = 'outbound'`,
+          isNull(chatMessageLinks.commentId),
+        ),
+      )
+      .innerJoin(
+        chatActions,
+        and(
+          eq(chatActions.companyId, chatPublications.companyId),
+          sql`${chatActions.payload}->>'issueId' = ${chatPublications.issueId}::text`,
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
+          sql`${chatActions.status} in ('processed', 'failed')`,
+          eq(chatActions.endpointId, chatPublications.endpointId),
+          eq(chatActions.conversationId, chatPublications.conversationId),
+          sql`${chatActions.payload}->>'commentId' = ${chatPublications.commentId}::text`,
+        ),
+      )
+      .innerJoin(visibleQueuedReceipt, eq(visibleQueuedReceipt.id, chatActions.id))
+      .innerJoin(
+        visibleQueuedOwner,
+        sql`${visibleQueuedOwner.id} = case when ${visibleCoalescedOwnerId} is null then ${visibleQueuedReceipt.id} else ${visiblePayloadUuid(visibleCoalescedOwnerId)} end`,
+      )
+      .where(
+        and(
+          sql`${chatPublications.state} = 'published'`,
+          sql`${chatPublications.commentId} is not null`,
+          sql`${chatPublications.idempotencyKey} like 'wake:%:queued:%'`,
+          scope ? eq(chatPublications.companyId, scope.companyId) : undefined,
+          cursorFilter,
+          // Match only unretired terminal states for the current comment state:
+          // soft-deleted comments require ':removed:' even if a ':not_started:' row
+          // was already queued; non-deleted declined wakes require ':not_started:'.
+          sql`((exists (select 1 from ${issueComments} removed_comment
+              where removed_comment.company_id = ${chatPublications.companyId}
+                and removed_comment.issue_id = ${chatPublications.issueId}
+                and removed_comment.id = ${chatPublications.commentId}
+                and removed_comment.deleted_at is not null)
+              and not exists (select 1 from ${chatPublications} retired
+                where retired.company_id = ${chatPublications.companyId}
+                  and retired.idempotency_key = replace(${chatPublications.idempotencyKey}, ':queued:', ':removed:')))
+            or (${visibleQueuedOwner.runId} is null
+              and (${visibleQueuedOwner.status} in ('cancelled', 'failed', 'skipped')
+                or ${visibleQueuedReceipt.status} in ('cancelled', 'failed', 'skipped'))
+              and not exists (select 1 from ${chatPublications} retired
+                where retired.company_id = ${chatPublications.companyId}
+                  and retired.idempotency_key = replace(${chatPublications.idempotencyKey}, ':queued:', ':not_started:'))))`,
+        ),
+      );
+    return db.$with("notice_candidate_ids").as(
+      union(uncoalescedDeferred, coalescedDeferred, visibleQueuedNotices).offset(0),
+    );
+  }
+
+  function noticeCandidateQuery(
+    cursor: InboundWakeNoticeCursor | null,
+    scope?: InboundWakeNoticeScope,
+    seedCte?: ReturnType<typeof noticeCandidateSeedCte>,
+    attachWith = false,
+  ) {
     const owner = alias(agentWakeupRequests, "chat_notice_owner");
-    const cursor = inboundWakeNoticeCursor;
     // Keep UUID columns indexable. Match only canonical lowercase UUID text,
     // preserving the old comparison while malformed payloads match nothing.
     const payloadUuid = (value: SQL) =>
-      sql`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
+      sql<string>`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
     const payloadIssueId = payloadUuid(sql`${chatActions.payload}->>'issueId'`);
+    const payloadAgentId = payloadUuid(sql`${chatActions.payload}->>'agentId'`);
     const payloadCommentId = payloadUuid(sql`${chatActions.payload}->>'commentId'`);
     const coalescedOwnerId = sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`;
-    const sourceRemoved = sql`exists (select 1 from issue_comments removed_comment
-      where removed_comment.company_id = ${chatActions.companyId}
-        and removed_comment.issue_id = ${payloadIssueId}
-        and removed_comment.id = ${payloadCommentId}
-        and removed_comment.deleted_at is not null)`;
-    const hasVisibleQueue = sql`exists (select 1 from chat_publications queued_notice
-      join chat_message_links visible_queue on visible_queue.publication_id = queued_notice.id
-        and visible_queue.company_id = queued_notice.company_id
-        and visible_queue.endpoint_id = queued_notice.endpoint_id
-        and visible_queue.conversation_id = queued_notice.conversation_id
-        and visible_queue.provider_message_id = queued_notice.provider_message_id
-        and visible_queue.direction = 'outbound' and visible_queue.comment_id is null
-      where queued_notice.company_id = ${chatActions.companyId}
-        and queued_notice.comment_id = ${payloadCommentId}
-        and queued_notice.state = 'published'
-        and queued_notice.idempotency_key = 'wake:' || ${owner.id}::text || ':queued:' ||
-          ${chatActions.endpointId}::text || ':' || ${chatActions.conversationId}::text)`;
+    const removedCommentState = db
+      .select({ ok: sql<boolean>`true`.as("notice_source_removed") })
+      .from(issueComments)
+      .where(
+        and(
+          sql`${issueComments.companyId} = "chat_actions"."company_id"`,
+          sql`${issueComments.issueId} = ${payloadIssueId}`,
+          sql`${issueComments.id} = ${payloadCommentId}`,
+          sql`${issueComments.deletedAt} is not null`,
+        ),
+      )
+      .limit(1)
+      .as("chat_notice_removed_comment");
+    const visibleQueueState = db
+      .select({ ok: sql<boolean>`true`.as("notice_has_visible_queue") })
+      .from(chatPublications)
+      .innerJoin(
+        chatMessageLinks,
+        and(
+          eq(chatMessageLinks.publicationId, chatPublications.id),
+          eq(chatMessageLinks.companyId, chatPublications.companyId),
+          eq(chatMessageLinks.endpointId, chatPublications.endpointId),
+          eq(chatMessageLinks.conversationId, chatPublications.conversationId),
+          eq(chatMessageLinks.providerMessageId, chatPublications.providerMessageId),
+          eq(chatMessageLinks.direction, "outbound"),
+          isNull(chatMessageLinks.commentId),
+        ),
+      )
+      .where(
+        and(
+          sql`${chatPublications.companyId} = "chat_actions"."company_id"`,
+          sql`${chatPublications.commentId} = ${payloadCommentId}`,
+          eq(chatPublications.state, "published"),
+          sql`${chatPublications.idempotencyKey} = 'wake:' || "chat_notice_owner"."id"::text || ':queued:' || "chat_actions"."endpoint_id"::text || ':' || "chat_actions"."conversation_id"::text`,
+        ),
+      )
+      .limit(1)
+      .as("chat_notice_visible_queue");
+    const noticeSourceRemoved = sql<boolean>`coalesce(${removedCommentState.ok}, false)`;
+    const noticeHasVisibleQueue = sql<boolean>`coalesce(${visibleQueueState.ok}, false)`;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
-    const candidates = await db
-      .select({ action: chatActions })
-      .from(chatActions)
+    const baseSelect = (seedCte && attachWith ? db.with(seedCte) : db).select({
+      action: chatActions,
+      cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`,
+      issueId: payloadIssueId.as("notice_issue_id"),
+    });
+    const seededFrom = seedCte
+      ? baseSelect.from(seedCte).innerJoin(chatActions, eq(chatActions.id, seedCte.id))
+      : baseSelect.from(chatActions);
+    return seededFrom
       .innerJoin(
         agentWakeupRequests,
         eq(agentWakeupRequests.id, chatActions.id),
@@ -172,11 +330,63 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
         owner,
         sql`${owner.id} = case when ${coalescedOwnerId} is null then ${agentWakeupRequests.id} else ${payloadUuid(coalescedOwnerId)} end`,
       )
+      .innerJoin(
+        issues,
+        and(
+          eq(issues.companyId, chatActions.companyId),
+          eq(issues.id, payloadIssueId),
+        ),
+      )
+      .innerJoin(
+        chatEndpoints,
+        and(
+          eq(chatEndpoints.companyId, chatActions.companyId),
+          eq(chatEndpoints.id, chatActions.endpointId),
+        ),
+      )
+      .innerJoin(
+        chatConversations,
+        and(
+          eq(chatConversations.companyId, chatActions.companyId),
+          eq(chatConversations.id, chatActions.conversationId),
+        ),
+      )
+      .innerJoin(
+        chatDeliveries,
+        and(
+          eq(chatDeliveries.companyId, chatActions.companyId),
+          eq(chatDeliveries.id, chatActions.deliveryId),
+        ),
+      )
+      .leftJoinLateral(removedCommentState, sql`true`)
+      .leftJoinLateral(visibleQueueState, sql`true`)
       .where(
         and(
           eq(chatActions.kind, "inbound_wakeup"),
+          sql`${chatActions.payload}->>'version' = '1'`,
+          sql`${chatActions.principalId} is not null`,
+          sql`${payloadIssueId} is not null`,
+          sql`${payloadAgentId} is not null`,
+          scope ? eq(chatActions.companyId, scope.companyId) : undefined,
+          scope?.issueId
+            ? and(
+                eq(payloadIssueId, scope.issueId),
+                sql`${chatActions.payload}->>'issueId' = ${scope.issueId}`,
+              )
+            : undefined,
           inArray(chatActions.status, ["processed", "failed"]),
+          eq(issues.assigneeAgentId, payloadAgentId),
+          sql`(${noticeHasVisibleQueue} or ${issues.status} not in ('backlog', 'done', 'cancelled'))`,
+          eq(chatEndpoints.assignedAgentId, payloadAgentId),
+          inArray(chatEndpoints.status, ["verifying", "active"]),
+          eq(chatConversations.endpointId, chatActions.endpointId),
+          eq(chatConversations.issueId, issues.id),
+          sql`${chatConversations.sessionGeneration}::text = ${chatActions.payload}->>'sessionGeneration'`,
+          inArray(chatConversations.state, ["active", "waiting"]),
+          eq(chatDeliveries.state, "processed"),
           eq(owner.companyId, chatActions.companyId),
+          sql`${owner.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
+          sql`${agentWakeupRequests.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
           or(
             and(
               isNull(owner.runId),
@@ -187,32 +397,46 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
                 "skipped",
               ]),
             ),
-            and(sourceRemoved, hasVisibleQueue),
+            and(noticeSourceRemoved, noticeHasVisibleQueue),
           ),
           sql`(( ${owner.status} = 'deferred_issue_execution'
-          and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped') and not (${sourceRemoved}))
-          or ${hasVisibleQueue})`,
+          and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped') and not (${noticeSourceRemoved}))
+          or ${noticeHasVisibleQueue})`,
           cursor
-            ? sql`(${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt.toISOString()}::timestamptz, ${cursor.id}::uuid)`
+            ? sql`(${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
             : undefined,
           sql`not exists (select 1 from chat_publications notice
           where notice.company_id = ${chatActions.companyId}
             and notice.idempotency_key = 'wake:' || ${owner.id}::text || ':' ||
-              (case when ${sourceRemoved} then 'removed' when ${owner.status} = 'deferred_issue_execution'
+              (case when ${noticeSourceRemoved} then 'removed' when ${owner.status} = 'deferred_issue_execution'
                 and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped')
                 then 'queued' else 'not_started' end) || ':' ||
               ${chatActions.endpointId}::text || ':' || ${chatActions.conversationId}::text)`,
         ),
-      )
+      );
+  }
+
+  async function noticeCandidates(limit: number, cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope): Promise<NoticeCandidate[]> {
+    const bounded = Math.max(1, Math.min(limit, 200));
+    const seedCte = scope?.issueId ? undefined : noticeCandidateSeedCte(cursor, scope);
+    return noticeCandidateQuery(cursor, scope, seedCte, Boolean(seedCte))
       .orderBy(asc(chatActions.createdAt), asc(chatActions.id))
-      .limit(Math.max(1, Math.min(limit, 200)));
-    const last = candidates.at(-1)?.action;
-    inboundWakeNoticeCursor =
-      candidates.length >= Math.max(1, Math.min(limit, 200)) && last
-        ? { createdAt: last.createdAt, id: last.id }
-        : null;
-    let inserted = retryInserted;
+      .limit(bounded);
+  }
+
+  function continuation(candidates: NoticeCandidate[], limit: number): InboundWakeNoticeCursor | null {
+    const last = candidates.at(-1);
+    return candidates.length === limit && last
+      ? { createdAt: last.cursorCreatedAt, id: last.action.id }
+      : null;
+  }
+
+  async function projectNotices(candidates: NoticeCandidate[], signal?: AbortSignal) {
+    let inserted = 0;
+    let contended = false;
     for (const { action } of candidates) {
+      signal?.throwIfAborted();
+      if (options.isShuttingDown()) throw new Error("Inbound wake notice reconciliation stopped");
       try {
         inserted += await db.transaction(async (tx) => {
           const [receipt] = await tx
@@ -292,15 +516,46 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           return rows.length;
         });
       } catch (error) {
-        if (
-          !isExternalActionAuthorizationChange(error) &&
-          !isExternalChatWaitAuthorizationContention(error) &&
-          !(error instanceof NativeChatReviewPresentationContentionError)
-        )
-          throw error;
+        if (isExternalChatWaitAuthorizationContention(error)
+          || error instanceof NativeChatReviewPresentationContentionError) contended = true;
+        else if (!isExternalActionAuthorizationChange(error)) throw error;
       }
     }
-    return inserted;
+    return { inserted, contended };
+  }
+
+  /** The explicit/manual API keeps its bounded cursor and combined retry-notice
+   * behavior. Background owners reconcile the two duties independently. */
+  async function enqueueInboundWakeupPublications(limit = 50): Promise<number> {
+    if (options.isShuttingDown()) return 0;
+    const retryInserted = await enqueueFailedChatRetryPublications(limit);
+    const pageSize = Math.max(1, Math.min(limit, 200));
+    const candidates = await noticeCandidates(pageSize, inboundWakeNoticeCursor);
+    inboundWakeNoticeCursor = continuation(candidates, pageSize);
+    return retryInserted + (await projectNotices(candidates)).inserted;
+  }
+
+  async function loadInboundWakeNoticeScopes(scope?: InboundWakeNoticeScope, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (scope?.issueId) return [{ companyId: scope.companyId, issueId: scope.issueId }];
+    const seedCte = noticeCandidateSeedCte(null, scope);
+    const candidates = noticeCandidateQuery(null, scope, seedCte).as("inbound_notice_candidates");
+    return db.with(seedCte)
+      .selectDistinct({ companyId: candidates.action.companyId, issueId: candidates.issueId })
+      .from(candidates);
+  }
+
+  async function reconcileInboundWakeNotices(input: {
+    scope: InboundWakeNoticeScope; limit?: number; cursor?: InboundWakeNoticeCursor | null; signal?: AbortSignal;
+  }) {
+    // Bound authorization work, not successful publications: denied history is
+    // still a candidate check. The worker retains this precise cursor between
+    // passes and resets it when a committed change invalidates the scope.
+    input.signal?.throwIfAborted();
+    const limit = Math.max(1, Math.min(input.limit ?? 100, 200));
+    const candidates = await noticeCandidates(limit, input.cursor ?? null, input.scope);
+    const result = await projectNotices(candidates, input.signal);
+    return { ...result, nextCursor: continuation(candidates, limit) };
   }
 
   async function authorizeInboundWakePublication(
@@ -380,5 +635,5 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       throw error;
     }
   }
-  return { enqueueInboundWakeupPublications, authorizeInboundWakePublication };
+  return { enqueueInboundWakeupPublications, loadInboundWakeNoticeScopes, reconcileInboundWakeNotices, authorizeInboundWakePublication };
 }

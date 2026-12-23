@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray, not } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
-import { isHeartbeatRunVisibleInMine, type SidebarBadges } from "@paperclipai/shared";
+import type { SidebarBadges } from "@paperclipai/shared";
+import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
 
 const ACTIONABLE_APPROVAL_STATUSES = ["pending", "revision_requested"];
-const FAILED_HEARTBEAT_STATUSES = ["failed", "timed_out"];
 
 function normalizeTimestamp(value: Date | string | null | undefined): number {
   if (!value) return 0;
@@ -12,17 +13,99 @@ function normalizeTimestamp(value: Date | string | null | undefined): number {
   return Number.isFinite(timestamp) ? timestamp : 0;
 }
 
-function isDismissed(
+export function isSidebarBadgeItemDismissed(
   dismissedAtByKey: ReadonlyMap<string, number>,
   itemKey: string,
   activityAt: Date | string | null | undefined,
-) {
+): boolean {
   const dismissedAt = dismissedAtByKey.get(itemKey);
   if (dismissedAt == null) return false;
   return dismissedAt >= normalizeTimestamp(activityAt);
 }
 
+export function countUndismissedSidebarJoinRequests(
+  rows: ReadonlyArray<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>,
+  dismissedAtByKey: ReadonlyMap<string, number>,
+): number {
+  return rows.filter(
+    (row) => !isSidebarBadgeItemDismissed(dismissedAtByKey, `join:${row.id}`, row.updatedAt ?? row.createdAt),
+  ).length;
+}
+
+async function loadFailureCandidates(
+  db: Db,
+  companyId: string,
+  currentUserId: string | null | undefined,
+) {
+  if (currentUserId !== undefined && !currentUserId) return [];
+
+  // Literal LIMIT 200 lets PostgreSQL's generic_plan (when DATABASE_PREPARED_STATEMENTS=true)
+  // prove the 200-row cap and choose an early-stopping backward index scan on
+  // heartbeat_runs (company_id, created_at DESC) instead of estimating 10% of the table.
+  const recentRuns = db
+    .select({
+      id: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      scopeKind: heartbeatRuns.scopeKind,
+      issueId: heartbeatRuns.issueId,
+      status: heartbeatRuns.status,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      createdAt: heartbeatRuns.createdAt,
+    })
+    .from(heartbeatRuns)
+    .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, companyId),
+        eq(agents.companyId, companyId),
+        not(eq(agents.status, "terminated")),
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt))
+    .limit(sql.raw("200") as unknown as number)
+    .as("recent_runs");
+
+  const latestRuns = db
+    .selectDistinctOn([recentRuns.agentId], {
+      id: recentRuns.id,
+      scopeKind: recentRuns.scopeKind,
+      issueId: recentRuns.issueId,
+      status: recentRuns.status,
+      responsibleUserId: recentRuns.responsibleUserId,
+      createdAt: recentRuns.createdAt,
+    })
+    .from(recentRuns)
+    .orderBy(recentRuns.agentId, desc(recentRuns.createdAt), desc(recentRuns.id))
+    .as("latest_runs");
+
+  const mineCondition = currentUserId === undefined
+    ? undefined
+    : currentUserId === "local-board"
+      ? or(
+          eq(latestRuns.responsibleUserId, "local-board"),
+          isNull(latestRuns.responsibleUserId),
+          eq(latestRuns.responsibleUserId, ""),
+        )
+      : eq(latestRuns.responsibleUserId, currentUserId);
+
+  return db
+    .select({
+      id: latestRuns.id,
+      scopeKind: latestRuns.scopeKind,
+      issueId: latestRuns.issueId,
+      createdAt: latestRuns.createdAt,
+    })
+    .from(latestRuns)
+    .where(
+      and(
+        inArray(latestRuns.status, ["failed", "timed_out"]),
+        mineCondition,
+      ),
+    );
+}
+
 export function sidebarBadgeService(db: Db) {
+  const authorization = authorizationService(db);
   return {
     get: async (
       companyId: string,
@@ -31,53 +114,71 @@ export function sidebarBadgeService(db: Db) {
         dismissals?: ReadonlyMap<string, number>;
         joinRequests?: Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>;
         unreadTouchedIssues?: number;
+        approvalReadCondition?: SQL<boolean>;
+        actor?: AuthorizationActor;
+        verifiedCompanyScopeReadId?: string;
+        promises?: {
+          dismissals?: Promise<ReadonlyMap<string, number>>;
+          joinRequests?: Promise<Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>>;
+          unreadTouchedIssues?: Promise<number>;
+          approvalReadCondition?: Promise<SQL<boolean>>;
+        };
       },
     ): Promise<SidebarBadges> => {
-      const actionableApprovals = await db
-        .select({ id: approvals.id, updatedAt: approvals.updatedAt })
-        .from(approvals)
-        .where(
-          and(
-            eq(approvals.companyId, companyId),
-            inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
-          ),
-        )
-        .then((rows) =>
-          rows.filter((row) => !isDismissed(extra?.dismissals ?? new Map(), `approval:${row.id}`, row.updatedAt)).length
-        );
+      const dismissalsPromise = extra?.promises?.dismissals ?? Promise.resolve(extra?.dismissals ?? new Map<string, number>());
+      const approvalReadConditionPromise = extra?.promises?.approvalReadCondition ?? Promise.resolve(extra?.approvalReadCondition);
+      const joinRequestsInputPromise = extra?.promises?.joinRequests ?? Promise.resolve(extra?.joinRequests ?? []);
+      const unreadTouchedIssuesPromise = extra?.promises?.unreadTouchedIssues ?? Promise.resolve(extra?.unreadTouchedIssues ?? 0);
 
-      const latestRunByAgent = await db
-        .selectDistinctOn([heartbeatRuns.agentId], {
-          id: heartbeatRuns.id,
-          runStatus: heartbeatRuns.status,
-          responsibleUserId: heartbeatRuns.responsibleUserId,
-          createdAt: heartbeatRuns.createdAt,
-        })
-        .from(heartbeatRuns)
-        .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            eq(agents.companyId, companyId),
-            not(eq(agents.status, "terminated")),
+      const approvalRowsPromise = approvalReadConditionPromise.then((approvalReadCondition) =>
+        db
+          .select({ id: approvals.id, updatedAt: approvals.updatedAt })
+          .from(approvals)
+          .where(
+            and(
+              eq(approvals.companyId, companyId),
+              inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
+              approvalReadCondition,
+            ),
           ),
-        )
-        .orderBy(heartbeatRuns.agentId, desc(heartbeatRuns.createdAt));
+      );
 
-      const failedRuns = latestRunByAgent.filter((row) =>
-        FAILED_HEARTBEAT_STATUSES.includes(row.runStatus)
-        && (extra?.currentUserId === undefined || isHeartbeatRunVisibleInMine(row, extra.currentUserId))
-        && !isDismissed(extra?.dismissals ?? new Map(), `run:${row.id}`, row.createdAt),
+      const candidatesPromise = loadFailureCandidates(db, companyId, extra?.currentUserId);
+
+      const [approvalRows, candidates, dismissals, joinRequestRows, unreadTouchedIssues] = await Promise.all([
+        approvalRowsPromise,
+        candidatesPromise,
+        dismissalsPromise,
+        joinRequestsInputPromise,
+        unreadTouchedIssuesPromise,
+      ]);
+
+      const actionableApprovals = approvalRows.filter(
+        (row) => !isSidebarBadgeItemDismissed(dismissals, `approval:${row.id}`, row.updatedAt),
       ).length;
 
-      const joinRequests = (extra?.joinRequests ?? []).filter((row) =>
-        !isDismissed(
-          extra?.dismissals ?? new Map(),
-          `join:${row.id}`,
-          row.updatedAt ?? row.createdAt,
-        )
-      ).length;
-      const unreadTouchedIssues = extra?.unreadTouchedIssues ?? 0;
+      const failures = candidates.filter(
+        (row) => !isSidebarBadgeItemDismissed(dismissals, `run:${row.id}`, row.createdAt),
+      );
+      const failedRuns =
+        failures.length === 0
+          ? 0
+          : extra?.actor
+            ? (
+              await getHeartbeatRunReadDecisions(
+                db,
+                authorization,
+                extra.actor,
+                failures.map((row) => ({ ...row, companyId })),
+                extra.verifiedCompanyScopeReadId
+                  ? { verifiedCompanyScopeReadId: extra.verifiedCompanyScopeReadId }
+                  : undefined,
+              )
+            ).filter(Boolean).length
+            : failures.length;
+
+      const joinRequests = countUndismissedSidebarJoinRequests(joinRequestRows, dismissals);
+
       return {
         inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues,
         approvals: actionableApprovals,

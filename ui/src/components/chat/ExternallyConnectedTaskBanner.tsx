@@ -1,7 +1,7 @@
 import { TaskVoiceLauncher } from "@/components/voice/TaskVoiceLauncher";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Paperclip, Radio } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ExternalLink, Paperclip, Settings } from "lucide-react";
 import type {
   ChatPublicationState,
   ChatFileTransferPhase,
@@ -22,6 +22,13 @@ import { cn } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
 import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
 import { issuesApi } from "@/api/issues";
+import { describeError } from "@/api/errors";
+import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
+import { useAutoResend } from "@/hooks/useDurableSubmit";
+import { useDraftOwner, useDraftOwnerReader } from "@/hooks/useDraftOwner";
+import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
+import { retryTransientOnly } from "@/lib/query-client";
+import { useQueryView } from "@/components/QueryView";
 import {
   boardSendDraftKey,
   clearBoardSendDraft,
@@ -32,6 +39,10 @@ import {
   type BoardSendRejection,
   type RetainedBoardSend,
 } from "./board-send-draft";
+
+import { LegacyBoardSendNotice } from "./LegacyBoardSendNotice";
+import { AppLogo } from "@/pages/apps/AppLogo";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const providerNames: Record<ChatProvider, string> = {
   speko: "Speko",
@@ -58,7 +69,7 @@ const publicationFeedback: Record<ChatPublicationState, PublicationFeedback> = {
   },
   published: {
     title: "Sent to channel",
-    body: "The board update was published to the connected conversation.",
+    body: "The update was published to the connected conversation.",
     tone: "success",
   },
   pending: {
@@ -111,19 +122,26 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
   conflict: "File delivery needs review",
 };
 
-export function useIssueChatBinding(companyId: string, issueId: string) {
-  const { enabled, githubEnabled } = useChatConnectorsEnabled();
-  const queryEnabled = (enabled || githubEnabled) && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
+export function useIssueChatBinding(companyId: string, issueId: string, skipExternalBinding = false) {
+  const { enabled } = useChatConnectorsEnabled();
+  const queryEnabled = !skipExternalBinding && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
   const query = useQuery({
     queryKey: ["issue-chat-binding", companyId, issueId],
     queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
     enabled: queryEnabled,
   });
   return {
-    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled, githubEnabled) ? (query.data ?? null) : null,
+    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled) ? (query.data ?? null) : null,
     isLoading: queryEnabled && query.isLoading,
   };
 }
+
+export type ExternalComposerDraft = {
+  storageKey: string;
+  composing: boolean;
+  body: string;
+  selectedAttachmentIds: string[];
+};
 
 type ConnectedTaskProps = {
   className?: string;
@@ -132,15 +150,19 @@ type ConnectedTaskProps = {
   issueId: string;
   issueCacheRefs?: string[];
   assigneeAgentId?: string | null;
+  composerDraftRef?: { current: ExternalComposerDraft | null };
+  skipExternalBinding?: boolean;
 };
 
 export function ExternallyConnectedTaskBanner(props: ConnectedTaskProps) {
-  const { binding } = useIssueChatBinding(props.companyId, props.issueId);
+  const { binding } = useIssueChatBinding(props.companyId, props.issueId, props.skipExternalBinding);
+  const draftOwner = useDraftOwner();
   return <>
-    {binding && binding.provider !== "speko" && binding.provider !== "agentmail" && <ConnectedTaskComposer
-      key={boardSendDraftKey(props.companyId, props.issueId, binding.endpointId, binding.conversationId)}
+    {draftOwner !== undefined && binding && binding.provider !== "speko" && binding.provider !== "agentmail" && <ConnectedTaskComposer
+      key={boardSendDraftKey(props.companyId, props.issueId, binding.endpointId, binding.conversationId, draftOwner)}
       {...props}
       binding={binding}
+      draftOwner={draftOwner}
     />}
     <TaskVoiceLauncher companyId={props.companyId} issueId={props.issueId} agentId={props.assigneeAgentId} boundEndpointId={binding?.provider === "speko" ? binding.endpointId : undefined} />
   </>;
@@ -152,36 +174,32 @@ function ConnectedTaskComposer({
   companyId,
   issueId,
   issueCacheRefs,
+  composerDraftRef,
   binding,
-}: ConnectedTaskProps & { binding: ExternalChannelBindingSummary }) {
+  draftOwner,
+}: ConnectedTaskProps & { binding: ExternalChannelBindingSummary; draftOwner: string }) {
+  const readOwner = useDraftOwnerReader();
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
   const [composing, setComposing] = useState(false);
   const [body, setBody] = useState("");
-  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>(
-    [],
-  );
-  const [publication, setPublication] = useState<ChatPublicationSummary | null>(
-    null,
-  );
+  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
+  const [publication, setPublication] = useState<ChatPublicationSummary | null>(null);
   const idempotencyKey = useRef<string | null>(null);
   const retainedSend = useRef<RetainedBoardSend | null>(null);
   const retainedScopeKey = useRef<string | null>(null);
   const [unconfirmedRequest, setUnconfirmedRequest] = useState(false);
   const [rejection, setRejection] = useState<BoardSendRejection | null>(null);
-  const [excludedAttachmentIds, setExcludedAttachmentIds] = useState<string[]>(
-    [],
-  );
+  const [excludedAttachmentIds, setExcludedAttachmentIds] = useState<string[]>([]);
   const [selectionNotice, setSelectionNotice] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
+  const [unownedRequest, setUnownedRequest] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploadInFlight = useRef(false);
   const mounted = useRef(true);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadedAttachments, setUploadedAttachments] = useState<
-    IssueAttachment[]
-  >([]);
+  const [uploadedAttachments, setUploadedAttachments] = useState<IssueAttachment[]>([]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -189,30 +207,31 @@ function ConnectedTaskComposer({
     };
   }, []);
   const storageKey = binding
-    ? boardSendDraftKey(
-        companyId,
-        issueId,
-        binding.endpointId,
-        binding.conversationId,
-      )
+    ? boardSendDraftKey(companyId, issueId, binding.endpointId, binding.conversationId, draftOwner)
     : null;
+  const legacyStorageKey = boardSendDraftKey(companyId, issueId, binding.endpointId, binding.conversationId);
   const loadedStorageKey = useRef<string | null>(null);
   useEffect(() => {
     if (!storageKey || loadedStorageKey.current === storageKey) return;
     loadedStorageKey.current = storageKey;
     try {
+      if (sessionStorage.getItem(legacyStorageKey) !== null) {
+        setUnownedRequest(true);
+        setStorageError("An earlier update has an unknown sender. Open Activity to check its delivery before starting a new update.");
+        setComposing(true);
+        return;
+      }
       const saved = readBoardSendDraft(storageKey);
+      const unsent = !saved && composerDraftRef?.current?.storageKey === storageKey ? composerDraftRef.current : null;
       retainedScopeKey.current = storageKey;
       retainedSend.current = saved;
       idempotencyKey.current = saved?.idempotencyKey ?? null;
-      setBody(saved?.body ?? "");
-      setSelectedAttachmentIds(saved?.attachmentIds ?? []);
+      setBody(saved?.body ?? unsent?.body ?? "");
+      setSelectedAttachmentIds(saved?.attachmentIds ?? unsent?.selectedAttachmentIds ?? []);
       setPublication(saved?.publication ?? null);
-      setUnconfirmedRequest(
-        Boolean(saved && !saved.publication && !saved.rejection),
-      );
+      setUnconfirmedRequest(Boolean(saved && !saved.publication && !saved.rejection));
       setRejection(saved?.rejection ?? null);
-      setComposing(Boolean(saved));
+      setComposing(Boolean(saved || unsent?.composing));
       setStorageError(null);
     } catch {
       setStorageError(
@@ -220,12 +239,18 @@ function ConnectedTaskComposer({
       );
       setComposing(true);
     }
-  }, [storageKey]);
+  }, [composerDraftRef, legacyStorageKey, storageKey, unownedRequest]);
   const deliveryScopeReady = Boolean(
-    storageKey &&
-    loadedStorageKey.current === storageKey &&
-    retainedScopeKey.current === storageKey,
+    storageKey && loadedStorageKey.current === storageKey && retainedScopeKey.current === storageKey,
   );
+  useEffect(() => {
+    if (!composerDraftRef || !deliveryScopeReady || !storageKey) return;
+    if (retainedSend.current || (!composing && !body && selectedAttachmentIds.length === 0)) {
+      if (composerDraftRef.current?.storageKey === storageKey) composerDraftRef.current = null;
+      return;
+    }
+    composerDraftRef.current = { storageKey, composing, body, selectedAttachmentIds };
+  }, [body, composerDraftRef, composing, deliveryScopeReady, selectedAttachmentIds, storageKey]);
   const invalidateTask = useCallback(() => {
     for (const ref of new Set([issueId, ...(issueCacheRefs ?? [])])) {
       for (const queryKey of [
@@ -265,6 +290,7 @@ function ConnectedTaskComposer({
   const publicationStatus = useQuery({
     queryKey: [
       "chat-publication-batch",
+      draftOwner,
       companyId,
       binding?.endpointId,
       binding?.conversationId,
@@ -280,8 +306,12 @@ function ConnectedTaskComposer({
     staleTime: 0,
     refetchInterval: 2_000,
     refetchIntervalInBackground: false,
-    retry: false,
+    retry: retryTransientOnly(0),
   });
+  // Read publication status through the shared view: the receipt render uses
+  // the cached batch during transient refetch failures,and a no-data failure
+  // drops into readable copy.
+  const publicationStatusView = useQueryView(publicationStatus);
   useEffect(() => {
     const batch = publicationStatus.data;
     if (
@@ -294,21 +324,23 @@ function ConnectedTaskComposer({
       finishPublication();
     }
   }, [publication, publicationStatus.data, finishPublication]);
-  const publish = useMutation({
+  const publish = useAccountBoundMutation({
     mutationFn: (input: {
       attachmentIds: string[];
       body: string;
       idempotencyKey: string;
       endpointId: string;
       conversationId: string;
-    }) =>
-      chatEndpointsApi.publishBoardMessage(
+    }) => {
+      if (readOwner() !== draftOwner) throw new DOMException("Your account changed. Reopen this task to send from your current account.", "AbortError");
+      return chatEndpointsApi.publishBoardMessage(
         input.endpointId,
         input.conversationId,
         input.body,
         input.idempotencyKey,
         input.attachmentIds,
-      ),
+      );
+    },
     onSuccess: (result) => {
       invalidateTask();
       const feedback = publicationFeedback[result.state];
@@ -366,16 +398,50 @@ function ConnectedTaskComposer({
         });
         return;
       }
+      // Outages and lost receipts resend on their own with the same request
+      // identity; the inline notice covers them.
+      if (classifySendFailure(error) === "pending") return;
       pushToast({
         title: "Couldn't confirm channel delivery",
-        body:
-          error instanceof Error
-            ? `${error.message} Your draft is kept; retrying here reuses the same request identity.`
-            : "Your draft is kept; retrying here reuses the same request identity.",
+        body: `${describeError(error).body} Your draft is kept; retrying here reuses the same request identity.`,
         tone: "error",
       });
     },
   });
+  // A send that failed with an outage or a lost receipt in this session
+  // resends with its saved key; the server returns the original publication
+  // instead of queueing another message. A send restored after reload has an
+  // unknown outcome and waits for an explicit retry.
+  const resendWaiting = Boolean(
+    deliveryScopeReady &&
+    unconfirmedRequest &&
+    retainedSend.current &&
+    !rejection &&
+    !publication &&
+    !storageError &&
+    publish.status === "error" &&
+    classifySendFailure(publish.error) === "pending",
+  );
+  const autoResend = useAutoResend({
+    sourceId: `board-send:${storageKey ?? issueId}`,
+    active: resendWaiting,
+    resend: async (): Promise<SendOutcome> => {
+      const input = retainedSend.current;
+      if (!input || readOwner() !== draftOwner) return "rejected";
+      try {
+        await publish.mutateAsync({
+          ...input,
+          endpointId: binding.endpointId,
+          conversationId: binding.conversationId,
+        });
+        return "sent";
+      } catch (error) {
+        return classifySendFailure(error);
+      }
+    },
+  });
+  // Automatic resends gave up while online; only Resend now tries again.
+  const resendStalled = resendWaiting && autoResend.stalled && !autoResend.resending;
   const uploadDisabled = Boolean(
     retainedSend.current ||
     publication ||
@@ -405,7 +471,7 @@ function ConnectedTaskComposer({
     } catch (error) {
       if (mounted.current) {
         setUploadError(
-          `${error instanceof Error ? error.message : "Upload could not be confirmed."} No channel message was sent. Check task files before retrying the upload.`,
+          `${describeError(error).body} No channel message was sent. Check task files before retrying the upload.`,
         );
       }
     } finally {
@@ -461,7 +527,7 @@ function ConnectedTaskComposer({
   const currentPublication = publicationStatus.data?.publication ?? publication;
   const batch = publicationStatus.data;
   const dismissible =
-    !publicationStatus.isError &&
+    Boolean(publicationStatus.data) &&
     !publicationStatus.isFetching &&
     canDismissBoardSendBatch(batch);
   const mixedTerminal =
@@ -488,23 +554,29 @@ function ConnectedTaskComposer({
       aria-label="External conversation"
       className={cn("task-context-notice space-y-3", className)}
     >
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="flex min-w-0 flex-1 basis-64 items-center gap-3">
-          <Radio className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-2.5 md:gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3 md:basis-64">
+          <AppLogo
+            name={providerNames[binding.provider]}
+            brandKey={binding.provider}
+            size={24}
+            compact
+            className="rounded-md"
+          />
           <div className="min-w-0 flex-1">
             <p className="font-medium">
               Connected to {providerNames[binding.provider]}
             </p>
-            <p className="truncate text-xs text-muted-foreground">
+            <p className={cn("truncate text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
               {binding.externalLabel} · {binding.provider === "slack"
                 ? "Messages you send here and agent replies are also posted to Slack."
                 : "Agent assignment is fixed for this external task."}
             </p>
           </div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="order-1 flex w-full min-w-0 flex-wrap items-center gap-2 md:order-none md:w-auto">
           {binding.externalUrl && (
-            <Button asChild size="sm" variant="outline">
+            <Button asChild size="sm" variant="outline" className="flex-1 md:flex-initial">
               <a href={binding.externalUrl} target="_blank" rel="noreferrer">
                 Open {providerNames[binding.provider]} <ExternalLink />
               </a>
@@ -513,16 +585,17 @@ function ConnectedTaskComposer({
           <Button
             size="sm"
             variant="outline"
+            className="flex-1 md:flex-initial"
             onClick={() => setComposing((value) => !value)}
           >
             Send to channel
           </Button>
-          <Button asChild size="sm" variant="ghost">
-            <Link to={`/apps/chat/${binding.endpointId}/conversations`}>
-              Connection
-            </Link>
-          </Button>
         </div>
+        <Button asChild size="icon-sm" variant="ghost" className="shrink-0 text-muted-foreground hover:text-foreground">
+          <Link to={`/apps/chat/${binding.endpointId}/conversations`} aria-label="Connection settings" title="Connection settings">
+            <Settings className="size-4" aria-hidden="true" />
+          </Link>
+        </Button>
       </div>
       {composing && (
         <div className="space-y-2 border-t border-border pt-3">
@@ -530,7 +603,7 @@ function ConnectedTaskComposer({
             className="text-xs font-medium"
             htmlFor="external-board-update"
           >
-            Board update
+            Task update
           </label>
           <Textarea
             id="external-board-update"
@@ -613,7 +686,7 @@ function ConnectedTaskComposer({
               </legend>
               <p className="text-xs text-muted-foreground">
                 {binding.provider === "github"
-                  ? "GitHub Apps cannot upload file bytes in comments. Checked files stay on the Paperclip task; GitHub receives an authenticated task link when this Board has a public URL, or a private-task notice otherwise."
+                  ? "GitHub Apps cannot upload file bytes in comments. Checked files stay on the Paperclip task; GitHub receives an authenticated task link when this instance has a public URL, or a private-task notice otherwise."
                   : binding.provider === "microsoft-teams" &&
                       !showingRetainedFiles
                     ? "In personal Teams chats, recipients accept each file before upload. Channels and group chats receive supported images directly; other files stay on the task, with a task link or private-task notice."
@@ -653,9 +726,21 @@ function ConnectedTaskComposer({
           )}
           {storageError && (
             <p role="alert" className="text-xs text-destructive">
-              {storageError}
+              {storageError}{" "}
+              <Link className="underline underline-offset-4" to={activityPath}>Open Activity</Link>
             </p>
           )}
+          {unownedRequest && <LegacyBoardSendNotice onDiscard={() => {
+            if (readOwner() !== draftOwner) return;
+            try { clearBoardSendDraft(legacyStorageKey); }
+            catch {
+              setStorageError("Saved delivery record could not be discarded. Restore browser storage, then try again.");
+              return;
+            }
+            loadedStorageKey.current = null;
+            setUnownedRequest(false);
+            setStorageError(null);
+          }} />}
           {rejection && (
             <div
               role="alert"
@@ -706,17 +791,26 @@ function ConnectedTaskComposer({
           )}
           {!rejection &&
             (publish.isError || unconfirmedRequest) &&
-            !publish.isPending &&
+            // An automatic resend keeps the waiting notice up while it runs.
+            (!publish.isPending || autoResend.resending) &&
             !publication && (
               <div
                 role="alert"
                 className="space-y-1 rounded-md border border-border bg-background p-3 text-xs"
               >
-                <p className="font-medium">Delivery result not confirmed</p>
+                <p className="font-medium">
+                  {resendStalled
+                    ? "Couldn’t send this update yet."
+                    : resendWaiting || autoResend.resending
+                      ? "Sending when reconnected…"
+                      : "Delivery result not confirmed"}
+                </p>
                 <p className="text-muted-foreground">
-                  Your exact draft and request identity are kept. Retry safely
-                  to learn the authoritative publication state without creating
-                  a duplicate.
+                  {resendStalled
+                    ? "Your exact draft and request identity are kept. Automatic resends stopped; choose Resend now to try again without creating a duplicate."
+                    : resendWaiting || autoResend.resending
+                      ? "Your exact draft and request identity are kept. It resends on its own without creating a duplicate."
+                      : "Your exact draft and request identity are kept. Retry safely to learn the authoritative publication state without creating a duplicate."}
                 </p>
                 <Link
                   className="inline-block font-medium underline underline-offset-4"
@@ -775,7 +869,7 @@ function ConnectedTaskComposer({
                     ))}
                 </ul>
               )}
-              {publicationStatus.isError && (
+              {publicationStatusView.kind === "error" && (
                 <p role="alert" className="text-muted-foreground">
                   Delivery status could not be refreshed. Your draft is kept;
                   Paperclip will check again without sending another update.
@@ -829,7 +923,7 @@ function ConnectedTaskComposer({
             <p className="text-xs text-muted-foreground">
               {binding.provider === "slack"
                 ? "Your message is posted to Slack with your name and starts the agent."
-                : "Ordinary board comments remain Paperclip-only."}
+                : "Ordinary task comments remain Paperclip-only."}
             </p>
             <Button
               size="sm"
@@ -845,11 +939,17 @@ function ConnectedTaskComposer({
               onClick={() => {
                 if (
                   uploadInFlight.current ||
+                  readOwner() !== draftOwner ||
                   !storageKey ||
                   loadedStorageKey.current !== storageKey ||
                   retainedScopeKey.current !== storageKey
                 )
                   return;
+                if (resendWaiting) {
+                  // Same saved request; also restarts the automatic resends.
+                  autoResend.resendNow();
+                  return;
+                }
                 idempotencyKey.current ??= crypto.randomUUID();
                 const input = retainedSend.current ?? {
                   attachmentIds: selectedAttachmentIds,
@@ -883,7 +983,9 @@ function ConnectedTaskComposer({
             >
               {publish.isPending
                 ? "Sending…"
-                : !rejection && (publish.isError || unconfirmedRequest)
+                : resendWaiting
+                  ? "Resend now"
+                  : !rejection && (publish.isError || unconfirmedRequest)
                   ? "Retry safely"
                   : "Send to channel"}
             </Button>

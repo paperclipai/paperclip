@@ -54,6 +54,9 @@ test.describe("Contextual sidebar companion", () => {
   });
 
   test.beforeEach(async ({ page }) => {
+    await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
+      userId: "local-board", coordinatorWorkspaceEnabled: false, updatedAt: null,
+    } }));
     await page.addInitScript((key) => {
       window.localStorage.removeItem(key);
       window.sessionStorage.clear();
@@ -95,11 +98,11 @@ test.describe("Contextual sidebar companion", () => {
     await expect(page.getByLabel(APP_SIDEBAR_EXPANDED_MARKER)).toHaveCount(0);
   });
 
-  test("uses Dashboard as the destination for a direct Settings link", async ({ page }) => {
+  test("opens Chat when leaving a direct Settings link", async ({ page }) => {
     await page.goto(`/${prefix}/company/settings`);
     await page.getByRole("link", { name: "Back to app" }).click();
 
-    await expect(page).toHaveURL(new RegExp(`/${prefix}/dashboard$`));
+    await expect(page).toHaveURL(new RegExp(`/${prefix}/chats$`));
     await expect(page.locator("[data-contextual-sidebar]")).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Dashboard" })).toBeVisible();
   });

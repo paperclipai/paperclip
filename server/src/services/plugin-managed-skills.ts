@@ -1,16 +1,18 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   pluginManagedResources,
+  plugins,
+  companySkills,
 } from "@paperclipai/db";
-import { normalizeAgentUrlKey } from "@paperclipai/shared";
+import { joinFrontmatterBlock, normalizeAgentUrlKey, splitFrontmatterBlock } from "@paperclipai/shared";
 import type {
   CompanySkill,
   PaperclipPluginManifestV1,
   PluginManagedSkillDeclaration,
   PluginManagedSkillResolution,
 } from "@paperclipai/shared";
-import { notFound } from "../errors.js";
+import { conflict, notFound } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { companySkillService } from "./company-skills.js";
 
@@ -30,6 +32,11 @@ function canonicalSkillKey(pluginKey: string, skillKey: string) {
   return `plugin/${pluginKeySlug(pluginKey)}/${skillKey}`;
 }
 
+function managedSkillName(pluginKey: string, declaration: PluginManagedSkillDeclaration) {
+  const shortPlugin = pluginKeySlug(pluginKey.split(".").at(-1)!).replace(/^plugin-/, "");
+  return `plugin-${shortPlugin}-${normalizeAgentUrlKey(declaration.slug ?? declaration.skillKey) ?? declaration.skillKey}`;
+}
+
 function yamlString(value: string) {
   return JSON.stringify(value);
 }
@@ -41,7 +48,8 @@ function buildDefaultMarkdown(
   const description = declaration.description?.trim() || `${declaration.displayName} plugin skill.`;
   return [
     "---",
-    `name: ${yamlString(declaration.displayName)}`,
+    `name: ${yamlString(managedSkillName(pluginKey, declaration))}`,
+    `slug: ${yamlString(managedSkillName(pluginKey, declaration))}`,
     `description: ${yamlString(description)}`,
     `key: ${yamlString(canonicalSkillKey(pluginKey, declaration.skillKey))}`,
     "---",
@@ -53,25 +61,24 @@ function buildDefaultMarkdown(
   ].join("\n");
 }
 
-function withManagedSkillKey(markdown: string, canonicalKey: string) {
-  const keyLine = `key: ${yamlString(canonicalKey)}`;
-  const normalized = markdown.replace(/\r\n/g, "\n");
-  const frontmatter = /^---\n([\s\S]*?)\n---(\n?)/.exec(normalized);
-  if (!frontmatter) {
-    return [
-      "---",
-      keyLine,
-      "---",
-      "",
-      normalized,
-    ].join("\n");
-  }
-
-  const currentBody = frontmatter[1] ?? "";
-  const nextBody = /^key\s*:/m.test(currentBody)
-    ? currentBody.replace(/^key\s*:.*$/m, keyLine)
-    : [currentBody, keyLine].filter(Boolean).join("\n");
-  return `---\n${nextBody}\n---${frontmatter[2] ?? ""}${normalized.slice(frontmatter[0].length)}`;
+function withManagedSkillKey(markdown: string, canonicalKey: string, name: string) {
+  const block = splitFrontmatterBlock(markdown.replace(/\r\n/g, "\n"));
+  const fields: Record<string, string> = { key: canonicalKey, name, slug: name };
+  const seen = new Set<string>();
+  let continuation = false;
+  const lines = block.frontmatterText.split("\n").flatMap(line => {
+    const field = /^(key|name|slug|"(?:key|name|slug)"|'(?:key|name|slug)')\s*:/.exec(line);
+    if (field) {
+      const key = field[1].replace(/["']/g, "");
+      seen.add(key); continuation = true;
+      return [`${key}: ${yamlString(fields[key])}`];
+    }
+    if (continuation && /^(?:\s|$)/.test(line)) return [];
+    continuation = false;
+    return [line];
+  });
+  for (const [key, value] of Object.entries(fields)) if (!seen.has(key)) lines.push(`${key}: ${yamlString(value)}`);
+  return joinFrontmatterBlock({ ...block, hasFrontmatter: true, frontmatterText: lines.join("\n") });
 }
 
 function buildPackageFiles(
@@ -82,7 +89,7 @@ function buildPackageFiles(
   const canonicalKey = canonicalSkillKey(pluginKey, declaration.skillKey);
   const files: Record<string, string> = {
     [`${root}/SKILL.md`]: declaration.markdown?.trim()
-      ? withManagedSkillKey(declaration.markdown, canonicalKey)
+      ? withManagedSkillKey(declaration.markdown, canonicalKey, managedSkillName(pluginKey, declaration))
       : buildDefaultMarkdown(pluginKey, declaration),
   };
   for (const file of declaration.files ?? []) {
@@ -112,7 +119,7 @@ function buildSkillDefaults(
   return {
     skillKey: declaration.skillKey,
     displayName: declaration.displayName,
-    slug: declaration.slug ?? declaration.skillKey,
+    slug: managedSkillName(pluginKey, declaration),
     description: declaration.description ?? null,
     canonicalKey: canonicalSkillKey(pluginKey, declaration.skillKey),
     files: [
@@ -153,11 +160,12 @@ function resolution(
   };
 }
 
-export function pluginManagedSkillService(
+function managedSkills(
   db: Db,
   options: PluginManagedSkillServiceOptions,
+  packageDb = db,
 ) {
-  const skills = companySkillService(db);
+  const skills = companySkillService(db, { packageDb });
 
   function declarationFor(skillKey: string) {
     const declaration = options.manifest?.skills?.find((skill) => skill.skillKey === skillKey);
@@ -231,24 +239,14 @@ export function pluginManagedSkillService(
   ): Promise<PluginManagedSkillResolution["defaultDrift"]> {
     if (!skill) return null;
     const declaredFiles = buildDeclaredSkillFiles(options.pluginKey, declaration);
-    const currentFiles: Record<string, string | null> = {};
-    const paths = new Set([
-      ...Object.keys(declaredFiles),
-      ...skill.fileInventory.map((entry) => entry.path),
-    ]);
-
-    for (const filePath of paths) {
-      if (filePath === "SKILL.md") {
-        currentFiles[filePath] = skill.markdown;
-        continue;
-      }
-      try {
-        currentFiles[filePath] = (await skills.readFile(companyId, skill.id, filePath))?.content ?? null;
-      } catch {
-        currentFiles[filePath] = null;
+    const currentFiles: Record<string, string | null> = { "SKILL.md": skill.markdown };
+    const paths = new Set([...Object.keys(declaredFiles), ...skill.fileInventory.map(file => file.path)]);
+    if (paths.size > 1 && skill.currentVersionId) {
+      const version = await skills.getVersion(companyId, skill.id, skill.currentVersionId);
+      for (const file of version?.fileInventory ?? []) {
+        if (file.path !== "SKILL.md") currentFiles[file.path] = file.content;
       }
     }
-
     const changedFiles = [...paths]
       .filter((filePath) => (currentFiles[filePath] ?? null) !== (declaredFiles[filePath] ?? null))
       .sort((left, right) => left.localeCompare(right));
@@ -280,13 +278,18 @@ export function pluginManagedSkillService(
       ? await skills.getByKey(companyId, canonicalSkillKey(options.pluginKey, declaration.skillKey))
       : null;
     if (beforeByKey) {
+      if (beforeByKey.metadata?.skillSourceState === "removed") {
+        await db.update(companySkills).set({ metadata: sql`${companySkills.metadata} - 'skillSourceState'`, updatedAt: new Date() })
+          .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, beforeByKey.id)));
+        delete beforeByKey.metadata.skillSourceState;
+      }
       await upsertBinding(companyId, declaration, beforeByKey.id);
       return { skill: beforeByKey, status: "relinked" as const };
     }
     const results = await skills.importPackageFiles(
       companyId,
       buildPackageFiles(options.pluginKey, declaration),
-      { onConflict: "replace" },
+      { onConflict: "replace", allowSlugCollision: true },
     );
     const imported = results.find((result) =>
       result.skill.key === canonicalSkillKey(options.pluginKey, declaration.skillKey)
@@ -351,9 +354,26 @@ export function pluginManagedSkillService(
     return resolvedSkill(companyId, declaration, imported.skill, "reset");
   }
 
+  return { get, reconcile, reset, declarationFor };
+}
+
+export function pluginManagedSkillService(db: Db, options: PluginManagedSkillServiceOptions) {
+  const { get, declarationFor } = managedSkills(db, options);
+  function write(skillKey: string, companyId: string, operation: "reconcile" | "reset") {
+    const declaration = declarationFor(skillKey);
+    return db.transaction(async tx => {
+      const [plugin] = await tx.select({ manifest: plugins.manifestJson, status: plugins.status })
+        .from(plugins).where(eq(plugins.id, options.pluginId)).for("share");
+      const live = plugin?.manifest.skills?.find(skill => skill.skillKey === skillKey);
+      if (!live || plugin.status === "uninstalled" || stableJson(live) !== stableJson(declaration)) {
+        throw conflict("Plugin skill declaration changed. Reload before retrying.");
+      }
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`environment-skill:${companyId}:${options.pluginId}:${skillKey}`}, 0))`);
+      return managedSkills(tx as unknown as Db, options, db)[operation](skillKey, companyId);
+    });
+  }
   return {
-    get,
-    reconcile,
-    reset,
+    get, reconcile: (key: string, companyId: string) => write(key, companyId, "reconcile"),
+    reset: (key: string, companyId: string) => write(key, companyId, "reset"),
   };
 }

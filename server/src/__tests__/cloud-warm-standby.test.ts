@@ -1,11 +1,16 @@
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createServer, request as httpRequest } from "node:http";
 import express from "express";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { installDatabaseWorkSignals } from "../../../packages/db/src/work-signals.js";
+import { cloudRuntimeIdentityMiddleware } from "../middleware/cloud-runtime-identity.js";
 import { cloudWarmStandbyMiddleware, cloudWarmStandbyServerOptions } from "../middleware/cloud-warm-standby.js";
 import { healthRoutes } from "../routes/health.js";
+import * as cloudRuntimeIdentity from "../services/cloud-runtime-identity.js";
+import { isCloudBootstrapBackgroundHeld } from "../services/cloud-warm-standby.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { emailChannelService } from "../services/email-channels.js";
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
@@ -18,7 +23,10 @@ const healthOptions = {
   companyDeletionEnabled: false,
   runtimeEnv: { PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "test-token" },
 };
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe("unclaimed Cloud background work", () => {
   it("keeps probes and tenant requests out of SQL and auth until claim", async () => {
@@ -89,35 +97,40 @@ describe("unclaimed Cloud background work", () => {
       req.end();
     });
     try {
-      for (const path of ["/api/companies/company/events/ws?token=anything", "/api/health", "/prp", "/"]) {
+      for (const path of ["/api/companies/company/events/ws", "/api/health", "/prp", "/"]) {
         expect(await upgrade(path)).toBe(503);
       }
       expect(authenticate).not.toHaveBeenCalled();
       standby = false;
-      expect(await upgrade("/api/companies/company/events/ws?token=anything")).toBe(101);
+      expect(await upgrade("/api/companies/company/events/ws")).toBe(101);
       expect(authenticate).toHaveBeenCalledOnce();
     } finally {
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
   });
 
-  it("MCP event timers do not read the persisted setting until claim", async () => {
+  it("MCP event work does not read the persisted setting until claim", async () => {
     vi.useFakeTimers();
     let standby = true;
     const isEnabled = vi.fn().mockResolvedValue(false);
-    const events = createPublicMcpEvents({} as Db, { isEnabled } as PublicMcpOAuth, vi.fn(), {
+    const db = installDatabaseWorkSignals({ execute: vi.fn(), transaction: vi.fn() }) as unknown as Db;
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => !standby, onError: vi.fn() });
+    const events = createPublicMcpEvents(db, { isEnabled } as unknown as PublicMcpOAuth, vi.fn(), {
       isBackgroundWorkEnabled: () => !standby,
     });
     try {
-      events.start();
+      await events.start(coordinator).ready;
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       await events.tick();
       expect(isEnabled).not.toHaveBeenCalled();
       standby = false;
       await vi.advanceTimersByTimeAsync(2000);
       expect(isEnabled).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(isEnabled).toHaveBeenCalledOnce();
     } finally {
       await events.stop();
+      await coordinator.stop();
     }
   });
 
@@ -134,17 +147,235 @@ describe("unclaimed Cloud background work", () => {
       tickIntervalMs: 1000,
       isBackgroundWorkEnabled: () => enabled,
     });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => enabled, onError: () => {} });
     try {
       email.start();
-      scheduler.start();
+      await scheduler.start(coordinator);
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       expect(select).not.toHaveBeenCalled();
       enabled = true;
       await vi.advanceTimersByTimeAsync(1000);
       expect(select.mock.calls.length).toBeGreaterThanOrEqual(2);
     } finally {
-      scheduler.stop();
+      await scheduler.stop();
+      await coordinator.stop();
       await email.shutdown();
+    }
+  });
+
+  it("holds background delivery work until the signed claim /api/health response finishes, and releases on 401", async () => {
+    let httpStandby = true;
+    const isBackgroundStandby = () => httpStandby || isCloudBootstrapBackgroundHeld();
+    const applySpy = vi.spyOn(cloudRuntimeIdentity, "applyCloudRuntimeIdentityAssertion");
+    applySpy.mockImplementationOnce(async () => {
+      // Simulate identity commit flipping HTTP standby to false mid-request.
+      httpStandby = false;
+      return {
+        stackId: "stack-test",
+        claimId: "claim-test",
+        previousOrigin: "https://pool-test.example",
+        canonicalOrigin: "https://acme.example",
+        stackSlug: "acme",
+        appliedAt: new Date(),
+      };
+    });
+
+    const db = installDatabaseWorkSignals({ execute: vi.fn().mockResolvedValue([]), transaction: vi.fn() }) as unknown as Db;
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => !isBackgroundStandby(),
+      canReconcile: () => !isBackgroundStandby(),
+      onError: vi.fn(),
+    });
+    const bgRuns = vi.fn().mockResolvedValue(undefined);
+    const worker = coordinator.register(DELIVERY_QUEUES.agentLifecycle, {
+      retryMs: 10,
+      run: bgRuns,
+      hasPending: async () => false,
+    });
+
+    let releaseAuth!: () => void;
+    const authEntered = new Promise<void>((resolve) => {
+      // Resolved when downstream middleware starts after identity commit.
+      releaseAuth = resolve;
+    });
+    let allowHealthFinish!: () => void;
+    const holdHealth = new Promise<void>((resolve) => {
+      allowHealthFinish = resolve;
+    });
+    const health = healthRoutes(db, { ...healthOptions, isWarmStandby: () => httpStandby });
+    const app = express();
+    app.use(cloudRuntimeIdentityMiddleware(db));
+    app.use(cloudWarmStandbyMiddleware(() => httpStandby, health));
+    app.use(async (_req, _res, next) => {
+      releaseAuth();
+      await holdHealth;
+      next();
+    });
+    app.use("/api/health", health);
+
+    try {
+      await worker.ready;
+      expect(bgRuns).not.toHaveBeenCalled();
+
+      // Supertest Test objects are lazy thenables; attach `.then()` to send
+      // the request before awaiting downstream middleware entry.
+      const claimReq = request(app)
+        .get("/api/health")
+        .set(cloudRuntimeIdentity.CLOUD_RUNTIME_IDENTITY_HEADER, "signed-claim-jws")
+        .then((res) => res);
+
+      await authEntered;
+      // HTTP standby is already false so /api/health will run its live DB probe,
+      // while background work stays held for the rest of this claim request.
+      expect(httpStandby).toBe(false);
+      expect(isCloudBootstrapBackgroundHeld()).toBe(true);
+
+      // Give the 10ms delivery worker timer multiple chances to fire while held.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(bgRuns).not.toHaveBeenCalled();
+
+      allowHealthFinish();
+      const response = await claimReq;
+      expect(response.status).toBe(200);
+      expect(response.body.warmStandby).toBeUndefined();
+      expect(isCloudBootstrapBackgroundHeld()).toBe(false);
+
+      // Once the claim response finishes, background work resumes cleanly.
+      const deadline = Date.now() + 500;
+      while (bgRuns.mock.calls.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(bgRuns).toHaveBeenCalledOnce();
+
+      // A rejected assertion (401) must also release the hold immediately.
+      applySpy.mockRejectedValueOnce(new Error("bad signature"));
+      const rejected = await request(app)
+        .get("/api/health")
+        .set(cloudRuntimeIdentity.CLOUD_RUNTIME_IDENTITY_HEADER, "bad-jws");
+      expect(rejected.status).toBe(401);
+      expect(isCloudBootstrapBackgroundHeld()).toBe(false);
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("bounds concurrent delivery sweeps across queues on burst wakeup and unblocks stopped queued workers", async () => {
+    const db = installDatabaseWorkSignals({ execute: vi.fn(), transaction: vi.fn() }) as unknown as Db;
+    let allowed = false;
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => allowed,
+      canReconcile: () => allowed,
+      maxConcurrentRuns: 2,
+      onError: vi.fn(),
+    });
+    const queues = [
+      DELIVERY_QUEUES.agentLifecycle,
+      DELIVERY_QUEUES.mcpClientMirror,
+      DELIVERY_QUEUES.mcpRevocationIndex,
+      DELIVERY_QUEUES.mcpIngressHandoffs,
+      DELIVERY_QUEUES.claimLeaseExpiry,
+      DELIVERY_QUEUES.scheduledBoardPosts,
+    ] as const;
+
+    let active = 0;
+    let peak = 0;
+    const startedOrder: string[] = [];
+    const resolvers = new Map<string, () => void>();
+    const workers = queues.map((queue) => coordinator.register(queue, {
+      retryMs: 20,
+      run: () => new Promise<void>((resolve) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        startedOrder.push(queue);
+        resolvers.set(queue, () => {
+          active -= 1;
+          resolve();
+        });
+      }),
+      hasPending: async () => false,
+    }));
+
+    try {
+      await Promise.all(workers.map((worker) => worker.ready));
+      expect(startedOrder).toEqual([]);
+
+      // Simulate standby exit releasing all 6 queues simultaneously.
+      allowed = true;
+      for (const worker of workers) worker.wake();
+
+      const waitForStarts = async (expected: number) => {
+        const deadline = Date.now() + 500;
+        while (startedOrder.length < expected && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      };
+
+      await waitForStarts(2);
+      // Give extra ticks to prove queued workers do not exceed maxConcurrentRuns.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(peak).toBe(2);
+      expect(active).toBe(2);
+      expect(startedOrder).toEqual([queues[0], queues[1]]);
+
+      // A time-sensitive lease renewal marked bypassConcurrencyLimit runs
+      // immediately even while all shared sweep slots are occupied.
+      const leaseRun = vi.fn().mockResolvedValue(undefined);
+      const leaseWorker = coordinator.register(DELIVERY_QUEUES.runStartHandover, {
+        retryMs: 20,
+        bypassConcurrencyLimit: true,
+        run: leaseRun,
+        hasPending: async () => false,
+      });
+      await leaseWorker.ready;
+      expect(leaseRun).toHaveBeenCalledOnce();
+      expect(active).toBe(2);
+
+      // Stopping a queued worker removes it cleanly without running it.
+      await workers[5]!.stop();
+
+      // Finish the first two -> next two start in FIFO order.
+      resolvers.get(queues[0])!();
+      resolvers.get(queues[1])!();
+      await waitForStarts(4);
+      expect(peak).toBe(2);
+      expect(startedOrder).toEqual([queues[0], queues[1], queues[2], queues[3]]);
+
+      // Finish the remaining runs; stopped queue[5] never runs.
+      resolvers.get(queues[2])!();
+      resolvers.get(queues[3])!();
+      await waitForStarts(5);
+      expect(startedOrder).toEqual([queues[0], queues[1], queues[2], queues[3], queues[4]]);
+      resolvers.get(queues[4])!();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(active).toBe(0);
+      expect(peak).toBe(2);
+    } finally {
+      for (const resolve of resolvers.values()) resolve();
+      await coordinator.stop();
+    }
+  });
+
+  it("clamps fractional maxConcurrentRuns to at least one so workers never stall", async () => {
+    const db = installDatabaseWorkSignals({ execute: vi.fn(), transaction: vi.fn() }) as unknown as Db;
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      maxConcurrentRuns: 0.5,
+      onError: vi.fn(),
+    });
+    const ran = vi.fn().mockResolvedValue(undefined);
+    try {
+      const worker = coordinator.register(DELIVERY_QUEUES.agentLifecycle, {
+        retryMs: 20,
+        run: ran,
+        hasPending: async () => false,
+      });
+      await worker.ready;
+      expect(ran).toHaveBeenCalledOnce();
+    } finally {
+      await coordinator.stop();
     }
   });
 });

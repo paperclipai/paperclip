@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
-import type { LiveEvent } from "@paperclipai/shared";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import {
+  ONBOARDING_CHAT_ORIGIN_KIND,
+  ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  onboardingWelcomeQuestionPayload,
+  type LiveEvent,
+} from "@paperclipai/shared";
 import { taskToastEligible } from "../realtime/task-toast-eligibility.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -44,6 +49,18 @@ describe.skipIf(!support.supported)("personal task toast eligibility (persisted 
     await db.insert(issueComments).values({ companyId, issueId: id, authorUserId: "alice", body: "Following this." });
     await onlyAlice(id);
   });
+  it("keeps automatic attribution and imported comments quiet until direct participation", async () => {
+    for (const originKind of ["chat_channel", "routine_execution"]) {
+      const id = await task({ originKind, createdByUserId: "alice", responsibleUserId: "alice" });
+      await db.insert(issueComments).values({ companyId, issueId: id, authorUserId: "alice", body: "Imported reply",
+        metadata: { version: 1, sourceChannel: "github", sections: [] } });
+      await db.insert(activityLog).values({ companyId, entityType: "issue", entityId: id, actorType: "user", actorId: "alice",
+        action: "issue.inbox_touched", details: { source: "manual_routine_run" } });
+      expect(await taskToastEligible(db, event(id), "alice")).toBe(false);
+      await db.insert(issueComments).values({ companyId, issueId: id, authorUserId: "alice", body: "Direct board reply" });
+      await onlyAlice(id);
+    }
+  });
   it("qualifies the first mention and subsequent events, excluding deleted mentions and plain names", async () => {
     const id = await task({ description: "alice user://alice" });
     expect(await taskToastEligible(db, event(id), "alice")).toBe(false);
@@ -61,6 +78,8 @@ describe.skipIf(!support.supported)("personal task toast eligibility (persisted 
       await db.insert(activityLog).values({ companyId, entityType: "issue", entityId: id, actorType: "user", actorId: "alice",
         action, details: { source: "source_revalidation", trigger: "read_projection" } });
     }
+    await db.insert(activityLog).values({ companyId, entityType: "issue", entityId: id, actorType: "user", actorId: "alice",
+      action: "issue.updated", details: { source: "needs_you_responsibility_repair" } });
     expect(await taskToastEligible(db, event(id), "alice")).toBe(false);
     await db.insert(activityLog).values({ companyId, entityType: "issue", entityId: id, actorType: "user", actorId: "alice", action: "issue.updated" });
     await onlyAlice(id);
@@ -108,5 +127,64 @@ describe.skipIf(!support.supported)("personal task toast eligibility (persisted 
     expect(await taskToastEligible(db, event(id), null)).toBe(false);
     expect(await taskToastEligible(db, { ...event(id), companyId: randomUUID() }, "local-board")).toBe(false);
     expect(await taskToastEligible(db, { ...event(id), type: "agent.status" }, "local-board")).toBe(false);
+  });
+  it("suppresses seeded onboarding greeting and onboarding task creation toasts while keeping later agent replies eligible", async () => {
+    const onboardingChatId = await task({
+      originKind: ONBOARDING_CHAT_ORIGIN_KIND,
+      visibility: "private",
+      conversationState: "waiting",
+      createdByUserId: "alice",
+      conversationAgentId: agentId,
+      conversationUserId: "alice",
+      assigneeAgentId: agentId,
+    });
+    // prepareOnboardingGreeting creates the pending welcome choice interaction
+    // in the same transaction before publishing the onboarding greeting activity.
+    await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId: onboardingChatId,
+      kind: "ask_user_questions",
+      status: "pending",
+      addresseeUserId: "alice",
+      payload: onboardingWelcomeQuestionPayload(),
+    });
+    expect(await taskToastEligible(db, {
+      ...event(onboardingChatId),
+      payload: {
+        entityType: "issue",
+        entityId: onboardingChatId,
+        action: "issue.comment_added",
+        actorType: "system",
+        actorId: "onboarding",
+      },
+    }, "alice")).toBe(false);
+    expect(await taskToastEligible(db, {
+      ...event(onboardingChatId),
+      payload: {
+        entityType: "issue",
+        entityId: onboardingChatId,
+        action: "issue.created",
+        actorType: "agent",
+        actorId: agentId,
+      },
+    }, "alice")).toBe(false);
+    // Later agent replies in the onboarding chat still notify when the viewer navigates away.
+    expect(await taskToastEligible(db, event(onboardingChatId), "alice")).toBe(true);
+
+    const onboardingFirstTaskId = await task({
+      originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+      createdByUserId: "alice",
+      assigneeAgentId: agentId,
+    });
+    expect(await taskToastEligible(db, {
+      ...event(onboardingFirstTaskId),
+      payload: {
+        entityType: "issue",
+        entityId: onboardingFirstTaskId,
+        action: "issue.created",
+        actorType: "agent",
+        actorId: agentId,
+      },
+    }, "alice")).toBe(false);
   });
 });

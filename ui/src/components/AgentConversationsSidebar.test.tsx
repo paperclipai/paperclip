@@ -1,162 +1,304 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Agent } from "@paperclipai/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent, Issue } from "@paperclipai/shared";
 import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
-import { queryKeys } from "@/lib/queryKeys";
-const state = vi.hoisted(() => ({ companyId: "company-a", navigate: vi.fn(), closeSidebar: vi.fn(), ensure: vi.fn(), getAgent: vi.fn() }));
-vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: state.companyId }) }));
-vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: true, setSidebarOpen: state.closeSidebar }) }));
-vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: true, loaded: true }) }));
-vi.mock("@/lib/router", () => ({
-  useLocation: () => ({ pathname: "/A/chats/alice" }), useNavigate: () => state.navigate,
-  Link: ({ to, children, ...props }: { to: string; children: ReactNode }) => <a href={to} {...props}>{children}</a>,
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const state = vi.hoisted(() => ({
+  pathname: "/ISS/dashboard",
+  companyId: "company-1",
+  userId: "user-1",
+  agents: [] as Agent[],
+  agentsIsSuccess: true,
+  chats: [] as Issue[],
+  lastUnreadMessageCounts: undefined as Map<string, number> | undefined,
+  getAgent: vi.fn(),
+  usePreloadTaskChats: vi.fn(),
+  startIssueChatBootstrap: vi.fn(),
+  loadIssueChatBootstraps: vi.fn(),
+  navigate: vi.fn(),
 }));
-vi.mock("@/api/agents", () => ({ agentsApi: { list: vi.fn(), get: state.getAgent } }));
-vi.mock("@/api/agentChats", () => ({ agentChatsApi: { list: vi.fn(), ensure: state.ensure } }));
-vi.mock("@/api/auth", () => ({ authApi: { getSession: () => ({ user: { id: "user-a" } }) } }));
-vi.mock("./AgentAvatar", () => ({ AgentAvatar: () => null }));
-const memberships = vi.hoisted(() => ({ agentMemberships: {} as Record<string, string> }));
-vi.mock("@/api/resourceMemberships", () => ({ resourceMembershipsApi: {
-  listMine: async () => ({ projectMemberships: {}, agentMemberships: memberships.agentMemberships, starredProjectIds: [], starredAgentIds: [], starredDocumentIds: [] }),
-} }));
-let root: Root;
-let container: HTMLDivElement;
-let client: QueryClient;
-const roster = ["alice", "bob"].map(id => ({ id, companyId: "company-a", name: id, urlKey: id, role: "general", title: "Teammate", status: "idle" } as Agent));
-const chat = (id: string) => ({ id: `chat-${id}`, companyId: "company-a", conversationAgentId: id, conversationUserId: "user-a", updatedAt: id === "bob" ? "2026-09-02T00:00:00Z" : "2026-09-01T00:00:00Z" });
-async function render() {
-  await act(async () => { root.render(<QueryClientProvider client={client}><AgentConversationsSidebar /></QueryClientProvider>); });
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    get: (...args: unknown[]) => state.getAgent(...args),
+  },
+}));
+
+vi.mock("@/hooks/useChatInitialLoadSettled", () => ({
+  useChatInitialLoadSettled: () => true,
+}));
+
+vi.mock("@/lib/router", () => ({
+  useLocation: () => ({ pathname: state.pathname, search: "", hash: "" }),
+  useNavigate: () => state.navigate,
+}));
+
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
+}));
+
+vi.mock("@/context/DialogContext", () => ({
+  useDialogActions: () => ({ openNewAgent: vi.fn() }),
+}));
+
+vi.mock("@/hooks/useResourceMemberships", () => ({
+  useResourceMemberships: () => ({ isSuccess: true, data: [] }),
+  resourceMembershipState: () => "member",
+}));
+
+vi.mock("./AgentChatPin", () => ({
+  AgentChatPin: () => null,
+  agentChatPinKey: (companyId: string, id: string) => `agent-chat:${companyId}:${id}`,
+  useAgentChatPins: () => ({ orderedKeys: [], error: null, reorder: vi.fn() }),
+}));
+
+vi.mock("@/hooks/useAgentChatNavigation", () => ({
+  useAgentChatNavigation: () => ({
+    companyId: state.companyId,
+    userId: state.userId,
+    agents: {
+      data: state.agents,
+      isSuccess: state.agentsIsSuccess,
+      isPending: !state.agentsIsSuccess,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    },
+    chats: { data: state.chats, isSuccess: true, isPending: false, isError: false, error: null, refetch: vi.fn() },
+    session: { data: { user: { id: state.userId } }, isSuccess: true, isPending: false, isError: false, error: null, refetch: vi.fn() },
+  }),
+  useOpenAgentChat: () => vi.fn(),
+}));
+
+vi.mock("@/hooks/usePreloadTaskChats", () => ({
+  topTaskTargets: <T,>(items: Iterable<T>, taskOf: (item: T) => { id: string; identifier: string | null } | null) => {
+    const out: { id: string; identifier: string | null }[] = [];
+    for (const item of items) {
+      const task = taskOf(item);
+      if (task) out.push(task);
+    }
+    return out;
+  },
+  usePreloadTaskChats: (...args: unknown[]) => state.usePreloadTaskChats(...args),
+}));
+
+vi.mock("@/lib/issue-chat-bootstrap", () => ({
+  startIssueChatBootstrap: (...args: unknown[]) => state.startIssueChatBootstrap(...args),
+  loadIssueChatBootstraps: (...args: unknown[]) => state.loadIssueChatBootstraps(...args),
+}));
+
+vi.mock("@/lib/issueDetailCache", () => ({
+  isColdIssueChat: () => true,
+}));
+
+vi.mock("./AgentConversationSidebar", () => ({
+  AgentConversationSidebar: ({
+    agents,
+    unreadMessageCounts,
+    onSelect,
+  }: {
+    agents: Agent[];
+    unreadMessageCounts?: Map<string, number>;
+    onSelect: (agent: Agent) => void;
+  }) => {
+    state.lastUnreadMessageCounts = unreadMessageCounts;
+    return (
+      <nav data-testid="mock-conversation-sidebar">
+        {agents.map((agent) => (
+          <a
+            key={agent.id}
+            href={`/ISS/chats/${encodeURIComponent(agent.urlKey)}`}
+            onClick={(event) => {
+              event.preventDefault();
+              onSelect(agent);
+            }}
+          >
+            {agent.name}
+          </a>
+        ))}
+      </nav>
+    );
+  },
+}));
+
+function makeAgent(overrides: Partial<Agent> & { id: string; name: string; urlKey: string }): Agent {
+  return {
+    companyId: state.companyId,
+    role: "general",
+    title: null,
+    status: "active",
+    adapterType: "process",
+    adapterConfig: {},
+    runtimeConfig: {},
+    ...overrides,
+  } as Agent;
 }
-async function addChat() { await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Add chat"]')!.click()); }
-async function choose(name: string) {
-  await act(async () => [...document.querySelectorAll<HTMLElement>("[role=option]")].find(option => option.textContent?.startsWith(name))!.click());
+
+function makeChat(id: string, identifier: string, agentId: string, unreadMessageCount = 0): Issue {
+  return {
+    id,
+    identifier,
+    companyId: state.companyId,
+    conversationAgentId: agentId,
+    unreadMessageCount,
+    title: `Chat ${identifier}`,
+    status: "todo",
+  } as unknown as Issue;
 }
-beforeEach(() => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
-  state.companyId = "company-a";
-  state.navigate.mockReset(); state.closeSidebar.mockReset(); state.ensure.mockReset(); state.getAgent.mockReset();
-  state.ensure.mockImplementation(async (_company, id) => chat(id));
-  memberships.agentMemberships = {};
-  client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(queryKeys.auth.session, { user: { id: "user-a" } });
-  client.setQueryData(queryKeys.agents.list("company-a"), roster);
-  client.setQueryData(queryKeys.agentChats.list("company-a", "user-a"), [chat("alice")]);
-  container = document.createElement("div"); document.body.append(container); root = createRoot(container);
-});
-afterEach(async () => { await act(async () => root.unmount()); client.clear(); container.remove(); vi.unstubAllGlobals(); });
-it("adds through the server and reopens one cached conversation without a duplicate row", async () => {
-  await render();
-  expect(container.querySelectorAll('nav[aria-label="Agent conversations"] a')).toHaveLength(2);
-  await addChat();
-  expect([...document.querySelectorAll("[role=option]")].find(option => option.textContent?.startsWith("bob"))?.textContent).not.toContain("Open chat");
-  await choose("bob");
-  expect(state.ensure).toHaveBeenCalledWith("company-a", "bob");
-  expect(state.navigate).toHaveBeenLastCalledWith("/chats/bob");
-  expect(state.closeSidebar).toHaveBeenCalledWith(false);
-  await render();
-  expect(client.getQueryData(queryKeys.agentChats.detail("company-a", "user-a", "bob"))).toEqual(chat("bob"));
-  await addChat();
-  expect([...document.querySelectorAll("[role=option]")].find(option => option.textContent?.startsWith("bob"))?.textContent).toContain("Open chat");
-  await choose("bob"); await render();
-  expect(container.querySelectorAll('a[href="/chats/bob"]')).toHaveLength(1);
-  expect(client.getQueryData(queryKeys.agentChats.list("company-a", "user-a"))).toHaveLength(2);
-});
-it("keeps failures retryable in the picker and closes it on company changes", async () => {
-  state.ensure.mockRejectedValueOnce(new Error("Couldn’t open chat. Try again."));
-  await render(); await addChat(); await choose("bob");
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t open chat");
-  expect(state.navigate).not.toHaveBeenCalled();
-  await choose("bob");
-  expect(state.navigate).toHaveBeenLastCalledWith("/chats/bob");
-  await addChat();
-  state.companyId = "company-b";
-  client.setQueryData(queryKeys.agents.list("company-b"), []);
-  client.setQueryData(queryKeys.agentChats.list("company-b", "user-a"), []);
-  await render();
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
-  expect(container.textContent).not.toContain("alice");
-});
 
-it("preserves recent activity order when reopening an older conversation", async () => {
-  client.setQueryData(queryKeys.agentChats.list("company-a", "user-a"), [chat("bob"), chat("alice")]);
-  await render();
-  const links = () => [...container.querySelectorAll('nav[aria-label="Agent conversations"] a')].map(link => link.getAttribute("href"));
-  expect(links()).toEqual(["/chats/bob", "/chats/alice"]);
-  await addChat(); await choose("alice"); await render();
-  expect(links()).toEqual(["/chats/bob", "/chats/alice"]);
-});
+describe("AgentConversationsSidebar preload gating", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let queryClient: QueryClient;
 
-it("retains terminated agents' history by id without offering them for new chats", async () => {
-  const retired = { ...roster[0], id: "retired-id", name: "Retired", status: "terminated", urlKey: "alice" };
-  client.setQueryData(queryKeys.agents.detail(retired.id), retired);
-  client.setQueryData(queryKeys.agentChats.list("company-a", "user-a"), [chat(retired.id), chat("alice")]);
-  await render();
-  const historyLink = container.querySelector<HTMLAnchorElement>('a[href="/chats/retired-id"]')!;
-  expect(historyLink.textContent).toContain("RetiredTerminated");
-  await act(async () => historyLink.click());
-  expect(state.navigate).toHaveBeenLastCalledWith("/chats/retired-id");
-  await addChat();
-  expect([...document.querySelectorAll("[role=option]")].some(option => option.textContent?.includes("Retired"))).toBe(false);
-});
-
-it("does not let a dismissed selection override a newer chat", async () => {
-  let finishAlice!: (value: ReturnType<typeof chat>) => void;
-  state.ensure.mockImplementation(async (_company, id) => id === "alice"
-    ? new Promise(resolve => { finishAlice = resolve; }) : chat(id));
-  await render(); await addChat(); await choose("alice");
-  await act(async () => document.querySelector<HTMLButtonElement>('[data-slot="dialog-close"]')!.click());
-  await addChat(); await choose("bob");
-  expect(state.navigate).toHaveBeenLastCalledWith("/chats/bob");
-  await act(async () => finishAlice(chat("alice")));
-  expect(state.navigate).toHaveBeenCalledTimes(1);
-  expect(client.getQueryData(queryKeys.agentChats.list("company-a", "user-a"))).toHaveLength(2);
-});
-
-it("keeps healthy chats usable while a historical lookup fails and retries", async () => {
-  const retired = { ...roster[0], id: "retired-id", name: "Retired", status: "terminated" };
-  state.getAgent.mockRejectedValueOnce(new Error("Unavailable")).mockResolvedValue(retired);
-  client.setQueryData(queryKeys.agentChats.list("company-a", "user-a"), [chat(retired.id), chat("alice")]);
-  await render();
-  await vi.waitFor(async () => {
-    await act(async () => {});
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Some chat history couldn’t load");
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.pathname = "/ISS/dashboard";
+    state.agents = [makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie" })];
+    state.agentsIsSuccess = true;
+    state.chats = [makeChat("issue-1", "ISS-1", "agent-1")];
+    state.lastUnreadMessageCounts = undefined;
+    queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
   });
-  expect(container.querySelector('a[href="/chats/alice"]')).not.toBeNull();
-  await act(async () => {
-    const input = container.querySelector<HTMLInputElement>('[aria-label="Search agents"]')!;
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "No match");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  expect(container.textContent).toContain("No agents found");
-  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')!.click());
-  expect(container.querySelector('a[href="/chats/alice"]')).not.toBeNull();
-  await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent === "Retry chat history")!.click());
-  await vi.waitFor(async () => {
-    await act(async () => {});
-    expect(container.querySelector('a[href="/chats/retired-id"]')).not.toBeNull();
-  });
-  expect(container.querySelector('[role="alert"]')).toBeNull();
-  expect(container.querySelector('a[href="/chats/alice"]')).not.toBeNull();
-});
 
-it("lists every eligible agent: open chat, then conversations by recency, then the rest alphabetically", async () => {
-  const more = [
-    { ...roster[0], id: "zed", name: "Zed", urlKey: "zed" },
-    { ...roster[0], id: "carol", name: "carol", urlKey: "carol" },
-    { ...roster[0], id: "gone", name: "Gone", urlKey: "gone", status: "terminated" },
-    { ...roster[0], id: "left", name: "Left", urlKey: "left" },
-  ] as Agent[];
-  memberships.agentMemberships = { left: "left" };
-  client.setQueryData(queryKeys.agents.list("company-a"), [...more, ...roster]);
-  client.setQueryData(queryKeys.agentChats.list("company-a", "user-a"), [chat("bob")]);
-  await render();
-  await vi.waitFor(async () => {
-    await act(async () => {});
-    expect([...container.querySelectorAll('nav[aria-label="Agent conversations"] a')].map(link => link.getAttribute("href")))
-      .toEqual(["/chats/alice", "/chats/bob", "/chats/carol", "/chats/zed"]); // the open chat (alice) is pinned first
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  const renderSidebar = () =>
+    act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AgentConversationsSidebar />
+        </QueryClientProvider>,
+      );
+    });
+
+  it("gates batch usePreloadTaskChats to /chats routes while preserving click foreground bootstrap on /dashboard", async () => {
+    state.pathname = "/ISS/dashboard";
+    await renderSidebar();
+
+    expect(state.usePreloadTaskChats).toHaveBeenCalledWith(
+      "company-1",
+      [],
+      false,
+      { cooldownScope: "agent-conversations" },
+    );
+
+    const link = container.querySelector<HTMLAnchorElement>('a[href="/ISS/chats/codie"]');
+    expect(link).not.toBeNull();
+    await act(async () => {
+      link!.click();
+    });
+    expect(state.startIssueChatBootstrap).toHaveBeenCalledWith(
+      queryClient,
+      "company-1",
+      "issue-1",
+      ["issue-1", "ISS-1"],
+    );
+
+    state.usePreloadTaskChats.mockClear();
+    state.pathname = "/ISS/chats/codie";
+    await renderSidebar();
+
+    expect(state.usePreloadTaskChats).toHaveBeenCalledWith(
+      "company-1",
+      [{ id: "issue-1", identifier: "ISS-1" }],
+      true,
+      { cooldownScope: "agent-conversations" },
+    );
+  });
+
+  it("excludes terminated agents from orderedAgents and chat preloads even when they have chat history or match the active route", async () => {
+    const activeAgent = makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie", status: "active" });
+    const terminatedRosterAgent = makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" });
+    const terminatedHistoryAgent = makeAgent({ id: "agent-3", name: "Dot 3", urlKey: "dot-3", status: "terminated" });
+
+    state.pathname = "/ISS/chats/agent-3";
+    state.agents = [activeAgent, terminatedRosterAgent];
+    state.chats = [
+      makeChat("issue-3", "ISS-3", terminatedHistoryAgent.id),
+      makeChat("issue-2", "ISS-2", terminatedRosterAgent.id),
+      makeChat("issue-1", "ISS-1", activeAgent.id),
+    ];
+    state.getAgent.mockResolvedValue(terminatedHistoryAgent);
+
+    await renderSidebar();
+    await vi.waitFor(() => {
+      expect(state.getAgent).toHaveBeenCalledWith("agent-3", "company-1", expect.anything());
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const renderedNames = [...container.querySelectorAll<HTMLAnchorElement>('[data-testid="mock-conversation-sidebar"] a')]
+      .map((anchor) => anchor.textContent);
+    expect(renderedNames).toEqual(["Codie"]);
+
+    const lastPreloadCall = state.usePreloadTaskChats.mock.calls.at(-1);
+    expect(lastPreloadCall).toEqual([
+      "company-1",
+      [{ id: "issue-1", identifier: "ISS-1" }],
+      true,
+      { cooldownScope: "agent-conversations" },
+    ]);
+  });
+
+  it("omits unread counts for history agents whose lookup fails and gates preloads until the roster succeeds", async () => {
+    const activeAgent = makeAgent({ id: "agent-1", name: "Codie", urlKey: "codie", status: "active" });
+
+    state.pathname = "/ISS/chats/codie";
+    state.agents = [];
+    state.agentsIsSuccess = false;
+    state.chats = [
+      makeChat("issue-3", "ISS-3", "agent-missing", 4),
+      makeChat("issue-1", "ISS-1", activeAgent.id, 2),
+    ];
+
+    await renderSidebar();
+
+    expect(state.lastUnreadMessageCounts?.size).toBe(0);
+    expect(state.usePreloadTaskChats).toHaveBeenLastCalledWith(
+      "company-1",
+      [],
+      false,
+      { cooldownScope: "agent-conversations" },
+    );
+
+    state.agents = [activeAgent];
+    state.agentsIsSuccess = true;
+    state.getAgent.mockRejectedValueOnce(new Error("agent fetch failed"));
+
+    await renderSidebar();
+    await vi.waitFor(() => {
+      expect(state.getAgent).toHaveBeenCalledWith("agent-missing", "company-1", expect.anything());
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(state.lastUnreadMessageCounts).toEqual(new Map([[activeAgent.id, 2]]));
+    expect(state.usePreloadTaskChats).toHaveBeenLastCalledWith(
+      "company-1",
+      [{ id: "issue-1", identifier: "ISS-1" }],
+      true,
+      { cooldownScope: "agent-conversations" },
+    );
   });
 });

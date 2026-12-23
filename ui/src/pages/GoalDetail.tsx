@@ -1,13 +1,14 @@
-import { useEffect } from "react";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { useEffect, useMemo, useState } from "react";
 import { useParams } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { goalsApi } from "../api/goals";
-import { projectsApi } from "../api/projects";
 import { assetsApi } from "../api/assets";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
 import { GoalProperties } from "../components/GoalProperties";
 import { GoalTree } from "../components/GoalTree";
@@ -15,8 +16,11 @@ import { StatusBadge } from "../components/StatusBadge";
 import { InlineEditor } from "../components/InlineEditor";
 import { EntityRow } from "../components/EntityRow";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { cn, projectUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Plus, SlidersHorizontal } from "lucide-react";
 import type { Goal, Project } from "@paperclipai/shared";
@@ -39,10 +43,29 @@ export function GoalPropertiesToggleButton({
         panelVisible ? "opacity-0 pointer-events-none w-0 overflow-hidden" : "opacity-100",
       )}
       onClick={onShowProperties}
+      aria-label="Show properties"
       title="Show properties"
     >
       <SlidersHorizontal className="h-4 w-4" />
     </Button>
+  );
+}
+
+const GOALS_STALE_TIME_MS = 60_000;
+
+function hasFullGoalDetail(goal: Goal | undefined): goal is Goal {
+  return Boolean(
+    goal &&
+      typeof goal.id === "string" &&
+      typeof goal.companyId === "string" &&
+      typeof goal.title === "string" &&
+      typeof goal.level === "string" &&
+      typeof goal.status === "string" &&
+      "description" in goal &&
+      "parentId" in goal &&
+      "ownerAgentId" in goal &&
+      goal.createdAt !== undefined &&
+      goal.updatedAt !== undefined,
   );
 }
 
@@ -53,28 +76,50 @@ export function GoalDetail() {
   const { openPanel, closePanel, panelVisible, setPanelVisible } = usePanel();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const [mobilePropsOpen, setMobilePropsOpen] = useState(false);
 
-  const {
-    data: goal,
-    isLoading,
-    error
-  } = useQuery({
+  const cachedGoalsState = selectedCompanyId
+    ? queryClient.getQueryState<Goal[]>(queryKeys.goals.list(selectedCompanyId))
+    : undefined;
+  const cachedGoal = useMemo(() => {
+    if (!goalId || cachedGoalsState?.status !== "success" || cachedGoalsState.isInvalidated) {
+      return undefined;
+    }
+    const candidate = cachedGoalsState.data?.find((item) => item.id === goalId);
+    return hasFullGoalDetail(candidate) ? candidate : undefined;
+  }, [goalId, cachedGoalsState?.status, cachedGoalsState?.isInvalidated, cachedGoalsState?.data]);
+
+  const goalQuery = useQuery({
     queryKey: queryKeys.goals.detail(goalId!),
     queryFn: () => goalsApi.get(goalId!),
-    enabled: !!goalId
+    staleTime: GOALS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    initialData: () => cachedGoal,
+    initialDataUpdatedAt: () => (cachedGoal ? cachedGoalsState?.dataUpdatedAt : undefined),
+    enabled: !!goalId,
   });
+  const { data: goal, isLoading, error } = goalQuery;
+  const goalView = useQueryView(goalQuery);
+  usePageContentReady(
+    !goalId ||
+      isQueryViewSettled(goalView.kind),
+    null,
+    { enabled: Boolean(goalId) },
+  );
   const resolvedCompanyId = goal?.companyId ?? selectedCompanyId;
 
   const { data: allGoals } = useQuery({
     queryKey: queryKeys.goals.list(resolvedCompanyId!),
     queryFn: () => goalsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId
+    staleTime: GOALS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    enabled: !!resolvedCompanyId,
   });
 
   const { data: allProjects } = useQuery({
-    queryKey: queryKeys.projects.list(resolvedCompanyId!, { includeArchived: true }),
-    queryFn: () => projectsApi.list(resolvedCompanyId!, { includeArchived: true }),
-    enabled: !!resolvedCompanyId
+    ...companyProjectsQuery(resolvedCompanyId!, { includeArchived: true }),
+    refetchOnWindowFocus: false,
+    enabled: !!resolvedCompanyId,
   });
 
   useEffect(() => {
@@ -135,8 +180,10 @@ export function GoalDetail() {
     return () => closePanel();
   }, [goal]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (isLoading) return <PageSkeleton variant="detail" />;
-  if (error) return <p className="text-sm text-destructive">{error.message}</p>;
+  if (isLoading || goalView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
+  if (goalView.kind === "error") {
+    return <QueryErrorState size="page" error={error} action="load this goal" onRetry={goalView.retry} retrying={goalView.isFetching} />;
+  }
   if (!goal) return null;
 
   return (
@@ -147,7 +194,17 @@ export function GoalDetail() {
             {goal.level}
           </span>
           <StatusBadge status={goal.status} />
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="inline-flex md:hidden shrink-0"
+              onClick={() => setMobilePropsOpen(true)}
+              aria-label="Properties"
+              title="Properties"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+            </Button>
             <GoalPropertiesToggleButton
               panelVisible={panelVisible}
               onShowProperties={() => setPanelVisible(true)}
@@ -222,6 +279,26 @@ export function GoalDetail() {
           )}
         </TabsContent>
       </Tabs>
+
+      <Sheet open={mobilePropsOpen} onOpenChange={setMobilePropsOpen}>
+        <SheetContent
+          side="bottom"
+          className="max-h-(--sz-85dvh) pb-(--sz-safe-bottom)"
+          data-testid="mobile-goal-properties-sheet"
+        >
+          <SheetHeader>
+            <SheetTitle className="text-sm">Properties</SheetTitle>
+          </SheetHeader>
+          <ScrollArea className="flex-1 overflow-y-auto">
+            <div className="px-4 pb-4">
+              <GoalProperties
+                goal={goal}
+                onUpdate={(data) => updateGoal.mutate(data)}
+              />
+            </div>
+          </ScrollArea>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

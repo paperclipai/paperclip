@@ -1,18 +1,24 @@
-import { describe, expect, it } from "vitest";
-import { buildGrokAccessPrompt, buildGrokRoutinePrompt } from "./grok-bot-setup-prompt";
-describe("Grok Bot onboarding instructions", () => {
-  it("keeps pairing and routine credentials out of chat instructions", () => {
-    const access = buildGrokAccessPrompt("https://paperclip.example/mcp/runner", "Night Shift");
-    expect(access).toContain("paperclip_grok_inbox");
-    expect(access).toContain("enter the one-use pairing code there");
-    expect(access).not.toContain("paperclip_dot_");
-    const routine = buildGrokRoutinePrompt("11111111-1111-4111-8111-111111111111", "Night Shift");
-    expect(routine).toContain("paperclip_grok_ack_wake");
-    expect(routine).toContain("bindingGeneration");
-    expect(routine).toContain("paperclip_grok_request_turn");
-    expect(routine).toContain("paperclip_grok_operation_status");
-    expect(routine).toContain("before finishing, drain paperclip_grok_inbox");
-    expect(routine).not.toContain("paperclip_dot_");
-    expect(routine).not.toContain("Bearer ");
-  });
+import { expect, it } from "vitest";
+import { buildGrokRoutinePrompt } from "./grok-bot-setup-prompt";
+
+it("updates the saved routine to use the current offer and completion contract", () => {
+  const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
+
+  expect(prompt).toContain('require bindingId "binding-fixture"');
+  expect(prompt).toContain("set includeAssignment to true");
+  expect(prompt).toContain("Stop if offerAvailable is false");
+  expect(prompt).toContain("On older servers");
+  expect(prompt).toContain("paperclip_grok_accept before working");
+  expect(prompt).toContain("Use the current assignment’s completionInstructions, even if older routine wording differs.");
+  expect(prompt).not.toContain("then pass that same report to paperclip_grok_finish");
+});
+
+it("gives the existing Bot a bounded inbox check and a separate receipt path", () => {
+  const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
+
+  expect(prompt).toContain("For a short self-contained reply, check paperclip_grok_inbox once just before reporting.");
+  expect(prompt).toContain("Continue paging only when the page contains 50 items and nextCursor advances.");
+  expect(prompt).toContain("unread follow_up for this assignment");
+  expect(prompt).toContain("poll paperclip_grok_operation_status with the same assignmentId and requestId");
+  expect(prompt).toContain('For kind "authority_revoked", stop Paperclip work');
 });

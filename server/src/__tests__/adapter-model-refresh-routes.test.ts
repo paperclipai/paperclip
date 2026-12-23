@@ -101,13 +101,15 @@ function registerModuleMocks() {
   }));
 }
 
+registerModuleMocks();
+const [{ agentRoutes }, { errorHandler }] = await Promise.all([
+  vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
+  vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+]);
+
 const refreshableAdapterType = "refreshable_adapter_route_test";
 
 async function createApp() {
-  const [{ agentRoutes }, { errorHandler }] = await Promise.all([
-    vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-  ]);
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -159,11 +161,6 @@ async function unregisterTestAdapter(type: string) {
 
 describe("adapter model refresh route", () => {
   beforeEach(async () => {
-    vi.resetModules();
-    vi.doUnmock("../routes/agents.js");
-    vi.doUnmock("../routes/authz.js");
-    vi.doUnmock("../middleware/index.js");
-    registerModuleMocks();
     vi.clearAllMocks();
     mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
     mockCompanySkillService.resolveRequestedSkillKeys.mockResolvedValue([]);
@@ -181,6 +178,33 @@ describe("adapter model refresh route", () => {
 
   afterEach(async () => {
     await unregisterTestAdapter(refreshableAdapterType);
+  });
+
+  it.each([
+    { qualification: "pending", qualified: false, status: 422 },
+    { qualification: "released", qualified: true, status: 200 },
+  ])("keeps $qualification Kimi model selection separate from other provider catalogs", async ({ qualified, status }) => {
+    const { PAPERCLIP_RUNNER_ACPX_PROFILES } = await import("@paperclipai/adapter-utils");
+    const kimi = PAPERCLIP_RUNNER_ACPX_PROFILES.find(profile => profile.value === "kimi")! as { qualified: boolean };
+    const previousQualified = kimi.qualified;
+    const previousAdmission = process.env.PAPERCLIP_ACPX_CANDIDATE_ADMISSION;
+    try {
+      kimi.qualified = qualified;
+      delete process.env.PAPERCLIP_ACPX_CANDIDATE_ADMISSION;
+      const app = await createApp();
+      const res = await requestApp(app, baseUrl =>
+        request(baseUrl).get("/api/companies/company-1/adapters/paperclip_runner/models?provider=acpx&acpxAgent=kimi&refresh=1"),
+      );
+
+      expect(res.status, JSON.stringify(res.body)).toBe(status);
+      if (qualified) expect(res.body).toEqual([]);
+      else expect(res.body).toMatchObject({ code: "paperclip_runner_acpx_agent_unavailable" });
+      expect(mockListOpenCodeModels).not.toHaveBeenCalled();
+    } finally {
+      kimi.qualified = previousQualified;
+      if (previousAdmission === undefined) delete process.env.PAPERCLIP_ACPX_CANDIDATE_ADMISSION;
+      else process.env.PAPERCLIP_ACPX_CANDIDATE_ADMISSION = previousAdmission;
+    }
   });
 
   it("uses refreshModels when refresh=1 is requested", async () => {
@@ -248,5 +272,58 @@ describe("adapter model refresh route", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body).toEqual([{ id: "dynamic-opencode-model", label: "dynamic-opencode-model" }]);
     expect(mockListOpenCodeModels).toHaveBeenCalledTimes(1);
+  });
+
+  it("lists and refreshes routed boundless and openrouter catalogs for paperclip_runner and opencode_local", async () => {
+    const boundless = await import("../services/boundless-models.js");
+    const openrouter = await import("../services/openrouter-models.js");
+    const boundlessCatalog = [
+      { id: "deepseek/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash 1017" },
+      { id: "boundless/deepseek-v4.1-flash-1214-abliterated", label: "DeepSeek V4.1 Flash 1214 Abliterated", access: "apply" },
+    ];
+    const openrouterCatalog = [
+      { id: "openrouter/anthropic/claude-sonnet-4", label: "Claude Sonnet 4" },
+    ];
+    const listBoundless = vi.spyOn(boundless, "listBoundlessModels").mockResolvedValue(boundlessCatalog);
+    const listOpenRouter = vi.spyOn(openrouter, "listOpenRouterModels").mockResolvedValue(openrouterCatalog);
+    try {
+      const app = await createApp();
+      for (const adapterType of ["paperclip_runner", "opencode_local"]) {
+        const boundlessRes = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=boundless`),
+        );
+        expect(boundlessRes.status, JSON.stringify(boundlessRes.body)).toBe(200);
+        expect(boundlessRes.body).toEqual(boundlessCatalog);
+        expect(listBoundless).toHaveBeenLastCalledWith(false);
+
+        const boundlessRefreshed = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=boundless&refresh=true`),
+        );
+        expect(boundlessRefreshed.status, JSON.stringify(boundlessRefreshed.body)).toBe(200);
+        expect(boundlessRefreshed.body).toEqual(boundlessCatalog);
+        expect(listBoundless).toHaveBeenLastCalledWith(true);
+
+        const openrouterRes = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=openrouter`),
+        );
+        expect(openrouterRes.status, JSON.stringify(openrouterRes.body)).toBe(200);
+        expect(openrouterRes.body).toEqual(openrouterCatalog);
+        expect(listOpenRouter).toHaveBeenLastCalledWith(false);
+
+        const openrouterRefreshed = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=openrouter&refresh=1`),
+        );
+        expect(openrouterRefreshed.status, JSON.stringify(openrouterRefreshed.body)).toBe(200);
+        expect(openrouterRefreshed.body).toEqual(openrouterCatalog);
+        expect(listOpenRouter).toHaveBeenLastCalledWith(true);
+      }
+      const invalid = await requestApp(app, (baseUrl) =>
+        request(baseUrl).get("/api/companies/company-1/adapters/paperclip_runner/models?provider=acpx_codex"),
+      );
+      expect(invalid.status).toBe(422);
+    } finally {
+      listBoundless.mockRestore();
+      listOpenRouter.mockRestore();
+    }
   });
 });

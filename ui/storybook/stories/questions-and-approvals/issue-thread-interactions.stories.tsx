@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { expect } from "storybook/test";
 import { IssueChatThread } from "@/components/IssueChatThread";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import {
@@ -34,7 +35,11 @@ import {
   legacyRestrictedRequestConfirmationInteraction,
   notCreatorRequestConfirmationInteraction,
   pendingToolActionDestructiveInteraction,
+  pendingToolActionGmailSendInteraction,
+  pendingToolActionPlainReplyInteraction,
+  pendingToolActionSlackPostInteraction,
   pendingToolActionWriteInteraction,
+  pendingToolActionLongProposalInteraction,
   runningToolActionInteraction,
   issueThreadInteractionComments,
   issueThreadInteractionEvents,
@@ -522,6 +527,64 @@ export const AskUserQuestionsPending: Story = {
   ),
 };
 
+export const AskUserQuestionsNarrow: Story = {
+  parameters: {
+    paperclip: {
+      capabilities: ["questions-and-approvals/questions"],
+      implementation: "production",
+      boundary: "fixtures",
+      notes: "Checks that long question choices and actions fit in narrow Decisions and issue-thread cards.",
+    },
+  },
+  render: () => {
+    const longPath = "https://example.com/" + "generated-path-segment".repeat(10);
+    return (
+      <div className="mx-auto w-full max-w-xs space-y-4">
+        {(["coordinator-decision", "default"] as const).map((presentation) => (
+          <article key={presentation} className={presentation === "coordinator-decision" ? "coordinator-decision-card" : undefined}>
+            <IssueThreadInteractionCard
+              interaction={{
+                ...pendingAskUserQuestionsInteraction,
+                id: `narrow-questions-${presentation}`,
+                payload: {
+                  ...pendingAskUserQuestionsInteraction.payload,
+                  questionSet: {
+                    schema: "paperclip.question_set.v1",
+                    submitLabel: "Send the answers and continue with the requested implementation",
+                    questions: [{
+                      id: "targets",
+                      prompt: `Which targets should we use?\n\n\`\`\`sh\ncheck ${longPath}\n\`\`\``,
+                      required: true,
+                      answerMode: "multi_select",
+                      options: [
+                        { id: "preview", label: "Preview" },
+                        { id: "custom", label: longPath, description: "Use the custom preview target." },
+                      ],
+                    }],
+                  },
+                },
+              }}
+              presentationVariant={presentation}
+              agentMap={storybookAgentMap}
+              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+              onSubmitInteractionAnswers={() => undefined}
+              onCancelInteraction={() => undefined}
+            />
+          </article>
+        ))}
+      </div>
+    );
+  },
+  play: async ({ canvasElement }) => {
+    const cards = canvasElement.querySelectorAll<HTMLElement>("[data-presentation]");
+    await expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      await expect(card.querySelector('[role="checkbox"]')).toBeVisible();
+      await expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth + 1);
+    }
+  },
+};
+
 export const AskUserQuestionsAnswered: Story = {
   render: () => (
     <StoryFrame>
@@ -897,13 +960,16 @@ export const ConnectionIntentSetupDialogMobile: Story = {
 function ToolActionCard({
   interaction,
   interactive = false,
+  presentationVariant = "default",
 }: {
   interaction: RequestConfirmationInteraction;
   interactive?: boolean;
+  presentationVariant?: "default" | "coordinator-decision";
 }) {
   return (
     <IssueThreadInteractionCard
       interaction={interaction}
+      presentationVariant={presentationVariant}
       agentMap={storybookAgentMap}
       currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
       userLabelMap={boardUserLabels}
@@ -913,17 +979,115 @@ function ToolActionCard({
   );
 }
 
+export const ToolActionReadablePreviews: Story = {
+  render: () => (
+    <StoryFrame>
+      <Section
+        eyebrow="Readable tool previews · Full inline cards"
+        title="Nested envelopes, REST metadata, and long multiline message bodies"
+      >
+        <div className="space-y-6">
+          <ScenarioCard
+            title="Plain · replyToThread (nested { input } envelope)"
+            description="Unwraps the GraphQL input envelope, hides raw threadId, and renders the full multiline markdown reply inside a bounded scrollable preview."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionPlainReplyInteraction}
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Gmail · sendEmail (nested recipient + primitive array + body)"
+            description="Formats recipient arrays and nested objects on the summary line above the full email body, with raw Arguments JSON collapsed below."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionGmailSendInteraction}
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Slack · postMessage (channel metadata + long multiline text)"
+            description="Shows the target channel alongside the full multiline message in a scrollable preview container."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionSlackPostInteraction}
+              interactive
+            />
+          </ScenarioCard>
+        </div>
+      </Section>
+    </StoryFrame>
+  ),
+};
+
+export const ToolActionReadablePreviewsCompact: Story = {
+  render: () => (
+    <StoryFrame>
+      <Section
+        eyebrow="Readable tool previews · Compact composer takeover"
+        title="Compact decision cards with scrollable multiline previews"
+      >
+        <div className="space-y-6">
+          <ScenarioCard
+            title="Plain · replyToThread (compact)"
+            description="Compact composer takeover renders the unwrapped markdown reply in a scrollable container above collapsed Arguments."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionPlainReplyInteraction}
+              presentationVariant="coordinator-decision"
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Gmail · sendEmail (compact)"
+            description="Compact composer takeover surfaces recipients, subject, and full email body without blowing out card height."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionGmailSendInteraction}
+              presentationVariant="coordinator-decision"
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Slack · postMessage (compact)"
+            description="Compact composer takeover shows channel metadata and the full multiline post in a scrollable preview."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionSlackPostInteraction}
+              presentationVariant="coordinator-decision"
+              interactive
+            />
+          </ScenarioCard>
+        </div>
+      </Section>
+    </StoryFrame>
+  ),
+};
+
 export const ToolActionPendingWrite: Story = {
   render: () => (
     <StoryFrame>
       <ScenarioCard
         title="Pending · write"
-        description="A write tool call awaits approval: identity header, WRITE risk badge, humanized preview, collapsible technical details, expiry countdown, and an Approve & run CTA."
+        description="A write tool call awaits approval: app identity, a short preview, optional redacted arguments and audit hash, and Approve & run or Decline."
       >
         <ToolActionCard
           interaction={pendingToolActionWriteInteraction}
           interactive
         />
+      </ScenarioCard>
+    </StoryFrame>
+  ),
+};
+
+export const ToolActionLongProposal: Story = {
+  render: () => (
+    <StoryFrame>
+      <ScenarioCard
+        title="Pending · proposal beyond the short preview"
+        description="Open Arguments and audit hash to inspect the server-redacted proposal, including its final launch date, before approving. Inspection does not submit a decision."
+      >
+        <ToolActionCard interaction={pendingToolActionLongProposalInteraction} interactive />
       </ScenarioCard>
     </StoryFrame>
   ),

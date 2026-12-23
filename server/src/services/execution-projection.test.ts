@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { projectExecution } from "./execution-projection.js";
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { executionProjectionsForRuns, projectExecution } from "./execution-projection.js";
+import { startTaskDrain, stopTaskDrain } from "./task-admission.js";
+import { resetStartupRecoveryStateForTests, setStartupRecoveryPhase } from "../startup-recovery-state.js";
 
 type Run = Parameters<typeof projectExecution>[0];
 type Coordinator = NonNullable<Parameters<typeof projectExecution>[1]>;
@@ -37,6 +43,138 @@ const project = (
 ) => projectExecution(r, c, pending, undefined, now);
 
 describe("execution truth projection", () => {
+  it.each(["requested", "acknowledged"])("shows a %s operator Stop without calling it a failed attempt", state => {
+    const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now, errorCode: "cancelled",
+      resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board" },
+        reason: "Cancelled by a user", recordedAt: now.toISOString() }, executionCancellation: { state, proof: "preparation_settled" } } });
+    if (state === "acknowledged") {
+      expect(project(stopped, undefined)).toMatchObject({ phase: "completed", label: "Stopped", cause: null,
+        nextAction: "Send a new message to continue from saved work." });
+    } else {
+      expect(project(stopped, undefined).phase).not.toBe("completed");
+    }
+    // Unrelated provider failures and recovery holds remain visible.
+    expect(project(run({ ...stopped, resultJson: {} }), undefined).phase).toBe("failed");
+    expect(projectExecution(stopped, undefined, [], { cause: "workspace_restore_failed", nextAction: "Save files" }, now).phase)
+      .toBe("recovery_needed");
+  });
+  it.each([undefined, "unknown", "provider_api_stop_receipt"])("retains failure presentation for an unqualified legacy Stop proof: %s", proof => {
+    const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now,
+      resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user" },
+        reason: "Stop", recordedAt: now.toISOString() }, executionCancellation: { state: "acknowledged", proof } } });
+    expect(project(stopped, undefined).phase).toBe("failed");
+  });
+  it.each(["contained", "ordinary", "wrong-source", "continued"] as const)("projects controller containment without inventing queued work: %s", state => {
+    const stopped = run({ id: "old", status: "failed" });
+    const action = { status: "resolved" as const, cause: "native_restart_recovery_blocked", nextAction: "Inspect the original owner",
+      evidence: { reason: "controller_process_space_unverified", continuationDelivery: "not_requested",
+        executionReconciliation: { runId: state === "wrong-source" ? "another-run" : "old", providerStopped: true,
+          ...(state === "ordinary" ? {} : { controllerStopped: true, controllerAuthorityDigest: "a".repeat(64) }) },
+        ...(state === "continued" ? { explicitUserContinuation: { previousRunId: "old", runId: "new" } } : {}),
+      } };
+    const projected = projectExecution(stopped, coordinator({ phase: "terminal_failure" }), [], action, now);
+    expect(projected.phase).toBe(state === "contained" ? "failed" : state === "continued" ? "completed" : "queued");
+    if (state === "contained") {
+      expect(projected.label).toBe("Execution contained");
+      expect(projected.nextAction).toContain("Use Retry");
+      expect(projected.successorRunId).toBeNull();
+    }
+    if (state === "continued") expect(projected.successorRunId).toBe("new");
+  });
+
+  it("offers Stop for every live run, including a long-silent native turn", () => {
+    const silentSince = new Date(now.getTime() - 35 * 60_000);
+    const silent = run({ lastUsefulActionAt: silentSince, startedAt: silentSince });
+    expect(project(silent)).toMatchObject({ phase: "working", canStop: true });
+    expect(project(run({ runtimeMode: "legacy" }), undefined).canStop).toBe(true);
+    expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now).canStop).toBe(true);
+    for (const status of ["succeeded", "cancelled", "timed_out", "failed"] as const) {
+      expect(project(run({ status }), undefined).canStop).toBe(false);
+    }
+  });
+  it("shows setup progress without overriding real holds or started work", () => {
+    const queued = run({ status: "queued", startedAt: null });
+    const setup = { lifecycleState: "verifying", lifecycleHolds: [], lifecycleError: null };
+    const projectSetup = (r = queued, agent = setup) => projectExecution(r, undefined, [], undefined, now, undefined, false, agent);
+    expect(projectSetup()).toMatchObject({ label: "Waiting for agent setup", cause: "agent_setup_pending" });
+    expect(projectSetup(queued, { ...setup, lifecycleState: "paused" })).toMatchObject({ label: "Queued", cause: null });
+    expect(projectExecution(queued, undefined, [], undefined, now, undefined, false,
+      { ...setup, lifecycleHolds: ["budget"] })).toMatchObject({ label: "Queued", cause: null });
+    expect(projectSetup(run({ status: "queued", startedAt: now }))).toMatchObject({ label: "Queued", cause: null });
+    expect(projectSetup(run({ status: "running" })).label).toBe("Confirming execution");
+  });
+
+  it("shows maintenance only for admission that has not started", () => {
+    startTaskDrain();
+    try {
+      expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now))
+        .toMatchObject({ phase: "queued", label: "Waiting for maintenance", cause: "task_drain" });
+      expect(project().phase).toBe("working");
+    } finally { stopTaskDrain(); }
+    expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now))
+      .toMatchObject({ phase: "queued", label: "Queued", cause: null });
+  });
+  it.each(["starting", "recovering", "draining"] as const)("names a server restart while it holds queued work: %s", phase => {
+    setStartupRecoveryPhase(phase);
+    try {
+      for (const queued of [run({ status: "queued", startedAt: null }), run({ status: "queued", startedAt: now, retryOfRunId: "prior" })]) {
+        const projection = projectExecution(queued, undefined, [], undefined, now);
+        expect(projection).toMatchObject({ phase: "queued", label: "Waiting for server restart", cause: "server_restarting" });
+        expect(projection.nextAction).toMatch(/starts automatically/);
+      }
+      // A live run is not relabelled; restart recovery owns its own state.
+      expect(project().phase).toBe("working");
+    } finally { resetStartupRecoveryStateForTests(); }
+    expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now))
+      .toMatchObject({ label: "Queued", cause: null });
+  });
+  it("keeps the maintenance hold reason while a restarted server is still recovering", () => {
+    setStartupRecoveryPhase("recovering");
+    startTaskDrain();
+    try {
+      expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now))
+        .toMatchObject({ label: "Waiting for maintenance", cause: "task_drain" });
+    } finally { stopTaskDrain(); resetStartupRecoveryStateForTests(); }
+  });
+  it.each(["queued", "recovering", "blocked", "recovered"] as const)("shows the exact saved workspace recovery state instead of stale repair instructions: %s", status => {
+    const sourceRunId = "ec036e06-90a3-4b69-81db-a8eab7dbfbac";
+    const source = run({ id: sourceRunId, status: "failed", errorCode: "native_continuation_requires_reconciliation" });
+    const action = {
+      status: "resolved" as const,
+      cause: "native_continuation_requires_reconciliation",
+      nextAction: "The original sandbox is retained for workspace repair.",
+      evidence: {
+        runId: sourceRunId,
+        automaticRecovery: { policy: "preserve_without_replay_v1", actionOutcome: "unknown", replay: "blocked" },
+        continuationDelivery: "invalidated",
+        workspaceRecovery: {
+          schema: "paperclip.workspace-recovery.v1", runId: sourceRunId, status,
+          stage: "saving_receipts", attempt: 1, requestIds: [],
+          ...(status === "blocked" ? { message: "The saved source cannot be read safely." } : {}),
+        },
+      },
+    };
+    const projected = projectExecution(source, coordinator({ phase: "terminal_failure" }), [], action, now);
+    expect(projected).toMatchObject({
+      phase: "recovery_needed", label: "Stopped", cause: action.cause,
+      nextAction: status === "recovered" ? "Saved work recovered."
+        : status === "blocked" ? "The saved source cannot be read safely." : "Recovering saved work…",
+      permittedActions: ["inspect_run"], successorRunId: null,
+    });
+    expect(source.status).toBe("failed");
+    expect(action.evidence.automaticRecovery.replay).toBe("blocked");
+    if (status === "recovered") {
+      expect(projectExecution({ ...source, status: "timed_out" }, coordinator({ phase: "terminal_failure" }), [], action, now)
+        .nextAction).toBe("Saved work recovered.");
+      expect(projectExecution({ ...source, errorCode: "native_session_cleanup_quarantined" },
+        coordinator({ phase: "terminal_failure" }), [], action, now).nextAction).toBe("Saved work recovered.");
+    }
+    expect(projectExecution(source, undefined, [], { ...action,
+      evidence: { ...action.evidence, workspaceRecovery: { ...action.evidence.workspaceRecovery,
+        runId: "5f227d75-b314-4511-bf23-9c615277e69b" } },
+    }, now).nextAction).toBe(action.nextAction);
+  });
+
   it("keeps cleanup quarantine visible without a coordinator or recovery row", () => {
     const stopped = run({ id: "stopped", status: "failed", errorCode: "native_session_cleanup_quarantined" });
     expect(projectExecution(stopped, undefined, [], undefined, now)).toMatchObject({
@@ -56,6 +194,15 @@ describe("execution truth projection", () => {
     expect(projectExecution(run({ runtimeMode: "legacy", status: "scheduled_retry", scheduledRetryReason: "ai_connection_busy",
       scheduledRetryAttempt: 12, contextSnapshot: { failureRetriesBeforeAiConnectionWait: 0 } }), undefined, [], undefined, now))
       .toMatchObject({ label: "Waiting for AI subscription", phase: "retry_scheduled", attempt: 1, recoveryOwner: null });
+  });
+  it("shows a provider usage limit recheck without promising work will start then", () => {
+    const scheduledRetryAt = new Date("2026-11-05T13:47:50.375Z");
+    expect(projectExecution(run({ runtimeMode: "native", status: "scheduled_retry", scheduledRetryReason: "ai_connection_pool_wait",
+      scheduledRetryAt, scheduledRetryAttempt: 3, contextSnapshot: { wakeReason: "provider_limit_retry", failureRetriesBeforeAiConnectionWait: 0 } }),
+    undefined, [], undefined, now)).toMatchObject({
+      label: "Waiting for provider usage", phase: "retry_scheduled", attempt: 1, recoveryOwner: null,
+      nextAction: expect.stringContaining(scheduledRetryAt.toISOString()),
+    });
   });
   it("shows a workspace wait without presenting its deferral count as failed attempts", () => {
     expect(projectExecution(run({ runtimeMode: "legacy", status: "scheduled_retry", scheduledRetryReason: "workspace_busy",
@@ -171,6 +318,14 @@ describe("execution truth projection", () => {
   it("includes the original legacy attempt in the displayed incident budget", () => {
     expect(projectExecution(run({ runtimeMode: "legacy", status: "scheduled_retry", scheduledRetryAttempt: 1 }), undefined, [], undefined, now)).toMatchObject({ attempt: 2, maxAttempts: 3 });
   });
+  it("keeps saved governed work in shutdown reconciliation without offering a new attempt", () => {
+    expect(project(
+      run({ status: "failed", errorCode: "native_governed_wait_settlement_pending" }),
+      coordinator({ phase: "retryable_failure", failureCode: "native_governed_wait_settlement_pending",
+        nextAttemptAt: new Date(now.getTime() + 30_000) }),
+    )).toMatchObject({ phase: "finishing", label: "Finishing shutdown", permittedActions: ["inspect_run"],
+      nextAction: "The work and waiting state are saved. Paperclip is confirming shutdown before continuing." });
+  });
   it("shows pending interaction only after productive work has stopped", () => {
     expect(
       project(run(), coordinator(), [{ kind: "connection_intent" }]).phase,
@@ -236,5 +391,206 @@ describe("execution truth projection", () => {
         }),
       ).phase,
     ).toBe("recovery_needed");
+  });
+
+  it("projects runner_revision_mismatch as completed when a bounded retry successor exists", () => {
+    const parent = run({ id: "parent-run", status: "failed", errorCode: "runner_revision_mismatch" });
+    const c = coordinator({
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      failureDetail: {},
+    });
+    expect(projectExecution(parent, c, [], undefined, now, undefined, false, undefined, false, undefined, undefined, false, "retry-run"))
+      .toMatchObject({
+        phase: "completed",
+        label: "Continued in another run",
+        successorRunId: "retry-run",
+        recoveryOwner: null,
+      });
+    // Without any successor (e.g. retries exhausted), recovery_needed remains visible.
+    expect(projectExecution(parent, c, [], undefined, now)).toMatchObject({
+      phase: "recovery_needed",
+      recoveryOwner: "board",
+    });
+  });
+});
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("runner_revision_wait parent execution projection", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("runner-revision-projection-");
+    db = createDb(database.connectionString);
+  }, 60_000);
+
+  afterAll(async () => {
+    await database?.cleanup();
+  });
+
+  it("does not project recovery_needed on a runner_revision_mismatch parent once a runner_revision_wait child exists", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Revision wait projection", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner agent", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Runner mismatch retry", assigneeAgentId: agentId, status: "in_progress" });
+    await db.insert(heartbeatRuns).values({
+      id: parentId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      startedAt: now,
+      finishedAt: now,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: parentId,
+      companyId,
+      issueId,
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      failureDetail: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: childId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "scheduled_retry",
+      retryOfRunId: parentId,
+      scheduledRetryReason: "runner_revision_wait",
+      scheduledRetryAttempt: 1,
+    });
+
+    const scheduledProjections = await executionProjectionsForRuns(db, companyId, [parentId], now);
+    expect(scheduledProjections.get(parentId)).toMatchObject({
+      phase: "completed",
+      label: "Continued in another run",
+      successorRunId: childId,
+      recoveryOwner: null,
+    });
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now }).where(eq(heartbeatRuns.id, childId));
+    const succeededProjections = await executionProjectionsForRuns(db, companyId, [parentId], now);
+    expect(succeededProjections.get(parentId)).toMatchObject({
+      phase: "completed",
+      label: "Continued in another run",
+      successorRunId: childId,
+      recoveryOwner: null,
+    });
+  });
+
+  it("uses a bounded partial index on runner_revision_wait successor lookups regardless of company history", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Revision plan check", issuePrefix: `Q${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner plan agent", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Plan test issue", assigneeAgentId: agentId, status: "in_progress" });
+
+    const history = Array.from({ length: 500 }, () => ({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      issueId,
+      runtimeMode: "native" as const,
+      status: "succeeded" as const,
+      startedAt: now,
+      finishedAt: now,
+    }));
+    await db.insert(heartbeatRuns).values(history);
+
+    await db.insert(heartbeatRuns).values({
+      id: parentId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      startedAt: now,
+      finishedAt: now,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: childId,
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      runtimeMode: "native",
+      status: "succeeded",
+      retryOfRunId: parentId,
+      scheduledRetryReason: "runner_revision_wait",
+      scheduledRetryAttempt: 1,
+      startedAt: now,
+      finishedAt: now,
+    });
+
+    const captured: Array<{ sql: string; params: unknown[] }> = [];
+    const session = (db as unknown as { session: { prepareQuery: (query: { sql: string; params: unknown[] }, ...rest: unknown[]) => unknown } }).session;
+    const originalPrepare = session.prepareQuery.bind(session);
+    session.prepareQuery = (query, ...rest) => {
+      if (
+        query.sql.includes("scheduled_retry_reason") &&
+        (query.sql.includes("runner_revision_wait") || query.params.includes("runner_revision_wait"))
+      ) {
+        captured.push({ sql: query.sql, params: query.params });
+      }
+      return originalPrepare(query, ...rest);
+    };
+    try {
+      const projections = await executionProjectionsForRuns(db, companyId, [parentId], now);
+      expect(projections.get(parentId)?.successorRunId).toBe(childId);
+    } finally {
+      session.prepareQuery = originalPrepare;
+    }
+
+    expect(captured.length).toBe(1);
+    const targetQuery = captured[0]!;
+    await db.execute(sql`ANALYZE heartbeat_runs`);
+
+    const literal = (value: unknown): string => {
+      if (Array.isArray(value)) {
+        const isUuid = value.length > 0 && typeof value[0] === "string" && /^[0-9a-f-]{36}$/i.test(value[0]);
+        return isUuid
+          ? `ARRAY[${value.map((v) => `'${String(v)}'::uuid`).join(",")}]::uuid[]`
+          : `ARRAY[${value.map((v) => `'${String(v).replaceAll("'", "''")}'::text`).join(",")}]::text[]`;
+      }
+      if (typeof value === "string" && /^[0-9a-f-]{36}$/i.test(value)) return `'${value}'::uuid`;
+      return `'${String(value).replaceAll("'", "''")}'::text`;
+    };
+    const paramTypes = targetQuery.params.map((value) => {
+      if (Array.isArray(value)) {
+        const isUuid = value.length > 0 && typeof value[0] === "string" && /^[0-9a-f-]{36}$/i.test(value[0]);
+        return isUuid ? "uuid[]" : "text[]";
+      }
+      if (typeof value === "string" && /^[0-9a-f-]{36}$/i.test(value)) return "uuid";
+      return "text";
+    });
+
+    const client = (db as unknown as {
+      $client: {
+        begin: <T>(fn: (tx: { unsafe: (q: string, p?: unknown[]) => Promise<Array<{ "QUERY PLAN": string }>> }) => Promise<T>) => Promise<T>;
+      };
+    }).$client;
+    const planText = await client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL plan_cache_mode = 'force_generic_plan'");
+      const prepName = `rev_wait_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      await tx.unsafe(`PREPARE ${prepName} (${paramTypes.join(", ")}) AS ${targetQuery.sql}`);
+      const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${prepName}(${targetQuery.params.map(literal).join(", ")})`);
+      await tx.unsafe(`DEALLOCATE ${prepName}`);
+      return rows.map((r) => r["QUERY PLAN"]).join("\n");
+    });
+
+    expect(planText).toContain("heartbeat_runs_company_revision_wait_retry_of_idx");
+    expect(planText).not.toContain("Seq Scan on heartbeat_runs");
   });
 });

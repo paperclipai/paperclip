@@ -8,7 +8,9 @@ import { redactSensitiveText } from "../redaction.js";
 
 // Bound sanitization work, not the amount silently delivered. The Board accepts
 // 100k UTF-16 units; expansion from redaction/mention neutralization is allowed.
-const MAX_TEXT_INPUT_LENGTH = 1_000_000;
+export const MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH = 1_000_000;
+const MAX_TEXT_INPUT_LENGTH = MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH;
+export const MAX_HTML_ARTIFACT_INPUT_LENGTH = 2_500_000;
 const MAX_TEXT_OUTPUT_LENGTH = 4_000_000;
 const MAX_ATTACHMENTS = 20;
 const MAX_CARD_ACTIONS = 12;
@@ -46,6 +48,16 @@ const KNOWN_CREDENTIAL_RE =
   /\b(?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|gh(?:p|o|u|s|r)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g;
 const LABELED_CREDENTIAL_RE =
   /\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|webhook[-_ ]?secret|token|secret|password|passwd|credential)\b(\s*(?:=|:)\s*)(?!\[REDACTED\])(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s,;}\]]+)/gi;
+const TRAILING_CREDENTIAL_LABEL_RE =
+  /\b(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|webhook[-_ ]?secret|token|secret|password|passwd|credential)\b\s*(?:=|:)\s*$/i;
+const LEADING_CREDENTIAL_VALUE_RE =
+  /^(\s*)(?!\[REDACTED\])(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s,;}\]]+)/;
+const HTML_HIDDEN_HEADING_TEXT_RE =
+  /^(?:analysis|thinking|reasoning|chain[- ]of[- ]thought|internal(?: notes?)?|tool (?:trace|calls?|results?)|debug(?: logs?)?|raw logs?)\s*:?$/i;
+const HTML_DATA_IMAGE_URI_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,/i;
+const HTML_ATTR_RE =
+  /(\s[a-zA-Z_:][-a-zA-Z0-9_:.]*\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
 const CONNECTION_STRING_RE =
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp):\/\/[^\s<>()]+/gi;
 
@@ -54,6 +66,10 @@ const AUTOLINK_RE = /<(https?:\/\/[^\s<>]+)>/gi;
 const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
 const UNSAFE_SCHEME_RE =
   /\b(?:javascript|data|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
+const HTML_UNSAFE_SCHEME_RE =
+  /\b(?:javascript|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
+const HTML_NON_IMAGE_DATA_URI_RE =
+  /\bdata:(?!image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,)[^\s<>"'`)\]]+/gi;
 const PROVIDER_BROADCAST_RE = /@(channel|here|everyone|all)\b/gi;
 const SLACK_BROADCAST_RE = /<!(channel|here|everyone|group)>/gi;
 
@@ -106,6 +122,7 @@ export interface ChatPublicationProjectionInput {
       title: string;
       body?: string | null;
       actions?: readonly SafeExternalChatCardAction[] | null;
+      selection?: SafeExternalChatCard["selection"];
     };
   } | null;
 }
@@ -231,8 +248,23 @@ function sanitizeCredentialText(input: string): string {
 }
 
 function truncateByCodePoint(input: string, limit: number): string {
+  if (limit <= 0) return "";
   if (input.length <= limit) return input;
-  return Array.from(input).slice(0, limit).join("");
+  let codePoints = 0;
+  let index = 0;
+  const len = input.length;
+  while (index < len && codePoints < limit) {
+    const code = input.charCodeAt(index);
+    index +=
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      index + 1 < len &&
+      (input.charCodeAt(index + 1) & 0xfc00) === 0xdc00
+        ? 2
+        : 1;
+    codePoints += 1;
+  }
+  return index >= len ? input : input.slice(0, index);
 }
 
 /**
@@ -268,6 +300,121 @@ export function projectSafeChatPublicationText(input: string): string {
     );
   }
   return output;
+}
+
+function stripHtmlHiddenSections(input: string): string {
+  const tokenRe =
+    /<h([1-6])(?:\s[^>]*)?>([\s\S]*?)<\/h\1>|<\/(?:section|article|main|body)>/gi;
+  let result = "";
+  let cursor = 0;
+  let hiddenLevel: number | null = null;
+  for (const match of input.matchAll(tokenRe)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (hiddenLevel === null) {
+      result += input.slice(cursor, start);
+    }
+    const levelStr = match[1];
+    if (levelStr) {
+      const level = Number(levelStr);
+      const headingText = (match[2] ?? "").replace(/<[^>]+>/g, "").trim();
+      if (hiddenLevel !== null && level <= hiddenLevel) {
+        hiddenLevel = null;
+      }
+      if (hiddenLevel === null) {
+        if (HTML_HIDDEN_HEADING_TEXT_RE.test(headingText)) {
+          hiddenLevel = level;
+        } else {
+          result += match[0];
+        }
+      }
+    } else {
+      hiddenLevel = null;
+      result += match[0];
+    }
+    cursor = end;
+  }
+  if (hiddenLevel === null) {
+    result += input.slice(cursor);
+  }
+  return result;
+}
+
+function sanitizeHtmlUrls(input: string): string {
+  return input
+    .replace(PLAIN_HTTP_URL_RE, (href) => {
+      const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
+      const candidate = trailing ? href.slice(0, -trailing.length) : href;
+      return `${sanitizeExternalChatUrl(candidate) ?? "[link removed]"}${trailing}`;
+    })
+    .replace(HTML_UNSAFE_SCHEME_RE, "[link removed]")
+    .replace(HTML_NON_IMAGE_DATA_URI_RE, "[link removed]");
+}
+
+function sanitizeHtmlTag(tag: string): string {
+  return tag.replace(
+    HTML_ATTR_RE,
+    (
+      full,
+      prefix: string,
+      doubleQuoted?: string,
+      singleQuoted?: string,
+      unquoted?: string,
+    ) => {
+      const quote =
+        doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+      const value = doubleQuoted ?? singleQuoted ?? unquoted ?? "";
+      if (HTML_DATA_IMAGE_URI_RE.test(value.trim())) return full;
+      const safe = sanitizeCredentialText(sanitizeHtmlUrls(value));
+      return `${prefix}${quote}${safe}${quote}`;
+    },
+  );
+}
+
+/**
+ * Sanitize self-contained HTML pull request artifacts using the same hidden-block,
+ * hidden-section, URL, and credential redaction rules as external chat text, while
+ * preserving HTML tags and explicit base64 data:image/* assets.
+ */
+export function projectSafeHtmlArtifactPublication(input: string): string {
+  if (input.length > MAX_HTML_ARTIFACT_INPUT_LENGTH) {
+    throw new UnsafeChatPublicationError(
+      "External HTML artifact exceeds its processing limit",
+    );
+  }
+  let output = input.replace(/<\|[^|\r\n]{1,80}\|>/g, "");
+  for (const pattern of HIDDEN_BLOCKS) {
+    output = output.replace(pattern, "");
+  }
+  output = stripHtmlHiddenSections(output);
+
+  // Tokenize into HTML tags vs text nodes so credential/URL redaction never
+  // consumes surrounding markup, while still catching secrets wrapped in tags
+  // immediately after a credential label (e.g. `password: <code>secret</code>`).
+  const tokens = output.split(/(<[^>]+>)/g);
+  let expectCredentialValue = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (!token) continue;
+    if (token.startsWith("<") && token.endsWith(">")) {
+      tokens[i] = sanitizeHtmlTag(token);
+      if (/^<\/(?:p|div|li|tr|td|th|h[1-6]|section|article|blockquote)\b/i.test(token)) {
+        expectCredentialValue = false;
+      }
+      continue;
+    }
+    let text = sanitizeHtmlUrls(token);
+    if (expectCredentialValue && text.trim().length > 0) {
+      text = text.replace(LEADING_CREDENTIAL_VALUE_RE, "$1[REDACTED]");
+      expectCredentialValue = false;
+    }
+    text = sanitizeCredentialText(text);
+    if (TRAILING_CREDENTIAL_LABEL_RE.test(text)) {
+      expectCredentialValue = true;
+    }
+    tokens[i] = text;
+  }
+  return tokens.join("");
 }
 
 function projectAttachmentIds(
@@ -323,6 +470,28 @@ function projectCard(
     );
   }
 
+  const selection = input.card.selection;
+  if (selection && (typeof selection.actionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.actionId) ||
+    (selection.prevActionId !== undefined && (typeof selection.prevActionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.prevActionId))) ||
+    (selection.nextActionId !== undefined && (typeof selection.nextActionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.nextActionId))) ||
+    !Array.isArray(selection.options) || selection.options.length < 1 || selection.options.length > 100 ||
+    selection.options.some(option => !option || typeof option.actionId !== "string" || !SAFE_IDENTIFIER_RE.test(option.actionId)) ||
+    new Set(selection.options.map(option => option.actionId)).size !== selection.options.length)) {
+    throw new UnsafeChatPublicationError("External chat selection is invalid");
+  }
+  const safeSelection = selection ? {
+    actionId: selection.actionId,
+    ...(selection.multiple ? { multiple: true, submitLabel: truncateByCodePoint(projectSafeChatPublicationText(selection.submitLabel ?? "Submit"), 75) } : {}),
+    ...(selection.prevActionId ? { prevActionId: selection.prevActionId } : {}),
+    ...(selection.nextActionId ? { nextActionId: selection.nextActionId } : {}),
+    label: truncateByCodePoint(projectSafeChatPublicationText(selection.label), 150),
+    options: selection.options.map(option => ({
+      ...(option.selected === true ? { selected: true } : {}),
+      actionId: option.actionId,
+      label: truncateByCodePoint(projectSafeChatPublicationText(option.label), 75),
+      ...(option.description ? { description: truncateByCodePoint(projectSafeChatPublicationText(option.description), 75) } : {}),
+    })),
+  } : undefined;
   const actions: SafeExternalChatCardAction[] = [];
   for (const action of rawActions) {
     const label = truncateByCodePoint(
@@ -368,6 +537,7 @@ function projectCard(
       title,
       ...(body ? { body } : {}),
       ...(actions.length ? { actions } : {}),
+      ...(safeSelection ? { selection: safeSelection } : {}),
     },
   };
 }

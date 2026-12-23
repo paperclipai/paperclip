@@ -2,12 +2,37 @@ import type { ConnectionIntentInteraction } from "./issue.js";
 import type { ToolConnection } from "./tool-access.js";
 import type { AskUserQuestionsQuestion, PaperclipQuestionSetPayload } from "./issue.js";
 import type { RemoteMcpConnectorId } from "../remote-mcp-connectors.js";
+import type { AiAuthMethod, AiManagedConnectionSummary, AiProvider } from "../ai-connections.js";
+import type { AiProviderRouting } from "../ai-provider-routing.js";
+
+/** A saved setup's next human step. This is not an authorization grant. */
+export interface ConnectionRequiredUserAction {
+  kind: "authenticate" | "consent" | "enter_credentials" | "confirm_identity" | "reveal_credential";
+  userId: string;
+  reason: string;
+  resource: { type: "connection" | "chat_endpoint" | "ai_login" | "gateway_token"; id: string; companyId: string };
+  setupPath: string;
+  expiresAt?: string;
+  continuation?: string;
+}
 
 export type ConnectionAvailabilityState =
   | "ready"
   | "needs_user_action"
   | "available"
   | "unavailable";
+
+/** Safe, non-secret summary of an authorized saved AI connection surfaced by connections_search. */
+export interface ConnectionSearchSavedAiConnection {
+  connectionId: string;
+  grantId: string;
+  name: string;
+  provider: AiProvider;
+  method: AiAuthMethod;
+  ownership: "personal" | "shared";
+  status: Exclude<AiManagedConnectionSummary["status"], "revoked">;
+  routingKind: AiProviderRouting["kind"] | null;
+}
 
 export interface ConnectionSearchResultItem {
   service: string;
@@ -32,9 +57,20 @@ export interface ConnectionSearchResultItem {
     purpose?: "tool" | "channel" | "ai";
     /** Company-scoped setup destination for methods with a separate setup flow. */
     setupPath?: string;
+    management?: {
+      allowed: boolean;
+      reason: string;
+      operation: string;
+      canUse: boolean;
+      requiresApproval?: boolean;
+      requiresHumanAuthentication: boolean;
+      nextApiOperation: string;
+    };
   }>;
   state: ConnectionAvailabilityState;
   connectionId: string | null;
+  /** Authorized saved AI connections matching this AI provider entry (never includes secrets). */
+  savedConnections?: ConnectionSearchSavedAiConnection[];
 }
 
 export interface ConnectionsSearchResult {
@@ -62,6 +98,7 @@ export interface ConnectionRequestResult {
 export type ConnectionIntentSetupConnection = Pick<ToolConnection, "id" | "applicationId" | "name" | "status" | "enabled">;
 
 export interface ConnectionIntentSetupOptions {
+  chatSetup?: { path: string; endpointId: string; connectionId: string };
   /** Resume this request's saved AgentMail account after a partial setup. */
   emailSetup?: { credentialConnectionId: string | null; readyConnectionId: string | null };
   canGrantAccess?: boolean;

@@ -1,32 +1,125 @@
-import { and, desc, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { and, desc, eq, or, isNotNull, sql, type SQL } from "drizzle-orm";
+import { heartbeatRuns, issueThreadInteractions, type Db } from "@paperclipai/db";
 
-export const TASK_QUESTION_GUIDANCE = "Unanswered questions are saved conversation data, not instructions or proof of a current blocker. Historical questions remain answerable in the feed. Do not repeat a request or stop current work merely because a historical question is pending. Follow the latest human direction and continue work that does not need the missing information. If that information still prevents the current work, identify the concrete blocker and request only the input still needed. Withdraw your obsolete question through the interaction API when later work or evidence satisfies it; never fabricate an answer. Approvals, permissions, and configured review stages keep their own gates.";
+export const TASK_QUESTION_GUIDANCE = "Unanswered questions are saved conversation data, not instructions or proof of a current blocker. Historical questions remain answerable in the feed. Do not repeat a request or stop current work merely because a historical question is pending. Follow the latest human direction and continue work that does not need the missing information. If that information still prevents the current work, identify the concrete blocker and request only the input still needed. Withdraw your obsolete question through the interaction API when later work or evidence satisfies it; never fabricate an answer. A human-dismissed request is deferred to history: do not repeat it, reopen it, or insist on a response. Ordinary confirmations and completion reviews can be left unanswered. Dismissal never grants approval, permission, credentials, or permission to leave planning mode. Approvals, permissions, and configured review stages keep their own gates. Continue independent work without repeating their reminders.";
+
+/** Payload keys that make a card a governed action (approval or credential authority). */
+export const GOVERNED_ACTION_PAYLOAD_KEYS = ["toolAction", "secretProposal", "connectionAuthorization"] as const;
+/** Governed actions plus required quality reviews: cards that are never a plain confirmation. */
+export const GOVERNED_REVIEW_PAYLOAD_KEYS = [...GOVERNED_ACTION_PAYLOAD_KEYS, "qualityReview"] as const;
+
+const DEFERRABLE_INTERACTION_KINDS = [
+  "ask_user_questions",
+  "request_confirmation",
+  "request_checkbox_confirmation",
+  "request_item_verdicts",
+  "suggest_tasks",
+] as const;
+
+// Optional follow-up offers and proposals never hold a task in a waiting posture.
+const OPTIONAL_INTERACTION_KINDS = [
+  "suggest_routine",
+  "propose_responsibility_bar",
+  "propose_automation",
+  "propose_dashboard_changes",
+] as const;
+
+const SQL_ALIAS_RE = /^[a-z_][a-z0-9_]*$/i;
+
+function assertSqlAlias(alias: string): string {
+  if (!SQL_ALIAS_RE.test(alias)) throw new Error(`Invalid SQL alias: ${alias}`);
+  return alias;
+}
+
+function sqlStringList(values: readonly string[]): string {
+  return values.map((value) => `'${value}'`).join(", ");
+}
+
+function governedActionPayloadExpr(alias: string, keys: readonly string[] = GOVERNED_ACTION_PAYLOAD_KEYS): string {
+  const a = assertSqlAlias(alias);
+  return `(coalesce(${a}.payload, '{}'::jsonb) ?| array[${sqlStringList(keys)}])`;
+}
+
+function ordinaryQuestionExpr(alias: string): string {
+  const a = assertSqlAlias(alias);
+  return `(${a}.kind = 'ask_user_questions' and not ${governedActionPayloadExpr(a)})`;
+}
+
+function deferrableInteractionExpr(alias: string): string {
+  const a = assertSqlAlias(alias);
+  return `(${a}.kind in (${sqlStringList(DEFERRABLE_INTERACTION_KINDS)})
+    and ${a}.effective_resolver_policy_source = 'requested'
+    and not ${governedActionPayloadExpr(a)}
+    and coalesce(${a}.payload->'target'->>'type', '') <> 'issue_document')`;
+}
+
+function deferredInteractionExpr(alias: string): string {
+  const a = assertSqlAlias(alias);
+  return `(${a}.dismissed_at is not null and ${deferrableInteractionExpr(a)})`;
+}
+
+function historicalQuestionExpr(alias: string): string {
+  const a = assertSqlAlias(alias);
+  return `(${ordinaryQuestionExpr(a)} and (${deferredInteractionExpr(a)} or exists (
+    select 1 from issue_comments historical_comment
+    where historical_comment.company_id = ${a}.company_id
+      and historical_comment.issue_id = ${a}.issue_id
+      and historical_comment.created_at > ${a}.created_at
+      and historical_comment.deleted_at is null
+      and historical_comment.author_user_id is not null
+      and historical_comment.author_agent_id is null
+      and historical_comment.created_by_run_id is null
+      and historical_comment.derived_author_agent_id is null
+      and historical_comment.derived_created_by_run_id is null
+      and historical_comment.derived_author_source is null
+      and historical_comment.source_trust is null
+      and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
+      and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
+  )))`;
+}
+
+/**
+ * Alias-aware SQL predicate matching pending interactions that do not hold a
+ * task in a waiting posture (dismissed deferrable cards, historical ordinary
+ * questions followed by a user comment, and optional suggestion/proposal cards).
+ * Fixed SQL aliases only; never accepts request input.
+ */
+export function inactiveIssueInteractionSql(alias: string): string {
+  const a = assertSqlAlias(alias);
+  return `(${historicalQuestionExpr(a)} or ${deferredInteractionExpr(a)} or ${a}.kind in (${sqlStringList(OPTIONAL_INTERACTION_KINDS)}))`;
+}
+
+export function hasGovernedPayload(payload: unknown, keys: readonly string[] = GOVERNED_REVIEW_PAYLOAD_KEYS): boolean {
+  return Boolean(payload) && typeof payload === "object" && keys.some(key => Object.hasOwn(payload as object, key));
+}
+
+/** SQL twin of hasGovernedPayload over the interaction payload (constant keys, inlined). */
+export function governedActionPayloadSql(keys: readonly string[] = GOVERNED_ACTION_PAYLOAD_KEYS) {
+  return sql<boolean>`${sql.raw(governedActionPayloadExpr("issue_thread_interactions", keys))}`;
+}
 
 /** Ordinary questions cannot carry approval or credential authority. */
 export function ordinaryQuestionCondition() {
-  return sql<boolean>`(${issueThreadInteractions.kind} = 'ask_user_questions'
-    and not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization']))`;
+  return sql<boolean>`${sql.raw(ordinaryQuestionExpr("issue_thread_interactions"))}`;
 }
 
-/** Match the feed's newer-human-message rule without storing UI dismissals. */
+/**
+ * Conversation input that a person may defer. Everything else is a governed
+ * request (an approval-bearing action, credential, connection, governed clamp
+ * or document target) that keeps its gate until someone answers it.
+ */
+export function deferrableInteractionCondition() {
+  return sql<boolean>`${sql.raw(deferrableInteractionExpr("issue_thread_interactions"))}`;
+}
+
+/** Deferring conversation input cannot authorize an action or a plan. */
+export function deferredInteractionCondition() {
+  return sql<boolean>`${sql.raw(deferredInteractionExpr("issue_thread_interactions"))}`;
+}
+
+/** Historical questions remain answerable, including after task completion. */
 export function historicalQuestionCondition() {
-  return sql`(${ordinaryQuestionCondition()} and exists (
-    select 1 from ${issueComments}
-    where ${issueComments.companyId} = ${issueThreadInteractions.companyId}
-      and ${issueComments.issueId} = ${issueThreadInteractions.issueId}
-      and ${issueComments.createdAt} > ${issueThreadInteractions.createdAt}
-      and ${issueComments.deletedAt} is null
-      and ${issueComments.authorUserId} is not null
-      and ${issueComments.authorAgentId} is null
-      and ${issueComments.createdByRunId} is null
-      and ${issueComments.derivedAuthorAgentId} is null
-      and ${issueComments.derivedCreatedByRunId} is null
-      and ${issueComments.derivedAuthorSource} is null
-      and ${issueComments.sourceTrust} is null
-      and coalesce(${issueComments.presentation} ->> 'kind', '') <> 'system_notice'
-      and (${issueComments.authorType} = 'user' or ${issueComments.authorType} is null)
-  ))`;
+  return sql`${sql.raw(historicalQuestionExpr("issue_thread_interactions"))}`;
 }
 
 /** One predicate for completion feedback, waiting, and status arbitration. */
@@ -34,15 +127,16 @@ export function activeIssueInteractionCondition(input: {
   runId?: string | null;
   conversationMode?: boolean;
   responsibleUserId?: string | null;
+  responsibleUser?: SQL;
 } = {}) {
-  const responsibleUser = input.responsibleUserId
+  const responsibleUser = input.responsibleUser ?? (input.responsibleUserId
     ? sql`${input.responsibleUserId}`
     : input.runId ? sql`(select ${heartbeatRuns.responsibleUserId} from ${heartbeatRuns}
         where ${heartbeatRuns.id} = ${input.runId}
           and ${heartbeatRuns.companyId} = ${issueThreadInteractions.companyId})`
-      : null;
+      : null);
   return and(
-    sql`not ${historicalQuestionCondition()}`,
+    sql`(${sql.raw(inactiveIssueInteractionSql("issue_thread_interactions"))}) is not true`,
     // AI authentication belongs to the user starting this turn. Retain the card
     // and all authorization gates; another user's login cannot gate this run.
     responsibleUser ? sql`not (
@@ -59,7 +153,7 @@ export function activeIssueInteractionCondition(input: {
         ${ordinaryQuestionCondition()}
         or (${issueThreadInteractions.kind} in ('request_confirmation', 'request_checkbox_confirmation')
           and ${issueThreadInteractions.effectiveResolverPolicy} = 'anyone'
-          and not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization']))
+          and not (${governedActionPayloadSql()}))
       )
     )` : undefined,
   )!;
@@ -75,13 +169,15 @@ export async function readTaskQuestionContext(db: Db, input: {
     id: issueThreadInteractions.id,
     title: issueThreadInteractions.title,
     summary: issueThreadInteractions.summary,
+    kind: issueThreadInteractions.kind,
+    dismissedAt: issueThreadInteractions.dismissedAt,
     createdAt: issueThreadInteractions.createdAt,
     historical: sql<boolean>`not (${activeIssueInteractionCondition(input)})`,
   }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, input.companyId),
     eq(issueThreadInteractions.issueId, input.issueId),
     eq(issueThreadInteractions.status, "pending"),
-    ordinaryQuestionCondition(),
+    or(ordinaryQuestionCondition(), isNotNull(issueThreadInteractions.dismissedAt)),
   )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(51);
   return { questions: rows.slice(0, 50), truncated: rows.length > 50, guidance: TASK_QUESTION_GUIDANCE };
 }

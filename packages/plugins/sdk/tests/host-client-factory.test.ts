@@ -4,9 +4,28 @@ import type { HostServices } from "../src/host-client-factory.js";
 import {
   CapabilityDeniedError,
   createHostClientHandlers,
+  getRequiredCapability,
   InvocationScopeDeniedError,
 } from "../src/host-client-factory.js";
 import { PLUGIN_RPC_ERROR_CODES } from "../src/protocol.js";
+
+it("enforces the declared capability before any host service can run", async () => {
+  const pluginId = "paperclip.test";
+  const handlers = createHostClientHandlers({ pluginId, capabilities: [], services: {} as HostServices });
+  const ungated = [];
+  for (const method of Object.keys(handlers) as (keyof typeof handlers)[]) {
+    const capability = getRequiredCapability(method);
+    if (capability === null) {
+      ungated.push(method);
+      continue;
+    }
+    // No payload or service should be needed to refuse an unauthorized call.
+    await expect(handlers[method]({} as never), method).rejects.toThrow(
+      new CapabilityDeniedError(pluginId, method, capability),
+    );
+  }
+  expect(ungated.sort()).toEqual(["config.get", "entities.list", "entities.upsert", "localFolders.declarations", "log"]);
+});
 
 describe("createHostClientHandlers invocation company scope", () => {
   it("rejects worker-selected config and secret company ids without a host invocation scope", async () => {
@@ -343,6 +362,18 @@ describe("createHostClientHandlers capability gating for LOOA-641 methods", () =
     expect(respondInteraction).toHaveBeenCalledOnce();
   });
 
+  it("gates startup stage reports on environment.drivers.register", async () => {
+    const reportStartupStage = vi.fn(async () => undefined);
+    const services = { environmentTasks: { reportStartupStage } } as unknown as HostServices;
+    const params = { taskId: "task-a", stage: "starting_environment" as const };
+    const denied = createHostClientHandlers({ pluginId: "paperclip.test", capabilities: ["issues.read"], services });
+    await expect(denied["environmentTasks.reportStartupStage"](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    expect(reportStartupStage).not.toHaveBeenCalled();
+    const allowed = createHostClientHandlers({ pluginId: "paperclip.test", capabilities: ["environment.drivers.register"], services });
+    await expect(allowed["environmentTasks.reportStartupStage"](params, context)).resolves.toBeUndefined();
+    expect(reportStartupStage).toHaveBeenCalledExactlyOnceWith(params);
+  });
+
   it("denies approvals.decide without approvals.respond", async () => {
     const decide = vi.fn(async () => ({ approval: { id: "a" }, applied: true }));
     const services = { approvals: { decide } } as unknown as HostServices;
@@ -416,5 +447,61 @@ describe("createHostClientHandlers capability gating for LOOA-641 methods", () =
       handlers["approvals.list"]({ companyId: "company-b" }, context),
     ).rejects.toBeInstanceOf(InvocationScopeDeniedError);
     expect(list).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("agent runtime reader", () => {
+  it.each(["getRuntime", "getRuntimeIdentity"] as const)("requires lifecycle capability and invocation company for %s", async method => {
+    const getRuntime = vi.fn(async () => null);
+    const services = { agents: { [method]: getRuntime } } as unknown as HostServices;
+    const params = { companyId: "company-a", agentId: "agent-a" };
+    const context = { invocationScope: { companyId: "company-a" } };
+    const denied = createHostClientHandlers({ pluginId: "runtime", capabilities: ["agents.read"], services });
+    await expect(denied[`agents.${method}`](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    const allowed = createHostClientHandlers({ pluginId: "runtime", capabilities: ["agents.lifecycle.manage"], services });
+    await expect(allowed[`agents.${method}`](params, { invocationScope: { companyId: "other" } })).rejects.toBeInstanceOf(InvocationScopeDeniedError);
+    expect(getRuntime).not.toHaveBeenCalled();
+    await expect(allowed[`agents.${method}`](params, context)).resolves.toBeNull();
+    expect(getRuntime).toHaveBeenCalledOnce();
+  });
+});
+
+describe("project instance secrets", () => {
+  it("requires the capability and host-authorized company scope", async () => {
+    const getInstanceSecrets = vi.fn(async () => ({ mount_grants: "fixture" }));
+    const services = { projects: { getInstanceSecrets } } as unknown as HostServices;
+    const params = { companyId: "company-a", projectId: "project-a" };
+    const context = { invocationScope: { companyId: "company-a" } };
+    const denied = createHostClientHandlers({ pluginId: "fixture", capabilities: [], services });
+    await expect(denied["projects.getInstanceSecrets"](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    const allowed = createHostClientHandlers({ pluginId: "fixture", capabilities: ["projects.instance-secrets"], services });
+    await expect(allowed["projects.getInstanceSecrets"](params)).rejects.toBeInstanceOf(InvocationScopeDeniedError);
+    await expect(allowed["projects.getInstanceSecrets"](params, { invocationScope: { companyId: "other" } })).rejects.toBeInstanceOf(InvocationScopeDeniedError);
+    expect(getInstanceSecrets).not.toHaveBeenCalled();
+    await expect(allowed["projects.getInstanceSecrets"](params, context)).resolves.toEqual({ mount_grants: "fixture" });
+    expect(getInstanceSecrets).toHaveBeenCalledWith(params);
+  });
+});
+
+describe("project Git credentials", () => {
+  it("requires capability, company, project and repository scope before calling credential services", async () => {
+    const resolveGitCredential = vi.fn(async () => "transient-token");
+    const services = { projects: { resolveGitCredential } } as unknown as HostServices;
+    const params = { companyId: "company-a", projectId: "project-a", workspaceId: "workspace-a" };
+    const context = { invocationScope: { companyId: "company-a", projectGit: { projectId: "project-a", workspaceId: "workspace-a", runId: "run-a", agentId: "agent-a" } } };
+    const denied = createHostClientHandlers({ pluginId: "fixture", capabilities: [], services });
+    await expect(denied["projects.resolveGitCredential"](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    const allowed = createHostClientHandlers({ pluginId: "fixture", capabilities: ["projects.git-credentials"], services });
+    for (const invalid of [undefined, { invocationScope: { companyId: "other" } },
+      { invocationScope: { companyId: "company-a" } },
+      { invocationScope: { companyId: "company-a", projectGit: { projectId: "other" } } },
+      { invocationScope: { companyId: "company-a", projectGit: { projectId: "project-a", workspaceId: "other" } } },
+      { ...context, invalidInvocationScope: true }]) {
+      await expect(allowed["projects.resolveGitCredential"](params, invalid)).rejects.toThrow();
+    }
+    expect(resolveGitCredential).not.toHaveBeenCalled();
+    await expect(allowed["projects.resolveGitCredential"](params, context)).resolves.toBe("transient-token");
+    expect(resolveGitCredential).toHaveBeenCalledWith(params, context);
   });
 });

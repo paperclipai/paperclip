@@ -1,5 +1,12 @@
+import { lockPhotonCompanyMutation } from "./imessage-photon/company-retirement.js";
+import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
+import { chatConnectionTransport } from "./provider-catalog.js";
+import type { ConnectionManagementContext } from "../connection-management.js";
 import { slackSetupState } from "./slack/setup.js";
-import { assertChatExecutionDefaultsAccess } from "../chat-execution-defaults.js";
+import {
+  assertChatExecutionDefaultsAccess,
+  normalizeChatExecutionDefaultsForProvider,
+} from "../chat-execution-defaults.js";
 
 import type { EndpointRow } from "./runtime-types.js";
 
@@ -18,7 +25,9 @@ import {
   desc,
   eq,
   ne,
+  sql,
 } from "drizzle-orm";
+import { preparedStatement } from "../prepared-statements.js";
 
 import type { Db } from "@paperclipai/db";
 
@@ -37,6 +46,7 @@ import type {
 } from "@paperclipai/shared";
 import {
   isAgentStatusInvokable,
+  isUuidLike,
 } from "@paperclipai/shared";
 
 import {
@@ -60,6 +70,40 @@ type ChatEndpointsOptions = {
   getWebhookPublicBaseUrl: () => string | null;
   slackRegistration: Pick<ReturnType<typeof slackChatRegistrationService>, "cleanup" | "managerGrants">;
 };
+const listActiveEndpointsStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(chatEndpoints.companyId, sql.placeholder("companyId")),
+        ne(chatEndpoints.status, "archived"),
+      ),
+    )
+    .orderBy(desc(chatEndpoints.updatedAt))
+    .prepare("chat_endpoints_list_active"),
+);
+
 export function createChatEndpoints(db: Db, options: ChatEndpointsOptions) {
   const { endpointRecord, CAPABILITIES, PROVIDER_LABELS, withCredentialMutationLease, getPublicBaseUrl, getWebhookPublicBaseUrl } = options;
 
@@ -84,6 +128,7 @@ function providerSetupState(
   const path = endpoint.provider === "speko" ? `/api/voice-webhooks/${endpoint.publicId}/tools` : `/api/chat-webhooks/${endpoint.publicId}/${endpoint.provider}`;
   const webhookUrl = publicBaseUrl ? `${publicBaseUrl}${path}` : null;
   const step = endpoint.status === "active" ? "complete" : endpoint.setup.step;
+  const rotationId: unknown = Reflect.get(endpoint.setup, "credentialRotationId");
   switch (endpoint.provider) {
     case "speko":
       return { step, providerUrl: "https://platform.speko.ai/", webhookUrl } as const;
@@ -102,6 +147,7 @@ function providerSetupState(
         providerUrl: "https://github.com/settings/installations",
         webhookUrl,
         webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        credentialRotationId: typeof rotationId === "string" && isUuidLike(rotationId) ? rotationId : null,
       } as const;
     case "discord":
       return {
@@ -122,6 +168,10 @@ function providerSetupState(
     case "telegram":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        telegramTransport: endpoint.setup.telegramTransport ?? null,
         providerUrl: endpoint.botUsername
           ? `https://t.me/${encodeURIComponent(endpoint.botUsername)}`
           : "https://t.me/BotFather",
@@ -155,7 +205,7 @@ function providerSetupState(
       botLabel: endpoint.botDisplayName ?? row.assignedAgentName,
       botAvatarUrl: endpoint.botAvatarUrl,
       communicationInstructions: endpoint.communicationInstructions,
-      executionDefaults: endpoint.executionDefaults,
+      executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, endpoint.executionDefaults),
       ...(endpoint.provider === "imessage-photon" && endpoint.botExternalId ? { photonAllocation: endpoint.botExternalId.startsWith("photon-project:") ? "shared" as const : "dedicated" as const } : {}),
       allowDirectMessages: endpoint.allowDirectMessages,
       requireAtMention: endpoint.requireAtMention,
@@ -192,36 +242,7 @@ function providerSetupState(
   }
 
   async function list(companyId: string) {
-    const rows = await db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(chatEndpoints.companyId, companyId),
-          ne(chatEndpoints.status, "archived"),
-        ),
-      )
-      .orderBy(desc(chatEndpoints.updatedAt));
+    const rows = await listActiveEndpointsStatement(db).execute({ companyId });
     return rows.map((row) => serializeEndpoint(row));
   }
 
@@ -240,10 +261,15 @@ function providerSetupState(
     companyId: string,
     input: CreateChatEndpointInput,
     actorUserId?: string | null,
+    managementContext?: ConnectionManagementContext,
   ) {
+    await managementContext?.reauthorize();
     if ((input.provider as string) === "agentmail") throw badRequest("Use the email inbox setup API for AgentMail");
     if ((input.slackApp || input.slackSetupMethod) && input.provider !== "slack") throw unprocessable("Slack app details only apply to Slack connections");
-    if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+    const defaultSlackMethod = input.provider === "slack"
+      ? await options.slackRegistration.managerGrants.defaultMethod(companyId)
+      : undefined;
+    if (input.slackSetupMethod === "managed" && defaultSlackMethod !== "managed") throw conflict("Managed Slack setup is unavailable");
     const agent = await db
       .select({ id: agents.id, name: agents.name, status: agents.status })
       .from(agents)
@@ -273,7 +299,9 @@ function providerSetupState(
     const name = (
       input.name?.trim() || `${PROVIDER_LABELS[input.provider]} — ${agent.name}`
     ).slice(0, 145);
-    await db.transaction(async (tx) => {
+    await managementContext?.reauthorize();
+      await db.transaction(async (tx) => {
+      await lockPhotonCompanyMutation(tx, companyId, input.provider);
       if (input.applicationId) {
         const application = await tx
           .select({
@@ -326,7 +354,7 @@ function providerSetupState(
         connectionKind: "managed",
         connectionPurpose: "channel",
         ownership: "customer",
-        transport: input.provider === "speko" ? "voice" : "chat_sdk",
+        transport: chatConnectionTransport(input.provider),
         authKind: "api_key",
         credentialPolicy: "shared",
         status: "draft",
@@ -355,15 +383,14 @@ function providerSetupState(
           step: "provider_setup",
           ...(input.provider === "slack"
             ? { slackApp: input.slackApp ?? defaultSlackAppConfiguration(agent.name),
-                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? options.slackRegistration.managerGrants.defaultMethod() }
+                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? defaultSlackMethod! }
             : {}),
         },
       });
     });
     await logActivity(db, {
       companyId,
-      actorType: "user",
-      actorId: actorUserId ?? "board",
+      ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
       action: "chat_endpoint.created",
       entityType: "tool_connection",
       entityId: connectionId,
@@ -380,7 +407,9 @@ function providerSetupState(
     endpointId: string,
     input: UpdateChatEndpointInput,
     actorUserId?: string | null,
+    managementContext?: ConnectionManagementContext,
   ) {
+    await managementContext?.reauthorize();
     const initial = await endpointRecord(endpointId);
     if (!initial) throw notFound("Chat endpoint not found");
     if (initial.endpoint.provider === "agentmail" && Object.keys(input).some((key) => key !== "executionDefaults")) throw badRequest("Use the email inbox API for AgentMail");
@@ -396,12 +425,12 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (existing.endpoint.provider !== "slack") {
-            throw unprocessable("Communication instructions are currently supported for Slack connections");
+          if (!["slack", "telegram"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack and Telegram connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }
-        if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+        if (input.slackSetupMethod === "managed" && (await options.slackRegistration.managerGrants.defaultMethod(existing.endpoint.companyId)) !== "managed") throw conflict("Managed Slack setup is unavailable");
         if (input.slackSetupMethod && (existing.endpoint.provider !== "slack" || existing.endpoint.botExternalId || existing.endpoint.status !== "draft")) {
           throw conflict("Setup method can only change before connecting the app");
         }
@@ -442,16 +471,26 @@ function providerSetupState(
           values.allowGroupChats = input.allowGroupChats;
         if (input.allowUnlinkedPeople !== undefined)
           values.allowUnlinkedPeople = input.allowUnlinkedPeople;
-        await db.transaction(async (tx) => {
+        await managementContext?.reauthorize();
+      await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          if ((input.allowDirectMessages === true && !existing.endpoint.allowDirectMessages)
+            || (input.allowGroupChats === true && !existing.endpoint.allowGroupChats)
+            || (input.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)) {
+            await notifyChatCompanyAuthorityChange(tx, { companyId: existing.endpoint.companyId });
+          }
           if (input.executionDefaults !== undefined) {
+            const normalizedExecutionDefaults = normalizeChatExecutionDefaultsForProvider(
+              existing.endpoint.provider,
+              input.executionDefaults,
+            );
             await assertChatExecutionDefaultsAccess(db, {
               companyId: existing.endpoint.companyId,
               assigneeAgentId: values.assignedAgentId ?? existing.endpoint.assignedAgentId,
-              actor: { type: "board", userId: actorUserId, source: actorUserId ? "session" : "local_implicit" },
-              defaults: input.executionDefaults,
+              actor: managementContext?.actor ?? { type: "board", userId: actorUserId, source: actorUserId ? "session" : "local_implicit" },
+              defaults: normalizedExecutionDefaults,
             }, tx);
-            values.executionDefaults = input.executionDefaults;
+            values.executionDefaults = normalizedExecutionDefaults;
           }
           await tx
             .update(chatEndpoints)
@@ -459,8 +498,7 @@ function providerSetupState(
             .where(eq(chatEndpoints.id, endpointId));
           await logActivity(tx as unknown as Db, {
             companyId: existing.endpoint.companyId,
-            actorType: "user",
-            actorId: actorUserId ?? "board",
+            ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
             action: "chat_endpoint.updated",
             entityType: "tool_connection",
             entityId: existing.endpoint.connectionId,

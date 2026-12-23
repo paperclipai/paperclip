@@ -1,10 +1,16 @@
+import { pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
+import { HttpError } from "../errors.js";
 import type { AdapterRuntimeCommandSpec, ServerAdapterModule } from "./types.js";
 import { parseAdapterModelsEnv } from "../services/adapter-models-env.js";
+import { isAiKeyVerificationFailureCode } from "../services/ai-api-key-failures.js";
+import { validateAiApiKey } from "../services/ai-api-key-test.js";
+import type { AdapterEnvironmentTestResult } from "@paperclipai/shared";
 import { stampClaudeAgentIdHeader } from "./claude-agent-id-header.js";
 import {
   buildSandboxNpmInstallCommand,
   getAdapterSessionManagement,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
+  PAPERCLIP_RUNNER_ACPX_PROFILES,
 } from "@paperclipai/adapter-utils";
 import type { AdapterLoginCapability } from "@paperclipai/adapter-utils";
 import { runAdapterExecutionTargetShellCommand } from "@paperclipai/adapter-utils/execution-target";
@@ -12,6 +18,7 @@ import {
   execute as claudeExecute,
   listClaudeSkills,
   syncClaudeSkills,
+  canDiscoverClaudeModels,
   listClaudeModels,
   refreshClaudeModels,
   testEnvironment as claudeTestEnvironment,
@@ -56,6 +63,7 @@ import {
   execute as cursorCloudExecute,
   getConfigSchema as getCursorCloudConfigSchema,
   sessionCodec as cursorCloudSessionCodec,
+  startsNoHostProcess as cursorCloudStartsNoHostProcess,
   testEnvironment as cursorCloudTestEnvironment,
 } from "@paperclipai/adapter-cursor-cloud/server";
 import { agentConfigurationDoc as cursorCloudAgentConfigurationDoc } from "@paperclipai/adapter-cursor-cloud";
@@ -113,12 +121,14 @@ import {
 } from "@paperclipai/adapter-opencode-local";
 import {
   execute as openclawGatewayExecute,
+  startsNoHostProcess as openclawGatewayStartsNoHostProcess,
   testEnvironment as openclawGatewayTestEnvironment,
 } from "@paperclipai/adapter-openclaw-gateway/server";
 import {
   agentConfigurationDoc as openclawGatewayAgentConfigurationDoc,
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
+import { gatewayAdapterNetwork } from "./gateway-network.js";
 import { listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
@@ -132,7 +142,9 @@ import {
 import { agentConfigurationDoc as piAgentConfigurationDoc } from "@paperclipai/adapter-pi-local";
 import { BUILTIN_ADAPTER_TYPES } from "./builtin-adapter-types.js";
 import { buildExternalAdapters } from "./plugin-loader.js";
-import { getDisabledAdapterTypes } from "../services/adapter-plugin-store.js";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { assertExternalAdapterCodeAllowed } from "../services/adapter-code-policy.js";
+import { NativeEnvironmentProbeCleanupError } from "../vendor/paperclip-runner/index.js";
 import { processAdapter } from "./process/index.js";
 import { httpAdapter } from "./http/index.js";
 import {
@@ -142,6 +154,33 @@ import {
   QUALIFIED_OPENCODE_RUNNER_VERSION,
   resolvePaperclipRunnerProviderProfile,
 } from "../services/native-runtime/provider-profile.js";
+
+async function verifyNativeAcpxApiKey(
+  config: Record<string, unknown>,
+  result: AdapterEnvironmentTestResult,
+): Promise<AdapterEnvironmentTestResult> {
+  const env = config.env as Record<string, unknown> | undefined;
+  const account = config.acpxAgent === "claude" ? { provider: "anthropic" as const, name: "Anthropic", key: "ANTHROPIC_API_KEY",
+    routing: ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] }
+    : config.acpxAgent === "grok" ? { provider: "xai" as const, name: "xAI", key: "XAI_API_KEY", routing: ["XAI_BASE_URL", "GROK_BASE_URL"] } : null;
+  if (!account || !env || typeof env[account.key] !== "string" || !env[account.key]
+    || config.managedAiRouting || config.managedAiConnection || account.routing.some(key => env[key])) return result;
+  try {
+    await validateAiApiKey(account.provider, env[account.key] as string);
+    return { ...result, checks: [...result.checks, {
+      code: "ai_connection_api_key_reverified", level: "info",
+      message: `${account.name} verified this API key. Model access is checked when the agent runs.`,
+    }] };
+  } catch (error) {
+    const details = error && typeof error === "object" && "details" in error
+      ? error.details as { code?: string } | undefined : undefined;
+    const code = isAiKeyVerificationFailureCode(details?.code) ? details.code : "ai_connection_verification_failed";
+    const reason = code !== "ai_connection_verification_failed" && error instanceof Error ? error.message : "Check the connection and try again.";
+    return { ...result, status: "fail", checks: [...result.checks, {
+      code, level: "error", message: `Could not verify the ${account.name} API key. ${reason}`,
+    }] };
+  }
+}
 
 function readConfiguredCommand(config: Record<string, unknown>, fallback: string): string {
   const value = typeof config.command === "string" ? config.command.trim() : "";
@@ -264,7 +303,7 @@ const claudeLocalAdapter: ServerAdapterModule = {
       packages: ["@agentclientprotocol/claude-agent-acp"],
     },
   },
-  listSkills: listClaudeSkills,
+  listSkills: listClaudeSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncClaudeSkills,
   sessionCodec: claudeSessionCodec,
   sessionManagement: getAdapterSessionManagement("claude_local") ?? undefined,
@@ -340,7 +379,7 @@ const codexLocalAdapter: ServerAdapterModule = {
       packages: ["@agentclientprotocol/codex-acp"],
     },
   },
-  listSkills: listCodexSkills,
+  listSkills: listCodexSkills, skillListingEnvKeys: [],
   syncSkills: syncCodexSkills,
   sessionCodec: codexSessionCodec,
   sessionManagement: getAdapterSessionManagement("codex_local") ?? undefined,
@@ -379,6 +418,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
             ? "amazon-bedrock"
         : ctx.config.provider === "acpx"
             ? "acpx"
+            : ctx.config.provider === "cursor_cloud" ? "cursor"
             : "codex",
       summary: message,
     };
@@ -386,7 +426,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
   async testEnvironment(context) {
     let profile: ReturnType<typeof resolvePaperclipRunnerProviderProfile>;
     try {
-      profile = resolvePaperclipRunnerProviderProfile(context.config);
+      profile = resolvePaperclipRunnerProviderProfile(context.config, { companyId: context.companyId });
     } catch (error) {
       const profileError = error instanceof PaperclipRunnerProviderProfileError
         ? error
@@ -405,23 +445,85 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
         }],
       };
     }
+    if (profile.provider !== "cursor_cloud" && context.executionTarget?.kind === "remote" && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) {
+      // Managed connections probe through testManagedEnvironment. This path has
+      // none, which a plugin Runner-task environment never runs.
+      return pluginRunnerAiConnectionRequiredTestResult("paperclip_runner");
+    }
+    if (profile.provider === "cursor_cloud") {
+      const failure = (code: string, message: string) => ({ adapterType: "paperclip_runner", status: "fail" as const, testedAt: new Date().toISOString(), checks: [{ code, level: "error" as const, message }] });
+      if (context.executionTarget?.kind === "remote") return failure("cursor_cloud_local_controller_required", "Select a local Paperclip controller. Cursor hosts the execution environment.");
+      const configuredEnv = context.config.env;
+      const binding = configuredEnv && typeof configuredEnv === "object" && !Array.isArray(configuredEnv)
+        ? (configuredEnv as Record<string, unknown>).CURSOR_API_KEY : undefined;
+      const apiKey = typeof binding === "string" ? binding : binding && typeof binding === "object" && "type" in binding && binding.type === "plain" && "value" in binding && typeof binding.value === "string" ? binding.value : "";
+      if (!apiKey.trim()) return failure("cursor_cloud_api_key_missing", "Bind a Cursor Cloud API key to CURSOR_API_KEY before testing.");
+      try {
+        const { remoteMcpRelayUrl } = await import("../services/native-runtime/remote-mcp-relay.js");
+        const { resolveCursorCloudPublicOrigin } = await import("../services/native-runtime/cursor-cloud-runtime.js");
+        const url = remoteMcpRelayUrl(resolveCursorCloudPublicOrigin() ?? "", "00000000-0000-4000-8000-000000000000");
+        const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", redirect: "error", signal: AbortSignal.timeout(5_000) });
+        await response.body?.cancel();
+        if (response.status !== 401) throw new Error("relay_unavailable");
+      } catch {
+        return failure("cursor_cloud_public_relay_unavailable", "Configure PAPERCLIP_PUBLIC_URL as a reachable HTTPS origin for /mcp/native-runs/. The callback must reject unauthenticated requests with HTTP 401. Expose only this callback path through the public proxy.");
+      }
+      try {
+        const { CursorCloudClient } = await import("../vendor/paperclip-runner/index.js");
+        const { items } = await new CursorCloudClient({ apiKey }).listModels();
+        const listed = items.some(item => item.id === profile.model || item.aliases?.includes(profile.model));
+        return { adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(), checks: [
+          { code: "cursor_cloud_account_ready", level: "info" as const, message: "The bound Cursor Cloud API key can read its model catalog. No prompt was sent." },
+          { code: listed ? "cursor_cloud_model_listed" : "cursor_cloud_model_unlisted", level: listed ? "info" as const : "warn" as const,
+            message: listed ? "The selected model appears in this account's catalog." : "The selected model is absent from the recommended catalog. Cursor will decide whether this exact model is available when it runs." },
+          { code: "cursor_cloud_model_identity_unverified", level: "warn" as const, message: "This experimental integration forwards the selected model; Cursor does not acknowledge the effective model. Cloud commands use Cursor-managed permissions." },
+        ] };
+      } catch { return failure("cursor_cloud_account_unavailable", "Cursor Cloud could not validate the bound key. Check its Cloud Agents access and retry."); }
+    }
+    if (profile.provider === "muse") {
+      return { adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
+        checks: [{ code: "muse_background_test_required", level: "warn" as const, message: "Muse manages its model and billing. Verify the paired receiver and independent background reply in Paperclip; this read-only check does not wake Muse." }] };
+    }
     if (profile.provider === "openai_dot") {
       return { adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
         checks: [{ code: "dot_event_test_required", level: "warn" as const, message: "Dot manages its model and billing. Validate the dedicated agent binding and event round trip in Paperclip; this read-only check does not wake the Dot." }] };
     }
     if (profile.provider === "acpx") {
-      if (["copilot"].includes(profile.acpxAgent)) {
-        // The profile resolver already validated the isolated host's exact
-        // qualification pair. Do not report a production readiness pass.
-        return {
-          adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
-          checks: [{ code: "acpx_candidate_qualification_only", level: "warn" as const,
-            message: "This exact candidate and model are admitted for operator-controlled qualification only. Verified runtime installation, bound credentials, and model access are checked before execution; production support remains pending." }],
-        };
-      }
       try {
-        if (profile.acpxAgent !== "claude" && profile.acpxAgent !== "grok" && profile.acpxAgent !== "cursor" && profile.acpxAgent !== "pi") throw new Error("Select Codex to use the native Codex runner.");
+        if (profile.acpxAgent === "antigravity") {
+          const { testAntigravityConnection } = await import("../services/antigravity-connection-probe.js");
+          return await testAntigravityConnection(context, profile.model);
+        }
+        if (profile.acpxAgent === "copilot") {
+          const configured = context.config.env;
+          const token = configured && typeof configured === "object" && !Array.isArray(configured)
+            ? (configured as Record<string, unknown>).COPILOT_GITHUB_TOKEN : undefined;
+          if (typeof token !== "string" || !token) {
+            return { adapterType: "paperclip_runner", status: "fail" as const, testedAt: new Date().toISOString(),
+              checks: [{ code: "COPILOT_AUTH_REQUIRED", level: "error" as const, message: "Select a saved Copilot token connection." }] };
+          }
+          const { probeCopilotExecutionTarget } = await import("../services/copilot-connection-probe.js");
+          await probeCopilotExecutionTarget(token, context.executionTarget, profile.model);
+          return { adapterType: "paperclip_runner", status: "pass" as const, testedAt: new Date().toISOString(),
+            checks: [{ code: "copilot_metadata_verified", level: "info" as const,
+              message: "The verified Copilot runtime authenticated this account and accepted the selected model. No model prompt was sent." }] };
+        }
+        if (profile.acpxAgent !== "claude" && profile.acpxAgent !== "grok" && profile.acpxAgent !== "cursor" && profile.acpxAgent !== "pi" && profile.acpxAgent !== "kimi") throw new Error("Select Codex to use the native Codex runner.");
+        if (profile.acpxAgent === "kimi") {
+          const environment = context.config.env as Record<string, unknown> | undefined;
+          if (typeof environment?.KIMI_API_KEY !== "string" || !environment.KIMI_API_KEY.trim()) {
+            return { adapterType: "paperclip_runner", status: "fail" as const, testedAt: new Date().toISOString(),
+              checks: [{ code: "KIMI_AUTH_REQUIRED", level: "error" as const, message: "Bind a company secret to KIMI_API_KEY in the agent environment." }] };
+          }
+        }
         const target = context.executionTarget;
+        if (profile.acpxAgent === "kimi") {
+          const { probeKimiExecutionTarget } = await import("../services/kimi-connection-probe.js");
+          await probeKimiExecutionTarget((context.config.env as Record<string, string>).KIMI_API_KEY, target, profile.model, { companyId: context.companyId });
+          return { adapterType: "paperclip_runner", status: "pass" as const, testedAt: new Date().toISOString(),
+            checks: [{ code: "kimi_metadata_verified", level: "info" as const,
+              message: "The selected environment verified the pinned Kimi Code runtime. Its Code model catalog accepted the credential and lists the exact selected model. No model prompt was sent." }] };
+        }
         if (target?.kind === "remote") {
           const probe = await runAdapterExecutionTargetShellCommand(
             `acpx-platform-${crypto.randomUUID()}`, target, "uname -s && uname -m",
@@ -429,22 +531,37 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
           );
           if (probe.timedOut || probe.exitCode !== 0) throw new Error("Could not verify the remote ACPX runner platform.");
           const [os, arch] = probe.stdout.trim().split(/\s+/);
-          if (!((os === "Linux" && arch === "x86_64") || (os === "Darwin" && (arch === "arm64" || (profile.acpxAgent !== "grok" && arch === "x86_64"))))) {
-            throw new Error(`ACPX ${profile.acpxAgent} requires a qualified Linux x64 or macOS architecture.`);
+          if (!((os === "Linux" && (arch === "x86_64" || (profile.acpxAgent === "claude" && ["aarch64", "arm64"].includes(arch)))) || (os === "Darwin" && (arch === "arm64" || (!["grok"].includes(profile.acpxAgent) && arch === "x86_64"))))) {
+            throw new Error(`ACPX ${profile.acpxAgent} requires a qualified Linux ${profile.acpxAgent === "claude" ? "x64/ARM64" : "x64"} or macOS architecture.`);
           }
-          return {
+          return verifyNativeAcpxApiKey(context.config, {
             adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
             checks: [{ code: "acpx_remote_runtime_unverified", level: "warn" as const,
               message: "The remote platform is supported. Runtime package integrity and readiness must still be verified by the remote runner before launch." }],
-          };
+          });
         }
         const { probeAcpxClaudeInstallation, probeAcpxGrokInstallation, probeAcpxCursorInstallation, probeAcpxPiInstallation } = await import("../vendor/paperclip-runner/live/index.js");
         await (profile.acpxAgent === "pi" ? probeAcpxPiInstallation : profile.acpxAgent === "grok" ? probeAcpxGrokInstallation : profile.acpxAgent === "cursor" ? probeAcpxCursorInstallation : probeAcpxClaudeInstallation)(profile.model);
-        return {
+        return verifyNativeAcpxApiKey(context.config, {
           adapterType: "paperclip_runner", status: "pass" as const, testedAt: new Date().toISOString(),
           checks: [{ code: "acpx_runtime_ready", level: "info" as const, message: `ACPX ${profile.acpxAgent} runtime is installed and verified. Model access is checked when it runs.` }],
-        };
+        });
       } catch (error) {
+        // The selected managed credential home must outlive an uncertain
+        // native retirement. Its caller retains writeback until proof arrives.
+        if (error instanceof NativeEnvironmentProbeCleanupError) throw error;
+        if (profile.acpxAgent === "antigravity") {
+          const { antigravityConnectionProbeFailure } = await import("../services/antigravity-connection-probe.js");
+          return antigravityConnectionProbeFailure(context.companyId, error);
+        }
+        if (profile.acpxAgent === "copilot") {
+          const details = error instanceof HttpError && error.details && typeof error.details === "object" && !Array.isArray(error.details)
+            ? error.details as Record<string, unknown> : {};
+          const codes = ["COPILOT_AUTH_REQUIRED", "COPILOT_ENTITLEMENT_DENIED", "COPILOT_MODEL_UNAVAILABLE", "COPILOT_INSTALLATION_INVALID", "COPILOT_REQUEST_FAILED"];
+          const code = typeof details.code === "string" && codes.includes(details.code) ? details.code : "COPILOT_REQUEST_FAILED";
+          return { adapterType: "paperclip_runner", status: "fail" as const, testedAt: new Date().toISOString(),
+            checks: [{ code, level: "error" as const, message: error instanceof HttpError ? error.message : "Copilot metadata verification failed." }] };
+        }
         return {
           adapterType: "paperclip_runner", status: "fail" as const, testedAt: new Date().toISOString(),
           checks: [{
@@ -495,25 +612,25 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
     const result = await openCodeTestEnvironment(context);
     return { ...result, adapterType: "paperclip_runner" };
   },
-  listSkills: listCodexSkills,
+  listSkills: listCodexSkills, skillListingEnvKeys: [],
   syncSkills: syncCodexSkills,
   sessionCodec: codexSessionCodec,
   models: [
     ...codexModels,
     { id: DEFAULT_OPENCODE_RUNNER_MODEL, label: "OpenRouter · DeepSeek V4 Flash 0731" },
-    { id: DEFAULT_ACPX_RUNNER_MODELS.claude, label: "Claude Sonnet 5" },
+    { id: DEFAULT_ACPX_RUNNER_MODELS.claude, label: "Claude Opus 5.5" },
     { id: "global.anthropic.claude-sonnet-4-6", label: "Amazon Bedrock · Claude Sonnet 4.6 (global)" },
   ],
   listModels: async () => [
     ...await listCodexModels(),
     { id: DEFAULT_OPENCODE_RUNNER_MODEL, label: "OpenRouter · DeepSeek V4 Flash 0731" },
-    { id: DEFAULT_ACPX_RUNNER_MODELS.claude, label: "Claude Sonnet 5" },
+    { id: DEFAULT_ACPX_RUNNER_MODELS.claude, label: "Claude Opus 5.5" },
     { id: "global.anthropic.claude-sonnet-4-6", label: "Amazon Bedrock · Claude Sonnet 4.6 (global)" },
   ],
   refreshModels: async () => [
     ...await refreshCodexModels(),
     { id: DEFAULT_OPENCODE_RUNNER_MODEL, label: "OpenRouter · DeepSeek V4 Flash 0731" },
-    { id: DEFAULT_ACPX_RUNNER_MODELS.claude, label: "Claude Sonnet 5" },
+    { id: DEFAULT_ACPX_RUNNER_MODELS.claude, label: "Claude Opus 5.5" },
     { id: "global.anthropic.claude-sonnet-4-6", label: "Amazon Bedrock · Claude Sonnet 4.6 (global)" },
   ],
   supportsLocalAgentJwt: false,
@@ -523,6 +640,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
   getRuntimeCommandSpec: (config) => config.provider === "claude_managed"
     || config.provider === "aws_agentcore"
     || config.provider === "acpx"
+    || config.provider === "cursor_cloud"
     ? { command: "paperclip-runnerd", detectCommand: null, installCommand: null }
     : config.provider === "opencode"
       ? buildNpmRuntimeCommandSpec(
@@ -530,9 +648,29 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
           "opencode",
           `opencode-ai@${QUALIFIED_OPENCODE_RUNNER_VERSION}`,
         )
-      : buildNpmRuntimeCommandSpec(config, "codex", "@openai/codex@0.160.0"),
-  agentConfigurationDoc:
-    "# Paperclip Runner\n\nAdapter: paperclip_runner\n\nRuns Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot awaits local and Daytona qualification. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits.\n",
+      : buildNpmRuntimeCommandSpec(config, "codex", "@openai/codex@0.177.4"),
+  agentConfigurationDoc: [
+    "# Paperclip Runner",
+    "",
+    "Adapter: paperclip_runner",
+    "",
+    "Runs Codex, OpenCode, Claude Managed, AWS AgentCore, or ACPX Claude/Grok Build/Cursor/Pi through the Rust Paperclip runner and authenticated PRP transport. Pi accepts an explicit provider/model ID and uses the company credentials bound to the agent environment. GitHub Copilot requires a saved GitHub token and an explicitly selected available model. Managed providers use company-scoped qualified profiles, explicit retention acknowledgement, and spend limits. A user creates each Claude Managed (Anthropic managed agent) profile through POST /api/companies/{companyId}/managed-agent-profiles; agent credentials cannot create, qualify or list one.",
+    "",
+    "## AI Connection (`runtimeConfig.aiConnection`)",
+    "",
+    "Discover saved AI connections via `GET /api/companies/{companyId}/ai-connections` and set `runtimeConfig.aiConnection` using one of these modes:",
+    '- `mode: "shared"` — bind a single saved company AI connection. Required fields: `mode: "shared"`, `connectionId`, `grantId`, `provider`, `method`.',
+    '- `mode: "responsible_user"` — use the responsible user\'s personal default AI connection. Required fields: `mode: "responsible_user"`, `provider`, `method`.',
+    '- `mode: "delegated"` — bind an explicit personal AI connection grant. Required fields: `mode: "delegated"`, `connectionId`, `grantId`, `provider`, `method`.',
+    '- `mode: "router"` — experimental AI connection-pool routing ONLY (`mode: "router"`, `connectionId` set to an enabled pool ID). Never use `mode: "router"` for a single saved connection.',
+    "",
+    "## Models & Readiness Verification",
+    "",
+    "- Discover available models via `GET /api/companies/{companyId}/adapters/paperclip_runner/models` (pass `provider` and optional `acpxAgent` query params; use `GET /api/companies/{companyId}/adapters/opencode_local/models` for routed providers such as `openrouter` or `boundless`).",
+    "- Validate configuration before or after hiring with `POST /api/companies/{companyId}/adapters/paperclip_runner/test-environment`.",
+    "- Verify the hired agent's `lifecycleState` reaches `ready` — a `201` response from `POST /api/companies/{companyId}/agent-hires` alone does not guarantee the runtime is ready.",
+    "",
+  ].join("\n"),
   getConfigSchema: () => ({
     fields: [
       {
@@ -546,14 +684,26 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
           { value: "claude_managed", label: "Claude Managed" },
           { value: "aws_agentcore", label: "AWS AgentCore" },
           { value: "acpx", label: "ACP agents" },
+          { value: "cursor_cloud", label: "Cursor Cloud (experimental)" },
         ],
         hint: "Select a local provider, company-qualified managed provider, or an ACP agent.",
       },
       {
         key: "acpxAgent", label: "ACP agent", type: "select" as const, default: "claude",
-        options: [{ value: "claude", label: "Claude" }, { value: "grok", label: "Grok Build" }],
+        options: PAPERCLIP_RUNNER_ACPX_PROFILES.filter(profile => profile.qualified).map(profile => ({ value: profile.value, label: profile.label })),
         meta: { visibleWhen: { key: "provider", value: "acpx" } },
       },
+      ...[
+        { key: "repoUrl", label: "GitHub repository" },
+        { key: "repoRef", label: "Starting ref" },
+        { key: "prUrl", label: "Pull request URL" },
+        { key: "cloudEnvName", label: "Cursor cloud environment" },
+      ].map(field => ({ ...field, type: "text" as const, meta: { visibleWhen: { key: "provider", value: "cursor_cloud" } } })),
+      ...[
+        { key: "workOnCurrentBranch", label: "Work on current branch" },
+        { key: "autoCreatePR", label: "Auto-create pull request" },
+        { key: "skipReviewerRequest", label: "Skip reviewer request" },
+      ].map(field => ({ ...field, type: "toggle" as const, default: false, meta: { visibleWhen: { key: "provider", value: "cursor_cloud" } } })),
       {
         key: "codexPermissionMode",
         label: "Codex permission mode",
@@ -710,7 +860,7 @@ const cursorLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: cursorExecute,
   testEnvironment: cursorTestEnvironment,
-  listSkills: listCursorSkills,
+  listSkills: listCursorSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncCursorSkills,
   sessionCodec: cursorSessionCodec,
   sessionManagement: getAdapterSessionManagement("cursor") ?? undefined,
@@ -727,6 +877,7 @@ const cursorLocalAdapter: ServerAdapterModule = {
 
 const cursorCloudAdapter: ServerAdapterModule = {
   type: "cursor_cloud",
+  startsNoHostProcess: cursorCloudStartsNoHostProcess,
   runtimeToolDelivery: "invocation_context",
   execute: cursorCloudExecute,
   testEnvironment: cursorCloudTestEnvironment,
@@ -754,7 +905,7 @@ const geminiLocalAdapter: ServerAdapterModule = {
       packages: ["@google/gemini-cli"],
     },
   },
-  listSkills: listGeminiSkills,
+  listSkills: listGeminiSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncGeminiSkills,
   sessionCodec: geminiSessionCodec,
   sessionManagement: getAdapterSessionManagement("gemini_local") ?? undefined,
@@ -775,7 +926,7 @@ const grokLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: grokExecute,
   testEnvironment: grokTestEnvironment,
-  listSkills: listGrokSkills,
+  listSkills: listGrokSkills, skillListingEnvKeys: [],
   syncSkills: syncGrokSkills,
   sessionCodec: grokSessionCodec,
   sessionManagement: getAdapterSessionManagement("grok_local") ?? undefined,
@@ -807,7 +958,7 @@ const kimiLocalAdapter: ServerAdapterModule = {
       packages: ["@moonshot-ai/kimi-code"],
     },
   },
-  listSkills: listKimiSkills,
+  listSkills: listKimiSkills, skillListingEnvKeys: ["KIMI_CODE_HOME", "HOME"],
   syncSkills: syncKimiSkills,
   sessionCodec: kimiSessionCodec,
   sessionManagement: getAdapterSessionManagement("kimi_local") ?? undefined,
@@ -823,7 +974,8 @@ const kimiLocalAdapter: ServerAdapterModule = {
 };
 
 const hermesGatewayAdapter: ServerAdapterModule = {
-  ...createHermesGatewayServerAdapter(),
+  ...createHermesGatewayServerAdapter({ network: gatewayAdapterNetwork }),
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
 };
 
@@ -834,9 +986,11 @@ const hermesLocalAdapter: ServerAdapterModule = {
 
 const openclawGatewayAdapter: ServerAdapterModule = {
   type: "openclaw_gateway",
+  startsNoHostProcess: openclawGatewayStartsNoHostProcess,
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
-  execute: openclawGatewayExecute,
-  testEnvironment: openclawGatewayTestEnvironment,
+  execute: (ctx) => openclawGatewayExecute(ctx, gatewayAdapterNetwork()),
+  testEnvironment: (ctx) => openclawGatewayTestEnvironment(ctx, gatewayAdapterNetwork()),
   models: openclawGatewayModels,
   supportsLocalAgentJwt: false,
   supportsInstructionsBundle: false,
@@ -849,7 +1003,7 @@ const openCodeLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: openCodeExecute,
   testEnvironment: openCodeTestEnvironment,
-  listSkills: listOpenCodeSkills,
+  listSkills: listOpenCodeSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncOpenCodeSkills,
   sessionCodec: openCodeSessionCodec,
   models: openCodeModels,
@@ -869,7 +1023,7 @@ const piLocalAdapter: ServerAdapterModule = {
   runtimeToolDelivery: "environment",
   execute: piExecute,
   testEnvironment: piTestEnvironment,
-  listSkills: listPiSkills,
+  listSkills: listPiSkills, skillListingEnvKeys: ["HOME"],
   syncSkills: syncPiSkills,
   sessionCodec: piSessionCodec,
   sessionManagement: getAdapterSessionManagement("pi_local") ?? undefined,
@@ -885,7 +1039,34 @@ const piLocalAdapter: ServerAdapterModule = {
   agentConfigurationDoc: piAgentConfigurationDoc,
 };
 
+const headlessAdapter: ServerAdapterModule = {
+  type: "headless",
+  startsNoHostProcess: true,
+  needsNoManagedSandbox: true,
+  runtimeToolDelivery: "invocation_context",
+  execute: async (ctx) => {
+    ctx.onDispatch?.();
+    return { exitCode: 0, signal: null, timedOut: false };
+  },
+  testEnvironment: async () => ({
+    adapterType: "headless",
+    status: "pass",
+    checks: [],
+    testedAt: new Date().toISOString(),
+  }),
+  models: [],
+  supportsLocalAgentJwt: false,
+  agentConfigurationDoc: `# headless agent configuration
+
+Adapter: headless (Headless (CLI / SDK))
+
+Pull-only headless identity. Headless agents pull tasks and subscribe to board events using their agent API key rather than being spawned by the heartbeat runner.
+`,
+};
+
 const adaptersByType = new Map<string, ServerAdapterModule>();
+
+const shippedAdapters = new WeakSet<ServerAdapterModule>();
 
 // For builtin types that are overridden by an external adapter, we keep the
 // original builtin so it can be restored when the override is deactivated.
@@ -914,12 +1095,52 @@ function registerBuiltInAdapters() {
     openclawGatewayAdapter,
     processAdapter,
     httpAdapter,
+    headlessAdapter,
   ]) {
     adaptersByType.set(adapter.type, adapter);
+    shippedAdapters.add(adapter);
   }
 }
 
 registerBuiltInAdapters();
+
+export function adapterStartsNoHostProcess(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;
+}
+
+export function isShippedServerAdapter(adapter: ServerAdapterModule): boolean {
+  return shippedAdapters.has(adapter);
+}
+
+export function adapterNeedsNoManagedSandbox(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.needsNoManagedSandbox === true;
+}
+
+const DEFAULT_INSTRUCTIONS_PATH_KEYS: Record<string, string> = {
+  claude_local: "instructionsFilePath",
+  codex_local: "instructionsFilePath",
+  droid_local: "instructionsFilePath",
+  gemini_local: "instructionsFilePath",
+  kimi_local: "instructionsFilePath",
+  opencode_local: "instructionsFilePath",
+  cursor: "instructionsFilePath",
+  pi_local: "instructionsFilePath",
+};
+
+export const DEFAULT_MANAGED_INSTRUCTIONS_ADAPTER_TYPES: ReadonlySet<string> = new Set(
+  Object.keys(DEFAULT_INSTRUCTIONS_PATH_KEYS),
+);
+
+export function adapterInstructionsPathKey(adapterType: string | null | undefined): string | null {
+  if (!adapterType) return null;
+  const adapter = findActiveServerAdapter(adapterType);
+  if (adapter?.instructionsPathKey) return adapter.instructionsPathKey;
+  if (adapter?.supportsInstructionsBundle === true) return "instructionsFilePath";
+  if (adapter?.supportsInstructionsBundle === false) return null;
+  return DEFAULT_INSTRUCTIONS_PATH_KEYS[adapterType] ?? null;
+}
 
 // ---------------------------------------------------------------------------
 // Load external adapter plugins (e.g. droid_local)
@@ -933,11 +1154,6 @@ registerBuiltInAdapters();
 // both preserve module-provided sessionManagement, and init-time additionally
 // applies the registry fallback for externals overriding a built-in type.
 // ---------------------------------------------------------------------------
-
-/** Cached sync wrapper — the store is a simple JSON file read, safe to call frequently. */
-function getDisabledAdapterTypesFromStore(): string[] {
-  return getDisabledAdapterTypes();
-}
 
 /**
  * Merge an external adapter module with host-provided session management.
@@ -971,6 +1187,7 @@ export function resolveExternalAdapterRegistration(
  * and avoid racing against the loading window.
  */
 const externalAdaptersReady: Promise<void> = (async () => {
+  if (isCloudManagedInstance()) return;
   try {
     const externalAdapters = await buildExternalAdapters();
     for (const externalAdapter of externalAdapters) {
@@ -1006,6 +1223,7 @@ export function waitForExternalAdapters(): Promise<void> {
 }
 
 export function registerServerAdapter(adapter: ServerAdapterModule): void {
+  assertExternalAdapterCodeAllowed();
   if (BUILTIN_ADAPTER_TYPES.has(adapter.type) && !builtinFallbacks.has(adapter.type)) {
     const existing = adaptersByType.get(adapter.type);
     if (existing) {
@@ -1016,7 +1234,8 @@ export function registerServerAdapter(adapter: ServerAdapterModule): void {
 }
 
 export function unregisterServerAdapter(type: string): void {
-  if (type === processAdapter.type || type === httpAdapter.type) return;
+  assertExternalAdapterCodeAllowed();
+  if (type === processAdapter.type || type === httpAdapter.type || type === headlessAdapter.type) return;
   if (builtinFallbacks.has(type)) {
     pausedOverrides.delete(type);
     const fallback = builtinFallbacks.get(type);
@@ -1081,6 +1300,14 @@ function declaredModelsForAdapter(type: string): { id: string; label: string }[]
     : null;
 }
 
+export function canRefreshAdapterModels(type: string): boolean {
+  if (getDeclaredAdapterModels()?.[type]?.length) return false;
+  const adapter = findActiveServerAdapter(type);
+  if (adapter === claudeLocalAdapter) return canDiscoverClaudeModels();
+  if (adapter === codexLocalAdapter) return false;
+  return Boolean(adapter?.refreshModels || adapter?.listModels);
+}
+
 export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
@@ -1123,12 +1350,11 @@ export function listServerAdapters(): ServerAdapterModule[] {
  * Used for menus and agent creation flows — disabled adapters remain
  * functional for existing agents but hidden from selection.
  */
-export function listEnabledServerAdapters(): ServerAdapterModule[] {
-  const disabled = getDisabledAdapterTypesFromStore();
+export function listEnabledServerAdapters(disabled: string[]): ServerAdapterModule[] {
   const disabledSet = disabled.length > 0 ? new Set(disabled) : null;
-  return disabledSet
-    ? Array.from(adaptersByType.values()).filter((a) => !disabledSet.has(a.type))
-    : Array.from(adaptersByType.values());
+  return Array.from(adaptersByType.values()).filter(
+    (a) => a.type !== headlessAdapter.type && (!disabledSet || !disabledSet.has(a.type)),
+  );
 }
 
 export async function detectAdapterModel(
@@ -1164,6 +1390,7 @@ export async function detectAdapterModel(
  * an override or was already in the requested state.
  */
 export function setOverridePaused(type: string, paused: boolean): boolean {
+  assertExternalAdapterCodeAllowed();
   if (!builtinFallbacks.has(type)) return false;
   const wasPaused = pausedOverrides.has(type);
   if (paused && !wasPaused) {

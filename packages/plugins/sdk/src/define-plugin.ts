@@ -1,5 +1,40 @@
+import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
+import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+  AiProviderRuntimeResult,
+} from "@paperclipai/shared";
+import type {
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+} from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -51,10 +86,17 @@ import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paper
  * ```
  */
 
-import type { PluginContext, ResourceLifecycleEvent, ResourceLifecycleResult } from "./types.js";
+import type {
+  PluginContext,
+  ResourceLifecycleEvent,
+  ResourceLifecycleResult,
+  TelemetryPluginEvent,
+} from "./types.js";
 import type {
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
+  PluginEnvironmentInspectLeaseParams,
+  PluginEnvironmentLeaseObservation,
   PluginEnvironmentExecuteParams,
   PluginEnvironmentExecuteResult,
   PluginEnvironmentRunnerIngressEndpointParams,
@@ -90,6 +132,8 @@ import type {
   PluginLoginPtyOpenParams,
   PluginLoginPtyOpenResult,
   PluginLoginPtyInputParams,
+  PluginLoginPtyReadCredentialParams,
+  PluginLoginPtyReadCredentialResult,
   PluginLoginPtyStopParams,
   PluginLoginPtyCloseParams,
   PluginLoginPtyCloseResult,
@@ -99,6 +143,14 @@ import type {
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
   PluginDuplexChannelCloseResult,
+  PluginWebhookBrokerSetBindingParams,
+  PluginWebhookBrokerLeaseEventsParams,
+  PluginWebhookBrokerLeaseEventsResult,
+  PluginWebhookBrokerAckEventsParams,
+  PluginWebhookBrokerAckEventsResult,
+  PluginChannelBrokerOperationParams,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -178,6 +230,8 @@ export interface PluginApiRequestInput {
 }
 
 export interface PluginApiResponse {
+  /** Server-only upstream for a declared WebSocket route. Never returned as JSON. */
+  websocket?: { url: string; headers?: Record<string, string> };
   status?: number;
   headers?: Record<string, string>;
   body?: unknown;
@@ -371,6 +425,92 @@ export interface PluginDefinition {
   /** Propose a member from host-authorized candidates. Requires ai.connections.route. */
   onRouteAiConnection?(params: AiConnectionRouterRequest): Promise<AiConnectionRouterResult>;
 
+  /** Return current availability and model catalog for this AI provider. Requires ai.providers.provide. */
+  onGetAiProviderCatalog?(): Promise<AiProviderCatalogResult>;
+
+  /** Mint short-lived runtime credentials/endpoint for one authorized execution or setup probe. Requires ai.providers.provide. */
+  onPrepareAiProviderRuntime?(params: AiProviderRuntimeRequest): Promise<AiProviderRuntimeResult>;
+
+  /** Best-effort revoke one active lease or all leases for a connection/grant/agent. Requires ai.providers.provide. */
+  onRevokeAiProviderRuntime?(params: AiProviderRevokeRequest): Promise<void>;
+
+  /** Optional: resolve short-lived runtime credentials/endpoint for fast-response acknowledgements. Requires ai.providers.provide. */
+  onResolveFastResponseRuntime?(params: AiProviderFastResponseRequest): Promise<AiProviderFastResponseResult | null>;
+
+  /** Receive sanitized server-side telemetry events emitted by the host. Requires telemetry.events.subscribe. */
+  onTelemetryEvent?(event: TelemetryPluginEvent): Promise<void>;
+
+  /**
+   * Return current OAuth broker availability, advertised profiles, and optional
+   * MCP OAuth relay endpoints. Requires `oauth.broker.provide`.
+   */
+  onGetOAuthBrokerStatus?(params: OAuthBrokerStatusParams): Promise<OAuthBrokerStatusResult>;
+
+  /**
+   * Start a brokered OAuth authorization session and return the provider or
+   * confirmation URL. Requires `oauth.broker.provide`.
+   *
+   * Security: never log `returnState` or any returned handoff session token.
+   */
+  onStartBrokerAuthorization?(
+    params: OAuthBrokerStartAuthorizationParams,
+  ): Promise<OAuthBrokerStartAuthorizationResult>;
+
+  /**
+   * Start a brokered MCP OAuth callback relay session. Requires `oauth.broker.provide`.
+   *
+   * Security: never log `returnState` or the minted relay `state`.
+   */
+  onStartMcpOAuthRelaySession?(
+    params: OAuthBrokerStartMcpOAuthRelaySessionParams,
+  ): Promise<OAuthBrokerStartMcpOAuthRelaySessionResult>;
+
+  /**
+   * Redeem an authorization claim for normalized OAuth credentials or an MCP
+   * OAuth relay callback payload. Requires `oauth.broker.provide`.
+   *
+   * Idempotency: bind retries to `redemptionId` so transient failures can retry safely.
+   * Security: never log parameters or returned tokens/authorization codes.
+   */
+  onClaimBrokerCredentials?(
+    params: OAuthBrokerClaimCredentialsParams,
+  ): Promise<OAuthBrokerClaimCredentialsResult>;
+
+  /**
+   * Refresh an OAuth grant via the broker and return normalized credentials.
+   * Requires `oauth.broker.provide`.
+   *
+   * Security: never log `refreshToken` or returned credentials.
+   */
+  onRefreshBrokerCredentials?(
+    params: OAuthBrokerRefreshCredentialsParams,
+  ): Promise<OAuthBrokerCredentialsPayload>;
+
+  /**
+   * Revoke an upstream OAuth token through the broker. Requires `oauth.broker.provide`.
+   *
+   * Idempotency: revocations should be safe to retry on transient failures.
+   * Security: never log `token`.
+   */
+  onRevokeBrokerToken?(
+    params: OAuthBrokerRevokeTokenParams,
+  ): Promise<OAuthBrokerRevokeTokenResult>;
+
+  /**
+   * Deliver a plugin availability notification to a subscribed recipient.
+   * Requires `plugin.availability.notify`. Return `{ accepted: true }` once
+   * delivery is accepted; return `{ accepted: false }` or throw to retry later.
+   *
+   * Delivery is at-least-once: the host may retry the same notice after an RPC
+   * timeout or worker crash even if the plugin already sent the email.
+   * `notice.issueId` is a stable delivery key for the subscription, so plugin
+   * authors MUST use `notice.issueId` as the downstream provider's idempotency
+   * key to prevent duplicate emails.
+   */
+  onPluginAvailabilityNotice?(
+    notice: PluginAvailabilityNotice,
+  ): Promise<PluginAvailabilityNotifyResult>;
+
   /**
    * Called when Paperclip needs the current normalized status for one external
    * object owned by a manifest-declared provider.
@@ -398,6 +538,13 @@ export interface PluginDefinition {
   onEnvironmentValidateConfig?(
     params: PluginEnvironmentValidateConfigParams,
   ): Promise<PluginEnvironmentValidationResult>;
+
+  /** Required with manifest.workspaceProvider, together with project resource lifecycle. */
+  onWorkspacePrepare?(params: PluginWorkspacePrepareParams): Promise<PluginWorkspacePrepareResult>;
+  onWorkspaceOperation?(params: PluginWorkspaceParams): Promise<PluginWorkspaceResult>;
+
+  /** Provide Runner execution: prepare resources, start Runner, connect via PRP, and manage task lifecycle. */
+  onEnvironmentTask?(params: PluginEnvironmentTaskParams): Promise<PluginEnvironmentTaskResult>;
 
   /** Called to test reachability or readiness of a plugin-hosted environment. */
   onEnvironmentProbe?(
@@ -430,6 +577,11 @@ export interface PluginDefinition {
   onEnvironmentDestroyLease?(
     params: PluginEnvironmentDestroyLeaseParams,
   ): Promise<PluginEnvironmentTerminationReceipt | void>;
+
+  /** Read provider state only. This must not start or reconnect a sandbox. */
+  onEnvironmentInspectLease?(
+    params: PluginEnvironmentInspectLeaseParams,
+  ): Promise<PluginEnvironmentLeaseObservation>;
 
   /** Called to materialize the run workspace inside the provider lease. */
   onEnvironmentRealizeWorkspace?(
@@ -506,6 +658,9 @@ export interface PluginDefinition {
   /** Called to write delayed input to an open login pseudo-terminal, keyed by the worker session identifier. */
   onLoginPtyInput?(params: PluginLoginPtyInputParams): Promise<void>;
 
+  /** Optional fixed credential read, advertised through supported-method discovery. */
+  onLoginPtyReadCredential?(params: PluginLoginPtyReadCredentialParams): Promise<PluginLoginPtyReadCredentialResult>;
+
   /** Called to stop an open login pseudo-terminal child, keyed by the worker session identifier. */
   onLoginPtyStop?(params: PluginLoginPtyStopParams): Promise<void>;
 
@@ -546,6 +701,76 @@ export interface PluginDefinition {
   onDuplexChannelClose?(
     params: PluginDuplexChannelCloseParams,
   ): Promise<PluginDuplexChannelCloseResult>;
+
+  /**
+   * Register or deactivate a webhook binding through a `webhooks.broker.provide`
+   * plugin. The plugin acts strictly as an untrusted transport/crypto broker:
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  onSetWebhookBinding?(
+    params: PluginWebhookBrokerSetBindingParams,
+  ): Promise<void>;
+
+  /**
+   * Lease a batch of pending webhook events through an operator-managed
+   * `webhooks.broker.provide` plugin. Core treats every leased event as
+   * untrusted input and independently verifies provider signatures, bindings,
+   * and DB delivery idempotency.
+   */
+  onLeaseBrokerEvents?(
+    params: PluginWebhookBrokerLeaseEventsParams,
+  ): Promise<PluginWebhookBrokerLeaseEventsResult | null>;
+
+  /**
+   * Acknowledge processed delivery IDs for a leased webhook batch (optionally
+   * returning signed form receipts). Requires `webhooks.broker.provide`.
+   */
+  onAcknowledgeBrokerEvents?(
+    params: PluginWebhookBrokerAckEventsParams,
+  ): Promise<PluginWebhookBrokerAckEventsResult>;
+
+  /**
+   * Execute a generic opaque channel broker transport operation for
+   * `"slack-events" | "slack-forms" | "github-app" | "photon-receiver"`.
+   * The plugin is an untrusted transport/crypto broker; Core validates all
+   * returned receipts, signatures, and identity bindings against local state.
+   */
+  onRunChannelBrokerOperation?(
+    params: PluginChannelBrokerOperationParams,
+  ): Promise<unknown>;
+
+  /**
+   * Return current MCP broker instance identity and non-secret credential
+   * generation. Requires `mcp.broker.provide` and operator trust.
+   */
+  onGetMcpBrokerIdentity?(
+    params: McpBrokerIdentityParams,
+  ): Promise<McpBrokerIdentityResult>;
+
+  /**
+   * Publish an MCP client mirror page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain `deviceKey`).
+   */
+  onSyncMcpClientMirror?(
+    params: McpBrokerSyncClientMirrorParams,
+  ): Promise<McpBrokerSyncClientMirrorResult>;
+
+  /**
+   * Publish an MCP revocation index page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain HMAC `key`).
+   */
+  onSyncMcpRevocationIndex?(
+    params: McpBrokerSyncRevocationIndexParams,
+  ): Promise<McpBrokerSyncRevocationIndexResult>;
+
+  /**
+   * Verify a hosted MCP subscription authority proof through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (contains bearer proof).
+   */
+  onVerifyMcpSubscriptionAuthority?(
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+  ): Promise<McpBrokerVerifySubscriptionAuthorityResult>;
 }
 
 // ---------------------------------------------------------------------------

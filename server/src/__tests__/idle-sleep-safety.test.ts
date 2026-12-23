@@ -1,31 +1,30 @@
 import { beginIdleTrackedWork, idleWorkSnapshot } from "../services/task-admission.js";
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { describe, expect, it, vi } from "vitest";
 import {
-  agentInstructionWorkingCopies, agents, agentApiKeys, agentWakeupRequests, companies, companySecretProposals, createDb,
-  adapterAuthSessions, environments, environmentLeases, executionWorkspaces,
-  heartbeatRuns, issues, issueWatchdogs, issueThreadInteractions, issueQuestionResponseDeliveries,
-  projects, projectWorkspaces, routines, routineTriggers, toolApplications, toolConnections, workspaceOperations, executionWorkspaceRuntimeLeases, type Db,
+  agents, agentApiKeys, agentWakeupRequests, budgetPolicies, companies,
+  feedbackExports, feedbackVotes, companySkills, companySkillVersions, companySkillRepositorySnapshots,
+  heartbeatRuns, issues, issueThreadInteractions, issueQuestionResponseDeliveries,
+  routines, routineTriggers, type Db,
 } from "@paperclipai/db";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { readIdleSleepSafety, type IdleSleepDrainStatus } from "../services/idle-sleep-safety.js";
-
-const now = Date.UTC(2020, 0, 1);
-const held = (): IdleSleepDrainStatus => ({
-  draining: true, startedAt: new Date(now - 1000), expiresAt: new Date(now + 60_000),
-  activeRuns: 0, pendingWakes: 0,
-});
-const unknown = { version: 1, backgroundWork: "unknown" };
-const present = { version: 1, backgroundWork: "present" };
-const none = { version: 1, backgroundWork: "none" };
-const ownerId = "d0b833f4-4098-42de-8420-1907f3aa4895";
-const owned = () => ({ ...held(), ownerId });
-const emptyLocal = async () => "none" as const;
+import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
+import {
+  createIdleSleepDurableWorkHarness,
+  emptyLocal,
+  getIdleSleepPostgresSupport,
+  held,
+  none,
+  now,
+  owned,
+  ownerId,
+  present,
+  unknown,
+} from "./helpers/idle-sleep-safety-harness.js";
 
 describe("idle backup checkpoint", () => {
   const database = (blocked = false) => {
-    const transaction = vi.fn(async (run: (tx: unknown) => Promise<unknown>) => run({ execute: async () => [{ blocked }] }));
+    const transaction = vi.fn(async (run: (tx: unknown) => Promise<unknown>) => run({ select: () => ({ from: () => ({ where: async () => [] }) }), execute: async () => [{ blocked }] }));
     return { db: { transaction } as unknown as Db, transaction };
   };
   const backup = (work: () => Promise<boolean> = async () => true) => vi.fn(async () => {
@@ -113,20 +112,20 @@ describe("idle sleep safety failure boundaries", () => {
   ])("rejects a report when the hold changes during the durable scan: %j", async (change) => {
     const getStatus = vi.fn().mockReturnValueOnce(held()).mockReturnValue({ ...held(), ...change });
     const execute = vi.fn().mockResolvedValue([{ blocked: true }]);
-    const transaction = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute }));
+    const transaction = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({ select: () => ({ from: () => ({ where: async () => [] }) }), execute }));
     expect(await readIdleSleepSafety({ transaction } as unknown as Db, getStatus, () => now, undefined, emptyLocal)).toEqual(unknown);
     expect(transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "repeatable read", accessMode: "read only" });
   });
 
   it("reports persisted work when the admission hold remains unchanged", async () => {
     const execute = vi.fn().mockResolvedValue([{ blocked: true }]);
-    const transaction = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute }));
+    const transaction = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({ select: () => ({ from: () => ({ where: async () => [] }) }), execute }));
     expect(await readIdleSleepSafety({ transaction } as unknown as Db, held, () => now, undefined, emptyLocal)).toEqual(present);
   });
 });
 
 describe("idle sleep admission and local work", () => {
-  const emptyDb = () => ({ transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute: async () => [{ blocked: false }] }) }) as unknown as Db;
+  const emptyDb = () => ({ transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ select: () => ({ from: () => ({ where: async () => [] }) }), execute: async () => [{ blocked: false }] }) }) as unknown as Db;
   it("requires the exact current idle owner and a bounded expiry", async () => {
     expect(await readIdleSleepSafety(emptyDb(), held, () => now, undefined, emptyLocal)).toEqual(unknown);
     expect(await readIdleSleepSafety(emptyDb(), owned, () => now, "old-owner", emptyLocal)).toEqual(unknown);
@@ -161,36 +160,113 @@ describe("idle sleep admission and local work", () => {
   });
 });
 
-const support = await getEmbeddedPostgresTestSupport();
+const support = await getIdleSleepPostgresSupport();
 if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${support.reason}`);
 (support.supported ? describe : describe.skip)("idle sleep durable work", () => {
-  let db: ReturnType<typeof createDb>;
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  const harness = createIdleSleepDurableWorkHarness("idle-sleep-safety-");
+  const { read, readScheduled, seed } = harness;
 
-  beforeAll(async () => {
-    database = await startEmbeddedPostgresTestDatabase("idle-sleep-safety-");
-    db = createDb(database.connectionString);
-  }, 60_000);
-  afterEach(async () => { await db.execute(sql`TRUNCATE companies, plugins, environments CASCADE`); });
-  afterAll(async () => { await database?.cleanup(); });
+  it.each(["true", "false"])("lets optional conversion retries sleep with package storage %s", async enabled => {
+    const previous = process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
+    process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = enabled;
+    try {
+      const { companyId } = await seed();
+      const [skill] = await harness.db.insert(companySkills).values({ companyId, key: "legacy", slug: "legacy", name: "Legacy", markdown: "original" }).returning();
+      await harness.db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 1,
+        fileInventory: [{ path: "SKILL.md", kind: "skill", content: "original" }], migrationAt: new Date(Date.now() + 60 * 60_000) });
+      await harness.db.insert(companySkillRepositorySnapshots).values({ companyId, contentHash: "a".repeat(64),
+        fileInventory: [{ path: "SKILL.md", kind: "skill", content: "original" }], migrationAt: new Date(0) });
+      expect(await read()).toEqual(none);
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
+      else process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = previous;
+    }
+  });
 
-  const read = () => readIdleSleepSafety(db, owned, () => now, ownerId, emptyLocal);
-  const readScheduled = () => readIdleSleepSafety(db, owned, () => now, ownerId, emptyLocal, undefined, undefined, true);
-  async function seed() {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const runId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Idle test", issuePrefix: `T${companyId.slice(0, 6).toUpperCase()}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "On-demand agent", role: "engineer", status: "idle", adapterType: "process" });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", status: "succeeded" });
-    return { companyId, agentId, runId };
+  it("keeps a failed startup intent awake after its local worker counter settles", async () => {
+    const f = await seed();
+    expect(await read()).toEqual(none);
+    const finish = beginIdleTrackedWork();
+    await harness.db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativePhase: "observed",
+      runnerProfileJson: { nativeStartupContext: { contextId: randomUUID(), deadlineAtMs: now - 1 } } }).where(eq(heartbeatRuns.id, f.runId));
+    finish();
+    expect(idleWorkSnapshot().active).toBe(0);
+    expect(await read()).toEqual(present);
+    await harness.db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await read()).toEqual(none);
+  });
+
+  it("retains committed budget stop intent until its exact generation is delivered", async () => {
+    const f = await seed();
+    const [policy] = await harness.db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", enforcementVersion: 2, enforcementDeliveredVersion: 1 }).returning();
+    expect(await read()).toEqual(present);
+    await harness.db.update(budgetPolicies).set({ enforcementDeliveredVersion: 2 }).where(eq(budgetPolicies.id, policy.id));
+    expect(await read()).toEqual(none);
+  });
+
+  it("retains company hold projection and lifecycle operations through admission drain", async () => {
+    const f = await seed();
+    await harness.db.update(companies).set({ status: "paused" }).where(eq(companies.id, f.companyId));
+    expect(await read()).toEqual(present);
+    await harness.db.update(agents).set({ status: "paused", lifecycleState: "pausing", lifecycleHolds: ["company_paused"] }).where(eq(agents.id, f.agentId));
+    expect(await read()).toEqual(present);
+    await harness.db.update(agents).set({ lifecycleState: "paused" }).where(eq(agents.id, f.agentId));
+    expect(await read()).toEqual(none);
+  });
+
+  it("retains a committed budget Stop after terminal status until delivery is acknowledged", async () => {
+    const f = await seed();
+    const intent = { companyId: f.companyId, scopeType: "agent", scopeId: f.agentId, policyId: randomUUID(), version: 1 };
+    await harness.db.update(heartbeatRuns).set({ status: "cancelled", resultJson: { startupCancellation: { budgetEnforcement: intent } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    expect(await read()).toEqual(present);
+    await harness.db.update(heartbeatRuns).set({ resultJson: { startupCancellation: { budgetEnforcement: { ...intent, deliveredAt: new Date(now).toISOString() } } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    expect(await read()).toEqual(none);
+  });
+
+  async function feedbackHistory(status: string, change: Partial<typeof feedbackExports.$inferInsert> = {}) {
+    const f = await seed();
+    const [issue] = await harness.db.insert(issues).values({ companyId: f.companyId, title: "Finished fixture", status: "done" }).returning();
+    const [vote] = await harness.db.insert(feedbackVotes).values({ companyId: f.companyId, issueId: issue.id,
+      targetType: "issue", targetId: issue.id, authorUserId: "fixture-user", vote: "up" }).returning();
+    await harness.db.insert(feedbackExports).values({ companyId: f.companyId, feedbackVoteId: vote.id,
+      issueId: issue.id, authorUserId: "fixture-user", targetType: "issue", targetId: issue.id,
+      vote: "up", status, targetSummary: {}, ...change });
   }
+
+  it("permits saved private feedback without sharing or deleting its history", async () => {
+    await feedbackHistory("local_only");
+    expect(await read()).toEqual(none);
+    expect(await harness.db.select({ status: feedbackExports.status }).from(feedbackExports)).toEqual([{ status: "local_only" }]);
+  });
+
+  it("permits an acknowledged feedback upload and preserves its receipt", async () => {
+    await feedbackHistory("sent", { exportedAt: new Date(now), failureReason: null });
+    expect(await read()).toEqual(none);
+    expect(await harness.db.select({ status: feedbackExports.status, exportedAt: feedbackExports.exportedAt }).from(feedbackExports))
+      .toEqual([{ status: "sent", exportedAt: new Date(now) }]);
+  });
+
+  it.each(["pending", "failed", "unfamiliar"])("keeps %s feedback work awake even with an old completion stamp", async status => {
+    await feedbackHistory(status, { exportedAt: new Date(now), failureReason: null });
+    expect(await read()).toEqual(present);
+  });
+
+  it.each([
+    { exportedAt: null, failureReason: null },
+    { exportedAt: new Date(now), failureReason: "unconfirmed delivery" },
+  ])("keeps inconsistent sent feedback awake: %j", async change => {
+    await feedbackHistory("sent", change);
+    expect(await read()).toEqual(present);
+  });
 
   async function scheduledRoutine(at = now + 600_000) {
     const fixture = await seed();
-    const [routine] = await db.insert(routines).values({ companyId: fixture.companyId,
+    const [routine] = await harness.db.insert(routines).values({ companyId: fixture.companyId,
       title: "Scheduled fixture", status: "active", assigneeAgentId: fixture.agentId }).returning();
-    const [trigger] = await db.insert(routineTriggers).values({ companyId: fixture.companyId,
+    const [trigger] = await harness.db.insert(routineTriggers).values({ companyId: fixture.companyId,
       routineId: routine!.id, kind: "schedule", cronExpression: "*/15 * * * *", timezone: "UTC",
       nextRunAt: new Date(at), enabled: true, archived: false, setupPending: false }).returning();
     return { ...fixture, routine: routine!, trigger: trigger! };
@@ -204,7 +280,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
       kind: "routines", version: 1, nextWakeAt: new Date(now + 600_000).toISOString(),
     } });
     expect(result.scheduledWake?.generation).toMatch(/^[a-f0-9]{64}$/);
-    expect(await db.select().from(routineTriggers).where(eq(routineTriggers.id, f.trigger.id)))
+    expect(await harness.db.select().from(routineTriggers).where(eq(routineTriggers.id, f.trigger.id)))
       .toMatchObject([{ nextRunAt: f.trigger.nextRunAt, cronExpression: f.trigger.cronExpression }]);
     expect((await readScheduled()).scheduledWake).toEqual(result.scheduledWake);
   });
@@ -213,7 +289,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     const f = await scheduledRoutine(now + 600_000);
     const first = await readScheduled();
     expect(first.scheduledWake?.nextWakeAt).toBe(new Date(now + 600_000).toISOString());
-    await db.update(routineTriggers).set({ nextRunAt: new Date(now + 300_000) }).where(eq(routineTriggers.id, f.trigger.id));
+    await harness.db.update(routineTriggers).set({ nextRunAt: new Date(now + 300_000) }).where(eq(routineTriggers.id, f.trigger.id));
     const edited = await readScheduled();
     expect(edited.scheduledWake?.nextWakeAt).toBe(new Date(now + 300_000).toISOString());
     expect(edited.scheduledWake?.generation).not.toBe(first.scheduledWake?.generation);
@@ -223,27 +299,27 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     { nextRunAt: new Date(now) }, { cronExpression: "bad" }, { timezone: "Unknown/Zone" },
   ])("scheduled routines retain unsupported or due work: %j", async change => {
     const f = await scheduledRoutine();
-    await db.update(routineTriggers).set(change).where(eq(routineTriggers.id, f.trigger.id));
+    await harness.db.update(routineTriggers).set(change).where(eq(routineTriggers.id, f.trigger.id));
     expect(await readScheduled()).toEqual(present);
   });
   it("scheduled routines cannot exempt external API credentials or an unowned hold", async () => {
     const f = await scheduledRoutine();
-    expect(await readIdleSleepSafety(db, owned, () => now, "stale", emptyLocal, undefined, undefined, true)).toEqual(unknown);
-    await db.insert(agentApiKeys).values({ companyId: f.companyId, agentId: f.agentId,
+    expect(await readIdleSleepSafety(harness.db, owned, () => now, "stale", emptyLocal, undefined, undefined, true)).toEqual(unknown);
+    await harness.db.insert(agentApiKeys).values({ companyId: f.companyId, agentId: f.agentId,
       name: "Fixture external automation", keyHash: "fixture-hash" });
     expect(await readScheduled()).toEqual(present);
   });
   it("scheduled routines ignore disabled triggers and fail closed on unknown routine states", async () => {
     const f = await scheduledRoutine();
-    await db.update(routineTriggers).set({ enabled: false }).where(eq(routineTriggers.id, f.trigger.id));
+    await harness.db.update(routineTriggers).set({ enabled: false }).where(eq(routineTriggers.id, f.trigger.id));
     expect(await readScheduled()).toEqual(none);
-    await db.update(routines).set({ status: "unknown" }).where(eq(routines.id, f.routine.id));
+    await harness.db.update(routines).set({ status: "unknown" }).where(eq(routines.id, f.routine.id));
     expect(await readScheduled()).toEqual(present);
   });
   it("scheduled routines reject a trigger with a different company", async () => {
     const f = await scheduledRoutine();
     const other = await seed();
-    await db.update(routineTriggers).set({ companyId: other.companyId }).where(eq(routineTriggers.id, f.trigger.id));
+    await harness.db.update(routineTriggers).set({ companyId: other.companyId }).where(eq(routineTriggers.id, f.trigger.id));
     expect(await readScheduled()).toEqual(present);
   });
   it.each(["checkpoint", "local inspection"])("keeps a routine awake when it becomes due during %s", async stage => {
@@ -260,7 +336,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
       done();
       return true;
     } : undefined;
-    expect(await readIdleSleepSafety(db, owned, () => clock, ownerId, inspect, undefined, checkpoint, true)).toEqual(present);
+    expect(await readIdleSleepSafety(harness.db, owned, () => clock, ownerId, inspect, undefined, checkpoint, true)).toEqual(present);
     expect(idleWorkSnapshot().active).toBe(0);
   });
 
@@ -268,9 +344,9 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     "permits a finished %s run with a consumed retry date without changing history", async status => {
       const { runId } = await seed();
       const scheduledRetryAt = new Date(now - 1000);
-      await db.update(heartbeatRuns).set({ status, finishedAt: new Date(now), scheduledRetryAt }).where(eq(heartbeatRuns.id, runId));
+      await harness.db.update(heartbeatRuns).set({ status, finishedAt: new Date(now), scheduledRetryAt }).where(eq(heartbeatRuns.id, runId));
       expect(await read()).toEqual(none);
-      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))
+      expect(await harness.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))
         .toMatchObject([{ status, scheduledRetryAt }]);
     },
   );
@@ -284,28 +360,28 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     { status: "failed", finishedAt: new Date(now - 2000) },
   ])("retains retry work without terminal consumption proof: %j", async change => {
     const { runId } = await seed();
-    await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(now - 1000), ...change }).where(eq(heartbeatRuns.id, runId));
+    await harness.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(now - 1000), ...change }).where(eq(heartbeatRuns.id, runId));
     expect(await read()).toEqual(present);
   });
 
   it("keeps a live retry child awake after its parent's schedule is consumed", async () => {
     const { companyId, agentId, runId } = await seed();
-    await db.update(heartbeatRuns).set({ finishedAt: new Date(now), scheduledRetryAt: new Date(now - 1000) }).where(eq(heartbeatRuns.id, runId));
-    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", status: "scheduled_retry", retryOfRunId: runId, scheduledRetryAt: new Date(now + 1000) });
+    await harness.db.update(heartbeatRuns).set({ finishedAt: new Date(now), scheduledRetryAt: new Date(now - 1000) }).where(eq(heartbeatRuns.id, runId));
+    await harness.db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", status: "scheduled_retry", retryOfRunId: runId, scheduledRetryAt: new Date(now + 1000) });
     expect(await read()).toEqual(present);
   });
 
   async function seedQuestionDelivery(change: Partial<typeof issueQuestionResponseDeliveries.$inferInsert> = {}) {
     const seeded = await seed();
-    await db.update(heartbeatRuns).set({ finishedAt: new Date(now) }).where(eq(heartbeatRuns.id, seeded.runId));
+    await harness.db.update(heartbeatRuns).set({ finishedAt: new Date(now) }).where(eq(heartbeatRuns.id, seeded.runId));
     const issueId = randomUUID();
     const interactionId = randomUUID();
-    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Finished question", status: "done" });
-    await db.insert(issueThreadInteractions).values({
+    await harness.db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Finished question", status: "done" });
+    await harness.db.insert(issueThreadInteractions).values({
       id: interactionId, companyId: seeded.companyId, issueId,
-      kind: "ask_user_questions", status: "answered", payload: {},
+      kind: "ask_user_questions", status: "answered", payload: { version: 1, questions: [] },
     });
-    await db.insert(issueQuestionResponseDeliveries).values({
+    await harness.db.insert(issueQuestionResponseDeliveries).values({
       companyId: seeded.companyId, issueId, interactionId, sourceRunId: seeded.runId,
       targetRunId: seeded.runId, correlationId: randomUUID(), payloadSha256: "fixture",
       status: "fallback_queued", deliveryMode: "wake_fallback", acknowledgedAt: new Date(now), ...change,
@@ -317,7 +393,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     delivery: Awaited<ReturnType<typeof seedQuestionDelivery>>,
     change: Partial<typeof agentWakeupRequests.$inferInsert> = {},
   ) {
-    await db.insert(agentWakeupRequests).values({
+    await harness.db.insert(agentWakeupRequests).values({
       companyId: delivery.companyId, agentId: delivery.agentId, source: "automation",
       idempotencyKey: `question-response:${delivery.interactionId}`,
       status: "completed", finishedAt: new Date(now), ...change,
@@ -347,7 +423,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     ["accounting", { costAccountingPending: true }],
   ] as const)("keeps an acknowledged question delivery awake with %s target evidence", async (_name, change) => {
     const { runId } = await seedQuestionDelivery();
-    await db.update(heartbeatRuns).set(change).where(eq(heartbeatRuns.id, runId));
+    await harness.db.update(heartbeatRuns).set(change).where(eq(heartbeatRuns.id, runId));
     expect(await read()).toEqual(present);
   });
 
@@ -391,7 +467,7 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
     const delivery = await seedQuestionDelivery({ targetRunId: null });
     await seedQuestionWake(delivery, { status: "deferred_issue_execution", finishedAt: null });
     expect(await read()).toEqual(present);
-    await db.update(agentWakeupRequests).set({
+    await harness.db.update(agentWakeupRequests).set({
       status: "coalesced", runId: delivery.runId, finishedAt: new Date(now),
     }).where(eq(agentWakeupRequests.companyId, delivery.companyId));
     expect(await read()).toEqual(none);
@@ -405,12 +481,12 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
       if (kind === "wrong_company") runId = (await seedQuestionDelivery({ status: "failed", targetRunId: null })).runId;
       if (kind === "wrong_agent") {
         const otherAgent = randomUUID();
-        await db.insert(agents).values({ id: otherAgent, companyId: delivery.companyId, name: "Other", role: "engineer", status: "idle", adapterType: "process" });
-        await db.update(heartbeatRuns).set({ agentId: otherAgent }).where(eq(heartbeatRuns.id, runId));
+        await harness.db.insert(agents).values({ id: otherAgent, companyId: delivery.companyId, name: "Other", role: "engineer", status: "idle", adapterType: "process" });
+        await harness.db.update(heartbeatRuns).set({ agentId: otherAgent }).where(eq(heartbeatRuns.id, runId));
       }
-      if (kind === "unfinished") await db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, runId));
-      if (kind === "retry") await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(now + 1000) }).where(eq(heartbeatRuns.id, runId));
-      if (kind === "accounting") await db.update(heartbeatRuns).set({ costAccountingPending: true }).where(eq(heartbeatRuns.id, runId));
+      if (kind === "unfinished") await harness.db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, runId));
+      if (kind === "retry") await harness.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(now + 1000) }).where(eq(heartbeatRuns.id, runId));
+      if (kind === "accounting") await harness.db.update(heartbeatRuns).set({ costAccountingPending: true }).where(eq(heartbeatRuns.id, runId));
       await seedQuestionWake(delivery, { status: "coalesced", runId });
       expect(await read()).toEqual(present);
     },
@@ -431,496 +507,14 @@ if (!support.supported) console.warn(`Skipping idle sleep Postgres tests: ${supp
 
   it("still blocks other work after a question handoff finishes", async () => {
     const { issueId } = await seedQuestionDelivery();
-    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+    await harness.db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
     expect(await read()).toEqual(present);
   });
 
   it("requires a current quiet owner even with completed question history", async () => {
     await seedQuestionDelivery();
-    expect(await readIdleSleepSafety(db, owned, () => now, "stale-owner", emptyLocal)).toEqual(unknown);
-    expect(await readIdleSleepSafety(db, owned, () => now + 60_001, ownerId, emptyLocal)).toEqual(unknown);
+    expect(await readIdleSleepSafety(harness.db, owned, () => now, "stale-owner", emptyLocal)).toEqual(unknown);
+    expect(await readIdleSleepSafety(harness.db, owned, () => now + 60_001, ownerId, emptyLocal)).toEqual(unknown);
   });
 
-  it("keeps saved agent files awake until deferred cleanup completes", async () => {
-    const { companyId, agentId, runId } = await seed();
-    await db.insert(agentInstructionWorkingCopies).values({
-      runId, companyId, agentId, responsibleUserId: "test-user", entryFile: "AGENTS.md",
-      baseHash: "test-hash", localRoot: "/tmp/idle-copy", executionRoot: "/tmp/idle-copy",
-      location: "local", state: "saved", processStoppedAt: new Date(now),
-      receipt: { schema: "paperclip.agent-files.v1", cleanupPending: true },
-    });
-    expect(await read()).toEqual(present);
-    await db.update(agentInstructionWorkingCopies).set({ receipt: { schema: "paperclip.agent-files.v1" } })
-      .where(eq(agentInstructionWorkingCopies.runId, runId));
-    expect(await read()).toEqual(none);
-  });
-
-  it("authorizes an empty database and completed history under a quiet owned hold", async () => {
-    expect(await read()).toEqual(none);
-    const { companyId } = await seed();
-    await db.insert(issues).values({ companyId, title: "Finished work", status: "done" });
-    await db.insert(routines).values({ companyId, title: "Paused schedule", status: "paused" });
-    await db.insert(environmentLeases).values({ companyId, status: "released" });
-    expect(await read()).toEqual(none);
-  });
-
-  it("blocks a saved watchdog on a completed issue before its first review starts", async () => {
-    const { companyId, agentId } = await seed();
-    const [issue] = await db.insert(issues).values({ companyId, title: "Finished work", status: "done" }).returning();
-    expect(await read()).toEqual(none);
-    const [watchdog] = await db.insert(issueWatchdogs).values({
-      companyId, issueId: issue!.id, watchdogAgentId: agentId, status: "active",
-    }).returning();
-    expect(watchdog!.watchdogIssueId).toBeNull();
-    expect(watchdog!.lastTriggeredAt).toBeNull();
-    expect(await read()).toEqual(present);
-    await db.update(issueWatchdogs).set({ status: "disabled" }).where(eq(issueWatchdogs.id, watchdog!.id));
-    expect(await read()).toEqual(none);
-  });
-
-  it.each([
-    ["queued run", { status: "queued" }],
-    ["orphan running run", { status: "running" }],
-    ["future retry", { scheduledRetryAt: new Date(now + 86_400_000) }],
-    ["unsettled accounting", { costAccountingPending: true }],
-  ] as const)("blocks %s even when process counters are zero", async (_name, change) => {
-    const { runId } = await seed();
-    await db.update(heartbeatRuns).set(change).where(eq(heartbeatRuns.id, runId));
-    expect(await read()).toEqual(present);
-  });
-
-  it("reports an enabled heartbeat timer and permits sleep after it is disabled", async () => {
-    const { agentId } = await seed();
-    await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: true, intervalSec: 86_400 } } }).where(eq(agents.id, agentId));
-    expect(await read()).toEqual(present);
-    await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, intervalSec: 86_400 } } }).where(eq(agents.id, agentId));
-    expect(await read()).toEqual(none);
-  });
-
-  it("blocks a durable deferred wake", async () => {
-    const { companyId, agentId } = await seed();
-    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", status: "deferred_issue_execution" });
-    expect(await read()).toEqual(present);
-  });
-
-  it("allows consumed coalesced wakes only after their linked run finishes", async () => {
-    const { companyId, agentId, runId } = await seed();
-    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
-    await db.insert(agentWakeupRequests).values({
-      companyId, agentId, source: "assignment", status: "coalesced", runId, finishedAt: new Date(now),
-    });
-    expect(await read()).toEqual(present);
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(now) })
-      .where(eq(heartbeatRuns.id, runId));
-    expect(await read()).toEqual(none);
-  });
-
-  it.each(["unfinished", "missing_run", "wrong_company", "wrong_agent", "unfinished_run", "retry", "accounting"])(
-    "keeps a coalesced wake awake with %s evidence", async kind => {
-      const { companyId, agentId, runId } = await seed();
-      await db.update(heartbeatRuns).set({ finishedAt: new Date(now) }).where(eq(heartbeatRuns.id, runId));
-      let linkedRunId = runId;
-      if (kind === "missing_run") linkedRunId = randomUUID();
-      if (kind === "wrong_company") {
-        linkedRunId = (await seed()).runId;
-        await db.update(heartbeatRuns).set({ finishedAt: new Date(now) }).where(eq(heartbeatRuns.id, linkedRunId));
-      }
-      if (kind === "wrong_agent") {
-        const otherAgentId = randomUUID();
-        await db.insert(agents).values({ id: otherAgentId, companyId, name: "Other agent", role: "engineer", status: "idle", adapterType: "process" });
-        await db.update(heartbeatRuns).set({ agentId: otherAgentId }).where(eq(heartbeatRuns.id, runId));
-      }
-      if (kind === "unfinished_run") await db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, runId));
-      if (kind === "retry") await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(now + 1000) }).where(eq(heartbeatRuns.id, runId));
-      if (kind === "accounting") await db.update(heartbeatRuns).set({ costAccountingPending: true }).where(eq(heartbeatRuns.id, runId));
-      await db.insert(agentWakeupRequests).values({
-        companyId, agentId, source: "assignment", status: "coalesced", runId: linkedRunId,
-        finishedAt: kind === "unfinished" ? null : new Date(now),
-      });
-      expect(await read()).toEqual(present);
-    },
-  );
-
-  it("blocks an active routine without waiting for its next due time", async () => {
-    const { companyId } = await seed();
-    await db.insert(routines).values({ companyId, title: "Tomorrow", status: "active" });
-    expect(await read()).toEqual(present);
-  });
-
-  it("blocks a remote resource pending cleanup", async () => {
-    const { companyId } = await seed();
-    await db.insert(environmentLeases).values({ companyId, status: "pending_cleanup" });
-    expect(await read()).toEqual(present);
-  });
-
-  async function seedAiConnection() {
-    const seeded = await seed();
-    const [application] = await db.insert(toolApplications).values({
-      companyId: seeded.companyId, name: "AI fixture", type: "rest_api",
-    }).returning();
-    const [connection] = await db.insert(toolConnections).values({
-      companyId: seeded.companyId, applicationId: application!.id,
-      name: "Saved AI login", uid: randomUUID(), connectionPurpose: "ai",
-      transport: "runtime_auth", status: "active", enabled: true,
-    }).returning();
-    return { ...seeded, connection: connection! };
-  }
-
-  it("allows saved AI credentials while preserving their connection", async () => {
-    const { connection } = await seedAiConnection();
-    expect(await read()).toEqual(none);
-    expect(await db.select().from(toolConnections).where(eq(toolConnections.id, connection.id)))
-      .toMatchObject([{ status: "active", enabled: true }]);
-  });
-
-  it.each(["draft", "active_login", "pending_run", "accepted_refresh"])(
-    "keeps AI connections awake for %s work", async kind => {
-      const { companyId, runId, connection } = await seedAiConnection();
-      if (kind === "draft") await db.update(toolConnections).set({ status: "draft" }).where(eq(toolConnections.id, connection.id));
-      if (kind === "pending_run") await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, runId));
-      if (kind === "active_login") {
-        const [environment] = await db.insert(environments).values({ name: "Active AI login" }).returning();
-        await db.insert(adapterAuthSessions).values({
-          companyId, environmentId: environment!.id, connectionId: connection.id,
-          adapterType: "codex_local", startedByUserId: "fixture-user",
-          publicSessionId: randomUUID(), status: "waiting_for_user",
-        });
-      }
-      const finish = kind === "accepted_refresh" ? beginIdleTrackedWork() : undefined;
-      try { expect(await read()).toEqual(kind === "accepted_refresh" ? unknown : present); }
-      finally { finish?.(); }
-    },
-  );
-
-  it("retains remote MCP connections alongside inert AI credentials", async () => {
-    const { companyId, connection } = await seedAiConnection();
-    await db.insert(toolConnections).values({
-      companyId, applicationId: connection.applicationId, name: "Remote tools", uid: randomUUID(),
-      connectionPurpose: "tool", transport: "mcp_remote", status: "active", enabled: true,
-    });
-    expect(await read()).toEqual(present);
-  });
-
-  async function seedFinishedFailedLease() {
-    const seeded = await seed();
-    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(now) })
-      .where(eq(heartbeatRuns.id, seeded.runId));
-    const [environment] = await db.insert(environments).values({ name: "Failed turn environment", driver: "sandbox" }).returning();
-    const leaseId = randomUUID();
-    const receipt = {
-      schema: "paperclip.remote-termination.v1", companyId: seeded.companyId,
-      runId: seeded.runId, leaseId, provider: "plugin:demo:sandbox",
-      providerLeaseId: "fixture-resource", state: "destroyed", confirmedAt: new Date(now).toISOString(),
-    };
-    const [lease] = await db.insert(environmentLeases).values({
-      id: leaseId, companyId: seeded.companyId, environmentId: environment!.id,
-      heartbeatRunId: seeded.runId, status: "failed", leasePolicy: "ephemeral",
-      provider: receipt.provider, providerLeaseId: receipt.providerLeaseId,
-      acquiredAt: new Date(now - 1000), releasedAt: new Date(now), cleanupStatus: "success",
-      metadata: { remoteExecutionTermination: receipt },
-    }).returning();
-    return { ...seeded, environment: environment!, lease: lease!, receipt };
-  }
-
-  it.each(["destroyed", "stopped"])("allows failed lease history after exact provider %s proof", async state => {
-    const { lease, receipt } = await seedFinishedFailedLease();
-    await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: { ...receipt, state } } })
-      .where(eq(environmentLeases.id, lease.id));
-    expect(await read()).toEqual(none);
-    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id)))
-      .toMatchObject([{ status: "failed", cleanupStatus: "success" }]);
-  });
-
-  it("permits consumed retry history only with exact failed-lease termination proof", async () => {
-    const { lease, runId } = await seedFinishedFailedLease();
-    await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(now - 1000) }).where(eq(heartbeatRuns.id, runId));
-    expect(await read()).toEqual(none);
-    await db.update(environmentLeases).set({ metadata: {} }).where(eq(environmentLeases.id, lease.id));
-    expect(await read()).toEqual(present);
-  });
-
-  it.each([
-    "cleanup_failed", "cleanup_unknown", "unreleased", "retained_policy", "reusable_policy",
-    "active", "pending_cleanup", "missing_receipt", "wrong_company", "wrong_run", "wrong_lease",
-    "wrong_provider", "wrong_resource", "not_stopped", "missing_run", "unfinished_run",
-    "retry", "accounting", "cleanup_in_flight", "pending_export", "pending_retain",
-  ])("retains failed leases with %s evidence", async kind => {
-    const { lease, receipt, runId } = await seedFinishedFailedLease();
-    const change: Partial<typeof environmentLeases.$inferInsert> = {};
-    if (kind === "cleanup_failed") change.cleanupStatus = "failed";
-    if (kind === "cleanup_unknown") change.cleanupStatus = null;
-    if (kind === "unreleased") change.releasedAt = null;
-    if (kind === "retained_policy") change.leasePolicy = "retain_on_failure";
-    if (kind === "reusable_policy") change.leasePolicy = "reuse_by_environment";
-    if (kind === "active" || kind === "pending_cleanup") change.status = kind;
-    if (kind === "missing_receipt") change.metadata = {};
-    const fields: Record<string, string> = { wrong_company: "companyId", wrong_run: "runId", wrong_lease: "leaseId", wrong_provider: "provider", wrong_resource: "providerLeaseId", not_stopped: "state" };
-    if (fields[kind]) change.metadata = { remoteExecutionTermination: { ...receipt, [fields[kind]]: "wrong" } };
-    if (kind === "missing_run") change.heartbeatRunId = null;
-    if (kind === "unfinished_run") await db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, runId));
-    if (kind === "retry") await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(now + 1000) }).where(eq(heartbeatRuns.id, runId));
-    if (kind === "accounting") await db.update(heartbeatRuns).set({ costAccountingPending: true }).where(eq(heartbeatRuns.id, runId));
-    if (kind === "cleanup_in_flight") change.metadata = { remoteExecutionTermination: receipt, pendingCleanupInFlight: true };
-    if (kind === "pending_export") change.metadata = { remoteExecutionTermination: receipt, nativeWorkspaceExportResume: {} };
-    if (kind === "pending_retain") change.metadata = { remoteExecutionTermination: receipt, sandboxStopAndRetain: {} };
-    if (Object.keys(change).length) await db.update(environmentLeases).set(change).where(eq(environmentLeases.id, lease.id));
-    expect(await read()).toEqual(present);
-  });
-
-  it("uses the same failed-lease cleanup proof for finished login history", async () => {
-    const { companyId, environment, lease } = await seedFinishedFailedLease();
-    await db.insert(adapterAuthSessions).values({
-      companyId, environmentId: environment.id, adapterType: "codex_local", startedByUserId: "fixture-user",
-      publicSessionId: randomUUID(), providerLeaseId: lease.providerLeaseId,
-      status: "authenticated", finishedAt: new Date(now),
-    });
-    expect(await read()).toEqual(none);
-    await db.update(environmentLeases).set({ metadata: {} }).where(eq(environmentLeases.id, lease.id));
-    expect(await read()).toEqual(present);
-  });
-
-  it("reports a login sandbox awaiting cleanup", async () => {
-    const { companyId } = await seed();
-    const [environment] = await db.insert(environments).values({ name: "Login fixture" }).returning();
-    await db.insert(adapterAuthSessions).values({
-      companyId, environmentId: environment!.id, adapterType: "codex_local",
-      startedByUserId: "fixture-user", publicSessionId: "fixture-session", status: "cleanup_pending",
-    });
-    expect(await read()).toEqual(present);
-  });
-
-  async function seedFinishedLogin() {
-    const { companyId } = await seed();
-    const [environment] = await db.insert(environments).values({ name: "Finished login fixture" }).returning();
-    const [lease] = await db.insert(environmentLeases).values({
-      companyId, environmentId: environment!.id, providerLeaseId: "fixture-login-resource",
-      status: "released", cleanupStatus: "success", releasedAt: new Date(now),
-    }).returning();
-    const [session] = await db.insert(adapterAuthSessions).values({
-      companyId, environmentId: environment!.id, adapterType: "codex_local",
-      startedByUserId: "fixture-user", publicSessionId: "finished-fixture-session",
-      status: "authenticated", finishedAt: new Date(now), providerLeaseId: lease!.providerLeaseId,
-    }).returning();
-    return { companyId, environment: environment!, lease: lease!, session: session! };
-  }
-
-  it.each(["authenticated", "completed", "failed", "timed_out", "cancelled"] as const)(
-    "permits finished %s login history after confirmed provider cleanup", async status => {
-      const { session } = await seedFinishedLogin();
-      await db.update(adapterAuthSessions).set({ status }).where(eq(adapterAuthSessions.id, session.id));
-      expect(await read()).toEqual(none);
-    },
-  );
-
-  it.each(["canonical", "uppercase"])("accepts a %s cleanup reference to the internal lease id", async format => {
-    const { session, lease } = await seedFinishedLogin();
-    await db.update(adapterAuthSessions).set({ providerLeaseId: format === "uppercase" ? lease.id.toUpperCase() : lease.id })
-      .where(eq(adapterAuthSessions.id, session.id));
-    expect(await read()).toEqual(none);
-  });
-
-  it.each(["fixture-provider-id", "00000000-0000-0000-0000-00000000000z", randomUUID()])(
-    "accepts cleaned external provider reference %s without an unsafe UUID cast", async providerLeaseId => {
-      const { session, lease } = await seedFinishedLogin();
-      await db.update(environmentLeases).set({ providerLeaseId }).where(eq(environmentLeases.id, lease.id));
-      await db.update(adapterAuthSessions).set({ providerLeaseId }).where(eq(adapterAuthSessions.id, session.id));
-      expect(await read()).toEqual(none);
-    },
-  );
-
-  it("keeps a UUID-shaped external reference awake when an internal lease conflicts", async () => {
-    const { companyId, environment, session, lease } = await seedFinishedLogin();
-    const conflictingId = randomUUID();
-    await db.update(environmentLeases).set({ providerLeaseId: conflictingId }).where(eq(environmentLeases.id, lease.id));
-    await db.update(adapterAuthSessions).set({ providerLeaseId: conflictingId }).where(eq(adapterAuthSessions.id, session.id));
-    await db.insert(environmentLeases).values({
-      id: conflictingId, companyId, environmentId: environment.id,
-      status: "released", cleanupStatus: "failed", releasedAt: new Date(now),
-    });
-    expect(await read()).toEqual(present);
-    await db.update(environmentLeases).set({ cleanupStatus: "success" }).where(eq(environmentLeases.id, conflictingId));
-    expect(await read()).toEqual(none);
-  });
-
-  it("permits terminal login history without a provider resource", async () => {
-    const { session } = await seedFinishedLogin();
-    await db.update(adapterAuthSessions).set({ providerLeaseId: null }).where(eq(adapterAuthSessions.id, session.id));
-    expect(await read()).toEqual(none);
-  });
-
-  it.each(["cleanup_pending", "starting", "promoting", "awaiting_code", "submitting", "stored"] as const)(
-    "retains %s login work even with an old successful cleanup receipt", async status => {
-      const { session } = await seedFinishedLogin();
-      await db.update(adapterAuthSessions).set({ status }).where(eq(adapterAuthSessions.id, session.id));
-      expect(await read()).toEqual(present);
-    },
-  );
-
-  it.each(["unfinished", "promotion_claim", "missing_lease", "wrong_company", "wrong_environment", "cleanup_failed", "cleanup_unknown", "unreleased", "conflicting_lease"])(
-    "retains terminal login history with %s cleanup evidence", async kind => {
-      const { companyId, session, lease, environment } = await seedFinishedLogin();
-      if (kind === "unfinished") await db.update(adapterAuthSessions).set({ finishedAt: null }).where(eq(adapterAuthSessions.id, session.id));
-      if (kind === "promotion_claim") await db.update(adapterAuthSessions).set({ promotionExpiresAt: new Date(now + 1000) }).where(eq(adapterAuthSessions.id, session.id));
-      if (kind === "missing_lease") await db.delete(environmentLeases).where(eq(environmentLeases.id, lease.id));
-      if (kind === "wrong_company") await db.update(environmentLeases).set({ companyId: (await seed()).companyId }).where(eq(environmentLeases.id, lease.id));
-      if (kind === "wrong_environment") {
-        const [other] = await db.insert(environments).values({ name: "Other environment", driver: "sandbox" }).returning();
-        await db.update(environmentLeases).set({ environmentId: other!.id }).where(eq(environmentLeases.id, lease.id));
-      }
-      if (kind === "cleanup_failed") await db.update(environmentLeases).set({ cleanupStatus: "failed" }).where(eq(environmentLeases.id, lease.id));
-      if (kind === "cleanup_unknown") await db.update(environmentLeases).set({ cleanupStatus: null }).where(eq(environmentLeases.id, lease.id));
-      if (kind === "unreleased") await db.update(environmentLeases).set({ releasedAt: null }).where(eq(environmentLeases.id, lease.id));
-      if (kind === "conflicting_lease") await db.insert(environmentLeases).values({
-        companyId, environmentId: environment.id, providerLeaseId: lease.providerLeaseId,
-        status: "released", cleanupStatus: "failed", releasedAt: new Date(now),
-      });
-      expect(await read()).toEqual(present);
-    },
-  );
-
-  it("reports a pending secret proposal with future expiry", async () => {
-    const { companyId, agentId, runId } = await seed();
-    await db.insert(companySecretProposals).values({
-      companyId, kind: "secret", proposedName: "Fixture", proposedKey: "FIXTURE",
-      justification: "Test pending proposal", proposedByAgentId: agentId, originRunId: runId,
-      expiresAt: new Date(now + 86_400_000),
-    });
-    expect(await read()).toEqual(present);
-  });
-
-  async function seedRetainedWorkspace(change: Partial<typeof executionWorkspaces.$inferInsert> = {}) {
-    const { companyId } = await seed();
-    const [project] = await db.insert(projects).values({ companyId, name: "Fixture project" }).returning();
-    const [workspace] = await db.insert(executionWorkspaces).values({
-      companyId, projectId: project!.id, name: "Fixture workspace", mode: "isolated_workspace",
-      strategyType: "git_worktree", status: "active", providerType: "git_worktree",
-      cwd: "/tmp/fixture-retained-worktree", providerRef: "/tmp/fixture-retained-worktree",
-      ...change,
-    }).returning();
-    return workspace!;
-  }
-
-  it.each(["local_fs", "git_worktree"].flatMap(providerType =>
-    ["active", "idle", "in_review", "archived"].map(status => ({ providerType, status }))))(
-    "permits a passive local directory without removing retained data: %j", async ({ providerType, status }) => {
-      const metadata = { config: {
-        environmentId: randomUUID(), provisionCommand: null, runtimeProvisionCommand: null,
-        teardownCommand: null, cleanupCommand: null, workspaceRuntime: null,
-        desiredState: null, serviceStates: null,
-      }, retainedFixture: true };
-      const strategyType = providerType === "local_fs" ? "project_primary" : "git_worktree";
-      const workspace = await seedRetainedWorkspace({ providerType, strategyType, status, metadata, cleanupEligibleAt: new Date(Date.UTC(2099, 0, 1)) });
-      expect(await read()).toEqual(none);
-      expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id)))
-        .toMatchObject([{ status, metadata, cwd: workspace.cwd, cleanupEligibleAt: workspace.cleanupEligibleAt }]);
-    },
-  );
-
-  it.each([null, {}, { config: null }, { config: {} }, { config: { desiredState: "stopped", serviceStates: {} } }])(
-    "permits passive local configuration: %j", async metadata => {
-      await seedRetainedWorkspace({ metadata });
-      expect(await read()).toEqual(none);
-    },
-  );
-
-  it.each([
-    { providerType: "cloud_sandbox" }, { providerType: "future_provider" },
-    { strategyType: "adapter_managed" }, { strategyType: "future_strategy" },
-    { mode: "future_mode" },
-    { providerRef: "another-resource" }, { status: "cleanup_failed" }, { status: "future_state" },
-    { cleanupEligibleAt: new Date(now) }, { metadata: { reopenPendingConsumption: true } },
-    { metadata: { reopenPendingConsumption: "unknown" } },
-    { metadata: { config: [] } }, { metadata: { config: "malformed" } },
-    { metadata: { config: { workspaceRuntime: {} } } },
-    { metadata: { config: { workspaceRuntime: { services: [] } } } },
-    { metadata: { config: { desiredState: "running" } } },
-    { metadata: { config: { desiredState: "manual" } } },
-    { metadata: { config: { serviceStates: { web: "stopped" } } } },
-    { metadata: { config: { provisionCommand: "echo fixture" } } },
-    { metadata: { config: { runtimeProvisionCommand: "echo fixture" } } },
-    { metadata: { config: { teardownCommand: "echo fixture" } } },
-    { metadata: { config: { cleanupCommand: "echo fixture" } } },
-    { metadata: { config: { futureWorker: true } } },
-  ])("retains a directory with work or unfamiliar state: %j", async change => {
-    await seedRetainedWorkspace(change);
-    expect(await read()).toEqual(present);
-  });
-
-  it("fails closed for malformed directory metadata", async () => {
-    const workspace = await seedRetainedWorkspace();
-    await db.execute(sql`UPDATE execution_workspaces SET metadata = '[]'::jsonb WHERE id = ${workspace.id}`);
-    expect(await read()).toEqual(present);
-  });
-
-  it("retains a shared directory that can inherit project runtime configuration", async () => {
-    const workspace = await seedRetainedWorkspace();
-    const [projectWorkspace] = await db.insert(projectWorkspaces).values({
-      companyId: workspace.companyId, projectId: workspace.projectId, name: "Shared fixture",
-      metadata: { runtimeConfig: { workspaceRuntime: { services: [] } } },
-    }).returning();
-    await db.update(executionWorkspaces).set({ mode: "shared_workspace", projectWorkspaceId: projectWorkspace!.id })
-      .where(eq(executionWorkspaces.id, workspace.id));
-    expect(await read()).toEqual(present);
-  });
-
-  it("retains a local directory with an unfinished operation", async () => {
-    const workspace = await seedRetainedWorkspace();
-    await db.insert(workspaceOperations).values({ companyId: workspace.companyId, executionWorkspaceId: workspace.id, phase: "cleanup", status: "running" });
-    expect(await read()).toEqual(present);
-  });
-
-  it("retains a local directory with a runtime owner", async () => {
-    const workspace = await seedRetainedWorkspace();
-    await db.insert(executionWorkspaceRuntimeLeases).values({
-      companyId: workspace.companyId, executionWorkspaceId: workspace.id,
-      ownerKey: "fixture-owner", lastAction: "use", expiresAt: new Date(Date.UTC(2099, 0, 1)),
-    });
-    expect(await read()).toEqual(present);
-  });
-
-  it("blocks externally usable agent keys until revoked", async () => {
-    const { companyId, agentId } = await seed();
-    const [key] = await db.insert(agentApiKeys).values({ companyId, agentId, name: "Fixture", keyHash: "fixture-not-a-key" }).returning();
-    expect(await read()).toEqual(present);
-    await db.update(agentApiKeys).set({ revokedAt: new Date(now) }).where(eq(agentApiKeys.id, key!.id));
-    expect(await read()).toEqual(none);
-  });
-
-  it("checks every company in the instance", async () => {
-    await seed();
-    const otherId = randomUUID();
-    await db.insert(companies).values({ id: otherId, name: "Other company", issuePrefix: "OTHER" });
-    await db.insert(issues).values({ companyId: otherId, title: "Pending work", status: "todo" });
-    expect(await read()).toEqual(present);
-  });
-
-  it("blocks enabled plugins even without declared jobs or webhooks", async () => {
-    await db.execute(sql`INSERT INTO plugins (plugin_key, package_name, version, manifest_json)
-      VALUES ('demo.on-demand', 'demo-plugin', '1.0.0', '{}'::jsonb)`);
-    expect(await read()).toEqual(present);
-    await db.execute(sql`UPDATE plugins SET status = 'disabled'`);
-    expect(await read()).toEqual(none);
-  });
-
-  it("accepts only exact worker drain receipts and still checks durable work", async () => {
-    const [{ id }] = await db.execute<{ id: string }>(sql`INSERT INTO plugins (plugin_key, package_name, version, manifest_json)
-      VALUES ('demo.idle', 'demo-idle', '1.0.0', '{}'::jsonb) RETURNING id`);
-    const inspect = vi.fn(async () => ({ backgroundWork: "none" as const, pluginIds: [id!] }));
-    const scan = () => readIdleSleepSafety(db, owned, () => now, ownerId, emptyLocal, inspect);
-    expect(await scan()).toEqual(none);
-    expect(inspect).toHaveBeenCalledWith({ ownerId, expiresAt: owned().expiresAt!.getTime() });
-    await db.execute(sql`INSERT INTO plugins (plugin_key, package_name, version, manifest_json)
-      VALUES ('demo.unknown', 'demo-unknown', '1.0.0', '{}'::jsonb)`);
-    expect(await scan()).toEqual(present);
-    await db.execute(sql`UPDATE plugins SET status = 'disabled' WHERE plugin_key = 'demo.unknown'`);
-    const { companyId } = await seed();
-    await db.insert(issues).values({ companyId, title: "Still pending", status: "todo" });
-    expect(await scan()).toEqual(present);
-  });
-
-  it("fails closed when the installed schema is older than the report", async () => {
-    await db.execute(sql`ALTER TABLE heartbeat_runs RENAME COLUMN cost_accounting_pending TO hidden_pending`);
-    try { expect(await read()).toEqual(unknown); }
-    finally { await db.execute(sql`ALTER TABLE heartbeat_runs RENAME COLUMN hidden_pending TO cost_accounting_pending`); }
-  });
 });

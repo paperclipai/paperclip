@@ -1,3 +1,5 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useMemo, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Layers, Plus, Pencil, Trash2, Link2, ShieldCheck } from "lucide-react";
@@ -14,8 +16,6 @@ import type {
   ToolRiskLevel,
 } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { projectsApi } from "@/api/projects";
-import { routinesApi } from "@/api/routines";
 import {
   toolsApi,
   type CreateToolProfileInput,
@@ -23,8 +23,14 @@ import {
   type ToolProfileEntryInput,
   type UpdateToolProfileInput,
 } from "@/api/tools";
-import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  companyRoutinesQuery,
+  toolApplicationsQuery,
+  toolCatalogQuery,
+  toolConnectionsQuery,
+  toolProfilesQuery,
+} from "@/lib/tools-queries";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -50,14 +56,15 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/context/ToastContext";
 import { EmptyState } from "@/components/EmptyState";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import {
   CapabilityBadges,
-  ErrorState,
   LoadingState,
   RelativeTime,
   RiskBadge,
   ToolsPageHeader,
 } from "./shared";
+import { describeError } from "@/api/errors";
 
 const SELECTOR_TYPES: Array<{ value: ToolProfileEntrySelectorType; label: string }> = [
   { value: "tool_name", label: "Tool name" },
@@ -313,21 +320,11 @@ function useLookupData(companyId: string) {
     queryFn: () => agentsApi.list(companyId),
   });
   const projects = useQuery({
-    queryKey: queryKeys.projects.list(companyId, { includeArchived: true }),
-    queryFn: () => projectsApi.list(companyId, { includeArchived: true }),
+    ...companyProjectsQuery(companyId, { includeArchived: true }),
   });
-  const routines = useQuery({
-    queryKey: queryKeys.routines.list(companyId),
-    queryFn: () => routinesApi.list(companyId),
-  });
-  const applications = useQuery({
-    queryKey: queryKeys.tools.applications(companyId),
-    queryFn: () => toolsApi.listApplications(companyId),
-  });
-  const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
-  });
+  const routines = useQuery(companyRoutinesQuery(companyId));
+  const applications = useQuery(toolApplicationsQuery(companyId));
+  const connections = useQuery(toolConnectionsQuery(companyId));
 
   const maps = useMemo(() => ({
     agentsById: new Map((agents.data ?? []).map((agent) => [agent.id, agent.name])),
@@ -480,6 +477,7 @@ export function EffectiveAgentPanel({ companyId, agentOptions }: { companyId: st
     queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
     enabled: Boolean(agentId),
   });
+  const effectiveView = useQueryView(effective);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -491,10 +489,15 @@ export function EffectiveAgentPanel({ companyId, agentOptions }: { companyId: st
         <div className="rounded-lg border border-dashed border-border px-4 py-8 text-sm text-muted-foreground">
           Pick an agent to see what it can use right now.
         </div>
-      ) : effective.isLoading ? (
+      ) : effective.isLoading || effectiveView.kind === "reconnecting" ? (
         <LoadingState label="Checking access..." />
-      ) : effective.error ? (
-        <ErrorState error={effective.error} onRetry={() => effective.refetch()} />
+      ) : effectiveView.kind === "error" ? (
+        <QueryErrorState
+          error={effective.error}
+          action="check this agent's access"
+          onRetry={effectiveView.retry}
+          retrying={effectiveView.isFetching}
+        />
       ) : (
         <div className="min-h-0 space-y-5 overflow-y-auto pr-1">
           <div className="space-y-2">
@@ -550,7 +553,7 @@ function SourceBadge({ source }: { source: AllowSource }) {
     return <Badge variant="outline">default allow</Badge>;
   }
   return (
-    <Badge variant="outline" className="gap-1 border-amber-500/50 text-amber-700 dark:text-amber-400">
+    <Badge variant="outline" className={uiStyle("gap-1 border-amber-500/50 text-amber-700 dark:text-amber-400", "gap-1 border-warning/30 text-warning")}>
       <AlertTriangle className="h-3 w-3" />
       <span className="font-mono text-(length:--text-micro)">pattern {source.label}</span>
     </Badge>
@@ -580,9 +583,10 @@ function AllowList({ rows, catalogLoading }: { rows: AllowListRow[]; catalogLoad
             : "No tools resolved for this profile. Add an include selector or refresh the tool catalog."}
         </div>
       ) : (
-        <Card>
-          <CardContent className="px-0 py-0">
-            <table className="w-full text-sm">
+        <Card className="min-w-0 max-w-full">
+          <CardContent className="min-w-0 px-0 py-0">
+            <div className="max-w-full overflow-x-auto">
+              <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-border text-left text-xs text-muted-foreground">
                   <th className="px-3 py-2.5 font-medium">Tool</th>
@@ -622,12 +626,13 @@ function AllowList({ rows, catalogLoading }: { rows: AllowListRow[]; catalogLoad
                 ))}
               </tbody>
             </table>
+            </div>
           </CardContent>
         </Card>
       )}
       {patternCount > 0 ? (
         <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-500" />
+          <AlertTriangle className={uiStyle("mt-0.5 h-3 w-3 shrink-0 text-amber-500", "mt-0.5 h-3 w-3 shrink-0 text-warning")} />
           Tools marked <span className="font-medium">pattern</span> were pulled in by a wildcard, application,
           connection, or risk selector rather than named explicitly — review them when the catalog changes.
         </p>
@@ -667,21 +672,15 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
   const [priority, setPriority] = useState("100");
 
   const lookups = useLookupData(companyId);
-  const profiles = useQuery({
-    queryKey: queryKeys.tools.profiles(companyId),
-    queryFn: () => toolsApi.listProfiles(companyId),
-  });
+  const profiles = useQuery(toolProfilesQuery(companyId));
+  const profilesView = useQueryView(profiles);
 
   const connectionList = lookups.connections.data?.connections ?? [];
   // Company-wide catalog, assembled per connection (there is no aggregate
   // endpoint). It powers allow-list resolution: concrete tool + capabilities +
   // risk + which selector pulled it in.
   const catalogQueries = useQueries({
-    queries: connectionList.map((c) => ({
-      queryKey: queryKeys.tools.catalog(c.id),
-      queryFn: () => toolsApi.listCatalog(c.id),
-      staleTime: 60_000,
-    })),
+    queries: connectionList.map((c) => toolCatalogQuery(c.id)),
   });
   const catalog = useMemo(
     () => catalogQueries.flatMap((q) => q.data?.catalog ?? []),
@@ -731,7 +730,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     },
     onError: (error) => pushToast({
       title: "Could not create profile",
-      body: error instanceof ApiError ? error.message : String(error),
+      body: describeError(error).body,
       tone: "error",
     }),
   });
@@ -747,7 +746,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     },
     onError: (error) => pushToast({
       title: "Could not update profile",
-      body: error instanceof ApiError ? error.message : String(error),
+      body: describeError(error).body,
       tone: "error",
     }),
   });
@@ -763,7 +762,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     },
     onError: (error) => pushToast({
       title: "Could not add entry",
-      body: error instanceof ApiError ? error.message : String(error),
+      body: describeError(error).body,
       tone: "error",
     }),
   });
@@ -776,7 +775,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     },
     onError: (error) => pushToast({
       title: "Could not remove entry",
-      body: error instanceof ApiError ? error.message : String(error),
+      body: describeError(error).body,
       tone: "error",
     }),
   });
@@ -793,7 +792,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     },
     onError: (error) => pushToast({
       title: "Could not bind profile",
-      body: error instanceof ApiError ? error.message : String(error),
+      body: describeError(error).body,
       tone: "error",
     }),
   });
@@ -810,13 +809,22 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
     },
     onError: (error) => pushToast({
       title: "Could not remove binding",
-      body: error instanceof ApiError ? error.message : String(error),
+      body: describeError(error).body,
       tone: "error",
     }),
   });
 
-  if (profiles.isLoading) return <LoadingState />;
-  if (profiles.error) return <ErrorState error={profiles.error} onRetry={() => profiles.refetch()} />;
+  if (profiles.isLoading || profilesView.kind === "reconnecting") return <LoadingState />;
+  if (profilesView.kind === "error") {
+    return (
+      <QueryErrorState
+        error={profiles.error}
+        action="load profiles"
+        onRetry={profilesView.retry}
+        retrying={profilesView.isFetching}
+      />
+    );
+  }
 
   const list = profiles.data?.profiles ?? [];
   const selected = list.find((p) => p.id === selectedId) ?? list[0] ?? null;

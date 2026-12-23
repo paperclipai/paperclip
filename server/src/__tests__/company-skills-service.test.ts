@@ -2,12 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   agents,
   authUsers,
   companies,
+  costEvents,
   companySkillVersions,
   companySkills,
   createDb,
@@ -16,12 +18,16 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import { parseFrontmatterMarkdown } from "@paperclipai/shared";
+import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { withSkillActor } from "../services/skill-access.js";
+import { companyService } from "../services/companies.js";
+import * as projectFiles from "../services/project-skill-files.js";
 import { companySkillService } from "../services/company-skills.ts";
-import { removeRuntimeSkillCache } from "../services/runtime-skill-cache.js";
+import { recordStorageFailure } from "../storage/failure-diagnostics.js";
 import { folderService } from "../services/folders.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -51,7 +57,9 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     return skillDir;
   }
 
+  const previousPackageStorage = process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
   beforeAll(async () => {
+    process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = "true";
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-company-skills-service-");
     oldPaperclipHome = process.env.PAPERCLIP_HOME;
     oldPaperclipInstanceId = process.env.PAPERCLIP_INSTANCE_ID;
@@ -60,12 +68,10 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     process.env.PAPERCLIP_INSTANCE_ID = "default";
     db = createDb(tempDb.connectionString);
     svc = companySkillService(db);
-  }, 20_000);
+  }, process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL ? 90_000 : 20_000);
 
   afterEach(async () => {
-    for (const skill of await db.select().from(companySkills)) {
-      await removeRuntimeSkillCache(path.join(paperclipHome!, "instances", "default", "skills", skill.companyId), skill.id);
-    }
+    vi.unstubAllEnvs();
     await db.delete(agents);
     await db.delete(companySkills);
     await db.delete(projectWorkspaces);
@@ -78,11 +84,14 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   });
 
   afterAll(async () => {
+    if (previousPackageStorage === undefined) delete process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED;
+    else process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED = previousPackageStorage;
     if (oldPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
     else process.env.PAPERCLIP_HOME = oldPaperclipHome;
     if (oldPaperclipInstanceId === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
     else process.env.PAPERCLIP_INSTANCE_ID = oldPaperclipInstanceId;
     if (paperclipHome) {
+      await removeRuntimeAssetTree(path.join(paperclipHome, "instances", "default", "runtime-context-assets"));
       await fs.rm(paperclipHome, { recursive: true, force: true });
     }
     await tempDb?.cleanup();
@@ -100,46 +109,27 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       fileInventory: [{ path: "SKILL.md", kind: "skill" },
         ...Array.from({ length: 20 }, (_, index) => ({ path: `references/${index}.md`, kind: "reference" as const }))],
     });
+    await svc.createVersion(companyId, skillId, {}, null, {
+      fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# Installed skill" },
+        ...Array.from({ length: 20 }, (_, index) => ({ path: `references/${index}.md`, kind: "reference" as const, content: "a".repeat(40) }))] });
     return { companyId, skillId, key: `company/${companyId}/cached` };
   }
 
-  it("refreshes once, reuses pinned runtime contents across service instances, and ignores cosmetic changes", async () => {
+  it("reads installed versions without upstream access and ignores cosmetic provenance changes", async () => {
     const { companyId, skillId, key } = await createPinnedRuntimeFixture();
-    const upstream = vi.fn(async (url: string | URL) => new Response(String(url)));
+    const upstream = vi.fn().mockRejectedValue(new Error("Upstream unavailable"));
     vi.stubGlobal("fetch", upstream);
-    const select = vi.spyOn(db, "select");
     try {
-      const cold = (await svc.listRuntimeSkillEntries(companyId)).find((entry) => entry.key === key)!;
+      const cold = (await svc.listRuntimeSkillEntries(companyId)).find(entry => entry.key === key)!;
       expect(cold.sourceStatus).toBe("available");
-      expect(select.mock.calls.filter(([fields]) => fields && Object.keys(fields).length === 1 && fields.id === companies.id)).toHaveLength(1);
-      expect(upstream).toHaveBeenCalledTimes(21);
-      expect(new Set(upstream.mock.calls.map(([url]) => String(url))).size).toBe(21);
-      const before = await fs.stat(path.join(cold.source, "SKILL.md"));
-      upstream.mockClear();
-      upstream.mockRejectedValue(new Error("Upstream outage"));
-      await db.update(companySkills).set({ name: "New display label", updatedAt: new Date(), metadata: { owner: "acme", repo: "cache", repoSkillDir: ".", trackingRef: "main", starred: true } }).where(eq(companySkills.id, skillId));
-      const warm = (await companySkillService(db).listRuntimeSkillEntries(companyId)).find((entry) => entry.key === key)!;
-      expect(warm).toEqual(cold);
+      await db.update(companySkills).set({ name: "New display label", sourceRef: "b".repeat(40) }).where(eq(companySkills.id, skillId));
+      expect((await companySkillService(db).listRuntimeSkillEntries(companyId)).find(entry => entry.key === key)).toEqual(cold);
+      expect(await fs.readFile(path.join(cold.source, "references/0.md"), "utf8")).toBe("a".repeat(40));
       expect(upstream).not.toHaveBeenCalled();
-      expect((await fs.stat(path.join(warm.source, "SKILL.md"))).mtimeMs).toBe(before.mtimeMs);
-      const readOnly = (await svc.listRuntimeSkillEntries(companyId, { materializeMissing: false })).find((entry) => entry.key === key)!;
-      expect(readOnly).toEqual(warm);
-      await db.update(companySkills).set({ sourceRef: "b".repeat(40) }).where(eq(companySkills.id, skillId));
-      expect((await svc.listRuntimeSkillEntries(companyId, { materializeMissing: false })).find((entry) => entry.key === key)!.sourceStatus).toBe("missing");
-      expect(upstream).not.toHaveBeenCalled();
-      // An unavailable newly installed revision must never use the older cache.
-      expect((await svc.listRuntimeSkillEntries(companyId)).find((entry) => entry.key === key)!.sourceStatus).toBe("missing");
-      expect(await fs.readFile(path.join(cold.source, "references/0.md"), "utf8")).toContain("a".repeat(40));
-      upstream.mockImplementation(async (url) => new Response(String(url)));
-      const next = (await svc.listRuntimeSkillEntries(companyId)).find((entry) => entry.key === key)!;
-      expect(next.sourceStatus).toBe("available");
-      expect(next.source).not.toBe(cold.source);
-      expect(await fs.readFile(path.join(next.source, "references/0.md"), "utf8")).toContain("b".repeat(40));
-      expect(await fs.readFile(path.join(cold.source, "references/0.md"), "utf8")).toContain("a".repeat(40));
-    } finally { select.mockRestore(); vi.unstubAllGlobals(); }
+    } finally { vi.unstubAllGlobals(); }
   });
 
-  it("deduplicates runtime downloads for twenty concurrent service callers and isolates companies", async () => {
+  it("shares immutable materializations for twenty concurrent callers and isolates companies", async () => {
     const first = await createPinnedRuntimeFixture();
     const second = await createPinnedRuntimeFixture();
     const upstream = vi.fn(async (url: string | URL) => new Response(String(url)));
@@ -149,10 +139,16 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       const sources = batches.map((entries) => entries.find((entry) => entry.key === first.key)!);
       expect(sources.every((entry) => entry.sourceStatus === "available")).toBe(true);
       expect(new Set(sources.map((entry) => entry.source)).size).toBe(1);
-      expect(upstream).toHaveBeenCalledTimes(21);
+      expect(upstream).not.toHaveBeenCalled();
       const other = (await svc.listRuntimeSkillEntries(second.companyId)).find((entry) => entry.key === second.key)!;
-      expect(other.source).not.toBe(sources[0].source);
-      expect(upstream).toHaveBeenCalledTimes(42);
+      expect(other.source).toBe(sources[0].source);
+      expect(other.versionId).not.toBe(sources[0].versionId);
+      expect((await fs.stat(other.source)).mode & 0o222).toBe(0);
+      expect((await fs.stat(path.join(other.source, "references/0.md"))).mode & 0o222).toBe(0);
+      expect(await svc.listRuntimeSkillEntries(second.companyId, {
+        onlyKeys: new Set([second.key]), versionSelections: new Map([[second.key, sources[0].versionId!]]),
+      })).toEqual([]);
+      expect(upstream).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -188,23 +184,156 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       expect(await fs.readFile(path.join(old.source, "reference.md"), "utf8")).toBe("old supporting file");
       const lockFailure = vi.spyOn(fs, "link").mockRejectedValueOnce(new Error("Publication lock unavailable"));
       try {
-        await expect(svc.deleteSkill(companyId, skill.id)).rejects.toThrow("Publication lock unavailable");
-        expect(await svc.getById(companyId, skill.id)).not.toBeNull();
+        await svc.deleteSkill(companyId, skill.id);
+        expect(lockFailure).not.toHaveBeenCalled();
+        expect(await svc.getById(companyId, skill.id)).toBeNull();
+        expect(await fs.readFile(path.join(next.source, "reference.md"), "utf8")).toBe("new supporting file");
       } finally { lockFailure.mockRestore(); }
-      await svc.deleteSkill(companyId, skill.id);
-      await expect(fs.stat(path.dirname(path.dirname(next.source)))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companySkillId, skill.id))).toEqual([]);
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("observes edits to a direct local source on the next preparation", async () => {
+  it("keeps the last installed version readable while a linked source refresh is blocked", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Local cache", issuePrefix: `T${companyId.slice(0, 6)}` });
-    const skill = await svc.createLocalSkill(companyId, { name: "Local source", slug: "local-source" });
-    const first = (await svc.listRuntimeSkillEntries(companyId)).find((entry) => entry.key === skill.key)!;
-    await fs.appendFile(path.join(first.source, "SKILL.md"), "\nNew local instructions\n");
-    const next = (await svc.listRuntimeSkillEntries(companyId)).find((entry) => entry.key === skill.key)!;
-    expect(next.source).toBe(first.source);
-    expect(await fs.readFile(path.join(next.source, "SKILL.md"), "utf8")).toContain("New local instructions");
+    const directory = await createManagedSkillDir(companyId, "linked-local-");
+    await fs.writeFile(path.join(directory, "SKILL.md"), "---\nname: local-source\n---\nLocal source\n");
+    const skill = (await svc.importFromSource(companyId, directory)).imported[0]!;
+    expect(skill.currentVersionId).toBeTruthy();
+    const source = path.join(directory, "SKILL.md");
+    await fs.appendFile(source, "\nNew local instructions\n");
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const read = fs.readFile.bind(fs);
+    const readSource = projectFiles.readSkillFolderFile;
+    const gate = vi.spyOn(projectFiles, "readSkillFolderFile").mockImplementation(async (folder, file) => {
+      if (folder.directory === directory) { started.resolve(); await resume.promise; }
+      return readSource(folder, file);
+    });
+    const refresh = svc.refreshInventory(companyId);
+    try {
+      await Promise.race([started.promise, refresh.then(() => { throw new Error("refresh skipped the source"); })]);
+      expect((await svc.list(companyId)).find(row => row.id === skill.id)).toBeDefined();
+      expect((await svc.detail(companyId, skill.id))?.currentVersionId).toBe(skill.currentVersionId);
+      expect((await svc.readFile(companyId, skill.id, "SKILL.md"))?.content).not.toContain("New local instructions");
+      const [entry] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
+      expect(entry?.versionId).toBe(skill.currentVersionId);
+      expect(await read(path.join(entry!.source, "SKILL.md"), "utf8")).not.toContain("New local instructions");
+      const unavailable = new Error("Package temporarily unavailable");
+      recordStorageFailure(unavailable, { provider: "s3", operation: "get_object", errorCode: "SlowDown",
+        httpStatus: 503, attempts: 1, requestId: null });
+      const onlyKeys = new Set([skill.key]);
+      await expect(svc.listRuntimeSkillEntries(companyId, { onlyKeys, publishVersion: async () => { throw unavailable; } }))
+        .rejects.toBe(unavailable);
+      const [failed] = await svc.listRuntimeSkillEntries(companyId, {
+        onlyKeys, publishVersion: async () => { throw new Error("Missing archive"); },
+      });
+      expect(failed).toMatchObject({ sourceStatus: "missing", missingDetail: expect.stringContaining("Missing archive") });
+      expect(gate).toHaveBeenCalledTimes(1);
+    } finally {
+      resume.resolve();
+      gate.mockRestore();
+      await refresh;
+    }
+    const [next] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
+    expect(next?.versionId).not.toBe(skill.currentVersionId);
+    expect(await read(path.join(next!.source, "SKILL.md"), "utf8")).toContain("New local instructions");
+    await svc.refreshInventory(companyId);
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(2);
+  });
+
+  it("keeps the company lock free while confirming a missing link and skips stale cleanup", async () => {
+    const { companyId, key } = await createPinnedRuntimeFixture();
+    const directory = await createManagedSkillDir(companyId, "linked-cleanup-");
+    const source = path.join(directory, "SKILL.md");
+    await fs.writeFile(source, "# Linked skill");
+    const skill = (await svc.importFromSource(companyId, directory)).imported[0]!;
+    await fs.unlink(source);
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const validate = projectFiles.isSkillPathOutside;
+    let checks = 0;
+    const gate = vi.spyOn(projectFiles, "isSkillPathOutside").mockImplementation(async (folder, relative) => {
+      if (folder.directory === directory && ++checks === 2) {
+        checking.resolve();
+        await release.promise;
+      }
+      return validate(folder, relative);
+    });
+    const refresh = svc.refreshLocalSkills(companyId, [skill.id]);
+    try {
+      await Promise.race([checking.promise, refresh.then(() => { throw new Error("Missing link was not confirmed"); })]);
+      // Probe the same database lock without making a regression hang the test.
+      const [probe] = await db.execute<{ available: boolean }>(sql`
+        select pg_try_advisory_xact_lock_shared(hashtextextended(${`skill_version_cache:${companyId}`}, 0)) as available`);
+      expect(probe?.available).toBe(true);
+      const [other] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([key]) });
+      expect(other?.sourceStatus).toBe("available");
+      await db.update(companySkills).set({ name: "Changed during cleanup" }).where(eq(companySkills.id, skill.id));
+    } finally {
+      release.resolve();
+      gate.mockRestore();
+      await refresh;
+    }
+    expect(await svc.getById(companyId, skill.id)).toMatchObject({ name: "Changed during cleanup" });
+    // A competing publication may own the name or row when cleanup returns.
+    for (const lock of [
+      sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${skill.slug}`}, 0))`,
+      sql`select id from company_skills where id = ${skill.id} for update`,
+    ]) {
+      await db.transaction(async tx => {
+        await tx.execute(lock);
+        await svc.refreshLocalSkills(companyId, [skill.id]);
+        expect(await svc.getById(companyId, skill.id)).not.toBeNull();
+      });
+    }
+    await svc.refreshLocalSkills(companyId, [skill.id]);
+    expect(await svc.getById(companyId, skill.id)).toBeNull();
+  });
+
+  it("keeps a complete installation through failed reads and a competing save", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Linked edits", issuePrefix: `T${companyId.slice(0, 6)}` });
+    const directory = await createManagedSkillDir(companyId, "linked-edits-");
+    const instructions = path.join(directory, "SKILL.md");
+    await fs.writeFile(instructions, "# Installed\n");
+    await fs.writeFile(path.join(directory, "ref.md"), "original");
+    const skill = (await svc.importFromSource(companyId, directory)).imported[0]!;
+    const refresh = () => companySkillService(db).refreshLocalSkills(companyId, [skill.id]);
+    await fs.writeFile(instructions, "");
+    await expect(refresh()).rejects.toThrow("nonempty");
+    const markdown = "---\nname: New instructions\n---\nNew text";
+    await fs.writeFile(instructions, markdown);
+    const read = projectFiles.readSkillFolderFile;
+    const denied = vi.spyOn(projectFiles, "readSkillFolderFile").mockImplementation(async (folder, file) => {
+      if (file === "ref.md") throw Object.assign(new Error("Access denied"), { code: "EACCES" });
+      return read(folder, file);
+    });
+    try {
+      await expect(refresh()).rejects.toThrow("Access denied");
+      expect((await svc.getById(companyId, skill.id))?.currentVersionId).toBe(skill.currentVersionId);
+      expect((await svc.readFile(companyId, skill.id, "ref.md"))?.content).toBe("original");
+    } finally { denied.mockRestore(); }
+
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const gate = vi.spyOn(projectFiles, "assertSkillFilesUnchanged").mockImplementationOnce(async () => {
+      started.resolve();
+      await resume.promise;
+    });
+    const stale = refresh();
+    try {
+      await Promise.race([started.promise, stale.then(() => { throw new Error("Source was skipped"); })]);
+      await svc.updateFile(companyId, skill.id, "ref.md", "new reference");
+    } finally {
+      resume.resolve();
+      gate.mockRestore();
+      await expect(stale).rejects.toMatchObject({ status: 409 });
+    }
+    expect((await svc.readFile(companyId, skill.id, "ref.md"))?.content).toBe("new reference");
+    expect(await svc.getById(companyId, skill.id)).toMatchObject({ markdown, name: "New instructions" });
+    await refresh();
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(2);
   });
 
   it("serializes same-slug creates and preserves the winner's files", async () => {
@@ -220,7 +349,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
     const skill = await svc.getByKey(companyId, `company/${companyId}/same-slug`);
     expect(skill).toBeTruthy();
-    expect(await fs.readFile(path.join(skill!.sourceLocator!, "SKILL.md"), "utf8"))
+    expect((await svc.readFile(companyId, skill!.id, "SKILL.md"))!.content)
       .toMatch(/^# (first|second)\n$/);
     expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companySkillId, skill!.id)))
       .toHaveLength(1);
@@ -231,13 +360,13 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     await db.insert(companies).values({ id: companyId, name: "Rollback retry", issuePrefix: `T${companyId.slice(0, 6)}` });
     const input = { name: "Retryable", slug: "retryable", markdown: "# durable bytes\n" };
     await expect(db.transaction(async (tx) => {
-      await companySkillService(tx as any).createLocalSkill(companyId, input);
+      await companySkillService(tx as any, { packageDb: db }).createLocalSkill(companyId, input);
       throw new Error("simulate outer rollback");
     })).rejects.toThrow("simulate outer rollback");
 
     const retried = await svc.createLocalSkill(companyId, input);
-    expect(await fs.readFile(path.join(retried.sourceLocator!, "SKILL.md"), "utf8")).toBe(input.markdown);
-    expect(await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).toHaveLength(1);
+    expect((await svc.readFile(companyId, retried.id, "SKILL.md"))!.content).toBe(input.markdown);
+    expect(await db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.sourceType, "managed")))).toHaveLength(1);
     expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companySkillId, retried.id))).toHaveLength(1);
   });
 
@@ -248,9 +377,9 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     await svc.deleteSkill(companyId, original.id);
     const replacement = await svc.createLocalSkill(companyId, { name: "Recreate", slug: "recreate", markdown: "# New instructions\n" });
     expect(replacement.id).not.toBe(original.id);
-    expect(await fs.readFile(path.join(replacement.sourceLocator!, "SKILL.md"), "utf8")).toBe("# New instructions\n");
+    expect((await svc.readFile(companyId, replacement.id, "SKILL.md"))!.content).toBe("# New instructions\n");
     expect(await svc.deleteSkill(companyId, original.id)).toBeNull();
-    expect(await fs.readFile(path.join(replacement.sourceLocator!, "SKILL.md"), "utf8")).toBe("# New instructions\n");
+    expect((await svc.readFile(companyId, replacement.id, "SKILL.md"))!.content).toBe("# New instructions\n");
   });
 
   it.each(["save", "delete", "rename"] as const)("rejects a stale file %s after the skill is replaced", async (operation) => {
@@ -310,59 +439,38 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(movedReplacementPaths).toEqual([]);
     expect(intercepted).toBe(true);
     expect(replacement).toBeDefined();
-    expect(await fs.readFile(path.join(replacement!.sourceLocator!, "notes.md"), "utf8")).toBe("Replacement notes");
+    expect((await svc.readFile(companyId, replacement!.id, "notes.md"))!.content).toBe("Replacement notes");
     expect(await svc.getById(companyId, replacement!.id)).not.toBeNull();
   });
 
-  it("restores managed source files when the deletion transaction fails", async () => {
+  it("retains the committed managed version when deletion rolls back", async () => {
     const companyId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Delete rollback", issuePrefix: `T${companyId.slice(0, 6)}` });
-    const original = await svc.createLocalSkill(companyId, { name: "Retained", slug: "retained", markdown: "# Keep these instructions\n" });
-    const failingDb = new Proxy(db, {
-      get(target, property, receiver) {
-        if (property === "transaction") return (callback: (tx: any) => Promise<unknown>) => target.transaction(async (tx) => callback(new Proxy(tx, {
-          get(transaction, key, transactionReceiver) {
-            if (key === "delete") return () => { throw new Error("Deletion write failed"); };
-            return Reflect.get(transaction, key, transactionReceiver);
-          },
-        })));
-        return Reflect.get(target, property, receiver);
-      },
-    });
-    await expect(companySkillService(failingDb).deleteSkill(companyId, original.id)).rejects.toThrow("Deletion write failed");
-    expect(await svc.getById(companyId, original.id)).not.toBeNull();
-    expect(await fs.readFile(path.join(original.sourceLocator!, "SKILL.md"), "utf8")).toBe("# Keep these instructions\n");
+    await seedCompany(companyId);
+    const original = await svc.createLocalSkill(companyId, { name: "Retained", markdown: "# Keep these instructions\n" });
+    await expect(svc.deleteSkills(companyId, [original.id], async () => { throw new Error("Deletion write failed"); }))
+      .rejects.toThrow("Deletion write failed");
+    expect(await svc.readFile(companyId, original.id, "SKILL.md"))
+      .toMatchObject({ versionId: original.currentVersionId, content: "# Keep these instructions\n" });
   });
 
-  it("serializes duplicate deletes with recreation without removing new files", async () => {
+  it("serializes duplicate deletes with recreation without removing the new identity", async () => {
     const companyId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Delete concurrency", issuePrefix: `T${companyId.slice(0, 6)}` });
+    await seedCompany(companyId);
     const original = await svc.createLocalSkill(companyId, { name: "Concurrent", slug: "concurrent-delete", markdown: "# Old\n" });
-    let release!: () => void;
-    let staged!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const ready = new Promise<void>((resolve) => { staged = resolve; });
-    const rename = fs.rename.bind(fs);
-    const pause = vi.spyOn(fs, "rename").mockImplementation(async (source, target) => {
-      await rename(source, target);
-      if (source === original.sourceLocator) {
-        staged();
-        await gate;
-      }
-    });
+    let release!: () => void, staged!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { staged = resolve; });
+    const deletion = svc.deleteSkills(companyId, [original.id], async () => { staged(); await gate; });
     try {
-      const deletion = svc.deleteSkill(companyId, original.id);
       await ready;
       const duplicate = svc.deleteSkill(companyId, original.id);
       const creation = svc.createLocalSkill(companyId, { name: "Replacement", slug: original.slug, markdown: "# Replacement\n" });
       release();
       const [, repeatedDelete, replacement] = await Promise.all([deletion, duplicate, creation]);
       expect(repeatedDelete).toBeNull();
-      expect(await fs.readFile(path.join(replacement.sourceLocator!, "SKILL.md"), "utf8")).toBe("# Replacement\n");
-    } finally {
-      release();
-      pause.mockRestore();
-    }
+      expect(replacement.id).not.toBe(original.id);
+      expect((await svc.readFile(companyId, replacement.id, "SKILL.md"))!.content).toBe("# Replacement\n");
+    } finally { release(); }
   });
 
   it("does not remove imported local source files when deleting a skill", async () => {
@@ -376,23 +484,14 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(await fs.readFile(path.join(source, "SKILL.md"), "utf8")).toBe(markdown);
   });
 
-  it("rejects a differing retry after rollback without changing durable bytes", async () => {
+  it("permits a fresh create after rollback without adopting the orphaned candidate", async () => {
     const companyId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Rollback conflict", issuePrefix: `T${companyId.slice(0, 6)}` });
-    const original = { name: "Original", slug: "rollback-conflict", markdown: "# original bytes\n" };
-    await expect(db.transaction(async (tx) => {
-      await companySkillService(tx as any).createLocalSkill(companyId, original);
-      throw new Error("simulate outer rollback");
-    })).rejects.toThrow("simulate outer rollback");
-
-    await expect(svc.createLocalSkill(companyId, {
-      name: "Different",
-      slug: original.slug,
-      markdown: "# changed bytes\n",
-    })).rejects.toMatchObject({ status: 409 });
-    const managedRoot = path.join(paperclipHome!, "instances", "default", "skills", companyId);
-    expect(await fs.readFile(path.join(managedRoot, original.slug, "SKILL.md"), "utf8")).toBe(original.markdown);
-    expect(await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).toHaveLength(0);
+    await seedCompany(companyId);
+    await expect(svc.createLocalSkill(companyId, { name: "Original", slug: "rolled-back", markdown: "# orphan\n" }, null,
+      { afterPublish: async () => { throw new Error("rollback"); } })).rejects.toThrow("rollback");
+    const saved = await svc.createLocalSkill(companyId, { name: "Different", slug: "rolled-back", markdown: "# committed\n" });
+    expect((await svc.readFile(companyId, saved.id, "SKILL.md"))!.content).toBe("# committed\n");
+    expect(await db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.sourceType, "managed")))).toHaveLength(1);
   });
 
   it("does not adopt an unrelated preexisting managed directory", async () => {
@@ -403,24 +502,22 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     await fs.mkdir(skillDir, { recursive: true });
     await fs.writeFile(path.join(skillDir, "SKILL.md"), "# unrelated\n", "utf8");
 
-    await expect(svc.createLocalSkill(companyId, {
-      name: "Requested",
-      slug: "occupied",
-      markdown: "# requested\n",
-    })).rejects.toMatchObject({ status: 409 });
+    const saved = await svc.createLocalSkill(companyId, {
+      name: "Requested", slug: "occupied", markdown: "# requested\n",
+    });
+    expect((await svc.readFile(companyId, saved.id, "SKILL.md"))!.content).toBe("# requested\n");
     expect(await fs.readFile(path.join(skillDir, "SKILL.md"), "utf8")).toBe("# unrelated\n");
-    expect(await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.sourceType, "managed")))).toHaveLength(1);
   });
 
   it("observes supporting-only local file saves across runtime preparations and service restarts", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Local supporting files", issuePrefix: `T${companyId.slice(0, 6)}` });
-    const skill = await svc.createLocalSkill(companyId, { name: "Local references", slug: "local-references" });
-    const source = skill.sourceLocator!;
+    const source = await createManagedSkillDir(companyId, "local-references-");
+    await fs.writeFile(path.join(source, "SKILL.md"), "---\nname: local-references\n---\nRead reference.md\n");
+    const skill = (await svc.importFromSource(companyId, source)).imported[0]!;
     await fs.writeFile(path.join(source, "reference.md"), "Original supporting file");
-    await db.update(companySkills).set({
-      fileInventory: [...skill.fileInventory, { path: "reference.md", kind: "reference" }],
-    }).where(eq(companySkills.id, skill.id));
+    await svc.refreshInventory(companyId);
     const prepare = async () => (await companySkillService(db).listRuntimeSkillEntries(companyId))
       .find((entry) => entry.key === skill.key)!;
     const first = await prepare();
@@ -434,13 +531,21 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(await fs.readFile(path.join(next.source, "reference.md"), "utf8")).toBe("Edited supporting file");
 
     await fs.writeFile(path.join(source, "reference.md"), "Direct filesystem edit");
+    expect((await prepare()).versionId).toBe(next.versionId);
+    await svc.refreshInventory(companyId);
     const onDisk = await prepare();
     expect(await fs.readFile(path.join(onDisk.source, "reference.md"), "utf8")).toBe("Direct filesystem edit");
-    // Mutable local sources never enter the immutable revision-cache fast path.
-    expect(first.source).toBe(source);
-    expect(next.source).toBe(source);
-    expect(onDisk.source).toBe(source);
+    // A run sees a snapshot, never the mutable source directory.
+    expect(first.source).not.toBe(source);
+    expect(new Set([first.versionId, next.versionId, onDisk.versionId]).size).toBe(3);
+    await fs.chmod(path.join(source, "reference.md"), 0o755);
+    await svc.refreshInventory(companyId);
+    const modeChange = await prepare();
+    expect(modeChange.versionId).not.toBe(onDisk.versionId);
+    expect((await fs.stat(path.join(modeChange.source, "reference.md"))).mode & 0o111).toBeTruthy();
     await fs.unlink(path.join(source, "SKILL.md"));
+    expect((await prepare()).versionId).toBe(modeChange.versionId);
+    await svc.refreshInventory(companyId);
     expect(await prepare()).toBeUndefined();
   });
 
@@ -661,6 +766,120 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     });
   });
 
+  it("counts current skill attachments without loading unrelated agent payloads or spend", async () => {
+    const companyId = randomUUID(), otherCompanyId = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "Attachment projections", issuePrefix: "ATP" },
+      { id: otherCompanyId, name: "Other attachments", issuePrefix: "ATO" },
+    ]);
+    const [first, second, ambiguous] = await db.insert(companySkills).values([
+      { companyId, key: "fixture/first", slug: "shared", name: "First", markdown: "# First", sourceType: "github" },
+      { companyId, key: "fixture/second", slug: "second", name: "Second", markdown: "# Second", sourceType: "github" },
+      { companyId, key: "fixture/ambiguous", slug: "shared", name: "Ambiguous", markdown: "# Ambiguous", sourceType: "github" },
+    ]).returning();
+    if (!first || !second || !ambiguous) throw new Error("Expected attachment fixture");
+    const unused = "unused-agent-context".repeat(6_000);
+    const readerId = randomUUID();
+    await db.insert(agents).values([
+      { id: readerId, companyId, name: "Reader", adapterType: "process", status: "idle",
+        adapterConfig: { instructions: unused, paperclipSkillSync: { desiredSkills: [first.key, second.id, second.slug, first.key] } },
+        runtimeConfig: { unused }, metadata: { unused } },
+      { companyId, name: "Paused reader", adapterType: "process", status: "paused",
+        adapterConfig: { instructions: unused, paperclipSkillSync: { desiredSkills: [{ key: first.id, versionId: randomUUID() }] } } },
+      { companyId, name: "Ambiguous reader", adapterType: "process", status: "idle",
+        adapterConfig: { paperclipSkillSync: { desiredSkills: ["shared"] } } },
+      { companyId, name: "Malformed selection", adapterType: "process", status: "idle",
+        adapterConfig: { paperclipSkillSync: [first.key] } },
+      { companyId, name: "Terminated reader", adapterType: "process", status: "terminated",
+        adapterConfig: { instructions: unused, paperclipSkillSync: { desiredSkills: [first.key] } } },
+      { companyId: otherCompanyId, name: "Other company reader", adapterType: "process", status: "idle",
+        adapterConfig: { paperclipSkillSync: { desiredSkills: [first.key] } } },
+    ]);
+    await svc.list(companyId);
+    const events: Record<string, unknown>[] = [], now = Date.now();
+    const capture = createFullDatabaseResponseCapture({ start: now - 1, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(db, { agents, costEvents }, capture);
+    let listed: Awaited<ReturnType<typeof svc.list>>;
+    try { listed = await svc.list(companyId); } finally { capture.flush(); }
+    expect(listed.find(item => item.id === first.id)?.attachedAgentCount).toBe(2);
+    expect(listed.find(item => item.id === second.id)?.attachedAgentCount).toBe(1);
+    expect(listed.find(item => item.id === ambiguous.id)?.attachedAgentCount).toBe(0);
+    const agentReads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "agents");
+    expect(agentReads).toHaveLength(1);
+    expect(Number(agentReads[0]?.responseValueBytes)).toBeLessThan(2_000);
+    expect(events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "cost_events")).toHaveLength(0);
+    await db.update(agents).set({ adapterConfig: { paperclipSkillSync: { desiredSkills: [second.key] } } }).where(eq(agents.id, readerId));
+    const refreshed = await svc.list(companyId, { q: "First" });
+    expect(refreshed.find(item => item.id === first.id)?.attachedAgentCount).toBe(1);
+  });
+
+  it("keeps folder classification and stored content while narrowing inventory refresh reads", async () => {
+    const companyId = randomUUID(), catalogOnlyCompanyId = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "Inventory projections", issuePrefix: "IVP" },
+      { id: catalogOnlyCompanyId, name: "Catalog only", issuePrefix: "IVC" },
+    ]);
+    const unused = "unused".repeat(11_000);
+    const savedMarkdown = "# Required detail content\n".repeat(2_000);
+    const inserted = await db.insert(companySkills).values(Array.from({ length: 10 }, (_, index) => ({
+      companyId, key: `fixture/inventory-${index}`, slug: `inventory-${index}`, name: `Inventory ${index}`,
+      sourceType: "github", markdown: savedMarkdown,
+      metadata: { unused, ...(index === 0 ? { sourceKind: " paperclip_bundled " } : {}) },
+    }))).returning();
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(catalogOnlyCompanyId);
+    const before = await svc.list(companyId);
+    expect(before.find(item => item.id === inserted[0]!.id)?.folderPath).toBe("bundled/paperclip-core");
+    const catalogBefore = await svc.list(catalogOnlyCompanyId);
+    async function listWithReadBytes(targetCompanyId: string) {
+      const events: Record<string, unknown>[] = [], now = Date.now();
+      const capture = createFullDatabaseResponseCapture({ start: now - 1, end: now + 59_000 }, event => events.push(event));
+      installDatabaseResponseCapture(db, { companySkills }, capture);
+      let listed: Awaited<ReturnType<typeof svc.list>>;
+      try { listed = await svc.list(targetCompanyId); } finally { capture.flush(); }
+      const bytes = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
+        && event.table === "company_skills").reduce((sum, event) => sum + Number(event.responseValueBytes), 0);
+      return { listed, bytes };
+    }
+    const catalogOnly = await listWithReadBytes(catalogOnlyCompanyId);
+    expect(catalogOnly.listed).toEqual(catalogBefore);
+    const { listed: after, bytes: catalogAndFixtureBytes } = await listWithReadBytes(companyId);
+    expect(after).toEqual(before);
+    expect(after).toHaveLength(catalogBefore.length + inserted.length);
+    const fixtureRowReadBytes = catalogAndFixtureBytes - catalogOnly.bytes;
+    const fixtureRowBudgetWithoutUnusedMetadataOrMarkdownRereads = 950_000;
+    expect(fixtureRowReadBytes).toBeLessThan(fixtureRowBudgetWithoutUnusedMetadataOrMarkdownRereads);
+    const stored = await svc.getById(companyId, inserted[0]!.id);
+    expect(stored?.markdown).toBe(savedMarkdown);
+    expect(stored?.metadata).toEqual({ unused, sourceKind: " paperclip_bundled " });
+  });
+
+  it("publishes before the first assignment, upgrades changed bundles and preserves pins after retirement", async () => {
+    const key = "paperclipai/paperclip/paperclip";
+    const id = await withSkillActor({ type: "agent", companyId: randomUUID(), agentId: randomUUID() }, async () => {
+      const destination = await companyService(db).create({ name: "First assignment", issuePrefix: "FIRST" });
+      expect(await svc.getByKey(destination.id, key)).toBeNull();
+      await expect(svc.syncBundledSkills(destination.id)).rejects.toThrow("Company not found");
+      return destination.id;
+    });
+    const first = await svc.listRuntimeSkillEntries(id, { onlyKeys: new Set([key]) });
+    expect(first).toHaveLength(1);
+    const installed = (await svc.getByKey(id, key))!;
+    const retired = (await db.select().from(companySkills).where(eq(companySkills.companyId, id)))
+      .find(skill => skill.key !== key)!;
+    const retiredKey = "paperclipai/paperclip/retired";
+    await db.update(companySkills).set({ key: retiredKey }).where(eq(companySkills.id, retired.id));
+    await db.update(companySkills).set({ metadata: { ...installed.metadata, snapshotHash: "older-release" } })
+      .where(eq(companySkills.id, installed.id));
+    await svc.syncBundledSkills(id);
+    expect((await svc.getByKey(id, key))?.metadata?.snapshotHash).toBe(installed.metadata?.snapshotHash);
+    const selection = { onlyKeys: new Set([retiredKey]) };
+    expect(await svc.listRuntimeSkillEntries(id, selection)).toEqual([]);
+    expect(await svc.listRuntimeSkillEntries(id, {
+      ...selection, versionSelections: new Map([[retiredKey, retired.currentVersionId]]),
+    })).toHaveLength(1);
+  });
+
   it("does not retouch unchanged bundled skills during list refresh", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
@@ -670,6 +889,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       requireBoardApprovalForNewAgents: false,
     });
 
+    await svc.syncBundledSkills(companyId);
     const initialList = await svc.list(companyId, { sort: "recent" });
     const bundledSkill = initialList.find((skill) => skill.key.startsWith("paperclipai/paperclip/"));
     expect(bundledSkill).toBeDefined();
@@ -702,6 +922,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       issuePrefix: `T${companyId.slice(0, 6)}`,
     });
     const key = "paperclipai/paperclip/first-task";
+    await svc.syncBundledSkills(companyId);
     // Assignment resolves before the company has ever opened its skill library.
     expect(await svc.resolveRequestedSkillEntries(companyId, [key])).toEqual({
       resolved: [{ key, versionId: null }],
@@ -722,6 +943,75 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(refreshed.filter((skill) => skill.key === key)).toHaveLength(1);
   });
 
+  it("lists skills without reading or validating any release rows", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Release read checks", issuePrefix: "RRC" });
+    await svc.syncBundledSkills(companyId);
+    const expected = await svc.list(companyId);
+    const before = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))
+      .orderBy(companySkillVersions.id);
+    expect(before.length).toBeGreaterThan(0);
+    const events: Array<Record<string, unknown>> = [], now = Date.now();
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(db, { companySkillVersions }, capture);
+    try { expect(await companySkillService(db).list(companyId)).toEqual(expected); }
+    finally { capture.flush(); }
+    const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
+      && event.table === "company_skill_versions" && event.operation === "select");
+    expect(reads).toEqual([]);
+    expect(reads.reduce((sum, event) => sum + Number(event.responseValueBytes), 0)).toBeLessThan(4096);
+    expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))
+      .orderBy(companySkillVersions.id)).toEqual(before);
+  });
+
+  it.each(["agent", "board"] as const)("checks %s company access before using a warm release validation", async type => {
+    const companyId = randomUUID(), otherCompanyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Release access checks", issuePrefix: "RAC" });
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(companyId);
+    const actor = type === "agent"
+      ? { type, companyId: otherCompanyId, agentId: randomUUID() }
+      : { type, companyIds: [otherCompanyId] };
+    const events: Array<Record<string, unknown>> = [], now = Date.now();
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(db, { companySkillVersions }, capture);
+    try { expect(await companySkillService(db, { actor }).list(companyId)).toEqual([]); }
+    finally { capture.flush(); }
+    expect(events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")?.completedQueries).toBe(0);
+  });
+
+  it("restores a deleted release after warm validation", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Release deletion checks", issuePrefix: "RDC" });
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(companyId);
+    const before = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId));
+    const original = before.find(version => version.releaseId)!;
+    expect(original.packageSnapshotId).toBeTruthy();
+    expect(original.fileInventory.length).toBeGreaterThan(0);
+    await db.delete(companySkillVersions).where(eq(companySkillVersions.id, original.id));
+    await companySkillService(db).syncBundledSkills(companyId);
+    const after = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId));
+    expect(after).toHaveLength(before.length);
+    expect(after.find(version => version.releaseId === original.releaseId)).toMatchObject({
+      companyId, companySkillId: original.companySkillId, fileInventory: original.fileInventory,
+    });
+    expect(after.some(version => version.id === original.id)).toBe(false);
+  });
+
+  it("rejects a changed bundled snapshot after warm validation without overwriting it", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Release integrity checks", issuePrefix: "RIC" });
+    await svc.syncBundledSkills(companyId);
+    await svc.syncBundledSkills(companyId);
+    const version = (await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))).find(row => row.releaseId)!;
+    const changed = [{ path: "SKILL.md", kind: "skill" as const, content: "Changed stored snapshot" }];
+    await db.update(companySkillVersions).set({ fileInventory: changed }).where(eq(companySkillVersions.id, version!.id));
+    await expect(companySkillService(db).syncBundledSkills(companyId)).rejects.toThrow("does not match its seeded snapshot");
+    expect((await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, version!.id)))[0]!.fileInventory)
+      .toEqual(changed);
+  });
+
   it("seeds bundled skill releases idempotently and materializes the frozen champion snapshot", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
@@ -731,21 +1021,22 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       requireBoardApprovalForNewAgents: false,
     });
 
+    await svc.syncBundledSkills(companyId);
     const initialList = await svc.list(companyId);
-    await svc.list(companyId);
+    await svc.syncBundledSkills(companyId);
     const paperclipSkill = initialList.find((skill) => skill.key === "paperclipai/paperclip/paperclip");
     expect(paperclipSkill).toBeDefined();
     if (!paperclipSkill) throw new Error("Expected bundled Paperclip skill");
 
     const versions = await svc.listVersions(companyId, paperclipSkill.id);
-    expect(versions.map((version) => version.releaseId).sort()).toEqual(["v0", "v7-roster"]);
-    expect(versions).toHaveLength(2);
+    expect(versions.flatMap(version => version.releaseId ? [version.releaseId] : []).sort()).toEqual(["v0", "v7-roster"]);
+    expect(versions).toHaveLength(3);
     const storedSkill = await db
       .select({ currentVersionId: companySkills.currentVersionId })
       .from(companySkills)
       .where(eq(companySkills.id, paperclipSkill.id))
       .then((rows) => rows[0]);
-    expect(storedSkill?.currentVersionId).toBeNull();
+    expect(versions.some(version => version.id === storedSkill?.currentVersionId)).toBe(true);
 
     const champion = versions.find((version) => version.releaseId === "v7-roster");
     expect(champion).toMatchObject({
@@ -753,7 +1044,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       releasedAt: new Date("2026-07-21T00:00:00.000Z"),
     });
     if (!champion) throw new Error("Expected seeded v7-roster release");
-    const championHashes = Object.fromEntries(champion.fileInventory.map((entry) => [
+    const championVersion = (await svc.getVersion(companyId, paperclipSkill.id, champion.id))!;
+    const championHashes = Object.fromEntries(championVersion.fileInventory.map((entry) => [
       entry.path,
       createHash("sha256").update(entry.content).digest("hex"),
     ]));
@@ -789,7 +1081,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(materializedHashes).not.toHaveProperty("EDITS.md");
   });
 
-  it("repairs a squatted bundled root during bundled-skill list refresh", async () => {
+  it("repairs a squatted bundled root during bundled-skill upgrade", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
@@ -806,6 +1098,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       position: 0,
     }).returning();
 
+    await svc.syncBundledSkills(companyId);
     const listed = await svc.list(companyId);
     const folderRows = await db.select().from(folders).where(eq(folders.companyId, companyId));
     const bundledRoot = folderRows.find((folder) => folder.systemKey === "bundled");
@@ -826,6 +1119,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       requireBoardApprovalForNewAgents: false,
     });
 
+    await svc.syncBundledSkills(companyId);
     const initialList = await svc.list(companyId, { sort: "recent" });
     const bundledSkill = initialList.find((skill) => skill.key.startsWith("paperclipai/paperclip/"));
     expect(bundledSkill).toBeDefined();
@@ -980,7 +1274,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   it("filters store list results by category and creates version snapshots", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-versioned-skill-"));
+    const skillDir = await createManagedSkillDir(companyId, "paperclip-versioned-skill-");
     cleanupDirs.add(skillDir);
     await fs.writeFile(path.join(skillDir, "SKILL.md"), "---\nname: Versioned Skill\ncategories:\n  - Memory\n---\n\n# Versioned Skill\n", "utf8");
 
@@ -1604,7 +1898,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
         const normalizedForkSlug = `${sourceType.replace("_", "-")}-skill-fork`;
         expect(first.skill).toMatchObject({
           slug: normalizedForkSlug,
-          sourceType: "local_path",
+          sourceType: "managed",
           forkedFromSkillId: source!.id,
         });
         expect(second.skill.slug).toBe(`${normalizedForkSlug}-2`);
@@ -1622,7 +1916,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
     const otherSkillId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-pinned-skill-"));
+    const skillDir = await createManagedSkillDir(companyId, "paperclip-pinned-skill-");
     cleanupDirs.add(skillDir);
     await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Pinned Skill\n", "utf8");
     await db.insert(companies).values({
@@ -1773,7 +2067,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
     const skillKey = `company/${companyId}/reflection-coach`;
-    const missingSkillDir = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-missing-used-skill-")), "gone");
+    const missingSkillDir = path.join(await createManagedSkillDir(companyId, "paperclip-missing-used-skill-"), "gone");
     cleanupDirs.add(path.dirname(missingSkillDir));
 
     await db.insert(companies).values({
@@ -1811,6 +2105,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       },
     });
 
+    await svc.refreshInventory(companyId);
     const listed = await svc.list(companyId);
     const listedSkill = listed.find((skill) => skill.id === skillId);
     const detail = await svc.detail(companyId, skillId);
@@ -1841,7 +2136,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       .set({ updatedAt: preservedUpdatedAt })
       .where(eq(companySkills.id, skillId));
 
-    await svc.list(companyId);
+    await svc.refreshInventory(companyId);
     const stableStored = await svc.getById(companyId, skillId);
 
     expect(stableStored?.updatedAt.toISOString()).toBe(preservedUpdatedAt.toISOString());
@@ -1854,7 +2149,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   it("continues pruning missing local-path skills that no active agent desires", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
-    const missingSkillDir = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-missing-unused-skill-")), "gone");
+    const missingSkillDir = path.join(await createManagedSkillDir(companyId, "paperclip-missing-unused-skill-"), "gone");
     cleanupDirs.add(path.dirname(missingSkillDir));
 
     await db.insert(companies).values({
@@ -1879,6 +2174,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       metadata: { sourceKind: "local_path" },
     });
 
+    await svc.refreshInventory(companyId);
     const listed = await svc.list(companyId);
 
     expect(listed.find((skill) => skill.id === skillId)).toBeUndefined();
@@ -1888,7 +2184,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   it("refreshes stale local-path file inventory from disk", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-stale-inventory-skill-"));
+    const skillDir = await createManagedSkillDir(companyId, "paperclip-stale-inventory-skill-");
     cleanupDirs.add(skillDir);
     await fs.mkdir(path.join(skillDir, "references"), { recursive: true });
     await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Stale Inventory Skill\n", "utf8");
@@ -1916,6 +2212,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       metadata: { sourceKind: "local_path" },
     });
 
+    await svc.refreshInventory(companyId);
     const listed = await svc.list(companyId);
     const skill = listed.find((entry) => entry.id === skillId);
 
@@ -1985,6 +2282,20 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     });
 
     const result = await svc.importFromSource(companyId, path.join(repoDir, "SKILL.md"));
+    await svc.createLocalSkill(companyId, { name: "Another", slug: "another", markdown: "# No watch" });
+    const watches = await svc.listLocalSkillSources(companyId);
+    expect(watches).toHaveLength(1);
+    expect(watches[0]).toMatchObject({ companyId, skillId: result.imported[0]!.id });
+    const observe = vi.fn(async (_location: { directory: string | null; watchPaths?: readonly string[] }) => {});
+    await watches[0]!.refresh(undefined, observe);
+    const paths = observe.mock.calls[0]![0].watchPaths?.map(file => path.basename(file));
+    expect(paths).toEqual(expect.arrayContaining(["SKILL.md", "references"]));
+    expect(paths).not.toContain("server");
+    expect(await svc.listLocalSkillSources(randomUUID())).toEqual([]);
+    expect(await svc.listLocalSkillSources()).toContainEqual(expect.objectContaining({ skillId: result.imported[0]!.id }));
+    await fs.rm(repoDir, { recursive: true });
+    await watches[0]!.refresh(undefined, observe);
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ directory: null }));
 
     expect(result.imported).toHaveLength(1);
     expect(result.imported[0]?.fileInventory.map((entry) => entry.path).sort()).toEqual([
@@ -2094,6 +2405,28 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(rows.some((row) => row.companyId === companyId && row.slug === "evil")).toBe(false);
   });
 
+  it("resolves a portable bundled reference without publishing its stub on replace", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Portable references", issuePrefix: "PORT" });
+    const key = "paperclipai/paperclip/paperclip";
+    const stub = { "skills/paperclip/SKILL.md": [
+      "---", "name: paperclip", "metadata:", `  skillKey: ${key}`, "  sources:",
+      "    - kind: github-dir", "      repo: paperclipai/paperclip", "      path: skills/paperclip",
+      `      commit: ${"a".repeat(40)}`, "---", "",
+    ].join("\n") };
+    const local = await svc.createLocalSkill(companyId, { name: "paperclip", markdown: "# Local" });
+    await expect(svc.importPackageFiles(companyId, stub, { onConflict: "replace" })).rejects.toThrow(/not installed/);
+    expect(await svc.getByKey(companyId, local.key)).toMatchObject({ id: local.id, currentVersionId: local.currentVersionId });
+    await db.delete(companySkills).where(eq(companySkills.id, local.id));
+    expect(await svc.getByKey(companyId, key)).toBeNull();
+    await svc.syncBundledSkills(companyId);
+    const original = (await svc.getByKey(companyId, key))!;
+    expect(original.fileInventory.length).toBeGreaterThan(1);
+    expect(await svc.importPackageFiles(companyId, stub, { onConflict: "replace" }))
+      .toMatchObject([{ action: "skipped", skill: { id: original.id } }]);
+    expect(await svc.getByKey(companyId, key)).toEqual(original);
+  });
+
   it("rejects unbundled package imports that claim reserved Paperclip skill keys", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
@@ -2152,7 +2485,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   it("clears the missing-source marker when a local-path skill source returns", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-restored-skill-"));
+    const skillDir = await createManagedSkillDir(companyId, "paperclip-restored-skill-");
     cleanupDirs.add(skillDir);
     await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Restored Skill\n", "utf8");
 
@@ -2187,7 +2520,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       },
     });
 
-    await svc.list(companyId);
+    await svc.refreshInventory(companyId);
     const stored = await svc.getById(companyId, skillId);
 
     expect(stored?.metadata).toEqual({ sourceKind: "local_path" });
@@ -2197,7 +2530,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
     const skillKey = `company/${companyId}/reflection-coach`;
-    const missingSkillDir = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-readonly-missing-skill-")), "gone");
+    const missingSkillDir = path.join(await createManagedSkillDir(companyId, "paperclip-readonly-missing-skill-"), "gone");
     cleanupDirs.add(path.dirname(missingSkillDir));
 
     await db.insert(companies).values({
@@ -2235,6 +2568,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       },
     });
 
+    await svc.refreshInventory(companyId);
     const entries = await svc.listRuntimeSkillEntries(companyId, { materializeMissing: false });
     const entry = entries.find((candidate) => candidate.key === skillKey);
 
@@ -2246,11 +2580,11 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     await expect(fs.stat(entry!.source)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("materializes source-missing company skills from the stored markdown during runtime listing", async () => {
+  it("retains stored markdown for recovery without executing a partial installation", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
     const skillKey = `company/${companyId}/runtime-coach`;
-    const missingSkillDir = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-runtime-missing-skill-")), "gone");
+    const missingSkillDir = path.join(await createManagedSkillDir(companyId, "paperclip-runtime-missing-skill-"), "gone");
     cleanupDirs.add(path.dirname(missingSkillDir));
 
     await db.insert(companies).values({
@@ -2288,23 +2622,19 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       },
     });
 
+    await svc.refreshInventory(companyId);
     const entries = await svc.listRuntimeSkillEntries(companyId);
-    const entry = entries.find((candidate) => candidate.key === skillKey);
-
-    expect(entry).toMatchObject({
-      key: skillKey,
-      sourceStatus: "available",
-    });
-    await expect(fs.readFile(path.join(entry!.source, "SKILL.md"), "utf8")).resolves.toBe(
-      "# Runtime Coach\n\nRecovered from DB.\n",
-    );
+    const entry = entries.find(candidate => candidate.key === skillKey);
+    expect(entry).toMatchObject({ key: skillKey, sourceStatus: "missing" });
+    expect((await svc.readFile(companyId, skillId, "SKILL.md"))?.content).toBe("# Runtime Coach\n\nRecovered from DB.\n");
+    expect(await svc.listVersions(companyId, skillId)).toHaveLength(0);
   });
 
-  it("surfaces a failed runtime materialization as a missing entry instead of dropping the skill", async () => {
+  it("surfaces an incomplete legacy install as a missing entry instead of dropping the skill", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
     const skillKey = `company/${companyId}/broken-coach`;
-    const missingSkillDir = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-broken-skill-")), "gone");
+    const missingSkillDir = path.join(await createManagedSkillDir(companyId, "paperclip-broken-skill-"), "gone");
     cleanupDirs.add(path.dirname(missingSkillDir));
 
     await db.insert(companies).values({
@@ -2355,9 +2685,9 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(entry).toMatchObject({
       key: skillKey,
       sourceStatus: "missing",
-      missingDetail: expect.stringContaining("Failed to materialize skill files"),
+      missingDetail: expect.stringContaining("no committed version"),
     });
-    expect(entry!.missingDetail).toContain("stored SKILL.md copy is missing");
+    await expect(fs.stat(entry!.source)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("falls back to stored markdown when reading SKILL.md from a missing local source", async () => {
@@ -2560,7 +2890,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     versions = await svc.listVersions(companyId, skill.id);
     expect(versions).toHaveLength(2);
     expect(versions[0]).toMatchObject({ revisionNumber: 2, authorUserId: "board" });
-    expect(versions[0]!.fileInventory).toEqual([
+    expect(versions[0]!.fileInventory).toEqual([{ path: "SKILL.md", kind: "skill" }]);
+    expect((await svc.getVersion(companyId, skill.id, versions[0]!.id))!.fileInventory).toEqual([
       expect.objectContaining({ path: "SKILL.md", content: editedMarkdown }),
     ]);
     await expect(svc.getById(companyId, skill.id)).resolves.toMatchObject({
@@ -3177,7 +3508,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     return `${slug}--${createHash("sha256").update(key).digest("hex").slice(0, 10)}`;
   }
 
-  it("renames a Paperclip-managed skill, moving the directory and rewriting SKILL.md frontmatter", async () => {
+  it("renames a Paperclip-managed skill by publishing new frontmatter with preserved history", async () => {
     const companyId = randomUUID();
     await seedCompany(companyId);
     const skill = await svc.createLocalSkill(
@@ -3185,8 +3516,6 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       { name: "Prepare PR", slug: "prepare-pr", description: "Prep pull requests" },
       { type: "user", userId: "board" },
     );
-    const oldDir = skill.sourceLocator!;
-    const managedRoot = path.dirname(oldDir);
 
     const result = await svc.renameSkill(companyId, skill.id, { name: "Ship PR", slug: "ship-pr" });
 
@@ -3203,10 +3532,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       },
     });
 
-    const newDir = path.join(managedRoot, "ship-pr");
-    expect(result.skill.sourceLocator).toBe(newDir);
-    await expect(fs.stat(oldDir)).rejects.toMatchObject({ code: "ENOENT" });
-    const renamedMarkdown = await fs.readFile(path.join(newDir, "SKILL.md"), "utf8");
+    expect(result.skill.sourceLocator).toBeNull();
+    const renamedMarkdown = (await svc.readFile(companyId, skill.id, "SKILL.md"))!.content;
     expect(renamedMarkdown).toContain("name: Ship PR");
     expect(renamedMarkdown).not.toContain("name: Prepare PR");
 
@@ -3215,16 +3542,77 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(persisted).toMatchObject({ description: "Prep pull requests" });
     expect(persisted?.markdown).toBe(renamedMarkdown);
     const versions = await svc.listVersions(companyId, skill.id);
-    expect(versions).toHaveLength(1);
+    expect(versions).toHaveLength(2);
   });
 
-  it("quotes YAML-special names while keeping stored and on-disk markdown synchronized", async () => {
+  it("publishes a legacy managed rename atomically and keeps pinned instructions", async () => {
+    const companyId = randomUUID();
+    await seedCompany(companyId);
+    const markdown = "---\nname: Before\n---\n# Usage\n";
+    const skill = await svc.createLocalSkill(companyId, { name: "Before", markdown });
+    const { versionId } = await svc.updateFile(companyId, skill.id, "scripts/run.sh", "echo ready", null, { executable: true });
+    const oldDir = await createManagedSkillDir(companyId, "before-");
+    const newDir = path.join(path.dirname(oldDir), "after");
+    await fs.mkdir(path.join(oldDir, "scripts"));
+    await fs.writeFile(path.join(oldDir, "SKILL.md"), markdown);
+    await fs.writeFile(path.join(oldDir, "scripts/run.sh"), "echo ready", { mode: 0o755 });
+    await db.update(companySkills).set({ sourceType: "local_path", sourceLocator: oldDir, metadata: { sourceKind: "managed_local" } })
+      .where(eq(companySkills.id, skill.id));
+
+    const rename = { name: "After", expectedVersionId: versionId };
+    await expect(svc.renameSkill(companyId, skill.id, { ...rename, expectedVersionId: skill.currentVersionId }))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(svc.renameSkill(companyId, skill.id, rename, {
+      afterPublish: async () => { throw new Error("Publication failed"); },
+    })).rejects.toThrow("Publication failed");
+    expect(await fs.readFile(path.join(oldDir, "SKILL.md"), "utf8")).toBe(markdown);
+    await expect(fs.lstat(newDir)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await svc.getById(companyId, skill.id)).toMatchObject({ name: "Before", currentVersionId: versionId, sourceLocator: oldDir });
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(2);
+
+    const { skill: renamed } = await svc.renameSkill(companyId, skill.id, rename);
+    const updated = markdown.replace("Before", "After");
+    expect(renamed).toMatchObject({ name: "After", markdown: updated, sourceType: "local_path", sourceLocator: newDir });
+    expect(renamed.currentVersionId).not.toBe(versionId);
+    expect(await fs.readFile(path.join(newDir, "SKILL.md"), "utf8")).toBe(updated);
+    expect((await svc.readFile(companyId, skill.id, "SKILL.md"))!.content).toBe(updated);
+    const [current] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([renamed.key]) });
+    expect(current!.versionId).toBe(renamed.currentVersionId);
+    expect(await fs.readFile(path.join(current!.source, "SKILL.md"), "utf8")).toBe(updated);
+    expect((await fs.stat(path.join(current!.source, "scripts/run.sh"))).mode & 0o111).toBeTruthy();
+    const [pinned] = await svc.listRuntimeSkillEntries(companyId, {
+      onlyKeys: new Set([skill.key]), versionSelections: new Map([[skill.key, versionId!]]),
+    });
+    expect(await fs.readFile(path.join(pinned!.source, "SKILL.md"), "utf8")).toBe(markdown);
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(3);
+  });
+
+  it("rejects a legacy managed rename through a symlink without changing its target", async () => {
+    const companyId = randomUUID();
+    await seedCompany(companyId);
+    const skill = await svc.createLocalSkill(companyId, { name: "Original" });
+    const folder = await createManagedSkillDir(companyId, "original-");
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "skill-rename-"));
+    cleanupDirs.add(outside);
+    await fs.writeFile(path.join(outside, "SKILL.md"), skill.markdown);
+    await fs.rmdir(folder);
+    await fs.symlink(outside, folder);
+    await db.update(companySkills).set({ sourceType: "local_path", sourceLocator: folder, metadata: { sourceKind: "managed_local" } })
+      .where(eq(companySkills.id, skill.id));
+
+    await expect(svc.renameSkill(companyId, skill.id, { name: "Changed" })).rejects.toMatchObject({ status: 422 });
+    expect(await fs.readFile(path.join(outside, "SKILL.md"), "utf8")).toBe(skill.markdown);
+    expect((await fs.lstat(folder)).isSymbolicLink()).toBe(true);
+    expect((await svc.getById(companyId, skill.id))!.currentVersionId).toBe(skill.currentVersionId);
+  });
+
+  it("quotes YAML-special names in both the version and metadata projection", async () => {
     const companyId = randomUUID();
     await seedCompany(companyId);
     const skill = await svc.createLocalSkill(companyId, { name: "Prepare PR", slug: "prepare-pr" });
 
     const result = await svc.renameSkill(companyId, skill.id, { name: "Ship: PR #1", slug: "ship-pr" });
-    const markdown = await fs.readFile(path.join(result.skill.sourceLocator!, "SKILL.md"), "utf8");
+    const markdown = (await svc.readFile(companyId, skill.id, "SKILL.md"))!.content;
     const persisted = await svc.getById(companyId, skill.id);
 
     expect(markdown).toContain('name: "Ship: PR #1"');
@@ -3232,7 +3620,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(persisted?.markdown).toBe(markdown);
   });
 
-  it("supports a name-only rename that keeps the slug/key and directory", async () => {
+  it("supports a name-only rename that keeps the slug and key", async () => {
     const companyId = randomUUID();
     await seedCompany(companyId);
     const skill = await svc.createLocalSkill(
@@ -3251,7 +3639,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       key: `company/${companyId}/prepare-pr`,
       sourceLocator: dir,
     });
-    const markdown = await fs.readFile(path.join(dir, "SKILL.md"), "utf8");
+    const markdown = (await svc.readFile(companyId, skill.id, "SKILL.md"))!.content;
     expect(markdown).toContain("name: Prepare Pull Request");
   });
 
@@ -3449,21 +3837,137 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(other.paperclipSkillSync.desiredSkills).toEqual([`company/${companyId}/unrelated`]);
   });
 
-  it("removes the old runtime materialization when the key/slug changes", async () => {
+  it("resolves a saved version by stable identity after a rename", async () => {
     const companyId = randomUUID();
     await seedCompany(companyId);
     const skill = await svc.createLocalSkill(companyId, { name: "Runtime Skill", slug: "runtime-skill" });
-    const managedRoot = path.dirname(skill.sourceLocator!);
-    const oldRuntimeDir = path.join(managedRoot, "__runtime__", runtimeSkillName(skill.key, skill.slug));
-    await fs.mkdir(oldRuntimeDir, { recursive: true });
-    await fs.writeFile(path.join(oldRuntimeDir, "SKILL.md"), "# stale\n", "utf8");
-
-    const revisionCacheRoot = path.join(managedRoot, "__runtime_cache_v1__", skill.id);
-    await fs.mkdir(revisionCacheRoot, { recursive: true });
-    await fs.writeFile(path.join(revisionCacheRoot, "old-cache"), "stale");
-    await svc.renameSkill(companyId, skill.id, { name: "Runtime Skill", slug: "runtime-renamed" });
-    await expect(fs.stat(revisionCacheRoot)).rejects.toMatchObject({ code: "ENOENT" });
-
-    await expect(fs.stat(oldRuntimeDir)).rejects.toMatchObject({ code: "ENOENT" });
+    const [before] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
+    const renamed = await svc.renameSkill(companyId, skill.id, { name: "Renamed Skill", slug: "runtime-renamed" });
+    const [pinned] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]),
+      versionSelections: new Map([[skill.key, before!.versionId!]]) });
+    expect(pinned).toMatchObject({ key: skill.key, versionId: before!.versionId, runtimeName: before!.runtimeName });
+    expect(await fs.readFile(path.join(pinned!.source, "SKILL.md"), "utf8")).toBe(skill.markdown);
+    expect(renamed.skill.currentVersionId).not.toBe(before!.versionId);
   });
+
+  it.each(["true", "false"])("lists installed skills without deleting or creating files (package storage %s)", async enabled => {
+    vi.stubEnv("PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED", enabled);
+    const companyId = randomUUID();
+    await seedCompany(companyId);
+
+    const missingLocalDir = await createManagedSkillDir(companyId, "paperclip-missing-local-skill-");
+    await fs.writeFile(path.join(missingLocalDir, "SKILL.md"), "# Disappearing local skill\n", "utf8");
+    const liveLocalDir = await createManagedSkillDir(companyId, "paperclip-live-local-skill-");
+    cleanupDirs.add(liveLocalDir);
+    await fs.writeFile(path.join(liveLocalDir, "SKILL.md"), "# Live local skill\n", "utf8");
+
+    const missingSkillId = randomUUID();
+    const liveSkillId = randomUUID();
+    const unmaterializedSkillId = randomUUID();
+    const remoteUnavailableSkillId = randomUUID();
+    const missingVersionId = randomUUID();
+
+    await db.insert(companySkills).values([
+      {
+        id: missingSkillId,
+        companyId,
+        key: `company/${companyId}/disappeared-local`,
+        slug: "disappeared-local",
+        name: "Disappeared Local",
+        markdown: "# Disappearing local skill\n",
+        sourceType: "local_path",
+        sourceLocator: missingLocalDir,
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+      {
+        id: liveSkillId,
+        companyId,
+        key: `company/${companyId}/live-local`,
+        slug: "live-local",
+        name: "Live Local",
+        markdown: "# Live local skill\n",
+        sourceType: "local_path",
+        sourceLocator: liveLocalDir,
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+      {
+        id: unmaterializedSkillId,
+        companyId,
+        key: `github/acme/unmaterialized`,
+        slug: "unmaterialized",
+        name: "Unmaterialized",
+        markdown: "# Unmaterialized\n",
+        sourceType: "github",
+        sourceLocator: "https://github.com/acme/unmaterialized",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+      {
+        id: remoteUnavailableSkillId,
+        companyId,
+        key: `github/acme/remote-unavailable`,
+        slug: "remote-unavailable",
+        name: "Remote Unavailable",
+        markdown: "# Remote Unavailable\n",
+        sourceType: "github",
+        sourceLocator: "https://github.com/acme/remote-unavailable",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: {
+          missingSource: {
+            reason: "remote_source_unavailable",
+            sourceType: "github",
+            sourceLocator: "https://github.com/acme/remote-unavailable",
+            sourcePath: null,
+          },
+        },
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+    ]);
+
+    await svc.createVersion(companyId, unmaterializedSkillId, {}, null, {
+      fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# Unmaterialized\n" }],
+    });
+
+    await svc.refreshLocalSkills(companyId, [liveSkillId]);
+    const [live] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([`company/${companyId}/live-local`]) });
+    expect(live!.source).not.toBe(liveLocalDir);
+    expect(await fs.readFile(path.join(live!.source, "SKILL.md"), "utf8")).toContain("Live local skill");
+    // Only explicit reconciliation may prune the missing skill.
+    await fs.rm(missingLocalDir, { recursive: true, force: true });
+
+    const readOnlyPinnedMissing = await svc.listReadOnlyRuntimeSkillEntries(companyId, {
+      versionSelections: new Map([[`github/acme/unmaterialized`, missingVersionId]]),
+    });
+
+    // The disappeared local_path skill row must STILL exist in the DB (zero mutations/deletions).
+    const remaining = await db.select({ id: companySkills.id }).from(companySkills).where(eq(companySkills.id, missingSkillId));
+    expect(remaining).toHaveLength(1);
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `company/${companyId}/disappeared-local`))
+      .toMatchObject({ sourceStatus: "missing" });
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `company/${companyId}/live-local`))
+      .toMatchObject({ sourceStatus: "available", source: live!.source });
+    // Matches listRuntimeSkillEntriesLocked: a pinned versionId that does not exist omits the skill.
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `github/acme/unmaterialized`)).toBeUndefined();
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `github/acme/remote-unavailable`))
+      .toMatchObject({
+        sourceStatus: "missing",
+        missingDetail: expect.stringContaining("could not be recovered"),
+      });
+
+    const canonical = await svc.listRuntimeSkillEntries(companyId, { materializeMissing: false });
+    const readOnlyCanonical = await svc.listReadOnlyRuntimeSkillEntries(companyId);
+    expect(readOnlyCanonical).toEqual(canonical);
+    expect(readOnlyCanonical.find((entry) => entry.key === `github/acme/unmaterialized`))
+      .toMatchObject({
+        sourceStatus: "missing",
+        missingDetail: "The selected skill version will be materialized on the next run.",
+      });
+  });
+
 });

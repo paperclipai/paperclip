@@ -4,10 +4,18 @@ import { act as reactAct, type ComponentProps, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useQuery } from "@tanstack/react-query";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent, ConnectionIntentInteraction, Issue } from "@paperclipai/shared";
+import { agentsApi } from "@/api/agents";
+import { queryKeys } from "@/lib/queryKeys";
+import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
+import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
+import { interactionQuestionDraftKey } from "@/lib/question-draft";
+import { questionSetForInteraction } from "./task-chat/InteractionQuestionForm";
 import { ThemeProvider } from "../context/ThemeContext";
 import { TooltipProvider } from "./ui/tooltip";
 import {
@@ -53,6 +61,11 @@ import {
   retryConnectionIntentInteraction,
   connectedConnectionIntentInteraction,
 } from "../fixtures/issueThreadInteractionFixtures";
+
+vi.mock("@/lib/ui-refresh", () => ({
+  uiRefresh: true,
+  uiStyle: (_production: string, refresh: string) => refresh,
+}));
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -124,6 +137,16 @@ vi.mock("./task-chat/TaskChatRichInput", () => ({
 function renderCard(
   props: Partial<ComponentProps<typeof IssueThreadInteractionCard>> = {},
 ) {
+  return renderInteraction(
+    <IssueThreadInteractionCard
+      currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+      interaction={pendingAskUserQuestionsInteraction}
+      {...props}
+    />,
+  );
+}
+
+function renderInteraction(card: ReactNode) {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -136,10 +159,7 @@ function renderCard(
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
           <ThemeProvider>
-            <IssueThreadInteractionCard
-              interaction={pendingAskUserQuestionsInteraction}
-              {...props}
-            />
+            {card}
           </ThemeProvider>
         </TooltipProvider>
       </QueryClientProvider>,
@@ -161,6 +181,29 @@ afterEach(() => {
 });
 
 describe("IssueThreadInteractionCard", () => {
+  it("renders a GitHub account chooser instead of a generic approval for project access", async () => {
+    const { projectsApi } = await import("@/api/projects");
+    const options = vi.spyOn(projectsApi, "gitAuthorization").mockResolvedValue({ grantId: null, authorizedByUserId: null,
+      options: [{ grantId: "grant", connectionName: "GitHub", login: "test-octo" }] });
+    const interaction = { ...pendingRequestConfirmationInteraction,
+      payload: { ...pendingRequestConfirmationInteraction.payload,
+        projectGitAuthorization: { version: 1 as const, projectId: "project" } } };
+    const accept = vi.fn();
+    try {
+      const host = renderCard({ interaction, onAcceptInteraction: accept });
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(host.querySelector('option[value="grant"]')).not.toBeNull();
+      });
+      const select = host.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
+      expect(select).not.toBeNull();
+      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      const button = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+      await act(async () => button.click());
+      expect(accept).toHaveBeenCalledWith(interaction, undefined, ["grant"]);
+    } finally { options.mockRestore(); }
+  });
+
   const canonicalDraftInteraction = {
     ...pendingAskUserQuestionsInteraction,
     payload: {
@@ -181,6 +224,113 @@ describe("IssueThreadInteractionCard", () => {
     });
   }
 
+  it("skips optional questions using edits saved by another tab before its storage event arrives", async () => {
+    const base = pendingAskUserQuestionsInteraction;
+    const questionSet = questionSetForInteraction(base);
+    const interaction = { ...base, payload: { ...base.payload, questionSet: {
+      ...questionSet,
+      questions: [...questionSet.questions, { id: "extra", prompt: "Any final note?", answerMode: "text" as const }]
+        .map(question => ({ ...question, required: false })),
+    } } };
+    const key = interactionQuestionDraftKey(interaction, issueThreadInteractionFixtureMeta.currentUserId)!;
+    const saved = {
+      page: 1,
+      answers: { "collapse-depth": { selectedOptionIds: ["visible-root"] }, "post-submit-summary": { customText: "Skip me" }, extra: { text: "Skip me too" } },
+      customActive: { "collapse-depth": false, "post-submit-summary": true },
+    };
+    localStorage.setItem(key, JSON.stringify(saved));
+    const submit = vi.fn();
+    const host = renderCard({ interaction, onSubmitInteractionAnswers: submit });
+    const skip = () => act(() => [...host.querySelectorAll("button")].find(button => button.textContent === "Skip")!.click());
+
+    const remote = { selectedOptionIds: [], customText: "First edit from the task" };
+    localStorage.setItem(key, JSON.stringify({ ...saved, answers: { ...saved.answers, "collapse-depth": remote },
+      customActive: { ...saved.customActive, "collapse-depth": true } }));
+    await skip();
+    const afterSkip = JSON.parse(localStorage.getItem(key)!);
+    expect(afterSkip.page).toBe(2);
+    expect(afterSkip.answers).toEqual({ "collapse-depth": remote, extra: saved.answers.extra });
+    expect(submit).not.toHaveBeenCalled();
+
+    const preset = { selectedOptionIds: ["collapse-all"], customText: remote.customText };
+    localStorage.setItem(key, JSON.stringify({ ...afterSkip, answers: { ...afterSkip.answers, "collapse-depth": preset },
+      customActive: { ...afterSkip.customActive, "collapse-depth": false } }));
+    await skip();
+    expect(submit).toHaveBeenCalledExactlyOnceWith(interaction, [
+      { questionId: "collapse-depth", optionIds: ["collapse-all"] },
+      { questionId: "post-submit-summary", optionIds: [] },
+      { questionId: "extra", optionIds: [] },
+    ]);
+  });
+
+  it.each(["current", "older"])("restores the %s question card from inbox to task and back, sending only active answers", async (format) => {
+    const base = pendingAskUserQuestionsInteraction;
+    const interaction = format === "older" ? base : {
+      ...base, payload: { ...base.payload, questionSet: questionSetForInteraction(base) },
+    };
+    const viewer = issueThreadInteractionFixtureMeta.currentUserId;
+    const submit = vi.fn();
+    const open = async (view: "inbox" | "task") => {
+      if (root) await act(() => root!.unmount());
+      container?.remove();
+      return renderInteraction(view === "inbox"
+        ? <AttentionInteractionResolver companyId={interaction.companyId} issueId={interaction.issueId}
+            interactionId={interaction.id} initialInteraction={interaction} currentUserId={viewer}
+            presentation="coordinator-decision" />
+        : <TaskChatCompactInteractionCard interaction={interaction} currentUserId={viewer}
+            presentation="takeover" onSubmitInteractionAnswers={submit} />);
+    };
+    let host = await open("inbox");
+    const option = (role: "radio" | "checkbox", label: string) => {
+      const match = [...host.querySelectorAll<HTMLButtonElement>(`[role="${role}"]`)]
+        .find(button => button.textContent?.trim().startsWith(label));
+      expect(match, label).toBeDefined();
+      return match!;
+    };
+    const click = (button: HTMLButtonElement) => act(() => button.click());
+    const page = (direction: "Next" | "Previous") =>
+      click(host.querySelector<HTMLButtonElement>(`button[aria-label="${direction} question"]`)!);
+    const written = () => host.querySelector<HTMLTextAreaElement>("textarea")?.value;
+    await click(option("radio", "Other"));
+    await editCanonical(host, "  Hold for Thursday  ");
+    await click(option("radio", "Only collapse"));
+    if (format === "current") await page("Next");
+    await click(option("checkbox", "Other"));
+    await editCanonical(host, "Unfinished summary");
+
+    host = await open("task");
+    expect(host.textContent).toContain("2 of 2");
+    expect(option("checkbox", "Other").getAttribute("aria-checked")).toBe("true");
+    expect(written()).toBe("Unfinished summary");
+    await click(option("checkbox", "Other"));
+    await click(option("checkbox", "Inline answer pills"));
+    await page("Previous");
+    expect(option("radio", "Only collapse").getAttribute("aria-checked")).toBe("true");
+    await click(option("radio", "Other"));
+    expect(written()).toBe("  Hold for Thursday  ");
+    await editCanonical(host, "Task edit still in progress");
+
+    host = await open("inbox");
+    if (format === "current") expect(host.textContent).toContain("1 of 2");
+    expect(option("radio", "Other").getAttribute("aria-checked")).toBe("true");
+    expect(written()).toBe("Task edit still in progress");
+    await click(option("radio", "Only collapse"));
+    if (format === "current") await page("Next");
+    expect(option("checkbox", "Inline answer pills").getAttribute("aria-checked")).toBe("true");
+    expect(option("checkbox", "Other").getAttribute("aria-checked")).toBe("false");
+    await click(option("checkbox", "Other"));
+    expect(written()).toBe("Unfinished summary");
+    await click(option("checkbox", "Other"));
+
+    host = await open("task");
+    expect(host.textContent).toContain("2 of 2");
+    await click([...host.querySelectorAll("button")].find(button => button.textContent === "Send answers")!);
+    expect(submit).toHaveBeenCalledExactlyOnceWith(interaction, [
+      { questionId: "collapse-depth", optionIds: ["visible-root"] },
+      { questionId: "post-submit-summary", optionIds: ["answers-inline"] },
+    ]);
+  });
+
   it("presents canonical drafts and submits only explicitly edited exact text", async () => {
     const submit = vi.fn();
     const host = renderCard({ interaction: canonicalDraftInteraction, onSubmitInteractionAnswers: submit });
@@ -200,7 +350,9 @@ describe("IssueThreadInteractionCard", () => {
     host.remove();
     const reopened = renderCard({ interaction: canonicalDraftInteraction, onSubmitInteractionAnswers: submit });
     expect(reopened.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("");
-    expect(Array.from(reopened.querySelectorAll("button")).find((button) => button.textContent === "Submit answers")!.disabled).toBe(true);
+    expect(reopened.querySelector('[role="alert"]')).toBeNull();
+    await act(() => Array.from(reopened.querySelectorAll("button")).find((button) => button.textContent === "Submit answers")!.click());
+    expect(reopened.textContent).toContain("This question is required.");
     expect(submit).not.toHaveBeenCalled();
   });
 
@@ -217,7 +369,8 @@ describe("IssueThreadInteractionCard", () => {
     const labels = Array.from(host.querySelectorAll("button")).map((button) => button.textContent?.trim());
     expect(labels).toContain("Connect");
     expect(labels).toContain("Not now");
-    expect(host.textContent).toContain("Access is added only for this agent");
+    expect(host.textContent).toContain("New connections default to all agents");
+    expect(host.textContent).toContain("Reusing an account adds access for this agent");
     const loadButton = Array.from(host.querySelectorAll("button")).find((button) =>
       button.textContent?.trim() === "Connect",
     );
@@ -261,7 +414,7 @@ describe("IssueThreadInteractionCard", () => {
     );
 
     const radios = [...host.querySelectorAll('[role="radio"]')];
-    expect(radios).toHaveLength(2);
+    expect(radios).toHaveLength(3);
     expect(radios[0]?.getAttribute("aria-checked")).toBe("false");
 
     act(() => {
@@ -275,13 +428,150 @@ describe("IssueThreadInteractionCard", () => {
     expect(multiGroup?.getAttribute("aria-labelledby")).toBe(
       "interaction-questions-default-post-submit-summary-prompt",
     );
-    expect(host.querySelectorAll('[role="checkbox"]')).toHaveLength(3);
+    expect(host.querySelectorAll('[role="checkbox"]')).toHaveLength(4);
 
-    const otherLink = Array.from(host.querySelectorAll("button")).find((button) =>
-      button.textContent === "Other",
-    );
-    expect(otherLink?.getAttribute("role")).toBeNull();
-    expect(otherLink?.className).toContain("underline");
+    const otherOption = radios.find((button) => button.textContent === "Other");
+    expect(otherOption?.closest('[role="radiogroup"]')).toBe(singleGroup);
+  });
+
+  it("renders block Markdown in compact question labels without paragraph nesting", () => {
+    const question = { ...pendingAskUserQuestionsInteraction.payload.questions[0]!, prompt: "**Which option?**\n\n- First consideration\n- Second consideration" };
+    const interaction = { ...pendingAskUserQuestionsInteraction, payload: { ...pendingAskUserQuestionsInteraction.payload, questions: [question] } };
+    const host = renderCard({ presentationVariant: "coordinator-decision", interaction });
+    const group = host.querySelector('[role="radiogroup"]')!;
+    const label = host.querySelector(`#${group.getAttribute("aria-labelledby")}`)!;
+    expect(label.querySelector("strong")?.textContent).toBe("Which option?");
+    expect(label.querySelectorAll("li")).toHaveLength(2);
+    expect(label.querySelector("div")?.closest("p")).toBeNull();
+  });
+
+  it.each([
+    { presentationVariant: "coordinator-decision", fixture: pendingAskUserQuestionsInteraction },
+    { presentationVariant: "coordinator-decision", fixture: pendingRequestCheckboxConfirmationInteraction },
+    { presentationVariant: "default", fixture: pendingAskUserQuestionsInteraction },
+  ] as const)("renders Markdown in the $presentationVariant $fixture.kind summary", ({ presentationVariant, fixture }) => {
+    const setupUrl = "https://example.com/setup?open=true";
+    const summary = `Open [the setup page](${setupUrl}).\n\n- Add the **OAuth configuration**.\n- Select \`Save\`.`;
+    const host = renderCard({
+      presentationVariant,
+      interaction: { ...fixture, summary },
+    });
+
+    const link = host.querySelector(`a[href="${setupUrl}"]`);
+    expect(link?.textContent).toBe("the setup page");
+    const note = link?.closest(".paperclip-markdown");
+    expect(note?.querySelectorAll("li")).toHaveLength(2);
+    expect(note?.querySelector("strong")?.textContent).toBe("OAuth configuration");
+    expect(note?.querySelector("code")?.textContent).toBe("Save");
+  });
+
+  it.each(["default", "coordinator-decision"] as const)("treats Other as a radio choice that reveals its text field (%s)", async (presentationVariant) => {
+    const question = { ...pendingAskUserQuestionsInteraction.payload.questions[0]!, required: true };
+    const interaction = { ...pendingAskUserQuestionsInteraction, payload: { ...pendingAskUserQuestionsInteraction.payload, questions: [question] } };
+    const onSubmitInteractionAnswers = vi.fn(async () => undefined);
+    const host = renderCard({ presentationVariant, interaction, onSubmitInteractionAnswers });
+    const group = host.querySelector('[role="radiogroup"]')!;
+    const radios = [...group.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    const other = radios.find(button => button.textContent === "Other")!;
+    expect(other).toBeTruthy();
+    expect(host.querySelector("textarea")).toBeNull();
+
+    await act(async () => radios[0]!.click());
+    await act(async () => other.click());
+    expect(other.getAttribute("aria-checked")).toBe("true");
+    expect(radios[0]!.getAttribute("aria-checked")).toBe("false");
+    const input = host.querySelector("textarea")!;
+    const submit = [...host.querySelectorAll("button")].find(button => button.textContent?.includes("Send answers"))!;
+    expect(input).not.toBeNull();
+    expect(submit.disabled).toBe(true);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "My alternative");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(submit.disabled).toBe(false);
+    await act(async () => other.click());
+    expect(other.getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector("textarea")?.value).toBe("My alternative");
+    await act(async () => radios[0]!.click());
+    expect(other.getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector("textarea")).toBeNull();
+    await act(async () => submit.click());
+    expect(onSubmitInteractionAnswers).toHaveBeenCalledWith(interaction, [{ questionId: question.id, optionIds: [question.options[0]!.id] }]);
+  });
+
+  it("keeps Coordinator decision questions focused while preserving answers and accessible requirements", async () => {
+    const onSubmitInteractionAnswers = vi.fn(async () => undefined);
+    const host = renderCard({
+      presentationVariant: "coordinator-decision",
+      interaction: pendingAskUserQuestionsInteraction,
+      onSubmitInteractionAnswers,
+    });
+    expect(host.querySelector('[data-presentation="coordinator-decision"]')?.classList.contains("border")).toBe(false);
+    expect(host.querySelector('[data-testid="interaction-status-badge"]')).toBeNull();
+    expect(host.textContent).not.toContain("Ask user questions");
+    expect(host.textContent).not.toContain("Question 1");
+    expect(host.textContent).not.toContain("proposed by");
+    const group = host.querySelector('[role="radiogroup"]');
+    expect(group?.getAttribute("aria-required")).toBe("true");
+    expect(group?.getAttribute("aria-describedby")).toBe("interaction-questions-default-collapse-depth-requirements");
+    await act(() => {
+      (host.querySelector('[role="radio"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="checkbox"]') as HTMLButtonElement).click();
+    });
+    const submit = [...host.querySelectorAll("button")].find(button => button.textContent === "Send answers")!;
+    await act(() => submit.click());
+    expect(onSubmitInteractionAnswers).toHaveBeenCalledWith(pendingAskUserQuestionsInteraction, [
+      { questionId: "collapse-depth", optionIds: ["visible-root"] },
+      { questionId: "post-submit-summary", optionIds: ["answers-inline"] },
+    ]);
+  });
+
+  it("shows a Coordinator card's responder clause when it is addressed elsewhere", () => {
+    const interaction = { ...pendingRequestConfirmationInteraction, addresseeAgentId: "agent-nap" };
+    const host = renderCard({ presentationVariant: "coordinator-decision", interaction });
+    expect(host.querySelector('[data-testid="interaction-audience"]')?.parentElement?.className ?? "").not.toContain("sr-only");
+  });
+
+  it("keeps that clause for screen readers when the card's audience line states it (PAP-767)", () => {
+    const interaction = { ...pendingRequestConfirmationInteraction, addresseeAgentId: "agent-nap" };
+    const host = renderCard({ presentationVariant: "coordinator-decision", interaction, audienceStated: true });
+    expect(host.querySelector('[data-testid="interaction-audience"]')?.parentElement?.className).toContain("sr-only");
+  });
+
+  it("puts a Coordinator confirmation's target and details in its context panel, approve on the right", async () => {
+    const onAcceptInteraction = vi.fn(async () => undefined);
+    const interaction = { ...pendingRequestConfirmationInteraction, title: "Repeated approval context", summary: "Repeated approval context", payload: { ...pendingRequestConfirmationInteraction.payload, prompt: "Repeated approval context", detailsMarkdown: "Revision proof: sha256-test-proof" } };
+    const host = renderCard({ presentationVariant: "coordinator-decision", interaction, onAcceptInteraction });
+    expect(host.textContent?.split("Repeated approval context")).toHaveLength(2);
+    expect(host.querySelector('[data-testid="interaction-status-badge"]')).toBeNull();
+    const panel = host.querySelector("[data-needs-you-panel]")!;
+    const documentLink = panel.querySelector('a[href*="#document-"]');
+    expect(documentLink?.getAttribute("href")).toContain("revision=11111111-1111-4111-8111-111111111111");
+    expect(documentLink?.getAttribute("href")).toContain(`interaction=${interaction.id}`);
+    expect(panel.textContent).toContain("Revision proof: sha256-test-proof");
+    expect(host.querySelector("details")).toBeNull();
+    expect(host.querySelector("[data-decision-prompt]")?.closest("[data-needs-you-panel]")).toBeNull();
+    const actions = [...host.querySelectorAll('[data-testid="confirmation-actions"] button')];
+    const approve = actions.at(-1)!;
+    expect(approve.textContent).toContain(interaction.payload.acceptLabel ?? "Approve plan");
+    await act(() => (approve as HTMLButtonElement).click());
+    expect(onAcceptInteraction).toHaveBeenCalledWith(interaction);
+  });
+
+  it("renders the Needs You artifact row first in a compact confirmation's panel", () => {
+    const host = renderCard({ presentationVariant: "coordinator-decision", interaction: pendingRequestConfirmationInteraction, artifactRow: <div data-testid="artifact-row">Plan</div> });
+    const panel = host.querySelector("[data-needs-you-panel]")!;
+    expect(panel.firstElementChild?.getAttribute("data-testid")).toBe("artifact-row");
+    expect(panel.querySelector('a[href*="#document-"]')).toBeNull();
+  });
+
+  it("retains inline confirmation details in the Classic presentation", () => {
+    const host = renderCard({ interaction: {
+      ...pendingRequestConfirmationInteraction,
+      payload: { ...pendingRequestConfirmationInteraction.payload, detailsMarkdown: "Original review context" },
+    } });
+    expect(host.textContent).toContain("Original review context");
+    expect(host.querySelector("details")).toBeNull();
   });
 
   it("submits written Other answers for pending questions", async () => {
@@ -291,7 +581,9 @@ describe("IssueThreadInteractionCard", () => {
       onSubmitInteractionAnswers,
     });
 
-    const otherButtons = Array.from(host.querySelectorAll("button")).filter((button) =>
+    const otherButtons = Array.from(
+      host.querySelectorAll('[role="radio"], [role="checkbox"]'),
+    ).filter((button) =>
       button.textContent?.includes("Other"),
     );
     expect(otherButtons.length).toBeGreaterThan(0);
@@ -444,8 +736,11 @@ describe("IssueThreadInteractionCard", () => {
       },
     };
     const host = renderCard({ interaction: closed, onSubmitInteractionAnswers: vi.fn() });
-    expect(Array.from(host.querySelectorAll("button")).some((button) => button.textContent === "Other"))
-      .toBe(false);
+    expect(
+      Array.from(host.querySelectorAll('[role="radio"], [role="checkbox"]')).some(
+        (button) => button.textContent === "Other",
+      ),
+    ).toBe(false);
 
     act(() => root?.unmount());
     host.remove();
@@ -454,8 +749,11 @@ describe("IssueThreadInteractionCard", () => {
       interaction: pendingAskUserQuestionsInteraction,
       onSubmitInteractionAnswers: vi.fn(),
     });
-    expect(Array.from(legacy.querySelectorAll("button")).some((button) => button.textContent === "Other"))
-      .toBe(true);
+    expect(
+      Array.from(legacy.querySelectorAll('[role="radio"], [role="checkbox"]')).some(
+        (button) => button.textContent === "Other",
+      ),
+    ).toBe(true);
   });
 
   it("only shows question cancellation when a cancel handler is wired", () => {
@@ -485,7 +783,7 @@ describe("IssueThreadInteractionCard", () => {
     });
 
     expect(host.textContent).toContain("Questions expired by comment");
-    expect(host.textContent).toContain("A later board/user comment superseded this question request.");
+    expect(host.textContent).toContain("A later user comment superseded this question request.");
     expect(host.textContent).not.toContain("Send answers");
     expect(host.textContent).not.toContain("Cancel question");
 
@@ -600,6 +898,56 @@ describe("IssueThreadInteractionCard", () => {
     });
 
     expect(host.textContent).toContain("No reason provided.");
+  });
+
+  it.each([
+    ["confirmation", "default"],
+    ["confirmation", "coordinator-decision"],
+    ["checkbox", "default"],
+    ["checkbox", "coordinator-decision"],
+  ] as const)("renders Markdown in %s prompts in the %s view", (kind, presentationVariant) => {
+    const interaction = structuredClone(kind === "confirmation"
+      ? pendingRequestConfirmationInteraction
+      : pendingRequestCheckboxConfirmationInteraction);
+    interaction.payload.prompt = "Review the [two screenshots](/PAP/issues/PAP-42#document-preview).\n\nSelect **Accept** to keep this design.\n\n- Check `preview.png`\n- Keep the layout\n\n![Review image](https://provider.invalid/review.png)\n\n```mermaid\nflowchart LR\n  A --> B\n```";
+    const host = renderCard({ interaction, presentationVariant });
+
+    const link = host.querySelector('a[href="/PAP/issues/PAP-42#document-preview"]');
+    expect(link?.textContent).toBe("two screenshots");
+    const prompt = link?.closest(".paperclip-markdown");
+    expect(prompt?.querySelector("strong")?.textContent).toBe("Accept");
+    expect(prompt?.querySelector("code")?.textContent).toBe("preview.png");
+    expect(prompt?.querySelector("img")).toBeNull();
+    expect(prompt?.querySelectorAll("p")).toHaveLength(3);
+    expect(prompt?.querySelector("[data-markdown-image-reference]")?.textContent)
+      .toContain("Image: Review image (https://provider.invalid/review.png)");
+    expect(prompt?.querySelector("pre code.language-mermaid")?.textContent)
+      .toContain("flowchart LR");
+    expect(prompt?.querySelector(".paperclip-mermaid")).toBeNull();
+    expect(prompt?.querySelectorAll("li")).toHaveLength(2);
+    expect(prompt?.textContent).not.toContain("[two screenshots]");
+  });
+
+  it.each([
+    ["checkbox", false, "coordinator-decision"], ["checkbox", true, "coordinator-decision"],
+    ["items", false, "coordinator-decision"], ["items", true, "coordinator-decision"],
+    ["items", false, "default"], ["items", true, "default"],
+  ] as const)("renders %s Markdown prompts with a separate title %s in %s", (kind, separateTitle, presentationVariant) => {
+    const interaction = structuredClone(kind === "checkbox" ? pendingRequestCheckboxConfirmationInteraction : pendingRequestItemVerdictsInteraction);
+    interaction.title = separateTitle ? "Review this request" : null;
+    interaction.payload.prompt = "Review **carefully** and [read the plan](https://example.com/plan).\n\n- Verify the work\n- Check the result\n\n![Reference](https://example.com/reference.png)";
+    const host = renderCard({ interaction, presentationVariant });
+    const prompt = host.querySelector('a[href="https://example.com/plan"]')?.closest('.paperclip-markdown');
+    expect(prompt?.querySelector('strong')?.textContent).toBe('carefully');
+    expect(prompt?.querySelectorAll('li')).toHaveLength(2);
+    expect(prompt?.querySelector('[data-markdown-image-reference]')).not.toBeNull();
+    expect(prompt?.querySelector('img')).toBeNull();
+    expect(host.querySelector('h2 .paperclip-markdown')).toBeNull();
+    if (presentationVariant === "coordinator-decision") {
+      const heading = host.querySelector('[data-decision-prompt]');
+      expect(heading?.getAttribute('role')).toBe('heading');
+      expect(heading?.getAttribute('aria-level')).toBe('2');
+    }
   });
 
   it("requires a revision note when the request confirmation payload asks for one", async () => {
@@ -725,7 +1073,7 @@ describe("IssueThreadInteractionCard", () => {
     const error = host.querySelector('[data-testid="interaction-action-error"]');
     expect(error?.getAttribute("aria-live")).toBe("assertive");
     expect(error?.textContent).toContain("This issue-thread interaction is human-only.");
-    expect(error?.textContent).toContain("Only the board can respond.");
+    expect(error?.textContent).toContain("Only users can respond.");
     expect(error?.textContent).not.toMatch(/try again/i);
     // PAP-17289: one live region, not two. `role="alert"` is itself an
     // assertive live region, so nesting it inside this wrapper can announce the
@@ -751,7 +1099,7 @@ describe("IssueThreadInteractionCard", () => {
 
     expect(
       host.querySelector('[data-testid="interaction-action-error"]')?.textContent,
-    ).toBe("Request failed: 503. Try again.");
+    ).toBe("Paperclip is temporarily unavailable. Please try again in a moment.");
   });
 
   it("surfaces a denied suggested-task acceptance instead of failing silently", async () => {
@@ -981,16 +1329,15 @@ describe("IssueThreadInteractionCard", () => {
   it("renders a plan confirmation as a distinct state-coloured plan card", () => {
     const pending = renderCard({ interaction: pendingRequestConfirmationInteraction });
     const pendingShell = pending.firstElementChild as HTMLElement;
-    expect(pendingShell.className).toContain("border-violet-500/80");
+    expect(pendingShell.className).toContain("border-review/40");
     expect(pendingShell.className).not.toContain("border-l-");
     expect(pending.textContent).toContain("Plan");
     expect(pending.textContent).toContain("In review");
-    // Approve is a neutral CTA (foreground/background), not the blue primary.
     const approve = Array.from(pending.querySelectorAll("button")).find((button) =>
       button.textContent?.includes("Approve plan"),
     );
-    expect(approve?.className).toContain("bg-foreground");
-    expect(approve?.className).not.toContain("bg-primary");
+    expect(approve?.classList).toContain("bg-foreground");
+    expect(approve?.classList).not.toContain("bg-primary");
 
     act(() => root?.unmount());
     pending.remove();
@@ -999,7 +1346,7 @@ describe("IssueThreadInteractionCard", () => {
     const accepted = renderCard({
       interaction: { ...pendingRequestConfirmationInteraction, status: "accepted" },
     });
-    expect((accepted.firstElementChild as HTMLElement).className).toContain("border-green-500/80");
+    expect((accepted.firstElementChild as HTMLElement).className).toContain("border-success/40");
     expect(accepted.textContent).toContain("Approved");
 
     act(() => root?.unmount());
@@ -1009,7 +1356,7 @@ describe("IssueThreadInteractionCard", () => {
     const resumeFailed = renderCard({
       interaction: planApprovalResumeFailedRequestConfirmationInteraction,
     });
-    expect((resumeFailed.firstElementChild as HTMLElement).className).toContain("border-amber-500/70");
+    expect((resumeFailed.firstElementChild as HTMLElement).className).toContain("border-warning/40");
     expect(resumeFailed.textContent).toContain("Approved — agent resume failed");
     expect(resumeFailed.textContent).toContain("Agent resume failed");
     expect(resumeFailed.textContent).toContain("Paperclip needs attention before the agent can resume this approved work.");
@@ -1026,7 +1373,7 @@ describe("IssueThreadInteractionCard", () => {
         result: { version: 1, outcome: "rejected", reason: "Tighten the spacing" },
       },
     });
-    expect((rejected.firstElementChild as HTMLElement).className).toContain("border-red-500/80");
+    expect((rejected.firstElementChild as HTMLElement).className).toContain("border-destructive/40");
     expect(rejected.textContent).toContain("Changes requested");
   });
 
@@ -1083,6 +1430,35 @@ describe("IssueThreadInteractionCard", () => {
       expect.objectContaining({ kind: "request_confirmation" }),
       "![bug.png](https://cdn.example/shot.png)",
     );
+  });
+
+  it("opens a bound attachment directly without experimental panel routing", () => {
+    const host = renderCard({ interaction: { ...pendingRequestItemVerdictsInteraction,
+      payload: { ...pendingRequestItemVerdictsInteraction.payload, items: [{ id: "file", label: "Reviewed file", target: {
+        type: "issue_attachment", attachmentId: "immutable-file", assetId: "asset", sha256: "hash",
+      } }] },
+    } });
+    const link = host.querySelector('a[href="/api/attachments/immutable-file/content"]');
+    expect(link?.getAttribute("target")).toBe("_blank");
+  });
+
+  it.each([undefined, "/stale-display-link"])("opens a confirmation's bound attachment in Classic when href is %s", href => {
+    const host = renderCard({ interaction: { ...pendingRequestConfirmationInteraction, payload: {
+      version: 1, prompt: "Review the attached copy", target: {
+        type: "issue_attachment", attachmentId: "immutable-file", assetId: "asset", sha256: "hash", href,
+      },
+    } } });
+    expect(host.querySelector('a[href="/api/attachments/immutable-file/content"]')?.getAttribute("target")).toBe("_blank");
+  });
+
+  it("links a bound review item to its exact document without requiring href", () => {
+    const host = renderCard({ interaction: { ...pendingRequestItemVerdictsInteraction,
+      payload: { ...pendingRequestItemVerdictsInteraction.payload, items: [{ id: "copy", label: "Reviewed copy", target: {
+        type: "issue_document", issueId: "document-owner", key: "copy", revisionId: "reviewed-v1",
+      } }] },
+    } });
+    expect(host.querySelector('a[href*="document-copy&revision=reviewed-v1"]')?.getAttribute("href"))
+      .toBe(`/issues/document-owner#document-copy&revision=reviewed-v1&interaction=${pendingRequestItemVerdictsInteraction.id}`);
   });
 
   it("submits an approve verdict once a draft is marked and applied", async () => {
@@ -1171,7 +1547,7 @@ describe("IssueThreadInteractionCard", () => {
 });
 
 describe("IssueThreadInteractionCard tool-action card", () => {
-  it("shows only the request description, app icon, and decision controls", () => {
+  it("keeps the request description and decisions primary with optional argument inspection", () => {
     const host = renderCard({ interaction: pendingToolActionWriteInteraction, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn() });
     expect(host.textContent).toContain("Add 1 row");
     expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("Google Sheets");
@@ -1188,6 +1564,120 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     interaction.payload.toolAction!.previewMarkdown = "Add a row.\n\n**Title:** Launch checklist";
     const host = renderCard({ interaction });
     expect(host.textContent).toContain("Launch checklist");
+  });
+
+  it.each(["default", "coordinator-decision"] as const)(
+    "renders multiline previewMarkdown in a scrollable container above collapsed Arguments (%s)",
+    (presentationVariant) => {
+      const interaction = structuredClone(pendingToolActionWriteInteraction);
+      interaction.payload.toolAction!.previewMarkdown =
+        "Reply to thread · **Recipient Email:** alex@acme.com\n\n**Markdown Content:**\n\nHi Alex,\n\nWe credited your invoice and sent an updated receipt.";
+      const host = renderCard({ interaction, presentationVariant });
+      const preview = host.querySelector('[data-testid="tool-action-preview"]');
+      expect(preview).not.toBeNull();
+      expect(preview?.className).toContain("max-h-(--tc-tool-action-preview-max-h)");
+      expect(preview?.className).toContain("overflow-auto");
+      expect(preview?.className).toContain("overscroll-y-contain");
+      expect(preview?.textContent).toContain("alex@acme.com");
+      expect(preview?.textContent).toContain("We credited your invoice and sent an updated receipt.");
+      const details = host.querySelector("details");
+      expect(details).not.toBeNull();
+      expect(details?.open).toBe(false);
+    },
+  );
+
+  it("keeps an approved connection wait actionable without showing execution or another approval", () => {
+    const interaction = structuredClone(runningToolActionInteraction);
+    interaction.payload.toolAction!.expiresAt = null;
+    interaction.result!.toolAction = { version: 1, status: "approved", updatedAt: new Date().toISOString(),
+      errorCode: "approved_action_connection_required" };
+    const host = renderCard({ interaction });
+    expect(host.textContent).toContain("Your approval is saved");
+    expect(host.textContent).toContain("Sign-in needed");
+    expect(host.textContent).not.toContain("Running");
+    expect(host.textContent).not.toContain("Approve & run");
+    expect(host.textContent).not.toContain("Expires");
+    expect(host.querySelector(`a[href="/apps/${interaction.payload.toolAction!.connectionId}/permissions"]`)?.textContent)
+      .toContain("Reconnect");
+  });
+
+  it.each(["default", "coordinator-decision"] as const)("pretty-prints valid JSON arguments as plain text when unfolded (%s)", async (presentationVariant) => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    const args = { text: '<img src="x" onerror="alert(1)">', apiKey: "[redacted]" };
+    interaction.payload.toolAction!.argumentsSummaryJson = JSON.stringify(args);
+    const accept = vi.fn();
+    const host = renderCard({ interaction, onAcceptInteraction: accept, presentationVariant });
+    const details = host.querySelector("details")!;
+    expect(details.open).toBe(false);
+    await act(async () => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
+    expect(details.querySelector("pre")?.textContent).toBe(JSON.stringify(args, null, 2));
+    expect(details.querySelector("img")).toBeNull();
+    expect(details.textContent).toContain("[redacted]");
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it.each(["default", "coordinator-decision"] as const)("falls back to raw arguments text when unfolded JSON is malformed (%s)", async (presentationVariant) => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    const rawMalformed = '{"text":"truncated value...';
+    interaction.payload.toolAction!.argumentsSummaryJson = rawMalformed;
+    const host = renderCard({ interaction, presentationVariant });
+    const details = host.querySelector("details")!;
+    await act(async () => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
+    expect(details.querySelector("pre")?.textContent).toBe(rawMalformed);
+  });
+
+  it("falls back to raw arguments text when unfolded JSON exceeds nesting depth cap", async () => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    const deeplyNested = `${"[".repeat(40)}1${"]".repeat(40)}`;
+    interaction.payload.toolAction!.argumentsSummaryJson = deeplyNested;
+    const host = renderCard({ interaction });
+    const details = host.querySelector("details")!;
+    await act(async () => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
+    expect(details.querySelector("pre")?.textContent).toBe(deeplyNested);
+  });
+
+  it("omits the destructive action warning banner while keeping accessible destructive cue on the approve button", () => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    interaction.payload.toolAction!.risk = "destructive";
+    const host = renderCard({ interaction, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn() });
+    expect(host.textContent).not.toContain("Destructive action — runs once immediately when approved.");
+    const approve = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Approve & run");
+    expect(approve).toBeDefined();
+    expect(approve?.getAttribute("aria-description")).toContain("Destructive action");
+  });
+
+  it.each([undefined, { secret: "must not render" }, "x".repeat(20_001)])("withholds missing, malformed or oversized proposal details (%#)", summary => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    Object.assign(interaction.payload.toolAction!, { argumentsSummaryJson: summary });
+    const host = renderCard({ interaction });
+    expect(host.querySelector("details")).toBeNull();
+    expect(host.textContent).toContain("Request arguments are unavailable.");
+    expect(host.textContent).not.toContain("must not render");
+    expect(host.querySelector("pre")).toBeNull();
+    expect(Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Approve & run")?.disabled).toBe(true);
+  });
+
+  it.each(["argumentsSummaryJson", "argumentsHash"] as const)("rejects oversized whitespace before trimming %s", field => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    const oversized = " ".repeat(field === "argumentsSummaryJson" ? 20_001 : 256);
+    interaction.payload.toolAction![field] = oversized;
+    const trim = String.prototype.trim;
+    let oversizedTrimCalls = 0;
+    const spy = vi.spyOn(String.prototype, "trim").mockImplementation(function (this: string) {
+      if (String(this) === oversized) oversizedTrimCalls++;
+      return trim.call(this);
+    });
+    try {
+      const host = renderCard({ interaction });
+      expect(host.querySelector("details")).toBeNull();
+      expect(host.textContent).toContain("Request arguments are unavailable.");
+      expect(oversizedTrimCalls).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("keeps the destructive request warning and approval styling", () => {
@@ -1254,6 +1744,73 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     expect(declined.textContent).toContain("Declined");
     expect(declined.textContent).toContain("use the CRM sync instead");
     expect(declined.textContent).not.toContain("Approve & run");
+  });
+
+  it("makes a GitHub access failure actionable without offering a futile retry", () => {
+    const interaction = { ...failedToolActionInteraction,
+      payload: { ...failedToolActionInteraction.payload, toolAction: {
+        ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub",
+      } },
+      result: { ...failedToolActionInteraction.result!, toolAction: {
+        ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_access_denied",
+        errorMessage: "failed to create repository: POST https://api.github.com/user/repos: 403 Resource not accessible by integration []",
+      } },
+    };
+    const host = renderCard({ interaction });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("GitHub access needed");
+    expect(host.textContent).toContain(interaction.result.toolAction.errorMessage);
+    expect(host.textContent).toContain("Check the connected account");
+    expect(host.textContent).toContain("ask the agent to continue");
+    expect(host.querySelector("details")?.hasAttribute("open")).toBe(false);
+    const manage = Array.from(host.querySelectorAll("a")).find(link => link.textContent === "Manage GitHub access");
+    expect(manage?.getAttribute("href")).toBe(`/apps/${interaction.payload.toolAction.connectionId}/permissions`);
+    expect(host.textContent).not.toContain("Retry");
+    expect(host.textContent).not.toContain("Approve & run");
+  });
+
+  it("explains an unreachable external repository without offering misleading Manage GitHub access advice", () => {
+    const interaction = { ...failedToolActionInteraction,
+      payload: { ...failedToolActionInteraction.payload, toolAction: {
+        ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub",
+        toolName: "mcp.github:create_issue", toolDisplayName: "Create issue",
+      } },
+      result: { ...failedToolActionInteraction.result!, toolAction: {
+        ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_repo_outside_app_installations",
+        errorMessage: "failed to create issue: POST https://api.github.com/repos/external-org/public-repo/issues: 403 Resource not accessible by integration []",
+      } },
+    };
+    const host = renderCard({ interaction });
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Repository outside GitHub App access");
+    expect(alert?.textContent).toMatch(/not installed/i);
+    expect(alert?.textContent).toMatch(/post on GitHub directly|personal access token/i);
+    expect(host.textContent).not.toContain("GitHub access needed");
+    expect(host.textContent).not.toContain("Manage GitHub access");
+    expect(host.textContent).not.toContain("Retry");
+    expect(host.textContent).not.toContain("Approve & run");
+    expect(host.textContent).toContain(interaction.result.toolAction.errorMessage);
+    expect(host.querySelector("details")?.hasAttribute("open")).toBe(false);
+  });
+
+  it("offers unsuspend guidance and Manage GitHub access when the GitHub App installation is suspended", () => {
+    const interaction = { ...failedToolActionInteraction,
+      payload: { ...failedToolActionInteraction.payload, toolAction: {
+        ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub",
+        toolName: "mcp.github:create_issue", toolDisplayName: "Create issue",
+      } },
+      result: { ...failedToolActionInteraction.result!, toolAction: {
+        ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_app_installation_suspended",
+        errorMessage: "failed to create issue: POST https://api.github.com/repos/suspended-org/app/issues: 403 Resource not accessible by integration []",
+      } },
+    };
+    const host = renderCard({ interaction });
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("GitHub App installation suspended");
+    expect(alert?.textContent).toMatch(/unsuspend/i);
+    const manage = Array.from(host.querySelectorAll("a")).find(link => link.textContent === "Manage GitHub access");
+    expect(manage?.getAttribute("href")).toBe(`/apps/${interaction.payload.toolAction.connectionId}/permissions`);
+    expect(host.textContent).not.toContain("Repository outside GitHub App access");
+    expect(host.querySelector("details")?.hasAttribute("open")).toBe(false);
   });
 
   it("renders the expired state without decision controls", () => {
@@ -1613,6 +2170,223 @@ describe("IssueThreadInteractionCard connection-intent card", () => {
       .toContain("Notion connected");
     expect(connected.textContent).not.toContain("Approve");
   });
+
+  it.each(["adopt", "complete"] as const)(
+    "immediately dismisses the top AI sign-in warning banner and invalidates task/run queries on %s",
+    async (mode) => {
+      const issueRef = "DEMO-4";
+      const sourceRunId = "00000000-0000-4000-8000-000000000401";
+      const connectionId = "00000000-0000-4000-8000-000000000901";
+      const pendingAiCard: ConnectionIntentInteraction = {
+        ...pendingConnectionIntentInteraction,
+        sourceRunId,
+        payload: {
+          ...pendingConnectionIntentInteraction.payload,
+          purpose: "ai",
+          serviceSlug: "anthropic",
+          serviceName: "Claude",
+        },
+      };
+      const acceptedAiCard: ConnectionIntentInteraction = {
+        ...pendingAiCard,
+        status: "accepted",
+        resolvedAt: new Date("2026-12-12T18:40:00.000Z"),
+        resolvedByUserId: issueThreadInteractionFixtureMeta.currentUserId,
+        result: {
+          version: 1,
+          outcome: "connected",
+          connectionId,
+        },
+      };
+      const blockedIssue = {
+        id: pendingAiCard.issueId,
+        identifier: issueRef,
+        companyId: pendingAiCard.companyId,
+        title: "Test task",
+        description: null,
+        status: "blocked",
+        workMode: "standard",
+        priority: "medium",
+        projectId: null,
+        parentId: null,
+        assigneeAgentId: pendingAiCard.payload.requestingAgentId,
+        assigneeUserId: null,
+        executionRunId: null,
+        issueNumber: 4,
+        requestDepth: 0,
+        createdAt: new Date("2026-12-12T18:00:00.000Z"),
+        updatedAt: new Date("2026-12-12T18:35:00.000Z"),
+        interruption: {
+          intentId: null,
+          responsibility: "user",
+          state: "waiting_for_user",
+          userAction: "reconnect",
+          canRetry: false,
+          nextRetryAt: null,
+          sourceRunIds: [sourceRunId],
+          observedRunId: sourceRunId,
+          observedRunStatus: "failed",
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in · Please run /login",
+          },
+        },
+      } as unknown as Issue;
+
+      connectionIntentsApiMocks.setupOptions.mockResolvedValue({
+        version: 1,
+        interaction: pendingAiCard,
+        requestedAgentId: pendingAiCard.payload.requestingAgentId,
+        service: {
+          service: "claude",
+          name: "Claude",
+          description: null,
+          logoUrl: null,
+          methods: [],
+          state: "needs_user_action",
+          connectionId: null,
+        },
+        existingConnections: [
+          {
+            id: connectionId,
+            applicationId: "app-claude",
+            name: "Claude Subscription",
+            status: "active",
+            enabled: true,
+          },
+        ],
+        aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+        aiConnectionRequiresAdoption: mode === "adopt" ? true : undefined,
+        aiRepair: {
+          canReconnect: true,
+          connection: {
+            id: connectionId,
+            grantId: "grant-claude",
+            provider: "anthropic",
+            method: "subscription",
+            ownership: "personal",
+            ownerUserId: issueThreadInteractionFixtureMeta.currentUserId,
+            name: "Claude Subscription",
+            isDefault: true,
+            status: "active",
+          },
+        },
+      });
+      connectionIntentsApiMocks.complete.mockResolvedValue(acceptedAiCard);
+      const adoptSpy = vi.spyOn(agentsApi, "adoptAiConnection").mockResolvedValue(acceptedAiCard);
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 60_000 }, mutations: { retry: false } },
+      });
+      let resolveRefetch!: (issue: Issue) => void;
+      const refetchIssue = vi.fn(
+        () => new Promise<Issue>((resolve) => { resolveRefetch = resolve; }),
+      );
+      queryClient.setQueryData(queryKeys.issues.detail(issueRef), blockedIssue);
+      queryClient.setQueryData(queryKeys.issues.interactions(issueRef), [pendingAiCard]);
+      queryClient.setQueryData(queryKeys.issues.liveRuns(issueRef), []);
+      queryClient.setQueryData(queryKeys.issues.activeRun(issueRef), null);
+      queryClient.setQueryData(queryKeys.issues.runs(issueRef), []);
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+      function TaskHarness() {
+        const detail = useQuery({
+          queryKey: queryKeys.issues.detail(issueRef),
+          queryFn: refetchIssue,
+        });
+        const interactions = useQuery({
+          queryKey: queryKeys.issues.interactions(issueRef),
+          queryFn: async () => queryClient.getQueryData<ConnectionIntentInteraction[]>(queryKeys.issues.interactions(issueRef)) ?? [],
+        });
+        return (
+          <div>
+            <ExecutionBlockerNotice
+              presentation={detail.data?.interruption}
+              canRetry={false}
+              onRetry={() => {}}
+            />
+            <IssueThreadInteractionCard
+              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+              interaction={interactions.data?.[0] ?? pendingAiCard}
+            />
+          </div>
+        );
+      }
+
+      try {
+        container = document.createElement("div");
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+          root?.render(
+            <QueryClientProvider client={queryClient}>
+              <TooltipProvider>
+                <ThemeProvider>
+                  <TaskHarness />
+                </ThemeProvider>
+              </TooltipProvider>
+            </QueryClientProvider>,
+          );
+        });
+
+        expect(container.textContent).toContain("Not logged in");
+
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          const openBtn = [...container!.querySelectorAll("button")].find((btn) =>
+            /Continue setup|Connect Claude|Fix connection/.test(btn.textContent ?? ""),
+          );
+          expect(openBtn).toBeTruthy();
+        });
+        const openButton = [...container.querySelectorAll("button")].find((btn) =>
+          /Continue setup|Connect Claude|Fix connection/.test(btn.textContent ?? ""),
+        )!;
+        await act(async () => { openButton.click(); });
+
+        const actionLabel = mode === "adopt" ? "Use connection and continue" : "Continue task";
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          expect([...container!.querySelectorAll("button")].some((btn) => btn.textContent === actionLabel)).toBe(true);
+        });
+        const confirmButton = [...container.querySelectorAll("button")].find((btn) => btn.textContent === actionLabel)!;
+        await act(async () => { confirmButton.click(); });
+
+        await vi.waitFor(async () => {
+          await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+          expect(container!.querySelector('[data-testid="connection-intent-terminal"]')?.textContent)
+            .toContain("Claude connected");
+        });
+
+        expect(container.textContent).not.toContain("Not logged in");
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "detail"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "interactions"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "live-runs"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "active-run"] }));
+        expect(invalidateSpy).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["issues", "runs"] }));
+        resolveRefetch({
+          ...blockedIssue,
+          status: "in_progress",
+          interruption: {
+            intentId: null,
+            responsibility: "system",
+            state: "resolved",
+            userAction: null,
+            canRetry: false,
+            nextRetryAt: null,
+            sourceRunIds: [sourceRunId],
+            observedRunId: sourceRunId,
+            observedRunStatus: "failed",
+          },
+        });
+      } finally {
+        adoptSpy.mockRestore();
+      }
+    },
+  );
 });
 
 describe("IssueThreadInteractionCard resolver audience", () => {
@@ -1623,7 +2397,7 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     expect(audience?.getAttribute("data-audience-policy")).toBe("anyone");
     expect(audience?.getAttribute("data-audience-open")).toBe("true");
     expect(audience?.textContent).toContain("Anyone");
-    expect(audience?.textContent).toContain("the board or any agent, including the one that asked");
+    expect(audience?.textContent).toContain("Any user or agent in the organization can respond");
     // An open card must never read as board-required.
     expect(audience?.textContent).not.toMatch(/only a person on the board/i);
     expect(host.querySelector('[data-testid="interaction-audience-note"]')).toBeNull();
@@ -1648,7 +2422,7 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     const audience = host.querySelector('[data-testid="interaction-audience"]');
     expect(audience?.getAttribute("data-audience-policy")).toBe("human_only");
     expect(audience?.textContent).toContain("Human only");
-    expect(audience?.textContent).toContain("Only a person on the board can respond");
+    expect(audience?.textContent).toContain("Only users in the organization can respond");
   });
 
   it("keeps addressee ownership copy on an agent-addressed card", () => {
@@ -1660,7 +2434,7 @@ describe("IssueThreadInteractionCard resolver audience", () => {
     const audience = host.querySelector('[data-testid="interaction-audience"]');
     expect(audience?.getAttribute("data-audience-open")).toBe("false");
     expect(audience?.textContent).toContain("Addressed");
-    expect(audience?.textContent).toContain("Only CodexCoder or a person on the board can respond");
+    expect(audience?.textContent).toContain("Only CodexCoder or a user in the organization can respond");
     expect(audience?.textContent).not.toContain("Anyone");
   });
 

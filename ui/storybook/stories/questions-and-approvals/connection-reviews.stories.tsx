@@ -12,7 +12,7 @@ import {
   declinedToolActionInteraction,
   expiredToolActionInteraction,
 } from "@/fixtures/issueThreadInteractionFixtures";
-import { within, userEvent } from "storybook/test";
+import { expect, within, userEvent } from "storybook/test";
 import { toolsApi } from "@/api/tools";
 import { issuesApi } from "@/api/issues";
 import { ReviewQueueCard } from "@/pages/apps/ReviewQueueCard";
@@ -63,13 +63,17 @@ type Story = StoryObj<typeof meta>;
 function TaskScreen({
   initial = [readRequest],
   fail = false,
+  forbidden = false,
   hold = false,
   concurrent = false,
+  executedSummary = "Found 10 pages, including Roadmap and Meeting notes.",
 }: {
   initial?: RequestConfirmationInteraction[];
   fail?: boolean;
+  forbidden?: boolean;
   hold?: boolean;
   concurrent?: boolean;
+  executedSummary?: string;
 }) {
   const [interactions, setInteractions] = useState(initial);
   const [errorOnce, setErrorOnce] = useState(fail);
@@ -123,6 +127,18 @@ function TaskScreen({
           rememberAction,
         ) => {
           if (hold) await new Promise(() => {});
+          if (forbidden) {
+            throw Object.assign(
+              new Error("You do not have permission to approve this destructive action"),
+              {
+                status: 403,
+                body: {
+                  error: "You do not have permission to approve this destructive action",
+                  details: { code: "formal_approval_forbidden" },
+                },
+              },
+            );
+          }
           await new Promise((resolve) => setTimeout(resolve, 700));
           if (errorOnce) {
             setErrorOnce(false);
@@ -152,8 +168,7 @@ function TaskScreen({
                   toolAction: {
                     ...result.toolAction,
                     status: "executed",
-                    resultSummary:
-                      "Found 10 pages, including Roadmap and Meeting notes.",
+                    resultSummary: executedSummary,
                   },
                 },
               }),
@@ -303,6 +318,24 @@ export const Approved: Story = {
 export const Executing: Story = {
   render: () => <TaskScreen initial={[runningToolActionInteraction]} />,
 };
+export const ApprovedWaitingForConnection: Story = {
+  parameters: { paperclip: { capabilities: ["questions-and-approvals/tool-review", "connection-setup/task-request"],
+    implementation: "production", boundary: "fixtures",
+    notes: "Saved approval awaiting app sign-in. Uses the production task thread and repair link; OAuth repair and provider execution are verified separately by the server integration fixture." } },
+  render: () => <TaskScreen initial={[{
+    ...readRequest,
+    status: "accepted",
+    payload: { ...readRequest.payload, toolAction: { ...readRequest.payload.toolAction!, expiresAt: null } },
+    result: { version: 1, outcome: "accepted", toolAction: { version: 1, status: "approved",
+      errorCode: "approved_action_connection_required", updatedAt: "2026-11-09T12:00:00Z" } },
+  }]} />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText("Your approval is saved.", { exact: false })).toBeVisible();
+    await expect(canvas.getByRole("link", { name: "Reconnect Notion" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Approve & run" })).not.toBeInTheDocument();
+  },
+};
 export const Succeeded: Story = {
   render: () => <TaskScreen initial={[executedToolActionInteraction]} />,
 };
@@ -323,6 +356,34 @@ export const ResultDetails: Story = {
 };
 export const ExecutionFailed: Story = {
   render: () => <TaskScreen initial={[failedToolActionInteraction]} />,
+};
+export const GitHubAccessNeeded: Story = {
+  render: () => <TaskScreen initial={[{
+    ...failedToolActionInteraction,
+    payload: { ...failedToolActionInteraction.payload, toolAction: {
+      ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub", toolDisplayName: "Create repository",
+      previewMarkdown: "Create a private repository for the storefront prototype.",
+      argumentsSummaryJson: '{"name":"storefront-prototype","private":true}',
+    } },
+    result: { ...failedToolActionInteraction.result!, toolAction: {
+      ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_access_denied",
+      errorMessage: "failed to create repository: POST https://api.github.com/user/repos: 403 Resource not accessible by integration []",
+    } },
+  }]} />,
+};
+export const GitHubRepoOutsideAppAccess: Story = {
+  render: () => <TaskScreen initial={[{
+    ...failedToolActionInteraction,
+    payload: { ...failedToolActionInteraction.payload, toolAction: {
+      ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub", toolDisplayName: "Create issue",
+      previewMarkdown: "Open an issue on external-org/public-repo.",
+      argumentsSummaryJson: '{"owner":"external-org","repo":"public-repo","title":"Bug report"}',
+    } },
+    result: { ...failedToolActionInteraction.result!, toolAction: {
+      ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_repo_outside_app_installations",
+      errorMessage: "failed to create issue: POST https://api.github.com/repos/external-org/public-repo/issues: 403 Resource not accessible by integration []",
+    } },
+  }]} />,
 };
 export const Declined: Story = {
   render: () => <TaskScreen initial={[declinedToolActionInteraction]} />,
@@ -423,5 +484,56 @@ function QueueScreen({ empty = false }: { empty?: boolean }) {
     </div>
   );
 }
+export const DestructiveSingleClickPending: Story = {
+  render: () => (
+    <TaskScreen
+      initial={[pendingToolActionDestructiveInteraction]}
+      executedSummary="Deleted 12 rows (Leads!A30:D41) from Q3 Growth Leads."
+    />
+  ),
+};
+
+export const DestructiveSingleClickExecuted: Story = {
+  render: () => (
+    <TaskScreen
+      initial={[
+        {
+          ...pendingToolActionDestructiveInteraction,
+          id: "interaction-tool-action-destructive-executed",
+          status: "accepted",
+          resolvedByUserId: "storybook-board",
+          resolvedAt: new Date("2026-04-20T15:02:00.000Z"),
+          result: {
+            version: 1,
+            outcome: "accepted",
+            toolAction: {
+              version: 1,
+              status: "executed",
+              resultSummary: "Deleted 12 rows (Leads!A30:D41) from Q3 Growth Leads.",
+              updatedAt: "2026-04-20T15:02:04.000Z",
+            },
+          },
+        },
+      ]}
+    />
+  ),
+};
+
+export const DestructivePermissionDenied: Story = {
+  render: () => (
+    <TaskScreen
+      initial={[pendingToolActionDestructiveInteraction]}
+      forbidden
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole("button", { name: "Approve & run" }));
+    await expect(
+      await canvas.findByText("You do not have permission to approve this destructive action.", { exact: false }),
+    ).toBeVisible();
+  },
+};
+
 export const ConnectionsQueue: Story = { render: () => <QueueScreen /> };
 export const ConnectionsEmpty: Story = { render: () => <QueueScreen empty /> };

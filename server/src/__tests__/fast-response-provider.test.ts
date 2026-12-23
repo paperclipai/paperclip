@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiConnectionMetadata } from "@paperclipai/shared";
 import {
+  FAST_RESPONSE_OPENROUTER_TRACE,
   fastResponsePrompt,
   fastResponseReceipt,
   runFastResponseProvider,
+  runTextGenerationProvider,
 } from "../services/fast-response-provider.js";
 const ack =
   "I’ll check the settings panel’s border styling and work on the fix.";
@@ -33,6 +35,7 @@ const input = (metadata: AiConnectionMetadata) => ({
   metadata,
   model: "test-model",
   credential: "fixture-key",
+  context: { agentName: "Alex", message: "Fix the border" },
   prompt: fastResponsePrompt({ agentName: "Alex", message: "Fix the border" }),
   signal: AbortSignal.timeout(3000),
 });
@@ -85,6 +88,19 @@ const connections: AiConnectionMetadata[] = [
   })),
 ];
 describe("fast response provider", () => {
+  it("sends You.com fast responses to the Inference Router with bearer authentication", async () => {
+    const request = vi.fn<typeof fetch>(async () => response(chatResponse()));
+    await runFastResponseProvider(input({
+      provider: "openai",
+      method: "api_key",
+      routing: { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] },
+    }), { fetch: request });
+    const [url, init] = request.mock.calls[0]!;
+    expect(String(url)).toBe("https://api.you.com/v1/chat/completions");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture-key");
+    expect(init?.redirect).toBe("error");
+  });
+
   it("rejects copied JSON output while retaining the provider charge", async () => {
     const body = chatResponse();
     body.choices[0].message.content = '{"message":"I’ll check the border."}';
@@ -93,6 +109,34 @@ describe("fast response provider", () => {
     });
     expect(result.errorCode).toBe("invalid_output");
     expect(result.text).toBeUndefined();
+    expect(result.receipt.costStatus).toBe("reported");
+  });
+  it.each<[string, string[] | undefined, boolean, string, boolean]>([
+    ["hi", [], false, "Hi, what can I help you with today?", true],
+    ["Hello there!", [], false, "Hey, how can I help?", true],
+    ["hey", [], false, "Hi, what would you like to work on?", true],
+    ["hello", [], false, "Hello. How may I assist you?", true],
+    ["hi", [], false, "Hello.", true],
+    ["hi", undefined, false, "Hi, how can I help?", false],
+    ["hi", undefined, false, "Hello.", true],
+    ["hello", ["work is already going on"], false, "Hi, what can I help you with today?", false],
+    ["hello", ["work is already going on"], false, "Hi, I’m here if you need anything while the work continues.", true],
+    ["hey", [], true, "Hey, how can I help?", false],
+    ["Hi, review the draft", [], false, "Hi, what can I help you with today?", false],
+    ["Hi!\nReview the draft", [], false, "Hi, what can I help you with today?", false],
+    ["hello", [], false, "Hi, can you send me the draft?", false],
+  ])("validates greeting invitations in context (%s, %j, queued: %s → %s)", async (message, recent, queued, text, accepted) => {
+    const body = chatResponse();
+    body.choices[0].message.content = text;
+    const context = { agentName: "Alex", message, recent, queued };
+    const result = await runFastResponseProvider({
+      ...input({ provider: "openrouter", method: "api_key" }),
+      context,
+      prompt: fastResponsePrompt(context),
+    }, { fetch: async () => response(body) });
+
+    if (accepted) expect(result.text).toBe(text);
+    else expect(result.errorCode).toBe("invalid_output");
     expect(result.receipt.costStatus).toBe("reported");
   });
   it("bounds unicode input and drops old context first", () => {
@@ -116,6 +160,20 @@ describe("fast response provider", () => {
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(4096);
     expect(prompt).toContain("Fix the border");
   });
+  it("retains the title and latest context needed to resolve a short follow-up", () => {
+    const prompt = fastResponsePrompt({
+      agentName: "Ponytail",
+      title: "Provide the letter A",
+      recent: ["older turn", "GIVE ME A B", "B"],
+      message: "what's that spell??",
+    });
+    const context = JSON.parse(prompt.slice(prompt.indexOf("\n\n") + 2));
+    expect(context).toMatchObject({
+      title: "Provide the letter A",
+      recent: ["GIVE ME A B", "B"],
+      message: "what's that spell??",
+    });
+  });
   it("calls OpenRouter through the SDK with latency routing and records the charge", async () => {
     const fetch = vi.fn(async () => response(chatResponse()));
     const result = await runFastResponseProvider(
@@ -131,16 +189,58 @@ describe("fast response provider", () => {
     });
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expectAttribution(url, init);
     const body = JSON.parse(String(init.body));
     expect(body).toMatchObject({
       model: "test-model",
       max_tokens: 256,
       provider: { sort: "latency" },
+      trace: FAST_RESPONSE_OPENROUTER_TRACE,
     });
     expect(body.tools).toBeUndefined();
     expect(fetch).toHaveBeenCalledTimes(1);
   });
-  it.each([
+  it("replays an alternate system prompt with the usual bounded conversation payload", async () => {
+    const system = "Start with the action.";
+    const context = { agentName: "Alex", message: "Fix the border", queued: true };
+    const fetch = vi.fn(async () => response(chatResponse()));
+    await runFastResponseProvider({
+      ...input({ provider: "openrouter", method: "api_key" }),
+      context,
+      prompt: fastResponsePrompt(context, system),
+    }, { fetch, system });
+
+    const [, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    const { messages } = JSON.parse(String(init.body));
+    expect(messages[0]).toEqual({ role: "system", content: [{ type: "text", text: system }] });
+    expect(messages[1].role).toBe("user");
+    expect(JSON.parse(messages[1].content)).toMatchObject({
+      agent: "Alex", message: "Fix the border", state: "queued",
+    });
+    expect(() => fastResponsePrompt(context, "a".repeat(4096))).toThrow(RangeError);
+  });
+  it("does not tag non-fast-response text generation callers as fast-responses", async () => {
+    const fetch = vi.fn(async () => response(chatResponse()));
+    const result = await runTextGenerationProvider(
+      {
+        metadata: { provider: "openrouter", method: "api_key" },
+        credential: "secret-key",
+        model: "test-model",
+        system: "Summarize briefly.",
+        prompt: "Summarize this responsibility.",
+        maxOutputTokens: 128,
+        signal: new AbortController().signal,
+        accept: () => true,
+      },
+      { fetch },
+    );
+    expect(result.text).toBe(ack);
+    const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expectAttribution(url, init);
+    const body = JSON.parse(String(init.body));
+    expect(body.trace).toBeUndefined();
+  });
+  it.each<[AiConnectionMetadata, string, string | null]>([
     [
       {
         provider: "openai",
@@ -171,7 +271,7 @@ describe("fast response provider", () => {
       "http://localhost:8080/v1/chat/completions",
       null,
     ],
-  ] as const)(
+  ])(
     "honors saved chat endpoint/auth %j",
     async (metadata, expectedUrl, auth) => {
       const fetch = vi.fn(async () => response(chatResponse()));
@@ -185,6 +285,7 @@ describe("fast response provider", () => {
         RequestInit,
       ];
       expect(url).toBe(expectedUrl);
+      expectAttribution(url, init);
       expect(new Headers(init.headers).get("authorization")).toBe(auth);
     },
   );
@@ -461,3 +562,12 @@ describe("fast response provider", () => {
     });
   });
 });
+
+function expectAttribution(url: string, init: RequestInit) {
+  const headers = new Headers(init.headers);
+  const expected = new URL(url).hostname === "openrouter.ai";
+  expect(headers.get("http-referer")).toBe(expected ? "https://paperclip.ing" : null);
+  expect(headers.get("x-title")).toBe(expected ? "Paperclip" : null);
+  expect(headers.get("x-openrouter-title")).toBe(expected ? "Paperclip" : null);
+  expect(headers.get("x-openrouter-categories")).toBe(expected ? "cloud-agent,programming-app" : null);
+}

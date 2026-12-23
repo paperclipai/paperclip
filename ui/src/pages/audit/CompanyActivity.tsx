@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { History } from "lucide-react";
 import { useSearchParams } from "@/lib/router";
 import { useCompany } from "../../context/CompanyContext";
@@ -7,6 +7,7 @@ import { useStreamlinedUiEnabled } from "../../hooks/useStreamlinedUiEnabled";
 import { EmptyState } from "../../components/EmptyState";
 import { AuditFeed, type AuditFeedMode } from "./AuditFeed";
 import { AuditHub } from "./AuditHub";
+import { auditScopeFromSearchParams } from "./audit-navigation";
 
 /**
  * Canonical `/:company/activity` entrypoint for the Audit hub. It retains the
@@ -19,6 +20,12 @@ export function CompanyActivity() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [searchParams, setSearchParams] = useSearchParams();
+  const searchKey = searchParams.toString();
+  const scope = useMemo(() => auditScopeFromSearchParams(new URLSearchParams(searchKey)), [searchKey]);
+  const lockedEntity = useMemo(
+    () => (scope.entityType && scope.entityId ? { type: scope.entityType, id: scope.entityId } : undefined),
+    [scope.entityId, scope.entityType],
+  );
   const mode: AuditFeedMode = searchParams.get("mode") === "agents" ? "agents" : "all";
   const actionParam = searchParams.get("action");
   const actionDomain = [
@@ -64,6 +71,26 @@ export function CompanyActivity() {
     [setSearchParams],
   );
 
+  const handleEntityTypeChange = useCallback((next: string) => {
+    setSearchParams((current) => {
+      const params = new URLSearchParams(current);
+      if (next === "__all") params.delete("entityType");
+      else params.set("entityType", next);
+      params.delete("entityId");
+      return params;
+    }, { replace: true });
+  }, [setSearchParams]);
+
+  const handleClearFilters = useCallback(() => {
+    setSearchParams((current) => {
+      const params = new URLSearchParams(current);
+      params.delete("action");
+      params.delete("entityType");
+      params.delete("entityId");
+      return params;
+    }, { replace: true });
+  }, [setSearchParams]);
+
   if (streamlinedUiEnabled) return <AuditHub section="activity" />;
 
   if (!selectedCompanyId) {
@@ -77,6 +104,10 @@ export function CompanyActivity() {
       onModeChange={handleModeChange}
       actionDomain={actionDomain}
       onActionDomainChange={handleActionDomainChange}
+      entityType={scope.entityType ?? "__all"}
+      onEntityTypeChange={handleEntityTypeChange}
+      onClearFilters={handleClearFilters}
+      lockedEntity={lockedEntity}
     />
   );
 }

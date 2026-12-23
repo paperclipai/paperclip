@@ -1,4 +1,4 @@
-import { slackThreadChannelId } from "../slack/messages.js";
+import { slackThreadChannelId, slackThreadRootMessageId } from "../slack/messages.js";
 
 import type { EndpointRow } from "../runtime-types.js";
 
@@ -30,8 +30,9 @@ type ChatSurfaceKind = "direct_message" | "linear_group" | "native_thread";
 function providerResourceType(
   provider: ChatProvider,
   surfaceKind: ChatSurfaceKind,
+  isDirectMessage: boolean,
 ): string {
-  if (surfaceKind === "direct_message") return "direct_message";
+  if (isDirectMessage) return "direct_message";
   if (provider === "github") return "repository";
   if (provider === "imessage-photon") return "group_chat";
   if (provider === "discord") return "channel";
@@ -116,6 +117,7 @@ function chatSurfaceKind(
   provider: ChatProvider,
   thread: Thread,
 ): ChatSurfaceKind {
+  if (provider === "slack" && slackThreadRootMessageId(thread.id)) return "native_thread";
   if (thread.isDM) return "direct_message";
   if (provider === "imessage-photon") return "linear_group";
   if (provider === "telegram") {
@@ -152,10 +154,23 @@ function nonDirectDestinationAllowed(
   return resource.enabled;
 }
 
-function linearControlCommand(text: string): "new" | "close" | "status" | null {
-  const match = /^\/(new|close|status)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
+function isIgnorableAuthor(author: {
+  isMe?: boolean;
+  isBot?: boolean | "unknown";
+  isSystem?: boolean;
+}): boolean {
   return (
-    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | undefined) ??
+    Boolean(author.isMe) ||
+    author.isBot === true ||
+    author.isBot === "unknown" ||
+    Boolean(author.isSystem)
+  );
+}
+
+function linearControlCommand(text: string): "new" | "close" | "status" | "stop" | null {
+  const match = /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
+  return (
+    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | "stop" | undefined) ??
     null
   );
 }
@@ -176,5 +191,5 @@ function actionThreadMatchesConversation(
   );
 }
 
-export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, linearControlCommand, actionThreadMatchesConversation };
+export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation };
 export type { ChatSurfaceKind };

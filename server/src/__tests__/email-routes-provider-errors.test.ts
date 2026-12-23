@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import type { Db } from "@paperclipai/db";
+import { agents, type Db } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
 import { forbidden } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -19,14 +19,20 @@ const setupInput = {
   idempotencyKey: "33333333-3333-4333-8333-333333333333",
 };
 
-function app(setup: () => Promise<unknown>) {
+function app(setup: () => Promise<unknown>, actor: Express.Request["actor"] = { type: "board", source: "local_implicit", userId: "board" }) {
   const instance = express();
   instance.use(express.json());
   instance.use((req, _res, next) => {
-    req.actor = { type: "board", source: "local_implicit", userId: "board" };
+    req.actor = actor;
     next();
   });
-  instance.use("/api", emailRoutes({} as Db, { setup, inspect: setup } as unknown as EmailChannelService));
+  // This unit suite exercises provider error translation. The shared guard
+  // also resolves the setup's target agent before calling the stubbed service.
+  const db = { select: () => ({ from: (table: unknown) => {
+    expect(table).toBe(agents);
+    return { where: async () => [{ id: agentId, companyId }] };
+  } }) } as unknown as Db;
+  instance.use("/api", emailRoutes(db, { setup, inspect: setup } as unknown as EmailChannelService));
   instance.use(errorHandler);
   return instance;
 }
@@ -109,5 +115,28 @@ describe("AgentMail provider errors at the HTTP boundary", () => {
       .post(setupPath).send(setupInput).expect(403);
     expect(response.body.error).toBe("Missing permission: tools:manage_connections");
     expect(response.body.details).toBeUndefined();
+  });
+});
+
+describe("AgentMail keys and support sessions", () => {
+  const owner = { type: "board", source: "cloud_tenant", userId: "owner", companyIds: [companyId],
+    memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: true } as Express.Request["actor"];
+  const paths: Array<[string, object]> = [
+    [setupPath, setupInput],
+    [`/api/companies/${companyId}/email/connections`, { apiKey: "private-api-key", grantKind: "organization", allAgents: true, agentIds: [], idempotencyKey: setupInput.idempotencyKey }],
+  ];
+
+  it.each(paths)("refuses a support session at %s before anything else runs", async (path, body) => {
+    const service = vi.fn(async () => ({}));
+    const response = await request(app(service, { ...owner, supportSession: true })).post(path).send(body).expect(403);
+    expect(response.body.details?.code ?? response.body.code).toBe("support_session_credentials_restricted");
+    expect(service).not.toHaveBeenCalled();
+  });
+
+  it("still lets an owner connect an inbox", async () => {
+    const service = vi.fn(async () => ({ id: "inbox" }));
+    const response = await request(app(service, owner)).post(setupPath).send(setupInput);
+    expect(response.status).toBeLessThan(300);
+    expect(service).toHaveBeenCalledOnce();
   });
 });

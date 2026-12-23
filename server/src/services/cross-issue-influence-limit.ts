@@ -1,9 +1,11 @@
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, is } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns } from "@paperclipai/db";
 import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { retryDeadlockVictim } from "./transient-lock-contention.js";
 
 export const CROSS_ISSUE_INFLUENCE_LIMIT = 20;
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
@@ -31,6 +33,11 @@ export function crossIssueInfluenceRunContextError() {
   // Copy comes from the shared issue-write denial contract (the open cross-task write design (failure UX))
   // so the agent reading this 403 is told the fix, not just the refusal.
   const { body } = issueWriteDenialResponse("cross_issue_influence_run_context_required");
+  return forbidden(body.error, body.details);
+}
+
+function issueWriteRunContextUnavailableError() {
+  const { body } = issueWriteDenialResponse("issue_write_run_context_unavailable");
   return forbidden(body.error, body.details);
 }
 
@@ -84,7 +91,7 @@ export async function observeCrossIssueInfluence(
   // database can turn an untrusted identifier into a PostgreSQL cast error.
   if (!isUuidLike(input.runId)) throw crossIssueInfluenceRunContextError();
 
-  return db.transaction(async (tx) => {
+  const observe = () => db.transaction(async (tx) => {
     const run = await tx
       .select({
         id: heartbeatRuns.id,
@@ -106,14 +113,19 @@ export async function observeCrossIssueInfluence(
       run.companyId !== input.companyId ||
       run.agentId !== input.agentId
     ) {
-      throw crossIssueInfluenceRunContextError();
+      throw issueWriteRunContextUnavailableError();
     }
 
+    // An unscoped run (timer heartbeat with no checked-out issue) has no source
+    // issue, so every issue write it makes is cross-issue by definition and
+    // spends the cap. The locked run row above is the attribution anchor;
+    // rejecting these writes as run-less left live heartbeat runs unable to
+    // comment or update any task at all.
     const sourceIssueId = readRunSourceIssueId(run.contextSnapshot);
-    if (!sourceIssueId) throw crossIssueInfluenceRunContextError();
     if (
-      sourceIssueId === input.targetIssueId ||
-      (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase())
+      sourceIssueId !== null &&
+      (sourceIssueId === input.targetIssueId ||
+        (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase()))
     ) {
       return null;
     }
@@ -176,6 +188,8 @@ export async function observeCrossIssueInfluence(
 
     return decision;
   });
+  if (is(db, PgTransaction)) return observe();
+  return retryDeadlockVictim(observe);
 }
 
 export function crossIssueInfluenceLimitError(

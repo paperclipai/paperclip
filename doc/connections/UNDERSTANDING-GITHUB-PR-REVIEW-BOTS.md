@@ -255,16 +255,35 @@ discussion, it uses `comment`. For a review, `submit_review` publishes the
 assessment summary and updates the check. It should not add another comment
 just to announce that the review is complete.
 
-Paperclip posts one “Working on this…” comment when it accepts a request. The
-agent can periodically edit that comment with `update_comment` as it makes
-progress. Its final `comment` or review summary replaces the same comment;
-inline-only reviews close it with a link to the finding. Coalesced requests have
-their existing working comments updated to point to the response. New requests
-no longer create eyes reactions.
+Paperclip keeps one main comment per bot per PR, posted only once results (or
+a terminal status notice) are ready rather than creating a placeholder
+“Working on this…” or “Review queued…” comment up front. Automatic PR reviews
+show live progress on the GitHub check run (`in_progress` as soon as the review
+is admitted, using either **Paperclip Review** or the bot’s configured check
+name), while comment `@mentions` are acknowledged immediately with an `eyes`
+reaction that is cleared when the bot replies. Pushes and repeat requests reuse
+the main PR comment. The agent can optionally post or edit progress with
+`update_comment` during longer work, and its final `comment` or review summary
+replaces that comment; inline-only reviews close any existing progress comment
+with a link to the finding. Coalesced PR requests share the main comment; issue
+and inline threads keep per-request responses.
+
+When a finding is eligible for an inline comment but its line and side are
+outside the available GitHub diff, Paperclip includes it in the review summary
+if summary publication is enabled. The inline comment toggle and minimum
+severity also apply to this fallback. A retry can omit fallback findings when
+the policy tightens. It only includes findings that were eligible at submission.
+Findings with valid locations still appear inline. For inline-only reviews,
+the reviewer must correct invalid locations for findings eligible for publication
+before submitting.
 
 The runner's final text stays inside the Paperclip task. If a run ends without
 a tool reply, Paperclip updates the working comment with a safe notice and a
 link to the task. A real question can link to its answer form in Paperclip.
+Maintenance clears stale working states after recovery stops, and requests saved
+while the task is blocked show a paused notice. A leading mention addressed to
+another recipient, such as `@greptile review`, does not wake this bot unless the
+message also explicitly mentions it.
 A confirmed reply suppresses fallback notices. Pending or uncertain tool
 delivery prevents a duplicate reply while its receipt is resolved. A check
 alone does not count as a conversation reply.

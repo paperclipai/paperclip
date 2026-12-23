@@ -1,5 +1,8 @@
+import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
+import type { ToolApprovalClaim } from "./tool-approval-execution.js";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -10,18 +13,18 @@ import {
   routines,
   toolAccessAuditEvents,
   toolActionRequests,
-  toolApplications,
   toolCatalogEntries,
-  toolConnections,
   toolCallEvents,
   toolInvocations,
   toolMcpGateways,
+  toolMcpGatewayTokens,
   toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
   toolProfiles,
   toolRateLimitCounters,
 } from "@paperclipai/db";
+import { policyGovernsAgent } from "@paperclipai/shared";
 import type {
   ToolAccessDecision,
   ToolAccessDecisionInput,
@@ -45,11 +48,38 @@ import { toolPolicyConditionsSchema } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
 import {
   effectiveToolProfileBindings,
+  isConnectionAccessProfile,
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
+import { canonicalToolArguments, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
+import {
+  compilePolicySelector,
+  indexPoliciesBySelector,
+  listValues,
+  type CompiledPolicySelector,
+  type PolicySelectorIndex,
+} from "./tool-access/policy-selector-index.js";
+import {
+  readConnectionAccessBoundaries,
+  type ConnectionAccessBoundary,
+} from "./tool-access/connection-access-boundary.js";
+import {
+  ensureToolAccessReadCacheHooks,
+  readCachedToolApplicationById,
+  readCachedToolApplicationsByIds,
+  readCachedToolConnectionPoliciesByIds,
+  readCachedToolConnectionPolicyById,
+  readCachedToolProfileEntriesByProfileIds,
+} from "./tool-access-read-cache.js";
 
-type ToolAccessContext = {
+class RejectedInvocationAdmission extends Error {
+  constructor(readonly decision: ToolAccessDecision) {
+    super(decision.explanation);
+  }
+}
+
+export type ToolAccessContext = {
   companyId: string;
   actorType: "agent" | "user" | "system" | "plugin";
   actorId: string;
@@ -66,6 +96,8 @@ type ToolAccessContext = {
   catalogVersionHash: string | null;
   catalogSchemaHash: string | null;
   providerType: string | null;
+  connectionTransport: string | null;
+  agentAccessConfigured: boolean;
   applicationKey: string | null;
   upstreamToolName: string | null;
   toolName: string;
@@ -114,6 +146,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
+function hasOwnKeys(value: Record<string, unknown>): boolean {
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) return true;
+  }
+  return false;
+}
+
 function nonBlankString(value: string | null | undefined): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
@@ -141,24 +180,310 @@ export function runContextSnapshotString(key: "issueId" | "projectId" | "routine
  */
 export type ToolAccessDecisionCache = Map<string, Promise<unknown>>;
 
+const PROFILE_FLAG_INCLUDE = 1;
+const PROFILE_FLAG_EXCLUDE = 2;
+const PROFILE_FLAG_OTHER = 4;
+
+type CompiledProfileEntryIndex = {
+  uncondApplicationId: Map<string | null, number> | null;
+  uncondConnectionId: Map<string | null, number> | null;
+  uncondCatalogEntryId: Map<string | null, number> | null;
+  uncondToolName: Map<string | null, number> | null;
+  uncondRiskLevel: Map<string | null, number> | null;
+  condApplicationId: Map<string | null, Array<{ effect: string; conditions: ToolPolicyConditions }>> | null;
+  condConnectionId: Map<string | null, Array<{ effect: string; conditions: ToolPolicyConditions }>> | null;
+  condCatalogEntryId: Map<string | null, Array<{ effect: string; conditions: ToolPolicyConditions }>> | null;
+  condToolName: Map<string | null, Array<{ effect: string; conditions: ToolPolicyConditions }>> | null;
+  condRiskLevel: Map<string | null, Array<{ effect: string; conditions: ToolPolicyConditions }>> | null;
+  hasConditions: boolean;
+};
+
+type EffectiveProfileState = {
+  profiles: Array<typeof toolProfiles.$inferSelect>;
+  effectiveProfileIds: string[];
+  entries: Array<typeof toolProfileEntries.$inferSelect>;
+  entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>;
+  entryConnectionIds: ReadonlySet<string>;
+  hasConnectionAccessProfile: boolean;
+  hasTimeWindowConditions: boolean;
+};
+
+type DecisionCacheState = {
+  resolved: Map<string, unknown>;
+  effectiveProfilesResolved: Map<string, EffectiveProfileState>;
+  effectiveProfilesPending: Map<string, Promise<EffectiveProfileState>>;
+  lastCompanyId: string | null;
+  lastActiveCatalogTools: Map<string, {
+    id: string;
+    companyId: string;
+    connectionId: string | null;
+    applicationId: string | null;
+    riskLevel: ToolRiskLevel | null;
+    toolName: string | null;
+    status: string;
+    versionHash: string | null;
+    schemaHash: string | null;
+  }> | undefined;
+  lastEnabledPolicies: PolicySelectorIndex<EnabledToolPolicy> | undefined;
+  lastAgentCompanyId: string | null;
+  lastAgentLookupId: string | null;
+  lastAgentRows: Array<{ id: string }> | undefined;
+  lastRunId: string | null;
+  lastRunRows: Array<{
+    companyId: string;
+    agentId: string;
+    issueId: string | null;
+    projectId: string | null;
+    routineId: string | null;
+  }> | undefined;
+  lastIssueId: string | null;
+  lastIssueRows: Array<{ companyId: string; projectId: string | null }> | undefined;
+  lastProjectId: string | null;
+  lastProjectRows: Array<{ companyId: string }> | undefined;
+  lastRoutineId: string | null;
+  lastRoutineRows: Array<{ companyId: string }> | undefined;
+  lastConnectionId: string | null;
+  lastConnectionRows: Array<{
+    companyId: string;
+    applicationId: string | null;
+    enabled: boolean;
+    status: string;
+    transport: string;
+    agentAccessConfigured: boolean;
+  }> | undefined;
+  lastApplicationId: string | null;
+  lastApplicationRows: Array<{
+    companyId: string;
+    applicationKey: string | null;
+    status: string;
+    type: string;
+  }> | undefined;
+  lastBoundaryCompanyId: string | null;
+  lastBoundaryAgentId: string | null;
+  lastBoundaryConnectionId: string | null;
+  lastBoundaryValue: ConnectionAccessBoundary | null | undefined;
+  lastEffCompanyId: string | null;
+  lastEffAgentId: string | null;
+  lastEffProjectId: string | null;
+  lastEffRoutineId: string | null;
+  lastEffIssueId: string | null;
+  lastEffGatewayId: string | null;
+  lastEffConnectionId: string | null;
+  lastEffState: EffectiveProfileState | undefined;
+  lastGrantCompanyId: string | null;
+  lastGrantPrincipalType: string | null;
+  lastGrantPrincipalId: string | null;
+  lastGrantRows: Array<typeof principalPermissionGrants.$inferSelect> | undefined;
+};
+
+const decisionCacheStates = new WeakMap<ToolAccessDecisionCache, DecisionCacheState>();
+
+function resetDecisionCacheState(state: DecisionCacheState): void {
+  state.resolved.clear();
+  state.effectiveProfilesResolved.clear();
+  state.effectiveProfilesPending.clear();
+  state.lastCompanyId = null;
+  state.lastActiveCatalogTools = undefined;
+  state.lastEnabledPolicies = undefined;
+  state.lastAgentCompanyId = null;
+  state.lastAgentLookupId = null;
+  state.lastAgentRows = undefined;
+  state.lastRunId = null;
+  state.lastRunRows = undefined;
+  state.lastIssueId = null;
+  state.lastIssueRows = undefined;
+  state.lastProjectId = null;
+  state.lastProjectRows = undefined;
+  state.lastRoutineId = null;
+  state.lastRoutineRows = undefined;
+  state.lastConnectionId = null;
+  state.lastConnectionRows = undefined;
+  state.lastApplicationId = null;
+  state.lastApplicationRows = undefined;
+  state.lastBoundaryCompanyId = null;
+  state.lastBoundaryAgentId = null;
+  state.lastBoundaryConnectionId = null;
+  state.lastBoundaryValue = undefined;
+  state.lastEffCompanyId = null;
+  state.lastEffAgentId = null;
+  state.lastEffProjectId = null;
+  state.lastEffRoutineId = null;
+  state.lastEffIssueId = null;
+  state.lastEffGatewayId = null;
+  state.lastEffConnectionId = null;
+  state.lastEffState = undefined;
+  state.lastGrantCompanyId = null;
+  state.lastGrantPrincipalType = null;
+  state.lastGrantPrincipalId = null;
+  state.lastGrantRows = undefined;
+}
+
+function getDecisionCacheState(cache: ToolAccessDecisionCache | undefined): DecisionCacheState | undefined {
+  if (!cache) return undefined;
+  let state = decisionCacheStates.get(cache);
+  if (!state) {
+    state = {
+      resolved: new Map(),
+      effectiveProfilesResolved: new Map(),
+      effectiveProfilesPending: new Map(),
+      lastCompanyId: null,
+      lastActiveCatalogTools: undefined,
+      lastEnabledPolicies: undefined,
+      lastAgentCompanyId: null,
+      lastAgentLookupId: null,
+      lastAgentRows: undefined,
+      lastRunId: null,
+      lastRunRows: undefined,
+      lastIssueId: null,
+      lastIssueRows: undefined,
+      lastProjectId: null,
+      lastProjectRows: undefined,
+      lastRoutineId: null,
+      lastRoutineRows: undefined,
+      lastConnectionId: null,
+      lastConnectionRows: undefined,
+      lastApplicationId: null,
+      lastApplicationRows: undefined,
+      lastBoundaryCompanyId: null,
+      lastBoundaryAgentId: null,
+      lastBoundaryConnectionId: null,
+      lastBoundaryValue: undefined,
+      lastEffCompanyId: null,
+      lastEffAgentId: null,
+      lastEffProjectId: null,
+      lastEffRoutineId: null,
+      lastEffIssueId: null,
+      lastEffGatewayId: null,
+      lastEffConnectionId: null,
+      lastEffState: undefined,
+      lastGrantCompanyId: null,
+      lastGrantPrincipalType: null,
+      lastGrantPrincipalId: null,
+      lastGrantRows: undefined,
+    };
+    decisionCacheStates.set(cache, state);
+  } else if (cache.size === 0 && (state.resolved.size > 0 || state.effectiveProfilesResolved.size > 0)) {
+    resetDecisionCacheState(state);
+  }
+  return state;
+}
+
 export function createToolAccessDecisionCache(): ToolAccessDecisionCache {
   return new Map();
 }
 
+/**
+ * Seeds a listing's decision cache with context rows the caller already read
+ * and verified in the same operation, so the listing does not read them
+ * again. Each row must be exactly what the corresponding context read returns
+ * for that id; an existing entry is never replaced.
+ */
+export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows: {
+  agent?: { companyId: string; agentId: string };
+  run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
+  issue?: { id: string; companyId: string; projectId: string | null };
+  project?: { id: string; companyId: string };
+  connections?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationId: string | null;
+    enabled: boolean;
+    status: string;
+    transport: string;
+    agentAccessConfigured: boolean;
+  }>;
+  applications?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationKey: string | null;
+    status: string;
+    type: string;
+  }>;
+  catalogEntries?: {
+    companyId: string;
+    entries: ReadonlyArray<{
+      id: string;
+      companyId: string;
+      connectionId: string | null;
+      applicationId: string | null;
+      riskLevel: ToolRiskLevel | null;
+      toolName: string | null;
+      status: string;
+      versionHash: string | null;
+      schemaHash: string | null;
+    }>;
+  };
+}) {
+  const cacheState = getDecisionCacheState(cache);
+  const seed = (key: string, value: unknown) => {
+    if (!cache.has(key)) {
+      cache.set(key, Promise.resolve(value));
+      cacheState?.resolved.set(key, value);
+    }
+  };
+  if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId }]);
+  if (rows.run) {
+    const { id, ...run } = rows.run;
+    seed(`run:${id}`, [run]);
+  }
+  if (rows.issue) seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
+  if (rows.project) seed(`project:${rows.project.id}`, [{ companyId: rows.project.companyId }]);
+  if (rows.connections) {
+    for (const connection of rows.connections) {
+      seed(`connection:${connection.id}`, [{
+        companyId: connection.companyId,
+        applicationId: connection.applicationId,
+        enabled: connection.enabled,
+        status: connection.status,
+        transport: connection.transport,
+        agentAccessConfigured: connection.agentAccessConfigured,
+      }]);
+    }
+  }
+  if (rows.applications) {
+    for (const application of rows.applications) {
+      seed(`application:${application.id}`, [{
+        companyId: application.companyId,
+        applicationKey: application.applicationKey,
+        status: application.status,
+        type: application.type,
+      }]);
+    }
+  }
+  if (rows.catalogEntries) {
+    const byId = new Map<string, (typeof rows.catalogEntries.entries)[number]>();
+    for (const entry of rows.catalogEntries.entries) {
+      byId.set(entry.id, entry);
+    }
+    seed(`active-catalog-tools:${rows.catalogEntries.companyId}`, byId);
+  }
+}
+
 function cachedRead<T>(
   cache: ToolAccessDecisionCache | undefined,
+  state: DecisionCacheState | undefined,
   key: string,
   read: () => Promise<T>,
 ): Promise<T> {
   if (!cache) return read();
   const cached = cache.get(key);
   if (cached) return cached as Promise<T>;
-  const pending = read();
+  const pending = read().then(
+    (value) => {
+      if (state && cache.get(key) === pending) {
+        state.resolved.set(key, value);
+      }
+      return value;
+    },
+    (error) => {
+      if (cache.get(key) === pending) {
+        cache.delete(key);
+        state?.resolved.delete(key);
+      }
+      throw error;
+    },
+  );
   cache.set(key, pending);
-  // Do not keep a failed read, so a later call in the batch tries again.
-  pending.catch(() => {
-    if (cache.get(key) === pending) cache.delete(key);
-  });
   return pending;
 }
 
@@ -185,6 +510,13 @@ function stableStringify(value: unknown): string {
 
 function sha256(value: unknown): string {
   return createHash("sha256").update(stableStringify(value)).digest("hex");
+}
+
+const EMPTY_OBJECT_SHA256 = sha256({});
+
+type ConsumedRateAdmission = { policyId: string; versionHash: string; bucketKey?: string };
+function ratePolicyVersionHash(policy: typeof toolPolicies.$inferSelect): string {
+  return sha256({ ...policy, createdAt: policy.createdAt.toISOString(), updatedAt: policy.updatedAt.toISOString() });
 }
 
 function isoDateOrNull(value: unknown): string | null {
@@ -287,8 +619,15 @@ function trustRuleIsActive(policy: typeof toolPolicies.$inferSelect, now = new D
   return true;
 }
 
-function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string): string {
-  return `side_effect:${sha256({
+function invocationOpener(row: { actorType: string; actorId: string | null; policyExplanation: Record<string, unknown> | null }) {
+  const recorded = row.policyExplanation?.sessionOpenedByUserId;
+  if (typeof recorded === "string" && recorded) return recorded;
+  return row.actorType === "user" && row.actorId ? row.actorId : null;
+}
+
+function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, version: 1 | 2 = 2): string {
+  return `side_effect:${version === 2 ? "v2:" : ""}${sha256({
+    ...(version === 2 ? { actorType: ctx.actorType, actorId: ctx.actorId, agentId: ctx.agentId } : {}),
     companyId: ctx.companyId,
     runId: ctx.heartbeatRunId,
     issueId: ctx.issueId,
@@ -307,7 +646,21 @@ function auditOutcome(accessDecision: ToolAccessDecision): "pending" | "success"
   return "denied";
 }
 
-function summarizeAndRedact(value: unknown): RedactionResult {
+function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): RedactionResult {
+  if (value === undefined || value === null || (isRecord(value) && !hasOwnKeys(value))) {
+    return {
+      summary: {
+        summary: "{}",
+        sizeBytes: 2,
+        sha256: EMPTY_OBJECT_SHA256,
+        redactedFields: [],
+      },
+      redactionPlan: {
+        redactedFieldCount: 0,
+        redactedFields: [],
+      },
+    };
+  }
   const redactedFields: string[] = [];
   const visit = (current: unknown, path: string): unknown => {
     if (typeof current === "string") {
@@ -322,7 +675,7 @@ function summarizeAndRedact(value: unknown): RedactionResult {
     const out: Record<string, unknown> = {};
     for (const [key, nested] of Object.entries(current)) {
       const nestedPath = path ? `${path}.${key}` : key;
-      if (SENSITIVE_KEY_RE.test(key)) {
+      if (SENSITIVE_KEY_RE.test(normalizeSensitiveKeys ? key.replace(/([a-z0-9])([A-Z])/g, "$1_$2") : key)) {
         redactedFields.push(nestedPath);
         out[key] = "[REDACTED]";
       } else {
@@ -347,6 +700,21 @@ function summarizeAndRedact(value: unknown): RedactionResult {
   };
 }
 
+function completeLegacyArguments(invocation: typeof toolInvocations.$inferSelect): { arguments: unknown } | null {
+  const summary = invocation.argumentsSummary;
+  if (!summary || summary.redactedFields?.length) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(summary.summary); } catch { return null; }
+  // Historical previews did not record array truncation separately. At the
+  // preview cap, even valid JSON cannot prove that no entries were omitted.
+  const mayBeTruncated = (value: unknown): boolean => typeof value === "string"
+    ? value.includes("...[truncated]")
+    : Array.isArray(value) ? value.length >= 50 || value.some(mayBeTruncated)
+      : isRecord(value) && Object.values(value).some(mayBeTruncated);
+  return !mayBeTruncated(parsed) && sha256(parsed) === invocation.argumentsHash
+    ? { arguments: parsed } : null;
+}
+
 function decision(
   kind: ToolPolicyDecision,
   reasonCode: ToolAccessReasonCode,
@@ -366,12 +734,6 @@ function decision(
   };
 }
 
-function listValues(value: unknown): string[] {
-  if (typeof value === "string" && value.trim()) return [value.trim()];
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-}
-
 function asToolRiskLevel(value: unknown): ToolRiskLevel | null {
   if (
     value === "low"
@@ -387,7 +749,7 @@ function asToolRiskLevel(value: unknown): ToolRiskLevel | null {
   return null;
 }
 
-function selectorMatches(selector: ToolAccessSelector | Record<string, unknown> | null | undefined, ctx: ToolAccessContext): boolean {
+export function selectorMatches(selector: ToolAccessSelector | Record<string, unknown> | null | undefined, ctx: ToolAccessContext): boolean {
   if (!selector || Object.keys(selector).length === 0) return true;
   const s = selector as Record<string, unknown>;
   // Tool/action names are exact selectors. Glob-looking values are treated as literal names.
@@ -474,7 +836,7 @@ function timeWindowMatches(condition: Record<string, unknown>, now: Date): boole
   return true;
 }
 
-function policyConditions(policy: typeof toolPolicies.$inferSelect): ToolPolicyConditions | null {
+export function policyConditions(policy: typeof toolPolicies.$inferSelect): ToolPolicyConditions | null {
   return isRecord(policy.conditions) && Object.keys(policy.conditions).length > 0
     ? policy.conditions as ToolPolicyConditions
     : null;
@@ -484,7 +846,7 @@ function conditionGroupFail(group: string, reason: string): PolicyConditionEvalu
   return { matched: false, matchedGroups: [], failedGroup: group, reason };
 }
 
-function evaluatePolicyConditions(
+export function evaluatePolicyConditions(
   conditions: ToolPolicyConditions | null | undefined,
   ctx: ToolAccessContext,
   now = new Date(),
@@ -590,15 +952,428 @@ function evaluatePolicyConditions(
   return { matched: true, matchedGroups };
 }
 
-function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx: ToolAccessContext): boolean {
-  const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
-  if (!evaluatePolicyConditions(conditions, ctx).matched) return false;
-  if (entry.selectorType === "application") return entry.applicationId === ctx.applicationId;
-  if (entry.selectorType === "connection") return entry.connectionId === ctx.connectionId;
-  if (entry.selectorType === "catalog_entry") return entry.catalogEntryId === ctx.catalogEntryId;
-  if (entry.selectorType === "tool_name") return entry.toolName === ctx.toolName;
-  if (entry.selectorType === "risk_level") return entry.riskLevel === ctx.riskLevel;
+type EnabledToolPolicy = {
+  policy: typeof toolPolicies.$inferSelect;
+  selector: CompiledPolicySelector;
+  conditions: ToolPolicyConditions | null;
+  conditionsCheck?: ReturnType<typeof toolPolicyConditionsSchema.safeParse>;
+};
+
+/**
+ * Compiles a company's enabled policies, already in priority and createdAt
+ * order, once per decision batch: selectors are parsed once and policies are
+ * indexed so that each decision checks only the policies that can match it.
+ */
+export function indexEnabledToolPolicies(
+  policies: ReadonlyArray<typeof toolPolicies.$inferSelect>,
+): PolicySelectorIndex<EnabledToolPolicy> {
+  return indexPoliciesBySelector(
+    policies.map((policy) => ({ policy, selector: compilePolicySelector(policy.selectors), conditions: policyConditions(policy) })),
+    (entry) => entry.selector,
+  );
+}
+
+export type EnabledToolPolicyMatch =
+  | { unsupportedConditions: { policy: typeof toolPolicies.$inferSelect; issues: Array<{ path: string; message: string }> } }
+  | { matching: Array<{ policy: typeof toolPolicies.$inferSelect; conditionEvaluation: PolicyConditionEvaluation }> };
+
+/**
+ * The enabled policies that apply to one call, in evaluation order. The first
+ * selected policy with conditions the runtime cannot evaluate wins over every
+ * match, so the caller denies the call.
+ */
+export function matchEnabledToolPolicies(
+  index: PolicySelectorIndex<EnabledToolPolicy>,
+  ctx: ToolAccessContext,
+): EnabledToolPolicyMatch {
+  const selected = index.candidates(ctx).filter((entry) => entry.selector.matches(ctx));
+  for (const entry of selected) {
+    if (!entry.conditions) continue;
+    entry.conditionsCheck ??= toolPolicyConditionsSchema.safeParse(entry.conditions);
+    if (!entry.conditionsCheck.success) {
+      return {
+        unsupportedConditions: {
+          policy: entry.policy,
+          issues: entry.conditionsCheck.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })),
+        },
+      };
+    }
+  }
+  const matching = [];
+  for (const { policy, conditions } of selected) {
+    const conditionEvaluation = evaluatePolicyConditions(conditions, ctx);
+    if (conditionEvaluation.matched) matching.push({ policy, conditionEvaluation });
+  }
+  return { matching };
+}
+
+const EMPTY_PROFILE_ENTRIES_BY_PROFILE: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> = new Map();
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const COMPILED_PROFILE_ENTRY_THRESHOLD = 3;
+const compiledProfileEntryIndices = new WeakMap<
+  ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>,
+  Map<string, CompiledProfileEntryIndex | null>
+>();
+
+function entryHasTimeWindowCondition(entry: typeof toolProfileEntries.$inferSelect): boolean {
+  return isRecord(entry.conditions) && Boolean(entry.conditions.timeWindow);
+}
+
+function createEmptyCompiledProfileEntryIndex(): CompiledProfileEntryIndex {
+  return {
+    uncondApplicationId: null,
+    uncondConnectionId: null,
+    uncondCatalogEntryId: null,
+    uncondToolName: null,
+    uncondRiskLevel: null,
+    condApplicationId: null,
+    condConnectionId: null,
+    condCatalogEntryId: null,
+    condToolName: null,
+    condRiskLevel: null,
+    hasConditions: false,
+  };
+}
+
+const EMPTY_COMPILED_PROFILE_ENTRY_INDEX = createEmptyCompiledProfileEntryIndex();
+
+function addEntryToCompiledIndex(
+  index: CompiledProfileEntryIndex,
+  entry: typeof toolProfileEntries.$inferSelect,
+): void {
+  const conditions = isRecord(entry.conditions) && hasOwnKeys(entry.conditions)
+    ? entry.conditions as ToolPolicyConditions
+    : null;
+
+  if (!conditions) {
+    const flag = entry.effect === "exclude"
+      ? PROFILE_FLAG_EXCLUDE
+      : entry.effect === "include"
+      ? PROFILE_FLAG_INCLUDE
+      : PROFILE_FLAG_OTHER;
+    let map: Map<string | null, number>;
+    let key: string | null;
+    if (entry.selectorType === "catalog_entry") {
+      map = index.uncondCatalogEntryId ?? (index.uncondCatalogEntryId = new Map());
+      key = entry.catalogEntryId;
+    } else if (entry.selectorType === "tool_name") {
+      map = index.uncondToolName ?? (index.uncondToolName = new Map());
+      key = entry.toolName;
+    } else if (entry.selectorType === "connection") {
+      map = index.uncondConnectionId ?? (index.uncondConnectionId = new Map());
+      key = entry.connectionId;
+    } else if (entry.selectorType === "application") {
+      map = index.uncondApplicationId ?? (index.uncondApplicationId = new Map());
+      key = entry.applicationId;
+    } else if (entry.selectorType === "risk_level") {
+      map = index.uncondRiskLevel ?? (index.uncondRiskLevel = new Map());
+      key = entry.riskLevel;
+    } else {
+      return;
+    }
+    const prev = map.get(key);
+    map.set(key, prev === undefined ? flag : prev | flag);
+    return;
+  }
+
+  let map: Map<string | null, Array<{ effect: string; conditions: ToolPolicyConditions }>>;
+  let key: string | null;
+  if (entry.selectorType === "catalog_entry") {
+    map = index.condCatalogEntryId ?? (index.condCatalogEntryId = new Map());
+    key = entry.catalogEntryId;
+  } else if (entry.selectorType === "tool_name") {
+    map = index.condToolName ?? (index.condToolName = new Map());
+    key = entry.toolName;
+  } else if (entry.selectorType === "connection") {
+    map = index.condConnectionId ?? (index.condConnectionId = new Map());
+    key = entry.connectionId;
+  } else if (entry.selectorType === "application") {
+    map = index.condApplicationId ?? (index.condApplicationId = new Map());
+    key = entry.applicationId;
+  } else if (entry.selectorType === "risk_level") {
+    map = index.condRiskLevel ?? (index.condRiskLevel = new Map());
+    key = entry.riskLevel;
+  } else {
+    return;
+  }
+  index.hasConditions = true;
+  const list = map.get(key);
+  const item = { effect: entry.effect, conditions };
+  if (list) {
+    list.push(item);
+  } else {
+    map.set(key, [item]);
+  }
+}
+
+function evalConditionalListForPermit(
+  list: ReadonlyArray<{ effect: string; conditions: ToolPolicyConditions }> | undefined,
+  ctx: ToolAccessContext,
+  included: boolean,
+): number {
+  if (!list) return included ? 1 : 0;
+  let inc = included;
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i]!;
+    if (item.effect === "exclude") {
+      if (evaluatePolicyConditions(item.conditions, ctx).matched) return -1;
+    } else if (item.effect === "include" && !inc) {
+      if (evaluatePolicyConditions(item.conditions, ctx).matched) inc = true;
+    }
+  }
+  return inc ? 1 : 0;
+}
+
+function evalConditionalListAnyMatch(
+  list: ReadonlyArray<{ effect: string; conditions: ToolPolicyConditions }> | undefined,
+  ctx: ToolAccessContext,
+): boolean {
+  if (!list) return false;
+  for (let i = 0; i < list.length; i += 1) {
+    if (evaluatePolicyConditions(list[i]!.conditions, ctx).matched) return true;
+  }
   return false;
+}
+
+function compiledIndexPermitsTool(
+  defaultActionAllow: boolean,
+  index: CompiledProfileEntryIndex,
+  ctx: ToolAccessContext,
+): boolean {
+  let included = defaultActionAllow;
+
+  if (index.uncondCatalogEntryId !== null) {
+    const flags = index.uncondCatalogEntryId.get(ctx.catalogEntryId);
+    if (flags !== undefined) {
+      if ((flags & PROFILE_FLAG_EXCLUDE) !== 0) return false;
+      if ((flags & PROFILE_FLAG_INCLUDE) !== 0) included = true;
+    }
+  }
+  if (index.uncondToolName !== null) {
+    const flags = index.uncondToolName.get(ctx.toolName);
+    if (flags !== undefined) {
+      if ((flags & PROFILE_FLAG_EXCLUDE) !== 0) return false;
+      if ((flags & PROFILE_FLAG_INCLUDE) !== 0) included = true;
+    }
+  }
+  if (index.uncondConnectionId !== null) {
+    const flags = index.uncondConnectionId.get(ctx.connectionId);
+    if (flags !== undefined) {
+      if ((flags & PROFILE_FLAG_EXCLUDE) !== 0) return false;
+      if ((flags & PROFILE_FLAG_INCLUDE) !== 0) included = true;
+    }
+  }
+  if (index.uncondApplicationId !== null) {
+    const flags = index.uncondApplicationId.get(ctx.applicationId);
+    if (flags !== undefined) {
+      if ((flags & PROFILE_FLAG_EXCLUDE) !== 0) return false;
+      if ((flags & PROFILE_FLAG_INCLUDE) !== 0) included = true;
+    }
+  }
+  if (index.uncondRiskLevel !== null) {
+    const flags = index.uncondRiskLevel.get(ctx.riskLevel);
+    if (flags !== undefined) {
+      if ((flags & PROFILE_FLAG_EXCLUDE) !== 0) return false;
+      if ((flags & PROFILE_FLAG_INCLUDE) !== 0) included = true;
+    }
+  }
+
+  if (index.hasConditions) {
+    if (index.condCatalogEntryId !== null) {
+      const r = evalConditionalListForPermit(index.condCatalogEntryId.get(ctx.catalogEntryId), ctx, included);
+      if (r < 0) return false;
+      included = r === 1;
+    }
+    if (index.condToolName !== null) {
+      const r = evalConditionalListForPermit(index.condToolName.get(ctx.toolName), ctx, included);
+      if (r < 0) return false;
+      included = r === 1;
+    }
+    if (index.condConnectionId !== null) {
+      const r = evalConditionalListForPermit(index.condConnectionId.get(ctx.connectionId), ctx, included);
+      if (r < 0) return false;
+      included = r === 1;
+    }
+    if (index.condApplicationId !== null) {
+      const r = evalConditionalListForPermit(index.condApplicationId.get(ctx.applicationId), ctx, included);
+      if (r < 0) return false;
+      included = r === 1;
+    }
+    if (index.condRiskLevel !== null) {
+      const r = evalConditionalListForPermit(index.condRiskLevel.get(ctx.riskLevel), ctx, included);
+      if (r < 0) return false;
+      included = r === 1;
+    }
+  }
+
+  return included;
+}
+
+function compiledIndexHasMatchingEntry(
+  index: CompiledProfileEntryIndex,
+  ctx: ToolAccessContext,
+): boolean {
+  if (index.uncondCatalogEntryId !== null && index.uncondCatalogEntryId.has(ctx.catalogEntryId)) return true;
+  if (index.uncondToolName !== null && index.uncondToolName.has(ctx.toolName)) return true;
+  if (index.uncondConnectionId !== null && index.uncondConnectionId.has(ctx.connectionId)) return true;
+  if (index.uncondApplicationId !== null && index.uncondApplicationId.has(ctx.applicationId)) return true;
+  if (index.uncondRiskLevel !== null && index.uncondRiskLevel.has(ctx.riskLevel)) return true;
+  if (index.hasConditions) {
+    if (index.condCatalogEntryId !== null && evalConditionalListAnyMatch(index.condCatalogEntryId.get(ctx.catalogEntryId), ctx)) return true;
+    if (index.condToolName !== null && evalConditionalListAnyMatch(index.condToolName.get(ctx.toolName), ctx)) return true;
+    if (index.condConnectionId !== null && evalConditionalListAnyMatch(index.condConnectionId.get(ctx.connectionId), ctx)) return true;
+    if (index.condApplicationId !== null && evalConditionalListAnyMatch(index.condApplicationId.get(ctx.applicationId), ctx)) return true;
+    if (index.condRiskLevel !== null && evalConditionalListAnyMatch(index.condRiskLevel.get(ctx.riskLevel), ctx)) return true;
+  }
+  return false;
+}
+
+function getOrCompileProfileEntryIndex(
+  compiledByProfile: Map<string, CompiledProfileEntryIndex | null>,
+  profileId: string,
+  entries: ReadonlyArray<typeof toolProfileEntries.$inferSelect> | undefined,
+): CompiledProfileEntryIndex | null {
+  const existing = compiledByProfile.get(profileId);
+  if (existing !== undefined) return existing;
+  if (!entries || entries.length < COMPILED_PROFILE_ENTRY_THRESHOLD) {
+    compiledByProfile.set(profileId, null);
+    return null;
+  }
+  const compiled = createEmptyCompiledProfileEntryIndex();
+  for (let i = 0; i < entries.length; i += 1) {
+    addEntryToCompiledIndex(compiled, entries[i]!);
+  }
+  compiledByProfile.set(profileId, compiled);
+  return compiled;
+}
+
+function anyProfileEntriesMatch(
+  profiles: ReadonlyArray<typeof toolProfiles.$inferSelect>,
+  entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>,
+  ctx: ToolAccessContext,
+): boolean {
+  if (entriesByProfile.size === 0) return false;
+  const compiledByProfile = compiledProfileEntryIndices.get(entriesByProfile);
+  if (compiledByProfile) {
+    for (let i = 0; i < profiles.length; i += 1) {
+      const profileId = profiles[i]!.id;
+      const list = entriesByProfile.get(profileId);
+      if (!list || list.length === 0) continue;
+      const compiled = getOrCompileProfileEntryIndex(compiledByProfile, profileId, list);
+      if (compiled) {
+        if (compiledIndexHasMatchingEntry(compiled, ctx)) return true;
+      } else {
+        for (let j = 0; j < list.length; j += 1) {
+          if (profileEntryMatches(list[j]!, ctx)) return true;
+        }
+      }
+    }
+    return false;
+  }
+  for (let i = 0; i < profiles.length; i += 1) {
+    const list = entriesByProfile.get(profiles[i]!.id);
+    if (!list) continue;
+    for (let j = 0; j < list.length; j += 1) {
+      if (profileEntryMatches(list[j]!, ctx)) return true;
+    }
+  }
+  return false;
+}
+
+export function indexProfileEntriesByProfile(
+  entries: ReadonlyArray<typeof toolProfileEntries.$inferSelect>,
+): ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> {
+  if (entries.length === 0) return EMPTY_PROFILE_ENTRIES_BY_PROFILE;
+  const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    const list = entriesByProfile.get(entry.profileId);
+    if (list) {
+      list.push(entry);
+    } else {
+      entriesByProfile.set(entry.profileId, [entry]);
+    }
+  }
+  compiledProfileEntryIndices.set(entriesByProfile, new Map());
+  return entriesByProfile;
+}
+
+function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx: ToolAccessContext): boolean {
+  const selected = entry.selectorType === "application" ? entry.applicationId === ctx.applicationId
+    : entry.selectorType === "connection" ? entry.connectionId === ctx.connectionId
+    : entry.selectorType === "catalog_entry" ? entry.catalogEntryId === ctx.catalogEntryId
+    : entry.selectorType === "tool_name" ? entry.toolName === ctx.toolName
+    : entry.selectorType === "risk_level" ? entry.riskLevel === ctx.riskLevel : false;
+  if (!selected) return false;
+  const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
+  if (!conditions) return true;
+  return evaluatePolicyConditions(conditions, ctx).matched;
+}
+
+export function profilePermitsTool(
+  profile: typeof toolProfiles.$inferSelect,
+  entries: ReadonlyArray<typeof toolProfileEntries.$inferSelect> | undefined,
+  ctx: ToolAccessContext,
+): boolean {
+  let included = profile.defaultAction === "allow";
+  if (entries) {
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      if (!profileEntryMatches(entry, ctx)) continue;
+      if (entry.effect === "exclude") return false;
+      if (entry.effect === "include") included = true;
+    }
+  }
+  return included;
+}
+
+export function selectPermittingProfiles(
+  profiles: ReadonlyArray<typeof toolProfiles.$inferSelect>,
+  entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>,
+  ctx: ToolAccessContext,
+): Array<typeof toolProfiles.$inferSelect> {
+  const permitting: Array<typeof toolProfiles.$inferSelect> = [];
+  if (entriesByProfile.size === 0) {
+    for (let index = 0; index < profiles.length; index += 1) {
+      const profile = profiles[index]!;
+      if (profile.defaultAction === "allow") permitting.push(profile);
+    }
+    return permitting;
+  }
+  const compiledByProfile = compiledProfileEntryIndices.get(entriesByProfile);
+  if (compiledByProfile) {
+    for (let index = 0; index < profiles.length; index += 1) {
+      const profile = profiles[index]!;
+      let compiled = compiledByProfile.get(profile.id);
+      if (compiled === undefined) {
+        const entries = entriesByProfile.get(profile.id);
+        if (!entries || entries.length === 0) {
+          compiledByProfile.set(profile.id, EMPTY_COMPILED_PROFILE_ENTRY_INDEX);
+          if (profile.defaultAction === "allow") permitting.push(profile);
+          continue;
+        }
+        compiled = getOrCompileProfileEntryIndex(compiledByProfile, profile.id, entries);
+      }
+      if (compiled === EMPTY_COMPILED_PROFILE_ENTRY_INDEX) {
+        if (profile.defaultAction === "allow") permitting.push(profile);
+        continue;
+      }
+      const permitted = compiled
+        ? compiledIndexPermitsTool(profile.defaultAction === "allow", compiled, ctx)
+        : profilePermitsTool(profile, entriesByProfile.get(profile.id), ctx);
+      if (permitted) {
+        permitting.push(profile);
+      }
+    }
+    return permitting;
+  }
+  for (let index = 0; index < profiles.length; index += 1) {
+    const profile = profiles[index]!;
+    if (profilePermitsTool(profile, entriesByProfile.get(profile.id), ctx)) {
+      permitting.push(profile);
+    }
+  }
+  return permitting;
 }
 
 function targetMatches(binding: typeof toolProfileBindings.$inferSelect, ctx: ToolAccessContext): boolean {
@@ -692,7 +1467,7 @@ function assertSupportedGenericPolicyShape(
   }
 }
 
-async function getGenericPolicyRow(db: Db, companyId: string, policyId: string) {
+async function getGenericPolicyRow(db: Pick<Db, "select">, companyId: string, policyId: string) {
   const [policy] = await db
     .select()
     .from(toolPolicies)
@@ -728,6 +1503,23 @@ function rateBucket(rule: ToolRateLimitRule, ctx: ToolAccessContext): string {
   }).join("|");
 }
 
+// Grant scope keys that name which tools the grant covers: an action, a
+// connection or an application. Context keys such as agentId or projectId only
+// narrow when the grant applies, so a grant with only those still covers every
+// tool and does not count as a choice about one connection's actions.
+const TOOL_GRANT_TARGET_SCOPE_KEYS = new Set([
+  "allow",
+  "toolName", "toolNames",
+  "catalogEntryId", "catalogEntryIds",
+  "connectionId", "connectionIds",
+  "applicationId", "applicationIds",
+  "applicationKey", "applicationKeys",
+]);
+
+function isToolTargetedGrant(scope: unknown) {
+  return isRecord(scope) && Object.keys(scope).some((key) => TOOL_GRANT_TARGET_SCOPE_KEYS.has(key));
+}
+
 function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessContext) {
   if (scope === null || scope === undefined) return true;
   if (!isRecord(scope)) return false;
@@ -760,7 +1552,48 @@ function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessC
   return selectorMatches(selectors, ctx);
 }
 
-export function toolAccessPolicyService(db: Db) {
+export { policyGovernsAgent };
+
+/**
+ * Filters a company's ordered visible policy list to enabled policies governing
+ * `agentId`, preserving each policy's 1-based company-wide priority `order`.
+ */
+export function filterPoliciesForAgent<
+  T extends {
+    enabled: boolean;
+    selectors?: Record<string, unknown> | null;
+    conditions?: Record<string, unknown> | null;
+  },
+>(policies: T[], agentId: string): Array<T & { order: number }> {
+  const result: Array<T & { order: number }> = [];
+  for (let index = 0; index < policies.length; index += 1) {
+    const policy = policies[index]!;
+    if (policy.enabled && policyGovernsAgent(policy, agentId)) {
+      result.push({ ...policy, order: index + 1 });
+    }
+  }
+  return result;
+}
+
+/**
+ * The context an uncached decision loaded for one input. Pass it to
+ * `recordInvocation` or `writeAudit` for the same input object so they record
+ * the context the decision was made on instead of reading it again. A handle
+ * for any other input object is ignored.
+ */
+export type DecidedToolAccessContext = {
+  readonly input: ToolAccessDecisionInput;
+  /** @internal */
+  readonly loaded: unknown;
+};
+
+export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
+  ensureToolAccessReadCacheHooks(db);
+  async function decidedOrLoadedContext(input: ToolAccessDecisionInput, decided?: DecidedToolAccessContext) {
+    if (decided?.input === input) return decided.loaded as Awaited<ReturnType<typeof loadContext>>;
+    return loadContext(input);
+  }
+
   async function listPolicies(companyId: string) {
     return db
       .select()
@@ -769,21 +1602,23 @@ export function toolAccessPolicyService(db: Db) {
       .orderBy(asc(toolPolicies.priority), desc(toolPolicies.updatedAt));
   }
 
-  async function reorderPolicies(companyId: string, body: ReorderToolPolicies) {
+  async function reorderPolicies(companyId: string, body: ReorderToolPolicies, managementContext?: ConnectionManagementContext) {
     const uniquePolicyIds = [...new Set(body.policyIds)];
     if (uniquePolicyIds.length !== body.policyIds.length) {
       throw badRequest("policyIds must not contain duplicates");
     }
 
+    await managementContext?.reauthorize();
     return db.transaction(async (tx) => {
       const rows = await tx
-        .update(toolPolicies)
-        .set({ updatedAt: sql`${toolPolicies.updatedAt}` })
+        .select()
+        .from(toolPolicies)
         .where(and(
           eq(toolPolicies.companyId, companyId),
           ne(toolPolicies.policyType, "trust_rule"),
         ))
-        .returning();
+        .orderBy(toolPolicies.id)
+        .for("no key update");
       const byId = new Map(rows.map((row) => [row.id, row]));
       const missingIds = uniquePolicyIds.filter((id) => !byId.has(id));
       if (missingIds.length > 0) {
@@ -797,12 +1632,11 @@ export function toolAccessPolicyService(db: Db) {
       }
 
       const now = new Date();
-      for (const [index, policyId] of uniquePolicyIds.entries()) {
-        await tx
-          .update(toolPolicies)
-          .set({ priority: (index + 1) * 100, updatedAt: now })
-          .where(eq(toolPolicies.id, policyId));
-      }
+      await tx.execute(sql`UPDATE tool_policies
+        SET priority = (requested.ordinality * 100)::integer, updated_at = ${now.toISOString()}
+        FROM jsonb_array_elements_text(${JSON.stringify(uniquePolicyIds)}::jsonb)
+          WITH ORDINALITY AS requested(id, ordinality)
+        WHERE tool_policies.company_id = ${companyId} AND tool_policies.id = requested.id::uuid`);
       return tx
         .select()
         .from(toolPolicies)
@@ -816,6 +1650,7 @@ export function toolAccessPolicyService(db: Db) {
     policyId: string;
     body: DuplicateToolPolicy;
     actor?: { agentId?: string | null; userId?: string | null };
+    managementContext?: ConnectionManagementContext;
   }) {
     const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
     assertSupportedGenericPolicyShape(existing.policyType, existing.conditions ?? null, existing.config ?? null);
@@ -831,6 +1666,7 @@ export function toolAccessPolicyService(db: Db) {
       while (names.has(`${baseName} ${suffix}`)) suffix += 1;
       name = `${baseName} ${suffix}`;
     }
+    await input.managementContext?.reauthorize();
     const now = new Date();
     const [policy] = await db
       .insert(toolPolicies)
@@ -857,8 +1693,10 @@ export function toolAccessPolicyService(db: Db) {
     companyId: string,
     body: CreateToolPolicy,
     actor?: { agentId?: string | null; userId?: string | null },
+    managementContext?: ConnectionManagementContext,
   ) {
     assertSupportedGenericPolicyShape(body.policyType, body.conditions ?? null, body.config ?? null);
+    await managementContext?.reauthorize();
     const now = new Date();
     const [policy] = await db
       .insert(toolPolicies)
@@ -885,12 +1723,14 @@ export function toolAccessPolicyService(db: Db) {
     companyId: string;
     policyId: string;
     body: UpdateToolPolicy;
+    managementContext?: ConnectionManagementContext;
   }) {
     const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
     const nextPolicyType = input.body.policyType ?? existing.policyType;
     const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
     const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
     assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
+    await input.managementContext?.reauthorize();
     const now = new Date();
     const [policy] = await db
       .update(toolPolicies)
@@ -910,8 +1750,9 @@ export function toolAccessPolicyService(db: Db) {
     return policy;
   }
 
-  async function deletePolicy(input: { companyId: string; policyId: string }) {
+  async function deletePolicy(input: { companyId: string; policyId: string; managementContext?: ConnectionManagementContext }) {
     const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
+    await input.managementContext?.reauthorize();
     const [deleted] = await db
       .delete(toolPolicies)
       .where(eq(toolPolicies.id, existing.id))
@@ -919,35 +1760,58 @@ export function toolAccessPolicyService(db: Db) {
     return deleted;
   }
 
-  async function loadCatalogEntry(companyId: string, catalogEntryId: string, cache?: ToolAccessDecisionCache) {
+  async function loadCatalogEntry(
+    companyId: string,
+    catalogEntryId: string,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ) {
     const readEntry = async () => {
       const [entry] = await db.select(catalogEntryContextColumns).from(toolCatalogEntries).where(eq(toolCatalogEntries.id, catalogEntryId));
       return entry && entry.companyId === companyId ? entry : null;
     };
-    // Only a canonical id can use the in-memory lookup. Any other spelling
-    // takes the direct query, so a cached and an uncached decision agree.
     if (!cache || !CANONICAL_UUID_RE.test(catalogEntryId)) return readEntry();
-    // A listing decides the active catalog tools of the company, so a batch
-    // reads those entries once and looks each one up in memory. Any other
-    // entry takes the direct query.
-    const entriesById = await cachedRead(cache, `active-catalog-tools:${companyId}`, async () => {
-      const entries = await db
-        .select(catalogEntryContextColumns)
-        .from(toolCatalogEntries)
-        .where(and(
-          eq(toolCatalogEntries.companyId, companyId),
-          eq(toolCatalogEntries.entryKind, "tool"),
-          eq(toolCatalogEntries.status, "active"),
-          isNull(toolCatalogEntries.quarantinedAt),
-        ));
-      return new Map(entries.map((entry) => [entry.id, entry]));
-    });
+    const activeToolsKey = `active-catalog-tools:${companyId}`;
+    const cachedEntries = cacheState?.resolved.get(activeToolsKey) as Map<string, {
+      id: string;
+      companyId: string;
+      connectionId: string | null;
+      applicationId: string | null;
+      riskLevel: ToolRiskLevel | null;
+      toolName: string | null;
+      status: string;
+      versionHash: string | null;
+      schemaHash: string | null;
+    }> | undefined;
+    const entriesById = cachedEntries !== undefined
+      ? cachedEntries
+      : await cachedRead(cache, cacheState, activeToolsKey, async () => {
+          const entries = await db
+            .select(catalogEntryContextColumns)
+            .from(toolCatalogEntries)
+            .where(and(
+              eq(toolCatalogEntries.companyId, companyId),
+              eq(toolCatalogEntries.entryKind, "tool"),
+              eq(toolCatalogEntries.status, "active"),
+              isNull(toolCatalogEntries.quarantinedAt),
+            ));
+          const map = new Map<string, (typeof entries)[number]>();
+          for (let i = 0; i < entries.length; i += 1) {
+            const item = entries[i]!;
+            map.set(item.id, item);
+          }
+          return map;
+        });
     const entry = entriesById.get(catalogEntryId);
     if (!entry) return readEntry();
     return entry.companyId === companyId ? entry : null;
   }
 
-  async function loadContext(input: ToolAccessDecisionInput, cache?: ToolAccessDecisionCache): Promise<
+  async function loadContext(
+    input: ToolAccessDecisionInput,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<
     | { ok: true; ctx: ToolAccessContext; redaction: RedactionResult }
     | { ok: false; decision: ToolAccessDecision; redaction: RedactionResult }
   > {
@@ -961,31 +1825,70 @@ export function toolAccessPolicyService(db: Db) {
 
     if (input.actor.actorType === "agent") {
       const lookupAgentId = agentId ?? "";
-      const [agent] = await cachedRead(cache, `agent:${input.companyId}:${lookupAgentId}`, async () =>
-        db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, lookupAgentId), eq(agents.companyId, input.companyId))));
+      let agentRows: Array<{ id: string }>;
+      if (cacheState && cacheState.lastAgentCompanyId === input.companyId && cacheState.lastAgentLookupId === lookupAgentId && cacheState.lastAgentRows !== undefined) {
+        agentRows = cacheState.lastAgentRows;
+      } else {
+        const agentKey = `agent:${input.companyId}:${lookupAgentId}`;
+        const cachedAgent = cacheState?.resolved.get(agentKey) as Array<{ id: string }> | undefined;
+        agentRows = cachedAgent !== undefined
+          ? cachedAgent
+          : await cachedRead(cache, cacheState, agentKey, async () =>
+              db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, lookupAgentId), eq(agents.companyId, input.companyId))));
+        if (cacheState) {
+          cacheState.lastAgentCompanyId = input.companyId;
+          cacheState.lastAgentLookupId = lookupAgentId;
+          cacheState.lastAgentRows = agentRows;
+        }
+      }
+      const [agent] = agentRows;
       if (!agent) {
         return { ok: false, redaction, decision: decision("deny", "deny_missing_agent", "Authenticated agent was not found in the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       agentId = agent.id;
     }
 
+    const originatingAgentId = input.runContext?.originatingAgentId;
+    if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
+      return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
+    }
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
-      const [run] = await cachedRead(cache, `run:${runId}`, async () =>
-        db
-          .select({
-            companyId: heartbeatRuns.companyId,
-            agentId: heartbeatRuns.agentId,
-            issueId: runContextSnapshotString("issueId"),
-            projectId: runContextSnapshotString("projectId"),
-            routineId: runContextSnapshotString("routineId"),
-          })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, runId)));
-      if (!run || run.companyId !== input.companyId || (input.actor.actorType === "agent" && run.agentId !== agentId)) {
+      let runRows: Array<{
+        companyId: string;
+        agentId: string;
+        issueId: string | null;
+        projectId: string | null;
+        routineId: string | null;
+      }>;
+      if (cacheState && cacheState.lastRunId === runId && cacheState.lastRunRows !== undefined) {
+        runRows = cacheState.lastRunRows;
+      } else {
+        const runKey = `run:${runId}`;
+        const cachedRun = cacheState?.resolved.get(runKey) as typeof runRows | undefined;
+        runRows = cachedRun !== undefined
+          ? cachedRun
+          : await cachedRead(cache, cacheState, runKey, async () =>
+              db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  issueId: boundRunIssueIdSql(),
+                  projectId: runContextSnapshotString("projectId"),
+                  routineId: runContextSnapshotString("routineId"),
+                })
+                .from(heartbeatRuns)
+                .where(eq(heartbeatRuns.id, runId)));
+        if (cacheState) {
+          cacheState.lastRunId = runId;
+          cacheState.lastRunRows = runRows;
+        }
+      }
+      const [run] = runRows;
+      if (!run || run.companyId !== input.companyId || (input.actor.actorType === "agent" && run.agentId !== (originatingAgentId ?? agentId))) {
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
-      agentId = run.agentId;
+      agentId = originatingAgentId ? agentId : run.agentId;
       const runIssueId = nonBlankString(run.issueId);
       const runProjectId = nonBlankString(run.projectId);
       const runRoutineId = nonBlankString(run.routineId);
@@ -1001,8 +1904,22 @@ export function toolAccessPolicyService(db: Db) {
 
     if (issueId) {
       const contextIssueId = issueId;
-      const [issue] = await cachedRead(cache, `issue:${contextIssueId}`, async () =>
-        db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, contextIssueId)));
+      let issueRows: Array<{ companyId: string; projectId: string | null }>;
+      if (cacheState && cacheState.lastIssueId === contextIssueId && cacheState.lastIssueRows !== undefined) {
+        issueRows = cacheState.lastIssueRows;
+      } else {
+        const issueKey = `issue:${contextIssueId}`;
+        const cachedIssue = cacheState?.resolved.get(issueKey) as typeof issueRows | undefined;
+        issueRows = cachedIssue !== undefined
+          ? cachedIssue
+          : await cachedRead(cache, cacheState, issueKey, async () =>
+              db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, contextIssueId)));
+        if (cacheState) {
+          cacheState.lastIssueId = contextIssueId;
+          cacheState.lastIssueRows = issueRows;
+        }
+      }
+      const [issue] = issueRows;
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
@@ -1013,16 +1930,44 @@ export function toolAccessPolicyService(db: Db) {
     }
     if (projectId) {
       const contextProjectId = projectId;
-      const [project] = await cachedRead(cache, `project:${contextProjectId}`, async () =>
-        db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, contextProjectId)));
+      let projectRows: Array<{ companyId: string }>;
+      if (cacheState && cacheState.lastProjectId === contextProjectId && cacheState.lastProjectRows !== undefined) {
+        projectRows = cacheState.lastProjectRows;
+      } else {
+        const projectKey = `project:${contextProjectId}`;
+        const cachedProject = cacheState?.resolved.get(projectKey) as typeof projectRows | undefined;
+        projectRows = cachedProject !== undefined
+          ? cachedProject
+          : await cachedRead(cache, cacheState, projectKey, async () =>
+              db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, contextProjectId)));
+        if (cacheState) {
+          cacheState.lastProjectId = contextProjectId;
+          cacheState.lastProjectRows = projectRows;
+        }
+      }
+      const [project] = projectRows;
       if (!project || project.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Project context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
     }
     if (routineId) {
       const contextRoutineId = routineId;
-      const [routine] = await cachedRead(cache, `routine:${contextRoutineId}`, async () =>
-        db.select({ companyId: routines.companyId }).from(routines).where(eq(routines.id, contextRoutineId)));
+      let routineRows: Array<{ companyId: string }>;
+      if (cacheState && cacheState.lastRoutineId === contextRoutineId && cacheState.lastRoutineRows !== undefined) {
+        routineRows = cacheState.lastRoutineRows;
+      } else {
+        const routineKey = `routine:${contextRoutineId}`;
+        const cachedRoutine = cacheState?.resolved.get(routineKey) as typeof routineRows | undefined;
+        routineRows = cachedRoutine !== undefined
+          ? cachedRoutine
+          : await cachedRead(cache, cacheState, routineKey, async () =>
+              db.select({ companyId: routines.companyId }).from(routines).where(eq(routines.id, contextRoutineId)));
+        if (cacheState) {
+          cacheState.lastRoutineId = contextRoutineId;
+          cacheState.lastRoutineRows = routineRows;
+        }
+      }
+      const [routine] = routineRows;
       if (!routine || routine.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Routine context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
@@ -1039,10 +1984,43 @@ export function toolAccessPolicyService(db: Db) {
     let upstreamToolName = typeof input.request.upstreamToolName === "string" ? input.request.upstreamToolName : null;
     let riskLevel = asToolRiskLevel(input.request.riskLevel);
     let connectionTransport: string | null = null;
+    let agentAccessConfigured = false;
     let applicationType: string | null = null;
 
     if (catalogEntryId) {
-      const entry = await loadCatalogEntry(input.companyId, catalogEntryId, cache);
+      let entry: {
+        id: string;
+        companyId: string;
+        connectionId: string | null;
+        applicationId: string | null;
+        riskLevel: ToolRiskLevel | null;
+        toolName: string | null;
+        status: string;
+        versionHash: string | null;
+        schemaHash: string | null;
+      } | null | undefined;
+      if (cacheState && CANONICAL_UUID_RE.test(catalogEntryId)) {
+        let cachedEntries = cacheState.lastCompanyId === input.companyId ? cacheState.lastActiveCatalogTools : undefined;
+        if (cachedEntries === undefined) {
+          cachedEntries = cacheState.resolved.get(`active-catalog-tools:${input.companyId}`) as typeof cachedEntries;
+          if (cachedEntries !== undefined) {
+            if (cacheState.lastCompanyId !== input.companyId) {
+              cacheState.lastCompanyId = input.companyId;
+              cacheState.lastEnabledPolicies = undefined;
+            }
+            cacheState.lastActiveCatalogTools = cachedEntries;
+          }
+        }
+        if (cachedEntries !== undefined) {
+          const hit = cachedEntries.get(catalogEntryId);
+          if (hit) {
+            entry = hit.companyId === input.companyId ? hit : null;
+          }
+        }
+      }
+      if (entry === undefined) {
+        entry = await loadCatalogEntry(input.companyId, catalogEntryId, cache, cacheState);
+      }
       if (!entry) {
         return { ok: false, redaction, decision: decision("deny", "deny_missing_tool", "Requested tool is not in the company catalog.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
@@ -1055,11 +2033,25 @@ export function toolAccessPolicyService(db: Db) {
       catalogSchemaHash = entry.schemaHash;
     } else if (connectionId) {
       const entryConnectionId = connectionId;
-      const [entry] = await cachedRead(cache, `catalog-entry-name:${input.companyId}:${entryConnectionId}:${input.request.toolName}`, async () =>
-        db
-          .select(catalogEntryContextColumns)
-          .from(toolCatalogEntries)
-          .where(and(eq(toolCatalogEntries.companyId, input.companyId), eq(toolCatalogEntries.connectionId, entryConnectionId), eq(toolCatalogEntries.name, input.request.toolName))));
+      const entryNameKey = `catalog-entry-name:${input.companyId}:${entryConnectionId}:${input.request.toolName}`;
+      const cachedEntryName = cacheState?.resolved.get(entryNameKey) as Array<{
+        id: string;
+        companyId: string;
+        connectionId: string | null;
+        applicationId: string | null;
+        riskLevel: ToolRiskLevel | null;
+        toolName: string | null;
+        status: string;
+        versionHash: string | null;
+        schemaHash: string | null;
+      }> | undefined;
+      const [entry] = cachedEntryName !== undefined
+        ? cachedEntryName
+        : await cachedRead(cache, cacheState, entryNameKey, async () =>
+            db
+              .select(catalogEntryContextColumns)
+              .from(toolCatalogEntries)
+              .where(and(eq(toolCatalogEntries.companyId, input.companyId), eq(toolCatalogEntries.connectionId, entryConnectionId), eq(toolCatalogEntries.name, input.request.toolName))));
       if (entry) {
         catalogEntryId = entry.id;
         applicationId = entry.applicationId ?? applicationId;
@@ -1073,17 +2065,40 @@ export function toolAccessPolicyService(db: Db) {
 
     if (connectionId) {
       const contextConnectionId = connectionId;
-      const [connection] = await cachedRead(cache, `connection:${contextConnectionId}`, async () =>
-        db
-          .select({
-            companyId: toolConnections.companyId,
-            applicationId: toolConnections.applicationId,
-            enabled: toolConnections.enabled,
-            status: toolConnections.status,
-            transport: toolConnections.transport,
-          })
-          .from(toolConnections)
-          .where(eq(toolConnections.id, contextConnectionId)));
+      let connectionRows: Array<{
+        companyId: string;
+        applicationId: string | null;
+        enabled: boolean;
+        status: string;
+        transport: string;
+        agentAccessConfigured: boolean;
+      }>;
+      if (cacheState && cacheState.lastConnectionId === contextConnectionId && cacheState.lastConnectionRows !== undefined) {
+        connectionRows = cacheState.lastConnectionRows;
+      } else {
+        const connectionKey = `connection:${contextConnectionId}`;
+        const cachedConnection = cacheState?.resolved.get(connectionKey) as typeof connectionRows | undefined;
+        connectionRows = cachedConnection !== undefined
+          ? cachedConnection
+          : await cachedRead(cache, cacheState, connectionKey, async () => {
+              const row = await readCachedToolConnectionPolicyById(db, contextConnectionId);
+              return row
+                ? [{
+                    companyId: row.companyId,
+                    applicationId: row.applicationId,
+                    enabled: row.enabled,
+                    status: row.status,
+                    transport: row.transport,
+                    agentAccessConfigured: row.agentAccessConfigured,
+                  }]
+                : [];
+            });
+        if (cacheState) {
+          cacheState.lastConnectionId = contextConnectionId;
+          cacheState.lastConnectionRows = connectionRows;
+        }
+      }
+      const [connection] = connectionRows;
       if (!connection || connection.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Connection is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
@@ -1092,19 +2107,40 @@ export function toolAccessPolicyService(db: Db) {
       }
       applicationId = connection.applicationId;
       connectionTransport = connection.transport;
+      agentAccessConfigured = Boolean(connection.agentAccessConfigured);
     }
     if (applicationId) {
       const contextApplicationId = applicationId;
-      const [application] = await cachedRead(cache, `application:${contextApplicationId}`, async () =>
-        db
-          .select({
-            companyId: toolApplications.companyId,
-            applicationKey: toolApplications.applicationKey,
-            status: toolApplications.status,
-            type: toolApplications.type,
-          })
-          .from(toolApplications)
-          .where(eq(toolApplications.id, contextApplicationId)));
+      let applicationRows: Array<{
+        companyId: string;
+        applicationKey: string | null;
+        status: string;
+        type: string;
+      }>;
+      if (cacheState && cacheState.lastApplicationId === contextApplicationId && cacheState.lastApplicationRows !== undefined) {
+        applicationRows = cacheState.lastApplicationRows;
+      } else {
+        const applicationKeyCache = `application:${contextApplicationId}`;
+        const cachedApplication = cacheState?.resolved.get(applicationKeyCache) as typeof applicationRows | undefined;
+        applicationRows = cachedApplication !== undefined
+          ? cachedApplication
+          : await cachedRead(cache, cacheState, applicationKeyCache, async () => {
+              const row = await readCachedToolApplicationById(db, contextApplicationId);
+              return row
+                ? [{
+                    companyId: row.companyId,
+                    applicationKey: row.applicationKey,
+                    status: row.status,
+                    type: row.type,
+                  }]
+                : [];
+            });
+        if (cacheState) {
+          cacheState.lastApplicationId = contextApplicationId;
+          cacheState.lastApplicationRows = applicationRows;
+        }
+      }
+      const [application] = applicationRows;
       if (!application || application.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Application is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
@@ -1144,39 +2180,144 @@ export function toolAccessPolicyService(db: Db) {
         catalogVersionHash,
         catalogSchemaHash,
         providerType,
+        connectionTransport,
+        agentAccessConfigured,
         applicationKey,
         upstreamToolName,
         toolName: input.request.toolName,
         riskLevel,
-        argumentsHash: redaction.summary.sha256 ?? sha256(input.request.arguments ?? {}),
+        argumentsHash: input.request.sideEffecting
+          ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
+          : redaction.summary.sha256 ?? sha256(input.request.arguments ?? {}),
         arguments: input.request.arguments ?? {},
       },
     };
   }
 
-  async function effectiveProfiles(ctx: ToolAccessContext, cache?: ToolAccessDecisionCache) {
-    const bindings = await cachedRead(cache, `profile-bindings:${ctx.companyId}`, async () =>
-      db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, ctx.companyId)));
-    const matchingBindings = bindings.filter((binding) => targetMatches(binding, ctx));
-    if (matchingBindings.length === 0) return { profiles: [], entries: [] as Array<typeof toolProfileEntries.$inferSelect> };
-    const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
-    const candidateProfiles = await cachedRead(cache, `profiles:${ctx.companyId}:${[...candidateProfileIds].sort().join(",")}`, async () =>
-      db.select().from(toolProfiles).where(and(
-        eq(toolProfiles.companyId, ctx.companyId),
-        inArray(toolProfiles.id, candidateProfileIds),
-      )));
+  function sortedIdKey(ids: ReadonlyArray<string>): string {
+    if (ids.length === 0) return "";
+    if (ids.length === 1) return ids[0]!;
+    return ids.slice().sort().join(",");
+  }
+
+  type BindingWithProfile = {
+    binding: typeof toolProfileBindings.$inferSelect;
+    profile: typeof toolProfiles.$inferSelect;
+  };
+
+  function profileBindingsScopeKey(ctx: {
+    companyId: string;
+    agentId: string | null;
+    projectId: string | null;
+    routineId: string | null;
+    issueId: string | null;
+    gatewayId: string | null;
+  }): string {
+    return `profile-bindings-with-profiles:${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}`;
+  }
+
+  function loadProfileBindingsWithProfiles(
+    ctx: {
+      companyId: string;
+      agentId: string | null;
+      projectId: string | null;
+      routineId: string | null;
+      issueId: string | null;
+      gatewayId: string | null;
+    },
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<BindingWithProfile[]> {
+    const bindingsKey = profileBindingsScopeKey(ctx);
+    const cachedBindings = cacheState?.resolved.get(bindingsKey) as BindingWithProfile[] | undefined;
+    if (cachedBindings !== undefined) return Promise.resolve(cachedBindings);
+    const targetConditions = [
+      and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, ctx.companyId)),
+      ...(ctx.agentId ? [and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, ctx.agentId))] : []),
+      ...(ctx.projectId ? [and(eq(toolProfileBindings.targetType, "project"), eq(toolProfileBindings.targetId, ctx.projectId))] : []),
+      ...(ctx.routineId ? [and(eq(toolProfileBindings.targetType, "routine"), eq(toolProfileBindings.targetId, ctx.routineId))] : []),
+      ...(ctx.issueId ? [and(eq(toolProfileBindings.targetType, "issue"), eq(toolProfileBindings.targetId, ctx.issueId))] : []),
+      ...(ctx.gatewayId ? [and(eq(toolProfileBindings.targetType, "gateway"), eq(toolProfileBindings.targetId, ctx.gatewayId))] : []),
+    ];
+    return cachedRead(cache, cacheState, bindingsKey, async () =>
+      db
+        .select({ binding: toolProfileBindings, profile: toolProfiles })
+        .from(toolProfileBindings)
+        .innerJoin(
+          toolProfiles,
+          and(
+            eq(toolProfiles.id, toolProfileBindings.profileId),
+            eq(toolProfiles.companyId, toolProfileBindings.companyId),
+          ),
+        )
+        .where(and(
+          eq(toolProfileBindings.companyId, ctx.companyId),
+          or(...targetConditions),
+        )));
+  }
+
+  function loadEnabledPoliciesForCompany(
+    companyId: string,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<PolicySelectorIndex<EnabledToolPolicy>> {
+    const enabledPoliciesKey = `enabled-policies:${companyId}`;
+    const cachedPolicies = cacheState?.resolved.get(enabledPoliciesKey) as PolicySelectorIndex<EnabledToolPolicy> | undefined;
+    if (cachedPolicies !== undefined) return Promise.resolve(cachedPolicies);
+    return cachedRead(cache, cacheState, enabledPoliciesKey, async () => indexEnabledToolPolicies(
+      await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
+  }
+
+  async function computeEffectiveProfiles(
+    ctx: ToolAccessContext,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<EffectiveProfileState> {
     const gatewayId = ctx.gatewayId;
-    const [gateway] = gatewayId
-      ? await cachedRead(cache, `gateway-profile-mode:${ctx.companyId}:${gatewayId}`, async () =>
-          db
-            .select({ defaultProfileMode: toolMcpGateways.defaultProfileMode })
-            .from(toolMcpGateways)
-            .where(and(
-              eq(toolMcpGateways.companyId, ctx.companyId),
-              eq(toolMcpGateways.id, gatewayId),
-            ))
-            .limit(1))
-      : [];
+    const gatewayKey = gatewayId ? `gateway-profile-mode:${ctx.companyId}:${gatewayId}` : null;
+    const cachedGateway = gatewayKey
+      ? cacheState?.resolved.get(gatewayKey) as Array<{ defaultProfileMode: string | null }> | undefined
+      : undefined;
+    const [bindingRows, gatewayRows] = await Promise.all([
+      loadProfileBindingsWithProfiles(ctx, cache, cacheState),
+      !gatewayId
+        ? Promise.resolve<Array<{ defaultProfileMode: string | null }>>([])
+        : cachedGateway !== undefined
+          ? Promise.resolve(cachedGateway)
+          : cachedRead(cache, cacheState, gatewayKey!, async () =>
+              db
+                .select({ defaultProfileMode: toolMcpGateways.defaultProfileMode })
+                .from(toolMcpGateways)
+                .where(and(
+                  eq(toolMcpGateways.companyId, ctx.companyId),
+                  eq(toolMcpGateways.id, gatewayId),
+                ))
+                .limit(1)),
+    ]);
+    const matchingBindings: Array<typeof toolProfileBindings.$inferSelect> = [];
+    const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
+    for (let i = 0; i < bindingRows.length; i += 1) {
+      const row = bindingRows[i]!;
+      if (targetMatches(row.binding, ctx)) {
+        matchingBindings.push(row.binding);
+        if (!profilesById.has(row.profile.id)) {
+          profilesById.set(row.profile.id, row.profile);
+        }
+      }
+    }
+    if (matchingBindings.length === 0) {
+      return {
+        profiles: [],
+        effectiveProfileIds: [],
+        entries: [],
+        entriesByProfile: EMPTY_PROFILE_ENTRIES_BY_PROFILE,
+        entryConnectionIds: EMPTY_STRING_SET,
+        hasConnectionAccessProfile: false,
+        hasTimeWindowConditions: false,
+      };
+    }
+    const candidateProfiles = Array.from(profilesById.values());
+    const gateway = gatewayRows[0];
     const activeBindings = effectiveToolProfileBindings(
       matchingBindings,
       candidateProfiles,
@@ -1184,35 +2325,226 @@ export function toolAccessPolicyService(db: Db) {
       { includeAdditiveAppProfiles: gateway?.defaultProfileMode !== "gateway_only" },
     );
     const profileIds = profileIdsInBindingOrder(activeBindings);
-    const profilesById = new Map(candidateProfiles.map((profile) => [profile.id, profile]));
-    const activeProfiles = profileIds
-      .map((profileId) => profilesById.get(profileId) ?? null)
-      .filter((profile): profile is typeof toolProfiles.$inferSelect => Boolean(profile && profile.status === "active"));
-    const activeProfileIds = activeProfiles.map((profile) => profile.id);
-    // The active profile set depends on the connection (additive app profiles),
-    // so a batch reads the entries once per distinct set.
-    const entries = activeProfileIds.length > 0
-      ? await cachedRead(cache, `profile-entries:${ctx.companyId}:${[...activeProfileIds].sort().join(",")}`, async () =>
-          db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, ctx.companyId), inArray(toolProfileEntries.profileId, activeProfileIds))))
-      : [];
-    return { profiles: activeProfiles, entries };
+    const activeProfiles: Array<typeof toolProfiles.$inferSelect> = [];
+    const activeProfileIds: string[] = [];
+    let hasConnectionAccessProfile = false;
+    for (let i = 0; i < profileIds.length; i += 1) {
+      const profile = profilesById.get(profileIds[i]!);
+      if (profile && profile.status === "active") {
+        activeProfiles.push(profile);
+        activeProfileIds.push(profile.id);
+        if (!hasConnectionAccessProfile && ctx.connectionId && isConnectionAccessProfile(profile, ctx.connectionId)) {
+          hasConnectionAccessProfile = true;
+        }
+      }
+    }
+    let entryState: {
+      entries: Array<typeof toolProfileEntries.$inferSelect>;
+      entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>;
+      entryConnectionIds: ReadonlySet<string>;
+      hasTimeWindowConditions: boolean;
+    };
+    if (activeProfileIds.length > 0) {
+      const entriesKey = `profile-entries:${ctx.companyId}:${sortedIdKey(activeProfileIds)}`;
+      const cachedEntryState = cacheState?.resolved.get(entriesKey) as typeof entryState | undefined;
+      if (cachedEntryState !== undefined) {
+        entryState = cachedEntryState;
+      } else if (cache && cacheState) {
+        const includeAdditiveAppProfiles = gateway?.defaultProfileMode !== "gateway_only";
+        const batchBindings = includeAdditiveAppProfiles
+          ? effectiveToolProfileBindings(
+              matchingBindings,
+              candidateProfiles,
+              null,
+              { includeAdditiveAppProfiles: true },
+            )
+          : activeBindings;
+        const batchActiveProfileIds: string[] = [];
+        for (const id of profileIdsInBindingOrder(batchBindings)) {
+          const profile = profilesById.get(id);
+          if (profile && profile.status === "active") batchActiveProfileIds.push(profile.id);
+        }
+        const allEntriesKey = `all-profile-entries:${ctx.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
+        const cachedAllByProfile = cacheState.resolved.get(allEntriesKey) as ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> | undefined;
+        const allByProfile = cachedAllByProfile !== undefined
+          ? cachedAllByProfile
+          : await cachedRead(cache, cacheState, allEntriesKey, async () => {
+              const rows = await readCachedToolProfileEntriesByProfileIds(
+                db,
+                ctx.companyId,
+                batchActiveProfileIds,
+              );
+              return indexProfileEntriesByProfile(rows);
+            });
+        entryState = await cachedRead(cache, cacheState, entriesKey, async () => {
+          const entries: Array<typeof toolProfileEntries.$inferSelect> = [];
+          const slicedEntriesByProfile = new Map<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>();
+          let entryConnectionIds: Set<string> | null = null;
+          let hasTimeWindowConditions = false;
+          for (let i = 0; i < activeProfileIds.length; i += 1) {
+            const profileId = activeProfileIds[i]!;
+            const profileEntries = allByProfile.get(profileId);
+            if (!profileEntries || profileEntries.length === 0) continue;
+            slicedEntriesByProfile.set(profileId, profileEntries);
+            for (let j = 0; j < profileEntries.length; j += 1) {
+              const entry = profileEntries[j]!;
+              entries.push(entry);
+              if (entry.connectionId) {
+                if (!entryConnectionIds) entryConnectionIds = new Set();
+                entryConnectionIds.add(entry.connectionId);
+              }
+              if (!hasTimeWindowConditions && entryHasTimeWindowCondition(entry)) {
+                hasTimeWindowConditions = true;
+              }
+            }
+          }
+          const entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> =
+            slicedEntriesByProfile.size === 0 ? EMPTY_PROFILE_ENTRIES_BY_PROFILE : slicedEntriesByProfile;
+          if (slicedEntriesByProfile.size > 0) {
+            compiledProfileEntryIndices.set(
+              slicedEntriesByProfile,
+              compiledProfileEntryIndices.get(allByProfile) ?? new Map(),
+            );
+          }
+          return {
+            entries,
+            entriesByProfile,
+            entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
+            hasTimeWindowConditions,
+          };
+        });
+      } else {
+        const entries = await readCachedToolProfileEntriesByProfileIds(
+          db,
+          ctx.companyId,
+          activeProfileIds,
+        );
+        let entryConnectionIds: Set<string> | null = null;
+        let hasTimeWindowConditions = false;
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i]!;
+          if (entry.connectionId) {
+            if (!entryConnectionIds) entryConnectionIds = new Set();
+            entryConnectionIds.add(entry.connectionId);
+          }
+          if (!hasTimeWindowConditions && entryHasTimeWindowCondition(entry)) {
+            hasTimeWindowConditions = true;
+          }
+        }
+        entryState = {
+          entries,
+          entriesByProfile: indexProfileEntriesByProfile(entries),
+          entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
+          hasTimeWindowConditions,
+        };
+      }
+    } else {
+      entryState = {
+        entries: [],
+        entriesByProfile: EMPTY_PROFILE_ENTRIES_BY_PROFILE,
+        entryConnectionIds: EMPTY_STRING_SET,
+        hasTimeWindowConditions: false,
+      };
+    }
+    return {
+      profiles: activeProfiles,
+      effectiveProfileIds: activeProfileIds,
+      entries: entryState.entries,
+      entriesByProfile: entryState.entriesByProfile,
+      entryConnectionIds: entryState.entryConnectionIds,
+      hasConnectionAccessProfile,
+      hasTimeWindowConditions: entryState.hasTimeWindowConditions,
+    };
   }
 
-  async function explicitGrant(ctx: ToolAccessContext, cache?: ToolAccessDecisionCache): Promise<boolean> {
+  async function effectiveProfiles(
+    ctx: ToolAccessContext,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+    effectiveProfileKey?: string,
+  ): Promise<EffectiveProfileState> {
+    if (!cache || !cacheState || !effectiveProfileKey) {
+      return computeEffectiveProfiles(ctx, cache, cacheState);
+    }
+    const resolved = cacheState.effectiveProfilesResolved.get(effectiveProfileKey);
+    if (resolved !== undefined) return resolved;
+    const inflight = cacheState.effectiveProfilesPending.get(effectiveProfileKey);
+    if (inflight) return inflight;
+    const pending = computeEffectiveProfiles(ctx, cache, cacheState).then(
+      (value) => {
+        if (cacheState.effectiveProfilesPending.get(effectiveProfileKey) === pending) {
+          cacheState.effectiveProfilesPending.delete(effectiveProfileKey);
+          cacheState.effectiveProfilesResolved.set(effectiveProfileKey, value);
+        }
+        return value;
+      },
+      (error) => {
+        if (cacheState.effectiveProfilesPending.get(effectiveProfileKey) === pending) {
+          cacheState.effectiveProfilesPending.delete(effectiveProfileKey);
+        }
+        throw error;
+      },
+    );
+    cacheState.effectiveProfilesPending.set(effectiveProfileKey, pending);
+    return pending;
+  }
+
+  async function connectionAccessBoundary(
+    ctx: ToolAccessContext,
+    cache?: ToolAccessDecisionCache,
+    cacheState?: DecisionCacheState,
+  ): Promise<ConnectionAccessBoundary | null> {
+    if (ctx.actorType !== "agent" || !ctx.connectionId) return null;
+    const connectionId = ctx.connectionId;
+    const boundaryKey = `connection-access-boundary:${ctx.companyId}:${ctx.agentId ?? "none"}:${connectionId}`;
+    const cachedBoundary = cacheState?.resolved.get(boundaryKey) as ConnectionAccessBoundary | null | undefined;
+    if (cachedBoundary !== undefined) return cachedBoundary;
+    return cachedRead(cache, cacheState, boundaryKey, async () => {
+      const boundaries = await readConnectionAccessBoundaries(db, {
+        companyId: ctx.companyId,
+        agentId: ctx.agentId,
+        connectionIds: [connectionId],
+        knownConnections: new Map([[connectionId, {
+          transport: ctx.connectionTransport,
+          agentAccessConfigured: ctx.agentAccessConfigured,
+        }]]),
+      });
+      return boundaries.get(connectionId) ?? null;
+    });
+  }
+
+  async function explicitGrant(
+    ctx: ToolAccessContext,
+    cache?: ToolAccessDecisionCache,
+    options: { toolTargetedOnly?: boolean } = {},
+    cacheState?: DecisionCacheState,
+  ): Promise<boolean> {
     const principalType = ctx.actorType === "agent" ? "agent" : ctx.actorType === "user" ? "user" : null;
     const principalId = ctx.actorType === "agent" ? ctx.agentId : ctx.actorId;
     if (!principalType || !principalId) return false;
-    const grants = await cachedRead(cache, `tool-grants:${ctx.companyId}:${principalType}:${principalId}`, async () =>
-      db
-        .select()
-        .from(principalPermissionGrants)
-        .where(and(
-          eq(principalPermissionGrants.companyId, ctx.companyId),
-          eq(principalPermissionGrants.principalType, principalType),
-          eq(principalPermissionGrants.principalId, principalId),
-          eq(principalPermissionGrants.permissionKey, "tools:use"),
-        )));
-    return grants.some((grant) => scopeAllowsTool(grant.scope, ctx));
+    const grantKey = `tool-grants:${ctx.companyId}:${principalType}:${principalId}`;
+    const cachedGrants = cacheState?.resolved.get(grantKey) as Array<typeof principalPermissionGrants.$inferSelect> | undefined;
+    const grants = cachedGrants !== undefined
+      ? cachedGrants
+      : await cachedRead(cache, cacheState, grantKey, async () =>
+          db
+            .select()
+            .from(principalPermissionGrants)
+            .where(and(
+              eq(principalPermissionGrants.companyId, ctx.companyId),
+              eq(principalPermissionGrants.principalType, principalType),
+              eq(principalPermissionGrants.principalId, principalId),
+              eq(principalPermissionGrants.permissionKey, "tools:use"),
+            )));
+    if (grants.length === 0) return false;
+    const toolTargetedOnly = Boolean(options.toolTargetedOnly);
+    for (let i = 0; i < grants.length; i += 1) {
+      const grant = grants[i]!;
+      if ((!toolTargetedOnly || isToolTargetedGrant(grant.scope)) && scopeAllowsTool(grant.scope, ctx)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async function enforceRateLimit(policy: typeof toolPolicies.$inferSelect, ctx: ToolAccessContext, consume: boolean) {
@@ -1260,11 +2592,12 @@ export function toolAccessPolicyService(db: Db) {
         ],
         set: {
           limit: rule.limit,
-          remaining: sql`greatest(0, least(${toolRateLimitCounters.remaining}, ${rule.limit}) - 1)`,
+          // Preserve the number already spent when an operator changes the limit.
+          remaining: sql`greatest(0, ${rule.limit} - (${toolRateLimitCounters.limit} - ${toolRateLimitCounters.remaining}) - 1)`,
           resetAt,
           updatedAt: now,
         },
-        setWhere: gt(toolRateLimitCounters.remaining, 0),
+        setWhere: sql`${toolRateLimitCounters.limit} - ${toolRateLimitCounters.remaining} < ${rule.limit}`,
       })
       .returning({ remaining: toolRateLimitCounters.remaining });
     if (!counter) {
@@ -1335,6 +2668,109 @@ export function toolAccessPolicyService(db: Db) {
     });
   }
 
+  async function admittedRateLimitAdmissions(ctx: ToolAccessContext, invocationId: string, previewHash?: string): Promise<ConsumedRateAdmission[] | null> {
+    const [invocation] = await db.select({
+      actorType: toolInvocations.actorType, actorId: toolInvocations.actorId, agentId: toolInvocations.agentId,
+      runId: toolInvocations.runId, issueId: toolInvocations.issueId, gatewayId: toolInvocations.gatewayId,
+      applicationId: toolInvocations.applicationId, connectionId: toolInvocations.connectionId,
+      catalogEntryId: toolInvocations.catalogEntryId, toolName: toolInvocations.toolName,
+      providerType: toolInvocations.providerType, applicationKey: toolInvocations.applicationKey,
+      upstreamToolName: toolInvocations.upstreamToolName, argumentsHash: toolInvocations.argumentsHash,
+      status: toolInvocations.status, policyDecision: toolInvocations.policyDecision, approvalState: toolInvocations.approvalState,
+      policyExplanation: toolInvocations.policyExplanation,
+    }).from(toolInvocations).where(and(eq(toolInvocations.companyId, ctx.companyId), eq(toolInvocations.id, invocationId)));
+    // A parked request already spent its slot before asking for review. Reusing
+    // that admission only skips the same rate rule; current policy and the
+    // gateway's approval/claim owners still decide whether it may execute.
+    const delegated = invocation?.policyExplanation?.delegatedConnectionTest as { agentId?: string } | undefined;
+    const gatewayIssuer = invocation?.gatewayId ? invocation.policyExplanation?.delegatedGatewayIssuer : undefined;
+    const isDelegatedCaller = invocation?.actorType === "agent" && invocation.actorId === ctx.agentId
+      && (delegated?.agentId === ctx.agentId || gatewayIssuer === ctx.agentId) && invocation.agentId !== ctx.agentId;
+    const authorized = invocation && (
+      (invocation.status === "executing" && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved")))
+      || (invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval" && ["pending", "approved"].includes(invocation.approvalState))
+    )
+      && invocation.actorType === ctx.actorType && invocation.actorId === ctx.actorId && (invocation.agentId === ctx.agentId || isDelegatedCaller)
+      && invocation.runId === ctx.heartbeatRunId && invocation.issueId === ctx.issueId && invocation.gatewayId === ctx.gatewayId
+      && invocation.applicationId === ctx.applicationId && invocation.connectionId === ctx.connectionId
+      && invocation.catalogEntryId === ctx.catalogEntryId && invocation.toolName === ctx.toolName
+      && invocation.providerType === ctx.providerType && invocation.applicationKey === ctx.applicationKey
+      && invocation.upstreamToolName === ctx.upstreamToolName
+      && (invocation.argumentsHash === ctx.argumentsHash || invocation.argumentsHash === previewHash);
+    if (!authorized) return null;
+    const stored = invocation.policyExplanation?.[isDelegatedCaller ? "delegatedCallerConsumedRateAdmissions" : "consumedRateAdmissions"];
+    return Array.isArray(stored) ? stored.filter((item): item is ConsumedRateAdmission => isRecord(item)
+      && typeof item.policyId === "string" && CANONICAL_UUID_RE.test(item.policyId)
+      && typeof item.versionHash === "string" && /^[a-f0-9]{64}$/.test(item.versionHash)) : [];
+  }
+
+  /** Revalidate claimed work and persist new rate charges before provider dispatch. */
+  async function admitInvocation(
+    input: ToolAccessDecisionInput,
+    invocationId: string,
+    claim?: ToolApprovalClaim,
+    evaluate?: (
+      policy: Pick<ReturnType<typeof toolAccessPolicyService>, "decide" | "writeAudit">,
+      input: ToolAccessDecisionInput,
+      transaction: Db,
+    ) => Promise<ToolAccessDecision>,
+  ): Promise<ToolAccessDecision> {
+    try {
+      return await db.transaction(async tx => {
+        const [invocation] = await tx.select().from(toolInvocations)
+          .where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.id, invocationId)))
+          .for("update");
+        // Historical reviewed requests can still have a pending invocation.
+        // Accept that state only with the exact executing claim owned by the
+        // gateway, locked in the same invocation-then-request order as dispatch.
+        let ownsClaim = false;
+        if (claim && claim.invocationId === invocationId) {
+          const [request] = await tx.select().from(toolActionRequests).where(and(
+            eq(toolActionRequests.id, claim.actionRequestId),
+            eq(toolActionRequests.invocationId, invocationId),
+            eq(toolActionRequests.companyId, input.companyId),
+          )).for("update");
+          ownsClaim = request?.status === "executing" && request.updatedAt.getTime() === claim.claimedAt.getTime();
+        }
+        if (!invocation || (claim && !ownsClaim)
+          || !(invocation.status === "executing" && invocation.policyDecision === "allow"
+            || ["awaiting_approval", "executing"].includes(invocation.status)
+              && invocation.policyDecision === "require_approval" && invocation.approvalState === "approved"
+            || invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval"
+              && invocation.approvalState === "pending" && ownsClaim)) {
+          return decision("deny", "deny_policy_block", "Tool invocation admission is unavailable.", [], []);
+        }
+        const admissionPolicy = toolAccessPolicyService(tx, options);
+        const admissionInput = { ...input, consumeRateLimit: true };
+        // Composed caller/target policy must share this claim transaction so
+        // either all new charges and receipts commit or all roll back.
+        const result = evaluate
+          ? await evaluate(admissionPolicy, admissionInput, tx as unknown as Db)
+          : await admissionPolicy.decide(admissionInput, { admittedInvocationId: invocationId });
+        if (!result.allowed && result.decision !== "require_approval") {
+          // A later policy can reject after an earlier rate rule spent a slot.
+          // Roll back both the new charges and their receipt on any rejection.
+          throw new RejectedInvocationAdmission(result);
+        }
+        const admissions = result.policyExplanation?.consumedRateAdmissions;
+        const delegatedAdmissions = result.policyExplanation?.delegatedCallerConsumedRateAdmissions;
+        if (Array.isArray(admissions) || Array.isArray(delegatedAdmissions)) {
+          await tx.update(toolInvocations).set({
+            policyExplanation: {
+              ...invocation.policyExplanation,
+              ...(Array.isArray(admissions) ? { consumedRateAdmissions: admissions } : {}),
+              ...(Array.isArray(delegatedAdmissions) ? { delegatedCallerConsumedRateAdmissions: delegatedAdmissions } : {}),
+            },
+          }).where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.id, invocationId)));
+        }
+        return result;
+      });
+    } catch (error) {
+      if (error instanceof RejectedInvocationAdmission) return error.decision;
+      throw error;
+    }
+  }
+
   /**
    * Decides one tool access request. Pass the same `cache` to every call of a
    * batch that shares one actor and run context (for example, one tools/list
@@ -1342,144 +2778,307 @@ export function toolAccessPolicyService(db: Db) {
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache } = {},
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
+      /** Receives the context of each uncached decision this call makes. */
+      captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
-    // A decision that consumes a rate limit can also record a trust-rule hit
-    // from the policy row, so it always reads fresh rows.
-    const cache = input.consumeRateLimit === true ? undefined : options.cache;
-    const loaded = await loadContext(input, cache);
+    const consumedRateAdmissions: ConsumedRateAdmission[] = [];
+    const result = await decideInternal(input, options, consumedRateAdmissions);
+    return consumedRateAdmissions.length ? { ...result,
+      policyExplanation: { ...result.policyExplanation, consumedRateAdmissions },
+    } : result;
+  }
+
+  async function decideInternal(
+    input: ToolAccessDecisionInput,
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
+      captureContext?: (context: DecidedToolAccessContext) => void },
+    consumedRateAdmissions: ConsumedRateAdmission[],
+  ): Promise<ToolAccessDecision> {
+    const cache = input.consumeRateLimit === true || options.admittedInvocationId ? undefined : options.cache;
+    const cacheState = getDecisionCacheState(cache);
+    const loaded = await loadContext(input, cache, cacheState);
+    if (!cache) options.captureContext?.({ input, loaded });
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
-    const profileState = await effectiveProfiles(ctx, cache);
-    const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
-    const permittedByProfile = profileState.profiles.some((profile) => {
-      const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && profileEntryMatches(entry, ctx));
-      return !matchingEntries.some((entry) => entry.effect === "exclude")
-        && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
-    });
-    const policies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () =>
-      db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)));
-    for (const policy of policies) {
-      const conditions = policyConditions(policy);
-      if (conditions && selectorMatches(policy.selectors, ctx)) {
-        const parsed = toolPolicyConditionsSchema.safeParse(conditions);
-        if (!parsed.success) {
-          return decision(
-            "deny",
-            "deny_policy_block",
-            "Tool access denied because a matching policy uses unsupported runtime conditions.",
-            effectiveProfileIds,
-            [policy.id],
-            {
-              redactionPlan: redaction.redactionPlan,
-              policyExplanation: {
-                policyId: policy.id,
-                policyType: policy.policyType,
-                selectorMatched: true,
-                conditionsError: parsed.error.issues.map((issue) => ({
-                  path: issue.path.join("."),
-                  message: issue.message,
-                })),
-              },
-            },
-          );
-        }
-      }
+    const admittedRates = options.admittedInvocationId
+      ? await admittedRateLimitAdmissions(ctx, options.admittedInvocationId, input.consumeRateLimit === true ? undefined : options.admittedPreviewHash) : [];
+    if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
+      return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
     }
-    const matchingPolicies = policies
-      .map((policy) => ({ policy, conditionEvaluation: evaluatePolicyConditions(policyConditions(policy), ctx) }))
-      .filter(({ policy, conditionEvaluation }) => selectorMatches(policy.selectors, ctx) && conditionEvaluation.matched);
-    const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
-    for (const { policy, conditionEvaluation } of matchingPolicies) {
-      const policyExplanation = {
-        policyId: policy.id,
-        policyType: policy.policyType,
-        selectorMatched: true,
-        conditionsMatched: conditionEvaluation.matchedGroups,
-      };
-      if (unsupportedRuntimePolicyType(policy.policyType)) {
-        return decision(
-          "deny",
-          "deny_policy_block",
-          "Tool access denied because a matching policy uses unsupported runtime semantics.",
-          effectiveProfileIds,
-          [policy.id],
-          { redactionPlan: redaction.redactionPlan, policyExplanation },
-        );
+    if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
+    let connectionBoundary: ConnectionAccessBoundary | null;
+    if (ctx.actorType !== "agent" || !ctx.connectionId) {
+      connectionBoundary = null;
+    } else if (
+      cacheState
+      && cacheState.lastBoundaryCompanyId === ctx.companyId
+      && cacheState.lastBoundaryAgentId === ctx.agentId
+      && cacheState.lastBoundaryConnectionId === ctx.connectionId
+      && cacheState.lastBoundaryValue !== undefined
+    ) {
+      connectionBoundary = cacheState.lastBoundaryValue;
+    } else if (cacheState) {
+      const boundaryKey = `connection-access-boundary:${ctx.companyId}:${ctx.agentId ?? "none"}:${ctx.connectionId}`;
+      const cachedBoundary = cacheState.resolved.get(boundaryKey) as ConnectionAccessBoundary | null | undefined;
+      connectionBoundary = cachedBoundary !== undefined
+        ? cachedBoundary
+        : await connectionAccessBoundary(ctx, cache, cacheState);
+      cacheState.lastBoundaryCompanyId = ctx.companyId;
+      cacheState.lastBoundaryAgentId = ctx.agentId;
+      cacheState.lastBoundaryConnectionId = ctx.connectionId;
+      cacheState.lastBoundaryValue = connectionBoundary;
+    } else {
+      connectionBoundary = await connectionAccessBoundary(ctx, cache, cacheState);
+    }
+    if (ctx.actorType === "agent" && ctx.connectionId && ctx.connectionTransport === "plugin"
+      && !connectionBoundary?.installedForAgent) {
+      return decision("deny", "deny_connection_not_installed",
+        "This connection is not installed for this agent.", [], [], { redactionPlan: redaction.redactionPlan });
+    }
+    const blockedByConnectionInstall = Boolean(
+      connectionBoundary && connectionBoundary.requiresInstall && !connectionBoundary.installedForAgent,
+    );
+    let profileState: EffectiveProfileState | undefined;
+    let effectiveProfileKey: string | undefined;
+    if (
+      cacheState
+      && cacheState.lastEffCompanyId === ctx.companyId
+      && cacheState.lastEffAgentId === ctx.agentId
+      && cacheState.lastEffProjectId === ctx.projectId
+      && cacheState.lastEffRoutineId === ctx.routineId
+      && cacheState.lastEffIssueId === ctx.issueId
+      && cacheState.lastEffGatewayId === ctx.gatewayId
+      && cacheState.lastEffConnectionId === ctx.connectionId
+      && cacheState.lastEffState !== undefined
+    ) {
+      profileState = cacheState.lastEffState;
+    } else if (cacheState) {
+      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}`;
+      profileState = cacheState.effectiveProfilesResolved.get(effectiveProfileKey);
+    }
+    const enabledPoliciesKey = `enabled-policies:${ctx.companyId}`;
+    let enabledPolicies: PolicySelectorIndex<EnabledToolPolicy> | undefined;
+    if (cacheState && cacheState.lastCompanyId === ctx.companyId && cacheState.lastEnabledPolicies !== undefined) {
+      enabledPolicies = cacheState.lastEnabledPolicies;
+    } else if (cacheState) {
+      enabledPolicies = cacheState.resolved.get(enabledPoliciesKey) as PolicySelectorIndex<EnabledToolPolicy> | undefined;
+    }
+    if (profileState === undefined || enabledPolicies === undefined) {
+      const [resolvedProfileState, resolvedEnabledPolicies] = await Promise.all([
+        profileState !== undefined
+          ? Promise.resolve(profileState)
+          : effectiveProfiles(ctx, cache, cacheState, effectiveProfileKey),
+        enabledPolicies !== undefined
+          ? Promise.resolve(enabledPolicies)
+          : cachedRead(cache, cacheState, enabledPoliciesKey, async () => indexEnabledToolPolicies(
+              await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)))),
+      ]);
+      profileState = resolvedProfileState;
+      enabledPolicies = resolvedEnabledPolicies;
+    }
+    if (cacheState) {
+      if (effectiveProfileKey !== undefined) {
+        cacheState.lastEffCompanyId = ctx.companyId;
+        cacheState.lastEffAgentId = ctx.agentId;
+        cacheState.lastEffProjectId = ctx.projectId;
+        cacheState.lastEffRoutineId = ctx.routineId;
+        cacheState.lastEffIssueId = ctx.issueId;
+        cacheState.lastEffGatewayId = ctx.gatewayId;
+        cacheState.lastEffConnectionId = ctx.connectionId;
+        cacheState.lastEffState = profileState;
       }
-      if (policy.policyType === "block") {
-        return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+      if (cacheState.lastCompanyId !== ctx.companyId) {
+        cacheState.lastCompanyId = ctx.companyId;
+        cacheState.lastActiveCatalogTools = undefined;
       }
-      if (policy.policyType === "rate_limit") {
-        if (!rateLimitRule(policy)) {
+      cacheState.lastEnabledPolicies = enabledPolicies;
+    }
+    const effectiveProfileIds = profileState.effectiveProfileIds.slice();
+    const permittingProfiles = blockedByConnectionInstall
+      ? []
+      : selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx);
+    const permittedByProfile = permittingProfiles.length > 0;
+    const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
+    if ("unsupportedConditions" in policyMatch) {
+      const { policy, issues } = policyMatch.unsupportedConditions;
+      return decision(
+        "deny",
+        "deny_policy_block",
+        "Tool access denied because a matching policy uses unsupported runtime conditions.",
+        effectiveProfileIds,
+        [policy.id],
+        {
+          redactionPlan: redaction.redactionPlan,
+          policyExplanation: {
+            policyId: policy.id,
+            policyType: policy.policyType,
+            selectorMatched: true,
+            conditionsError: issues,
+          },
+        },
+      );
+    }
+    const matchingPolicies = policyMatch.matching;
+    if (matchingPolicies.length > 0) {
+      const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
+      for (const { policy, conditionEvaluation } of matchingPolicies) {
+        const policyExplanation = {
+          policyId: policy.id,
+          policyType: policy.policyType,
+          selectorMatched: true,
+          conditionsMatched: conditionEvaluation.matchedGroups,
+        };
+        if (unsupportedRuntimePolicyType(policy.policyType)) {
           return decision(
             "deny",
             "deny_policy_block",
-            "Tool access denied because a matching rate-limit policy has invalid runtime config.",
+            "Tool access denied because a matching policy uses unsupported runtime semantics.",
             effectiveProfileIds,
             [policy.id],
             { redactionPlan: redaction.redactionPlan, policyExplanation },
           );
         }
-        const state = await enforceRateLimit(policy, ctx, input.consumeRateLimit === true);
-        if (state?.limited) {
-          return decision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", effectiveProfileIds, [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
+        if (policy.policyType === "block") {
+          return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
-        continue;
-      }
-      if (policy.policyType === "trust_rule") {
-        const rule = trustRuleConfig(policy);
-        if (!rule || !trustRuleIsActive(policy)) continue;
-        if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
-        // Remembered permissions cannot override an explicit block. Preserve
-        // priority semantics for ordinary allow/require-approval policies.
-        if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+        if (policy.policyType === "rate_limit") {
+          if (!rateLimitRule(policy)) {
+            return decision(
+              "deny",
+              "deny_policy_block",
+              "Tool access denied because a matching rate-limit policy has invalid runtime config.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
+            );
+          }
+          const versionHash = ratePolicyVersionHash(policy);
+          if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
+          const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
+          const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
+          if (Array.isArray(shared) && shared.some(item => isRecord(item)
+            && item.policyId === policy.id && item.versionHash === versionHash && item.bucketKey === bucketKey)) {
+            if (input.consumeRateLimit === true) consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
+            continue;
+          }
+          const state = await enforceRateLimit(policy, ctx, input.consumeRateLimit === true);
+          if (state?.limited) {
+            return decision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", effectiveProfileIds, [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
+          }
+          if (state && input.consumeRateLimit === true) consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey: state.bucketKey });
+          continue;
+        }
+        if (policy.policyType === "trust_rule") {
+          if (blockedByConnectionInstall) continue;
+          const rule = trustRuleConfig(policy);
+          if (!rule || !trustRuleIsActive(policy)) continue;
+          if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
+          if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
 
-        if (trustRuleNeedsReview(policy, ctx)) {
-          return decision(
-            "require_approval",
-            "requires_review_changed_tool",
-            "Tool definition changed or was quarantined after this trust rule was created; review is required.",
-            effectiveProfileIds,
-            [policy.id],
-            { redactionPlan: redaction.redactionPlan, policyExplanation },
-          );
+          if (trustRuleNeedsReview(policy, ctx)) {
+            return decision(
+              "require_approval",
+              "requires_review_changed_tool",
+              "Tool definition changed or was quarantined after this trust rule was created; review is required.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
+            );
+          }
+          if (input.consumeRateLimit === true && !options.admittedInvocationId) {
+            await recordTrustRuleHit(policy, ctx, redaction);
+          }
+          return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
-        if (input.consumeRateLimit === true) {
-          await recordTrustRuleHit(policy, ctx, redaction);
+        if (policy.policyType === "require_approval") {
+          const source = policy.config?.source;
+          if (source === "app_gallery_finish" && !permittedByProfile) continue;
+          if (source === "connection_intent") {
+            if (!permittedByProfile) continue;
+            const intentConnectionId = typeof policy.config?.connectionId === "string" ? policy.config.connectionId : null;
+            const intentAgentId = typeof policy.config?.agentId === "string" ? policy.config.agentId : null;
+            if (intentConnectionId && intentAgentId) {
+              const expectedProfileKey = `connection-intent:${intentConnectionId}:${intentAgentId}`;
+              const hasPermittingIntentProfile = permittingProfiles.some((profile) =>
+                profile.profileKey === expectedProfileKey
+                && isConnectionAccessProfile(profile, intentConnectionId),
+              );
+              if (!hasPermittingIntentProfile) continue;
+            }
+          }
+          if (blockedByConnectionInstall) {
+            if (explicitBlock) {
+              return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+            }
+            return decision("deny", "deny_connection_not_installed",
+              "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+          }
+          if (policy.config?.source === "connection_intent" && explicitBlock) {
+            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          }
+          return decision("require_approval", "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
-        return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
-      }
-      if (policy.policyType === "require_approval") {
-        // The connection's Ask first control restricts an existing action grant;
-        // it must never grant access to agents outside that connection's profile.
-        if (["app_gallery_finish", "connection_intent"].includes(String(policy.config?.source)) && !permittedByProfile) continue;
-        if (policy.config?.source === "connection_intent" && explicitBlock) {
-          return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+        if (policy.policyType === "allow") {
+          return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
-        return decision("require_approval", "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
-      }
-      if (policy.policyType === "allow") {
-        return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
     }
-    if (await explicitGrant(ctx, cache)) {
+    const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
+      Boolean(connectionBoundary?.requiresInstall || connectionBoundary?.hasManagedProfile)
+      || profileState.hasConnectionAccessProfile
+      || profileState.entryConnectionIds.has(ctx.connectionId)
+      || anyProfileEntriesMatch(profileState.profiles, profileState.entriesByProfile, ctx)
+    );
+    let grantedExplicitly = false;
+    const grantPrincipalType = ctx.actorType === "agent" ? "agent" : ctx.actorType === "user" ? "user" : null;
+    const grantPrincipalId = ctx.actorType === "agent" ? ctx.agentId : ctx.actorId;
+    if (grantPrincipalType && grantPrincipalId) {
+      if (cacheState) {
+        let cachedGrants =
+          cacheState.lastGrantCompanyId === ctx.companyId
+          && cacheState.lastGrantPrincipalType === grantPrincipalType
+          && cacheState.lastGrantPrincipalId === grantPrincipalId
+            ? cacheState.lastGrantRows
+            : undefined;
+        if (cachedGrants === undefined) {
+          const grantKey = `tool-grants:${ctx.companyId}:${grantPrincipalType}:${grantPrincipalId}`;
+          cachedGrants = cacheState.resolved.get(grantKey) as Array<typeof principalPermissionGrants.$inferSelect> | undefined;
+          if (cachedGrants !== undefined) {
+            cacheState.lastGrantCompanyId = ctx.companyId;
+            cacheState.lastGrantPrincipalType = grantPrincipalType;
+            cacheState.lastGrantPrincipalId = grantPrincipalId;
+            cacheState.lastGrantRows = cachedGrants;
+          }
+        }
+        if (cachedGrants !== undefined) {
+          for (let i = 0; i < cachedGrants.length; i += 1) {
+            const grant = cachedGrants[i]!;
+            if ((!governedByConnectionProfile || isToolTargetedGrant(grant.scope)) && scopeAllowsTool(grant.scope, ctx)) {
+              grantedExplicitly = true;
+              break;
+            }
+          }
+        } else {
+          grantedExplicitly = await explicitGrant(ctx, cache, { toolTargetedOnly: governedByConnectionProfile }, cacheState);
+        }
+      } else {
+        grantedExplicitly = await explicitGrant(ctx, cache, { toolTargetedOnly: governedByConnectionProfile }, cacheState);
+      }
+    }
+    if (grantedExplicitly) {
       return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
-
-    const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
-    for (const entry of profileState.entries) {
-      const list = entriesByProfile.get(entry.profileId) ?? [];
-      list.push(entry);
-      entriesByProfile.set(entry.profileId, list);
+    if (blockedByConnectionInstall) {
+      return decision("deny", "deny_connection_not_installed",
+        "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
-    for (const profile of profileState.profiles) {
-      const entries = entriesByProfile.get(profile.id) ?? [];
-      const matchingEntries = entries.filter((entry) => profileEntryMatches(entry, ctx));
-      if (matchingEntries.some((entry) => entry.effect === "exclude")) continue;
-      if (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include")) {
-        return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
-      }
+
+    const allowedByProfile = profileState.hasTimeWindowConditions
+      ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
+      : permittedByProfile;
+    if (allowedByProfile) {
+      return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     return decision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
@@ -1489,8 +3088,9 @@ export function toolAccessPolicyService(db: Db) {
     input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
     eventType: ToolAuditEventType = "policy_decision",
+    decidedContext?: DecidedToolAccessContext,
   ) {
-    const loaded = await loadContext(input);
+    const loaded = await decidedOrLoadedContext(input, decidedContext);
     const redaction = loaded.redaction;
     const ctx = loaded.ok ? loaded.ctx : {
       companyId: input.companyId,
@@ -1578,19 +3178,94 @@ export function toolAccessPolicyService(db: Db) {
     }
   }
 
-  async function recordInvocation(input: ToolAccessDecisionInput, accessDecision: ToolAccessDecision) {
-    const loaded = await loadContext(input);
+  async function findInvocationByKey(companyId: string, idempotencyKey: string) {
+    const [existing] = await db.select().from(toolInvocations).where(and(
+      eq(toolInvocations.companyId, companyId),
+      eq(toolInvocations.idempotencyKey, idempotencyKey),
+    ));
+    return existing;
+  }
+
+  async function recordInvocation(
+    input: ToolAccessDecisionInput,
+    accessDecision: ToolAccessDecision,
+    recordOptions?: { claimIdempotencyKey?: boolean; decidedContext?: DecidedToolAccessContext },
+  ) {
+    const loaded = await decidedOrLoadedContext(input, recordOptions?.decidedContext);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
     const { ctx, redaction } = loaded;
-    const argumentsHash = redaction.summary.sha256 ?? sha256(input.request.arguments ?? {});
-    const idempotencyKey = input.request.idempotencyKey
-      ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, argumentsHash) : null);
+    const requestIdentityHash = input.request.sideEffecting || accessDecision.decision === "require_approval"
+      ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
+      : null;
+    const argumentsHash = input.request.sideEffecting ? requestIdentityHash! : ctx.argumentsHash;
+    const sessionOpener = input.runContext?.sessionOpenedByUserId ?? null;
+    const unscopedIdempotencyKey = input.request.idempotencyKey
+      ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, requestIdentityHash!) : null);
+    const idempotencyKey = unscopedIdempotencyKey && sessionOpener
+      ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
+      : unscopedIdempotencyKey;
     if (idempotencyKey) {
-      const [existing] = await db.select().from(toolInvocations).where(and(
-        eq(toolInvocations.companyId, input.companyId),
-        eq(toolInvocations.idempotencyKey, idempotencyKey),
-      ));
+      const existing = await findInvocationByKey(input.companyId, idempotencyKey);
       if (existing) return { invocation: existing, replayed: true, actionRequest: null };
+    }
+    const unattributedEarlierOperation = () => conflict(
+      "An earlier operation with this request cannot be attributed to the person who opened this session. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
+      { reasonCode: "legacy_tool_idempotency_unverifiable" },
+    );
+    if (sessionOpener && unscopedIdempotencyKey) {
+      const [unscoped] = await db.select().from(toolInvocations).where(and(
+        eq(toolInvocations.companyId, input.companyId),
+        eq(toolInvocations.idempotencyKey, unscopedIdempotencyKey),
+      ));
+      if (unscoped) {
+        const opener = invocationOpener(unscoped);
+        if (opener === sessionOpener) return { invocation: unscoped, replayed: true, actionRequest: null };
+        if (opener === null) throw unattributedEarlierOperation();
+      }
+    }
+    if (input.request.sideEffecting && input.request.idempotencyKey == null) {
+      // Before complete request identities, default keys used shortened and
+      // redacted preview hashes. Check both historical key-redaction variants
+      // so upgrading cannot silently repeat a completed or uncertain write.
+      const legacyKeys = [...new Set([
+        requestIdentityHash!,
+        redaction.summary.sha256!,
+        summarizeAndRedact(input.request.arguments, false).summary.sha256!,
+      ].map(hash => sideEffectIdempotencyKey(ctx, hash, 1)))];
+      const legacyInvocations = legacyKeys.length ? await db.select().from(toolInvocations).where(and(
+        eq(toolInvocations.companyId, input.companyId),
+        inArray(toolInvocations.idempotencyKey, legacyKeys),
+      )) : [];
+      for (const legacy of legacyInvocations) {
+        if (sessionOpener) {
+          const opener = invocationOpener(legacy);
+          if (opener === null) throw unattributedEarlierOperation();
+          if (opener !== sessionOpener) continue;
+        } else if (legacy.actorType !== ctx.actorType || legacy.actorId !== ctx.actorId || legacy.agentId !== ctx.agentId) {
+          throw conflict("An earlier operation belongs to another actor. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
+            { reasonCode: "legacy_tool_idempotency_unverifiable" });
+        }
+        // An interim complete-identity row may still have the old key prefix.
+        // Its digest covers the full request when it differs from its preview.
+        if (legacy.argumentsSummary?.sha256 && legacy.argumentsHash === requestIdentityHash
+            && legacy.argumentsHash !== legacy.argumentsSummary.sha256) {
+          return { invocation: legacy, replayed: true, actionRequest: null };
+        }
+        const [actionRequest] = await db.select({ signedArguments: toolActionRequests.signedArguments })
+          .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, input.companyId),
+            eq(toolActionRequests.invocationId, legacy.id))).limit(1);
+        const original = actionRequest?.signedArguments
+          ? readSignedToolArgumentsPayload({ signedArguments: actionRequest.signedArguments,
+            invocationId: legacy.id, toolName: legacy.toolName, signingSecret: options.toolActionSigningSecret })
+          : completeLegacyArguments(legacy);
+        if (!original) throw conflict(
+          "An earlier operation has incomplete saved arguments. Reconcile its result before retrying; use a new explicit idempotency key only for an intentional new operation.",
+          { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: legacy.id },
+        );
+        if (canonicalToolArguments(original.arguments) === canonicalToolArguments(input.request.arguments)) {
+          return { invocation: legacy, replayed: true, actionRequest: null };
+        }
+      }
     }
     const status = accessDecision.decision === "allow"
       ? "authorized"
@@ -1601,12 +3276,16 @@ export function toolAccessPolicyService(db: Db) {
           : "denied";
     const [invocation] = await db.insert(toolInvocations).values({
       companyId: ctx.companyId,
-      idempotencyKey,
+      idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null : idempotencyKey,
       actorType: ctx.actorType,
       actorId: ctx.actorId,
       agentId: ctx.agentId,
       issueId: ctx.issueId,
       runId: ctx.heartbeatRunId,
+      gatewayId: ctx.gatewayId,
+      ...(input.runContext?.gatewayTokenId ? { gatewayTokenId: sql`(select ${toolMcpGatewayTokens.id} from ${toolMcpGatewayTokens}
+        where ${toolMcpGatewayTokens.id} = ${input.runContext.gatewayTokenId} and ${toolMcpGatewayTokens.companyId} = ${ctx.companyId}
+          and ${toolMcpGatewayTokens.gatewayId} = ${ctx.gatewayId})` } : {}),
       applicationId: ctx.applicationId,
       connectionId: ctx.connectionId,
       catalogEntryId: ctx.catalogEntryId,
@@ -1620,6 +3299,7 @@ export function toolAccessPolicyService(db: Db) {
       argumentsHash,
       argumentsSummary: redaction.summary,
       policyDecision: accessDecision.decision,
+      policyExplanation: accessDecision.policyExplanation ?? null,
       matchedPolicyIds: accessDecision.matchedPolicyIds,
       approvalState: accessDecision.decision === "require_approval" ? "pending" : "not_required",
       status,
@@ -1634,9 +3314,9 @@ export function toolAccessPolicyService(db: Db) {
         invocationId: invocation.id,
         issueId: ctx.issueId,
         status: "pending",
-        canonicalArgumentsHash: invocation.argumentsHash ?? argumentsHash,
+        canonicalArgumentsHash: requestIdentityHash!,
         canonicalArgumentsSummary: redaction.summary,
-        requestedByAgentId: ctx.actorType === "agent" ? ctx.agentId : null,
+        requestedByAgentId: ctx.actorType === "agent" ? ctx.actorId : null,
         requestedByUserId: ctx.actorType === "user" ? ctx.actorId : null,
       }).returning();
     }
@@ -1692,6 +3372,8 @@ export function toolAccessPolicyService(db: Db) {
         projectId: invocation.issueId ? issueProjectById.get(invocation.issueId) ?? null : null,
         routineId: null,
         gatewayId: null,
+        connectionTransport: null,
+        agentAccessConfigured: false,
         applicationId: invocation.applicationId,
         connectionId: invocation.connectionId,
         catalogEntryId: invocation.catalogEntryId,
@@ -2025,10 +3707,302 @@ export function toolAccessPolicyService(db: Db) {
     return updated;
   }
 
+  async function prefetchForListing(
+    input: {
+      companyId: string;
+      actorType?: "agent" | "user" | "system" | "plugin";
+      agentId?: string | null;
+      connectionIds: readonly string[];
+      applicationIds?: readonly string[];
+    },
+    cache: ToolAccessDecisionCache,
+  ): Promise<void> {
+    const cacheState = getDecisionCacheState(cache);
+    const uniqueConnectionIds = [...new Set(input.connectionIds.filter(Boolean))];
+    const missingConnectionIds: string[] = [];
+    const knownConnections = new Map<string, { transport: string | null; agentAccessConfigured: boolean }>();
+    const discoveredApplicationIds = new Set((input.applicationIds ?? []).filter(Boolean));
+
+    for (const id of uniqueConnectionIds) {
+      const key = `connection:${id}`;
+      if (!cache.has(key)) {
+        missingConnectionIds.push(id);
+        continue;
+      }
+      const cachedRows = cacheState?.resolved.get(key) as Array<{
+        companyId: string;
+        applicationId: string | null;
+        transport: string;
+        agentAccessConfigured: boolean;
+      }> | undefined;
+      const row = cachedRows?.[0];
+      if (row && row.companyId === input.companyId) {
+        knownConnections.set(id, {
+          transport: row.transport,
+          agentAccessConfigured: Boolean(row.agentAccessConfigured),
+        });
+        if (row.applicationId) discoveredApplicationIds.add(row.applicationId);
+      }
+    }
+
+    if (missingConnectionIds.length > 0) {
+      const connectionsPromise = readCachedToolConnectionPoliciesByIds(db, missingConnectionIds);
+
+      for (const id of missingConnectionIds) {
+        const key = `connection:${id}`;
+        const entryPromise = connectionsPromise.then((byId) => {
+          const row = byId.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationId: row.applicationId,
+                enabled: row.enabled,
+                status: row.status,
+                transport: row.transport,
+                agentAccessConfigured: row.agentAccessConfigured,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+
+      const byId = await connectionsPromise;
+      for (const [id, row] of byId.entries()) {
+        if (row.companyId === input.companyId) {
+          knownConnections.set(id, {
+            transport: row.transport,
+            agentAccessConfigured: Boolean(row.agentAccessConfigured),
+          });
+          if (row.applicationId) discoveredApplicationIds.add(row.applicationId);
+        }
+      }
+    }
+
+    const missingApplicationIds = [...discoveredApplicationIds].filter((id) => !cache.has(`application:${id}`));
+    const boundaryAgentId = input.actorType === "agent" ? (input.agentId ?? null) : null;
+    const missingBoundaryIds = input.actorType === "agent"
+      ? uniqueConnectionIds.filter((id) => !cache.has(`connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`))
+      : [];
+
+    const tasks: Array<Promise<unknown>> = [];
+    if (missingApplicationIds.length > 0) {
+      const appsPromise = readCachedToolApplicationsByIds(db, missingApplicationIds);
+
+      for (const id of missingApplicationIds) {
+        const key = `application:${id}`;
+        const entryPromise = appsPromise.then((byId) => {
+          const row = byId.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationKey: row.applicationKey,
+                status: row.status,
+                type: row.type,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      tasks.push(appsPromise);
+    }
+
+    if (missingBoundaryIds.length > 0) {
+      const boundariesPromise = readConnectionAccessBoundaries(db, {
+        companyId: input.companyId,
+        agentId: boundaryAgentId,
+        connectionIds: missingBoundaryIds,
+        ...(knownConnections.size > 0 ? { knownConnections } : {}),
+      });
+      for (const id of missingBoundaryIds) {
+        const key = `connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`;
+        const entryPromise = boundariesPromise.then((boundaries) => {
+          const value = boundaries.get(id) ?? null;
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      tasks.push(boundariesPromise);
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  async function prefetchEvaluationContext(
+    input: {
+      companyId: string;
+      agentId: string | null;
+      projectId: string | null;
+      routineId: string | null;
+      issueId: string | null;
+      gatewayId: string | null;
+      boundaryConnectionIds?: readonly string[];
+      channelConnectionIds?: readonly string[];
+    },
+    cache: ToolAccessDecisionCache,
+  ): Promise<void> {
+    const cacheState = getDecisionCacheState(cache);
+    const boundaryAgentId = input.agentId ?? null;
+    const missingBoundaryIds = [...new Set((input.boundaryConnectionIds ?? []).filter(Boolean))]
+      .filter((id) => !cache.has(`connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`));
+    const missingChannelConnectionIds = [...new Set((input.channelConnectionIds ?? []).filter(Boolean))]
+      .filter((id) => !cache.has(`connection:${id}`));
+    const loadChannelConnectionsAndApps = async () => {
+      if (missingChannelConnectionIds.length === 0) return;
+      const connectionsPromise = readCachedToolConnectionPoliciesByIds(db, missingChannelConnectionIds);
+      for (const id of missingChannelConnectionIds) {
+        const key = `connection:${id}`;
+        const entryPromise = connectionsPromise.then((byId) => {
+          const row = byId.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationId: row.applicationId,
+                enabled: row.enabled,
+                status: row.status,
+                transport: row.transport,
+                agentAccessConfigured: row.agentAccessConfigured,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      const byId = await connectionsPromise;
+      const appIds = new Set<string>();
+      for (const row of byId.values()) {
+        if (row.companyId === input.companyId && row.applicationId) {
+          appIds.add(row.applicationId);
+        }
+      }
+      const missingAppIds = [...appIds].filter((id) => !cache.has(`application:${id}`));
+      if (missingAppIds.length === 0) return;
+      const appsPromise = readCachedToolApplicationsByIds(db, missingAppIds);
+      for (const id of missingAppIds) {
+        const key = `application:${id}`;
+        const entryPromise = appsPromise.then((appsById) => {
+          const row = appsById.get(id);
+          const value = row
+            ? [{
+                companyId: row.companyId,
+                applicationKey: row.applicationKey,
+                status: row.status,
+                type: row.type,
+              }]
+            : [];
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      await appsPromise;
+    };
+    const loadBoundaries = () => {
+      if (missingBoundaryIds.length === 0) return Promise.resolve();
+      const boundariesPromise = readConnectionAccessBoundaries(db, {
+        companyId: input.companyId,
+        agentId: boundaryAgentId,
+        connectionIds: missingBoundaryIds,
+      });
+      for (const id of missingBoundaryIds) {
+        const key = `connection-access-boundary:${input.companyId}:${boundaryAgentId ?? "none"}:${id}`;
+        const entryPromise = boundariesPromise.then((boundaries) => {
+          const value = boundaries.get(id) ?? null;
+          if (cacheState && cache.get(key) === entryPromise) {
+            cacheState.resolved.set(key, value);
+          }
+          return value;
+        });
+        cache.set(key, entryPromise);
+        entryPromise.catch(() => {
+          if (cache.get(key) === entryPromise) cache.delete(key);
+        });
+      }
+      return boundariesPromise;
+    };
+    const loadProfilesAndEntries = async () => {
+      const bindingRows = await loadProfileBindingsWithProfiles(input, cache, cacheState);
+      if (bindingRows.length === 0 || input.gatewayId) return;
+      const matchingBindings: Array<typeof toolProfileBindings.$inferSelect> = [];
+      const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
+      for (let i = 0; i < bindingRows.length; i += 1) {
+        const row = bindingRows[i]!;
+        matchingBindings.push(row.binding);
+        if (!profilesById.has(row.profile.id)) {
+          profilesById.set(row.profile.id, row.profile);
+        }
+      }
+      const batchBindings = effectiveToolProfileBindings(
+        matchingBindings,
+        Array.from(profilesById.values()),
+        null,
+        { includeAdditiveAppProfiles: true },
+      );
+      const batchActiveProfileIds: string[] = [];
+      for (const id of profileIdsInBindingOrder(batchBindings)) {
+        const profile = profilesById.get(id);
+        if (profile && profile.status === "active") batchActiveProfileIds.push(profile.id);
+      }
+      if (batchActiveProfileIds.length === 0) return;
+      const allEntriesKey = `all-profile-entries:${input.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
+      if (cacheState?.resolved.has(allEntriesKey) || cache.has(allEntriesKey)) return;
+      await cachedRead(cache, cacheState, allEntriesKey, async () => {
+        const rows = await readCachedToolProfileEntriesByProfileIds(
+          db,
+          input.companyId,
+          batchActiveProfileIds,
+        );
+        return indexProfileEntriesByProfile(rows);
+      });
+    };
+    await Promise.all([
+      loadBoundaries(),
+      loadChannelConnectionsAndApps(),
+      loadProfilesAndEntries(),
+      loadEnabledPoliciesForCompany(input.companyId, cache, cacheState),
+    ]);
+  }
+
   return {
     decide,
+    prefetchForListing,
+    prefetchEvaluationContext,
+    admitInvocation,
     writeAudit,
     recordInvocation,
+    findInvocationByKey,
     summarizeAndRedact,
     listPolicies,
     reorderPolicies,
