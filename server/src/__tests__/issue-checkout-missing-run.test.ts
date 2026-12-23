@@ -8,11 +8,6 @@ import { issueService } from "../services/issues.js";
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
-// An agent run can call checkout after its heartbeat_runs row is gone (for
-// example, the row was deleted, or an agent key sent a run id this instance
-// never recorded). Binding that id as the checkout and execution run violates
-// the heartbeat_runs foreign keys. Checkout must answer an ordinary conflict
-// and leave the task unchanged instead of leaking the raw violation as a 500.
 describeEmbeddedPostgres("checkout with a run that no longer exists", () => {
   let db!: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;

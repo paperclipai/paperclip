@@ -9213,11 +9213,6 @@ export function issueService(db: Db) {
     throw error;
   }
 
-  // Checkout binds the caller's run as both the checkout and execution run.
-  // When that heartbeat_runs row is gone (deleted with its agent, or an agent
-  // key sent a run id this instance never recorded), the write violates the
-  // run foreign keys. That is a conflict the caller cannot fix by retrying with
-  // the same run, not a server error. Throwing rolls back the transaction.
   function rethrowMissingCheckoutRun(error: unknown, runId: string | null): never {
     if (
       runId &&

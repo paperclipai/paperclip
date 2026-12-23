@@ -39,8 +39,7 @@ export function isUniqueViolation(error: unknown, constraintName?: string): bool
  * A delete that leaves an orphan reference raises this code. Drizzle wraps the
  * driver failure in its own `Failed query: ...` error, so the Postgres error
  * that carries the code is reachable only through `cause`. This helper walks
- * the `cause` chain, the same way `isUniqueViolation` does. When a constraint
- * name is given, only a violation of that constraint matches.
+ * the `cause` chain, the same way `isUniqueViolation` does.
  */
 export function isForeignKeyViolation(error: unknown, constraintName?: string): boolean {
   let current: unknown = error;
