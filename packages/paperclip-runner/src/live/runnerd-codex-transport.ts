@@ -94,6 +94,7 @@ import {
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
+  runAttachToolCatalogByteLimit,
   runAttachToolCatalogBytes,
   initialCatalogRejections,
   type InitialCatalogIdentity,
@@ -1456,6 +1457,7 @@ async function awaitRunnerSuspensionBarrier(input: {
     `command_close_suspend_${randomUUID().replaceAll("-", "")}`;
   if (!existing) input.queueSuspend(commandId);
   let suspendAttempts = 1;
+  let lastPendingStateReadAt: number | null = null;
 
   for (;;) {
     input.pump();
@@ -1494,9 +1496,22 @@ async function awaitRunnerSuspensionBarrier(input: {
     // The Runner exits right after it reports a completed suspend, so its exit
     // is certain before this barrier reads the durable state.
     if (command?.status === "completed") commitExit();
+    if (
+      command?.status !== "completed" &&
+      lastPendingStateReadAt !== null &&
+      Date.now() - lastPendingStateReadAt < RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS
+    ) {
+      await new Promise<void>((resolveWait) =>
+        setTimeout(resolveWait, input.pollIntervalMs ?? 10),
+      );
+      continue;
+    }
     let lifecycle: unknown;
     try {
       const state = await readRunnerState();
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       if (state === undefined) {
         input.pump();
         if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
@@ -1505,14 +1520,20 @@ async function awaitRunnerSuspensionBarrier(input: {
       }
       lifecycle = state.lifecycle;
     } catch {
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       // A remote filesystem can lag the command-result delivery by a small
       // amount. Keep the single close deadline as the fail-closed bound.
     }
     input.pump();
-    if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
+    const latestCommand = input
+      .commands()
+      .find((candidate) => candidate.commandId === commandId);
+    if (latestCommand?.status === "completed") commitExit();
     if (Date.now() >= deadline()) return false;
     if (
-      command?.status === "completed" &&
+      latestCommand?.status === "completed" &&
       lifecycle === "suspended" &&
       Date.now() < deadline()
     ) {
@@ -1542,16 +1563,32 @@ function runnerSuspensionProofRefutation(state: Record<string, unknown>, expecte
   return state.lifecycle === "suspended" ? null : "lifecycle";
 }
 
-function runnerCloseGraceMs(options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs">): number {
+type RemoteRunnerCloseOptions = Pick<
+  CapabilityRunnerdCodexTransportOptions,
+  "externallySandboxed" | "runnerFilesystemRoot"
+>;
+
+function hasRemoteRunnerCloseOptions(options: RemoteRunnerCloseOptions): boolean {
+  return options.runnerFilesystemRoot !== undefined || options.externallySandboxed === true;
+}
+
+function runnerCloseGraceMs(
+  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs"> &
+    RemoteRunnerCloseOptions,
+): number {
   // Native Pi retirement allows thirty seconds for snapshot cleanup and five
-  // for its lifetime fence. Keep a drain round trip and suspension reserve too.
+  // for its lifetime fence. Remote and adopted runners cross plugin/sandbox
+  // RPCs for drain, suspend, and state proof, matching the 30 s recovery grace.
   // Explicit caller deadlines remain authoritative; all settlement proofs stay
   // mandatory even when the provider already completed its task.
-  return options.closeGraceMs ?? (options.provider === "acpx" && options.acpxAgent === "pi" ? 45_000 : 10_000);
+  if (options.closeGraceMs !== undefined) return options.closeGraceMs;
+  if (options.provider === "acpx" && options.acpxAgent === "pi") return 45_000;
+  return hasRemoteRunnerCloseOptions(options) ? 30_000 : 10_000;
 }
 
 const RUNNER_SUSPENSION_PROOF_READ_MS = 30_000;
 const RUNNER_SUSPENSION_PROOF_SETTLE_MS = 3_000;
+const RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS = 5_000;
 const RUNNER_CLOSE_EXIT_PROBE_SLICE_MS = 5_000;
 const RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS = 1_000;
 
@@ -4179,10 +4216,12 @@ function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions):
 export const RUNNER_AUTHORIZED_TOOL_LIMIT = 256;
 export const RUNNER_AUTHORIZED_TOOL_BYTES = 768 * 1024;
 
-export function authorizedToolSet(
+const FIT_PLACEHOLDER_CATALOG_DIGEST = `sha256:${"0".repeat(64)}`;
+
+function authorizedToolSetOperations(
   tools: readonly Readonly<Record<string, unknown>>[],
-): Record<string, unknown> {
-  const operations = tools
+) {
+  return tools
     .map((tool) => ({
       operationId: String(tool.name ?? ""),
       version: 1,
@@ -4197,6 +4236,12 @@ export function authorizedToolSet(
           ? 1
           : 0,
     );
+}
+
+export function authorizedToolSet(
+  tools: readonly Readonly<Record<string, unknown>>[],
+): Record<string, unknown> {
+  const operations = authorizedToolSetOperations(tools);
   return {
     schema: "paperclip.runner.authorized-tools.v1",
     schemaVersion: 1,
@@ -4226,8 +4271,18 @@ export function runnerCodexDynamicToolsFit(
   // large optional catalogs before run.prepare; never raise the protocol caps.
   if (supplied.length > RUNNER_AUTHORIZED_TOOL_LIMIT) return false;
   try {
-    const catalog = authorizedToolSet(supplied);
-    return Buffer.byteLength(JSON.stringify(catalog), "utf8") <= RUNNER_AUTHORIZED_TOOL_BYTES && runAttachToolCatalogFits(catalog, reservedRunAttachBytes);
+    const catalog = {
+      schema: "paperclip.runner.authorized-tools.v1",
+      schemaVersion: 1,
+      catalogDigest: FIT_PLACEHOLDER_CATALOG_DIGEST,
+      operations: authorizedToolSetOperations(supplied),
+    };
+    // Every SHA-256 catalogDigest has the exact same 71-byte ASCII length as
+    // FIT_PLACEHOLDER_CATALOG_DIGEST, and canonicalJson(catalog) produces the
+    // exact same UTF-8 byte length as JSON.stringify(catalog) while enforcing
+    // node/depth/value bounds. Measure once without computing SHA-256.
+    const bytes = runAttachToolCatalogBytes(catalog);
+    return bytes <= RUNNER_AUTHORIZED_TOOL_BYTES && bytes <= runAttachToolCatalogByteLimit(reservedRunAttachBytes);
   } catch {
     return false;
   }
@@ -5424,7 +5479,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const source = structuredClone(episode.source);
     const runner = this.#core.expectedRunner();
     const operation = (async () => {
-      const deadline = Date.now() + runnerCloseGraceMs(this.options);
+      const deadline = Date.now() + this.#effectiveCloseGraceMs();
       this.#controllerDetachedForRestart = true;
       this.#closed = true;
       this.#resolveClosedSignal();
@@ -6200,7 +6255,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#failedCloseCheckpoint = failed;
       throw error;
     }
-    await failed.finish(Date.now() + runnerCloseGraceMs(this.options));
+    await failed.finish(Date.now() + this.#effectiveCloseGraceMs());
   }
 
   async settleCancelledTurn(input: { turnId: string; reason: string }) {
@@ -6292,7 +6347,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #detachControllerOnce(): Promise<void> {
     if (this.#closed) return;
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const deadline = Date.now() + this.#effectiveCloseGraceMs();
     this.#controllerDetachedForRestart = true;
     this.#closed = true;
     this.#resolveClosedSignal();
@@ -6370,15 +6425,75 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
 
+  #resolveCloseBudget(
+    closeStartedAt = Date.now(),
+    priorBudget?: { graceMs: number; drainCapMs: number },
+  ): {
+    graceMs: number;
+    preparationDeadline: number;
+    closeDeadline: number;
+    liveSuspensionTarget: boolean;
+    preStartupConnectedFailure: boolean;
+    drainCapMs: number;
+  } {
+    const adoptedRunner = this.options.adoptExistingRunner;
+    const protocolIntegrityFailed = this.#failure instanceof NativeSessionProtocolIntegrityError;
+    const hasConnectedRunner =
+      typeof this.#core?.activeRunnerConnectionCount === "function" &&
+      this.#core.activeRunnerConnectionCount() > 0;
+    const liveSuspensionTarget =
+      this.#core !== null &&
+      !protocolIntegrityFailed &&
+      (hasConnectedRunner || (adoptedRunner !== undefined && this.#adoptedRunnerAuthenticated));
+    const preStartupConnectedFailure =
+      this.#failure !== null &&
+      !this.#startupComplete &&
+      !protocolIntegrityFailed &&
+      hasConnectedRunner;
+    const configuredGraceMs = runnerCloseGraceMs(this.options);
+    // Failed or aborted pre-startup sessions with no live connected/adopted
+    // runner never need remote suspension proof; keep cleanup within 10 s.
+    // Once close grants a larger budget, keep it monotonic across startup wait.
+    const computedGraceMs =
+      this.options.closeGraceMs !== undefined ||
+      this.#startupComplete ||
+      (this.options.provider === "acpx" && this.options.acpxAgent === "pi") ||
+      liveSuspensionTarget
+        ? configuredGraceMs
+        : Math.min(configuredGraceMs, 10_000);
+    const graceMs = Math.max(priorBudget?.graceMs ?? 0, computedGraceMs);
+    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, graceMs);
+    const computedDrainCapMs =
+      hasRemoteRunnerCloseOptions(this.options) && (this.#startupComplete || liveSuspensionTarget)
+        ? 15_000
+        : 5_000;
+    const drainCapMs = Math.max(priorBudget?.drainCapMs ?? 0, computedDrainCapMs);
+    return {
+      graceMs,
+      preparationDeadline,
+      closeDeadline,
+      liveSuspensionTarget,
+      preStartupConnectedFailure,
+      drainCapMs,
+    };
+  }
+
+  #effectiveCloseGraceMs(): number {
+    return this.#resolveCloseBudget().graceMs;
+  }
+
   async #closeOnce(): Promise<void> {
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const closeStartedAt = Date.now();
+    let fallbackDeadline = this.#resolveCloseBudget(closeStartedAt).closeDeadline;
     try {
-      await this.#closeAndSettle();
+      await this.#closeAndSettle(closeStartedAt, (recomputedDeadline) => {
+        fallbackDeadline = recomputedDeadline;
+      });
       this.#closeFinished = true;
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
-      try { await this.#retireControllerForRecovery(deadline); }
+      try { await this.#retireControllerForRecovery(fallbackDeadline); }
       catch (retirementError) {
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
@@ -6393,12 +6508,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return observed.answered && observed.value === true;
   }
 
-  async #closeAndSettle(): Promise<void> {
+  async #closeAndSettle(
+    closeStartedAt = Date.now(),
+    onCloseDeadline?: (deadline: number) => void,
+  ): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
-    const closeStartedAt = Date.now();
     const timings = this.#closeTimings;
-    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, runnerCloseGraceMs(this.options));
+    const initialBudget = this.#resolveCloseBudget(closeStartedAt);
+    onCloseDeadline?.(initialBudget.closeDeadline);
     let preparationConfirmed = true;
     const attachmentPending = this.#attachmentOperation !== null;
     if (this.#startupOperation !== null || attachmentPending) {
@@ -6407,7 +6525,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await Promise.race([
           Promise.allSettled([this.#startupOperation, this.#attachmentOperation]),
           new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, preparationDeadline - Date.now()));
+            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, initialBudget.preparationDeadline - Date.now()));
           }),
         ]);
       } catch {
@@ -6415,6 +6533,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#startupDrainTimedOut = true;
       } finally { clearTimeout(timer); }
     }
+    const {
+      preparationDeadline,
+      closeDeadline,
+      preStartupConnectedFailure,
+      drainCapMs,
+    } = this.#resolveCloseBudget(closeStartedAt, initialBudget);
+    const semanticWaitDeadline = hasRemoteRunnerCloseOptions(this.options)
+      ? Math.max(closeStartedAt, preparationDeadline - drainCapMs)
+      : preparationDeadline;
+    onCloseDeadline?.(closeDeadline);
     this.#turnStartAdmission?.resolve(false);
     const adoptedRunner = this.options.adoptExistingRunner;
     // A release-parked runner that was claimed, authenticated, and completed
@@ -6472,12 +6600,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Suspend it cleanly when its connection is still open so the next recovery
     // attempt sees a settled suspended state instead of a SIGKILLed "ready"
     // Runner that fails process verification.
-    const preStartupConnectedFailure =
-      this.#failure !== null &&
-      !this.#startupComplete &&
-      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
-      this.#core !== null &&
-      this.#core.activeRunnerConnectionCount() > 0;
     if (
       this.#core !== null &&
       (this.#handle !== null || adoptedRunner !== undefined) &&
@@ -6505,12 +6627,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           cleanupProviderStopConfirmed = await stopProvider();
         }
         // Let an already-admitted tool result reach its original provider
-        // before turn.stop can retire that tool-call identity. This shares the
-        // close preparation deadline; a stuck callback never stalls cleanup.
+        // before turn.stop can retire that tool-call identity, while reserving
+        // the remote drain budget and suspension reserve when closing remotely.
         while (
           !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
-          Date.now() < preparationDeadline
+          Date.now() < semanticWaitDeadline
         ) {
           this.#pumpEventsSafely();
           await new Promise((resolveWait) => setTimeout(resolveWait, 5));
@@ -6528,7 +6650,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const drainStartedAt = Date.now();
         if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
-            Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
+            Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,
           );
         }
@@ -6856,7 +6978,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       } else if (retirementFailed && !releaseFailed && !processStopFailed) {
         this.#pendingCloseCheckpointRetry = {
           checkpoint: async () => {
-            await this.#stopAndDrainAuthority(Date.now() + runnerCloseGraceMs(this.options));
+            await this.#stopAndDrainAuthority(Date.now() + this.#effectiveCloseGraceMs());
             await proveSuspensionLate();
             await checkpoint?.(runnerSettled ? "settled" : "unsettled");
           },

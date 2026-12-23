@@ -47,6 +47,7 @@ import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { budgetWindow, computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
+import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { listPendingBudgetCancellationScopes } from "./heartbeat/budget-cancellation.js";
 import { withBudgetSpan } from "./budget-tracing.js";
@@ -2799,6 +2800,7 @@ export async function reconcileDueBudgetPolicies(db: Db, options: { startup?: bo
 }
 
 export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
+  ensureCostSpendReadCacheHooks(db);
   const mutate = <T>(companyId: string, work: (service: ReturnType<typeof budgetServiceInTransaction>) => Promise<T>,
     scope?: { scopeType: string; scopeId: string }) => withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
       const now = new Date();

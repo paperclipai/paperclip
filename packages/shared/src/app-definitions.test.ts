@@ -2016,7 +2016,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     const dreamdata = getConnectableAppDefinition("dreamdata");
     expect(dreamdata).toBeDefined();
     expect(dreamdata!.name).toBe("Dreamdata");
-    expect(dreamdata!.experimentalFeatureKey).toBe("enableDreamdataConnector");
+    expect(dreamdata!.experimentalFeatureKey).toBeUndefined();
     expect(dreamdata!.branding).toEqual({
       logoUrl: "/brands/apps/dreamdata.png",
     });

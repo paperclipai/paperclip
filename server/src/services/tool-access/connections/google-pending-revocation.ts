@@ -20,7 +20,7 @@ import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type P
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 import * as remoteHttpFetch from "../../remote-http-fetch.js";
 import { managedConnectorConsentSubject, managedConnectorProfile } from "../oauth/client-settings.js";
-import { isSmokeLabOAuthFixture, oauthConfig } from "../oauth/metadata.js";
+import { oauthConfig } from "../oauth/metadata.js";
 import { deleteGoogleContentWhenAccessEnds, isGoogleWorkspaceConnection } from "./google-content-retention.js";
 
 export const GOOGLE_REVOCATION_FIRST_RETRY_MS = 60_000;
@@ -60,7 +60,7 @@ export async function resolveGoogleConnectionRevocationTarget(
     applicationId?: string;
   },
 ): Promise<GoogleConnectionRevocationTarget | null> {
-  if (connection.authKind !== "oauth" || connection.connectionPurpose === "ai" || isSmokeLabOAuthFixture(connection)) {
+  if (connection.authKind !== "oauth" || connection.connectionPurpose === "ai") {
     return null;
   }
   const oauth = oauthConfig(connection);

@@ -600,19 +600,6 @@ const support = await getEmbeddedPostgresTestSupport();
       paperclipCloudConnector: cloudConnector as never,
     });
     const actor = { actorType: "user" as const, actorId: "dreamdata-operator" };
-    await expect(
-      service.connectGalleryApp(
-        company!.id,
-        {
-          galleryKey: "dreamdata",
-          connectionMethodKey: "managed",
-          grantKind: "user",
-        },
-        actor,
-      ),
-    ).rejects.toMatchObject({ status: 403 });
-
-    await instanceSettingsService(db).updateExperimental({ enableDreamdataConnector: true });
     const connected = await service.connectGalleryApp(
       company!.id,
       {

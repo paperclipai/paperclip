@@ -29,60 +29,33 @@ async function writeSkillDir(skillDir: string, name: string) {
 }
 
 describe("company skill import source parsing", () => {
-  it("parses a skills.sh command without executing shell input", () => {
-    const parsed = parseSkillImportSourceInput(
-      "npx skills add https://github.com/vercel-labs/skills --skill find-skills",
+  it.each([
+    "npx skills add https://github.com/vercel-labs/skills --skill find-skills",
+    "npx skills add https://github.com/remotion-dev/skills --skill remotion-best-practices",
+    "npx skills add Vercel-Labs/Agent-Browser --skill agent-browser -g",
+    "https://skills.sh/google-labs-code/stitch-skills/design-md",
+    "https://skills.sh/vercel-labs/skills",
+    "https://www.skills.sh/vercel-labs/skills",
+    "https://skills.sh./vercel-labs/skills",
+    "https://www.skills.sh./vercel-labs/skills",
+    "http://skills.sh/vercel-labs/skills",
+  ])("rejects skills.sh import source %s", (source) => {
+    expect(() => parseSkillImportSourceInput(source)).toThrow(
+      "Importing skills from skills.sh is not supported. Use a GitHub URL, HTTPS URL, or local path instead.",
     );
+  });
 
-    expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.requestedSkillSlug).toBe("find-skills");
-    expect(parsed.originalSkillsShUrl).toBeNull();
+  it("does not rewrite 3-segment owner/repo/skill shorthand to GitHub or skills.sh", () => {
+    const parsed = parseSkillImportSourceInput("vercel-labs/skills/find-skills");
+
+    expect(parsed.resolvedSource).toBe("vercel-labs/skills/find-skills");
     expect(parsed.warnings).toEqual([]);
   });
 
-  it("parses owner/repo/skill shorthand as skills.sh-managed", () => {
-    const parsed = parseSkillImportSourceInput("vercel-labs/skills/find-skills");
-
-    expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.requestedSkillSlug).toBe("find-skills");
-    expect(parsed.originalSkillsShUrl).toBe("https://skills.sh/vercel-labs/skills/find-skills");
-  });
-
-  it("resolves skills.sh URL with org/repo/skill to GitHub repo and preserves original URL", () => {
-    const parsed = parseSkillImportSourceInput(
-      "https://skills.sh/google-labs-code/stitch-skills/design-md",
-    );
-
-    expect(parsed.resolvedSource).toBe("https://github.com/google-labs-code/stitch-skills");
-    expect(parsed.requestedSkillSlug).toBe("design-md");
-    expect(parsed.originalSkillsShUrl).toBe("https://skills.sh/google-labs-code/stitch-skills/design-md");
-  });
-
-  it("resolves skills.sh URL with org/repo (no skill) to GitHub repo and preserves original URL", () => {
-    const parsed = parseSkillImportSourceInput(
-      "https://skills.sh/vercel-labs/skills",
-    );
-
-    expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.requestedSkillSlug).toBeNull();
-    expect(parsed.originalSkillsShUrl).toBe("https://skills.sh/vercel-labs/skills");
-  });
-
-  it("parses skills.sh commands whose requested skill differs from the folder name", () => {
-    const parsed = parseSkillImportSourceInput(
-      "npx skills add https://github.com/remotion-dev/skills --skill remotion-best-practices",
-    );
-
-    expect(parsed.resolvedSource).toBe("https://github.com/remotion-dev/skills");
-    expect(parsed.requestedSkillSlug).toBe("remotion-best-practices");
-    expect(parsed.originalSkillsShUrl).toBeNull();
-  });
-
-  it("does not set originalSkillsShUrl for owner/repo shorthand", () => {
+  it("resolves owner/repo shorthand to GitHub", () => {
     const parsed = parseSkillImportSourceInput("vercel-labs/skills");
 
     expect(parsed.resolvedSource).toBe("https://github.com/vercel-labs/skills");
-    expect(parsed.originalSkillsShUrl).toBeNull();
   });
 
   it("rejects secret-bearing remote URLs without echoing the secret", () => {
@@ -112,7 +85,6 @@ describe("company skill import source parsing", () => {
     expect(parsed.resolvedSource).toBe(
       "https://github.com/vercel-labs/agent-browser/blob/main/skills/Upper/SKILL.MD",
     );
-    expect(parsed.originalSkillsShUrl).toBeNull();
   });
 });
 

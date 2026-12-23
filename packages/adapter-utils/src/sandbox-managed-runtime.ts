@@ -957,12 +957,14 @@ async function persistDurableSeedArchive(input: {
   }
 }
 
+const EMPTY_POSIX_TAR_EOF_BLOCK = Buffer.alloc(1024);
+
 async function execTar(args: string[]): Promise<void> {
+  const env = process.platform === "darwin" && process.env.COPYFILE_DISABLE !== "1"
+    ? { ...process.env, COPYFILE_DISABLE: "1" }
+    : process.env;
   await execFile("tar", args, {
-    env: {
-      ...process.env,
-      COPYFILE_DISABLE: "1",
-    },
+    env,
     maxBuffer: 32 * 1024 * 1024,
   });
 }
@@ -973,6 +975,13 @@ export async function createTarballFromDirectory(input: {
   exclude?: string[];
   followSymlinks?: boolean;
 }): Promise<void> {
+  const entries = await fs.readdir(input.localDir);
+  if (entries.length === 0) {
+    // An empty POSIX/USTAR archive is two 512-byte zero blocks. Writing it
+    // directly avoids spawning a `tar` subprocess and temp dir for empty dirs.
+    await fs.writeFile(input.archivePath, EMPTY_POSIX_TAR_EOF_BLOCK);
+    return;
+  }
   const excludeArgs = ["._*", ...(input.exclude ?? [])].flatMap((entry) => ["--exclude", entry]);
   // Archive the directory's top-level entries BY NAME rather than ".". Archiving
   // "." embeds a "./" self-entry whose mode/mtime tar then tries to restore onto
@@ -984,10 +993,7 @@ export async function createTarballFromDirectory(input: {
   // matches and any named entry it matches.
   await withTempDir("paperclip-tar-list-", async (directory) => {
     const list = path.join(directory, "entries.nul");
-    const file = await fs.open(list, "wx", 0o600);
-    try {
-      for await (const entry of await fs.opendir(input.localDir)) await file.writeFile(`${entry.name}\0`);
-    } finally { await file.close(); }
+    await fs.writeFile(list, `${entries.join("\0")}\0`, { mode: 0o600, flag: "wx" });
     await execTar(["-c", "--no-xattrs", ...(input.followSymlinks ? ["-h"] : []),
       "-f", input.archivePath, "-C", input.localDir, ...excludeArgs, "--null", "-T", list]);
   });

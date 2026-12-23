@@ -4,12 +4,13 @@ import { getConnectableAppDefinition, credentialConfigPath } from "./app-definit
 import { INSTANCE_FEATURE_CATALOG } from "./feature-catalog.js";
 import { instanceExperimentalSettingsSchema, patchInstanceExperimentalSettingsSchema } from "./validators/instance.js";
 
-describe("experimental memory connectors", () => {
-  it("defaults off and preserves patch semantics", () => {
-    expect(instanceExperimentalSettingsSchema.parse({}).enableMemoryConnectors).toBe(false);
+describe("memory connectors", () => {
+  it("defaults the retired compatibility key on and preserves patch semantics", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableMemoryConnectors).toBe(true);
     expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableMemoryConnectors");
     expect(patchInstanceExperimentalSettingsSchema.parse({ enableMemoryConnectors: true })).toEqual({ enableMemoryConnectors: true });
-    expect(INSTANCE_FEATURE_CATALOG.enableMemoryConnectors).toMatchObject({ tier: "managed", selfHostedDefault: false, cloudDefault: false });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMemoryConnectors: false })).toEqual({ enableMemoryConnectors: false });
+    expect(INSTANCE_FEATURE_CATALOG.enableMemoryConnectors).toMatchObject({ tier: "managed", selfHostedDefault: true, cloudDefault: true });
     expect(isMemoryConnectorId("notion")).toBe(false);
   });
   it.each(MEMORY_CONNECTOR_IDS)("has a supported, branded %s setup method", (slug) => {

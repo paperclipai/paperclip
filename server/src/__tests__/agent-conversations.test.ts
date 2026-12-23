@@ -42,6 +42,7 @@ import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-uti
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   AGENT_CHAT_DIRECTIVE,
+  renderAgentChatDirective,
   conversationNativeDecision,
   deliverConversationComments,
   conversationReplay,
@@ -987,6 +988,16 @@ describe("conversation execution wake policy", () => {
 });
 
 describe("chat prompt policy", () => {
+  it("renders one canonical company-prefixed chat directive and isolates its foldable reference", () => {
+    const rendered = renderAgentChatDirective("ACME");
+    expect(rendered.text).toBe(AGENT_CHAT_DIRECTIVE.replaceAll("/<prefix>/", "/ACME/"));
+    expect(rendered.reference).toContain("Write replies for the person, not for the API.");
+    expect(rendered.reference).not.toContain("When the person asks for a terminal or CLI command,");
+    expect(rendered.text.startsWith(rendered.reference)).toBe(true);
+    expect(rendered.text.slice(rendered.reference.length)).toMatch(/^\n\nWhen the person asks for a terminal or CLI command,/);
+    expect(renderAgentChatDirective().text).toBe(AGENT_CHAT_DIRECTIVE);
+  });
+
   it("tells chat to name records the way the person sees them instead of raw IDs, internal codes, tool names or server paths", () => {
     expect(AGENT_CHAT_DIRECTIVE).toContain("give the specific reason returned by the platform, in plain words");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Write replies for the person, not for the API.");

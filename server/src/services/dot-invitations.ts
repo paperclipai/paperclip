@@ -2,7 +2,7 @@ import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { activityLog, agents, companies, dotAgentBindings, type Db } from "@paperclipai/db";
 import { agentService } from "./agents.js";
 import { createAgentLifecycle, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { withDedicatedDbConnection } from "@paperclipai/db";
+import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 import { approvalService } from "./approvals.js";
 import { accessService } from "./access.js";
 import { agentInstructionsService } from "./agent-instructions.js";
@@ -43,8 +43,7 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
       if (!await dotRunnerBroker(db).enabled(provider)) throw unprocessable(`Enable ${providerName} in experimental settings.`);
       const database = db;
       const lockKey = `paperclip:${source}:${companyId}:${operatorId}`;
-      return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
-        await lock.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+      return withSingleAdvisoryLock(db, lockKey, {}, async () => {
         // SQL locking also serializes retries on different control-plane replicas.
         const [company] = await database.select().from(companies).where(eq(companies.id, companyId));
         if (!company) throw notFound("Company not found");
@@ -92,7 +91,7 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
         });
         scheduleAgentLifecycle(db, created.id);
         return describe(created, database);
-      }));
+      });
     },
   };
 }

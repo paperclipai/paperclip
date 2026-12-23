@@ -12,7 +12,6 @@ import {
   issueComments,
   statusCards,
   statusCardUpdates,
-  withDedicatedDbConnection,
   type Db,
 } from "@paperclipai/db";
 import type {
@@ -30,6 +29,7 @@ import { builtInAgentService } from "./built-in-agents.js";
 import { companySearchService } from "./company-search.js";
 import { executeIssuePostCommitActions, issueService, type IssuePostCommitAction } from "./issues.js";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 import { SUMMARIZER_BUILT_IN_KEY } from "./summary-slots.js";
 import {
   buildStatusCardFingerprint,
@@ -912,28 +912,32 @@ export function statusCardService(
       // event may preempt a genuine future deadline, so serialize scheduler
       // evaluation across connections without holding a row lock while the
       // existing issue/card services commit through their own transactions.
-      await withDedicatedDbConnection(db, connection => connection.transaction(async lockTx => {
-        const [lock] = await lockTx.execute<{ acquired: boolean }>(
-          sql`select pg_try_advisory_xact_lock(hashtextextended(${candidate.id}, 0)) as acquired`,
-        );
-        if (!lock?.acquired) { deferredCompanyIds.add(candidate.companyId); return; }
-        const claimUntil = new Date(now.getTime() + 5 * 60 * 1000);
-        const [claimed] = await mutate(candidate.companyId, tx => tx.update(statusCards).set({ nextEvalAt: claimUntil, nextEvalReason: "retry" })
-          .where(and(eq(statusCards.id, candidate.id), isNull(statusCards.archivedAt), isNull(statusCards.generatingIssueId),
-            candidate.nextEvalAt ? eq(statusCards.nextEvalAt, candidate.nextEvalAt) : isNull(statusCards.nextEvalAt)))
-          .returning());
-        if (!claimed) return;
-        evaluated += 1;
-        try {
-          const result = await requestRefresh(claimed.id, { trigger: claimed.refreshPolicy.mode === "reactive" ? "reactive" : "interval", now });
-          if (result.enqueued && result.generatingIssue) enqueued.push({ cardId: claimed.id, generatingIssue: result.generatingIssue });
-        } catch (err) {
-          logger.warn(
-            { err, cardId: claimed.id, companyId: claimed.companyId },
-            "status card scheduled refresh failed",
-          );
-        }
-      }));
+      await withSingleAdvisoryLock(
+        db,
+        candidate.id,
+        {
+          tryOnly: true,
+          onBusy: () => { deferredCompanyIds.add(candidate.companyId); },
+        },
+        async () => {
+          const claimUntil = new Date(now.getTime() + 5 * 60 * 1000);
+          const [claimed] = await mutate(candidate.companyId, tx => tx.update(statusCards).set({ nextEvalAt: claimUntil, nextEvalReason: "retry" })
+            .where(and(eq(statusCards.id, candidate.id), isNull(statusCards.archivedAt), isNull(statusCards.generatingIssueId),
+              candidate.nextEvalAt ? eq(statusCards.nextEvalAt, candidate.nextEvalAt) : isNull(statusCards.nextEvalAt)))
+            .returning());
+          if (!claimed) return;
+          evaluated += 1;
+          try {
+            const result = await requestRefresh(claimed.id, { trigger: claimed.refreshPolicy.mode === "reactive" ? "reactive" : "interval", now });
+            if (result.enqueued && result.generatingIssue) enqueued.push({ cardId: claimed.id, generatingIssue: result.generatingIssue });
+          } catch (err) {
+            logger.warn(
+              { err, cardId: claimed.id, companyId: claimed.companyId },
+              "status card scheduled refresh failed",
+            );
+          }
+        },
+      );
     }
     return { evaluated, enqueued, deferredCompanyIds };
   }
@@ -1050,7 +1054,10 @@ export function statusCardService(
           inputTokens: sql<number>`coalesce(sum(${costEvents.inputTokens}), 0)::int`,
           outputTokens: sql<number>`coalesce(sum(${costEvents.outputTokens}), 0)::int`,
           costCents: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-        }).from(costEvents).where(eq(costEvents.heartbeatRunId, actor.runId))
+        }).from(costEvents).where(and(
+          eq(costEvents.companyId, current.companyId),
+          eq(costEvents.heartbeatRunId, actor.runId),
+        ))
         : [];
       const existingUpdate = await tx.select().from(statusCardUpdates)
         .where(eq(statusCardUpdates.generationIssueId, input.generationIssueId))

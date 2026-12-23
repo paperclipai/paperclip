@@ -871,9 +871,9 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {(onInvite || onHireFoundry) && (
+                  {(onInvite || (onHireFoundry && experimental.data?.enableAzureFoundry === true)) && (
                     <div className="flex flex-wrap items-center gap-4 pt-1">
-                      {onHireFoundry && (
+                      {onHireFoundry && experimental.data?.enableAzureFoundry === true && (
                         <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
                           Hire from Microsoft Foundry
                         </Button>

@@ -5539,24 +5539,10 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           <DialogHeader>
             <DialogTitle>Add a skill source</DialogTitle>
             <DialogDescription>
-              Paste a local path, GitHub URL, or `skills.sh` command into the field first.
+              Paste a local path, GitHub URL, or HTTPS URL into the field first.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-sm">
-            <a
-              href="https://skills.sh"
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-start justify-between rounded-md border border-border px-3 py-3 text-foreground no-underline transition-colors hover:bg-accent/40"
-            >
-              <span>
-                <span className="block font-medium">Browse skills.sh</span>
-                <span className="mt-1 block text-muted-foreground">
-                  Find install commands and paste one here.
-                </span>
-              </span>
-              <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-            </a>
             <a
               href="https://github.com/search?q=SKILL.md&type=code"
               target="_blank"
@@ -5605,7 +5591,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           <DialogHeader>
             <DialogTitle>Import a skill</DialogTitle>
             <DialogDescription>
-              Paste a local path, GitHub URL, or `skills.sh` command to import a skill into this organization.
+              Paste a local path, GitHub URL, or HTTPS URL to import a skill into this organization.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -5613,25 +5599,13 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
               <Input
                 value={source}
                 onChange={(event) => setSource(event.target.value)}
-                placeholder="Paste path, GitHub URL, or skills.sh command"
+                placeholder="Paste path, GitHub URL, or HTTPS URL"
                 className="h-9 rounded-none border-0 px-0 shadow-none focus-visible:ring-0"
               />
               <Button size="sm" onClick={handleAddSkillSource} disabled={importSkill.isPending}>
                 {importSkill.isPending ? <RefreshCw className="h-4 w-4 animate-spin" /> : "Import"}
               </Button>
             </div>
-            <a
-              href="https://skills.sh"
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-start justify-between rounded-md border border-border px-3 py-3 text-sm text-foreground no-underline transition-colors hover:bg-accent/40"
-            >
-              <span>
-                <span className="block font-medium">Browse skills.sh</span>
-                <span className="mt-1 block text-muted-foreground">Find install commands and paste one here.</span>
-              </span>
-              <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-            </a>
             <a
               href="https://github.com/search?q=SKILL.md&type=code"
               target="_blank"

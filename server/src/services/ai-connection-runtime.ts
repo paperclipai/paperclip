@@ -36,6 +36,7 @@ import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigrav
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
 import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
+import type { ManagedAiRuntimeCleanupOptions } from "./plugin-ai-lease-handover.js";
 import {
   defaultEntraTokenCache,
   EntraTokenError,
@@ -728,22 +729,30 @@ export async function prepareManagedAiRuntime(
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
     const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPluginManaged ? `plugin-ai:${routing!.pluginKey}:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
+    let pluginLeaseReleased = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
-    const removeHome = async () => {
-      await releaseFoundryProxy?.();
-      await releasePluginAi?.();
-      if (home) await rm(home, { recursive: true, force: true });
-      homeRemoved = true;
-      releaseCredentialHome?.();
+    const removeHome = async (options?: ManagedAiRuntimeCleanupOptions) => {
+      if (!options?.preservePluginLease && !pluginLeaseReleased) {
+        await releasePluginAi?.();
+        pluginLeaseReleased = true;
+      }
+      if (!homeRemoved) {
+        await releaseFoundryProxy?.();
+        if (home) await rm(home, { recursive: true, force: true });
+        homeRemoved = true;
+        releaseCredentialHome?.();
+      }
     };
     let cleanupRunning: Promise<void> | undefined;
-    const cleanupRuntime = (): Promise<void> => cleanupRunning ??= (async () => {
-      if (homeRemoved) return;
-      const cleanup = async () => {
-        if (removalOnly) {
-          await removeHome();
+    const cleanupRuntime = async (options?: ManagedAiRuntimeCleanupOptions): Promise<void> => {
+      while (cleanupRunning) await cleanupRunning;
+      if (homeRemoved && (options?.preservePluginLease || pluginLeaseReleased || !releasePluginAi)) return;
+      cleanupRunning = (async () => {
+        const cleanup = async () => {
+        if (removalOnly || homeRemoved) {
+          await removeHome(options);
           return;
         }
         let googleRecovery: ReturnType<typeof quotaCredentialRecovery> | undefined;
@@ -751,7 +760,9 @@ export async function prepareManagedAiRuntime(
         try {
           if (subscriptionFile) {
             const incoming = antigravitySubscription
-              ? sanitizeAntigravityCredential(await readLocalAiCredentialFile(authFile)) : undefined;
+              ? await readLocalAiCredentialFile(authFile).then(sanitizeAntigravityCredential)
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)))
+              : undefined;
             if (antigravitySubscription && incoming !== originalCredential) {
               const accountEmail = selection.grant.providerTenant?.name;
               if (!credentialRef || !freshness || !accountEmail) throw new Error("The selected Google credential recovery authority is unavailable");
@@ -780,7 +791,8 @@ export async function prepareManagedAiRuntime(
                   refreshedCredential: incoming!, managedHome: providerHome,
                   accountEmail: selection.grant.providerTenant?.name,
                 })
-              : await readFile(authFile, "utf8");
+              : await readFile(authFile, "utf8")
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)));
             if (googleRecovery) {
               const pending = await googleRecovery.read();
               if (!pending?.google) throw new Error("The Google credential recovery journal is unavailable");
@@ -877,7 +889,7 @@ export async function prepareManagedAiRuntime(
           // A committed save, intentional generation discard, or encrypted
           // recovery handoff must own the refresh before deleting its home.
           removalOnly = true;
-          await removeHome();
+          await removeHome(options);
         } catch (error) {
           if (!durableGoogleRefresh && !removalOnly) throw error;
           // Once native retirement and encrypted fsync transfer ownership, the
@@ -886,7 +898,7 @@ export async function prepareManagedAiRuntime(
             removalOnly = true;
             deferredWriteback = { cause: error };
           }
-          await removeHome();
+          await removeHome(options);
           if (deferredWriteback) throw new RetiredCredentialRecoveryError(deferredWriteback.cause);
         }
       };
@@ -895,10 +907,13 @@ export async function prepareManagedAiRuntime(
         return await (antigravitySubscription
           ? withAccountHomeSecretMutationLock(undefined, input.companyId, cleanup) : cleanup());
       } catch (error) {
-        if (retainedCleanupScope && !homeRemoved) retainAiCredentialCleanup({ scope: retainedCleanupScope, home: providerHome, cleanup: cleanupRuntime });
+        if (retainedCleanupScope && !homeRemoved) retainAiCredentialCleanup({ scope: retainedCleanupScope, home: providerHome, cleanup: options?.preservePluginLease ? cleanupPreservingPluginLease : cleanupRuntime });
         throw error;
       }
-    })().finally(() => { cleanupRunning = undefined; });
+      })().finally(() => { cleanupRunning = undefined; });
+      return cleanupRunning;
+    };
+    const cleanupPreservingPluginLease = () => cleanupRuntime({ preservePluginLease: true });
     return {
       sessionIdentity,
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),

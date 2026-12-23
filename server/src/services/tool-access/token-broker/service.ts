@@ -4,13 +4,15 @@ import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import type { ConnectionTokenIssuanceOutcome, ConnectionTokenRequest, ConnectionTokenResponse } from "@paperclipai/shared";
 import { forbidden, HttpError, notFound, unprocessable } from "../../../errors.js";
 import { connectionSourceSlug } from "@paperclipai/shared";
+import { agentLowTrustPermissionsSql } from "../connection-access-boundary.js";
 import { pluginAppCatalogFor } from "../../plugin-app-catalog.js";
 import { secretService } from "../../secrets.js";
 import { toolAccessPolicyService } from "../../tool-access-policy.js";
+import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 import type { ToolAccessAudit } from "../audit.js";
 import { createTokenBrokerAdmission, lockAuthorizedBrokerResponsibleMembership } from "./admission.js";
 import { createTokenIssuanceRecorder } from "./issuance.js";
@@ -39,11 +41,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
   async function getConnectionApplication(
     connection: typeof toolConnections.$inferSelect,
   ) {
-    const [application] = await db
-      .select()
-      .from(toolApplications)
-      .where(eq(toolApplications.id, connection.applicationId));
-    return application ?? null;
+    return readCachedToolApplicationById(db, connection.applicationId);
   }
   return {
     loadBrokerRunContext,
@@ -155,7 +153,19 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
           and(
             eq(toolConnectionInstalls.companyId, connection.companyId),
             eq(toolConnectionInstalls.connectionId, connection.id),
-            sql`((${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${connection.companyId}) or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${input.agentId}))`,
+            sql`(
+              (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${input.agentId})
+              or (
+                ${toolConnectionInstalls.targetType} = 'company'
+                and ${toolConnectionInstalls.targetId} = ${connection.companyId}
+                and not exists (
+                  select 1 from ${agents}
+                  where ${agents.id} = ${input.agentId}
+                    and ${agents.companyId} = ${connection.companyId}
+                    and ${agentLowTrustPermissionsSql(agents.permissions)}
+                )
+              )
+            )`,
           ),
         )
         .limit(1);

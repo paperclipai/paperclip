@@ -39,8 +39,8 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const { hidden: hiddenSettings } = useHiddenSettings();
   const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: instanceSettingsApi.getExperimental });
   const dotHidden = hidesExperimentalSetting(hiddenSettings, "enableOpenAiDot");
-  const grokHidden = (!experimental.data?.enableGrokBot && hidesExperimentalSetting(hiddenSettings, "enableGrokBot"))
-    || (!experimental.data?.enableNativeRunner && hidesExperimentalSetting(hiddenSettings, "enableNativeRunner"));
+  const grokManaged = hidesExperimentalSetting(hiddenSettings, "enableGrokBot") || experimental.data?.managedKeys?.enableGrokBot?.managed;
+  const runnerManaged = hidesExperimentalSetting(hiddenSettings, "enableNativeRunner") || experimental.data?.managedKeys?.enableNativeRunner?.managed;
   const museHidden = (!experimental.data?.enableMuse && hidesExperimentalSetting(hiddenSettings, "enableMuse"))
     || (!experimental.data?.enableNativeRunner && hidesExperimentalSetting(hiddenSettings, "enableNativeRunner"));
   const dotDisabledReason = experimental.isPending ? "Loading available agents…"
@@ -50,12 +50,16 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         ? "OpenAI Dot is managed by your hosting operator. Contact support to request access."
         : "Enable OpenAI Dot in experimental settings."
       : undefined;
-  const grokDisabledReason = experimental.isPending ? "Loading available agents…" : experimental.error ? "Unable to load experimental settings."
-    : !experimental.data?.enableGrokBot || !experimental.data.enableNativeRunner
-      ? grokHidden
-        ? "Grok Bot is managed by your hosting operator. Contact support to request access."
-        : "Enable Grok Bot and Paperclip Runner in experimental settings."
-      : undefined;
+  const grokDisabledReason = experimental.isPending ? "Loading available agents…"
+    : experimental.error ? "Unable to load Grok Bot settings. Try again after refreshing."
+    : [
+        !experimental.data?.enableGrokBot && (grokManaged
+          ? "Grok Bot is managed by your hosting operator. Contact support to request access."
+          : "Enable Grok Bot in Settings → General."),
+        !experimental.data?.enableNativeRunner && (runnerManaged
+          ? "Contact your hosting operator to enable Paperclip Runner."
+          : "Enable Paperclip Runner in Settings → Experimental."),
+      ].filter(Boolean).join(" ") || undefined;
   const museDisabledReason = museHidden
     ? "Muse is managed by your hosting operator. Contact support to request access."
     : "Enable Muse and Paperclip Runner in experimental settings to connect your personal Muse.";
@@ -241,7 +245,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     && !invitation;
   const missingPublicOrigin = !!invitation && muse.state.isSuccess && !muse.state.data.publicOrigin;
   const errorMessage = missingPublicOrigin ? "This instance has no public HTTPS URL for Muse. Ask your instance administrator to configure a stable public HTTPS address, then refresh setup. Muse cannot connect through a local-only address." : operatorRequired ? "Use an authenticated Paperclip instance with a public HTTPS URL and a company operator account. Local trusted access alone cannot connect Muse." : error?.message;
-  return <ExternalAgentInviteContent preset="muse" companyName={companyName} prompt={muse.pairing?.setupInstruction ?? ""}
+  return <ExternalAgentInviteContent preset="muse" companyName={companyName} museAgentName={invitation?.agent.name} prompt={muse.pairing?.setupInstruction ?? ""}
     connection={{ phase: "waiting" }} museConnection={invitation && !missingPublicOrigin && (muse.state.data || (muse.state.status === "error")) ? connection : undefined} busy={busy} error={identity.failed ? "Unable to confirm your account. Refresh to resume Muse setup." : errorMessage}
     approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
     museDraft={!invitation && resume.isSuccess && identity.settled ? draft : undefined}

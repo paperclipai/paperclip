@@ -15023,22 +15023,14 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
-  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("rejects %s setup before creating credentials when memory connectors are disabled", async (provider) => {
+  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("always includes %s in the gallery even after legacy disable patches", async (provider) => {
     const company = await createCompany(db);
-    const service = createTestToolAccessService(db);
     await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
-    try {
-      const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
-      expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(false);
-      await expect(service.connectGalleryApp(company.id, { galleryKey: provider })).rejects.toMatchObject({ status: 403, details: { code: "memory_connectors_disabled" } });
-      expect(await db.select().from(toolConnections).where(eq(toolConnections.companyId, company.id))).toHaveLength(0);
-      expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id))).toHaveLength(0);
-    } finally {
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
-    }
+    const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
+    expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(true);
   });
 
-  it("rotates an existing Mem0 key while new memory setup is disabled", async () => {
+  it("rotates an existing Mem0 key", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     mockToolsList([{ name: "search_memories", annotations: { readOnlyHint: true } }]);
@@ -15046,15 +15038,10 @@ describeEmbeddedPostgres("tool access service", () => {
       galleryKey: "mem0", credentialValues: { "credentials.authorization": "old-key" },
     });
     await db.update(toolConnections).set({ status: "active" }).where(eq(toolConnections.id, connected.connectionId));
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
-    try {
-      const result = await service.reconnectGalleryApp(connected.connectionId, company.id,
-        { credentialValues: { "credentials.authorization": "new-key" } });
-      expect(result.connection.id).toBe(connected.connectionId);
-      expect(result.connection.healthStatus).toBe("ok");
-    } finally {
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
-    }
+    const result = await service.reconnectGalleryApp(connected.connectionId, company.id,
+      { credentialValues: { "credentials.authorization": "new-key" } });
+    expect(result.connection.id).toBe(connected.connectionId);
+    expect(result.connection.healthStatus).toBe("ok");
   });
 
   it("keeps active Cognee tools available during a transient Cloud probe outage", async () => {
@@ -17950,202 +17937,6 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(genericGrant.providerTenant?.oauth).toMatchObject({
       scopes: ["tools.read", "tools.write"],
       scopeSource: "requested_fallback",
-    });
-  });
-
-  it("blocks Smoke Lab OAuth issuer URLs from the normal tool OAuth secret pipeline", async () => {
-    const company = await createCompany(db);
-    const service = createTestToolAccessService(db);
-    const smokeAuthorizeUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/authorize`;
-    const smokeTokenUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/token`;
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: `smoke-oauth-masquerade-${randomUUID()}`,
-        name: "Smoke OAuth masquerade",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke OAuth masquerade connection",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: false,
-        healthStatus: "unchecked",
-        config: {
-          url: "http://127.0.0.1:3100/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            authorizationUrl: smokeAuthorizeUrl,
-            tokenUrl: smokeTokenUrl,
-            scopes: ["repo", "user:email", "offline_access"],
-          },
-        },
-        transportConfig: { url: "http://127.0.0.1:3100/mcp" },
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    await expect(
-      service.startOAuth(company.id, connection!.id, {
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(0);
-
-    await db.insert(toolOauthStates).values({
-      state: "legacy-smoke-state",
-      companyId: company.id,
-      connectionId: connection!.id,
-      codeVerifier: "legacy-smoke-code-verifier",
-      createdByActorType: "user",
-      createdByActorId: "board",
-      createdBySessionId: null,
-      expiresAt: new Date(Date.now() + 60_000),
-    });
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockRejectedValue(
-        new Error("smoke OAuth token endpoint must not be called"),
-      );
-
-    await expect(
-      service.completeOAuthCallback({
-        state: "legacy-smoke-state",
-        code: "smoke-code",
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection!.credentialSecretRefs).toEqual([]);
-    await expect(db.select().from(companySecretBindings)).resolves.toHaveLength(
-      0,
-    );
-    await expect(db.select().from(companySecrets)).resolves.toHaveLength(0);
-  });
-
-  it("starts OAuth only for the marked Smoke Lab HTTP fixture", async () => {
-    const company = await createCompany(db);
-    await grantBoardUser(db, company.id, "board", ["tools:manage_connections"]);
-    const service = createTestToolAccessService(db);
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: "paperclip.smoke-lab.http-fixture",
-        name: "Smoke Lab HTTP MCP fixture",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke Lab HTTP MCP fixture",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: true,
-        healthStatus: "ok",
-        config: {
-          smokeLabFixture: "oauth-http",
-          url: "http://smoke-fixture.test/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            smokeLabFixture: true,
-            scopes: ["smoke:openid", "smoke:profile", "smoke:email"],
-          },
-        },
-        transportConfig: {},
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    const result = await service.startOAuth(company.id, connection!.id, {
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    const authorizationUrl = new URL(result.authorizationUrl);
-    expect(`${authorizationUrl.origin}${authorizationUrl.pathname}`).toBe(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/authorize`,
-    );
-    expect(authorizationUrl.searchParams.get("client_id")).toBe(
-      "paperclip-smoke-lab",
-    );
-    expect(authorizationUrl.searchParams.get("scope")).toBe(
-      "smoke:openid smoke:profile smoke:email",
-    );
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(1);
-
-    const state = authorizationUrl.searchParams.get("state");
-    expect(state).toBeTruthy();
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (url) => {
-        if (String(url).endsWith("/smoke-lab/oauth/token")) {
-          return {
-            ok: true,
-            json: async () => ({
-              access_token: "smoke-access-token",
-              refresh_token: "smoke-refresh-token",
-              token_type: "Bearer",
-              scope: "smoke:openid smoke:profile smoke:email",
-            }),
-          } as Response;
-        }
-        if (String(url) === "http://smoke-fixture.test/mcp") {
-          return mcpHttpResponse(catalogResponse([
-                { name: "todo.list", annotations: { readOnlyHint: true } },
-              ]));
-        }
-        throw new Error(`unexpected fetch ${String(url)}`);
-      });
-
-    await service.completeOAuthCallback({
-      state: state!,
-      code: "smoke-code",
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/token`,
-    );
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      "http://smoke-fixture.test/mcp",
-    );
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection).toMatchObject({ enabled: true });
-    expect(updatedConnection!.config).toMatchObject({
-      oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
     });
   });
 
