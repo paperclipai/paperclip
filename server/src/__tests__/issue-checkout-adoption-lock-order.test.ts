@@ -4,24 +4,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-// Pause the first transaction that announces a status-card change. In the
+// Pause the first transaction right before updating the issue row. In the
 // unowned-checkout adoption, that happens between the run lock and the issue
 // update, which is the window where a concurrent issue -> run locker can join.
-const pauseGate = vi.hoisted(() => ({ armed: false, reached: () => {}, release: Promise.resolve() }));
-vi.mock("../services/status-card-notifications.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/status-card-notifications.js")>();
-  return {
-    ...actual,
-    notifyStatusCardIssueChange: async (...args: Parameters<typeof actual.notifyStatusCardIssueChange>) => {
-      if (pauseGate.armed) {
-        pauseGate.armed = false;
-        pauseGate.reached();
-        await pauseGate.release;
-      }
-      return actual.notifyStatusCardIssueChange(...args);
-    },
-  };
-});
+const pauseGate = { armed: false, reached: () => {}, release: Promise.resolve() };
 
 const { issueService } = await import("../services/issues.js");
 
@@ -41,7 +27,51 @@ describeEmbeddedPostgres("checkout adoption lock order", () => {
     await database?.cleanup();
   });
 
-  const newService = () => issueService(db);
+  const newService = () => {
+    const wrappedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (cb: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+            target.transaction(async (tx) => {
+              const wrappedTx = new Proxy(tx, {
+                get(txTarget, txProp, txReceiver) {
+                  if (txProp === "update") {
+                    return (...args: unknown[]) => {
+                      const builder = (txTarget.update as (...a: unknown[]) => Record<string, unknown>)(...args);
+                      if (!pauseGate.armed) return builder;
+                      const origSet = builder.set as (...a: unknown[]) => Record<string, unknown>;
+                      builder.set = (...setArgs: unknown[]) => {
+                        const setBuilder = origSet.apply(builder, setArgs);
+                        const origWhere = setBuilder.where as (...a: unknown[]) => Record<string, unknown>;
+                        setBuilder.where = (...whereArgs: unknown[]) => {
+                          const whereBuilder = origWhere.apply(setBuilder, whereArgs);
+                          const origReturning = whereBuilder.returning as (...a: unknown[]) => Promise<unknown>;
+                          whereBuilder.returning = async (...retArgs: unknown[]) => {
+                            if (pauseGate.armed) {
+                              pauseGate.armed = false;
+                              pauseGate.reached();
+                              await pauseGate.release;
+                            }
+                            return origReturning.apply(whereBuilder, retArgs);
+                          };
+                          return whereBuilder;
+                        };
+                        return setBuilder;
+                      };
+                      return builder;
+                    };
+                  }
+                  return Reflect.get(txTarget, txProp, txReceiver);
+                },
+              });
+              return cb(wrappedTx);
+            }, config as never);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    return issueService(wrappedDb);
+  };
 
   const lockWaiters = async () => (await db.execute<{ count: number }>(sql`select count(*)::int as count
     from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`))[0]?.count ?? 0;

@@ -272,13 +272,7 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableExperimentalFileViewer === true;
   const enableBuiltInAgents = experimentalQuery.data?.enableBuiltInAgents === true;
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
-  const enableSummaries = experimentalQuery.data?.enableSummaries === true;
-  const enableStatusCards = experimentalQuery.data?.enableStatusCards === true;
   const enableRecords = experimentalQuery.data?.enableRecords === true;
-  const summariesManaged = managedKeys.enableSummaries?.managed === true;
-  const statusCardsManaged = managedKeys.enableStatusCards?.managed === true;
-  const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
-  const summariesRequiredByManagedStatusCards = statusCardsManaged && enableStatusCards;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -583,24 +577,6 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Status Cards"
-          description="Enable the experimental shared status-card board and its gated API. Existing card data is kept when this is disabled."
-          footnote="Enabling Status Cards also enables Summaries."
-          checked={enableStatusCards}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate(
-              checked
-                ? { enableSummaries: true, enableStatusCards: true }
-                : { enableStatusCards: false },
-            )
-          }
-          disabled={toggleMutation.isPending || statusCardsBlockedByManagedSummaries}
-          settingKey="enableStatusCards"
-          managed={managedKeys.enableStatusCards}
-          ariaLabel="Toggle status cards experimental setting"
-        />
-
-        <ExperimentalToggleCard
           title="Streamlined UI"
           description="Use the simplified main sidebar, shared Tasks and Inbox presentation, focused task detail layout, and contextual navigation across Agents, Routines, Skills, and Settings."
           footnote="Turning this off restores the legacy shell and navigation. Task and page data are unchanged."
@@ -610,24 +586,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableStreamlinedUi"
           managed={managedKeys.enableStreamlinedUi}
           ariaLabel="Toggle Streamlined UI experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Summaries"
-          description="Show Summarizer-generated status slots on project and workspace pages, with on-demand refresh and revision history. Existing summary data is kept when this is disabled."
-          footnote="Status Cards requires Summaries. Disabling Summaries also disables Status Cards."
-          checked={enableSummaries}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate(
-              checked || !enableStatusCards
-                ? { enableSummaries: checked }
-                : { enableSummaries: false, enableStatusCards: false },
-            )
-          }
-          disabled={toggleMutation.isPending || summariesRequiredByManagedStatusCards}
-          settingKey="enableSummaries"
-          managed={managedKeys.enableSummaries}
-          ariaLabel="Toggle summaries experimental setting"
         />
 
         {enableIsolatedWorkspaces && (

@@ -14,8 +14,8 @@ const MANAGED_RAW = JSON.stringify({
   mode: "cloud",
   catalogVersion: "2026.720.0",
   // enableApps is retained only for compatibility and must be ignored;
-  // enableStatusCards remains a live managed feature.
-  features: { enableApps: false, enableStatusCards: true },
+  // enableRecords remains a live managed feature.
+  features: { enableApps: false, enableRecords: true },
   plugins: { autoInstall: [] },
 });
 
@@ -74,11 +74,11 @@ describe("applyManagedExperimentalOverlay", () => {
 
     expect(experimental.enableApps).toBe(true);
     // managed overlay > schema default
-    expect(experimental.enableStatusCards).toBe(true);
+    expect(experimental.enableRecords).toBe(true);
     // unmanaged keys keep their stored/default values
     expect(experimental.enableDecisions).toBe(false);
     expect(managedKeys).toEqual({
-      enableStatusCards: { managed: true, managedBy: "paperclip-cloud" },
+      enableRecords: { managed: true, managedBy: "paperclip-cloud" },
     });
     // input is not mutated
     expect(stored.enableApps).toBe(true);
@@ -127,7 +127,11 @@ describe("instanceSettingsService managed overlay", () => {
     "enforces every Cloud-enabled flag over old tenant values on %s",
     async (primaryHost) => {
       const features = Object.fromEntries(Object.entries(INSTANCE_FEATURE_CATALOG)
-        .filter(([key, entry]) => entry.tier === "managed" && key !== "enableAgentChat")
+        .filter(([key, entry]) =>
+          entry.tier === "managed"
+          && key !== "enableAgentChat"
+          && key !== "enableStatusCards"
+          && key !== "enableSummaries")
         .map(([key]) => [key, true]));
       const stored = Object.fromEntries(Object.keys(features).map((key) => [key, false]));
       const { db, persistedSets } = stubDb(settingsRow(stored));
@@ -181,7 +185,7 @@ describe("instanceSettingsService managed overlay", () => {
     const { db } = stubDb(settingsRow({}));
     const runtimeEnv = managedEnv(JSON.stringify({
       v: 1, mode: "cloud", catalogVersion: "test",
-      features: { enablePublicMcp: true, enableStatusCards: true }, plugins: { autoInstall: [] },
+      features: { enablePublicMcp: true, enableRecords: true }, plugins: { autoInstall: [] },
     }));
     const service = instanceSettingsService(db, { runtimeEnv });
     const updated = await service.updateExperimental({ enablePublicMcp: false, enablePaperclipNotebook: true });
@@ -220,18 +224,18 @@ describe("instanceSettingsService managed overlay", () => {
     const runtimeEnv = {
       ...managedEnv(JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
-        features: { enableStatusCards: true, enableChatConnectors: false, enableEnvironments: true },
+        features: { enableRecords: true, enableChatConnectors: false, enableEnvironments: true },
         plugins: { autoInstall: [] },
       })),
       PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
     };
     const service = instanceSettingsService(db, { runtimeEnv });
     const managedKeys = {
-      enableStatusCards: { managed: true, managedBy: "paperclip-cloud" },
+      enableRecords: { managed: true, managedBy: "paperclip-cloud" },
       enableEnvironments: { managed: true, managedBy: "paperclip-cloud" },
     };
     expect(await service.getExperimental()).toMatchObject({
-      enableStatusCards: true, enableChatConnectors: false, enableEnvironments: true, managedKeys,
+      enableRecords: true, enableChatConnectors: false, enableEnvironments: true, managedKeys,
     });
     expect(persistedSets).toHaveLength(0);
 
@@ -239,14 +243,14 @@ describe("instanceSettingsService managed overlay", () => {
       const updated = await service.updateExperimental({ enableChatConnectors: enabled });
       Object.assign(row, persistedSets.at(-1));
       const expected = {
-        enableStatusCards: true, enableChatConnectors: enabled, enableEnvironments: true, managedKeys,
+        enableRecords: true, enableChatConnectors: enabled, enableEnvironments: true, managedKeys,
       };
       expect(updated.experimental).toMatchObject(expected);
       const restored = instanceSettingsService(db, { runtimeEnv });
       expect(await restored.getExperimental()).toMatchObject(expected);
       expect((await restored.get()).experimental).toMatchObject(expected);
       expect(row.experimental).not.toHaveProperty("managedKeys");
-      expect(row.experimental).not.toHaveProperty("enableStatusCards");
+      expect(row.experimental).not.toHaveProperty("enableRecords");
     }
     expect((await service.updateExperimental({ enableEnvironments: true })).experimental.enableEnvironments).toBe(true);
 
@@ -254,12 +258,12 @@ describe("instanceSettingsService managed overlay", () => {
       ...runtimeEnv,
       PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
-        features: { enableStatusCards: false, enableChatConnectors: true, enableEnvironments: true },
+        features: { enableRecords: false, enableChatConnectors: true, enableEnvironments: true },
         plugins: { autoInstall: [] },
       }),
     } });
     expect(await changedDefaults.getExperimental()).toMatchObject({
-      enableStatusCards: false, enableChatConnectors: true, enableEnvironments: true,
+      enableRecords: false, enableChatConnectors: true, enableEnvironments: true,
     });
 
     const production = instanceSettingsService(db, { runtimeEnv: { ...runtimeEnv, PAPERCLIP_PRIMARY_HOST: "team.paperclip.app" } });
@@ -409,9 +413,9 @@ describe("instanceSettingsService managed overlay", () => {
 
     const experimental = await svc.getExperimental();
     expect(experimental.enableApps).toBe(true);
-    expect(experimental.enableStatusCards).toBe(true);
+    expect(experimental.enableRecords).toBe(true);
     expect(experimental.managedKeys).toEqual({
-      enableStatusCards: { managed: true, managedBy: "paperclip-cloud" },
+      enableRecords: { managed: true, managedBy: "paperclip-cloud" },
     });
   });
 
@@ -449,13 +453,13 @@ describe("instanceSettingsService managed overlay", () => {
     // managed document's historical value.
     expect(persisted.enableApps).toBe(true);
     // The overlay-added value is not written.
-    expect(persisted.enableStatusCards).toBe(false);
+    expect(persisted.enableRecords).toBe(false);
     expect(persisted.enableGoalsSidebarLink).toBe(true);
     expect(persisted).not.toHaveProperty("managedKeys");
 
     // The response still reflects the overlay.
     expect(updated.experimental.enableApps).toBe(true);
-    expect(updated.experimental.enableStatusCards).toBe(true);
+    expect(updated.experimental.enableRecords).toBe(true);
     expect(updated.experimental.managedKeys?.enableApps).toBeUndefined();
   });
 
@@ -494,5 +498,27 @@ describe("instanceSettingsService managed overlay", () => {
     const updated = await onSvc.updateExperimental({ enableGitHubReviewBots: false });
     expect(updated.experimental.enableGitHubReviewBots).toBe(true);
     expect(updated.experimental.managedKeys?.enableGitHubReviewBots).toBeUndefined();
+  });
+
+  it("ignores Cloud-managed values for retired enableStatusCards and enableSummaries and accepts legacy patches", async () => {
+    const managedOn = JSON.stringify({
+      v: 1,
+      mode: "cloud",
+      catalogVersion: "2026.720.0",
+      features: { enableStatusCards: true, enableSummaries: true },
+      plugins: { autoInstall: [] },
+    });
+    const { db } = stubDb(settingsRow({ enableStatusCards: true, enableSummaries: true }));
+    const svc = instanceSettingsService(db, { runtimeEnv: managedEnv(managedOn) });
+
+    const experimental = await svc.getExperimental();
+    expect(experimental.enableStatusCards).toBe(false);
+    expect(experimental.enableSummaries).toBe(false);
+    expect(experimental.managedKeys?.enableStatusCards).toBeUndefined();
+    expect(experimental.managedKeys?.enableSummaries).toBeUndefined();
+
+    const updated = await svc.updateExperimental({ enableStatusCards: false, enableSummaries: false });
+    expect(updated.experimental.enableStatusCards).toBe(false);
+    expect(updated.experimental.enableSummaries).toBe(false);
   });
 });

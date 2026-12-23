@@ -9,7 +9,6 @@ import { Search } from "@/pages/Search";
 import { Dashboard } from "@/pages/Dashboard";
 import { Inbox } from "@/pages/Inbox";
 import { UserProfile } from "@/pages/UserProfile";
-import { StatusCardDetailDrawer } from "@/pages/StatusCards/StatusCardDetailDrawer";
 import { PluginLauncherProvider } from "@/plugins/launchers";
 import { StatusIcon } from "@/components/StatusIcon";
 import { IssueStatusBadge } from "@/components/StatusBadge";
@@ -17,7 +16,6 @@ import { IssueReferencePill } from "@/components/IssueReferencePill";
 import { IssueSiblingNavigation } from "@/components/IssueSiblingNavigation";
 import { AgentTaskCard } from "@/components/chat/AgentWorkPanels";
 import { installFixtureApi } from "../../support/capability-gaps/api";
-import { makeStatusCard } from "../../support/capability-gaps/status-cards";
 import { storybookIssues, storybookAgents } from "../../fixtures/paperclipData";
 import { instanceExperimentalSettingsSchema, type Issue } from "@paperclipai/shared";
 
@@ -48,8 +46,6 @@ function fixtures() {
 
     { path: `/api/companies/${companyId}/live-runs`, read: () => [] },
     { path: `/api/companies/${companyId}/users/riley/profile`, read: () => ({ user: { id: "user-storybook", slug: "riley", name: "Riley Board", email: "riley@example.com", image: null, membershipRole: "owner", membershipStatus: "active", joinedAt: monitored.createdAt }, stats: [], daily: [], recentIssues: [monitored, working], recentActivity: [], topAgents: [], topProviders: [] }) },
-    { path: "/api/status-cards/card-gap/updates", read: () => [] },
-    { path: "/api/status-cards/card-gap/dry-run", read: () => ({ cardId: "card-gap", queryVersion: 1, queries: [], mentionedIssues: [monitored] }) },
     { path: `/api/companies/${companyId}/issues`, read: ({ url }) => rows.filter(row => !url.searchParams.has("displayStatus") || url.searchParams.get("displayStatus")!.split(",").includes(row.displayStatus ?? row.status)) },
     { path: `/api/companies/${companyId}/issues/summaries`, read: ({ url }) => rows.filter(row => url.searchParams.get("ids")?.includes(row.id)).map(row => ({ ...row, externalConversationState: null })) },
     { path: `/api/companies/${companyId}/search`, read: () => ({ query: "deployment", normalizedQuery: "deployment", scope: "issues", sort: "relevance", limit: 20, offset: 0, hasMore: false, zeroResults: null,
@@ -95,7 +91,6 @@ export const SearchResults: Story = { render: () => <MonitoringPage path="/PAP/s
 export const CompanyDashboard: Story = { render: () => <MonitoringPage path="/PAP/dashboard" /> };
 export const InboxRecent: Story = { render: () => <MonitoringPage path="/PAP/inbox" /> };
 export const ProfileRecentTasks: Story = { render: () => <MonitoringPage path="/PAP/users/riley" /> };
-export const StatusCardWatchedTasks: Story = { render: () => <StatusCardDetailDrawer card={makeStatusCard({ mentionedIssueIds: [monitored.id] })} companyId={companyId} open onOpenChange={() => undefined} initialTab="watched" /> };
 export const TaskDetailMobile: Story = {
   ...TaskDetail,
   globals: { viewport: { value: "mobile", isRotated: false } },

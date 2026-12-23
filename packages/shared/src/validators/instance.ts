@@ -94,7 +94,11 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableSmokeLab: z.boolean().default(false),
   enableBuiltInAgents: z.boolean().default(false),
   enableBetaSkills: z.boolean().default(false),
+  // Deprecated compatibility key. Summaries have been removed; older stored
+  // rows, managed configs, and clients may still reference it.
   enableSummaries: z.boolean().default(false),
+  // Deprecated compatibility key. Status Cards have been removed; older stored
+  // rows, managed configs, and clients may still reference it.
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
   enableRecords: z.boolean().default(false),
