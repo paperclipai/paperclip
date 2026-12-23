@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { GROK_BOT_AGENT_TOOL_GUIDANCE } from "@paperclipai/shared";
 import { buildGrokRoutinePrompt } from "./grok-bot-setup-prompt";
 
 it("updates the saved routine to use the current offer and completion contract", () => {
@@ -21,4 +22,6 @@ it("gives the existing Bot a bounded inbox check and a separate receipt path", (
   expect(prompt).toContain("unread follow_up for this assignment");
   expect(prompt).toContain("poll paperclip_grok_operation_status with the same assignmentId and requestId");
   expect(prompt).toContain('For kind "authority_revoked", stop Paperclip work');
+  expect(prompt).toContain(`${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\nWhen the accepted receipt for a verified direct chat supplies both feedback and completionInstructions, follow those for a self-contained reply in place of the separate inbox and finish steps.`);
+  expect(prompt).toContain("Use the usual steps above for other work and receipts without both fields.");
 });

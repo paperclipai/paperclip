@@ -148,6 +148,7 @@ const GROK_CHAT_REPLY_INSTRUCTIONS =
   "For a self-contained reply in this accepted chat, use these steps in place of earlier inbox and finish instructions. " +
   "If feedback.status is feedback_required, read get_task_history through paperclip_grok_tool and incorporate the feedback. " +
   `Call paperclip_grok_tool({assignmentId, requestId: finishRequestId, name: "${GROK_REPORT_AND_FINISH}", arguments: {reportRequestId, report: {name: "paperclip_finish", arguments: reportArguments}}}). ` +
+  "If replyReport is present and all criteria are satisfied, set its arguments.summary to your exact reply and use it as report. " +
   "Use the usual completion report arguments, or use paperclip_block with its usual arguments when needed. Use distinct stable UUIDs for the report and finish. " +
   "The combined call checks for new assignment feedback, so skip the separate final inbox call for this short reply. " +
   "If phase is feedback, read task history and update the report before trying again. For a pending report, check the report request ID with paperclip_grok_operation_status. When accepted, repeat the same tool call with the same IDs and report. " +

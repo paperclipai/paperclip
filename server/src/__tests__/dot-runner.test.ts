@@ -2188,6 +2188,7 @@ describe("durable Dot Runner integration", () => {
     try {
       expect(acceptance).toMatchObject({ status: "accepted", feedback: { status: "clear" },
         completionInstructions: expect.stringContaining('name: "paperclip_grok_report_and_finish"') });
+      expect(acceptance.completionInstructions).toContain("If replyReport is present and all criteria are satisfied, set its arguments.summary to your exact reply");
       const summary = "Forty-five.";
       const input = grokChatReplyInput(assignmentId, requestId, reportRequestId, work, summary);
       const invalid = await call.send("paperclip_grok_tool", {
