@@ -388,6 +388,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   await execution;
   if (snapshot === "stale") for (const [, text] of vi.mocked(sendChatMessage).mock.calls.slice(1)) {
     expect(handoffTargets(text)).toEqual({ agents: ["hired"], projects: ["project"] });
+    expect(text).toMatch(/acknowledge.*immediately.*do not wait or poll.*separate reply/i);
   }
   expect(stages).toEqual([0, 1, 4]); expect(runs).toHaveLength(7); expect(sendChatMessage).toHaveBeenCalledTimes(3);
   expect(visited).toEqual(["/QA/issues/QA-1", "/QA/issues/QA-2"]);
