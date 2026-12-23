@@ -2,7 +2,6 @@ import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyMuseContactVerification, notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
@@ -292,8 +291,9 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableSmokeLab: parsed.data.enableSmokeLab ?? false,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
       enableBetaSkills: parsed.data.enableBetaSkills ?? false,
-      enableSummaries: parsed.data.enableSummaries ?? false,
-      enableStatusCards: parsed.data.enableStatusCards ?? false,
+      // Summaries and Status Cards have been removed; ignore historical on values.
+      enableSummaries: false,
+      enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
       enableRecords: parsed.data.enableRecords ?? false,
       // Decisions sidebar link was retired; ignore historical on values.
@@ -417,9 +417,7 @@ export function applyManagedExperimentalOverlay(
     [ManagedExperimentalFeatureKey, boolean]
   >) {
     // Existing Cloud stack configs may still carry retired flags. Accept the
-    // document during rollout, but never let retired flags disable Apps, Agent Chat, MCP aggregators,
-    // Assistant connections (MCP), Paperclip Runner, the AWS connector, GitHub review bots, Dreamdata,
-    // memory connectors, External Objects, Fast responses, or Interactive Decision Views.
+    // document during rollout, but never let retired flags override always-on or removed features.
     if (
       key === "enableApps"
       || key === "enableAgentChat"
@@ -433,6 +431,8 @@ export function applyManagedExperimentalOverlay(
       || key === "enableExternalObjects"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
+      || key === "enableStatusCards"
+      || key === "enableSummaries"
     ) continue;
     next[key] = value;
     managedKeys[key] = { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY };
@@ -702,7 +702,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => {
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
-        // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
+        // Retired keys are ignored on read, so an old client's write must not be rejected.
         if (
           key === "enablePublicMcp"
           || key === "enableNativeRunner"
@@ -713,6 +713,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableExternalObjects"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
+          || key === "enableStatusCards"
+          || key === "enableSummaries"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {
           throw forbidden(`${key} is enabled by Paperclip Cloud and cannot be disabled on this instance`, {
@@ -765,7 +767,6 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const now = new Date();
       const [updated] = await db.transaction(async tx => {
         await announceInstanceSettingsChange(tx);
-        if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
         await notifyPluginAvailability(tx);
         if (patch.enableMcpTasks !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);

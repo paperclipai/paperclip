@@ -5,7 +5,6 @@ import {
   resolveSlimListDescriptions,
   selectCompanySkillSlimListColumns,
 } from "./company-skills-list-view.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readInstalledSkills, type InstalledRuntimeSkill, skillPublisher, type SkillContentPublication } from "../modules/skills/index.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillPackageStore, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
@@ -7200,7 +7199,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     for (const row of rows) {
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-        await notifyStatusCardIssueChange(tx, companyId);
         await tx
           .update(issues)
           .set({ hiddenAt: now, updatedAt: now })

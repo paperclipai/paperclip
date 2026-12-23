@@ -37,19 +37,6 @@ export type {
   InteractionResolverKindGovernance,
 } from "./company.js";
 export type {
-  GenerateSummarySlotRequest,
-  GenerateSummarySlotResponse,
-  GetSummarySlotResponse,
-  ListSummarySlotRevisionsResponse,
-  SummarySlot,
-  SummarySlotDocument,
-  SummarySlotIssueRef,
-  SummarySlotRevision,
-  SummarySlotScopeSelector,
-  WriteSummarySlotRequest,
-  WriteSummarySlotResponse,
-} from "./summary-slot.js";
-export type {
   AttentionAudience,
   AttentionAudienceKind,
   AttentionAudienceReason,

@@ -110,7 +110,9 @@ export interface InstanceExperimentalSettings {
   enableSmokeLab: boolean;
   enableBuiltInAgents: boolean;
   enableBetaSkills: boolean;
+  /** @deprecated Compatibility key only. Summaries have been removed. */
   enableSummaries: boolean;
+  /** @deprecated Compatibility key only. Status Cards have been removed. */
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;

@@ -43,8 +43,21 @@ describe("instance settings service", () => {
     const disabled = applyExperimentalSettingsPatch({}, { remoteWorkspaceStorageEnabled: false });
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(disabled))).remoteWorkspaceStorageEnabled).toBe(false);
     expect(normalizeExperimentalSettings({ remoteWorkspaceStorageEnabled: false, enableDecisions: "invalid" }).remoteWorkspaceStorageEnabled).toBe(false);
-    expect(applyExperimentalSettingsPatch(disabled, { enableStatusCards: true }).remoteWorkspaceStorageEnabled).toBe(false);
+    expect(applyExperimentalSettingsPatch(disabled, { enableRecords: true }).remoteWorkspaceStorageEnabled).toBe(false);
     expect(applyExperimentalSettingsPatch(disabled, { remoteWorkspaceStorageEnabled: true }).remoteWorkspaceStorageEnabled).toBe(true);
+  });
+
+  it("forces retired enableStatusCards and enableSummaries keys to false", () => {
+    expect(normalizeExperimentalSettings({ enableStatusCards: true, enableSummaries: true })).toMatchObject({
+      enableStatusCards: false,
+      enableSummaries: false,
+    });
+    expect(
+      applyExperimentalSettingsPatch({}, { enableStatusCards: true, enableSummaries: true }),
+    ).toMatchObject({
+      enableStatusCards: false,
+      enableSummaries: false,
+    });
   });
 
   it.each([

@@ -1,5 +1,4 @@
 import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
-import { notifyStatusCardIssueChange } from "../services/status-card-notifications.js";
 import { removePluginWorkspace } from "../services/plugin-workspaces.js";
 import { assertSupportSessionMayMintCredentials, withoutGoogleOperationsForSupportSession } from "../services/cloud-support-session.js";
 import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
@@ -1318,7 +1317,6 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
 
       if (existing.mode === "shared_workspace") {
         await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, existing.companyId);
           await tx
           .update(issues)
           .set({
