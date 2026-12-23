@@ -101,12 +101,25 @@ const museStopBindingRevisionStatement = preparedStatement((db) =>
     .prepare("muse_stop_binding_revision"),
 );
 
-function committedCompletionProposalReceipt(db: Pick<Db, "select">, prior: typeof mailbox.$inferSelect, agentId: string) {
+const MUSE_QUESTION_GUIDANCE =
+  "For a question that resumes this assignment, send the dedicated request_user_input command. " +
+  "Keep the turn open until input_available. Run answer, verify the request and turn, apply the answer and save the continuation, then run consume-input. " +
+  "Check the consumed receipt and finish under the same live lease. Reserve request_human_input for a handoff such as a blocker.";
+
+export function withMuseQuestionGuidance<T extends { readonly description: string }>(descriptor: T): T {
+  return {
+    ...descriptor,
+    description: "Use this tool for a durable confirmation or review, or to save the human request for a blocker you will report now with paperclip_block. " +
+      MUSE_QUESTION_GUIDANCE + " " + descriptor.description,
+  };
+}
+
+async function hasCommittedCompletionProposal(db: Pick<Db, "select">, prior: typeof mailbox.$inferSelect, agentId: string) {
   const { requestId } = prior.references;
   if (!prior.assignmentId || prior.references.assignmentId !== prior.assignmentId ||
-      typeof requestId !== "string" || !isCanonicalUuid(requestId)) return sql<boolean>`false`;
+      typeof requestId !== "string" || !isCanonicalUuid(requestId)) return false;
   const finish = alias(operations, "committed_finish");
-  const proposal = db.select({ id: operations.id }).from(operations)
+  const [proposal] = await db.select({ id: operations.id }).from(operations)
     .innerJoin(assignments, and(eq(assignments.id, operations.assignmentId), eq(assignments.companyId, operations.companyId)))
     .innerJoin(finish, and(eq(finish.assignmentId, assignments.id), eq(finish.companyId, assignments.companyId),
       eq(finish.status, "settled"), sql`${finish.command}->>'action' = 'finish' and ${finish.outcome}->>'status' = 'completed'
@@ -121,8 +134,8 @@ function committedCompletionProposalReceipt(db: Pick<Db, "select">, prior: typeo
       eq(assignments.status, "settled"), isNotNull(assignments.acceptedResultAt),
       sql`${operations.command}->>'action' = 'tool' and ${operations.command}->'input'->>'name' = 'paperclip_finish'`,
       sql`${operations.outcome}->>'status' = 'completed' and ${operations.outcome}->'isError' = 'false'::jsonb
-        and ${operations.outcome} #>> '{result,completionReport,schema}' = 'paperclip.run_result.v1'`));
-  return sql<boolean>`exists (${proposal})`;
+        and ${operations.outcome} #>> '{result,completionReport,schema}' = 'paperclip.run_result.v1'`)).limit(1);
+  return Boolean(proposal);
 }
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
@@ -186,7 +199,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     throw unprocessable("Task collection exceeds its read limit. Use task.search with a narrower query.");
   }
   const { projection: taskProjection, ...assignmentState } = getTableColumns(assignments);
-  async function authorizeAssignment(s:AgentConnectionSubject,id:string,access:"projection"|"operation"|"receipt"="operation", prior?: typeof mailbox.$inferSelect) {
+  async function authorizeAssignment(s:AgentConnectionSubject,id:string,access:"projection"|"operation"|"receipt"="operation") {
     const b=await subjectBinding(s);
     // Read ownership in one snapshot. Omit the task/tool catalog on the two
     // authority checks for each command and on subsequent receipt queries.
@@ -208,8 +221,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       .innerJoin(agents, and(eq(agents.id, assignments.agentId), eq(agents.companyId, assignments.companyId)))
       .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, assignments.runId),
         eq(nativeRunFinalizations.companyId, assignments.companyId)))
-      .where(and(eq(assignments.id,id),eq(assignments.companyId,s.companyId),eq(assignments.agentId,s.agentId),eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation),
-        prior ? committedCompletionProposalReceipt(db, prior, s.agentId) : undefined));
+      .where(and(eq(assignments.id,id),eq(assignments.companyId,s.companyId),eq(assignments.agentId,s.agentId),eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation)));
     if(!current || current.a.status==="fenced" || (access!=="receipt" && (current.a.status==="settled" || current.a.expiresAt<=new Date()))) throw forbidden("Assignment authority expired or was fenced.");
     const { a, run, owner, projection } = current;
     if(a.status==="settled" && access==="receipt") {
@@ -250,9 +262,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       // The installed client reads this field. Keep the durable Runner
       // projection intact and add current reply context only on read.
       instructions: [
-        ...(direct ? [] : [
-          "For a question that resumes this assignment, send the dedicated request_user_input command. Keep the turn open until input_available. Run answer, verify the request and turn, apply the answer and save the continuation, then run consume-input. Check the consumed receipt and finish under the same live lease. Reserve request_human_input for a handoff such as a blocker.",
-        ]),
+        ...(direct ? [] : [MUSE_QUESTION_GUIDANCE]),
         ...(typeof projection.instructions === "string" ? [projection.instructions] : []),
         ...(direct ? [DIRECT_CHAT_INSTRUCTIONS,
           "For a short answer put the exact reply in the paperclip_finish summary. Finish with the accepted completionReport. Do not send a separate comment or progress message for that answer."] : []),
@@ -263,7 +273,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     };
   }
 
-  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect, prior?: typeof mailbox.$inferSelect) {
+  async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect) {
     const ref = item.references;
     if (item.kind !== "assignment" || !item.assignmentId || item.companyId !== s.companyId ||
         item.bindingId !== s.bindingId || item.bindingGeneration !== s.generation ||
@@ -271,7 +281,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     // The mailbox also serves stop-only readers. Recheck full assignment authority
     // after releasing the cursor lock, exactly as a standalone read would.
     try {
-      const current = await authorizeAssignment(s, item.assignmentId, "projection", prior);
+      const current = await authorizeAssignment(s, item.assignmentId, "projection");
       const { a } = current;
       if (a.status !== "offered" || a.claimedAt || a.nativeAcceptedAt || a.acceptBy <= new Date() ||
           a.runId !== ref.runId || a.revision !== ref.revision) return;
@@ -671,7 +681,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const prior = page.items.length === 2 ? page.items[0] : undefined;
         if (prior && (prior.kind !== "operation_result" || prior.companyId !== s.companyId ||
             prior.bindingId !== s.bindingId || prior.bindingGeneration !== s.generation || prior.assignmentId === item.assignmentId)) return page;
-        const offer = await pickupOffer(s, item, prior);
+        if (prior && !await hasCommittedCompletionProposal(db, prior, s.agentId)) return page;
+        const offer = await pickupOffer(s, item);
         if (!offer) return page;
         const result = { ...page, items: [item], offer };
         // Leave room for the installed client's bounded JSON reader. A large
