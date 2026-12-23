@@ -2045,11 +2045,14 @@ export async function claimNativeRestartRecoveries(input: {
         && row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION
         && row.coordinator.phase === "retryable_failure" && row.run.status === "running" && !row.coordinator.leaseOwner
         && row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT
-        && settledFailure?.recoveryMode === "bootstrap_retry"
+        && (settledFailure?.recoveryMode === "bootstrap_retry"
+          || (continuedSessionOnly && settledFailure?.recoveryMode === "same_session_resume"))
         && settledFailure?.providerSessionEstablished === false && settledFailure?.providerEventsExist === false
         && !settledFailure?.successorRunId
         && bootstrapRestartWatermark !== null
-        && providerEvents.length === 0 && (!hasCheckpoint || continuedSessionOnly)
+        && providerEvents.length === 0
+        && (!hasCheckpoint || (continuedSessionOnly && Boolean(row.run.sessionIdBefore)
+          && await carriesInheritedContinuedSession(tx, row.run, checkpointRecord.providerSessionId)))
         && (inheritedRunnerIdentity || (!row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt))
         && (!row.run.sessionIdBefore || continuedSessionOnly) && !row.run.sessionIdAfter
         && Boolean(row.run.nativeSessionId && row.run.runnerInstanceId)
