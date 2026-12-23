@@ -49,6 +49,10 @@ export async function maybeIncludeGrokWakeOffer<TReceipt extends GrokWakeReceipt
   return { ...contact, offerAvailable: false };
 }
 
+export function grokAssignmentInboxInstructions(after?: number) {
+  return `For pre-finish feedback on this assignment, when assignmentInboxAfter is available, call paperclip_grok_inbox({after: ${after ?? "assignmentInboxAfter"}}) and page with its nextCursor. For normal inbox drains, keep your binding-wide cursor separate and page from it.`;
+}
+
 /** Intake retries reuse the admission receipt. Never replay a cached assignment payload. */
 export async function maybeIncludeGrokIntakeOffer(
   receipt: { assignment?: { id: string; status: string } | null; [key: string]: unknown },
@@ -62,7 +66,8 @@ export async function maybeIncludeGrokIntakeOffer(
   }
   if (!includeAssignment) {
     return { ...receipt, ...instructions(
-      "Call paperclip_grok_read with assignmentId set to assignment.id before using tools. Accept the offer with paperclip_grok_accept and a stable UUID. For feedback on this assignment, start paperclip_grok_inbox at the returned assignmentInboxAfter when present. Keep your general inbox cursor separate.",
+      "Call paperclip_grok_read with assignmentId set to assignment.id before using tools. Accept the offer with paperclip_grok_accept and a stable UUID. " +
+      grokAssignmentInboxInstructions(),
     ) };
   }
   const offer = await readCurrentOffer(receipt.assignment.id, readAssignment);
@@ -70,7 +75,7 @@ export async function maybeIncludeGrokIntakeOffer(
     ...instructions("This offer is no longer available. Stop and check the original run before continuing.") };
   const after = offer.assignmentInboxAfter;
   const feedback = typeof after === "number" && Number.isSafeInteger(after) && after >= 0
-    ? ` For feedback on this assignment, start with paperclip_grok_inbox({after: ${after}}). Keep your general inbox cursor separate.`
+    ? ` ${grokAssignmentInboxInstructions(after)}`
     : "";
   return { ...receipt, offer, ...instructions("Use offer directly. Accept it separately with paperclip_grok_accept and a stable UUID, then use its catalog." + feedback) };
 }
