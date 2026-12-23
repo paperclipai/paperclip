@@ -79,7 +79,7 @@ export interface InstanceExperimentalSettings {
   enablePublicMcp: boolean;
   /** Enable the standalone Dot choice and dedicated agent MCP connection independently of the general Runner rollout. */
   enableOpenAiDot: boolean;
-  /** Enable experimental Grok Bot agents; requires MCP and the managed/native Runner. */
+  /** Allow Grok Bot agents on this instance. Requires Paperclip Runner. */
   enableGrokBot: boolean;
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */

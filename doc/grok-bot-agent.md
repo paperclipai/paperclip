@@ -1,12 +1,21 @@
-# Grok Bot agents (experimental)
+# Grok Bot agents
 
 Grok Bot is an externally managed Paperclip agent. It uses Grok Bot's existing
 apps and persistent context. It is separate from the Grok Build coding runtime.
 Paperclip coordinates tasks through the managed Runner. Grok usage and spending
 are not reported.
 
-On Cloud, open **Settings → Experimental** and enable **Assistant connections
-(MCP)**, **Paperclip Runner**, and **Grok Bot**. These features are opt-in.
+On an authenticated instance with a public HTTPS URL, an administrator can
+enable **Grok Bot** in **Settings → General**. The setting applies to all
+organizations on the instance. Existing settings carry over. If Paperclip
+Runner is off, enable it separately in **Settings → Experimental**. If either
+setting is managed or hidden, contact the hosting operator. Assistant
+connections (MCP) are already available.
+
+Verify the routine and an authenticated reply before assigning work. To
+disable access across the instance, stop open work first, then turn off
+**Grok Bot**. This blocks new dispatch and calls from connected Bots.
+To end a single pairing, use the agent's Runtime controls instead.
 
 Use **Agents → New agent → Invite external agent → Grok Bot** to set up the Bot.
 The first-company dashboard model wizard does not offer external agents. Name the agent

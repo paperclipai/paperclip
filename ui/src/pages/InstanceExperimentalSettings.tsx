@@ -588,19 +588,6 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle Google Workspace Paperclip Closed Beta connector setting"
         />
 
-
-        <ExperimentalToggleCard
-          title="Grok Bot"
-          description="Connect an existing Grok Bot as an agent. Verify routine delivery and an authenticated reply before assigning work."
-          footnote="Requires Paperclip Runner and authenticated public HTTPS. Usage is not reported. Turning this off blocks Grok calls and new dispatch."
-          checked={experimentalQuery.data?.enableGrokBot === true}
-          onCheckedChange={checked => toggleMutation.mutate({ enableGrokBot: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableGrokBot" managed={managedKeys.enableGrokBot}
-          ariaLabel="Toggle Grok Bot experimental setting"
-        />
-
-
         <ExperimentalToggleCard
           title="Memory connectors"
           description="Connect Mem0, Zep, Supermemory, Cognee, and Honcho for long-term memory and context."
