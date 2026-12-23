@@ -327,7 +327,7 @@ export async function withSingleAdvisoryLock<T>(
   key: string,
   options: {
     tryOnly?: boolean;
-    onBusy?: () => T | Promise<T>;
+    onBusy?: (lock: Db) => T | Promise<T>;
     dedicatedOptions?: DedicatedDbConnectionOptions;
   },
   action: (context: { lock: Db; assertHeld: () => Promise<boolean> }) => Promise<T>,
@@ -343,11 +343,11 @@ export async function withSingleAdvisoryLock<T>(
           const rows = await tx.execute(sql`select ${lockExpr} as acquired,
             (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
           const row = rows[0] as { acquired?: unknown; idle_timeout_ms?: unknown } | undefined;
+          const lockHandle = tx as unknown as Db;
           if (options.tryOnly && row?.acquired !== true) {
-            if (options.onBusy) return options.onBusy();
+            if (options.onBusy) return options.onBusy(lockHandle);
             throw new Error("advisory_lock_busy");
           }
-          const lockHandle = tx as unknown as Db;
           return withWorkspaceLockKeepalive(lockHandle, Number(row?.idle_timeout_ms), () =>
             action({
               lock: lockHandle,
@@ -373,7 +373,7 @@ export async function withSingleAdvisoryLock<T>(
         coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms`);
       const row = rows[0] as { acquired?: unknown; pid?: unknown; idle_timeout_ms?: unknown } | undefined;
       if (options.tryOnly && row?.acquired !== true) {
-        if (options.onBusy) return options.onBusy();
+        if (options.onBusy) return options.onBusy(sessionDb);
         throw new Error("advisory_lock_busy");
       }
       const pid = Number(row?.pid);

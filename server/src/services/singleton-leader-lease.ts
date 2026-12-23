@@ -736,8 +736,8 @@ export function createSingletonLeaderElector(
             lockKey,
             {
               tryOnly: true,
-              onBusy: async () => {
-                const check = await checkElected(fullDb);
+              onBusy: async (lock) => {
+                const check = await checkElected(lock);
                 if (!check.ok) return check.result;
                 return {
                   acquired: false,
@@ -810,8 +810,8 @@ export function createSingletonLeaderElector(
           lockKey,
           {
             tryOnly: true,
-            onBusy: async () => {
-              const blocked = await checkOwnGate(fullDb);
+            onBusy: async (lock) => {
+              const blocked = await checkOwnGate(lock);
               if (blocked) return blocked;
               return {
                 acquired: false,
