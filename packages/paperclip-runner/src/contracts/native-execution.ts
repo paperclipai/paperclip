@@ -1080,6 +1080,117 @@ function parseCompletionSources(value: unknown): NativeCompletionSources {
   };
 }
 
+/** UTF-8 byte bound for inlined task-description completion criteria (exceeded only when complete `Done when:` lines alone do not fit). */
+export const NATIVE_INLINE_DESCRIPTION_CRITERION_MAX_BYTES = 8 * 1024;
+const NATIVE_INLINE_DESCRIPTION_EXCERPT_MAX_BYTES = 1024;
+const NATIVE_INLINE_DESCRIPTION_EXCERPT_MIN_BYTES = 32;
+const CONVERSATION_OBJECTIVE_PREFIX = "Address this request in the current authorized conversation response: ";
+const DONE_WHEN_LINE_RE = /^\s*(?:>\s*)?(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?(?:\*\*|__)?Done when:/i;
+const OMITTED_DESCRIPTION_POINTER = "Call get_task_context for omitted task description details.";
+
+function sliceUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return "";
+  let used = 0;
+  let result = "";
+  for (const ch of text) {
+    const bytes = Buffer.byteLength(ch, "utf8");
+    if (used + bytes > maxBytes) break;
+    used += bytes;
+    result += ch;
+  }
+  return result;
+}
+
+function sliceUtf8Suffix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return "";
+  let used = 0;
+  let start = text.length;
+  while (start > 0) {
+    const prev = start - 1;
+    const code = text.charCodeAt(prev);
+    const stepStart =
+      code >= 0xdc00 && code <= 0xdfff && prev > 0
+      && text.charCodeAt(prev - 1) >= 0xd800 && text.charCodeAt(prev - 1) <= 0xdbff
+        ? prev - 1
+        : prev;
+    const bytes = Buffer.byteLength(text.slice(stepStart, start), "utf8");
+    if (used + bytes > maxBytes) break;
+    used += bytes;
+    start = stepStart;
+  }
+  return text.slice(start);
+}
+
+function boundInlineDescriptionText(description: string, prefix: string, maxBytes: number): string {
+  const full = `${prefix}${description}`;
+  if (Buffer.byteLength(full, "utf8") <= maxBytes) return full;
+
+  const doneWhenLines = description
+    .split(/\r?\n/)
+    .filter((line) => DONE_WHEN_LINE_RE.test(line));
+  const doneWhenBlock = doneWhenLines.join("\n");
+  const baseParts = doneWhenBlock
+    ? [doneWhenBlock, OMITTED_DESCRIPTION_POINTER]
+    : [OMITTED_DESCRIPTION_POINTER];
+  const base = `${prefix}${baseParts.join("\n\n")}`;
+
+  // Shrink start and end excerpts to zero first; never cut complete `Done when:` lines.
+  const excerptOverheadBytes = Buffer.byteLength("\n\n...\n\n\n", "utf8");
+  const remainingBytes = maxBytes - Buffer.byteLength(base, "utf8") - excerptOverheadBytes;
+  if (remainingBytes < NATIVE_INLINE_DESCRIPTION_EXCERPT_MIN_BYTES) {
+    return base;
+  }
+
+  const halfBudget = Math.floor(remainingBytes / 2);
+  const startBudget = Math.min(halfBudget, NATIVE_INLINE_DESCRIPTION_EXCERPT_MAX_BYTES);
+  const endBudget = Math.min(remainingBytes - startBudget, NATIVE_INLINE_DESCRIPTION_EXCERPT_MAX_BYTES);
+  const startExcerpt = sliceUtf8Prefix(description, startBudget).trimEnd();
+  const endExcerpt = sliceUtf8Suffix(description, endBudget).trimStart();
+
+  const parts: string[] = [];
+  if (startExcerpt) parts.push(startExcerpt);
+  if (endExcerpt) parts.push(`...\n${endExcerpt}`);
+  if (doneWhenBlock) parts.push(doneWhenBlock);
+  parts.push(OMITTED_DESCRIPTION_POINTER);
+  return `${prefix}${parts.join("\n\n")}`;
+}
+
+function boundInlineCompletionCriterion(
+  input: NativeExecutionInput,
+  criterion: { id: string; requirement: string },
+  maxBytes = NATIVE_INLINE_DESCRIPTION_CRITERION_MAX_BYTES,
+): { id: string; requirement: string } {
+  if (criterion.id !== "objective") return { ...criterion };
+  const sourceKind = "completionSources" in input
+    ? input.completionSources?.criteria.find((entry) => entry.id === criterion.id)?.source.kind
+    : undefined;
+  if (sourceKind === "comment") return { ...criterion };
+  const description = input.task.description?.trim();
+  if (!description) return { ...criterion };
+  const trimmedRequirement = criterion.requirement.trim();
+  if (trimmedRequirement === description) {
+    if (Buffer.byteLength(criterion.requirement, "utf8") <= maxBytes) return { ...criterion };
+    return { id: criterion.id, requirement: boundInlineDescriptionText(description, "", maxBytes) };
+  }
+  if (trimmedRequirement === `${CONVERSATION_OBJECTIVE_PREFIX}${description}`) {
+    if (Buffer.byteLength(criterion.requirement, "utf8") <= maxBytes) return { ...criterion };
+    return {
+      id: criterion.id,
+      requirement: boundInlineDescriptionText(description, CONVERSATION_OBJECTIVE_PREFIX, maxBytes),
+    };
+  }
+  return { ...criterion };
+}
+
+export function boundInlineCompletionCriteria(
+  input: NativeExecutionInput,
+  maxBytes = NATIVE_INLINE_DESCRIPTION_CRITERION_MAX_BYTES,
+): Array<{ id: string; requirement: string }> {
+  return input.completionContract.contract.criteria.map((criterion) =>
+    boundInlineCompletionCriterion(input, criterion, maxBytes),
+  );
+}
+
 export interface NativeContinuationEnvelope {
   schema: "paperclip.native-continuation.v1";
   events: string;
@@ -1113,7 +1224,10 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
         ? null
         : { cwd: input.workspace.cwd },
-      completionContract: structuredClone(input.completionContract.contract),
+      completionContract: {
+        ...structuredClone(input.completionContract.contract),
+        criteria: boundInlineCompletionCriteria(input),
+      },
       interactionResponses: structuredClone(input.interactionResponses),
     };
   }
@@ -1145,7 +1259,8 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
           const source = references.get(criterion.id);
           return source && source.revision === createHash("sha256").update(criterion.requirement.trim()).digest("hex")
             && (source.kind !== "description" || source.id === input.binding.issueId)
-            ? { id: criterion.id, source: { ...source, location: "task.prompt" as const } } : { ...criterion };
+            ? { id: criterion.id, source: { ...source, location: "task.prompt" as const } }
+            : boundInlineCompletionCriterion(input, criterion);
         }),
       },
       interactionResponses: structuredClone(input.interactionResponses),
@@ -1164,7 +1279,10 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
     workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
       ? null
       : { cwd: input.workspace.cwd },
-    completionContract: structuredClone(input.completionContract.contract),
+    completionContract: {
+      ...structuredClone(input.completionContract.contract),
+      criteria: boundInlineCompletionCriteria(input),
+    },
     interactionResponses: structuredClone(input.interactionResponses),
   };
 }
