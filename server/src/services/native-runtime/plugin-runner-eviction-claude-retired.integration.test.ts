@@ -2,4 +2,4 @@ import { registerPluginRunnerEvictionSuite } from "../../__tests__/helpers/plugi
 
 registerPluginRunnerEvictionSuite("claude", "retired");
 registerPluginRunnerEvictionSuite("claude", "retired", ["warm", "per_turn"], ["detached", "missing state"]);
-registerPluginRunnerEvictionSuite("claude", "retired", ["per_turn", "per_turn"], ["cached", "missing state"]);
+registerPluginRunnerEvictionSuite("claude", "retired", ["per_turn", "per_turn"], ["missing state"]);

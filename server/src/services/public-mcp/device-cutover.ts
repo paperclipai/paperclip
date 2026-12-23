@@ -1,5 +1,5 @@
 import { HttpError } from "../../errors.js";
-import { paperclipCloudConnectorConfigFromEnv } from "../paperclip-cloud-connector.js";
+import { resolveMcpBrokerInstanceId } from "../mcp-broker-plugin.js";
 import { DELIVERY_QUEUES,notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { eq,sql } from "drizzle-orm";
 import { mcpOauthClientMirrorState as state,type Db } from "@paperclipai/db";
@@ -20,13 +20,36 @@ export async function installMcpDeviceCutover(tx:Db,receipt:McpClientMirrorRecei
   await tx.update(state).set({deviceCutoverStackId:stackId,deviceCutoverAt:row.deviceCutoverAt??sql`clock_timestamp()`}).where(eq(state.id,"public"));
 }
 export async function requiresMcpDeviceBroker(tx:Pick<Db,"select">,resource:string){
-  const dot = currentDotDeviceNamespace(resource);
-  if (dot) {
+  const identity = getCloudRuntimeIdentity();
+  if (identity && resource === identity.canonicalOrigin + "/mcp/runner") {
     const [row] = await tx.select({ latch: state.dotDeviceCutover }).from(state).where(eq(state.id, "public"));
-    const current = currentDotDeviceNamespace(resource), latch = row?.latch;
-    return Boolean(current && latch?.version === 1 && latch.profile === "hosted-dot-v1"
-      && latch.stackId === current.stackId && latch.instanceId === current.instanceId && latch.origin === current.origin
-      && current.stackId === dot.stackId && current.instanceId === dot.instanceId && current.origin === dot.origin);
+    const currentIdentity = getCloudRuntimeIdentity();
+    const latch = row?.latch;
+    if (
+      !currentIdentity
+      || currentIdentity.stackId !== identity.stackId
+      || currentIdentity.canonicalOrigin !== identity.canonicalOrigin
+      || latch?.version !== 1
+      || latch.profile !== "hosted-dot-v1"
+      || latch.stackId !== currentIdentity.stackId
+      || latch.origin !== currentIdentity.canonicalOrigin
+      || typeof latch.instanceId !== "string"
+      || latch.instanceId.length === 0
+    ) {
+      return false;
+    }
+    const instanceId = await resolveMcpBrokerInstanceId(tx as Db);
+    const finalIdentity = getCloudRuntimeIdentity();
+    if (
+      !finalIdentity
+      || finalIdentity.stackId !== identity.stackId
+      || finalIdentity.canonicalOrigin !== identity.canonicalOrigin
+    ) {
+      return false;
+    }
+    // Fail closed when a cutover latch is stored for this verified stack/origin
+    // while the broker identity is temporarily unavailable (e.g. plugin restart).
+    return !instanceId || latch.instanceId === instanceId;
   }
   const stackId=currentMcpDeviceCutoverStack(resource);if(!stackId)return false;
   const[row]=await tx.select({stackId:state.deviceCutoverStackId,at:state.deviceCutoverAt,receipt:state.receipt}).from(state).where(eq(state.id,"public"));
@@ -41,21 +64,21 @@ export function managedMcpDeviceScope(){
   const identity=getCloudRuntimeIdentity();return identity?{stackId:identity.stackId,resource:identity.canonicalOrigin+"/mcp/paperclip"}:undefined;
 }
 
-function currentDotDeviceNamespace(resource: string) {
+async function currentDotDeviceNamespace(tx: Pick<Db, "select">, resource: string) {
   const identity = getCloudRuntimeIdentity();
   if (!identity || resource !== identity.canonicalOrigin + "/mcp/runner") return;
-  const connector = paperclipCloudConnectorConfigFromEnv();
-  if (!connector) return;
-  return { stackId: identity.stackId, instanceId: connector.instanceId, origin: identity.canonicalOrigin };
+  const instanceId = await resolveMcpBrokerInstanceId(tx as Db);
+  if (!instanceId) return;
+  return { stackId: identity.stackId, instanceId, origin: identity.canonicalOrigin };
 }
 async function installDotDeviceCutover(tx: Db, receipt: McpClientMirrorReceipt) {
   if (receipt.dotProfile !== "hosted-dot-v1" || !receipt.enabled || !receipt.deviceStatus
     || receipt.frontDoor !== "tenant-personal-v1" || receipt.generation !== mcpClientMirrorGeneration(receipt)
     || receipt.authorizationOrigin && receipt.authorizationOrigin !== receipt.origin) return;
-  const namespace = currentDotDeviceNamespace(receipt.origin + "/mcp/runner");
+  const namespace = await currentDotDeviceNamespace(tx, receipt.origin + "/mcp/runner");
   if (!namespace || namespace.instanceId !== receipt.instanceId) return;
   const [row] = await tx.select().from(state).where(eq(state.id, "public")).for("update");
-  const current = currentDotDeviceNamespace(receipt.origin + "/mcp/runner");
+  const current = await currentDotDeviceNamespace(tx, receipt.origin + "/mcp/runner");
   if (!row || row.revision !== receipt.revision || !current || current.stackId !== namespace.stackId
     || current.instanceId !== namespace.instanceId || current.origin !== namespace.origin) return;
   const latch = row.dotDeviceCutover;
@@ -66,11 +89,11 @@ async function installDotDeviceCutover(tx: Db, receipt: McpClientMirrorReceipt) 
 }
 
 export async function assertDotDeviceProfileAck(tx: Pick<Db, "select">, resource: string, instanceId?: string) {
-  const namespace = currentDotDeviceNamespace(resource);
+  const namespace = await currentDotDeviceNamespace(tx, resource);
   if (!namespace || !instanceId || namespace.instanceId !== instanceId) throw new HttpError(503, "The hosted Dot connection is being reconciled.");
   const [row] = await tx.select().from(state).where(eq(state.id, "public"));
   const parsed = mcpClientMirrorReceiptSchema.safeParse(row?.receipt), latch = row?.dotDeviceCutover;
-  const current = currentDotDeviceNamespace(resource);
+  const current = await currentDotDeviceNamespace(tx, resource);
   if (!current || current.stackId !== namespace.stackId || current.instanceId !== namespace.instanceId || current.origin !== namespace.origin
     || !row?.enabled || !row.remoteResponsibility || !parsed.success || !parsed.data.enabled
     || parsed.data.dotProfile !== "hosted-dot-v1" || parsed.data.frontDoor !== "tenant-personal-v1" || !parsed.data.deviceStatus

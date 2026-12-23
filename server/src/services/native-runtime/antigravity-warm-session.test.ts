@@ -35,7 +35,7 @@ describe("Antigravity warm session lifecycle and credential-change retirement", 
     );
     expect(resolvedPlugin.config).toMatchObject({
       runnerLifecycleMode: "warm",
-      runnerIdleTimeoutMs: 300_000,
+      runnerIdleTimeoutMs: 1_800_000,
     });
     expect(
       resolveHeartbeatNativeLifecyclePolicy({

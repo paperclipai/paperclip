@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery, type UseQueryOptions } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ExecutionWorkspace, ExecutionWorkspaceSummary, Issue, Project } from "@paperclipai/shared";
 import { executionWorkspacesApi } from "../../api/execution-workspaces";
 import { useQueryView } from "../../components/QueryView";
@@ -8,9 +8,11 @@ import {
   buildProjectWorkspaceSummaries,
   resolveProjectWorkspacesTabRoute,
   selectProjectTabExecutionWorkspaceIds,
+  type ProjectWorkspaceLinkedIssue,
 } from "../../lib/project-workspaces-tab";
+import { PROJECT_ISSUES_STALE_TIME_MS, projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-issues-query";
 
-const EMPTY_PROJECT_ISSUES: Issue[] = [];
+const EMPTY_PROJECT_ISSUES: readonly ProjectWorkspaceLinkedIssue[] = [];
 const EMPTY_PROJECT_EXECUTION_WORKSPACES: Array<ExecutionWorkspace | ExecutionWorkspaceSummary> = [];
 
 function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean {
@@ -35,8 +37,6 @@ export function useProjectWorkspacesTab({
   settingsFetched,
   showAgentCreatedTasks,
   tasksTabIssuesQuery,
-  allIssuesQueryOptions,
-  staleTimeMs,
 }: {
   project: Project | null | undefined;
   activeTab: string | null;
@@ -48,10 +48,8 @@ export function useProjectWorkspacesTab({
   showAgentCreatedTasks: boolean;
   /** The Tasks tab's issues query, reused for the probe when it already lists every issue. */
   tasksTabIssuesQuery: { data?: Issue[]; isLoading: boolean };
-  /** Options for the project's unfiltered issues list (shares the Tasks tab cache key). */
-  allIssuesQueryOptions: UseQueryOptions<Issue[], Error, Issue[], readonly unknown[]>;
-  staleTimeMs: number;
 }) {
+  const queryClient = useQueryClient();
   const intrinsicWorkspaceTab = hasIntrinsicWorkspaceTab(project);
   const hasNonPrimaryProjectWorkspaces = !intrinsicWorkspaceTab && (project?.workspaces?.length ?? 0) > 0;
   const needsFullWorkspaceSummaries = activeTab === "workspaces";
@@ -71,7 +69,7 @@ export function useProjectWorkspacesTab({
       ? ([...queryKeys.executionWorkspaces.list(companyId, { projectId }), "summary"] as const)
       : ["execution-workspaces", "__workspace-tab__", "summaries", "disabled"],
     queryFn: ({ signal }) => executionWorkspacesApi.listSummaries(companyId!, { projectId: projectId! }, { signal }),
-    staleTime: staleTimeMs,
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     enabled: workspaceTabExecutionWorkspaceRecordsEnabled,
   });
@@ -80,8 +78,17 @@ export function useProjectWorkspacesTab({
   const shouldFetchUnfilteredWorkspaceIssues =
     needsFullWorkspaceSummaries ||
     (needsFallbackWorkspaceProbe && hasNonPrimaryProjectWorkspaces && !canReuseTasksTabForWorkspaceProbe);
+  // A warm, valid Tasks tab list seeds the slim index query, so switching tabs does not refetch.
+  const fullWorkspaceIssuesState = companyId && projectId
+    ? queryClient.getQueryState<Issue[]>(projectIssuesQueryOptions(companyId, projectId, true).queryKey)
+    : undefined;
+  const warmWorkspaceIssuesState = fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated
+    ? fullWorkspaceIssuesState
+    : undefined;
   const workspaceTabIssuesQuery = useQuery({
-    ...allIssuesQueryOptions,
+    ...projectWorkspaceIssuesQueryOptions(companyId, projectId),
+    initialData: () => warmWorkspaceIssuesState?.data,
+    initialDataUpdatedAt: () => warmWorkspaceIssuesState?.dataUpdatedAt,
     enabled: Boolean(
       companyId && projectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues,
     ),
@@ -112,7 +119,7 @@ export function useProjectWorkspacesTab({
     queryFn: ({ signal }) => workspaceTabExecutionWorkspaceIds && workspaceTabExecutionWorkspaceIds.length > 0
       ? executionWorkspacesApi.listByIds(companyId!, workspaceTabExecutionWorkspaceIds, { signal })
       : Promise.resolve([]),
-    staleTime: staleTimeMs,
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     enabled: workspaceTabExecutionWorkspaceRecordsEnabled && needsFullWorkspaceSummaries && workspaceTabExecutionWorkspaceIds !== null,
   });

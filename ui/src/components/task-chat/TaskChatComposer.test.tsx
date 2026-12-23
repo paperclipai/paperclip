@@ -3,7 +3,8 @@
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import {
   buildAgentMentionHref,
   buildSkillMentionHref,
@@ -15,6 +16,7 @@ import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
+import { issuesApi } from "@/api/issues";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -193,6 +195,10 @@ let container: HTMLDivElement;
 let root: Root | null = null;
 let originalRangeRect: typeof Range.prototype.getBoundingClientRect;
 
+beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
 beforeEach(() => {
   localStorage.clear();
   container = document.createElement("div");
@@ -297,7 +303,6 @@ async function placeCaretAtEnd() {
   flushSync(() => {
     document.dispatchEvent(new Event("selectionchange"));
   });
-  // Mention detection defers via requestAnimationFrame after input events.
   await flushAsync();
   await flushAsync();
 }
@@ -320,7 +325,11 @@ function renderComposer(props: ComponentProps<typeof TaskChatComposer>) {
 
 describe("TaskChatComposer", () => {
   describe("plain HTTP without randomUUID", () => {
-    beforeEach(() => {
+    beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
+beforeEach(() => {
       vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     });
     afterEach(() => vi.unstubAllGlobals());
@@ -360,6 +369,21 @@ describe("TaskChatComposer", () => {
       expect(onAdd).toHaveBeenNthCalledWith(2, "Keep this request", undefined, undefined, undefined, attemptId);
       expect(editable().textContent).toBe("Next draft");
       expect(loadDraftSubmission("http-retry")).toBeNull();
+    });
+
+    it("warns that Cancel only stops retries when an unconfirmed send can be replayed", async () => {
+      const onAdd = vi.fn().mockRejectedValue(new CommentSubmissionUnknownError());
+      renderComposer({ onAdd, workMode: "standard", draftKey: "http-retry-warning" });
+      typeText("Ask Grok to review the plan");
+      await act(async () => sendButton().click());
+      await flushAsync();
+
+      const notice = container.querySelector('[data-testid="pending-send-notice"]');
+      expect(notice?.textContent).toContain("may already have received this message");
+      expect(notice?.textContent).toContain("Cancel only stops retries");
+      expect(notice?.textContent).toContain("Check before sending again.");
+      expect(notice?.textContent).toContain("Your message is saved on this device.");
+      expect(notice?.textContent).toContain("Resend now");
     });
 
     it("uploads an image and submits its receipt on plain HTTP", async () => {
@@ -692,6 +716,7 @@ describe("TaskChatComposer", () => {
       await flushAsync();
       expect(sendButton().disabled).toBe(true);
       expect(container.textContent).toContain("Sending when reconnected…");
+      expect(container.textContent).toContain("Browser storage is unavailable. Keep this tab open or copy your text before leaving.");
       expect(container.textContent).not.toContain("Discard draft");
       pressKey("Enter", { metaKey: true });
       await flushAsync();
@@ -1986,6 +2011,66 @@ describe("TaskChatComposer", () => {
     expect(onAttachImage).toHaveBeenCalledTimes(2);
     expect(onAttachImage).toHaveBeenCalledWith(text);
     expect(onAttachImage).toHaveBeenCalledWith(image);
+  });
+
+  it.each([
+    { text: "@pap-42", conversationMode: false },
+    { text: "@older task", conversationMode: true },
+  ])("finds $text outside the recent tasks and inserts it before sending", async ({ text, conversationMode }) => {
+    const search = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([
+      { id: "old", identifier: "PAP-42", title: "Older task" },
+      { id: "current", identifier: "PAP-420", title: "Older task discussion" },
+      { id: "other", identifier: "PAP-421", title: "Older task followup" },
+      { id: "unrelated", identifier: "PAP-3", title: "Only matches a comment" },
+    ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+    try {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({
+        onAdd,
+        companyId: "company-1",
+        currentIssueId: "current",
+        conversationMode,
+        workMode: "standard",
+        mentions: [
+          { id: "issue:other", name: "PAP-421 Older task followup", kind: "issue", issueId: "other", issueIdentifier: "PAP-421" },
+        ],
+      });
+      typeText(text);
+      await placeCaretAtEnd();
+      if (text === "@pap-42") {
+        // Neither shortcut should accept a prefix, indent, or send while loading.
+        for (const key of ["Tab", "Enter"]) {
+          const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+          flushSync(() => editable().dispatchEvent(event));
+          expect(event.defaultPrevented).toBe(true);
+        }
+        expect(editable().textContent).toBe(text);
+        expect(onAdd).not.toHaveBeenCalled();
+      }
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="mention-autocomplete-menu"]')
+        ?.querySelectorAll("button")).toHaveLength(2));
+      expect(search).toHaveBeenCalledWith(
+        "company-1",
+        expect.objectContaining({ q: text.slice(1), projection: "index" }),
+        { signal: expect.any(AbortSignal) },
+      );
+      const menu = document.querySelector('[data-testid="mention-autocomplete-menu"]')!;
+      // A menu opening under a stationary pointer must not change Enter's target.
+      await act(() => {
+        autocompleteOption("PAP-421").dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      });
+      expect(menu.textContent).not.toContain("PAP-420");
+      expect(menu.textContent).not.toContain("PAP-3");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(editable().textContent).toBe("[PAP-42](/issues/PAP-42) ");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("[PAP-42](/issues/PAP-42)", undefined, undefined, undefined, expect.any(String));
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it("inserts an @-mention from the autocomplete menu and posts it", async () => {
@@ -4138,7 +4223,7 @@ describe("TaskChatComposer", () => {
 
       flushSync(() => staging?.click());
       expect(staging?.getAttribute("data-selected")).toBe("true");
-      expect(staging?.className.split(" ")).toContain("bg-foreground/5");
+      expect(staging?.className.split(" ")).toContain("bg-selected");
     });
 
     it("hides Skip when the takeover already provides a request-changes path", () => {

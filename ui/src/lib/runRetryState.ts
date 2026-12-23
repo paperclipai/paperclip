@@ -1,3 +1,5 @@
+import { brandChipBadge } from "./status-colors";
+import { uiStyle } from "./ui-refresh";
 import { formatDateTime } from "./utils";
 
 type RetryAwareRun = {
@@ -93,7 +95,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
           : isMaxTurnContinuation
             ? "Continuation scheduled"
             : "Retry scheduled",
-      tone: "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+      tone: uiStyle("border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300", brandChipBadge.blue),
       detail: joinFragments([attemptLabel, reasonLabel]),
       secondary: dueAt
         ? `${isMaxTurnContinuation ? "Next continuation" : "Next retry"} ${dueAt}`
@@ -106,7 +108,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
     return {
       kind: "exhausted",
       badgeLabel: isMaxTurnContinuation ? "Continuation exhausted" : "Retry exhausted",
-      tone: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+      tone: uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300", brandChipBadge.amber),
       detail: joinFragments([attemptLabel, reasonLabel, "Automatic retries exhausted"]),
       secondary: exhaustedReason.includes("Manual intervention required")
         ? exhaustedReason
@@ -118,7 +120,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
   return {
     kind: "attempted",
     badgeLabel: isMaxTurnContinuation ? "Continued run" : "Retried run",
-    tone: "border-slate-500/20 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+    tone: uiStyle("border-slate-500/20 bg-slate-500/10 text-slate-700 dark:text-slate-300", brandChipBadge.gray),
     detail: joinFragments([attemptLabel, reasonLabel]),
     secondary: null,
     retryOfRunId,

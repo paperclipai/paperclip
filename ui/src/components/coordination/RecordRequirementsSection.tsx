@@ -21,6 +21,7 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useParams } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import {
   AskPrimaryAgentInput,
@@ -81,7 +82,10 @@ export function RequirementInspectPopover({
         side="right"
         align="start"
         collisionPadding={16}
-        className="flex max-h-(--sz-calc-20) w-104 max-w-(--sz-calc-4) flex-col gap-0 overflow-hidden p-0"
+        className={cn(
+          "flex max-h-(--sz-calc-20) w-104 max-w-(--sz-calc-4) flex-col gap-0 overflow-hidden p-0",
+          ANALYTICS_WORK_CONTENT_CLASS,
+        )}
       >
         <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 px-4 pt-3.5 pb-3">
           <div className="flex min-w-0 flex-1 flex-col gap-1">

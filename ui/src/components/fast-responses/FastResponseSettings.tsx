@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  aiConnectionCatalogSlug,
   FAST_RESPONSE_DEFAULT_MODEL,
   hidesCompanySection,
   type FastResponseSettings,
@@ -95,6 +96,9 @@ export function FastResponseSettingsView({
     onConnectionChange?.(connection.id);
   }, [newlyConnectedId, choices, onConnectionChange]);
   const selected = choices.find((c) => c.grantId === draft.grantId);
+  const savingPluginDefault = Boolean(
+    settings.usingPluginDefault && !draft.connectionId,
+  );
   const dirty =
     draft.enabled !== settings.enabled ||
     draft.grantId !== settings.grantId ||
@@ -125,7 +129,7 @@ export function FastResponseSettingsView({
           name: c.name,
           description:
             c.status === "connected" ? "Connected" : "Needs attention",
-          icon: <AppLogo name={c.provider} brandKey={c.provider} size={24} />,
+          icon: <AppLogo name={c.name} brandKey={aiConnectionCatalogSlug(c.provider, c.routing)} size={24} />,
         }))}
         onSelect={(grantId) => {
           const c = choices.find((c) => c.grantId === grantId)!;
@@ -142,7 +146,7 @@ export function FastResponseSettingsView({
           onConnectionChange?.(c.id);
         }}
       />
-      {!choices.length && (
+      {!choices.length && !settings.usingPluginDefault && !settings.usingCloudTrialDefault && (
         <p className="text-sm text-muted-foreground">
           Add a shared API connection in Apps to get started.
         </p>
@@ -157,6 +161,36 @@ export function FastResponseSettingsView({
           Manage connections
         </Link>
       </div>
+      {settings.usingPluginDefault && !draft.connectionId && (
+        <fieldset disabled={saving || testing} className="space-y-4">
+          <p role="status" className="text-sm text-muted-foreground">
+            Using an installed AI provider plugin by default. Enable or disable fast responses below, or select your own shared API connection.
+          </p>
+          <ToggleField
+            label="Enable fast responses"
+            checked={draft.enabled}
+            onChange={(enabled) =>
+              setDraft((d) => ({
+                ...d,
+                enabled,
+              }))
+            }
+          />
+          <div className="space-y-2">
+            <ToggleField
+              label="Allow company-sponsored fast responses"
+              checked={draft.allowSponsored}
+              onChange={(allowSponsored) =>
+                setDraft((d) => ({ ...d, allowSponsored }))
+              }
+            />
+            <p className="text-xs text-muted-foreground">
+              Covers accepted external messages from people without a linked
+              Paperclip account.
+            </p>
+          </div>
+        </fieldset>
+      )}
       {settings.usingCloudTrialDefault && !draft.connectionId && (
         <fieldset disabled={saving || testing} className="space-y-4">
           <p role="status" className="text-sm text-muted-foreground">
@@ -273,6 +307,7 @@ export function FastResponseSettingsView({
               saving ||
               testing ||
               (draft.enabled &&
+                !savingPluginDefault &&
                 (!draft.model || selected?.status !== "connected"))
             }
             onClick={() => onSave(draft)}

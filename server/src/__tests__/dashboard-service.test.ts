@@ -17,7 +17,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 import { budgetService } from "../services/budgets.ts";
 import { dashboardService, getUtcMonthStart } from "../services/dashboard.ts";
 import { selectDashboardRunIds } from "../services/dashboard-run-selection.ts";
@@ -450,7 +450,31 @@ describeEmbeddedPostgres("dashboard service", () => {
       { ...base, id: trueFailure, status: "failed", errorCode: "provider_quota" },
     ]);
 
-    const summary = await dashboardService(db).summary(companyId);
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    let summary!: Awaited<ReturnType<ReturnType<typeof dashboardService>["summary"]>>;
+    try {
+      const captured = await captureClientQueries(planDb, () => dashboardService(planDb).summary(companyId));
+      summary = captured.result;
+
+      const companyQuery = captured.queries.find((entry) => entry.query.includes('from "companies"'));
+      expect(companyQuery?.query).toContain('"budget_monthly_cents"');
+      expect(companyQuery?.query).not.toContain('"issue_prefix"');
+
+      const runActivityQuery = captured.queries.find((entry) => entry.query.includes("recovered_runs"));
+      expect(runActivityQuery).toBeDefined();
+
+      const planTree = await explainGenericPlanTree(planDb, runActivityQuery!);
+      const recursiveUnion = flattenRawPlan(planTree).find((node) => node["Node Type"] === "Recursive Union");
+      expect(recursiveUnion).toBeDefined();
+
+      const scannedCtes = flattenRawPlan(recursiveUnion!)
+        .filter((node) => node["Node Type"] === "CTE Scan")
+        .map((node) => String(node["CTE Name"] ?? ""));
+      expect(scannedCtes).toContain("retry_edges");
+      expect(scannedCtes).not.toContain("window_runs");
+    } finally {
+      await planDb.$client.end();
+    }
     const bucket = summary.runActivity.find((b) => b.date === utcDateKey(day));
 
     expect(bucket).toMatchObject({

@@ -49,6 +49,9 @@ export function parseRemoteExecutableCandidate(stdout: string): string | null {
   return posix.normalize(candidate);
 }
 
+export const REMOTE_IMAGE_BIN_DIRECTORY = "/opt/paperclip-runner/bin";
+export const REMOTE_HOME_BIN_SUBDIRECTORY = ".local/bin";
+
 /** Shared with the launch verifier so preparation checks the same image CLI. */
 export async function discoverRemoteExecutable(
   runner: CommandManagedRuntimeRunner,
@@ -57,7 +60,7 @@ export async function discoverRemoteExecutable(
 ): Promise<string | null> {
   const result = await runner.execute({
     command: "sh",
-    args: ["-c", `for candidate in /opt/paperclip-runner/bin/${name} "$HOME/.local/bin/${name}"; do ` +
+    args: ["-c", `for candidate in ${REMOTE_IMAGE_BIN_DIRECTORY}/${name} "$HOME/${REMOTE_HOME_BIN_SUBDIRECTORY}/${name}"; do ` +
       `if [ -x "$candidate" ]; then printf '%s\\n' "$candidate"; exit 0; fi; done; ` +
       `command -v ${name} 2>/dev/null || true`],
     cwd, bypassSession: true, timeoutMs: 10_000,

@@ -15,6 +15,7 @@ import {
   removeRecentTask,
   resetRecentTasksForTests,
 } from "@/lib/recent-tasks";
+import { applyOptimisticIssueUpdate, rollbackOptimisticIssueUpdate } from "./useUpdateIssueMutation";
 import { RECENT_TASK_SUMMARY_CONCURRENCY, useRecentTasks } from "./useRecentTasks";
 
 const { getIssue, summaries, server } = vi.hoisted(() => {
@@ -95,7 +96,17 @@ describe("recent task synchronization", () => {
     renders += 1;
     // Fail promptly if a regression restores the cross-cache render loop.
     if (renders > 100) throw new Error("Recent Tasks did not settle");
-    return <div data-tab={name} data-pins={pinnedTasks.map(task => task.title).join(",")}>{entries.map((entry) => `${entry.title}:${entry.status}`).join(",")}</div>;
+    return (
+      <div
+        data-tab={name}
+        data-pin-status={pinnedTasks.map(task => task.status).join(",")}
+        data-display={entries[0]?.displayStatus}
+        data-attention={entries[0]?.blockerAttention?.state}
+        data-pins={pinnedTasks.map(task => task.title).join(",")}
+      >
+        {entries.map((entry) => `${entry.title}:${entry.status}`).join(",")}
+      </div>
+    );
   }
 
   function client(snapshot?: ReturnType<typeof task>) {
@@ -208,6 +219,80 @@ describe("recent task synchronization", () => {
     expect(getIssue).not.toHaveBeenCalled();
   });
 
+  it("follows the live core task in Recents and pins without adding detail requests", async () => {
+    const opened = task(10, "Live task");
+    recordRecentTask(opened, "user-1", 10);
+    summaries.mockResolvedValue([opened]);
+    const cache = client();
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <RecentTasks name="live" pinnedTaskIds={[opened.id]} />
+      </QueryClientProvider>,
+    ));
+    await flush();
+    const key = [...queryKeys.issues.detail(opened.identifier), "core"];
+    const running = { ...opened, status: "in_progress", displayStatus: "monitoring", updatedAt: new Date(20) };
+    await act(async () => { cache.setQueryData(key, running); });
+    await flush();
+    expect(container.textContent).toBe("Live task:in_progress");
+    expect(container.firstElementChild?.getAttribute("data-pin-status")).toBe("in_progress");
+    expect(container.firstElementChild?.getAttribute("data-display")).toBe("monitoring");
+    await act(async () => { cache.setQueryData(key, { ...running, displayStatus: "in_progress" }); });
+    await flush();
+    expect(container.firstElementChild?.getAttribute("data-display")).toBe("in_progress");
+    for (const invalid of [
+      opened,
+      { ...opened, companyId: "company-2", updatedAt: new Date(30) },
+      { ...opened, hiddenAt: new Date(30), updatedAt: new Date(30) },
+    ]) {
+      await act(async () => { cache.setQueryData(queryKeys.issues.detail(opened.id), invalid); });
+    }
+    await flush();
+    expect(container.textContent).toBe("Live task:in_progress");
+    expect(getIssue).not.toHaveBeenCalled();
+    expect(summaries).toHaveBeenCalledOnce();
+  });
+
+  it("keeps blocker coverage on a core prefetch until a full detail response clears it", async () => {
+    const opened = task(10, "Covered task");
+    const blocked = { ...opened, status: "blocked" };
+    recordRecentTask(opened, "user-1", 10);
+    summaries.mockResolvedValue([{ ...blocked, blockerAttention: { state: "covered", reason: "active_child" } }]);
+    const cache = client();
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}><RecentTasks name="blocked" /></QueryClientProvider>,
+    ));
+    await flush();
+    const attention = () => container.firstElementChild?.getAttribute("data-attention");
+    expect(attention()).toBe("covered");
+    const key = queryKeys.issues.detail(opened.identifier);
+    await act(async () => { cache.setQueryData([...key, "core"], blocked); });
+    await flush();
+    expect(attention()).toBe("covered");
+    await act(async () => { cache.setQueryData(key, blocked); });
+    await flush();
+    expect(attention()).toBeNull();
+  });
+
+  it("shows and rolls back an optimistic status at the same task version", async () => {
+    const opened = task(10, "Status");
+    recordRecentTask(opened, "user-1", 10);
+    const cache = client(opened);
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <RecentTasks name="edit" />
+      </QueryClientProvider>,
+    ));
+    await flush();
+    const refs = new Set([opened.id]);
+    const rollback = await act(async () => applyOptimisticIssueUpdate(cache, opened.companyId, refs, { status: "done" }));
+    await flush();
+    expect(container.textContent).toBe("Status:done");
+    await act(async () => rollbackOptimisticIssueUpdate(cache, refs, rollback));
+    await flush();
+    expect(container.textContent).toBe("Status:todo");
+  });
+
   it("fetches five tasks once without activating detail queries", async () => {
     const tasks = Array.from({ length: 5 }, (_, i) => ({ ...task(i + 1, `Task ${i}`), id: `issue-${i}` }));
     tasks.forEach(issue => recordRecentTask(issue, "user-1"));
@@ -247,7 +332,7 @@ describe("recent task synchronization", () => {
     await act(async () => removeRecentTask("company-1", opened.id, "user-1"));
     await flush();
     expect(ids()).toEqual([]);
-    expect(server.api.remove).toHaveBeenCalledWith("company-1", opened.id);
+    expect(server.api.remove).toHaveBeenCalledWith("company-1", opened.id, { clientMutationId: expect.any(String) });
     expect(server.rows.get("company-1")?.has(opened.id)).toBe(false);
   });
 
@@ -397,7 +482,7 @@ describe("recent task synchronization", () => {
       .toEqual([["older", "Older", 200], ["existing", "Existing", 60]]);
     await flush();
     // The server confirms the order with its own time.
-    expect(server.api.record).toHaveBeenLastCalledWith("company-1", { issueId: "older", touch: true });
+    expect(server.api.record).toHaveBeenLastCalledWith("company-1", { issueId: "older", touch: true }, { clientMutationId: expect.any(String) });
     expect(ids()).toEqual(["older", "existing"]);
   });
 

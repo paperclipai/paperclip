@@ -27,6 +27,7 @@ import {
   resolveManagedSandboxEnvironmentId,
 } from "@/lib/adapter-test-environment";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { resolveForcedKubernetesEnvironment } from "@/lib/forced-kubernetes-environment";
 import { isNewAgentAdapterAllowed } from "@/lib/new-agent-adapters";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
@@ -38,6 +39,11 @@ import { AdapterMark } from "../AdapterMark";
 import { AgentCharacter } from "../AgentCharacter";
 import { defaultCreateValues } from "../agent-config-defaults";
 import { AiConnectionField } from "../ai-connections/AiConnectionField";
+import {
+  hireManagedAiHarnessAgent,
+  ManagedAiHarnessTiles,
+  useManagedAiHarnessChoices,
+} from "./ManagedAiHarnessTiles";
 import {
   isCoreProviderAdapter,
   isSameHarnessSetupDraft,
@@ -97,6 +103,7 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
+  onHireFoundry,
 }: {
   open: boolean;
   onClose: () => void;
@@ -107,6 +114,7 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
+  onHireFoundry?: () => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -201,7 +209,17 @@ export function AgentBasicsDialog({
     ],
     [adapters, antigravityAvailable, cloud, copilotAvailable, experimental.data?.enableNativeRunner, harnessPolicy, kimiAvailable, nativeRunner],
   );
-  const validAdapter = choices.some((adapter) => adapter.type === adapterType);
+  const baseChoiceTypes = useMemo(() => choices.map((adapter) => adapter.type), [choices]);
+  const managedHarnesses = useManagedAiHarnessChoices({
+    companyId,
+    open,
+    availableBaseHarnesses: baseChoiceTypes,
+  });
+  const selectedManagedHarness = useMemo(
+    () => managedHarnesses.find((item) => item.choiceId === adapterType) ?? null,
+    [adapterType, managedHarnesses],
+  );
+  const validAdapter = Boolean(selectedManagedHarness) || choices.some((adapter) => adapter.type === adapterType);
   const availableCoreAdapterTypes = useMemo(
     () => new Set(choices.map((c) => c.type).filter(isCoreProviderAdapter)),
     [choices],
@@ -212,11 +230,12 @@ export function AgentBasicsDialog({
   const connectStepActive = open && step === "connect" && Boolean(companyId) && Boolean(connectionAdapter);
 
   // Step 3 (Connect) queries — only active when connecting a core provider.
-  const envs = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "none"),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: connectStepActive,
-  });
+  const envs = useQuery(
+    companyEnvironmentsQuery(companyId, {
+      enabled: connectStepActive,
+      refetchOnWindowFocus: true,
+    }),
+  );
   const caps = useQuery({
     queryKey: queryKeys.environments.capabilities(companyId ?? "none"),
     queryFn: () => environmentsApi.capabilities(companyId!),
@@ -362,7 +381,7 @@ export function AgentBasicsDialog({
       !experimental.isPending &&
       !general.isPending &&
       !caps.isPending &&
-      !preparingComputer,
+      activeAgent?.lifecycleState !== "pausing",
   );
 
   async function retryLoginComputer() {
@@ -507,6 +526,33 @@ export function AgentBasicsDialog({
         cache.setQueryData(queryKeys.agents.detail(agent.id), agent);
         void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
         if (active.current) setStep("adapter");
+        return;
+      }
+
+      if (selectedManagedHarness) {
+        const hiredAgent = await hireManagedAiHarnessAgent({
+          companyId,
+          draft: agent,
+          name,
+          appearance: appearanceDraft.appearance,
+          managedHarness: selectedManagedHarness,
+        });
+        saved.current = hiredAgent;
+        cache.setQueryData(queryKeys.agents.detail(hiredAgent.id), hiredAgent);
+        void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+        void cache.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) });
+        appearanceDraft.clear();
+        if (!active.current) return;
+        if (onComplete) onComplete(hiredAgent);
+        else if (onContinue) {
+          onContinue({
+            name: hiredAgent.name,
+            adapterType: selectedManagedHarness.baseHarness,
+            runnerProvider: "codex",
+            runner: "auto",
+            setupAgentId: hiredAgent.id,
+          });
+        }
         return;
       }
 
@@ -825,15 +871,19 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {onInvite && (
-                    <Button
-                      type="button"
-                      variant="link"
-                      className="px-0 text-muted-foreground"
-                      onClick={onInvite}
-                    >
-                      Invite an external agent
-                    </Button>
+                  {(onInvite || (onHireFoundry && experimental.data?.enableAzureFoundry === true)) && (
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      {onHireFoundry && experimental.data?.enableAzureFoundry === true && (
+                        <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
+                          Hire from Microsoft Foundry
+                        </Button>
+                      )}
+                      {onInvite && (
+                        <Button type="button" variant="link" className="px-0 text-muted-foreground" onClick={onInvite}>
+                          Invite an external agent
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </div>
               ) : (
@@ -856,9 +906,15 @@ export function AgentBasicsDialog({
                   <div
                     className={cn(
                       "grid grid-cols-2 gap-3",
-                      choices.length !== 4 && "sm:grid-cols-3",
+                      managedHarnesses.length + choices.length !== 4 && "sm:grid-cols-3",
                     )}
                   >
+                    <ManagedAiHarnessTiles
+                      harnesses={managedHarnesses}
+                      selectedChoice={adapterType}
+                      disabled={saving}
+                      onSelect={setAdapterType}
+                    />
                     {choices.map((adapter) => {
                       const display = getAdapterDisplay(adapter.type);
                       return (
@@ -927,9 +983,11 @@ export function AgentBasicsDialog({
                   ? "Saving…"
                   : step === "name"
                     ? "Choose adapter"
-                    : isCoreProviderAdapter(adapterType)
-                      ? "Next"
-                      : "Configure agent"}
+                    : selectedManagedHarness
+                      ? "Create agent"
+                      : isCoreProviderAdapter(adapterType)
+                        ? "Next"
+                        : "Configure agent"}
                 <ArrowRight className="size-4" />
               </Button>
             </div>

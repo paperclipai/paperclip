@@ -3,13 +3,14 @@ import { setupCommandFailureResultJson } from "../services/workspace-setup-comma
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseEnvContents } from "dotenv";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -1453,6 +1454,24 @@ describe("realizeExecutionWorkspace", () => {
     for (const { authLookup, diagnostic } of results) expect(diagnostic).toEqual({ schemaVersion: 1,
       remoteLookup: "resolved", authLookup, fetch: "failed", fetchExitCode: 128,
       fetchFailureKind: "remote_ref_not_found", refResolution: "failed", refExitCode: 128 });
+  });
+
+  it("names a refused sign-in as the reason when commands run only in the managed sandbox", async () => {
+    const { repoRoot } = await createClonedRepoWithRemote();
+    const refusing = createServer((_request, response) => { response.writeHead(401, { "www-authenticate": "Basic realm=x" }).end(); });
+    await new Promise<void>((resolve) => refusing.listen(0, "127.0.0.1", resolve));
+    await runGit(repoRoot, ["remote", "set-url", "origin", `http://127.0.0.1:${(refusing.address() as { port: number }).port}/repo.git`]);
+    process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-home-"));
+    const endSettings = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) } as never);
+    try {
+      const error = await realizeWorktreeForTest(repoRoot, "absent-fixture", async () => ({
+        configArgs: ["-c", "credential.helper=!printf 'username=made-up\\npassword=made-up\\n'"], env: {}, source: "server_env",
+      })).catch((cause) => cause);
+      expect(readUnresolvedWorkspaceBaseRefDiagnostic(error)).toMatchObject({ fetch: "failed", fetchExitCode: 128, fetchFailureKind: "authentication_failed" });
+    } finally {
+      endSettings();
+      await new Promise((resolve) => refusing.close(resolve));
+    }
   });
 
   it.each([
@@ -4005,6 +4024,7 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     await fs.writeFile(nestedMarker, "keep");
     const worktreeSentinel = path.join(worktreePath, "SENTINEL");
     await fs.writeFile(worktreeSentinel, "untouched");
+    process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-home-"));
     const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
     try {
       const cleanup = await cleanupExecutionWorkspaceArtifacts({
@@ -10396,6 +10416,43 @@ describe("when the managed sandbox is required", () => {
       restore();
       if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
       if (previousInstance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = previousInstance;
+      await fs.rm(root, { recursive: true, force: true });
+      await fs.rm(original, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false])("deletes the finished branch of a worktree (required: %s)", async (required) => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-managed-sandbox-")));
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
+    const original = await createTempRepo();
+    const repoRoot = path.join(root, "instances", "default", "projects", "company-1", "project-1", "repo");
+    await fs.cp(original, repoRoot, { recursive: true });
+    const restore = setManagedSandboxFloorSettings(required ? restricted : null);
+    try {
+      const workspace = await realizeExecutionWorkspace({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        config: { workspaceStrategy: { type: "git_worktree" } }, issue, agent: actor,
+      });
+      const left = path.join(root, "instances", "default", "projects", "company-1", ".paperclip-branch-delete-left");
+      await fs.mkdir(left);
+      await fs.utimes(left, 0, 0);
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        workspace: {
+          id: "execution-workspace-1", companyId: "company-1", cwd: workspace.cwd, providerType: "git_worktree",
+          providerRef: workspace.worktreePath, branchName: workspace.branchName, repoUrl: null, baseRef: workspace.repoRef,
+          projectId: "project-1", projectWorkspaceId: "workspace-1", sourceIssueId: "issue-1",
+          metadata: { createdByRuntime: true, gitBranchOwnershipVersion: 1 },
+        },
+        projectWorkspace: { cwd: repoRoot, cleanupCommand: null },
+        expectedBranchHeadSha: await readGit(workspace.cwd, ["rev-parse", "HEAD"]),
+      });
+      expect(cleanup).toMatchObject({ cleaned: true, warnings: [] });
+      expect(await readGit(repoRoot, ["branch", "--list", workspace.branchName!])).toBe("");
+      expect(await fs.readdir(path.join(root, "instances", "default", "projects", "company-1"))).toEqual(["project-1"]);
+    } finally {
+      restore();
+      vi.unstubAllEnvs();
       await fs.rm(root, { recursive: true, force: true });
       await fs.rm(original, { recursive: true, force: true });
     }

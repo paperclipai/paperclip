@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  copySkillFolderEntry, isWrittenInProject, listSkillFolder, readSkill, readSkillFolderFile, removeFromSkillFolder, skillFolderInProject, walkSkillFolder,
+  copySkillFolderEntry, isWrittenInProject, listSkillFolder, skillImportError, readSkillFolderFile, removeFromSkillFolder, skillFolderInProject, walkSkillFolder,
   writeSkillFolderFile, type SkillFolder,
 } from "../services/project-skill-files.js";
 
@@ -32,6 +32,24 @@ describe("skills in random layouts of projects, nested projects and links", () =
   let parent: string;
   beforeAll(async () => { parent = await real.realpath(await real.mkdtemp(path.join(os.tmpdir(), "project-skill-random-"))); });
   afterAll(async () => { await real.rm(parent, { recursive: true, force: true }); });
+
+  it("allows absent project-root folders but propagates a failed inspection", async () => {
+    const directory = path.join(parent, "root-skill");
+    await real.mkdir(directory);
+    await real.writeFile(path.join(directory, "SKILL.md"), "# Root");
+    const folder = await skillFolderInProject(directory, [directory], { links: "none", mustBeKnown: true });
+    expect(await listSkillFolder(folder, ["references"])).toEqual(["SKILL.md"]);
+    await real.mkdir(path.join(directory, "references"));
+    await real.writeFile(path.join(directory, "references/note.md"), "saved note");
+    const denied = Object.assign(new Error("access denied"), { code: "EACCES" });
+    const probe = vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+      if (path.basename(String(args[0])) === "references") throw denied;
+      return real.lstat(...args);
+    }) as typeof fs.lstat);
+    try { await expect(listSkillFolder(folder, ["references"])).rejects.toBe(denied); }
+    finally { probe.mockRestore(); }
+    expect(await listSkillFolder(folder, ["references"])).toEqual(["SKILL.md", "references/note.md"]);
+  });
 
   async function runSequence(seed: number, isTopLevel: boolean) {
     const random = randomFrom(seed);
@@ -196,15 +214,18 @@ describe("skills in random layouts of projects, nested projects and links", () =
     const seen: string[] = [];
     let folder: SkillFolder | null = null;
     let outcome = "";
-    let isListRefused = false;
+    let listError: unknown;
+    const listedLinks: string[] = [];
     try {
       folder = await skillFolderInProject(shown(directory), roots.map(shown), { links: linkMode, mustBeKnown });
       if (folder.project) {
         if (action === "read") seen.push((await readSkillFolderFile(folder, "SKILL.md")).bytes.toString());
         if (action === "list") {
           const files: string[] = [];
-          await listSkillFolder(folder, null, readSkill("continue")).catch((error) => { isListRefused = true; seen.push(String(error)); });
-          await walkSkillFolder(folder, "", files, []);
+          await listSkillFolder(folder, null).catch(error => { listError = skillImportError(error); });
+          // Independently exercise the walker and file reader even when strict
+          // publication rejects a link elsewhere in the same skill.
+          await walkSkillFolder(folder, "", files, listedLinks);
           for (const file of files) seen.push((await readSkillFolderFile(folder, file)).bytes.toString());
         }
         if (action === "save") await copySkillFolderEntry(folder, "", backup, "save");
@@ -224,7 +245,13 @@ describe("skills in random layouts of projects, nested projects and links", () =
     for (const root of roots) followedRoots.push(await realOrNull(root) ?? root);
 
     const story = JSON.stringify({ seed, isTopLevel, directory, roots, owner, changeFrom, swapped, target, isMidway, swapStep, action, linkMode, mustBeKnown, outcome }, null, 1);
-    expect(isListRefused, `a list stopped\n${story}`).toBe(false);
+    if (listError) expect(listError, story).toMatchObject({
+      status: 422, details: { code: expect.stringMatching(/^skill_(contains_links|file_outside_project|file_is_link|changed)$/) },
+    });
+    if (action === "list" && outcome === "used" && !isSwapping) {
+      if (listedLinks.length) expect(listError, story).toMatchObject({ details: { code: "skill_contains_links" } });
+      else expect(listError, story).toBeUndefined();
+    }
     if (action === "save" && await real.lstat(backup).then(() => true, () => false)) {
       for (const value of (await snapshot(backup)).values()) if (value.startsWith("file ")) seen.push(value.slice(value.indexOf("text of ")));
     }

@@ -2,13 +2,14 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
 import { Activity, CircleDotDashed } from "lucide-react";
-import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { formatRunDuration, invocationSourceLabel, readableSource, runInvocationSource } from "@/lib/heartbeat-runs";
 import {
   Select,
@@ -43,12 +44,14 @@ function RoutineScopedRuns({
   view,
   canLoadMore,
   loadingMore,
+  disableLoadMore,
   onLoadMore,
 }: {
   runs: RoutineRunSummary[];
   view: QueryViewState<RoutineRunSummary[]>;
   canLoadMore: boolean;
   loadingMore: boolean;
+  disableLoadMore: boolean;
   onLoadMore: () => void;
 }) {
   // A loaded list stays on screen through a failed refetch; an outage before
@@ -124,7 +127,12 @@ function RoutineScopedRuns({
           Showing {runs.length} most recent routine {runs.length === 1 ? "run" : "runs"}.
         </p>
         {canLoadMore ? (
-          <Button variant="outline" size="sm" onClick={onLoadMore} disabled={loadingMore}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onLoadMore}
+            disabled={disableLoadMore}
+          >
             {loadingMore ? "Loading more…" : "Load more"}
           </Button>
         ) : null}
@@ -165,11 +173,8 @@ export function AuditRuns({
   });
   const runLimit = runLimitState.scopeKey === runScopeKey ? runLimitState.limit : RUN_PAGE_SIZE;
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
-    staleTime: RUNS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    enabled: !routineId && !lockedAgentId,
+    ...companyAgentsQuery(companyId),
+    enabled: Boolean(companyId) && !routineId && !lockedAgentId,
   });
   const runs = useQuery({
     queryKey: [...queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId), runLimit],
@@ -185,8 +190,9 @@ export function AuditRuns({
         : undefined,
     staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
-    enabled: !routineId,
+    enabled: Boolean(companyId) && !routineId,
   });
   const routineRuns = useQuery({
     queryKey: [...queryKeys.routines.runs(routineId ?? ""), "audit", routineLimit],
@@ -196,14 +202,20 @@ export function AuditRuns({
       previousQuery?.queryKey[2] === (routineId ?? "") ? previousData : undefined,
     staleTime: RUNS_STALE_TIME_MS,
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   });
   const runsView = useQueryView(runs);
   const routineRunsView = useQueryView(routineRuns);
+  const activeRunsView = routineId ? routineRunsView : runsView;
+  usePageContentReady(isQueryViewSettled(activeRunsView.kind), null, {
+    enabled: Boolean(routineId || companyId),
+  });
   const loadedRuns = runs.data ?? [];
   const loadingMoreRuns = runs.isFetching && runs.isPlaceholderData;
   const hasMoreRuns = loadedRuns.length >= runLimit && runLimit < MAX_RUN_LIMIT;
   const loadMoreRuns = () => {
+    if (runs.isFetching) return;
     setRunLimitState((current) => ({
       scopeKey: runScopeKey,
       limit: Math.min(
@@ -257,15 +269,17 @@ export function AuditRuns({
         view={routineRunsView}
         canLoadMore={routineRunItems.length >= routineLimit && routineLimit < ROUTINE_RUN_MAX_LIMIT}
         loadingMore={routineRuns.isFetching && routineRuns.isPlaceholderData}
-        onLoadMore={() =>
+        disableLoadMore={routineRuns.isFetching}
+        onLoadMore={() => {
+          if (routineRuns.isFetching) return;
           setRoutineLimitState((current) => ({
             routineId,
             limit: Math.min(
               ROUTINE_RUN_MAX_LIMIT,
               (current.routineId === routineId ? current.limit : RUN_PAGE_SIZE) + RUN_PAGE_SIZE,
             ),
-          }))
-        }
+          }));
+        }}
       />
     );
   }
@@ -392,7 +406,7 @@ export function AuditRuns({
                 variant="outline"
                 size="sm"
                 onClick={loadMoreRuns}
-                disabled={loadingMoreRuns}
+                disabled={runs.isFetching}
               >
                 {loadingMoreRuns ? "Loading more…" : "Load more"}
               </Button>

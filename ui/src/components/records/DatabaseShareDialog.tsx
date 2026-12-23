@@ -47,6 +47,8 @@ import {
   isSharedAgentVisibility,
 } from "@/lib/issuePrivacy";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export type DatabaseShareLevel = "view" | "edit" | "manage";
 
@@ -129,7 +131,7 @@ export function OpenDatabaseConfirmDialog({
 }: OpenDatabaseConfirmDialogProps) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      <AlertDialogContent className={ANALYTICS_WORK_CONTENT_CLASS}>
         <AlertDialogHeader>
           <AlertDialogTitle>Open {databaseName} to the company?</AlertDialogTitle>
           <AlertDialogDescription>
@@ -459,7 +461,7 @@ export function DatabaseShareDialog({
           onOpenChange(nextOpen);
         }}
       >
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className={cn("sm:max-w-md", ANALYTICS_WORK_CONTENT_CLASS)}>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               {isPrivate ? (

@@ -4,7 +4,7 @@ import type { AppDefinition, ConnectionMethodDef, FieldDef } from "./types/app-d
 import type { ToolConnectionOwnership } from "./types/tool-access.js";
 
 export const CONNECTABLE_APP_SLUGS = new Set([
-  "anthropic", "openai", "openrouter", "xai", "antigravity", "bedrock",
+  "anthropic", "openai", "openrouter", "boundless", "youcom-inference", "microsoft-foundry", "xai", "antigravity", "bedrock",
   "responses-api", "messages-api", "chat-completions-api", "local",
   "agentmail",
   "browser-use-cloud",
@@ -29,6 +29,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "linear",
   "linkedin",
   "buffer",
+  "dreamdata",
   "okara",
   "spreadjam",
   "google-sheets",
@@ -265,6 +266,21 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "crossref",
   "opencage",
   "marketstack",
+  "lovable",
+  "greptile",
+  "gamma",
+  "tinyfish",
+  "vidiq",
+  "replit",
+  "descript",
+  "creative-claw",
+  "magicpath",
+  "suno",
+  "adspirer",
+  "adobe-creative-cloud",
+  "hightouch",
+  "activecampaign",
+  "supermetrics",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -286,7 +302,6 @@ export const APP_STORE_HIDDEN_SLUGS = new Set([
   "embat",
   "klaviyo",
   "manufact",
-  "monday",
   "oreilly",
   "planetscale",
   "razorpay",
@@ -570,11 +585,21 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   }
   // SpreadJam OAuth and workspace API keys inherit the signed-in user's full
   // workspace role (including publishing, credit-spending, billing allocation,
-  // and delete actions), and Okara's mcp:write scope allows mutations across
-  // all accessible projects, and Kitful's write_article spends account credits
-  // while publish_article puts a post live. Start write and destructive actions
-  // on Ask first on new connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful") {
+  // and delete actions), Okara's mcp:write scope allows mutations across all
+  // accessible projects, Kitful's write_article spends account credits while
+  // publish_article puts a post live, and Lovable's MCP server can spend build
+  // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
+  // databases, and Greptile's dashboard API keys carry the organization ADMIN
+  // role and its writes post PR reviews, change org-wide review settings, and
+  // invite members. Start write and destructive actions on Ask first on new
+  // connections while keeping read actions immediately usable.
+  if (
+    app.slug === "spreadjam" ||
+    app.slug === "okara" ||
+    app.slug === "kitful" ||
+    app.slug === "lovable" ||
+    app.slug === "greptile"
+  ) {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],

@@ -193,6 +193,34 @@ describe("HarnessDriverBackend", () => {
     expect((await recovered.session!.capabilities()).steering).toBe(supported);
     expect(steer).not.toHaveBeenCalled();
   });
+  it("preserves a later accepting turn when the same result already has a terminal", async () => {
+    class LaterTurnSession extends FakeHarnessSession {
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        const snapshot = await super.snapshot();
+        return {
+          ...snapshot, activeTurnId: "turn-2",
+          semanticResult: { ...snapshot.semanticResult!, turnId: "turn-2" },
+          terminalTurns: [{ turnId: "turn-1", fingerprint: JSON.stringify({
+            status: "completed", semanticResult: canonicalTestJson(result),
+          }) }],
+        };
+      }
+    }
+    const session = new LaterTurnSession();
+    const recoverSession = vi.fn(async (_snapshot: PersistedHarnessSession) => ({ recovered: true, session }));
+    const backend = new HarnessDriverBackend({ ...driver, openSession: async () => session, recoverSession });
+    const opened = await backend.openSession({ identity: {
+      runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
+    } });
+    const checkpoint = JSON.parse(JSON.stringify(await opened.snapshot()));
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[0]![0].semanticResult?.turnId).toBe("turn-2");
+    // Legacy checkpoints cannot distinguish a later acceptance from the first terminal.
+    delete checkpoint.activeSemanticTurnId;
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[1]![0].semanticResult?.turnId).toBe("turn-1");
+  });
+
   it("retains Codex accounting and startup state through a serialized native checkpoint", async () => {
     const fields = { workingDirectory: "/workspace/selected", codexUsageBaseline: {
       baseline: { inputTokens: 100, outputTokens: 20 },
@@ -1320,8 +1348,35 @@ describe("HarnessDriverBackend", () => {
     const saved = await session.snapshot();
     if (terminal) expect(saved.terminal).toMatchObject(terminal);
     else expect(saved.terminal).toBeNull();
-    expect(saved.awaitingProviderTurn).toBe(stop ? undefined : true);
+    expect(saved.awaitingProviderTurn).toBeUndefined();
     await expect(session.result()).resolves.toBeNull();
+  });
+
+  it("re-enables awaitingProviderTurn on a later turn after an earlier wait ended", async () => {
+    class MultiTurnWaitingSession extends FakeHarnessSession {
+      override async *events() {
+        yield prpEvent(1, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+        yield prpEvent(2, "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" });
+        yield prpEvent(3, "turn.started", { status: "inProgress" });
+        yield prpEvent(4, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+      }
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: null, activeTurnId: null, awaitingProviderTurn: true };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new MultiTurnWaitingSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      workingDirectory: "/workspace",
+    });
+    const iterator = session.events()[Symbol.asyncIterator]();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
+    await iterator.next();
+    expect((await session.snapshot()).awaitingProviderTurn).toBeUndefined();
+    await iterator.next();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
   });
 
   it("does not synthesize a fallback after explicit run cancellation", async () => {

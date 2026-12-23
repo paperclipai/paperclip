@@ -1232,7 +1232,7 @@ The SDK includes a `ui` subpath export that plugin frontends import. This subpat
 
 - **Bridge hooks**: `usePluginData(key, params)`, `usePluginAction(key)`, `useHostContext()`, `useHostNavigation()`
 - **Design tokens**: colors, spacing, typography, shadows matching the host theme
-- **Shared components**: `MetricCard`, `StatusBadge`, `DataTable`, `LogView`, `ActionBar`, `Spinner`, etc.
+- **Shared components**: `MetricCard`, `StatusBadge`, `DataTable`, `Spinner`, etc.
 - **Type definitions**: `PluginPageProps`, `PluginWidgetProps`, `PluginDetailTabProps`
 
 Plugins are encouraged but not required to use the shared components. A plugin may render entirely custom UI as long as it communicates through the bridge.
@@ -1335,16 +1335,15 @@ route-requested collapse (`RequestCollapsedSidebar`) > default expanded.
 
 The host SDK ships shared components that plugins can import to quickly build UIs that match the host's look and feel. These are convenience building blocks, not a requirement.
 
+The SDK also exports `ActionBar`, `LogView`, and `TimeseriesChart` as placeholders. The current host does not implement them. Rendering them throws an error.
+
 | Component | What it renders | Typical use |
 |---|---|---|
 | `MetricCard` | Single number with label, optional trend/sparkline | KPIs, counts, rates |
 | `StatusBadge` | Inline status indicator (ok/warning/error/info) | Sync health, connection status |
 | `DataTable` | Rows and columns with optional sorting and pagination | Issue lists, job history, process lists |
-| `TimeseriesChart` | Line or bar chart with timestamped data points | Revenue trends, sync volume, error rates |
 | `MarkdownBlock` | Rendered markdown text | Descriptions, help text, notes |
 | `KeyValueList` | Label/value pairs in a definition-list layout | Entity metadata, config summary |
-| `ActionBar` | Row of buttons wired to `usePluginAction` | Resync, create branch, restart process |
-| `LogView` | Scrollable log output with timestamps | Webhook deliveries, job output, process logs |
 | `JsonTree` | Collapsible JSON tree for debugging | Raw API responses, plugin state inspection |
 | `Spinner` | Loading indicator | Data fetch states |
 | `FileTree` | Host-styled file/directory tree | Wiki pages, workspace files, import previews |
@@ -1888,6 +1887,22 @@ This spec directly supports the following plugin types:
 3. Host rejects unsupported versions at install time.
 4. Plugin upgrades are explicit operator actions.
 5. Capability expansion requires explicit operator approval.
+
+Compatibility includes what a plugin can do with a value. For each host call,
+worker hook, notification, or UI export, specify who provides it, when it is
+available, which capabilities and company scope apply, and how absence or
+failure is reported. For references and stateful operations, include the
+lifetime, ownership, and behavior on retry or recovery.
+
+Keep those guarantees for existing plugins within an API version. Negotiate
+an incompatible behavior explicitly or introduce a new version. A change in
+host storage, routing, or execution location cannot opt a plugin into a new
+contract.
+
+Use the SDK method lists, host handlers, and UI exports for shared checks.
+When behavior changes, exercise the affected operation from the consumer's
+side in its existing suite. Check the observable result or refusal, including
+whether the consumer can use a returned reference within its promised scope.
 
 ### 29.2 SDK Versioning
 

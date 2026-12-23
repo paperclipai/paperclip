@@ -58,12 +58,47 @@ export const TableFilesAndMediaPreview: Story = {
       name: /control-plane-walkthrough\.mp4/i,
     });
     const dialogScope = within(dialog);
-    await expect(
-      dialogScope.getByLabelText("Video player for control-plane-walkthrough.mp4"),
-    ).toBeInTheDocument();
-    await expect(
-      dialogScope.getByRole("link", { name: /Download/i }),
-    ).toBeInTheDocument();
+    const video = dialogScope.getByLabelText(
+      "Video player for control-plane-walkthrough.mp4",
+    ) as HTMLVideoElement;
+    const downloadLink = dialogScope.getByRole("link", { name: /Download/i });
+    await expect(video).toBeInTheDocument();
+    await expect(downloadLink).toBeInTheDocument();
+
+    // Wait for real video metadata and verify rendered bounding boxes keep the video
+    // inside its clipping stage and keep both controls and footer inside the viewport.
+    const view = canvasElement.ownerDocument.defaultView;
+    if (view && dialog.getBoundingClientRect().height > 0) {
+      await waitFor(() => {
+        expect(video.readyState).toBeGreaterThanOrEqual(1);
+        expect(video.videoWidth).toBeGreaterThan(0);
+        expect(video.videoHeight).toBeGreaterThan(0);
+      });
+
+      await waitFor(() => {
+        const dialogRect = dialog.getBoundingClientRect();
+        const videoRect = video.getBoundingClientRect();
+        const frameRect = video.parentElement?.getBoundingClientRect();
+        const stageRect = video.parentElement?.parentElement?.getBoundingClientRect();
+        const downloadRect = downloadLink.getBoundingClientRect();
+
+        expect(dialogRect.top).toBeGreaterThanOrEqual(0);
+        expect(dialogRect.bottom).toBeLessThanOrEqual(view.innerHeight + 1);
+        expect(videoRect.height).toBeGreaterThan(0);
+        if (frameRect) {
+          expect(videoRect.top).toBeGreaterThanOrEqual(frameRect.top - 1);
+          expect(videoRect.bottom).toBeLessThanOrEqual(frameRect.bottom + 1);
+          expect(videoRect.left).toBeGreaterThanOrEqual(frameRect.left - 1);
+          expect(videoRect.right).toBeLessThanOrEqual(frameRect.right + 1);
+        }
+        if (stageRect) {
+          expect(videoRect.top).toBeGreaterThanOrEqual(stageRect.top - 1);
+          expect(videoRect.bottom).toBeLessThanOrEqual(stageRect.bottom + 1);
+        }
+        expect(videoRect.bottom).toBeLessThanOrEqual(downloadRect.top + 1);
+        expect(downloadRect.bottom).toBeLessThanOrEqual(view.innerHeight + 1);
+      });
+    }
   },
 };
 

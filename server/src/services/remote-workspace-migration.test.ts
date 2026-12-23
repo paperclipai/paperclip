@@ -214,7 +214,8 @@ describe.skipIf(!support.supported)("remote workspace migration", () => {
     return { release, done };
   }
   const queuedBackends = async () => db.execute(sql`select pid from pg_stat_activity where datname=current_database()
-    and wait_event_type='Lock' and query like 'select pg_advisory_xact_lock%'`);
+    and wait_event_type='Lock' and wait_event='advisory'
+    and (query like '%pg_advisory_lock%' or query like '%pg_advisory_xact_lock%')`);
   it.each(["single", "cohort"] as const)("copies once without a readback during %s migration", async kind => {
     const f = await queuedFixture();
     const capture = vi.spyOn(workspaceArchive, "captureRemoteWorkspaceDirectory");

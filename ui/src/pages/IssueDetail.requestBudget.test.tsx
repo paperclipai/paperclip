@@ -238,6 +238,14 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
   let abortedRequests: string[];
   let originalFetch: typeof globalThis.fetch;
 
+  const renderPage = () => (
+    <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+      <Routes>
+        <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+      </Routes>
+    </Providers>
+  );
+
   beforeEach(() => {
     resetIssueChatBootstrapsForTest();
     window.localStorage.clear();
@@ -508,13 +516,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
 
     requests.length = 0;
     act(() => {
-      root.render(
-        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
+      root.render(renderPage());
     });
     // Synchronous frame 1 check: must NOT flash TaskChatLoadingShell!
     expect(container.querySelector('[data-testid="task-chat-loading-shell"]')).toBeNull();
@@ -542,13 +544,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     ];
 
     await act(async () => {
-      root.render(
-        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
+      root.render(renderPage());
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2_000);
@@ -755,6 +751,38 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       { companyId: COMPANY_ID, requestedAt },
     );
 
+  it("reuses the omitted run to join a task's first fast reply when reopening after a follow-up", async () => {
+    const newer = "55555555-5555-4555-8555-555555555555";
+    const reply = (id: string, body: string, runId: string | null, at: string) => ({
+      id, companyId: COMPANY_ID, issueId: ISSUE_UUID, authorAgentId: AGENT.id, authorUserId: null,
+      authorType: "agent", origin: runId ? "comment" : "fast_response", body, createdByRunId: runId,
+      fastResponseSourceCommentId: runId ? undefined : null,
+      createdAt: new Date(at), updatedAt: new Date(at),
+    });
+    const comments = [
+      reply("c1111111-1111-4111-8111-111111111111", "Checking the load time.", null, "2026-08-01T10:00:02Z"),
+      reply("c2222222-2222-4222-8222-222222222222", "It opens instantly.", RUN_ID, "2026-08-01T10:01:00Z"),
+      reply("c3333333-3333-4333-8333-333333333333", "I repeated the test.", newer, "2026-08-01T10:02:00Z"),
+    ];
+    const earlier = { ...liveState.recentRuns[0], status: "succeeded", hasStoredOutput: false, logBytes: 0 };
+    seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now(), {
+      recentComments: { comments: comments as never, hasMore: false, latestCommentId: comments[2].id },
+      recentRuns: [
+        { ...earlier, runId: newer, createdAt: "2026-08-01T10:01:30Z", startedAt: "2026-08-01T10:01:31Z", finishedAt: "2026-08-01T10:02:00Z" },
+        earlier,
+      ] as never,
+    });
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await settleUi(6);
+    expect(container.textContent).toContain(comments[0].body);
+    expect(container.textContent).toContain(comments[1].body);
+    expect(container.querySelector(`#comment-${comments[0].id} [data-testid="task-chat-bubble-actions"]`)).toBeNull();
+    expect(container.querySelector(`#comment-${comments[1].id} [data-testid="task-chat-agent-identity"]`)).toBeNull();
+    expect(requests.filter(request => request.includes("/runs?runIds="))).toEqual([]);
+  });
+
   it("fires 0 live-runs when preloaded 12s earlier, 0 GET /api/agents/:id when agent is in roster, and 1 clean un-aborted plugin-chat-embeds across task switch + initial socket settlement", async () => {
     liveState.connected = false;
     liveState.pluginSlots = [{ ...liveState.pluginSlots[0], agentEnvironmentDriver: "computer-vm" }];
@@ -913,13 +941,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     requests.length = 0;
 
     await act(async () => {
-      root.render(
-        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
+      root.render(renderPage());
     });
     await settleUi(6);
 
@@ -953,13 +975,6 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     client.setQueryData(queryKeys.liveRuns(COMPANY_ID), [], { updatedAt: Date.now() - 2_000 });
     requests.length = 0;
 
-    const renderPage = () => (
-      <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
-        <Routes>
-          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-        </Routes>
-      </Providers>
-    );
     await act(async () => { root.render(renderPage()); });
     await settleUi(6);
     expect(

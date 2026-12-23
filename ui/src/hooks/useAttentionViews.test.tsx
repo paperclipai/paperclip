@@ -9,6 +9,8 @@ import { coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey 
 import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
 import {
   ATTENTION_VIEW_FEED_STALE_TIME_MS,
+  seedSharedAttentionSummaryCache,
+  type SharedAttentionSummaryCounts,
   useAttentionBadge,
   useAttentionCloseActions,
   useAttentionViewFeed,
@@ -22,10 +24,12 @@ const fixture = vi.hoisted(() => ({
   list: vi.fn(),
   summary: vi.fn(),
   close: vi.fn(),
+  restore: vi.fn(),
   claim: vi.fn(),
   transfer: vi.fn(),
   pushToast: vi.fn(),
   location: { pathname: "/DEMO/decisions", search: "" },
+  coordinatorWorkspaceEnabled: true,
 }));
 vi.mock("@/api/attention", () => ({
   attentionApi: {
@@ -37,9 +41,11 @@ vi.mock("@/api/attention", () => ({
   },
 }));
 vi.mock("@/lib/router", () => ({ useLocation: () => fixture.location }));
-vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { restore: vi.fn() } }));
+vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { restore: fixture.restore } }));
 vi.mock("@/context/ToastContext", () => ({ useOptionalToastActions: () => ({ pushToast: fixture.pushToast }) }));
-vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "scott" }) }));
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
+  useCoordinatorWorkspaceEnabled: () => ({ enabled: fixture.coordinatorWorkspaceEnabled, userId: "scott" }),
+}));
 
 const item = (id: string) => ({ id, sourceKind: "issue_thread_interaction", subject: { id, title: id }, dismissalKey: `attention:${id}` }) as unknown as AttentionItem;
 const alreadyClosed = Object.assign(new Error("Already answered"), {
@@ -52,9 +58,22 @@ let container: HTMLDivElement;
 let client: QueryClient;
 let actions: ReturnType<typeof useAttentionCloseActions> | null = null;
 let claim: ReturnType<typeof useClaimAttentionItem> | null = null;
+const onCloseStart = vi.fn();
 const onClosed = vi.fn();
+const onCloseFailed = vi.fn();
+const onRestoreStart = vi.fn();
+const onRestored = vi.fn();
+const onRestoreFailed = vi.fn();
 function Harness() {
-  actions = useAttentionCloseActions("company", { userLabelMap: new Map([["dotta", "Dotta"]]), onClosed });
+  actions = useAttentionCloseActions("company", {
+    userLabelMap: new Map([["dotta", "Dotta"]]),
+    onCloseStart,
+    onClosed,
+    onCloseFailed,
+    onRestoreStart,
+    onRestored,
+    onRestoreFailed,
+  });
   claim = useClaimAttentionItem("company");
   return null;
 }
@@ -62,11 +81,18 @@ beforeEach(async () => {
   fixture.list.mockReset();
   fixture.summary.mockReset();
   fixture.close.mockReset();
+  fixture.restore.mockReset();
   fixture.claim.mockReset();
   fixture.transfer.mockReset();
   fixture.pushToast.mockReset();
   fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
+  onCloseStart.mockReset();
   onClosed.mockReset();
+  onCloseFailed.mockReset();
+  onRestoreStart.mockReset();
+  onRestored.mockReset();
+  onRestoreFailed.mockReset();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -111,6 +137,250 @@ describe("useAttentionCloseActions (PAP-749 task 2c)", () => {
       body: "Already answered by @Dotta",
     }));
     expect(onClosed).not.toHaveBeenCalled();
+  });
+
+  it("serializes close -> restore -> close per card and suppresses superseded callbacks", async () => {
+    const events: string[] = [];
+    let resolveArchive1!: () => void;
+    let resolveRestore1!: () => void;
+    let resolveArchive2!: () => void;
+    let closeCount = 0;
+
+    fixture.close.mockImplementation(() => {
+      closeCount += 1;
+      const n = closeCount;
+      events.push(`close:${n}:start`);
+      return new Promise((resolve) => {
+        if (n === 1) {
+          resolveArchive1 = () => {
+            events.push("close:1:end");
+            resolve({ until: null });
+          };
+        } else {
+          resolveArchive2 = () => {
+            events.push("close:2:end");
+            resolve({ until: null });
+          };
+        }
+      });
+    });
+    fixture.restore.mockImplementation(() => {
+      events.push("restore:1:start");
+      return new Promise((resolve) => {
+        resolveRestore1 = () => {
+          events.push("restore:1:end");
+          resolve({});
+        };
+      });
+    });
+
+    const card = item("a");
+    let restorePromise!: Promise<boolean>;
+
+    await act(async () => {
+      actions!.close({ item: card, mode: "archive" });
+      restorePromise = actions!.restore(card);
+      actions!.close({ item: card, mode: "archive" });
+    });
+
+    // Only the first close should be in flight; restore and second close must wait in order.
+    expect(events).toEqual(["close:1:start"]);
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
+    expect(onRestoreStart).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveArchive1();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Superseded archive1 must not fire onClosed; restore1 starts next, archive2 still waits.
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(events).toEqual(["close:1:start", "close:1:end", "restore:1:start"]);
+
+    await act(async () => {
+      resolveRestore1();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Superseded restore1 must not fire onRestored or onRestoreFailed; archive2 starts only after restore1 ends.
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(onRestoreFailed).not.toHaveBeenCalled();
+    expect(await restorePromise).toBe(true);
+    expect(events).toEqual([
+      "close:1:start",
+      "close:1:end",
+      "restore:1:start",
+      "restore:1:end",
+      "close:2:start",
+    ]);
+
+    await act(async () => {
+      resolveArchive2();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(onClosed).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      "close:1:start",
+      "close:1:end",
+      "restore:1:start",
+      "restore:1:end",
+      "close:2:start",
+      "close:2:end",
+    ]);
+  });
+
+  it("ignores a superseded close failure when restore is already queued behind it", async () => {
+    let rejectArchive1!: (err: Error) => void;
+    fixture.close.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectArchive1 = reject; }),
+    );
+
+    const card = item("a");
+    let restorePromise!: Promise<boolean>;
+    await act(async () => {
+      actions!.close({ item: card, mode: "archive" });
+      restorePromise = actions!.restore(card);
+    });
+
+    await act(async () => {
+      rejectArchive1(new Error("transient network error"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Superseded close failure must not invoke onCloseFailed or push an error toast.
+    expect(onCloseFailed).not.toHaveBeenCalled();
+    expect(fixture.restore).not.toHaveBeenCalled();
+    expect(onRestored).toHaveBeenCalledTimes(1);
+    expect(await restorePromise).toBe(true);
+  });
+
+  it("serializes withdrawAll through the per-card queue behind an in-flight restore and calls onCloseStart", async () => {
+    const events: string[] = [];
+    let resolveRestore!: () => void;
+    let resolveWithdrawA!: () => void;
+
+    fixture.restore.mockImplementationOnce(() => {
+      events.push("restore:a:start");
+      return new Promise((resolve) => {
+        resolveRestore = () => {
+          events.push("restore:a:end");
+          resolve({});
+        };
+      });
+    });
+    fixture.close.mockImplementation((_companyId: string, _kind: string, id: string, payload: { mode: string }) => {
+      events.push(`close:${id}:${payload.mode}:start`);
+      if (id === "a") {
+        return new Promise((resolve) => {
+          resolveWithdrawA = () => {
+            events.push(`close:${id}:${payload.mode}:end`);
+            resolve({ until: null });
+          };
+        });
+      }
+      events.push(`close:${id}:${payload.mode}:end`);
+      return Promise.resolve({ until: null });
+    });
+
+    const cardA = item("a");
+    const cardB = item("b");
+    let restorePromise!: Promise<boolean>;
+    let withdrawPromise!: Promise<AttentionWithdrawAllResult>;
+
+    await act(async () => {
+      restorePromise = actions!.restore(cardA);
+      withdrawPromise = actions!.withdrawAll([cardA, cardB], "Stale");
+    });
+
+    // Bulk withdraw must call onCloseStart for cardA immediately and wait for the in-flight restore.
+    expect(onCloseStart).toHaveBeenCalledWith(cardA, "withdraw");
+    expect(events).toEqual(["restore:a:start"]);
+
+    await act(async () => {
+      resolveRestore();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Superseded restore must not fire onRestored; only now does withdraw for cardA begin.
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(await restorePromise).toBe(true);
+    expect(events).toEqual(["restore:a:start", "restore:a:end", "close:a:withdraw:start"]);
+
+    await act(async () => {
+      resolveWithdrawA();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const result = await withdrawPromise;
+    expect(result.withdrawn.map((entry) => entry.id)).toEqual(["a", "b"]);
+    expect(onCloseStart).toHaveBeenCalledWith(cardB, "withdraw");
+    expect(onClosed).toHaveBeenCalledWith(cardA, "withdraw");
+    expect(onClosed).toHaveBeenCalledWith(cardB, "withdraw");
+    expect(events).toEqual([
+      "restore:a:start",
+      "restore:a:end",
+      "close:a:withdraw:start",
+      "close:a:withdraw:end",
+      "close:b:withdraw:start",
+      "close:b:withdraw:end",
+    ]);
+  });
+
+  it("fires onCloseStart synchronously for every withdrawAll card at batch start while keeping server closes sequential", async () => {
+    const events: string[] = [];
+    let resolveA!: () => void;
+    let rejectB!: (error: Error) => void;
+
+    fixture.close.mockImplementation((_companyId: string, _kind: string, id: string, payload: { mode: string }) => {
+      events.push(`close:${id}:${payload.mode}:start`);
+      if (id === "a") {
+        return new Promise((resolve) => {
+          resolveA = () => {
+            events.push(`close:${id}:${payload.mode}:end`);
+            resolve({ until: null });
+          };
+        });
+      }
+      return new Promise((_resolve, reject) => {
+        rejectB = (error: Error) => {
+          events.push(`close:${id}:${payload.mode}:fail`);
+          reject(error);
+        };
+      });
+    });
+
+    const cardA = item("a");
+    const cardB = item("b");
+    let withdrawPromise!: Promise<AttentionWithdrawAllResult>;
+
+    await act(async () => {
+      withdrawPromise = actions!.withdrawAll([cardA, cardB], "Stale");
+    });
+
+    // Both cards capture the batch's starting scope synchronously before cardA resolves,
+    // while only cardA's server request has started.
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
+    expect(onCloseStart).toHaveBeenNthCalledWith(1, cardA, "withdraw");
+    expect(onCloseStart).toHaveBeenNthCalledWith(2, cardB, "withdraw");
+    expect(events).toEqual(["close:a:withdraw:start"]);
+
+    await act(async () => {
+      resolveA();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(events).toEqual(["close:a:withdraw:start", "close:a:withdraw:end", "close:b:withdraw:start"]);
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      rejectB(new Error("server unavailable"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const result = await withdrawPromise;
+    expect(result.withdrawn.map((entry) => entry.id)).toEqual(["a"]);
+    expect(result.failed.map((entry) => entry.id)).toEqual(["b"]);
+    expect(onClosed).toHaveBeenCalledWith(cardA, "withdraw");
+    expect(onCloseFailed).toHaveBeenCalledWith(cardB, "withdraw");
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -173,6 +443,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     }
 
     fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
     await act(async () => {
       root.render(<QueryClientProvider client={client}><FeedAndBadge showFeed={true} /></QueryClientProvider>);
     });
@@ -508,6 +779,247 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     } finally {
       focusManager.setFocused(undefined);
       dateNowSpy.mockRestore();
+    }
+  });
+
+  it("keeps seeded summary fresh for the full 60s window across off-surface navigation, advances dataUpdatedAt on fresh same-timestamp feed reads, and rejects out-of-order older payloads", async () => {
+    let nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const navClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const summaryKey = coordinatorAttentionSummaryQueryKey("company", "scott");
+
+    const makeFeed = (generatedAt: string, deskBadgeCount: number) => ({
+      companyId: "company",
+      generatedAt,
+      totalCount: deskBadgeCount,
+      deskBadgeCount,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: deskBadgeCount, unassigned: 0, company: 0, archived: 0, all: deskBadgeCount },
+      countsBySourceKind: {},
+      nextCursor: null,
+      items: [],
+      receipts: [],
+    });
+
+    fixture.list
+      .mockResolvedValueOnce(makeFeed("2026-12-15T12:00:00.000Z", 3))
+      .mockResolvedValueOnce(makeFeed("2026-12-15T12:00:00.000Z", 3))
+      .mockResolvedValueOnce(makeFeed("2026-12-15T11:59:00.000Z", 99));
+    fixture.summary.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:05:00.000Z",
+      totalCount: 7,
+      deskBadgeCount: 7,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 7, unassigned: 0, company: 0, archived: 0, all: 7 },
+      countsBySourceKind: {},
+    });
+
+    function SidebarAndDecisions({ onDecisions, view = "mine" }: { onDecisions: boolean; view?: "mine" | "all" }) {
+      const badge = useCoordinatorAttentionCount("company", true, { refetchInterval: 60_000 });
+      useAttentionViewFeed("company", view, { enabled: onDecisions });
+      return <span data-badge>{badge}</span>;
+    }
+
+    try {
+      // 1. Mounting Sidebar badge + Decisions together fires 1x full feed and 0x /attention/summary.
+      fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={true} />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("3"));
+      expect(fixture.list).toHaveBeenCalledTimes(1);
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 2. Navigating off-surface (Decisions -> Project -> Workspaces) at +50s (between 45s and 60s)
+      //    reuses the seeded summary with 0x /attention/summary and 0x full feed fetches.
+      nowMs += 50_000;
+      fixture.location = { pathname: "/DEMO/projects/proj-1/workspaces", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(container.querySelector("[data-badge]")?.textContent).toBe("3");
+      expect(fixture.list).toHaveBeenCalledTimes(1);
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 3. A fresh feed read with the same generatedAt timestamp advances summary's dataUpdatedAt
+      //    so another off-surface navigation 50s later still reuses the seeded summary (0x summary).
+      fixture.location = { pathname: "/DEMO/decisions", search: "?view=all" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={true} view="all" />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(2));
+      expect(navClient.getQueryState(summaryKey)?.dataUpdatedAt).toBe(nowMs);
+
+      nowMs += 50_000;
+      fixture.location = { pathname: "/DEMO/projects/proj-1/workspaces", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 4. Out-of-order older feed payload (generatedAt < existing) must NOT overwrite newer summary.
+      navClient.setQueryData(summaryKey, {
+        companyId: "company",
+        generatedAt: "2026-12-15T12:03:00.000Z",
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        nextSnoozeAt: null,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 1 },
+      }, { updatedAt: nowMs });
+      fixture.location = { pathname: "/DEMO/decisions", search: "" };
+  fixture.coordinatorWorkspaceEnabled = true;
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={navClient}>
+            <SidebarAndDecisions onDecisions={true} view="mine" />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(3));
+      expect((navClient.getQueryData(summaryKey) as { deskBadgeCount?: number } | undefined)?.deskBadgeCount).toBe(1);
+      expect(fixture.summary).not.toHaveBeenCalled();
+
+      // 5. Cold off-surface Sidebar badge fetches lightweight /attention/summary (with AbortSignal)
+      //    and NEVER fetches the full /attention?all=true&view=mine feed.
+      const offSurfaceClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      fixture.list.mockClear();
+      fixture.summary.mockClear();
+      fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={offSurfaceClient}>
+            <SidebarAndDecisions key="off-surface" onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("7"));
+      expect(fixture.summary).toHaveBeenCalledTimes(1);
+      expect(fixture.summary.mock.calls[0]?.[1]).toEqual(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+      expect(fixture.list).not.toHaveBeenCalled();
+
+      // 6. In the classic workspace (coordinatorWorkspaceEnabled === false), /issues?view=needs_attention
+      //    does not mount CoordinatorTasks/taskIndex, so summary stays enabled and refreshes the badge.
+      const classicTasksClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      fixture.coordinatorWorkspaceEnabled = false;
+      fixture.list.mockClear();
+      fixture.summary.mockClear();
+      fixture.location = { pathname: "/DEMO/issues", search: "?view=needs_attention" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={classicTasksClient}>
+            <SidebarAndDecisions key="classic-tasks" onDecisions={false} />
+          </QueryClientProvider>,
+        );
+      });
+      await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("7"));
+      expect(fixture.summary).toHaveBeenCalledTimes(1);
+      expect(fixture.list).not.toHaveBeenCalled();
+
+      // 7. Same-generation seeding from a view-filtered feed preserves totalCount & countsBySourceKind
+      //    populated by a prior view=all or /attention/summary read while advancing dataUpdatedAt.
+      const mergeClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      seedSharedAttentionSummaryCache(
+        mergeClient,
+        "company",
+        "scott",
+        {
+          companyId: "company",
+          generatedAt: "2026-12-15T12:10:00.000Z",
+          deskBadgeCount: 2,
+          viewCounts: { mine: 2, unassigned: 1, company: 0, archived: 0, all: 3 },
+          totalCount: 3,
+          countsBySourceKind: { approval: 2, decision: 1 } as SharedAttentionSummaryCounts["countsBySourceKind"],
+        },
+        nowMs,
+      );
+      seedSharedAttentionSummaryCache(
+        mergeClient,
+        "company",
+        "scott",
+        {
+          companyId: "company",
+          generatedAt: "2026-12-15T12:10:00.000Z",
+          deskBadgeCount: 2,
+          viewCounts: { mine: 2, unassigned: 1, company: 0, archived: 0, all: 3 },
+        },
+        nowMs + 25_000,
+      );
+      expect(mergeClient.getQueryData(summaryKey)).toEqual({
+        companyId: "company",
+        generatedAt: "2026-12-15T12:10:00.000Z",
+        deskBadgeCount: 2,
+        viewCounts: { mine: 2, unassigned: 1, company: 0, archived: 0, all: 3 },
+        totalCount: 3,
+        countsBySourceKind: { approval: 2, decision: 1 },
+      });
+      expect(mergeClient.getQueryState(summaryKey)?.dataUpdatedAt).toBe(nowMs + 25_000);
+    } finally {
+      fixture.coordinatorWorkspaceEnabled = true;
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it("polls lightweight /attention/summary every 60s off-surface when refetchInterval is configured without calling full feed", async () => {
+    vi.useFakeTimers();
+    const pollClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fixture.summary.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:00:00.000Z",
+      totalCount: 2,
+      deskBadgeCount: 2,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 2, unassigned: 0, company: 0, archived: 0, all: 2 },
+      countsBySourceKind: {},
+    });
+
+    function PollingSidebarBadge() {
+      const badge = useCoordinatorAttentionCount("company", true, { refetchInterval: 60_000 });
+      return <span data-badge>{badge}</span>;
+    }
+
+    try {
+      fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={pollClient}>
+            <PollingSidebarBadge />
+          </QueryClientProvider>,
+        );
+        await Promise.resolve();
+      });
+      expect(fixture.summary).toHaveBeenCalledTimes(1);
+      expect(fixture.list).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(fixture.summary).toHaveBeenCalledTimes(2);
+      expect(fixture.list).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -4,6 +4,8 @@ import { ghFetch } from "./github-fetch.js";
 import type { ProjectRepository, ProjectWorkspace } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { isConnectionGrantAudienceAllowed } from "./tool-gateway.js";
+import { RepositoryCatalogUnavailableError } from "./repository-catalog-unavailable-error.js";
+import { readGitHubRepositoryCatalogFailure } from "./tool-access/github-repository-catalog-failure.js";
 
 export function canBrowseProjectRepositoryGrant(input: {
   grant: { status: string; kind: string; subjectUserId: string | null };
@@ -169,13 +171,26 @@ async function fetchPublicProjectRepository(fullName: string, key: string): Prom
       return false;
     }
     setPublicRepoDiscoveryCacheEntry(key, "unavailable");
-    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
   }
   await response.body?.cancel().catch(() => {});
   if (response.status === 404) {
     setPublicRepoDiscoveryCacheEntry(key, "unavailable");
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
   }
-  throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
+  const catalogFailure = readGitHubRepositoryCatalogFailure(response);
+  if (catalogFailure) {
+    throw Object.assign(unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE), { cause: catalogFailure });
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_auth_required" });
+  }
+  if (response.status >= 400 && response.status < 500) {
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
+  }
+  throw Object.assign(unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE), {
+    cause: new RepositoryCatalogUnavailableError(),
+  });
 }
 
 async function discoverPublicProjectRepository(
@@ -191,7 +206,7 @@ async function discoverPublicProjectRepository(
         publicRepoDiscoveryCache.delete(key);
         publicRepoDiscoveryCache.set(key, cached);
         if (cached.kind === "public") return false;
-        throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
+        throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
       }
       publicRepoDiscoveryCache.delete(key);
     }

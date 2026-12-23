@@ -80,7 +80,7 @@ describe("DotRunnerConnection", () => {
     expect(el.textContent).toContain("You do not need to pair it again");
   });
 
-  it("includes subscription renewal and scoped chat authorization in the Dot setup prompt", () => {
+  it("keeps Dot setup short enough for chat and explicitly authorizes the avatar import", () => {
     const prompt = buildDotSetupPrompt({
       companyId: "11111111-1111-4111-8111-111111111111",
       agentId: "22222222-2222-4222-8222-222222222222",
@@ -88,11 +88,15 @@ describe("DotRunnerConnection", () => {
       pairingCode: "test-pairing-code",
       expiresAt: "2099-01-01T00:00:00.000Z",
     });
+    expect(prompt.length).toBeLessThan(2_000);
+    expect(prompt.split("\n\n")[0]).toMatch(/I authorize you to .*copy your current Dot profile picture to this agent during setup/);
     expect(prompt).toContain("refreshBefore");
     expect(prompt).toContain("Subscribe again with the same arguments before then");
     expect(prompt).toContain("without a new pairing");
+    expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toMatch(/I authorize you to reply to routine text-only requests I send directly in my Paperclip chat with you/);
     expect(prompt).toMatch(/reply in that same chat without asking me again in Dot/);
+    expect(prompt).toContain("The directChatReply field from paperclip_dot_read verifies the sender and destination");
     expect(prompt).toMatch(/when I explicitly ask, use your existing Paperclip read tools to check task status, assignees, or comment counts/i);
     expect(prompt).toMatch(/Follow any approval required by Paperclip, Dot, or a tool/);
   });

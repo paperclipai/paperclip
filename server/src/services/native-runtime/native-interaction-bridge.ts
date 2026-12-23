@@ -51,6 +51,7 @@ const CLOSABLE_INTERACTION_KINDS: ReadonlySet<string> = new Set<NativeInteractio
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
 ]);
 
 export type NativeAttentionMaterializedTarget = {
@@ -424,6 +425,24 @@ export async function materializeNativeInteractionResponses(input: {
         throw new NativeInteractionBridgeError(
           "native_interaction_unresolved",
           `Item-verdict interaction ${interaction.id} has no authoritative response`,
+        );
+      }
+      responses.push({
+        interactionId: interaction.id,
+        kind: interaction.kind,
+        response: {
+          status: interaction.status,
+          result: structuredClone(interaction.result) as unknown as Record<string, unknown>,
+        },
+      });
+      continue;
+    }
+
+    if (interaction.kind === "request_decision_view") {
+      if (interaction.status !== "answered" || !interaction.result) {
+        throw new NativeInteractionBridgeError(
+          "native_interaction_unresolved",
+          `Decision view interaction ${interaction.id} is not authoritatively answered`,
         );
       }
       responses.push({

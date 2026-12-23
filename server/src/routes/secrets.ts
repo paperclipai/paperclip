@@ -608,7 +608,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.get("/companies/:companyId/user-secret-definitions", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertSecretDefinitionAdmin(req, companyId);
-    res.json(await svc.listUserSecretDefinitions(companyId));
+    const includeCoverage = req.query.includeCoverage === "true" && hasSecretDefinitionAdminAccess(req, companyId);
+    res.json(await (includeCoverage ? svc.listUserSecretDefinitions(companyId, { includeCoverage: true }) : svc.listUserSecretDefinitions(companyId)));
   });
 
   router.post(
@@ -725,9 +726,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
 
   router.get("/companies/:companyId/user-secret-definitions/:definitionId/coverage", async (req, res) => {
     const companyId = req.params.companyId as string;
-    const definitionId = req.params.definitionId as string;
     assertSecretDefinitionAdmin(req, companyId);
-    res.json(await svc.getUserSecretDefinitionCoverage(companyId, definitionId));
+    res.json(await svc.getUserSecretDefinitionCoverage(companyId, req.params.definitionId as string));
   });
 
   router.get("/companies/:companyId/me/user-secrets", async (req, res) => {

@@ -1,7 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { agents, type Db } from "@paperclipai/db";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
+import { setAgentCompanyLookup } from "@paperclipai/adapter-utils/server-git";
+import { isNetworkAddress } from "@paperclipai/adapter-utils/repository-settings";
 import { forbidden, unprocessable } from "../errors.js";
 import { resolveDefaultAgentWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -14,10 +17,49 @@ export const MANAGED_SANDBOX_HOST_COMMAND_MESSAGE =
 
 export const MANAGED_SANDBOX_HOST_COMMAND_CODE = "managed_sandbox_host_command_unavailable";
 
+export const DOT_WORKSPACE_UNSUPPORTED_MESSAGE =
+  "Managed Dot runners do not expose workspace access. Turn off workspace access before assigning work.";
+
 type ManagedSandboxExperimental = { enableManagedSandboxOnly?: boolean } | null | undefined;
 
 export interface ManagedSandboxFloorSettings {
   getExperimental: () => Promise<{ enableManagedSandboxOnly?: boolean }>;
+}
+
+export interface DotWorkspaceTargetSettings extends ManagedSandboxFloorSettings {
+  get: () => Promise<{ defaultEnvironmentId?: string | null }>;
+  getGeneral: () => Promise<{ executionMode?: string | null }>;
+}
+
+export async function isDotWorkspaceAccessUnsupportedForTarget(deps: {
+  instanceSettings: DotWorkspaceTargetSettings;
+  environments: { getById: (id: string) => Promise<{ driver: string } | null> };
+  defaultEnvironmentId?: string | null;
+}): Promise<boolean> {
+  if (await managedSandboxFloorActive(deps.instanceSettings)) return true;
+  const general = await deps.instanceSettings.getGeneral();
+  if (general?.executionMode === "kubernetes") return true;
+  const effectiveEnvironmentId =
+    deps.defaultEnvironmentId
+    ?? (await deps.instanceSettings.get())?.defaultEnvironmentId
+    ?? null;
+  if (!effectiveEnvironmentId) return false;
+  const environment = await deps.environments.getById(effectiveEnvironmentId);
+  return Boolean(environment && environment.driver !== "local");
+}
+
+export async function assertDotWorkspaceAccessAllowed(deps: {
+  adapterType: string;
+  adapterConfig: Record<string, unknown>;
+  instanceSettings: DotWorkspaceTargetSettings;
+  environments: { getById: (id: string) => Promise<{ driver: string } | null> };
+  defaultEnvironmentId?: string | null;
+}): Promise<void> {
+  if (deps.adapterType !== "paperclip_runner" || deps.adapterConfig.provider !== "openai_dot") return;
+  if (deps.adapterConfig.dotWorkspaceAccess !== true) return;
+  if (await isDotWorkspaceAccessUnsupportedForTarget(deps)) {
+    throw unprocessable(DOT_WORKSPACE_UNSUPPORTED_MESSAGE, { code: "dot_workspace" });
+  }
 }
 
 export function managedSandboxRequired(experimental: ManagedSandboxExperimental): boolean {
@@ -47,9 +89,22 @@ export async function hostCommandsRestricted(): Promise<boolean> {
 
 setHostProcessRestriction(hostCommandsRestricted);
 
+export function agentCompanyLookup(db: Db): (agentId: string) => Promise<string | null> {
+  const known = new Map<string, string>();
+  return async (agentId) => {
+    if (!/^[0-9a-f-]{36}$/i.test(agentId)) return null;
+    if (!known.has(agentId)) {
+      const [agent] = await db.select({ companyId: agents.companyId }).from(agents).where(eq(agents.id, agentId));
+      if (agent) known.set(agentId, agent.companyId);
+    }
+    return known.get(agentId) ?? null;
+  };
+}
+
 export async function installManagedSandboxFloor(db: Db): Promise<void> {
   const { instanceSettingsService } = await import("./instance-settings.js");
   setManagedSandboxFloorSettings(instanceSettingsService(db));
+  setAgentCompanyLookup(agentCompanyLookup(db));
 }
 
 export function setManagedSandboxFloorSettings(next: ManagedSandboxFloorSettings | null): () => void {
@@ -158,10 +213,8 @@ export async function permittedWorkingFolderConfig(
   return permitted ? { ...rest, cwd: permitted } : rest;
 }
 
-const NETWORK_REPOSITORY_URL = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
-
 export async function repositorySourceAllowed(repoUrl: string): Promise<boolean> {
-  return NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted());
+  return isNetworkAddress(repoUrl) || !(await hostCommandsRestricted());
 }
 
 export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {

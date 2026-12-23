@@ -1,3 +1,7 @@
+import agentCoreToolCatalog from "../drivers/aws-agentcore/tool-catalog.json" with { type: "json" };
+import claudeManagedToolCatalog from "../drivers/claude-managed/tool-catalog.json" with { type: "json" };
+import { OPENCODE_TOOL_CATALOG } from "../drivers/opencode/tool-catalog.js";
+import type { NativeToolCatalog } from "../contracts/types.js";
 import { describeRunnerdMuseDriver } from "../drivers/muse/runnerd-muse-driver.js";
 import { createCodexTaskEnvelope } from "../contracts/codex.js";
 import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
@@ -67,9 +71,11 @@ function transportDriverIdentity(input: NativeExecutionInput): {
     | "opencode_server"
     | "claude_managed_agents_api"
     | "aws_agentcore_harness_api"
+    | "azure_foundry_agent_api"
     | "acpx_runtime";
   displayName: string;
   version: string;
+  toolCatalog?: NativeToolCatalog;
 } {
   switch (input.provider.kind) {
     case "cursor_cloud":
@@ -83,24 +89,34 @@ function transportDriverIdentity(input: NativeExecutionInput): {
     case "opencode":
       return {
         kind: "opencode_server",
+        toolCatalog: OPENCODE_TOOL_CATALOG,
         displayName: "OpenCode server",
         version: "1.18.34",
       };
     case "claude_managed":
       return {
         kind: "claude_managed_agents_api",
+        toolCatalog: claudeManagedToolCatalog,
         displayName: "Claude Managed Agent",
         version: input.provider.managedProfile.betaVersion,
       };
     case "aws_agentcore":
       return {
         kind: "aws_agentcore_harness_api",
+        toolCatalog: agentCoreToolCatalog,
         displayName: "AWS AgentCore Harness",
         version: input.provider.agentCoreProfile.qualificationRevision,
+      };
+    case "azure_foundry":
+      return {
+        kind: "azure_foundry_agent_api",
+        displayName: "Microsoft Foundry Agent",
+        version: input.provider.azureFoundryProfile.agentVersion ?? "v1",
       };
     case "acpx":
       return {
         kind: "acpx_runtime",
+        toolCatalog: ACPX_CAPABILITY_PROFILES[input.provider.agent].toolCatalog,
         displayName: `${ACPX_CAPABILITY_PROFILES[input.provider.agent].displayName} via ACPX`,
         version: QUALIFIED_ACPX_VERSION,
       };

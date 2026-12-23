@@ -157,7 +157,7 @@ export const GITHUB_BOT_TOOLS = [
     name: "submit_review",
     title: "Submit a review assessment",
     description:
-      "Submit a structured assessment for this task's exact PR head. Use begin_review before starting an explicitly requested review. Paperclip validates coverage and score, publishes allowed summary/findings, and computes the Paperclip Review check. Coverage reviewedPaths and omittedPaths name only allowed changed files from read_pull_request(files); describe additional context in the rationale. For complete: true, coverage.reviewedPaths must include every non-excluded changed file from read_pull_request(files) (including files inspected and deemed out-of-scope) and coverage.omittedPaths must be empty; submit complete: false if any changed files could not be reviewed. Follow the schema length limits. Incomplete analysis cannot pass. This never formally approves a PR. Transient publication failures retry automatically. A received result or failed result with receipt.retryable=true remains queued; do not claim publication yet. After a timeout, repeat the exact call to recover its durable receipt. Do not begin another review or revise the assessment just to retry publication.",
+      "Submit a structured assessment for this task's exact PR head. Use begin_review before starting an explicitly requested review. Paperclip validates coverage and score, publishes allowed summary/findings, and computes the Paperclip Review check. Check each finding's path, line, and side against read_pull_request(files). If a finding is eligible for an inline comment but its location is outside the available diff, Paperclip includes it in the summary when summary publication is enabled. If summary publication is disabled, use valid locations for findings eligible for inline comments. Coverage reviewedPaths and omittedPaths name only allowed changed files from read_pull_request(files); describe additional context in the rationale. For complete: true, coverage.reviewedPaths must include every non-excluded changed file from read_pull_request(files) (including files inspected and deemed out-of-scope) and coverage.omittedPaths must be empty; submit complete: false if any changed files could not be reviewed. Follow the schema length limits. Incomplete analysis cannot pass. This never formally approves a PR. Transient publication failures retry automatically. A received result or failed result with receipt.retryable=true remains queued; do not claim publication yet. After a timeout, repeat the exact call to recover its durable receipt. Do not begin another review or revise the assessment just to retry publication.",
     risk: "write",
     // Share the input contract with server validation so discovery includes every
     // length/array bound; hidden limits caused real agents to abandon publication.
@@ -296,16 +296,40 @@ export async function githubBotToolsForSession(
     "companyId" | "agentId" | "issueId" | "runId"
   >,
   candidateConnectionIds?: ReadonlySet<string>,
+  entries?: readonly string[] | "prepare_companions",
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.issueId || !session.runId) return [];
   if (candidateConnectionIds?.size === 0) return [];
+  const companions: Array<{
+    requires: string;
+    tool: (typeof GITHUB_BOT_TOOLS)[number];
+  }> = [
+    {
+      requires: "github_bot:comment",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "update_comment")!,
+    },
+    {
+      requires: "github_bot:read_pull_request",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "read_artifacts")!,
+    },
+    {
+      requires: "github_bot:comment",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "publish_artifact")!,
+    },
+  ];
+  const preparing = entries === "prepare_companions";
   const rows = await db
     // A PR task can also own inline finding threads. They share one endpoint
     // and catalog, so discovery must not emit a tool once per conversation.
     .selectDistinct({
-      endpoint: chatEndpoints,
-      connection: toolConnections,
-      entry: toolCatalogEntries,
+      endpoint: { id: chatEndpoints.id, status: chatEndpoints.status, companyId: chatEndpoints.companyId },
+      connection: { id: toolConnections.id, applicationId: toolConnections.applicationId },
+      entry: {
+        id: toolCatalogEntries.id, name: toolCatalogEntries.name, toolName: toolCatalogEntries.toolName,
+        reviewedByUserId: toolCatalogEntries.reviewedByUserId, reviewedAt: toolCatalogEntries.reviewedAt,
+        riskLevel: toolCatalogEntries.riskLevel,
+        inputSchema: preparing ? sql<Record<string, unknown>>`'{}'::jsonb` : toolCatalogEntries.inputSchema,
+      },
       configuration: chatGitHubConfigurations.configuration,
     })
     .from(chatConversations)
@@ -331,6 +355,9 @@ export async function githubBotToolsForSession(
         eq(chatConversations.issueId, session.issueId),
         eq(chatEndpoints.assignedAgentId, session.agentId),
         eq(chatEndpoints.provider, "github"),
+        preparing
+          ? inArray(toolCatalogEntries.name, companions.flatMap(c => [c.requires, `github_bot:${c.tool.name}`]))
+          : entries ? inArray(toolCatalogEntries.id, [...entries]) : undefined,
         ...(candidateConnectionIds ? [inArray(chatEndpoints.connectionId, [...candidateConnectionIds])] : []),
         eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"),
@@ -341,24 +368,7 @@ export async function githubBotToolsForSession(
   // Add scoped companion tools only to an already enabled bot with the matching
   // active, reviewed capability. Existing profiles, grants, disabled tools and
   // quarantine decisions are never reset during discovery.
-  const companions: Array<{
-    requires: string;
-    tool: (typeof GITHUB_BOT_TOOLS)[number];
-  }> = [
-    {
-      requires: "github_bot:comment",
-      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "update_comment")!,
-    },
-    {
-      requires: "github_bot:read_pull_request",
-      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "read_artifacts")!,
-    },
-    {
-      requires: "github_bot:comment",
-      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "publish_artifact")!,
-    },
-  ];
-  const initialRows = [...rows];
+  const initialRows = entries && !preparing ? [] : [...rows];
   for (const row of initialRows) {
     if (
       !row.configuration.toolsEnabled ||
@@ -407,6 +417,7 @@ export async function githubBotToolsForSession(
       if (entry) rows.push({ ...row, entry });
     }
   }
+  if (preparing) return [];
   // Serve canonical in-code titles and descriptions for active builtin tools
   // so existing bots pick up updated guidance without re-saving bot config or
   // mutating saved permissions/quarantine, while keeping parametersSchema

@@ -8,6 +8,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-provider-cache.js";
 import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
@@ -304,12 +305,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const pending = await db.transaction(async tx => {
             const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
               eq(environmentLeases.id, lease.id))).for("update");
-            if (!fresh || fresh.metadata?.pendingCleanupInFlight === true) return null;
+            if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
             const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
               ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
               : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
             if (!prepared) return null;
-            const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} ||
+            const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
               ${JSON.stringify({ pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true,
                 pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` })
               .where(eq(environmentLeases.id, lease.id)).returning();
@@ -345,7 +346,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           const pending = await prepareStoppedSandboxForRecovery(tx as unknown as Db, fresh);
           if (!pending) throw workspaceSourceBindingFailure("recovery_stop_intent_invalid");
-          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+          const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') || ${JSON.stringify({
             pendingCleanupAttemptId: ownership.token, pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
           })}::jsonb` }).where(eq(environmentLeases.id, fresh.id)).returning();
           return claimed;
@@ -677,10 +678,69 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
         ${issueRecoveryActions.evidence}#>>'{nativeBootstrapFailureBlock,statusVersion}' = ${issues.statusVersion}::text)))`;
   const now = Date.now();
   const dueHold = sql`(${retainedSourceFallbackDueCondition(now)} or ${stopProofRearmDueCondition(now)} or ${capturePolicyRearmDueCondition(now)})`;
-  return db.select({ action: issueRecoveryActions, run: heartbeatRuns }).from(issueRecoveryActions)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id,
-      sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        then (${issueRecoveryActions.evidence}->>'runId')::uuid end`)))
+  const runIdPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+  const parsedRunId = sql<string>`case when ${issueRecoveryActions.evidence}->>'runId' ~* ${runIdPattern}
+    then (${issueRecoveryActions.evidence}->>'runId')::uuid end`;
+  const unsettledExhaustedHold = sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'
+    and ${issueRecoveryActions.evidence}->'retainedSourceFallback' is null
+    and (${issueRecoveryActions.status} in ('active', 'escalated')
+      or (${issueRecoveryActions.cause} = 'native_continuation_requires_reconciliation'
+        and ${issueRecoveryActions.status} = 'resolved'
+        and ${issueRecoveryActions.outcome} = 'blocked')))`;
+  const modeActionPrefilter = unfinishedOnly
+    ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
+        or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
+          and ${issueRecoveryActions.evidence}->>'bootstrapPreparationSettledAt' is not null
+          and coalesce(${issueRecoveryActions.evidence}->>'bootstrapPreparationContinuation', 'pending') = 'pending'))`
+    : dueOnly
+      ? unsettledExhaustedHold
+      : obligationsOnly
+        ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
+            or ${unsettledExhaustedHold}
+            or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
+              and (${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
+                or (${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'allowed'
+                  and ${issueRecoveryActions.evidence}->>'bootstrapPreparationSettledAt' is not null
+                  and coalesce(${issueRecoveryActions.evidence}->>'bootstrapPreparationContinuation', 'pending') in ('pending', 'deferred'))))
+            or ${waitingInput}
+            or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
+              and exists (select 1 from ${environmentLeases}
+                where ${environmentLeases.companyId} = ${issueRecoveryActions.companyId}
+                  and ${environmentLeases.heartbeatRunId} = ${parsedRunId}
+                  and ${environmentLeases.status} = 'released'
+                  and ${environmentLeases.cleanupStatus} = 'success'
+                  and ${environmentLeases.metadata}->'workspaceRecoveryCleanup' is null)))`
+        : undefined;
+  // Filter issue_recovery_actions into a materialized CTE before joining
+  // heartbeat_runs so completed historical rows never evaluate the regex join
+  // or pull wide heartbeat_runs payloads.
+  const recoveryCandidates = db.$with("recovery_candidates").as(
+    db.select({
+      id: issueRecoveryActions.id,
+      runId: parsedRunId.as("run_id"),
+    }).from(issueRecoveryActions).where(and(
+      sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,policyVersion}' = '1'`,
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'`,
+      sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,schema}' = 'paperclip.workspace-recovery.v1'`,
+      sql`${issueRecoveryActions.evidence}->>'runId' ~* ${runIdPattern}`,
+      sql`(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
+        or ${issueRecoveryActions.evidence}->'historicalWorkspaceSource'->>'schema' = 'paperclip.historical-workspace-source.v1'
+        or ${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`,
+      sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence', 'complete', 'exhausted')
+        and (${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' = 'null'::jsonb
+          or ${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' <= to_jsonb(${now}::bigint)))`,
+      modeActionPrefilter,
+      cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
+    )).offset(0),
+  );
+  return db.with(recoveryCandidates).select({ action: issueRecoveryActions, run: heartbeatRuns })
+    .from(recoveryCandidates)
+    .innerJoin(issueRecoveryActions, eq(issueRecoveryActions.id, recoveryCandidates.id))
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      eq(heartbeatRuns.id, recoveryCandidates.runId),
+    ))
     .where(and(inArray(heartbeatRuns.status, terminal),
       workspaceRecoverySourceEligible(true),
       unfinishedOnly ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
@@ -707,7 +767,15 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
  * `cursor`, `complete` and `restart` belong to the obligation pass; `dueCursor`
  * to the due lane; `firstLane` names the lane that has priority in the next run.
  */
-export type PassiveSweep = { cursor?: string; complete?: boolean; restart?: boolean; dueCursor?: string; firstLane?: number };
+export type PassiveSweep = {
+  cursor?: string;
+  complete?: boolean;
+  restart?: boolean;
+  dueCursor?: string;
+  firstLane?: number;
+  settledGeneration?: number;
+  adoptedEmptyGeneration?: number;
+};
 
 type CandidateRow = Awaited<ReturnType<typeof retainedWorkspaceCandidates>>[number];
 type CandidateLane = { rows: CandidateRow[]; index: number; advance: (actionId: string) => void };
@@ -725,23 +793,37 @@ type CandidateLane = { rows: CandidateRow[]; index: number; advance: (actionId: 
 export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRuntimeService,
   onRecovered: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>, obligationsOnly = false,
   onFinished?: (continueSweep: boolean) => void, passiveSweep?: PassiveSweep) {
-  await adoptHistoricalWorkspaceRecoveries(db);
+  const settledGeneration = passiveSweep?.settledGeneration ?? 0;
+  if (!passiveSweep || passiveSweep.adoptedEmptyGeneration !== settledGeneration) {
+    const adopted = await adoptHistoricalWorkspaceRecoveries(db);
+    if (passiveSweep && adopted === 0 && (passiveSweep.settledGeneration ?? 0) === settledGeneration) {
+      passiveSweep.adoptedEmptyGeneration = settledGeneration;
+    }
+  }
   let pending = workInFlight.get(db);
   if (!pending) { pending = new Set(); workInFlight.set(db, pending); }
   if (pending.size >= 2) return;
   // Locally running exports already own their slot. Exclude them before
   // pagination so a page containing only held work cannot prevent wrapping.
   const inFlightRunIds = [...pending, ...(overdueInFlight.get(db) ?? [])];
-  let unfinishedRows = await retainedWorkspaceCandidates(db, unfinishedCursors.get(db), true, false, inFlightRunIds);
-  if (!unfinishedRows.length) unfinishedRows = await retainedWorkspaceCandidates(db, undefined, true, false, inFlightRunIds);
+  const unfinishedCursor = unfinishedCursors.get(db);
+  let unfinishedRows = await retainedWorkspaceCandidates(db, unfinishedCursor, true, false, inFlightRunIds);
+  if (!unfinishedRows.length && unfinishedCursor) {
+    unfinishedCursors.delete(db);
+    unfinishedRows = await retainedWorkspaceCandidates(db, undefined, true, false, inFlightRunIds);
+  }
   const unfinished: CandidateLane = { rows: unfinishedRows, index: 0, advance: id => unfinishedCursors.set(db, id) };
-  let rows = await retainedWorkspaceCandidates(db, passiveSweep ? passiveSweep.cursor : cursors.get(db), false, obligationsOnly, inFlightRunIds);
+  const sweepCursor = passiveSweep ? passiveSweep.cursor : cursors.get(db);
+  let rows = await retainedWorkspaceCandidates(db, sweepCursor, false, obligationsOnly, inFlightRunIds);
   if (passiveSweep && !rows.length && passiveSweep.restart) {
     Object.assign(passiveSweep, { cursor: undefined, restart: false });
     rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
   }
   if (passiveSweep) passiveSweep.complete = !rows.length;
-  else if (!rows.length) rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
+  else if (!rows.length && sweepCursor) {
+    cursors.delete(db);
+    rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
+  }
   const sweep: CandidateLane = { rows, index: 0,
     advance: id => { if (passiveSweep) passiveSweep.cursor = id; else cursors.set(db, id); } };
   const lanes = [unfinished];

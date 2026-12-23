@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
 import { IssuePullRequestLinks } from "../IssuePullRequestLinks";
@@ -24,6 +25,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accessApi } from "../../api/access";
 import { agentsApi } from "../../api/agents";
+import { agentRuntimeStateQueryOptions } from "../../lib/agent-runtime-state-query";
 import { authApi } from "../../api/auth";
 import { executionWorkspacesApi } from "../../api/execution-workspaces";
 import { instanceSettingsApi } from "../../api/instanceSettings";
@@ -155,6 +157,7 @@ import {
   type TaskDetailRelationItem,
 } from "../task-detail/TaskDetailRelationsPanel";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 function splitMiddleTruncation(value: string): { prefix: string; suffix: string } | null {
   const splitAt = Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\"));
@@ -482,18 +485,24 @@ export function IssueProperties({
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId;
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(companyId!),
-    queryFn: () => agentsApi.list(companyId!),
+    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: companyMembers } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId!),
-    queryFn: () => accessApi.listUserDirectory(companyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId!, { signal }),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: projects } = useQuery({
     ...companyProjectsQuery(companyId!, { includeArchived: true }),
@@ -513,34 +522,33 @@ export function IssueProperties({
     queryKey: queryKeys.issues.labels(companyId!),
     queryFn: () => issuesApi.listLabels(companyId!),
     enabled: !!companyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const { data: allIssues, isFetching: isFetchingIssuePickerIssues } = useQuery({
     queryKey: queryKeys.issues.list(companyId!),
-    queryFn: () => issuesApi.list(companyId!),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, undefined, { signal }),
     enabled: !!companyId && (parentOpen || (blockedByOpen && normalizedBlockedBySearch.length === 0)),
+    staleTime: 30_000,
   });
 
   const { data: searchedBlockedByIssues, isFetching: isFetchingSearchedBlockedByIssues } = useQuery({
     queryKey: companyId
       ? queryKeys.issues.search(companyId, normalizedBlockedBySearch, undefined, ISSUE_BLOCKER_SEARCH_LIMIT)
       : ["issues", "blocker-search", normalizedBlockedBySearch, ISSUE_BLOCKER_SEARCH_LIMIT],
-    queryFn: () => issuesApi.list(companyId!, {
-      q: normalizedBlockedBySearch,
-      limit: ISSUE_BLOCKER_SEARCH_LIMIT,
-    }),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, { q: normalizedBlockedBySearch, limit: ISSUE_BLOCKER_SEARCH_LIMIT }, { signal }),
     enabled: !!companyId && blockedByOpen && normalizedBlockedBySearch.length > 0,
+    staleTime: 30_000,
   });
 
   const { data: searchedParentIssues, isFetching: isFetchingSearchedParentIssues } = useQuery({
     queryKey: companyId
       ? queryKeys.issues.search(companyId, normalizedParentSearch, undefined, ISSUE_BLOCKER_SEARCH_LIMIT)
       : ["issues", "blocker-search", normalizedParentSearch, ISSUE_BLOCKER_SEARCH_LIMIT],
-    queryFn: () => issuesApi.list(companyId!, {
-      q: normalizedParentSearch,
-      limit: ISSUE_BLOCKER_SEARCH_LIMIT,
-    }),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, { q: normalizedParentSearch, limit: ISSUE_BLOCKER_SEARCH_LIMIT }, { signal }),
     enabled: !!companyId && parentOpen && normalizedParentSearch.length > 0,
+    staleTime: 30_000,
   });
 
   const unarchiveFromInbox = useMutation({
@@ -758,16 +766,14 @@ export function IssueProperties({
       : paneTab;
   const propertiesTabActive = !ownsPaneTabs || activePaneTab === "properties";
   const assigneeRuntimeAgentId = issue.assigneeAgentId ?? null;
-  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(assigneeRuntimeAgentId ?? ""),
-    queryFn: () => agentsApi.runtimeState(assigneeRuntimeAgentId!, companyId ?? undefined),
-    // Optional detail: a 403 for board users without agent management access
-    // is not retried by the shared policy and simply hides the row. Defer
-    // until the Properties body is actually visible to the user.
-    enabled: !!assigneeRuntimeAgentId && !!companyId && propertiesTabActive && isPanelSurfaceVisible,
-    staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery(
+    agentRuntimeStateQueryOptions({
+      agentId: assigneeRuntimeAgentId,
+      companyId,
+      enabled: Boolean(companyId && propertiesTabActive && isPanelSurfaceVisible),
+      staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
+    }),
+  );
   const assigneeRateLimits = readProviderRateLimits(assigneeRuntimeState?.stateJson);
   const assigneeRateLimitAgent = assigneeRuntimeAgentId ? agents?.find((agent) => agent.id === assigneeRuntimeAgentId) : null;
   const projectLink = (id: string | null) => {
@@ -1642,13 +1648,13 @@ export function IssueProperties({
       <div className="flex flex-col gap-2 md:flex-row">
         <input
           type="datetime-local"
-          className="rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           value={monitorAtInput}
           onChange={(e) => setMonitorAtInput(e.target.value)}
         />
         <input
           type="text"
-          className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           placeholder="What should the agent re-check?"
           value={monitorNotesInput}
           onChange={(e) => setMonitorNotesInput(e.target.value)}
@@ -1657,7 +1663,7 @@ export function IssueProperties({
       <div className="flex flex-col gap-2 md:flex-row">
         <input
           type="text"
-          className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+          className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2 py-1 text-xs`}
           placeholder="External service"
           value={monitorServiceInput}
           onChange={(e) => setMonitorServiceInput(e.target.value)}
@@ -2273,7 +2279,7 @@ export function IssueProperties({
             <StatusIcon {...taskStatusIconProps(child)} className="h-3 w-3" />
             <span className="min-w-0 truncate">
               {child.identifier ? `${child.identifier} ` : ""}
-              {child.title}
+              <span className={ANALYTICS_WORK_CONTENT_CLASS}>{child.title}</span>
             </span>
           </Link>
         )) : (

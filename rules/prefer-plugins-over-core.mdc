@@ -1,25 +1,32 @@
 ---
-description: Default to plugins instead of Core for deployment-specific, hosted-only, vendor-specific, or optional integrations, adding only minimal generic host contracts to Core when needed.
+description: Build paperclip-cloud (hosted-only, deployment-specific, or internal QA) capabilities as plugins instead of Core, adding only minimal generic host contracts to Core when needed; general-purpose integrations may live in Core.
 alwaysApply: true
 ---
 
-# Default to plugins over Core
+# Build paperclip-cloud work as plugins
 
 Applies to product design, implementation, and review across `packages/shared`,
 `packages/plugins`, `server/`, and `ui/`.
 
+## Scope
+
+This rule covers work done for paperclip-cloud: capabilities that exist only
+for the hosted deployment, encode one deployment's policy, or serve internal
+QA. It does not cover general-purpose features or third-party integrations
+that any self-hosted Paperclip user could use, such as AI providers, AI
+connections, and Apps-catalog connectors. Those may be built in Core, subject
+to the other rules (for example `module-boundaries.mdc`).
+
 ## Required behavior
 
-- Before adding a new feature, integration, UI control, or route to Core, ask
-  whether it belongs in an external or private plugin instead.
-- Build **deployment-specific, hosted-only, vendor-specific, or internal QA**
-  capabilities as plugins (using plugin UI slots, `api.routes.register`,
-  `connectors.provide`, `plugin.state.*`, and external host/front-door routes)
-  rather than implementing them in Core.
-- When Core lacks the extension point a plugin needs, add **only** the minimal,
-  generic, documented host contract to Core (for example a reusable UI slot,
-  capability, SDK hook, or configuration mechanism) with zero deployment policy
-  or vendor hardcoding.
+- Before adding a paperclip-cloud feature, integration, UI control, or route
+  to Core, build it as an external or private plugin instead (using plugin UI
+  slots, `api.routes.register`, `connectors.provide`, `plugin.state.*`, and
+  external host/front-door routes).
+- When Core lacks the extension point that plugin needs, add **only** the
+  minimal, generic, documented host contract to Core (for example a reusable
+  UI slot, capability, SDK hook, or configuration mechanism) with zero
+  deployment policy or Cloud-specific hardcoding.
 - When replacing an existing Core surface with a plugin, stage the change:
   add the generic slot or handover guard in Core with fallback intact first,
   roll out the plugin, and retire the legacy Core code in a follow-up cleanup PR.
@@ -28,30 +35,29 @@ Applies to product design, implementation, and review across `packages/shared`,
 
 - **Belongs in a plugin (not Core):** hosted account/billing/support menus,
   hosted telemetry/analytics bridges (PostHog, Sentry browser gates, Honeycomb
-  deep links), internal QA test harnesses, and vendor-specific overlays or
+  deep links), internal QA test harnesses, and Cloud-only overlays or
   integrations that need custom pages, tables, workers, or webhooks.
-- **Belongs in Core:** generic plugin UI slots (`appShellOverlay`,
+- **May belong in Core:** generic plugin UI slots (`appShellOverlay`,
   `toolbarButton`, `dashboardWidget`, `sidebarPanel`, etc.), plugin SDK
-  capabilities, company-scoped control-plane primitives, and generic operator
-  configuration hooks (such as `PAPERCLIP_UI_CSP_EXTRA_SOURCES`).
+  capabilities, company-scoped control-plane primitives, generic operator
+  configuration hooks (such as `PAPERCLIP_UI_CSP_EXTRA_SOURCES`), and
+  general-purpose integrations that self-hosted users can use, such as AI
+  providers and Apps-catalog connectors.
 
 ## Exceptions
 
 - Core control-plane domain primitives that every self-hosted and hosted
   Paperclip deployment relies on (companies, agents, tasks, runs, approvals,
   budgets, auth/access, plugin host runtime) belong in Core.
-- Reviewed native Apps-catalog REST connectors that follow
-  `doc/connections/CONNECTOR-PLAYBOOK.md` (`server/src/services/connectors/<provider>/`)
-  and do not require custom UI pages, tables, workers, or webhooks remain an
-  explicit exception; integrations that need those surfaces still belong in
-  plugins.
-- If a capability genuinely cannot be expressed via a clean plugin contract
-  without leaking core invariants, explain why in the PR description.
+- If a paperclip-cloud capability genuinely cannot be expressed via a clean
+  plugin contract without leaking core invariants, explain why in the PR
+  description.
 
 ## Review
 
-- Flag new hosted-only branches, vendor URLs, internal QA harnesses, or
-  optional third-party integrations added directly to Core when a plugin (plus
-  at most a generic host slot or hook) can own them.
+- Flag new hosted-only branches, Cloud deployment policy, or internal QA
+  harnesses added directly to Core when a plugin (plus at most a generic host
+  slot or hook) can own them.
+- Do not flag a general-purpose integration only because it names a vendor.
 - Verify that any new Core extension point is generic, documented, and contains
-  no deployment allowlists, vendor choices, or rollout defaults.
+  no deployment allowlists, Cloud provider choices, or rollout defaults.

@@ -41,6 +41,45 @@ for (const [review, mode] of [[false, "production"], [true, "streamlined"]] as c
   });
 }
 
+test("reuse completes the exact draft when individual keystrokes are slow", async ({ page }) => {
+  const key = "slow-review-typing";
+  await open(page, key, "valid", "streamlined");
+  await page.locator('[contenteditable="true"]').evaluate(editor => {
+    editor.addEventListener("keydown", event => {
+      if ((event as KeyboardEvent).key.length !== 1 || editor.querySelectorAll("a[data-mention-kind]").length !== 2) return;
+      const busyUntil = performance.now() + 8;
+      while (performance.now() < busyUntil) continue;
+    });
+  });
+  page.setDefaultTimeout(1_000);
+  const text = `Have the existing ${references.teammate} review the checklist on QA-1 and write a separate saved review. Create exactly one task in ${references.project}, already assigned to that same teammate when it is created. Include the actual checklist in the handoff. Preserve the original checklist and task. Link the completed review here. Do not hire another agent.`;
+  await sendHireHandoffMessage(page, text, references, Date.now() + 10_000, async () => {
+    expect(await saved(page, key)).toEqual([]);
+    await expect(page.locator("a[data-mention-kind]")).toHaveCount(2);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("checklist handoff completes when a batch of plain-text keystrokes would time out", async ({ page }) => {
+  const key = "slow-checklist-draft";
+  await open(page, key, "valid", "streamlined");
+  await page.locator('[contenteditable="true"]').evaluate(editor => {
+    editor.addEventListener("keydown", event => {
+      if ((event as KeyboardEvent).key.length !== 1) return;
+      const busyUntil = performance.now() + 350;
+      while (performance.now() < busyUntil) continue;
+    });
+  });
+
+  page.setDefaultTimeout(5_000);
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 15_000, async () => {
+    expect(await saved(page, key)).toEqual([]);
+    await expect(page.locator("a[data-mention-kind]")).toHaveCount(2);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
 test("handoff waits for the composer when chat history takes more than five seconds to reveal", async ({ page }) => {
   const key = "slow-history";
   await open(page, key, "valid", "streamlined");
@@ -128,4 +167,12 @@ test("page loss after intent persistence keeps the intent without replaying Send
   })).rejects.toMatchObject({ code: "journey_operation_failed" });
   expect(intents).toEqual(["review"]);
   expect(await saved(page, "page-loss-after-intent")).toEqual([]);
+});
+
+test("checklist selects the hire when mention options arrive after the query", async ({ page }) => {
+  const key = "late-options";
+  await open(page, key, key);
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 10_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
 });

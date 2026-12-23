@@ -1,4 +1,5 @@
 import type { NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
+import { consumeEarlyHealthBootstrap } from "@/lib/early-shell-bootstrap";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiErrorFromResponse, apiFetch } from "./client";
 import { ApiUnavailableError, readApiJson } from "./response";
@@ -62,6 +63,17 @@ export type HealthStatus = {
 
 export const healthApi = {
   get: async (): Promise<HealthStatus> => {
+    const earlyHealth = consumeEarlyHealthBootstrap();
+    if (earlyHealth) {
+      const earlyPayload = (await earlyHealth) as (HealthStatus & { error?: string }) | null;
+      if (
+        earlyPayload &&
+        (earlyPayload.status === "ok" || earlyPayload.status === "starting") &&
+        !earlyPayload.localOperatorSignInRequired
+      ) {
+        return earlyPayload;
+      }
+    }
     const res = await apiFetch("/api/health", {
       credentials: "include",
       headers: { Accept: "application/json" },

@@ -271,7 +271,8 @@ describe("issue_recovery_actions query plans under force_generic_plan", () => {
       nodes.some(
         (n) =>
           n.index === "issue_recovery_actions_active_source_uq" ||
-          n.index === "issue_recovery_actions_active_fingerprint_uq",
+          n.index === "issue_recovery_actions_active_fingerprint_uq" ||
+          n.index === "issue_recovery_actions_non_terminal_id_idx",
       ),
     ).toBe(true);
     expect(totalBuffers(tree)).toBeLessThan(100);
@@ -301,7 +302,8 @@ describe("issue_recovery_actions query plans under force_generic_plan", () => {
       nodes.some(
         (n) =>
           n.index === "issue_recovery_actions_active_source_uq" ||
-          n.index === "issue_recovery_actions_active_fingerprint_uq",
+          n.index === "issue_recovery_actions_active_fingerprint_uq" ||
+          n.index === "issue_recovery_actions_non_terminal_id_idx",
       ),
     ).toBe(true);
     expect(totalBuffers(tree)).toBeLessThan(100);

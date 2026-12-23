@@ -24,6 +24,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Textarea } from "@/components/ui/textarea";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, formatDate, formatDateTime } from "@/lib/utils";
 import { RecordFilesCell } from "./RecordTableView";
 import { RecordOptionBadge } from "./RecordPrimitives";
@@ -191,7 +192,7 @@ export function RecordRelationPicker({
               </button>
             )}
           </PopoverTrigger>
-          <PopoverContent align="start" className="w-64 space-y-2 p-2">
+          <PopoverContent align="start" className={cn("w-64 space-y-2 p-2", ANALYTICS_WORK_CONTENT_CLASS)}>
             <div className="relative">
               <Search
                 className="pointer-events-none absolute top-2 left-2 size-3.5 text-muted-foreground"
@@ -381,7 +382,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             {selectedOpt ? <RecordOptionBadge option={selectedOpt} /> : emptyNode}
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-48 space-y-0.5 p-1">
+        <PopoverContent align="start" className={cn("w-48 space-y-0.5 p-1", ANALYTICS_WORK_CONTENT_CLASS)}>
           {!column.required && selectedOpt ? (
             <button
               type="button"
@@ -455,7 +456,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
               : emptyNode}
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-52 space-y-0.5 p-1">
+        <PopoverContent align="start" className={cn("w-52 space-y-0.5 p-1", ANALYTICS_WORK_CONTENT_CLASS)}>
           {options.map((opt) => {
             const isSelected = selectedIds.has(opt.id);
             return (

@@ -48,7 +48,7 @@ export async function resolveRemoteOpenCodeArtifacts(input: {
   const probe = await input.runner.execute({ command: "sh", args: ["-c", "uname -s; uname -m"],
     cwd: input.remoteCwd, bypassSession: true, timeoutMs: REMOTE_OPENCODE_PLATFORM_PROBE_TIMEOUT_MS });
   if (probe.exitCode !== 0 || probe.timedOut) {
-    throw new Error("runner_remote_artifact_platform_mismatch: could not identify the SSH host platform");
+    throw new Error("runner_remote_platform_probe_failed: could not identify the SSH host platform");
   }
   const [platform, architecture] = probe.stdout.trim().split(/\r?\n/);
   const host = input.hostPlatform ?? { platform: process.platform, architecture: process.arch };

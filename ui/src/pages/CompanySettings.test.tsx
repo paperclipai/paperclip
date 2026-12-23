@@ -16,7 +16,6 @@ const listMembersMock = vi.hoisted(() => vi.fn());
 const listAgentsMock = vi.hoisted(() => vi.fn());
 const listJoinRequestsMock = vi.hoisted(() => vi.fn());
 const listInvitesMock = vi.hoisted(() => vi.fn());
-const listCloudStacksMock = vi.hoisted(() => vi.fn());
 
 vi.mock("react-router-dom", () => ({
   useNavigate: () => vi.fn(),
@@ -59,12 +58,6 @@ vi.mock("@/api/assets", () => ({
 vi.mock("@/api/agents", () => ({
   agentsApi: {
     list: (companyId: string) => listAgentsMock(companyId),
-  },
-}));
-
-vi.mock("@/api/cloud", () => ({
-  cloudApi: {
-    listStacks: () => listCloudStacksMock(),
   },
 }));
 
@@ -193,7 +186,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     listAgentsMock.mockReset();
     listJoinRequestsMock.mockReset();
     listInvitesMock.mockReset();
-    listCloudStacksMock.mockReset();
 
     stopStatusMock.mockResolvedValue(makeStopStatus());
     emergencyStopMock.mockResolvedValue(
@@ -227,7 +219,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     listAgentsMock.mockResolvedValue([]);
     listJoinRequestsMock.mockResolvedValue([]);
     listInvitesMock.mockResolvedValue({ invites: [], nextOffset: null });
-    listCloudStacksMock.mockResolvedValue({ stacks: [] });
   });
 
   afterEach(() => {

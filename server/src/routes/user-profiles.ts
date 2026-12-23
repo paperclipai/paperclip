@@ -20,6 +20,7 @@ import type {
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { assertCompanyAccess } from "./authz.js";
 
 type CompanyUserRow = {
@@ -432,6 +433,19 @@ export function userProfileRoutes(db: Db) {
       joinedAt: row.createdAt,
     };
 
+    const withoutGoogleActivity = await withoutGoogleActivityDetailsForSupportSession(
+      db,
+      req.actor,
+      companyId,
+      recentActivity,
+    );
+    const filteredRecentActivity = await redactUnauthorizedRecordActivityRows(
+      db,
+      req.actor,
+      companyId,
+      withoutGoogleActivity,
+    );
+
     const payload: UserProfileResponse = {
       user,
       stats,
@@ -441,7 +455,7 @@ export function userProfileRoutes(db: Db) {
         status: issue.status as UserProfileResponse["recentIssues"][number]["status"],
         priority: issue.priority as UserProfileResponse["recentIssues"][number]["priority"],
       })),
-      recentActivity: (await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, recentActivity))
+      recentActivity: filteredRecentActivity
         .map(({ runId: _runId, actorType: _actorType, ...entry }) => entry),
       topAgents: topAgents.map((entry) => ({
         ...entry,

@@ -11,5 +11,5 @@ export const grokBotApi = {
   retry: (companyId: string, agentId: string, correlationId: string) => api.post<GrokRoutineState>(path(companyId, agentId) + "/retry", { correlationId }),
   stop: (companyId: string, agentId: string, expectedRunId?: string) => api.post(path(companyId, agentId) + "/stop", { expectedRunId }),
   recover: (companyId: string, agentId: string) => api.post(path(companyId, agentId) + "/recover", { inspectedRemoteWork: true }),
-  disconnect: (companyId: string, agentId: string) => api.delete(path(companyId, agentId)),
+  disconnect: (companyId: string, agentId: string, expectedBindingId: string) => api.delete(`${path(companyId, agentId)}?${new URLSearchParams({ expectedBindingId })}`),
 };

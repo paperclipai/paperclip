@@ -44,19 +44,32 @@ export async function persistRunReference(
   companyId: string,
   runId: string,
   value: RemoteWorkspaceRunReference,
+  lockedRun?: {
+    profile: Record<string, unknown> | null;
+    issueId: string | null;
+  },
 ) {
-  const [run] = await tx.select({
-    profile: heartbeatRuns.runnerProfileJson,
-    nativeIssueId: heartbeatRuns.nativeIssueId,
-    issueId: heartbeatRuns.issueId,
-    contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
-  }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
-  if (!run) throw new Error("remote_workspace_run_missing");
+  let profile: Record<string, unknown> | null;
+  let resolvedIssueId: string | null;
+  if (lockedRun) {
+    profile = lockedRun.profile;
+    resolvedIssueId = lockedRun.issueId;
+  } else {
+    const [run] = await tx.select({
+      profile: heartbeatRuns.runnerProfileJson,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      issueId: heartbeatRuns.issueId,
+      contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
+    }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
+    if (!run) throw new Error("remote_workspace_run_missing");
+    profile = run.profile;
+    resolvedIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextIssueId === "string" ? run.contextIssueId : null);
+  }
   await notifyCancelledWorkspacePreservation(tx, { companyId, runId });
-  await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...run.profile, remoteWorkspace: value }, updatedAt: new Date() })
+  await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...profile, remoteWorkspace: value }, updatedAt: new Date() })
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  return run.nativeIssueId ?? run.issueId ?? (typeof run.contextIssueId === "string" ? run.contextIssueId : null);
+  return resolvedIssueId;
 }
 
 /** The caller retains execution admission and provider ownership; this owns file authority. */

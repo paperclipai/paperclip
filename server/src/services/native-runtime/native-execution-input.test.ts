@@ -562,6 +562,70 @@ describe("native execution input external-chat framing", () => {
 
 
 describe("follow-up context size", () => {
+  it("skips delivered history on a verified GitHub reader turn", () => {
+    const issue = { id: "issue-1", identifier: "FIXTURE-1", title: "Review", description: "Review the pull request.", workMode: "standard" as const };
+    const comment = (id: string, body: string) => ({
+      id, body, authorType: "user", authorId: "reviewer", createdAt: "2026-12-15T00:00:00Z",
+      updatedAt: "2026-12-15T00:00:00Z", deleted: false, sourceTrust: null,
+    });
+    const history = "DELIVERED_REVIEW_HISTORY ".repeat(2000);
+    const current = comment("current", "Fixed this finding. Please confirm.");
+    const unseen = comment("unseen", "Confirm this other undelivered detail.");
+    const wakePayload = {
+      reason: "External chat message received", externalChatProvider: "github", checkedOutByHarness: true,
+      issue, commentIds: [current.id], latestCommentId: current.id, comments: [current],
+      fallbackFetchNeeded: true, commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+      githubReviewConfigurations: [{ key: "a".repeat(64), instructions: "Retain current review coverage." }],
+      executionContinuation: {
+        version: 1, companyId: "company-1", issueId: issue.id, objective: "Respond on GitHub",
+        trigger: { reason: "issue_commented", interactionId: null, sourceRunId: null },
+        originCommentIds: [current.id], messages: [comment("old", history), unseen, current],
+        resumeDelta: { baseRunId: "prior", messages: [unseen, current] },
+        humanResponses: [], interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
+        coverage: { kind: "full_task_history", throughCommentId: current.id, summaryThroughCommentId: null },
+      },
+    };
+    const args = {
+      companyId: "company-1", runId: "run-1", agentId: "agent-1",
+      issue, taskPrompt: "Handle the newest line comment.", wakePayload, resumedSession: true,
+      previousTurn: { runId: "prior", task: issue },
+      workspace: { id: "workspace-1", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: "session-1", provider: "opencode" as const, model: "openrouter/test-model",
+      completionContract: { id: "contract-1", sha256: `sha256:${"a".repeat(64)}`,
+        schemaVersion: "paperclip.run-result.v1" as const,
+        contract: { revision: "1", objective: "Reply to the finding", criteria: [{ id: "objective", requirement: "Explain the outcome." }] } },
+      runtimeContext: nativeRuntimeContextFixture(),
+    };
+    const delivery = {
+      delivered: {} as Record<string, string>,
+      bootstrap: {} as Record<string, string>,
+    };
+    const execution = buildNativeExecutionInput({ ...args, onDeliveredContinuationMessages: (_prompt, delivered, bootstrap) => {
+      delivery.delivered = delivered;
+      delivery.bootstrap = bootstrap;
+    } });
+    const resumed = JSON.stringify(buildNativeModelEnvelope(execution, { resumedSession: true }));
+    const fresh = JSON.stringify(buildNativeModelEnvelope(execution));
+    expect(fresh).toContain(history);
+    expect(resumed.includes("DELIVERED_REVIEW_HISTORY")).toBe(false);
+    expect(resumed.length).toBeLessThan(fresh.length / 2);
+    expect(resumed).toContain("read_current_wake_comments");
+    expect(resumed).not.toContain("fetch the issue if you need the latest brief");
+    expect(resumed).toContain("Retain current review coverage.");
+    expect(resumed).toContain("Explain the outcome.");
+    expect(resumed).toContain(unseen.body);
+    expect(delivery.delivered).toEqual({ current: current.updatedAt, unseen: unseen.updatedAt });
+    expect(delivery.bootstrap).toEqual({ ...delivery.delivered, old: current.updatedAt });
+    const unrelatedResume = buildNativeExecutionInput({ ...args, previousTurn: { ...args.previousTurn, runId: "different" } });
+    expect(JSON.stringify(buildNativeModelEnvelope(unrelatedResume, { resumedSession: true })).includes(history)).toBe(true);
+    for (const mismatch of [{ companyId: "other-company" }, { issueId: "other-issue" }, { interruptedRunId: "interrupted" }]) {
+      const fallback = buildNativeExecutionInput({ ...args, wakePayload: {
+        ...wakePayload, executionContinuation: { ...wakePayload.executionContinuation, ...mismatch },
+      } });
+      expect(fallback.resumedTaskPrompt).toBeUndefined();
+    }
+  });
+
   it("keeps old messages out of resume deltas while retaining scoped human answers", () => {
     const message = (id: string, body: string) => ({
       id, body, authorType: "user", authorId: "board", createdAt: "2026-09-17T00:00:00Z",

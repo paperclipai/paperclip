@@ -6,19 +6,32 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { createQueuedRunRedriveSchedule, type QueuedRunRedrivePlan, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
 import { nextAutomaticRunWakeAt, takeDueAutomaticRunWakes } from "../recovery/automatic-run-brake.js";
 
-export function registerRunDispatchWork(
-  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  owner: {
-    promoteDueScheduledRetries(): Promise<unknown>;
-    nextScheduledRetryAt(): Promise<number | null>;
-    resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
-    listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
-    schedulingSuppressed(): Promise<boolean>;
-  },
-  canRun: () => boolean,
-) {
+type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
+type ScheduledRetryOwner = {
+  promoteDueScheduledRetries(): Promise<unknown>;
+  nextScheduledRetryAt(): Promise<number | null>;
+  schedulingSuppressed(): Promise<boolean>;
+};
+type QueuedRunOwner = {
+  resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
+  listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
+  schedulingSuppressed(): Promise<boolean>;
+};
+
+export function registerRunDispatchWork(coordinator: Coordinator, owner: ScheduledRetryOwner & QueuedRunOwner, canRun: () => boolean) {
+  const retries = registerScheduledRetryDispatchWork(coordinator, owner, canRun);
+  const queue = registerQueuedRunDispatchWork(coordinator, owner, canRun);
+  return {
+    retries,
+    ready: Promise.all([retries.ready, queue.ready]),
+    wake() { retries.wake(); queue.wake(); },
+    async stop() { await Promise.all([retries.stop(), queue.stop()]); },
+  };
+}
+
+export function registerScheduledRetryDispatchWork(coordinator: Coordinator, owner: ScheduledRetryOwner, canRun: () => boolean) {
   let suppressed = false;
-  const retries = registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
+  return registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
     retryMs: 30_000,
     continuationMs: 1_000,
     notificationCoalesceMs: 1_000,
@@ -29,6 +42,9 @@ export function registerRunDispatchWork(
     },
     next: () => suppressed ? Promise.resolve(null) : owner.nextScheduledRetryAt(),
   });
+}
+
+export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: QueuedRunOwner, canRun: () => boolean) {
   const scopes = new Set<string>(["*"]);
   const redrive = createQueuedRunRedriveSchedule();
   let dispatched: "all" | Set<string> = new Set();
@@ -92,9 +108,7 @@ export function registerRunDispatchWork(
   const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
   unsubscribeRefresh = () => { for (const stop of unsubscribe) stop(); };
   return {
-    retries,
-    ready: Promise.all([retries.ready, queue.ready]),
-    wake() { scopes.add("*"); retries.wake(); queue.wake(); },
-    async stop() { await Promise.all([retries.stop(), queue.stop()]); },
+    ...queue,
+    wake() { scopes.add("*"); queue.wake(); },
   };
 }

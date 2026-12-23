@@ -228,20 +228,34 @@ async function getResponsibility(call: ApiCall, args: unknown, prefix: string | 
   };
 }
 
+function itemLookupPath(kind: z.infer<typeof itemKind>, id: string, companyId: string): string | null {
+  if (kind === "task") return `/issues/${encodeURIComponent(id)}`;
+  if (kind === "record_database") return `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(id)}`;
+  return null;
+}
+
+function resolveAliasPath(item: z.infer<typeof toolItem>, companyId: string): string | null {
+  if (uuid.safeParse(item.id).success) return null;
+  const path = itemLookupPath(item.kind, item.id, companyId);
+  if (!path) throw new HttpError(422, `A ${item.kind} id must be a UUID`);
+  return path;
+}
+
 async function findResponsibilitiesFor(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
   const input = findResponsibilitiesForToolInput.parse(args);
   let id = input.id;
   let identifier: string | null = null;
   if (input.kind === "task") {
     // The issue route accepts an identifier and applies the same read rules.
-    const issue = await call("GET", `/issues/${encodeURIComponent(input.id)}`) as { id: string; identifier: string | null };
+    const issue = await call("GET", itemLookupPath(input.kind, input.id, companyId)!) as { id: string; identifier: string | null };
     id = issue.id;
     identifier = issue.identifier;
-  } else if (input.kind === "record_database" && !uuid.safeParse(id).success) {
-    const db = await call("GET", `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(input.id)}`) as { id: string };
-    id = db.id;
-  } else if (!uuid.safeParse(id).success) {
-    throw new HttpError(422, `A ${input.kind} id must be a UUID`);
+  } else {
+    const aliasPath = resolveAliasPath(input, companyId);
+    if (aliasPath) {
+      const resolved = await call("GET", aliasPath) as { id: string };
+      id = resolved.id;
+    }
   }
   const param = input.kind === "task" ? "issueId" : input.kind === "record_database" ? "recordDatabaseId" : `${input.kind}Id`;
   const result = await call("GET", `/companies/${encodeURIComponent(companyId)}/responsibility-links/lookup?${new URLSearchParams({ [param]: id })}`) as {
@@ -368,19 +382,24 @@ function barPatch(input: z.infer<typeof barInput> | null) {
   };
 }
 
+function assertResolvableItems(companyId: string, items: ReadonlyArray<z.infer<typeof toolItem>>) {
+  for (const item of items) resolveAliasPath(item, companyId);
+}
+
 /** Resolve tool items to the route's ids: a task may be given by identifier; a record_database may be given by slash-path. */
 async function resolveItems(call: ApiCall, companyId: string, items: ReadonlyArray<z.infer<typeof toolItem>>) {
-  return Promise.all(items.map(async (item) => {
-    if (item.kind === "task" && !uuid.safeParse(item.id).success) {
-      const issue = await call("GET", `/issues/${encodeURIComponent(item.id)}`) as { id: string };
-      return { kind: item.kind, id: issue.id };
+  const paths = items.map((item) => resolveAliasPath(item, companyId));
+  const inFlight = new Map<string, Promise<string>>();
+  return Promise.all(items.map(async (item, index) => {
+    const path = paths[index];
+    if (!path) return { kind: item.kind, id: item.id };
+    const cacheKey = `${item.kind}:${item.id}`;
+    let pending = inFlight.get(cacheKey);
+    if (!pending) {
+      pending = (call("GET", path) as Promise<{ id: string }>).then((resolved) => resolved.id);
+      inFlight.set(cacheKey, pending);
     }
-    if (item.kind === "record_database" && !uuid.safeParse(item.id).success) {
-      const db = await call("GET", `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(item.id)}`) as { id: string };
-      return { kind: item.kind, id: db.id };
-    }
-    if (!uuid.safeParse(item.id).success) throw new HttpError(422, `A ${item.kind} id must be a UUID`);
-    return { kind: item.kind, id: item.id };
+    return { kind: item.kind, id: await pending };
   }));
 }
 
@@ -492,21 +511,28 @@ async function deleteArea(call: ApiCall, companyId: string, issueId: string, age
 
 async function createResponsibility(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
   const input = createResponsibilityToolInput.parse(args);
+  if (input.fileItems?.length) assertResolvableItems(companyId, input.fileItems);
   const company = encodeURIComponent(companyId);
   // Not idempotent by itself: a live responsibility of the same owner with the same title is reused.
-  const overview = await call("GET", `/companies/${company}/responsibilities?${new URLSearchParams({
-    includeLetGo: "false", ...(input.ownerUserId ? { ownerUserId: input.ownerUserId } : {}),
-  })}`) as ResponsibilityOverview;
+  const [overview, resolvedItems] = await Promise.all([
+    call("GET", `/companies/${company}/responsibilities?${new URLSearchParams({
+      includeLetGo: "false", ...(input.ownerUserId ? { ownerUserId: input.ownerUserId } : {}),
+    })}`) as Promise<ResponsibilityOverview>,
+    input.fileItems?.length
+      ? resolveItems(call, companyId, input.fileItems)
+      : Promise.resolve(null),
+  ]);
   const same = [...overview.responsibilities, ...overview.proposed]
     .find((row) => row.status !== "let_go" && row.title.trim().toLowerCase() === input.title.trim().toLowerCase());
   if (same) {
     // A retry after a failed filing step files the items it did not reach; filing is idempotent.
     const meta: ApiMeta = {};
-    const filed = input.fileItems?.length
-      ? await call("POST", `/responsibilities/${encodeURIComponent(same.id)}/file`, { items: await resolveItems(call, companyId, input.fileItems) }, meta) as { filed: unknown[] }
+    const sameId = encodeURIComponent(same.id);
+    const filed = resolvedItems
+      ? await call("POST", `/responsibilities/${sameId}/file`, { items: resolvedItems }, meta) as { filed: unknown[] }
       : null;
     if (input.standardsMarkdown !== undefined) {
-      await call("PUT", `/responsibilities/${encodeURIComponent(same.id)}/standards`, { markdown: input.standardsMarkdown ?? "" });
+      await call("PUT", `/responsibilities/${sameId}/standards`, { markdown: input.standardsMarkdown ?? "" });
     }
     return { created: false, responsibility: summary(same, prefix),
       ...(filed ? { filedItems: filed.filed.length, ...undoNote(meta) } : {}),
@@ -525,11 +551,12 @@ async function createResponsibility(call: ApiCall, companyId: string, args: unkn
     ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
     ...(input.status ? { status: input.status } : {}),
   }, meta) as ResponsibilityWithRollup;
-  const filed = input.fileItems?.length
-    ? await call("POST", `/responsibilities/${encodeURIComponent(created.id)}/file`, { items: await resolveItems(call, companyId, input.fileItems) }, meta) as { filed: unknown[] }
+  const createdId = encodeURIComponent(created.id);
+  const filed = resolvedItems
+    ? await call("POST", `/responsibilities/${createdId}/file`, { items: resolvedItems }, meta) as { filed: unknown[] }
     : null;
   const standards = input.standardsMarkdown !== undefined
-    ? await call("PUT", `/responsibilities/${encodeURIComponent(created.id)}/standards`, { markdown: input.standardsMarkdown ?? "" }) as { revisionNumber: number }
+    ? await call("PUT", `/responsibilities/${createdId}/standards`, { markdown: input.standardsMarkdown ?? "" }) as { revisionNumber: number }
     : null;
   return {
     created: true,

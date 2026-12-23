@@ -1,13 +1,15 @@
 import { isUuidLike, type ConnectionRequiredUserAction } from "@paperclipai/shared";
 import { assertSupportSessionMayUseConnections, isCloudSupportSession, withoutGoogleRowsForSupportSession } from "../services/cloud-support-session.js";
-import type { Request, RequestHandler } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { type Db, toolConnections, toolApplications, toolProfiles, toolProfileEntries, toolProfileBindings,
+import { type Db, toolConnections, toolProfiles, toolProfileEntries, toolProfileBindings,
   toolMcpGateways, toolMcpGatewayTokens, chatEndpoints, chatConversations, connectionGrants, connectionGrantDelegations, agents, issues,
   toolConnectionInstalls, heartbeatRuns, toolPolicies, toolRuntimeSlots, toolCatalogEntries, chatSlackManagerGrants, adapterAuthSessions, companySecrets, companies, companyMemberships } from "@paperclipai/db";
+import { readCachedToolApplicationById } from "../services/tool-access-read-cache.js";
 import { badRequest, forbidden, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess, getActorInfo } from "./authz.js";
 import { connectionManagementService, responsibleConnectionUser, type ConnectionManagementContext } from "../services/connection-management.js";
+import { createConcurrencyLimiter } from "../services/attention-summary-enrichment.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "../services/connection-management-policy.js";
 
@@ -227,13 +229,13 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         if (gateway.agentId) targets.add(gateway.agentId);
       }
       if (req.params.applicationId || body.applicationId) {
-        const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, uuid(req.params.applicationId ?? body.applicationId)));
-        bindCompany(application);
-        applicationProvider = text(application.metadata.sourceTemplateKey);
+        const application = await readCachedToolApplicationById(db, uuid(req.params.applicationId ?? body.applicationId));
+        bindCompany(application ?? undefined);
+        applicationProvider = text(application!.metadata.sourceTemplateKey);
         resource.provider ??= applicationProvider;
         if (req.method !== "GET") {
-          if (application.ownerAgentId) targets.add(application.ownerAgentId);
-          const connections = await db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application.id)).limit(1025);
+          if (application!.ownerAgentId) targets.add(application!.ownerAgentId);
+          const connections = await db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application!.id)).limit(1025);
           connections.forEach(connection => extraResources.push({ ...resource, connectionId: connection.id }));
         }
       }
@@ -350,9 +352,12 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
           for (const id of Array.isArray(selected[`${key}s`]) ? selected[`${key}s`] as unknown[] : []) addSelector({ [key]: uuid(id) });
         }
         if (selected.applicationId) {
-          const [application] = await lookup(`application:${String(selected.applicationId)}`, () => db.select().from(toolApplications).where(eq(toolApplications.id, uuid(selected.applicationId))));
+          const [application] = await lookup(`application:${String(selected.applicationId)}`, async () => {
+            const row = await readCachedToolApplicationById(db, uuid(selected.applicationId));
+            return row ? [row] : [];
+          });
           bindCompany(application);
-          const connections = await lookup(`application-connections:${application.id}`, () => db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application.id)).limit(1025));
+          const connections = await lookup(`application-connections:${application!.id}`, () => db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.applicationId, application!.id)).limit(1025));
           connections.forEach(connection => addSelector({ connectionId: connection.id }));
         }
         if (text(selected.profileId) && selected.profileId !== profileId) extraResources.push({ ...resource, profileId: uuid(selected.profileId) });
@@ -474,40 +479,159 @@ export async function filterConnectionManagementRows<T>(db: Db, req: Request, ac
   return visible;
 }
 
+const POLICY_CAPABILITY_CONCURRENCY = 4;
+
+export async function authorizeAndLoadConnectionRead<T>(
+  guard: RequestHandler,
+  req: Request,
+  res: Response,
+  companyId: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  assertAuthenticated(req);
+  assertCompanyAccess(req, companyId);
+  if (req.actor.type === "agent" && !connectionRequestUserId(req)) {
+    throw forbidden("Connection management requires a responsible user");
+  }
+  const guardPromise = new Promise<void>((resolve, reject) => {
+    try {
+      const maybePromise = guard(req, res, (err?: unknown) => {
+        if (err) reject(err);
+        else resolve();
+      }) as unknown;
+      if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === "function") {
+        (maybePromise as PromiseLike<unknown>).then(undefined, reject);
+      }
+    } catch (error) {
+      reject(error);
+    }
+  });
+  const [guardResult, loadResult] = await Promise.allSettled([
+    guardPromise,
+    Promise.resolve().then(load),
+  ]);
+  if (guardResult.status === "rejected") throw guardResult.reason;
+  if (loadResult.status === "rejected") throw loadResult.reason;
+  return loadResult.value;
+}
+
 /** Policies may name several private resources; omit the entire rule if any is hidden. */
 export async function filterConnectionManagementPolicies<T extends { selectors: Record<string, unknown> }>(db: Db, req: Request, rows: T[]): Promise<T[]> {
   if (req.actor.type !== "agent") return rows;
   const context = connectionRequestContext(req);
   if (!context) throw forbidden("Connection management authority is required");
-  // Rules often name the same resources. One read decision per resource keeps
-  // long rule lists within the agent API timeout.
+  if (rows.length === 0) return rows;
   const service = connectionManagementService(db);
-  const decisions = new Map<string, Promise<boolean>>();
-  const applicationConnections = new Map<string, Promise<{ connectionId: string }[]>>();
-  const catalogConnections = new Map<string, Promise<{ connectionId: string }[]>>();
-  // Query builders run again on every await; settle each load once.
-  const once = <V>(cache: Map<string, Promise<V>>, key: string, load: () => PromiseLike<V>) => {
-    if (!cache.has(key)) cache.set(key, Promise.resolve(load()));
-    return cache.get(key)!;
-  };
-  const visible: T[] = [];
-  for (const row of rows) {
-    const resources: Partial<ConnectionManagementResource>[] = [{}];
-    const ids = (key: string) => [row.selectors[key], ...(Array.isArray(row.selectors[`${key}s`]) ? row.selectors[`${key}s`] as unknown[] : [])].filter((id): id is string => typeof id === "string");
-    for (const key of ["connectionId", "profileId", "gatewayId", "projectId", "issueId", "routineId"] as const) for (const id of ids(key)) resources.push({ [key]: id });
-    for (const id of ids("agentId")) resources.push({ targetAgentId: id });
-    for (const applicationId of ids("applicationId")) {
-      resources.push(...await once(applicationConnections, applicationId, () => db.select({ connectionId: toolConnections.id }).from(toolConnections).where(and(eq(toolConnections.applicationId, applicationId), eq(toolConnections.companyId, context.resource.companyId)))));
+  return withFreshAuthorizationReads(async () => {
+    const rootAllowed = (await service.capability(
+      req.actor,
+      "connections:profiles",
+      { ...context.resource },
+      { mutation: false, readContext: context },
+    )).allowed;
+    if (!rootAllowed) return [];
+    const ids = (selectors: Record<string, unknown>, key: string) =>
+      [selectors[key], ...(Array.isArray(selectors[`${key}s`]) ? selectors[`${key}s`] as unknown[] : [])]
+        .filter((id): id is string => typeof id === "string");
+    const allApplicationIds = new Set<string>();
+    const allCatalogEntryIds = new Set<string>();
+    for (const row of rows) {
+      for (const applicationId of ids(row.selectors, "applicationId")) allApplicationIds.add(applicationId);
+      for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) allCatalogEntryIds.add(catalogEntryId);
     }
-    for (const id of ids("catalogEntryId")) {
-      resources.push(...await once(catalogConnections, id, () => db.select({ connectionId: toolCatalogEntries.connectionId }).from(toolCatalogEntries).where(and(eq(toolCatalogEntries.id, id), eq(toolCatalogEntries.companyId, context.resource.companyId)))));
+    const [applicationRows, catalogRows] = await Promise.all([
+      allApplicationIds.size > 0
+        ? db.select({ applicationId: toolConnections.applicationId, connectionId: toolConnections.id })
+            .from(toolConnections)
+            .where(and(inArray(toolConnections.applicationId, [...allApplicationIds]), eq(toolConnections.companyId, context.resource.companyId)))
+        : Promise.resolve([]),
+      allCatalogEntryIds.size > 0
+        ? db.select({ id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId })
+            .from(toolCatalogEntries)
+            .where(and(inArray(toolCatalogEntries.id, [...allCatalogEntryIds]), eq(toolCatalogEntries.companyId, context.resource.companyId)))
+        : Promise.resolve([]),
+    ]);
+    const connectionsByAppId = new Map<string, { connectionId: string }[]>();
+    for (const row of applicationRows) {
+      if (!row.applicationId) continue;
+      const key = row.applicationId.toLowerCase();
+      const list = connectionsByAppId.get(key) ?? [];
+      list.push({ connectionId: row.connectionId });
+      connectionsByAppId.set(key, list);
     }
-    let allowed = true;
-    for (const resource of resources) {
-      const key = JSON.stringify(Object.entries(resource).sort(([a], [b]) => a.localeCompare(b)));
-      if (!(await once(decisions, key, async () => (await service.capability(req.actor, "connections:profiles", { ...context.resource, ...resource }, { mutation: false, readContext: context })).allowed))) { allowed = false; break; }
+    const connectionsByCatalogId = new Map<string, { connectionId: string }[]>();
+    for (const row of catalogRows) {
+      const key = row.id.toLowerCase();
+      const list = connectionsByCatalogId.get(key) ?? [];
+      list.push({ connectionId: row.connectionId });
+      connectionsByCatalogId.set(key, list);
     }
-    if (allowed) visible.push(row);
-  }
-  return visible;
+    const lightResources = new Map<string, Partial<ConnectionManagementResource>>();
+    const profileResources = new Map<string, Partial<ConnectionManagementResource>>();
+    const rowChecks = rows.map((row) => {
+      const lightKeys = new Set<string>();
+      const profileKeys = new Set<string>();
+      const addLight = (resource: Partial<ConnectionManagementResource>) => {
+        const key = JSON.stringify(Object.entries(resource).sort(([a], [b]) => a.localeCompare(b)));
+        lightKeys.add(key);
+        if (!lightResources.has(key)) lightResources.set(key, resource);
+      };
+      for (const key of ["connectionId", "gatewayId", "projectId", "issueId", "routineId"] as const) {
+        for (const id of ids(row.selectors, key)) addLight({ [key]: id });
+      }
+      for (const id of ids(row.selectors, "agentId")) addLight({ targetAgentId: id });
+      for (const applicationId of ids(row.selectors, "applicationId")) {
+        const linked = connectionsByAppId.get(applicationId.toLowerCase());
+        if (linked) for (const resource of linked) addLight(resource);
+      }
+      for (const catalogEntryId of ids(row.selectors, "catalogEntryId")) {
+        const linked = connectionsByCatalogId.get(catalogEntryId.toLowerCase());
+        if (linked) for (const resource of linked) addLight(resource);
+      }
+      for (const profileId of ids(row.selectors, "profileId")) {
+        const resource: Partial<ConnectionManagementResource> = { profileId };
+        const key = JSON.stringify([["profileId", profileId]]);
+        profileKeys.add(key);
+        if (!profileResources.has(key)) profileResources.set(key, resource);
+      }
+      return { lightKeys: [...lightKeys], profileKeys: [...profileKeys] };
+    });
+    const limitCapability = createConcurrencyLimiter(POLICY_CAPABILITY_CONCURRENCY);
+    const evaluateResources = async (entries: ReadonlyArray<readonly [string, Partial<ConnectionManagementResource>]>) => {
+      const resolved = await Promise.all(
+        entries.map(([key, resource]) =>
+          limitCapability(async () => [
+            key,
+            (await service.capability(
+              req.actor,
+              "connections:profiles",
+              { ...context.resource, ...resource },
+              { mutation: false, readContext: context },
+            )).allowed,
+          ] as const),
+        ),
+      );
+      return new Map(resolved);
+    };
+    const lightAllowed = lightResources.size > 0
+      ? await evaluateResources([...lightResources.entries()])
+      : new Map<string, boolean>();
+    const survivingIndexes: number[] = [];
+    const neededProfiles = new Map<string, Partial<ConnectionManagementResource>>();
+    for (let index = 0; index < rowChecks.length; index += 1) {
+      const check = rowChecks[index]!;
+      if (!check.lightKeys.every((key) => lightAllowed.get(key) === true)) continue;
+      survivingIndexes.push(index);
+      for (const key of check.profileKeys) {
+        const resource = profileResources.get(key);
+        if (resource && !neededProfiles.has(key)) neededProfiles.set(key, resource);
+      }
+    }
+    const profileAllowed = neededProfiles.size > 0
+      ? await evaluateResources([...neededProfiles.entries()])
+      : new Map<string, boolean>();
+    return survivingIndexes
+      .filter((index) => rowChecks[index]!.profileKeys.every((key) => profileAllowed.get(key) === true))
+      .map((index) => rows[index]!);
+  });
 }

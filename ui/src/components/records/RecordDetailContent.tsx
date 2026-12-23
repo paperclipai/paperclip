@@ -33,6 +33,7 @@ import {
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { SourceTrustBadge } from "@/components/SourceTrustBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -53,14 +54,18 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { RecordDocumentSection } from "./RecordDocumentSection";
+import { RecordDocumentSection, type RecordDocumentDiffRequest } from "./RecordDocumentSection";
+import { RecordHistorySection } from "./RecordHistorySection";
 import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
+import type { RecordMarkdownImageCandidate } from "./record-markdown-images";
 import {
   buildColumnOptionsIndex,
   getRecordRelationItems,
@@ -243,6 +248,7 @@ export interface RecordDetailContentProps {
     | (Pick<RecordDatabase, "id" | "path" | "name"> &
         Partial<Pick<RecordDatabase, "accessMode" | "effectivePermissions">>)
     | null;
+  databaseLoading?: boolean;
   columns: readonly RecordColumn[];
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
@@ -272,6 +278,8 @@ export interface RecordDetailContentProps {
   onLinkTask: (taskIdentifierOrId: string, relationship: RecordIssueLinkRelationship) => void;
   onUnlinkTask: (taskId: string) => void;
   onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
+  onRestoreDocumentRevision?: (revisionId: string) => void | Promise<void>;
+  onPromoteRecord?: () => void;
   onToggleArchive: (archived: boolean) => void;
 }
 
@@ -280,6 +288,7 @@ export function RecordDetailContent({
   companyId,
   record,
   database,
+  databaseLoading = false,
   columns,
   userLabels,
   agentLabels,
@@ -299,15 +308,59 @@ export function RecordDetailContent({
   onLinkTask,
   onUnlinkTask,
   onSaveDocumentBody,
+  onRestoreDocumentRevision,
+  onPromoteRecord,
   onToggleArchive,
 }: RecordDetailContentProps) {
+  usePageContentReady(Boolean(database) || !databaseLoading, null, { enabled: mode === "page" });
+
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
+  const [diffRequest, setDiffRequest] = useState<RecordDocumentDiffRequest | null>(null);
+  const [relatedImageState, setRelatedImageState] = useState<{
+    recordId: string;
+    byColumn: Record<string, readonly RecordMarkdownImageCandidate[]>;
+  }>(() => ({ recordId: record.id, byColumn: {} }));
 
   useEffect(() => {
     setTitleDraft(record.title);
     setEditingTitle(false);
   }, [record.id, record.title]);
+
+  const handleRelatedImageCandidatesChange = useCallback(
+    (columnId: string, candidates: readonly RecordMarkdownImageCandidate[]) => {
+      setRelatedImageState((prev) => {
+        const baseByColumn = prev.recordId === record.id ? prev.byColumn : {};
+        const existing = baseByColumn[columnId];
+        if (prev.recordId === record.id && existing === candidates) return prev;
+        if (
+          prev.recordId === record.id &&
+          existing &&
+          existing.length === candidates.length &&
+          existing.every(
+            (item, idx) =>
+              item.attachment.assetId === candidates[idx]?.attachment.assetId &&
+              item.contextText === candidates[idx]?.contextText,
+          )
+        ) {
+          return prev;
+        }
+        return {
+          recordId: record.id,
+          byColumn: { ...baseByColumn, [columnId]: candidates },
+        };
+      });
+    },
+    [record.id],
+  );
+
+  const relatedImageCandidates = useMemo(
+    () =>
+      relatedImageState.recordId === record.id
+        ? Object.values(relatedImageState.byColumn).flat()
+        : [],
+    [record.id, relatedImageState],
+  );
 
   const activeColumns = useMemo(
     () =>
@@ -381,7 +434,7 @@ export function RecordDetailContent({
           <MoreHorizontal className="size-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
         <DropdownMenuItem onClick={() => onToggleArchive(!isArchived)}>
           {isArchived ? (
             <>
@@ -400,7 +453,7 @@ export function RecordDetailContent({
   ) : null;
 
   return (
-    <div className={cn("space-y-5", mode === "page" && "record-page-layout")}>
+    <div className={cn("space-y-5", mode === "page" && "record-page-layout", ANALYTICS_WORK_CONTENT_CLASS)}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -474,8 +527,26 @@ export function RecordDetailContent({
           ) : null}
         </div>
 
-        {isPrivateDatabase || isArchived || record.externalRef ? (
+        {isPrivateDatabase || isArchived || record.externalRef || record.sourceTrust ? (
           <div className="flex flex-wrap items-center gap-2">
+            {record.sourceTrust ? (
+              <div className="inline-flex items-center gap-1.5">
+                <SourceTrustBadge sourceTrust={record.sourceTrust} artifactLabel="record" />
+                {record.sourceTrust.disposition === "quarantined" && canUpdate && onPromoteRecord ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={pending}
+                    onClick={() => onPromoteRecord()}
+                    className="h-6 px-2 text-xs"
+                  >
+                    Promote
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+
             {isPrivateDatabase ? (
               <span className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-muted-foreground">
                 <Lock className="size-3" aria-hidden="true" />
@@ -592,6 +663,7 @@ export function RecordDetailContent({
                 disabled={pending || !canUpdate}
                 fullBleed={mode === "page"}
                 onLink={onLinkRelation}
+                onRelatedImageCandidatesChange={handleRelatedImageCandidatesChange}
               />
             ))}
           </div>
@@ -600,16 +672,39 @@ export function RecordDetailContent({
 
       <div className="record-page-column border-t border-border/60 pt-4">
         <RecordDocumentSection
+          companyId={companyId}
           recordId={record.id}
           body={record.body}
           document={record.document}
           attachments={record.attachments}
+          relatedImageCandidates={relatedImageCandidates}
+          userLabels={userLabels}
+          agentLabels={agentLabels}
           mentions={mentions}
           pending={pending}
           readOnly={!canUpdate}
+          externalDiffRequest={diffRequest}
           onSaveBody={onSaveDocumentBody}
+          onRestoreRevision={canUpdate ? onRestoreDocumentRevision : undefined}
           onUploadInlineAttachment={canUpdate ? onUploadInlineAttachment : undefined}
           onRemoveInlineAttachment={canUpdate ? onRemoveInlineAttachment : undefined}
+        />
+      </div>
+
+      <div className="record-page-column border-t border-border/60 pt-3">
+        <RecordHistorySection
+          companyId={companyId}
+          recordId={record.id}
+          columns={columns}
+          userLabels={userLabels}
+          agentLabels={agentLabels}
+          onOpenDocumentDiff={(fromRev, toRev) =>
+            setDiffRequest({
+              leftRevisionNumber: fromRev,
+              rightRevisionNumber: toRev,
+              nonce: Date.now(),
+            })
+          }
         />
       </div>
     </div>
@@ -893,6 +988,7 @@ export function RecordDetailDrawer({
         className={cn(
           "w-full gap-0 p-0 sm:max-w-none",
           dragging && "transition-none",
+          ANALYTICS_WORK_CONTENT_CLASS,
         )}
         style={{ width: `${displayedWidth}px`, maxWidth: "100vw" }}
       >
@@ -977,6 +1073,8 @@ export function RecordDetailDrawer({
               onLinkTask={mutations.linkTask}
               onUnlinkTask={mutations.unlinkTask}
               onSaveDocumentBody={mutations.saveDocumentBody}
+              onRestoreDocumentRevision={mutations.restoreDocumentRevision}
+              onPromoteRecord={mutations.promoteRecord}
               onToggleArchive={mutations.toggleArchive}
             />
           ) : null}

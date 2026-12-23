@@ -7,6 +7,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { EntityRow } from "../components/EntityRow";
 import { NavigationPinButton } from "../components/NavigationPinButton";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { projectPinKey, usePinnedNavigation } from "../hooks/usePinnedNavigation";
 import { ProjectTile } from "../components/ProjectTile";
 import { MembershipAction } from "../components/MembershipAction";
@@ -89,6 +90,9 @@ export function Projects() {
   });
   const { data: allProjects, isLoading } = projectsQuery;
   const projectsView = useQueryView(projectsQuery);
+  usePageContentReady(
+    !selectedCompanyId || (!isLoading && projectsView.kind !== "loading" && projectsView.kind !== "reconnecting"),
+  );
   const membershipsQuery = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);
   const projects = useMemo(

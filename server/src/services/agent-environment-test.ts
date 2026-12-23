@@ -125,6 +125,15 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       };
     }
 
+    if (adapterNeedsNoManagedSandbox(input.adapterType)) {
+      return {
+        executionTarget: null,
+        environmentName: requestedEnvironment.name,
+        fallbackChecks: [],
+        release: noopRelease,
+      };
+    }
+
     // Managed-sandbox-only policy: redirect a Test that would run on the local
     // host onto the platform-managed sandbox, the same as a real run does
     // (resolveExecutionWorkspaceEnvironmentId in heartbeat). Without this
@@ -527,7 +536,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   ): Promise<void> {
     if (!await assertAdapterTestEnvironmentBinding(companyId, environmentId)) return;
     await assertEnvironmentSelectionForCompany(environmentsSvc, companyId, environmentId, {
-      allowedDrivers: adapterType === "paperclip_runner" ? [...ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS, "plugin"] : ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS,
+      allowedDrivers:
+        adapterType === "paperclip_runner" || (adapterType ? adapterNeedsNoManagedSandbox(adapterType) : false)
+          ? [...ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS, "plugin"]
+          : ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS,
     });
   }
 

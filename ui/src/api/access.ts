@@ -249,7 +249,7 @@ export type CurrentBoardAccess = {
 };
 
 export function evaluateBoardAccessPermission(
-  access: CurrentBoardAccess | undefined,
+  access: CurrentBoardAccess | Partial<Pick<CurrentBoardAccess, "source" | "isInstanceAdmin" | "memberships">> | undefined,
   companyId: string,
   permissionKey: PermissionKey,
 ): "granted" | "denied" | "unknown" {

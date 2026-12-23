@@ -328,6 +328,11 @@ function publicInteractionPayload(
           ...(item.lockedVerdict === undefined ? {} : { lockedVerdict: item.lockedVerdict }),
         })),
       };
+    case "decision_view":
+      return {
+        kind: "decision_view",
+        submitLabel: clamp(payload.submitLabel),
+      };
   }
 }
 

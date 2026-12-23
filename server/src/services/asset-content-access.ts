@@ -7,6 +7,7 @@ import {
   recordAttachments,
   recordDatabasePermissions,
   recordDatabases,
+  records,
   runnerApiResponseReservations,
   type Db,
   type RecordDatabasePermissionRow,
@@ -19,6 +20,10 @@ import {
   resolveRecordServiceActorFromAuthorizationActor,
   toAuthorizationActorForRecords,
 } from "./records/common.js";
+import {
+  isLowTrustRecordScopeAllowed,
+  shouldRedactQuarantinedRecordForActor,
+} from "./records/trust-policy.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -51,6 +56,17 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     return false;
   }
 
+  // Start record-actor resolution concurrently with wave-1 binding lookups for records assets,
+  // but await it only when a downstream branch actually consumes the record actor so early
+  // denials and unbound board checks do not wait on an unused lookup.
+  const prefetchedRecordActorPromise =
+    ns === "records"
+      ? resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      : null;
+
   const [sourceIssueRows, captures, attachments, recBindings] = await Promise.all([
     needsSourceIssueCheck
       ? db.select({ id: issues.id }).from(issues)
@@ -64,9 +80,11 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     db
       .select({
         database: recordDatabases,
+        recordSourceTrust: records.sourceTrust,
       })
       .from(recordAttachments)
       .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+      .leftJoin(records, eq(records.id, recordAttachments.recordId))
       .where(
         and(
           eq(recordAttachments.assetId, asset.id),
@@ -124,22 +142,26 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   }
 
   if (needsRecordCheck) {
+    const getRecordActor = async () => {
+      if (prefetchedRecordActorPromise) {
+        const settled = await prefetchedRecordActorPromise;
+        if (!settled.ok) {
+          throw settled.error;
+        }
+        return settled.value;
+      }
+      return resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId);
+    };
+
     if (boundDatabases.length === 0) {
       if (actor.type === "agent") {
-        const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
-          db,
-          actor,
-          asset.companyId,
-        );
-        if (
-          !(
-            await access.decide({
-              actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
-              action: "company_scope:read",
-              resource: { type: "company", companyId: asset.companyId },
-            })
-          ).allowed
-        ) {
+        const recordActor = await getRecordActor();
+        const scopeDecision = await access.decide({
+          actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
+          action: "company_scope:read",
+          resource: { type: "company", companyId: asset.companyId },
+        });
+        if (!isLowTrustRecordScopeAllowed(recordActor, scopeDecision)) {
           return false;
         }
       }
@@ -153,7 +175,7 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
 
     const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
     const [recordActor, permRows] = await Promise.all([
-      resolveRecordServiceActorFromAuthorizationActor(db, actor, asset.companyId),
+      getRecordActor(),
       db
         .select()
         .from(recordDatabasePermissions)
@@ -164,17 +186,15 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
           ),
         ),
     ]);
-    if (
-      actor.type === "agent" &&
-      !(
-        await access.decide({
-          actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
-          action: "company_scope:read",
-          resource: { type: "company", companyId: asset.companyId },
-        })
-      ).allowed
-    ) {
-      return false;
+    if (actor.type === "agent") {
+      const scopeDecision = await access.decide({
+        actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
+        action: "company_scope:read",
+        resource: { type: "company", companyId: asset.companyId },
+      });
+      if (!isLowTrustRecordScopeAllowed(recordActor, scopeDecision)) {
+        return false;
+      }
     }
 
     const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
@@ -184,14 +204,19 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       permsByDbId.set(p.databaseId, list);
     }
 
-    const canReadAtLeastOne = boundDatabases.some(
-      (database) =>
-        evaluateEffectivePermissions(
-          recordActor,
-          database,
-          permsByDbId.get(database.id) ?? [],
-        ).read,
-    );
+    const canReadAtLeastOne = recBindings.some((binding) => {
+      if (!binding.database) return false;
+      const canReadDb = evaluateEffectivePermissions(
+        recordActor,
+        binding.database,
+        permsByDbId.get(binding.database.id) ?? [],
+      ).read;
+      if (!canReadDb) return false;
+      if (shouldRedactQuarantinedRecordForActor(binding.recordSourceTrust, recordActor)) {
+        return false;
+      }
+      return true;
+    });
     if (!canReadAtLeastOne) return false;
   }
 

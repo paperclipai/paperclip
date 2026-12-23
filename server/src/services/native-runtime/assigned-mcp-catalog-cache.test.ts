@@ -216,7 +216,7 @@ describe("assigned-MCP digest-indexed catalog cache", () => {
   });
 
   it("aligns digest-index expiry to post-close retention (5m TTL) so long turns and 2m idle gaps still hit on Turn 2, and fences rebindForRun on invalidation", async () => {
-    expect(ASSIGNED_CATALOG_RETAIN_TTL_MS).toBe(300_000);
+    expect(ASSIGNED_CATALOG_RETAIN_TTL_MS).toBe(30 * 60_000);
     vi.useFakeTimers();
     const company = `company-long-turn-${Date.now()}`;
     const issue = "issue-long-turn";

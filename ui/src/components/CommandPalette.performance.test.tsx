@@ -4,8 +4,11 @@ import { act, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Project } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { issueListBroadcastExclusions } from "@/lib/live-invalidation-policy";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { accountSessionQueryOptions } from "@/api/companies-query";
 import { CommandPalette } from "./CommandPalette";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -440,5 +443,51 @@ describe("CommandPalette query bounds and search debouncing", () => {
       commandHarness.onOpenChange?.(false);
     });
     expect(signalsByQuery.get("deadlock")?.aborted).toBe(true);
+  });
+
+  it("reuses warm companyProjectsQuery and accountSessionQueryOptions caches beyond 30s without refetching on Cmd+K", async () => {
+    vi.useFakeTimers();
+    const t0 = new Date("2026-01-10T12:00:00.000Z");
+    vi.setSystemTime(t0);
+
+    // Seed caches 45s in the past: older than PALETTE_QUERY_STALE_TIME_MS (30s),
+    // but well inside the shared 2-minute staleTime for projects and session.
+    const warmedAt = t0.getTime() - 45_000;
+    client.setQueryData(
+      companyProjectsQuery(COMPANY_ID).queryKey,
+      [
+        {
+          id: "proj-1",
+          companyId: COMPANY_ID,
+          urlKey: "warm-cached-project",
+          name: "Warm Cached Project",
+          description: "Loaded by sidebar",
+          archivedAt: null,
+        } as unknown as Project,
+      ],
+      { updatedAt: warmedAt },
+    );
+    client.setQueryData(
+      accountSessionQueryOptions.queryKey,
+      { user: { id: "user-1" }, session: { userId: "user-1" } },
+      { updatedAt: warmedAt },
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(api.listProjects).not.toHaveBeenCalled();
+    expect(api.getSession).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Warm Cached Project");
   });
 });

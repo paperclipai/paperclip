@@ -25,10 +25,15 @@ export async function notifyExecutionRunWork(transaction: object, scope?: Execut
     await notifyRoutineExecutionStatus(transaction, scope.issueId, scope.companyId);
   }
   for (const queue of [DELIVERY_QUEUES.executionStatus, DELIVERY_QUEUES.executionFinalization,
-    DELIVERY_QUEUES.executionReplacement, DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.issueMonitors,
-    DELIVERY_QUEUES.remoteWorkspaceSnapshots]) {
+    DELIVERY_QUEUES.executionReplacement, DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.issueMonitors]) {
     await notifyDeliveryWork(transaction, queue);
   }
+  const snapshotHint = scope?.issueId
+    ? `issue:${scope.companyId}:${scope.issueId}`
+    : scope?.runId
+      ? `run:${scope.companyId}:${scope.runId}`
+      : undefined;
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.remoteWorkspaceSnapshots, snapshotHint);
 }
 
 export function writeExecutionControl<T>(

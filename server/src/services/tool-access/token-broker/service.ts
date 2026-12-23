@@ -11,6 +11,7 @@ import { connectionSourceSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "../../plugin-app-catalog.js";
 import { secretService } from "../../secrets.js";
 import { toolAccessPolicyService } from "../../tool-access-policy.js";
+import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 import type { ToolAccessAudit } from "../audit.js";
 import { createTokenBrokerAdmission, lockAuthorizedBrokerResponsibleMembership } from "./admission.js";
 import { createTokenIssuanceRecorder } from "./issuance.js";
@@ -39,11 +40,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
   async function getConnectionApplication(
     connection: typeof toolConnections.$inferSelect,
   ) {
-    const [application] = await db
-      .select()
-      .from(toolApplications)
-      .where(eq(toolApplications.id, connection.applicationId));
-    return application ?? null;
+    return readCachedToolApplicationById(db, connection.applicationId);
   }
   return {
     loadBrokerRunContext,

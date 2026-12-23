@@ -1,18 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, companies, companySkillRepositorySnapshots, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
+  CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_RENEW_MS, CONTROLLER_LEASE_SELF_FENCE_MS, CONTROLLER_LEASE_TTL_MS,
+  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, effectiveControllerLeaseFenceGraceMs,
+  effectiveControllerLeaseRenewMs, effectiveControllerLeaseSelfFenceMs, effectiveControllerLeaseTtlMs,
+  proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   resetControllerInstanceLeaseForTests, stopControllerInstanceLease, tickControllerInstanceLease,
 } from "../services/controller-instance-lease.js";
 import { currentControllerBootId, currentControllerProcessStamp, currentProcessSpaceHash } from "../services/controller-process-identity.js";
-import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../services/environment-lease-controller.js";
 import { proveOwnerGone, type LocalOwnerStamp } from "../services/owner-proof.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
-import { beginIdleTrackedWork, readTaskDrain } from "../services/task-admission.js";
+import { beginIdleTrackedWork, idleWorkSnapshot, readTaskDrain, subscribeIdleWorkSettled, trackIdleWork } from "../services/task-admission.js";
+import { createMaintenanceIdleWorkCapture } from "./helpers/maintenance/idle-work-capture.js";
 import { currentNativeControllerIdentity, evaluateNativeControllerTakeover } from "../services/native-runtime/native-restart-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -33,13 +37,14 @@ suite("controller instance lease: a replaced container's records are provable", 
   afterEach(async () => {
     vi.unstubAllEnvs();
     resetControllerInstanceLeaseForTests();
+    await db.delete(companySkillRepositorySnapshots);
     await db.delete(environmentLeases);
     await db.delete(controllerInstances);
   });
 
   afterAll(async () => { await temporary?.cleanup(); });
 
-  const coordinator = { register: () => ({ ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} }) } as unknown as
+  const coordinator = { register: () => ({ ready: Promise.resolve(), wake: vi.fn(), reschedule: vi.fn(), stop: async () => {} }) } as unknown as
     ReturnType<typeof createDeliveryWorkCoordinator>;
 
   /** A server boot in another container: its own PID space, no platform deployment identity. */
@@ -361,7 +366,7 @@ suite("controller instance lease: a replaced container's records are provable", 
     vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
     try {
       const wake = vi.fn();
-      const capturing = { register: () => ({ ready: Promise.resolve(), wake, stop: async () => {} }) } as unknown as
+      const capturing = { register: () => ({ ready: Promise.resolve(), wake, reschedule: vi.fn(), stop: async () => {} }) } as unknown as
         ReturnType<typeof createDeliveryWorkCoordinator>;
       registerControllerInstanceDb(db);
       registerControllerInstanceLeaseWork(db, capturing, { renew: async () => "holding" as const });
@@ -378,9 +383,207 @@ suite("controller instance lease: a replaced container's records are provable", 
     } finally { vi.useRealTimers(); }
   });
 
+  it("re-checks immediately instead of waiting 30 s when concurrent tracked work settles within 5 s", async () => {
+    vi.useFakeTimers();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    let finishConcurrent: (() => void) | undefined;
+    try {
+      finishConcurrent = beginIdleTrackedWork();
+      let holding = true;
+      const renew = vi.fn(async (): Promise<"holding" | "idle"> => (holding ? "holding" : "idle"));
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, coordinator, { renew });
+      await vi.advanceTimersByTimeAsync(1);
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(renew).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(200);
+      holding = false;
+      finishConcurrent();
+      finishConcurrent = undefined;
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally {
+      finishConcurrent?.();
+      await coordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("schedules a 5 s settle recheck instead of waiting 30 s when unrelated tracked work settles within 5 s", async () => {
+    vi.useFakeTimers();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    try {
+      let holding = true;
+      const renew = vi.fn(async (): Promise<"holding" | "idle"> => (holding ? "holding" : "idle"));
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, coordinator, { renew });
+      await vi.advanceTimersByTimeAsync(1);
+      const tickAt = Date.now();
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(renew).toHaveBeenCalledTimes(1);
+      expect(coordinator.nextWakeAt()).toBeGreaterThanOrEqual(tickAt + effectiveControllerLeaseRenewMs());
+
+      await vi.advanceTimersByTimeAsync(200);
+      holding = false;
+      beginIdleTrackedWork()();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(renew).toHaveBeenCalledTimes(1);
+      expect(coordinator.nextWakeAt()).not.toBeNull();
+      expect(coordinator.nextWakeAt()!).toBeLessThanOrEqual(tickAt + 5_100);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally {
+      await coordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-checks once when concurrent tracked work settles while renewal is in flight", async () => {
+    vi.useFakeTimers();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    let finishConcurrent: (() => void) | undefined;
+    try {
+      finishConcurrent = beginIdleTrackedWork();
+      let resolveFirstRenew!: (value: "holding" | "idle") => void;
+      let calls = 0;
+      const renew = vi.fn(() => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<"holding" | "idle">(resolve => { resolveFirstRenew = resolve; });
+        }
+        return Promise.resolve("idle" as const);
+      });
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, coordinator, { renew });
+      await vi.advanceTimersByTimeAsync(1);
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(renew).toHaveBeenCalledTimes(1);
+
+      // Concurrent work settles mid-renewal while the coordinator still holds its own token.
+      finishConcurrent();
+      finishConcurrent = undefined;
+      resolveFirstRenew("holding");
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally {
+      finishConcurrent?.();
+      await coordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("clamps to a 5 s recheck when other work finishes between renew resolution and coordinator settle", async () => {
+    vi.useFakeTimers();
+    const realCoordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    let fireBeforeSettle = false;
+    let markerFired = false;
+    const wrappedCoordinator = {
+      ...realCoordinator,
+      register(queue, task) {
+        return realCoordinator.register(queue, {
+          ...task,
+          hasPending: async (allowed) => {
+            if (fireBeforeSettle) {
+              fireBeforeSettle = false;
+              markerFired = true;
+              beginIdleTrackedWork()();
+            }
+            return task.hasPending(allowed);
+          },
+        });
+      },
+    } satisfies ReturnType<typeof createDeliveryWorkCoordinator>;
+    try {
+      let holding = true;
+      const renew = vi.fn(async () => {
+        if (renew.mock.calls.length === 1) fireBeforeSettle = true;
+        return (holding ? "holding" : "idle") as "holding" | "idle";
+      });
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, wrappedCoordinator, { renew });
+      await vi.advanceTimersByTimeAsync(1);
+      const tickAt = Date.now();
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(markerFired).toBe(true);
+      expect(renew).toHaveBeenCalledTimes(1);
+      expect(realCoordinator.nextWakeAt()).not.toBeNull();
+      expect(realCoordinator.nextWakeAt()!).toBeLessThanOrEqual(tickAt + 5_100);
+
+      holding = false;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(realCoordinator.nextWakeAt()).toBeNull();
+    } finally {
+      await realCoordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps retry backoff after a timed-out renewal instead of waking immediately on self-settle", async () => {
+    vi.useFakeTimers();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => { throw err; } });
+    try {
+      let attempt = 0;
+      const renew = vi.fn(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return await new Promise<"holding" | "idle">((_, reject) => {
+            setTimeout(() => reject(new Error("statement timeout")), 8_000);
+          });
+        }
+        return "idle" as const;
+      });
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, coordinator, { renew, onLost: vi.fn() });
+      await vi.advanceTimersByTimeAsync(1);
+      currentControllerProcessStamp();
+      await vi.advanceTimersByTimeAsync(8_050);
+      expect(renew).toHaveBeenCalledTimes(1);
+      const failureAt = Date.now();
+      expect(coordinator.nextWakeAt()).not.toBeNull();
+      expect(coordinator.nextWakeAt()!).toBeGreaterThanOrEqual(failureAt + 4_500);
+
+      // Wait partway through retry backoff: self-settle must not trigger an immediate retry.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(renew).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally {
+      await coordinator.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves settle owner identity through the maintenance idle-work capture wrapper", () => {
+    const capture = createMaintenanceIdleWorkCapture({ beginIdleTrackedWork, trackIdleWork, idleWorkSnapshot });
+    const owners: Array<object | undefined> = [];
+    const unsubscribe = subscribeIdleWorkSettled(owner => { owners.push(owner); });
+    const token = { id: "worker" };
+    try {
+      capture.beginIdleTrackedWork(token)();
+      expect(owners).toEqual([token]);
+    } finally {
+      unsubscribe();
+      capture.dispose();
+    }
+  });
+
   it("never loses a stamp taken while a renewal is in flight", async () => {
     const wake = vi.fn();
-    const capturing = { register: () => ({ ready: Promise.resolve(), wake, stop: async () => {} }) } as unknown as
+    const capturing = { register: () => ({ ready: Promise.resolve(), wake, reschedule: vi.fn(), stop: async () => {} }) } as unknown as
       ReturnType<typeof createDeliveryWorkCoordinator>;
     registerControllerInstanceDb(db);
     registerControllerInstanceLeaseWork(db, capturing, { renew: async () => { currentControllerProcessStamp(); return "idle" as const; } });
@@ -423,6 +626,18 @@ suite("controller instance lease: a replaced container's records are provable", 
       await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
       await tickControllerInstanceLease();
       expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("live");
+      beginIdleTrackedWork()();
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("clears the stamp grace window within TTL as soon as tracked work settles with no held records", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    try {
+      await startHere();
+      vi.setSystemTime(Date.now() + 30_000);
       beginIdleTrackedWork()();
       await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
       await tickControllerInstanceLease();
@@ -604,5 +819,95 @@ suite("controller instance lease: a replaced container's records are provable", 
       processRole: "web",
       cohortId: "cohort-override",
     });
+  });
+
+  it("holds the lease while an unexpired skill package upload claim is owned by this boot and releases once cleared", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    try {
+      await startHere();
+      const token = randomUUID();
+      const [snapshot] = await db.insert(companySkillRepositorySnapshots).values({
+        companyId,
+        contentHash: `hash-${randomUUID()}`,
+        upload: {
+          token,
+          legacy: false,
+          provider: "local_disk",
+          archiveKey: `${companyId}/${token}/files.tar.gz`,
+          manifestKey: `${companyId}/${token}/manifest.json`,
+          expiresAt: new Date("2099-01-01T00:00:00.000Z").toISOString(),
+          claimedAt: new Date().toISOString(),
+          ownerStamp: {
+            bootId: currentControllerBootId(),
+            pid: process.pid,
+            processStartedAt: null,
+            host: null,
+            processSpace: currentProcessSpaceHash(),
+          },
+        },
+      }).returning();
+
+      beginIdleTrackedWork()();
+      vi.setSystemTime(Date.now() + 120_000);
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("live");
+
+      // Once the upload claim is cleared (published), the next tick releases the lease.
+      await db.update(companySkillRepositorySnapshots)
+        .set({ upload: null })
+        .where(eq(companySkillRepositorySnapshots.id, snapshot!.id));
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("scales unobserved stamp cap with PAPERCLIP_CONTROLLER_LEASE_TTL_MS override and quiesces on idle", async () => {
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "1000");
+    let capturedNextRunAt: (() => number | null) | undefined;
+    const capturingCoordinator = {
+      register: (_queue: unknown, task: { nextRunAt?: () => number | null }) => {
+        capturedNextRunAt = task.nextRunAt;
+        return { ready: Promise.resolve(), wake: vi.fn(), reschedule: vi.fn(), stop: async () => {} };
+      },
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date() });
+    try {
+      registerControllerInstanceDb(db);
+      registerControllerInstanceLeaseWork(db, capturingCoordinator, { onLost: vi.fn() });
+      currentControllerProcessStamp();
+      await tickControllerInstanceLease();
+      expect(capturedNextRunAt?.()).not.toBeNull();
+
+      // Advance past 2 * 4000ms without an idle-settled event: the scaled cap expires and lease goes idle.
+      vi.setSystemTime(Date.now() + 9_000);
+      await db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` });
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, currentControllerBootId(), null)).toBe("expired");
+      expect(capturedNextRunAt?.()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("derives and clamps lease timing overrides together so renew and self-fence never outrun TTL", () => {
+    expect(effectiveControllerLeaseTtlMs()).toBe(CONTROLLER_LEASE_TTL_MS);
+    expect(effectiveControllerLeaseRenewMs()).toBe(CONTROLLER_LEASE_RENEW_MS);
+    expect(effectiveControllerLeaseFenceGraceMs()).toBe(CONTROLLER_LEASE_FENCE_GRACE_MS);
+    expect(effectiveControllerLeaseSelfFenceMs()).toBe(CONTROLLER_LEASE_SELF_FENCE_MS);
+
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "60000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", "90000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", "250");
+    expect(effectiveControllerLeaseTtlMs()).toBe(4_000);
+    expect(effectiveControllerLeaseRenewMs()).toBeLessThanOrEqual(2_000);
+    expect(effectiveControllerLeaseFenceGraceMs()).toBe(250);
+    expect(effectiveControllerLeaseRenewMs() + effectiveControllerLeaseSelfFenceMs()).toBeLessThanOrEqual(
+      effectiveControllerLeaseTtlMs(),
+    );
+    expect(effectiveControllerLeaseRenewMs() + effectiveControllerLeaseSelfFenceMs()).toBeLessThan(
+      effectiveControllerLeaseTtlMs() + effectiveControllerLeaseFenceGraceMs(),
+    );
   });
 });

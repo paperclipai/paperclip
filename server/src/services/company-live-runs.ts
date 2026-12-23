@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agents as agentsTable, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -12,7 +12,12 @@ import { runsHiddenFromSupportSession } from "./cloud-support-session.js";
 import { issuePrivacyMode, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { selectDashboardRunIds } from "./dashboard-run-selection.js";
 import type { executionProjectionsForRuns } from "./execution-projection.js";
-import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "./heartbeat-run-privacy.js";
+import {
+  buildHeartbeatRunBoardReadSql,
+  canUseBoardSqlPushdownForActor,
+  getHeartbeatRunReadDecisions,
+  redactHeartbeatRunListRow,
+} from "./heartbeat-run-privacy.js";
 import type { heartbeatService } from "./heartbeat.js";
 import {
   buildPreloadedExecutionProjectionRun,
@@ -141,11 +146,7 @@ async function executeCompanyLiveRuns(
   const now = new Date();
   const canInlineBoardReadDecision = Boolean(
     access.decideReads
-    && actor.type === "board"
-    && actor.source !== "mcp_oauth"
-    && !actor.ignoreInstanceAdmin
-    && !actor.authorizingUserId
-    && issuePrivacyMode() !== "shadow",
+    && canUseBoardSqlPushdownForActor(actor, companyId),
   );
   const boardReadCondition = canInlineBoardReadDecision
     ? await retryIdempotentDatabaseOperation(() => issueReadSqlCondition(db, actor))
@@ -185,19 +186,7 @@ async function executeCompanyLiveRuns(
     _wdSilence: singlePassRunOutputSilenceSql(now).as("_wdSilence"),
     ...(boardReadCondition
       ? {
-          _canRead: sql<boolean>`(
-            ${heartbeatRuns.scopeKind} = 'company'
-            or (
-              ${heartbeatRuns.issueId} is not null
-              and exists (
-                select 1
-                from ${issues}
-                where ${issues.companyId} = ${heartbeatRuns.companyId}
-                  and ${issues.id} = ${heartbeatRuns.issueId}
-                  and ${boardReadCondition}
-              )
-            )
-          )`.as("_canRead"),
+          _canRead: buildHeartbeatRunBoardReadSql(boardReadCondition),
         }
       : {}),
   };

@@ -1,6 +1,7 @@
 import { describeError } from "@/api/errors";
 import { useQuery } from "@tanstack/react-query";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { AiConnectionPoolConnector } from "@/components/ai-connections/AiConnectionPoolConnector";
@@ -9,10 +10,12 @@ import { isPluginAppSlug, isRetiredComposioConnection } from "@paperclipai/share
 import { findComposioCatalogApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolConnectionsQuery } from "@/lib/tools-queries";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
-import { aiProviderSetupPreset, type ToolConnectionCredentialSource } from "@paperclipai/shared";
+import { aiProviderSetupPreset, getConnectableAppDefinition, type ToolConnectionCredentialSource } from "@paperclipai/shared";
+import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { useCompany } from "@/context/CompanyContext";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { consumeSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
@@ -36,9 +39,15 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const loginView = useQueryView(login);
   const routedPreset = aiProviderSetupPreset(source);
   const preset = routedPreset?.provider === "google" ? undefined : routedPreset;
+  const requestedDefinition = getConnectableAppDefinition(source ?? "");
+  const connectorAvailability = useConnectorAvailability();
   const pluginProviderRequested = Boolean(source?.startsWith("ai-provider-"));
   const aiReconnectRequested = Boolean(reconnectId && (preset || pluginProviderRequested || ["openai", "anthropic", "xai", "antigravity"].includes(source ?? "")));
-  const aiAccounts = useQuery({ queryKey: ["ai-connections", selectedCompanyId], queryFn: () => aiConnectionsApi.list(selectedCompanyId!), enabled: Boolean(selectedCompanyId && (aiReconnectRequested || pluginProviderRequested)) });
+  const aiAccounts = useQuery(
+    aiConnectionsQueryOptions(selectedCompanyId, {
+      enabled: aiReconnectRequested || pluginProviderRequested,
+    }),
+  );
   const aiAccountsView = useQueryView(aiAccounts);
   const aiReconnect = aiAccounts.data?.connections.find(c => c.id === reconnectId);
   const pluginProvider = pluginProviderRequested ? aiAccounts.data?.pluginProviders?.find((p) => p.slug === source) : undefined;
@@ -50,8 +59,10 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const reuseComposio = source === "composio" && Boolean(toolkit && findComposioCatalogApp(toolkit))
     && searchParams.get("new") !== "1" && !searchParams.get("resume") && !searchParams.get("reconnect")
     && !byoOnly && credentialSource === "paperclip_vault";
-  const saved = useQuery({ queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!), enabled: reuseComposio && Boolean(selectedCompanyId) });
+  const saved = useQuery({
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
+    enabled: reuseComposio && Boolean(selectedCompanyId),
+  });
   const savedView = useQueryView(saved);
   const hasSavedComposio = reuseComposio && saved.data?.connections.some(connection =>
     connection.config?.sourceTemplateKey === "composio" && connection.transport === "mcp_remote"
@@ -97,6 +108,16 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
       <p role="alert">{pluginProvider?.reason || "This AI provider plugin is currently unavailable."}</p>
       <Button asChild variant="ghost"><Link to="/apps">Back to Connectors</Link></Button>
     </div>;
+  }
+  if (!aiReconnect && requestedDefinition?.experimentalFeatureKey) {
+    if (!connectorAvailability.loaded) return <p role="status" className="p-6 text-sm text-muted-foreground">Loading connection settings…</p>;
+    if (connectorAvailability.failed) return <p role="alert" className="p-6 text-destructive text-sm">Could not load connector availability. Refresh to try again.</p>;
+    if (!connectorAvailability.enabled(requestedDefinition)) {
+      return <div className="space-y-3 p-6">
+        <p role="status" className="text-sm text-muted-foreground">{requestedDefinition.name} is not available on this instance.</p>
+        <Button asChild variant="ghost"><Link to="/apps">Back to Connectors</Link></Button>
+      </div>;
+    }
   }
   if (selectedCompanyId && (preset || pluginProvider || aiReconnect?.routing)) return (
     <AiProviderSetup

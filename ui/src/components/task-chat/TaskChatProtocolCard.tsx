@@ -708,7 +708,7 @@ function RuntimeQuestionReceipt({
         >
           <CircleHelp
             aria-hidden
-            className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+            className="tc-question-icon h-3.5 w-3.5 shrink-0 text-muted-foreground"
             data-testid="task-chat-runtime-request-icon"
           />
         </span>
@@ -981,7 +981,7 @@ function RuntimeRequestCard({
         setExpanded(event.currentTarget.open);
       }} className="group w-full" data-testid="task-chat-pending-runtime-request">
         <summary className="flex cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <CircleHelp aria-hidden className="h-3.5 w-3.5 shrink-0" />
+          <CircleHelp aria-hidden className="tc-question-icon h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1"><span className="block text-xs">{title}</span><span className="block truncate">{item.prompt}</span></span>
           <ChevronRight aria-hidden className="h-3 w-3 shrink-0 group-open:rotate-90" />
         </summary>

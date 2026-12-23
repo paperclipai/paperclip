@@ -165,7 +165,7 @@ describe("heartbeat run state module", () => {
   });
 
   it("loads run read bindings without large fields or an encoding probe", async () => {
-    const binding = { id: "run", companyId: "company", scopeKind: "issue", issueId: "issue" };
+    const binding = { id: "run", companyId: "company", scopeKind: "issue", issueId: "issue", status: "succeeded" };
     const reader = readingDatabase("SQL_ASCII", [binding], []);
     const state = extracted.createHeartbeatRunState(reader.db);
     expect(await state.getRunReadAccess("run")).toEqual(binding);
@@ -176,8 +176,60 @@ describe("heartbeat run state module", () => {
       companyId: heartbeatRuns.companyId,
       scopeKind: heartbeatRuns.scopeKind,
       issueId: heartbeatRuns.issueId,
+      status: heartbeatRuns.status,
     }));
     expect(reader.scopes).toEqual([["run"], ["missing"]]);
+  });
+
+  it("runs runtime-state, latest task session, and accounting totals in a single concurrent wave when agent is preloaded", async () => {
+    const deferreds: Array<{ resolve: (rows: unknown[]) => void }> = [];
+    const makeDeferred = () => {
+      let resolve!: (rows: unknown[]) => void;
+      const promise = new Promise<unknown[]>((r) => { resolve = r; });
+      deferreds.push({ resolve });
+      return promise;
+    };
+    const select = vi.fn(() => {
+      const p = makeDeferred();
+      const query = {
+        from: () => query,
+        where: () => query,
+        orderBy: () => query,
+        limit: () => query,
+        then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (err: unknown) => unknown) =>
+          p.then(onFulfilled, onRejected),
+      };
+      return query;
+    });
+    const execute = vi.fn(() => makeDeferred());
+    const state = extracted.createHeartbeatRunState({ select, execute } as unknown as Db);
+    const agent = { id: "agent-1", companyId: "company-1", adapterType: "codex_local" };
+
+    const pending = (
+      state.getRuntimeStateWithSessions as (
+        agentId: string,
+        opts?: { preloadedAgent?: typeof agent | null },
+      ) => Promise<Record<string, unknown> | null>
+    )(agent.id, { preloadedAgent: agent });
+
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(deferreds).toHaveLength(3);
+
+    deferreds[0].resolve([{ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, sessionId: "fallback-sess", stateJson: {} }]);
+    deferreds[1].resolve([{ sessionDisplayId: "live-sess", sessionParamsJson: { cwd: "/repo" } }]);
+    deferreds[2].resolve([{ totalCostCents: "42", totalInputTokens: "100", totalCachedInputTokens: "10", totalOutputTokens: "50" }]);
+
+    expect(await pending).toMatchObject({
+      agentId: agent.id,
+      companyId: agent.companyId,
+      sessionDisplayId: "live-sess",
+      sessionParamsJson: { cwd: "/repo" },
+      totalCostCents: 42,
+      totalInputTokens: 100,
+      totalCachedInputTokens: 10,
+      totalOutputTokens: 50,
+    });
   });
 });
 
@@ -273,7 +325,7 @@ describePostgres("heartbeat run state database wiring", () => {
     try {
       const state = extracted.createHeartbeatRunState(observed);
       expect(await state.getRunWorkspaceAccess(run.id)).toEqual({
-        id: run.id, companyId, scopeKind: "issue", issueId: issue.id, executionWorkspaceId: workspaceId,
+        id: run.id, companyId, scopeKind: "issue", issueId: issue.id, status: run.status, executionWorkspaceId: workspaceId,
       });
       capture.flush();
       const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;
@@ -528,9 +580,16 @@ describePostgres("heartbeat run state database wiring", () => {
       sessionDisplayId: "our-session", sessionParams: { sessionId: "our-session", cwd: "/saved-workspace" },
     });
     expect(await state.resolveSessionBeforeForWakeup(agent, issue.id)).toBe("our-session");
-    expect(await state.getRuntimeStateWithSessions(agent.id)).toMatchObject({
+    const preloadedFresh = await captureClientQueries(db, () =>
+      state.getRuntimeStateWithSessions(agent.id, { preloadedAgent: agent }),
+    );
+    expect(preloadedFresh.result).toMatchObject({
       companyId, sessionDisplayId: "our-session", sessionParamsJson: { sessionId: "our-session" },
     });
+    expect(preloadedFresh.queries.some((q) => q.query.toLowerCase().includes('from "agents"'))).toBe(false);
+    const withoutPreload = await state.getRuntimeStateWithSessions(agent.id);
+    expect(withoutPreload).toEqual(preloadedFresh.result);
+    expect(await state.getRuntimeStateWithSessions(randomUUID(), { preloadedAgent: agent })).toBeNull();
     expect((await state.listRuns(companyId)).map((row) => row.id)).toEqual([run.id]);
   });
 

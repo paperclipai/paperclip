@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "hubspot",
   "name": "HubSpot",
-  "description": "Search and manage HubSpot CRM contacts, companies, deals, and notes from your Paperclip agents.",
+  "description": "Search and manage HubSpot CRM contacts, companies, deals, notes, target account lists, outbound email engagements, and email click/behavioral event tracking from your Paperclip agents.",
   "categories": [
     "data",
     "communication"
@@ -32,7 +32,7 @@
       "defaults": {
         "serverUrl": "https://api.hubapi.com"
       },
-      "guidanceMd": "In HubSpot Settings → Integrations → Keys (Service Keys) or Private Apps, create a key with CRM scopes (`crm.objects.contacts.read/write`, `crm.objects.companies.read/write`, `crm.objects.deals.read/write`), then paste its access token (`pat-...`). Paperclip stores the token in its encrypted vault.",
+      "guidanceMd": "In HubSpot Settings → Integrations → Keys (Service Keys) or Private Apps, create a key with CRM scopes (`crm.objects.contacts.read/write`, `crm.objects.companies.read/write`, `crm.objects.deals.read/write`, `crm.objects.emails.read/write`, `crm.lists.read/write`) and optional Marketing/Events scopes (`marketing-email`, `content`, `business-intelligence` for Marketing Hub Enterprise), then paste its access token (`pat-...`). Paperclip stores the token in its encrypted vault.",
       "riskTier": "S3",
       "credentialFields": [
         {
@@ -42,7 +42,7 @@
           "required": true,
           "placeholder": "pat-na1-...",
           "secret": true,
-          "helperMd": "Copy the access token (`pat-...`) from HubSpot Settings → Integrations → Keys (Service Keys) or Private Apps. The token stays in the Paperclip vault."
+          "helperMd": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with CRM contacts, companies, deals, emails, and lists scopes (plus optional marketing-email, content, and business-intelligence scopes)."
         }
       ],
       "keyPlacement": {

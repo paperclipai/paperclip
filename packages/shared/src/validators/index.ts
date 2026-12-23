@@ -70,19 +70,6 @@ export {
 } from "./budget.js";
 
 export {
-  createSmokeRunSchema,
-  updateSmokeRunSchema,
-  recordSmokeRunStepSchema,
-  smokeRunStatusSchema,
-  smokeRunStepPathSchema,
-  smokeRunStepStatusSchema,
-  smokeRunTriggerSchema,
-  type CreateSmokeRun,
-  type UpdateSmokeRun,
-  type RecordSmokeRunStep,
-} from "./smoke-lab.js";
-
-export {
   createCompanySchema,
   interactionResolverGovernanceSchema,
   updateCompanySchema,
@@ -445,6 +432,7 @@ export {
 
 export {
   MAX_ISSUE_KV_LABELS,
+  MAX_ISSUE_SCHEMA_BLOCKS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -530,6 +518,8 @@ export {
   requestItemVerdictsPayloadSchema,
   requestItemVerdictsResultItemSchema,
   requestItemVerdictsResultSchema,
+  requestDecisionViewPayloadSchema,
+  requestDecisionViewResultSchema,
   createIssueThreadInteractionSchema,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
@@ -540,6 +530,7 @@ export {
   withdrawIssueThreadInteractionSchema,
   respondIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   linkIssueApprovalSchema,
   createIssueAttachmentMetadataSchema,
   issueDocumentFormatSchema,
@@ -568,6 +559,7 @@ export {
   type WithdrawIssueThreadInteraction,
   type RespondIssueThreadInteraction,
   type SubmitIssueThreadInteractionVerdicts,
+  type SubmitIssueThreadInteractionDecision,
   type LinkIssueApproval,
   type CreateIssueAttachmentMetadata,
   type IssueDocumentFormat,

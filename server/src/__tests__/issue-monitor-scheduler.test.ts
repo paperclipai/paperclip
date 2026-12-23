@@ -10,6 +10,7 @@ import {
   agents,
   companies,
   companySkills,
+  completionContracts,
   createDb,
   documentRevisions,
   documents,
@@ -21,6 +22,8 @@ import {
   issueRecoveryActions,
   issueDocuments,
   issues,
+  nativeRunFinalizations,
+  nativeRunResults,
   workspaceRuntimeServices,
 } from "@paperclipai/db";
 import {
@@ -132,6 +135,9 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(workspaceRuntimeServices);
+    await db.delete(nativeRunFinalizations);
+    await db.delete(nativeRunResults);
+    await db.delete(completionContracts);
     await db.delete(issues);
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
@@ -930,5 +936,127 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRunId));
     expect(run?.status).toBe("cancelled");
     expect(run?.startedAt).toBeNull();
+  });
+
+  it.each(["fresh_continuation", "explicit_user_continuation"] as const)(
+    "dispatches a due monitor when an older stopped native run has a leftover %s-superseded finalization",
+    async (replacementDenied) => {
+      const { companyId, issueId, agentId, nextCheckAt } = await seedFixture();
+      const supersededRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: supersededRunId,
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        runtimeMode: "native",
+        status: "failed",
+        nativePhase: "observed",
+        errorCode: "adapter_failed",
+        finishedAt: new Date("2026-04-11T11:00:00.000Z"),
+        contextSnapshot: { issueId },
+      });
+      await db.insert(nativeRunFinalizations).values({
+        runId: supersededRunId,
+        companyId,
+        issueId,
+        phase: "observed",
+        attempt: 1,
+        recoveryState: "resuming_session",
+        leaseOwner: "default:resume:stale",
+        leaseExpiresAt: new Date("2026-04-11T11:15:00.000Z"),
+        failureDetail: { replacementDenied },
+      });
+
+      const heartbeat = heartbeatService(db);
+      expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
+
+      const tickAt = new Date("2026-04-11T12:31:00.000Z");
+      const result = await heartbeat.tickIssueMonitors(tickAt);
+      expect(result.triggered).toBe(1);
+
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      expect(wakes.filter((wake) => wake.reason === "issue_monitor_due")).toHaveLength(1);
+    },
+  );
+
+  it("still holds a due monitor when an unsuperseded or accepted-result native finalization is pending", async () => {
+    const unsuperseded = await seedFixture();
+    const unsupersededRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: unsupersededRunId,
+      companyId: unsuperseded.companyId,
+      agentId: unsuperseded.agentId,
+      nativeIssueId: unsuperseded.issueId,
+      runtimeMode: "native",
+      status: "failed",
+      nativePhase: "observed",
+      finishedAt: new Date("2026-04-11T11:00:00.000Z"),
+      contextSnapshot: { issueId: unsuperseded.issueId },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: unsupersededRunId,
+      companyId: unsuperseded.companyId,
+      issueId: unsuperseded.issueId,
+      phase: "observed",
+      attempt: 1,
+      recoveryState: "resuming_session",
+      failureDetail: null,
+    });
+
+    const acceptedResult = await seedFixture();
+    const acceptedRunId = randomUUID();
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId: acceptedResult.companyId,
+      issueId: acceptedResult.issueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {},
+      canonicalSha256: contractId,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: acceptedRunId,
+      companyId: acceptedResult.companyId,
+      agentId: acceptedResult.agentId,
+      nativeIssueId: acceptedResult.issueId,
+      completionContractId: contractId,
+      runtimeMode: "native",
+      status: "succeeded",
+      nativePhase: "workspace_finalizing",
+      finishedAt: new Date("2026-04-11T11:00:00.000Z"),
+      contextSnapshot: { issueId: acceptedResult.issueId },
+    });
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId: acceptedResult.companyId,
+      issueId: acceptedResult.issueId,
+      runId: acceptedRunId,
+      completionContractId: contractId,
+      serverFingerprint: resultId,
+      canonicalSha256: resultId,
+      schemaStatus: "accepted",
+      resultJson: { terminal: { runTerminalState: "succeeded" } },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: acceptedRunId,
+      companyId: acceptedResult.companyId,
+      issueId: acceptedResult.issueId,
+      phase: "workspace_finalizing",
+      attempt: 1,
+      resultId,
+      failureDetail: { replacementDenied: "fresh_continuation" },
+    });
+
+    const heartbeat = heartbeatService(db);
+    expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
+    expect((await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"))).triggered).toBe(0);
   });
 });

@@ -105,6 +105,7 @@ const CHAT_ISSUE: Issue = {
 
 const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
+  agent: null as Agent | null,
   coordinator: false,
   liveRuns: [] as Array<Record<string, unknown>>,
   cancelledRunIds: [] as string[],
@@ -282,7 +283,7 @@ function installMockFetch() {
       return json({ source: "local_implicit", isInstanceAdmin: true, companyIds: [COMPANY_ID], memberships: [] });
     }
     if (pathname === `/api/companies/${COMPANY_ID}/agents`) {
-      return json([AGENT]);
+      return json([testState.agent ?? AGENT]);
     }
     if (pathname === `/api/companies/${COMPANY_ID}/access/user-directory`) {
       return json({ users: [{ principalId: "user-1", status: "active", user: { name: "Riley Board" } }] });
@@ -333,6 +334,7 @@ describe("AgentChat desktop side panel toggle", () => {
 
   beforeEach(() => {
     testState.issue = BASE_ISSUE;
+    testState.agent = null;
     testState.coordinator = false;
     testState.liveRuns = [];
     testState.cancelledRunIds = [];
@@ -427,6 +429,35 @@ describe("AgentChat desktop side panel toggle", () => {
     await flush();
   }
 
+  it.each(["grok_bot", "codex"] as const)("shows desktop approval guidance in the active task footer for %s only", async (provider) => {
+    const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider } };
+    testState.agent = agent;
+    testState.liveRuns = [{
+      id: "run-upload", status: "running", runtimeMode: "native", invocationSource: "assignment", triggerDetail: null,
+      startedAt: "2026-12-04T15:00:00Z", finishedAt: null, createdAt: "2026-12-04T15:00:00Z",
+      agentId: agent.id, agentName: agent.name, adapterType: agent.adapterType,
+    }];
+    await act(async () => {
+      root.render(
+        <Harness initialEntry={`/PAP/issues/${BASE_ISSUE.identifier}`}>
+          <Routes><Route path="/:companyPrefix/issues/:issueId" element={<TaskDetailSurface />} /></Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).not.toBeNull();
+    });
+    const guidance = "If work stalls, check the Grok Bot desktop app for pending approvals, especially during file uploads.";
+    if (provider === "grok_bot") {
+      expect(container.textContent).toContain(guidance);
+      expect(container.textContent).toContain("Usage not reported");
+      expect(container.textContent).toContain("remote execution may continue");
+    } else {
+      expect(container.textContent).not.toContain(guidance);
+    }
+  });
+
   it("opens the drawer for a saved chat and closes it again", async () => {
     localStorage.setItem("paperclip:panel-visible", "false");
     testState.issue = CHAT_ISSUE;
@@ -434,7 +465,9 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
-    expect(panelText()).toContain("Side panel for PAP-9001");
+    await vi.waitFor(() => {
+      expect(panelText()).toContain("Side panel for PAP-9001");
+    });
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
   });
@@ -459,8 +492,10 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
-    expect(container.querySelector('section[aria-label="Tasks from this conversation"]')).not.toBeNull();
-    expect(panelText()).toContain("Tasks created from this conversation will appear here.");
+    await vi.waitFor(() => {
+      expect(container.querySelector('section[aria-label="Tasks from this conversation"]')).not.toBeNull();
+      expect(panelText()).toContain("Tasks created from this conversation will appear here.");
+    });
   });
 
   it("opens an unsaved coordinator chat's drawer on its empty task list", async () => {

@@ -261,17 +261,21 @@ describe("AgentRosterFilters", () => {
           ],
         });
         await directoryPromise;
-        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const formerCheckbox = await vi.waitFor(async () => {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        const checkbox = dialog.querySelector<HTMLButtonElement>(
+          'button[role="checkbox"][aria-label="Former member"]',
+        );
+        expect(checkbox).not.toBeNull();
+        return checkbox!;
       });
 
       // Selection and matching row remain preserved; Former member is checked without a fallback phantom option
       expect(list.textContent).toContain("Former Agent");
       expect(list.textContent).not.toContain("Active Agent");
       expect(dialog.textContent).not.toContain("Previously selected created by");
-      const formerCheckbox = dialog.querySelector(
-        'button[role="checkbox"][aria-label="Former member"]',
-      ) as HTMLButtonElement;
-      expect(formerCheckbox).not.toBeNull();
       expect(formerCheckbox.getAttribute("aria-checked")).toBe("true");
 
       // Unchecking Former member cleanly clears the selection

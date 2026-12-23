@@ -1958,6 +1958,21 @@ describe("effective run execution workspace config freshness", () => {
       realizeWorkspace,
     })).rejects.toThrow(/restore command failed/);
     expect(realizeWorkspace).not.toHaveBeenCalled();
+
+    const originalError = Object.assign(new Error("Repository visibility is unavailable"), { status: 422, details: { code: "github_auth_required" } });
+    const caught = await provisionExecutionWorkspaceForFreshnessDecision({
+      requestedShouldReuseExisting: true,
+      existingExecutionWorkspaceId: "workspace-old",
+      issueRef: { id: "issue-1", identifier: "TEST-42" },
+      runId: "run-1",
+      workspaceConfigFreshness: decision,
+      restoreExistingWorkspace: async () => {
+        throw originalError;
+      },
+      realizeWorkspace,
+    }).catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).cause).toBe(originalError);
   });
 
   it.each([

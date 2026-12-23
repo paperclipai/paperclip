@@ -12,27 +12,83 @@ export type GenericPlanNode = {
   removed: number;
 };
 
+export type ExplainGenericPlanOptions = {
+  disableSeqScan?: boolean;
+};
+
+export function isPlanInspectionUtilityQuery(query: string): boolean {
+  return /^\s*(?:prepare\s+plan_[0-9a-f]+\s+as\b|execute\s+plan_[0-9a-f]+\b|deallocate\s+plan_[0-9a-f]+\b|explain\s*\(|set\s+(?:local\s+)?(?:plan_cache_mode|enable_seqscan)\b|reset\s+(?:plan_cache_mode|enable_seqscan)\b)/i.test(query);
+}
+
+function captureUnsafeQueries(
+  client: { unsafe: (...args: unknown[]) => unknown } | undefined,
+  queries: CapturedQuery[],
+): () => void {
+  if (!client || typeof client.unsafe !== "function") return () => {};
+  const rawUnsafe = client.unsafe;
+  const origUnsafe = rawUnsafe.bind(client);
+  client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
+    if (typeof query === "string" && !isPlanInspectionUtilityQuery(query)) {
+      queries.push({ query, params: Array.isArray(params) ? params : [] });
+    }
+    return origUnsafe(query, params, opts);
+  };
+  return () => {
+    client.unsafe = rawUnsafe;
+  };
+}
+
 export async function captureClientQueries<T>(
   planDb: ReturnType<typeof createDb>,
   fn: () => Promise<T>,
 ): Promise<{ result: T; queries: CapturedQuery[] }> {
   const queries: CapturedQuery[] = [];
   const client = planDb.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
-  const origUnsafe = client.unsafe.bind(client);
-  client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
-    if (typeof query === "string") {
-      queries.push({ query, params: Array.isArray(params) ? params : [] });
-    }
-    return origUnsafe(query, params, opts);
-  };
+  const restore = captureUnsafeQueries(client, queries);
   try {
     return { result: await fn(), queries };
   } finally {
-    client.unsafe = origUnsafe;
+    restore();
   }
 }
 
-function flattenPlan(node: Record<string, unknown>, out: GenericPlanNode[] = []): GenericPlanNode[] {
+export async function captureTransactionQueries<T>(
+  baseDb: ReturnType<typeof createDb>,
+  fn: (wrappedDb: ReturnType<typeof createDb>) => Promise<T>,
+): Promise<{ result: T; queries: CapturedQuery[] }> {
+  const queries: CapturedQuery[] = [];
+  const wrappedDb = new Proxy(baseDb, {
+    get(target, prop, receiver) {
+      if (prop === "transaction") {
+        return (cb: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+          target.transaction(async (rawTx) => {
+            const txClient = (rawTx as unknown as { session?: { client?: { unsafe: (...args: unknown[]) => unknown } } }).session?.client;
+            const restore = captureUnsafeQueries(txClient, queries);
+            try {
+              return await cb(rawTx);
+            } finally {
+              restore();
+            }
+          }, config as never);
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  return { result: await fn(wrappedDb), queries };
+}
+
+export function flattenRawPlan(
+  node: Record<string, unknown>,
+  out: Record<string, unknown>[] = [],
+): Record<string, unknown>[] {
+  out.push(node);
+  if (Array.isArray(node.Plans)) {
+    for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+  }
+  return out;
+}
+
+export function flattenPlan(node: Record<string, unknown>, out: GenericPlanNode[] = []): GenericPlanNode[] {
   out.push({
     type: String(node["Node Type"] ?? ""),
     index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
@@ -50,8 +106,15 @@ function flattenPlan(node: Record<string, unknown>, out: GenericPlanNode[] = [])
 export async function explainGenericPlanTree(
   planDb: ReturnType<typeof createDb>,
   captured: CapturedQuery,
+  options?: ExplainGenericPlanOptions,
 ): Promise<Record<string, unknown>> {
+  if (isPlanInspectionUtilityQuery(captured.query)) {
+    throw new Error(`Refusing to prepare plan-inspection utility statement: ${captured.query.slice(0, 80)}`);
+  }
   const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  if (options?.disableSeqScan) {
+    await planDb.$client.unsafe("SET enable_seqscan = off");
+  }
   await planDb.$client.unsafe("SET plan_cache_mode = force_generic_plan");
   try {
     await planDb.$client.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
@@ -78,12 +141,16 @@ export async function explainGenericPlanTree(
   } finally {
     await planDb.$client.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
     await planDb.$client.unsafe("RESET plan_cache_mode").catch(() => {});
+    if (options?.disableSeqScan) {
+      await planDb.$client.unsafe("RESET enable_seqscan").catch(() => {});
+    }
   }
 }
 
 export async function explainGenericPlan(
   planDb: ReturnType<typeof createDb>,
   captured: CapturedQuery,
+  options?: ExplainGenericPlanOptions,
 ): Promise<GenericPlanNode[]> {
-  return flattenPlan(await explainGenericPlanTree(planDb, captured));
+  return flattenPlan(await explainGenericPlanTree(planDb, captured, options));
 }

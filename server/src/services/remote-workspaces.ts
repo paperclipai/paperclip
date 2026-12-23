@@ -175,26 +175,57 @@ async function currentWorkspace(tx: Transaction, companyId: string, workspaceId:
   return workspace;
 }
 
-async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId: string, expectedIssueId?: string | null) {
+async function lockWorkspaceRunParentsWithProfile(
+  tx: Transaction,
+  companyId: string,
+  runId: string,
+  expectedIssueId?: string | null,
+): Promise<{ issueId: string | null; profile: Record<string, unknown> | null }> {
   const fields = { nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
-    contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'` };
-  const [selected] = await tx.select(fields).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  if (!selected) throw new Error("remote_workspace_run_missing");
-  const issueId = selected.nativeIssueId ?? selected.issueId ?? (typeof selected.contextIssueId === "string" ? selected.contextIssueId : null);
-  if (expectedIssueId !== undefined && issueId !== expectedIssueId) throw new Error("remote_workspace_run_binding_changed");
-  const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("key share");
-  if (!company) throw new Error("remote_workspace_run_missing");
+    contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
+    profile: heartbeatRuns.runnerProfileJson };
+  let issueId: string | null;
+  if (expectedIssueId !== undefined) {
+    issueId = expectedIssueId;
+  } else {
+    const [selected] = await tx.select({
+      nativeIssueId: fields.nativeIssueId,
+      issueId: fields.issueId,
+      contextIssueId: fields.contextIssueId,
+    }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    if (!selected) throw new Error("remote_workspace_run_missing");
+    issueId = selected.nativeIssueId ?? selected.issueId ?? (typeof selected.contextIssueId === "string" ? selected.contextIssueId : null);
+  }
   if (issueId) {
-    const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
-      eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-    if (!issue) throw new Error("remote_workspace_run_binding_changed");
+    const lockedParents = await tx.execute(sql`
+      select c.id
+      from companies c
+      inner join issues i on i.company_id = c.id and i.id = ${issueId}::uuid
+      where c.id = ${companyId}::uuid
+      for key share of c
+      for update of i
+    `);
+    if (lockedParents.length === 0) {
+      const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("key share");
+      if (!company) throw new Error("remote_workspace_run_missing");
+      throw new Error("remote_workspace_run_binding_changed");
+    }
+  } else {
+    const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("key share");
+    if (!company) throw new Error("remote_workspace_run_missing");
   }
   const [current] = await tx.select(fields).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
-  const currentIssueId = current?.nativeIssueId ?? current?.issueId ?? (typeof current?.contextIssueId === "string" ? current.contextIssueId : null);
-  if (!current || currentIssueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
-  return issueId;
+  if (!current) throw new Error(expectedIssueId !== undefined ? "remote_workspace_run_missing" : "remote_workspace_run_binding_changed");
+  const currentIssueId = current.nativeIssueId ?? current.issueId ?? (typeof current.contextIssueId === "string" ? current.contextIssueId : null);
+  if (currentIssueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
+  return { issueId, profile: current.profile ?? null };
+}
+
+async function lockWorkspaceRunParents(tx: Transaction, companyId: string, runId: string, expectedIssueId?: string | null) {
+  const locked = await lockWorkspaceRunParentsWithProfile(tx, companyId, runId, expectedIssueId);
+  return locked.issueId;
 }
 
 // An archived workspace, or one whose cleanup failed, is retired. A run never
@@ -430,11 +461,21 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
   return Boolean(snapshot && !["pending", "uploaded"].includes(snapshot.status));
 }
 
+function isLocalDiskFullError(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
+    const code = (cause as { code?: unknown }).code;
+    if (code === "ENOSPC") return true;
+    if (cause instanceof Error && /\bENOSPC\b/.test(cause.message)) return true;
+  }
+  return false;
+}
+
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
-  runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
+  runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   source?: RemoteWorkspaceSource; assertOwned?: () => Promise<void>;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
+  buildLeaseMetadata?: (ctx: { lease: EnvironmentLease; remoteRoot: string }) => Record<string, unknown>;
 }) {
   const target = requireRemoteWorkspaceTarget(input.target);
   const initial = readRemoteWorkspaceAuthority(input.workspace.metadata);
@@ -488,12 +529,12 @@ export async function prepareRemoteWorkspace(input: {
         retiredCheckPromise.catch(() => undefined);
         const snapshot = await measureRunPhase("workspace.remote.snapshot_lookup", () => getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: initial.snapshotId! }));
         if (!snapshot) throw new Error("remote_workspace_snapshot_missing");
+        step = "snapshot_download";
         const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-"));
         try {
           const archivePath = path.join(scratch, "workspace.pcws");
-          step = "snapshot_download";
           const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
-            timing: restoreTiming }));
+            temporaryParent: scratch, timing: restoreTiming }));
           const [retiredResult, downloadResult] = await Promise.allSettled([retiredCheckPromise, downloadPromise]);
           if (retiredResult.status === "rejected") {
             step = "snapshot_lookup";
@@ -509,13 +550,22 @@ export async function prepareRemoteWorkspace(input: {
             restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
             allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
             replaceRetiredRoot }));
-        } finally { await rm(scratch, { recursive: true, force: true }); }
+        } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
       } catch (error) {
         // Cancellation keeps its own handling, as do lookup refusals.
         if ((error instanceof Error && error.name === "AbortError") || (error instanceof HttpError && step === "snapshot_lookup")) throw error;
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
         if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"));
+        // Server /tmp exhaustion during snapshot download is not a storage provider outage
+        // and retrying into the same full /tmp will fail again.
+        if (step === "snapshot_download" && isLocalDiskFullError(error)) {
+          throw new RemoteWorkspaceRestoreError(
+            step,
+            false,
+            Object.assign(new Error("remote_workspace_host_disk_full"), { cause: error, code: "ENOSPC" }),
+          );
+        }
         // A missing saved version cannot be fixed by retrying. Otherwise a retry
         // is offered only while this run still owns the same unchanged, clean
         // saved version; a failed restore never publishes over existing files.
@@ -622,7 +672,12 @@ export async function prepareRemoteWorkspace(input: {
   }
   await input.assertOwned?.();
   const prepared = await measureRunPhase("workspace.remote.commit", () => input.db.transaction(async tx => {
-    await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
+    const lockedRun = await lockWorkspaceRunParentsWithProfile(
+      tx,
+      input.workspace.companyId,
+      input.runId,
+      input.issueId,
+    );
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== initial.epoch || current.writerRunId !== input.runId) throw new Error("remote_workspace_authority_changed");
@@ -645,8 +700,11 @@ export async function prepareRemoteWorkspace(input: {
     if (!lease || lease.status !== "active" || lease.environmentId !== input.lease.environmentId
       || lease.providerLeaseId !== authority.location!.providerLeaseId || lease.heartbeatRunId !== input.runId
       || (lease.executionWorkspaceId && lease.executionWorkspaceId !== workspace.id)) throw new Error("remote_workspace_lease_changed");
-    const [savedLease] = await tx.update(environmentLeases).set({ metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id }, updatedAt: new Date() })
-      .where(eq(environmentLeases.id, lease.id)).returning();
+    const extraLeaseMetadata = input.buildLeaseMetadata?.({ lease: lease as EnvironmentLease, remoteRoot }) ?? {};
+    const [savedLease] = await tx.update(environmentLeases).set({
+      metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata },
+      updatedAt: new Date(),
+    }).where(eq(environmentLeases.id, lease.id)).returning();
     const [savedWorkspace] = await tx.update(executionWorkspaces).set({ cwd: remoteRoot, providerRef: remoteRoot,
       metadata: { ...workspace.metadata, remoteWorkspace: authority, [UNCHANGED_BASELINE_KEY]: unchangedBaseline,
         // A live copy names the run it is shown to; the next preparation retires
@@ -656,7 +714,7 @@ export async function prepareRemoteWorkspace(input: {
           ? { remoteWorkspaceRecoveredFiles: recoveredFiles.map(item => item.retired ? item : { ...item, presentedToRunId: input.runId }) } : {}) },
       updatedAt: new Date() }).where(eq(executionWorkspaces.id, workspace.id)).returning();
     const runReference = reference(workspace.id, authority, "prepared");
-    const issueId = await persistRunReference(tx, workspace.companyId, input.runId, runReference);
+    const issueId = await persistRunReference(tx, workspace.companyId, input.runId, runReference, lockedRun);
     if (restoredExport) {
       const [existing] = await tx.select().from(workspaceOperations).where(eq(workspaceOperations.id, restoredExport.operationId)).for("update");
       if (existing && (existing.companyId !== workspace.companyId || existing.executionWorkspaceId !== workspace.id

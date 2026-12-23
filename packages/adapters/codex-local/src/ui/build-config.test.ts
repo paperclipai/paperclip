@@ -407,7 +407,7 @@ describe("buildPaperclipRunnerConfig", () => {
       paperclipRunnerIdleTimeoutMs: 86_400_001,
     }))).toMatchObject({
       lifecycleMode: "warm",
-      idleTimeoutMs: 300_000,
+      idleTimeoutMs: 1_800_000,
     });
   });
 

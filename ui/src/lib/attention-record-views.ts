@@ -63,11 +63,14 @@ export function invalidateInteractionRecordViews(
   queryClient: QueryClient,
   companyId: string,
   interaction?: IssueThreadInteraction,
-  options?: { cancelAttention?: boolean },
+  options?: { cancelAttention?: boolean; includeChatDecisionPanels?: boolean },
 ) {
   const attentionKey = queryKeys.attention(companyId);
   const cancelAttention = options?.cancelAttention ?? true;
-  const keys = [["issues", "interactions"], attentionKey, ["issues", "pending-questions"], ["issues", "decision-receipts"]];
+  const includeChatDecisionPanels = options?.includeChatDecisionPanels ?? true;
+  const keys = includeChatDecisionPanels
+    ? [["issues", "interactions"], attentionKey, ["issues", "pending-questions"], ["issues", "decision-receipts"]]
+    : [["issues", "interactions"], attentionKey];
   // Initial reads can also predate this write. Cancel before invalidation so
   // they cannot restore a question that has already been answered. Off-surface
   // background socket events opt out of cancelling `attention` so they never

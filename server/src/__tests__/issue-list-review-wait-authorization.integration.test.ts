@@ -376,6 +376,7 @@ describePostgres("issue list review-wait authorization", () => {
         (q) => q.query.includes('"status_decisions"') && q.query.includes('"chat_conversations"'),
       );
       expect(candidatesQ).toBeDefined();
+      expect(candidatesQ!.query).not.toContain('"chat_endpoints"');
       const candidatesNodes = await explainGenericPlan(planDb, candidatesQ!);
 
       const sdNode = candidatesNodes.find((n) => n.index === "status_decisions_company_external_wait_idx");
@@ -386,6 +387,15 @@ describePostgres("issue list review-wait authorization", () => {
       expect(convNode!.type).toBe("Index Only Scan");
       expect(candidatesNodes.some((n) => n.type === "Seq Scan" && n.relation === "status_decisions")).toBe(false);
       expect(candidatesNodes.some((n) => n.type === "Seq Scan" && n.relation === "chat_conversations")).toBe(false);
+
+      const preloadedCaptured = await captureClientQueries(planDb, () =>
+        listExternalReviewWaits(planDb, pf.companyId, targetIssueIds, {
+          activeEndpoints: [{ id: pf.endpointId, assignedAgentId: pf.agentId }],
+        }),
+      );
+      expect(preloadedCaptured.result.map((wait) => wait.issueId).sort()).toEqual([...targetIssueIds].sort());
+      expect(preloadedCaptured.queries).toHaveLength(captured.queries.length - 1);
+      expect(preloadedCaptured.queries.some((q) => q.query.includes('from "chat_endpoints"'))).toBe(false);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

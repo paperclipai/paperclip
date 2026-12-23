@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useMemo, useState } from "react";
 import { Filter, Search, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -148,7 +149,7 @@ export function CoordinatorNeedsYouFiltersPopover({
             <span
               aria-hidden="true"
               data-decisions-filter-count={activeFilterCount}
-              className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground"
+              className={`absolute -right-1 -top-1 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground", "count-badge count-compact count-filter")}`}
             >
               {activeFilterCount}
             </span>

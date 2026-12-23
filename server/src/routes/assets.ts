@@ -12,6 +12,7 @@ import {
   readBoundedStreamBuffer,
   tryResizeRasterAssetImage,
 } from "../services/asset-content-cache.js";
+import { resolveThumbnailNegotiation } from "../services/asset-thumbnail-negotiation.js";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import createDOMPurify from "dompurify";
@@ -450,10 +451,18 @@ export function assetRoutes(db: Db, storage: StorageService) {
     const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
     const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
     const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
+    const thumbnailVariant = resolveThumbnailNegotiation(
+      asset.contentType,
+      req.headers.accept,
+      effectiveThumbnailSize !== null,
+    );
     const etagToken = validSha256Etag
-      ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize)
+      ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize, thumbnailVariant.format)
       : null;
     res.setHeader("Accept-Ranges", effectiveThumbnailSize !== null ? "none" : "bytes");
+    if (thumbnailVariant.varyAccept) {
+      res.vary("Accept");
+    }
     if (etagToken) res.setHeader("ETag", `"${etagToken}"`);
     if (rawRange && (!rangeSyntax || (!rangeSyntax[1] && !rangeSyntax[2])
       || (!emptyRead && (!Array.isArray(ranges) || ranges.length !== 1)))) {
@@ -480,7 +489,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
 
     if (effectiveThumbnailSize !== null) {
-      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}`;
+      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}${thumbnailVariant.cacheKeySuffix}`;
       const requestAbort = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) {
@@ -510,6 +519,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
               sourceContentType,
               effectiveThumbnailSize,
               signal,
+              { format: thumbnailVariant.format },
             );
             if (resized) {
               return {

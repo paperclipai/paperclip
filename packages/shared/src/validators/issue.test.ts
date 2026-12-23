@@ -978,4 +978,33 @@ describe("structured parity fields on canonical issue and comment validators", (
       }).success,
     ).toBe(false);
   });
+
+  it("accepts strictly optional summary and output on updateIssueSchema and updateIssueRequestSchema", () => {
+    const empty = updateIssueSchema.parse({});
+    expect(empty.summary).toBeUndefined();
+    expect(empty.output).toBeUndefined();
+
+    const parsed = updateIssueSchema.parse({
+      status: "done",
+      summary: "Finished structured check",
+      output: { severity: "low", title: "All checks green" },
+    });
+    expect(parsed.summary).toBe("Finished structured check");
+    expect(parsed.output).toEqual({ severity: "low", title: "All checks green" });
+
+    const reqParsed = updateIssueRequestSchema.parse({
+      status: "done",
+      summary: "Completed",
+      output: { passed: true, total: 3, failed: 0 },
+    });
+    expect(reqParsed).toMatchObject({
+      status: "done",
+      summary: "Completed",
+      output: { passed: true, total: 3, failed: 0 },
+    });
+
+    expect(updateIssueSchema.safeParse({ summary: "" }).success).toBe(false);
+    expect(updateIssueSchema.safeParse({ output: ["not", "an", "object"] }).success).toBe(false);
+    expect(updateIssueSchema.safeParse({ output: null }).success).toBe(false);
+  });
 });

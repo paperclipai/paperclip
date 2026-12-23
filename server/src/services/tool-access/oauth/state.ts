@@ -89,8 +89,20 @@ async function validateOAuthState(
       ) {
         throw forbidden(
           "OAuth callback user does not match the requested subject",
-      { code: "oauth_session_mismatch" },
+          { code: "oauth_session_mismatch" },
         );
+      }
+      if (
+        stateRow.createdByActorType === "user" &&
+        stateRow.createdBySessionId
+      ) {
+        const actual = actorBinding(actor);
+        if (actual.sessionId !== stateRow.createdBySessionId) {
+          throw forbidden(
+            "OAuth sign-in must be completed from the same authenticated session",
+            { code: "oauth_session_mismatch" },
+          );
+        }
       }
     } else {
       assertSameOAuthActor(stateRow, actor);

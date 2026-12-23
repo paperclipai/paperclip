@@ -19,6 +19,7 @@ function disconnected(code = "CONNECTION_CLOSED") {
 
 function fixture(failures: Error[] = [], options: {
   missingCompany?: boolean;
+  companyGate?: Promise<void>;
   readFailures?: Record<string, Error[]>;
   activityFailures?: Error[];
 } = {}) {
@@ -34,8 +35,11 @@ function fixture(failures: Error[] = [], options: {
         where(value: SQL) { condition = value; return query; },
         groupBy() { return query; },
         then(resolve: (value: unknown[]) => unknown, reject: (error: unknown) => unknown) {
-          return Promise.resolve().then(() => {
+          return Promise.resolve().then(async () => {
             reads.push(name);
+            if (name === "companies" && options.companyGate) {
+              await options.companyGate;
+            }
             const attempts = parameters.get(name) ?? [];
             const failure = options.readFailures?.[name]?.[attempts.length];
             attempts.push(dialect.sqlToQuery(condition!).params);
@@ -87,8 +91,8 @@ describe("dashboard read connection recovery", () => {
         pendingApprovals: 3,
       });
       expect(test.companyParameters).toEqual([[companyId], [companyId]]);
-      expect(test.reads.slice(0, 2)).toEqual(["companies", "companies"]);
-      expect(test.reads.slice(2).sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+      expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(2);
+      expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
       expect(test.execute).toHaveBeenCalledTimes(1);
       expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
     },
@@ -101,30 +105,33 @@ describe("dashboard read connection recovery", () => {
     expect(dashboardCounts).toHaveBeenCalledTimes(1);
   });
 
-  it("propagates the final failure after three attempts without starting later work", async () => {
+  it("propagates the final failure after three attempts without replaying sibling reads", async () => {
     const failures = [disconnected(), disconnected(), disconnected()];
     const test = fixture(failures);
     await expect(test.service.summary(companyId)).rejects.toBe(failures[2]);
-    expect(test.reads).toEqual(["companies", "companies", "companies"]);
-    expect(test.execute).not.toHaveBeenCalled();
-    expect(dashboardCounts).not.toHaveBeenCalled();
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(3);
+    expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
   it.each([new Error("write CONNECTION_CLOSED"), disconnected("28P01"), disconnected("23505")])(
     "does not retry message-only, authentication, or constraint errors", async (error) => {
       const test = fixture([error]);
       await expect(test.service.summary(companyId)).rejects.toBe(error);
-      expect(test.reads).toEqual(["companies"]);
-      expect(test.execute).not.toHaveBeenCalled();
-      expect(dashboardCounts).not.toHaveBeenCalled();
+      expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+      expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+      expect(test.execute).toHaveBeenCalledTimes(1);
+      expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
     },
   );
 
   it("retains the missing-company error without retrying", async () => {
     const test = fixture([], { missingCompany: true });
     await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
-    expect(test.reads).toEqual(["companies"]);
-    expect(dashboardCounts).not.toHaveBeenCalled();
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
   it("does not replay the budget counts query when it loses a connection", async () => {
@@ -202,6 +209,127 @@ describe("dashboard read connection recovery", () => {
     expect(test.reads.filter((table) => table === "agents")).toHaveLength(1);
     expect(test.execute).toHaveBeenCalledTimes(1);
     expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
+  });
+
+  it("starts sibling summary reads concurrently with the companies lookup", async () => {
+    let releaseCompany!: () => void;
+    const companyGate = new Promise<void>((resolve) => {
+      releaseCompany = resolve;
+    });
+    const test = fixture([], { companyGate });
+    const pending = test.service.summary(companyId);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(test.reads).toContain("companies");
+    expect(test.reads).toContain("agents");
+    expect(test.reads).toContain("issues");
+    expect(test.reads).toContain("approvals");
+    expect(test.reads).toContain("cost_events");
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
+    releaseCompany();
+    await expect(pending).resolves.toMatchObject({ companyId });
+  });
+
+  it("retries multiple concurrently disconnected sibling reads in a shared wave round", async () => {
+    const test = fixture([], {
+      readFailures: {
+        agents: [disconnected()],
+        issues: [disconnected()],
+        approvals: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).resolves.toMatchObject({
+      companyId,
+      agents: { active: 2 },
+      tasks: { inProgress: 1 },
+      pendingApprovals: 3,
+    });
+    expect(test.reads.filter((entry) => entry === "agents")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "approvals")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "cost_events")).toHaveLength(1);
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
+  });
+
+  it("prioritizes missing-company 404 and skips sibling retries when the company is absent", async () => {
+    const test = fixture([], {
+      missingCompany: true,
+      readFailures: {
+        agents: [disconnected("42501")],
+        issues: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+  });
+
+  it("short-circuits sibling retries when a non-retryable error fails the wave", async () => {
+    const fatal = disconnected("42501");
+    const test = fixture([], {
+      readFailures: {
+        agents: [fatal],
+        issues: [disconnected()],
+        approvals: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toBe(fatal);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "approvals")).toHaveLength(1);
+  });
+
+  it("bounds persistent transient disconnects to two shared wave retry rounds without replaying budgetCounts", async () => {
+    const outage = () => [disconnected(), disconnected(), disconnected()];
+    const test = fixture(outage(), {
+      readFailures: {
+        agents: outage(),
+        issues: outage(),
+        approvals: outage(),
+        cost_events: outage(),
+      },
+      activityFailures: outage(),
+    });
+    await expect(test.service.summary(companyId)).rejects.toThrow("Failed query");
+    for (const name of tables) {
+      expect(test.reads.filter((entry) => entry === name)).toHaveLength(3);
+    }
+    expect(test.execute).toHaveBeenCalledTimes(3);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
+  });
+
+  it("skips sibling retries when budget counts already rejected and company succeeded", async () => {
+    const budgetError = disconnected();
+    dashboardCounts.mockRejectedValue(budgetError);
+    const agentError = disconnected();
+    const test = fixture([], {
+      readFailures: {
+        agents: [agentError],
+        issues: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toBe(agentError);
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "agents")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+    expect(dashboardCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries only the company lookup for 404 priority when budget counts rejected", async () => {
+    dashboardCounts.mockRejectedValue(disconnected());
+    const test = fixture([disconnected()], {
+      missingCompany: true,
+      readFailures: {
+        agents: [disconnected()],
+        issues: [disconnected()],
+      },
+    });
+    await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(2);
+    expect(test.reads.filter((entry) => entry === "agents")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry === "issues")).toHaveLength(1);
+    expect(dashboardCounts).toHaveBeenCalledTimes(1);
   });
 
 });

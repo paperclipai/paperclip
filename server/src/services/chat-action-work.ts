@@ -76,14 +76,26 @@ export function dueChatAction(kind: ScheduledChatAction, now = Date.now()) {
   return and(pendingChatAction(kind), lte(chatActionDeadline(kind), now));
 }
 
-const nextChatActionAtStatements = preparedStatements((db, kind: ScheduledChatAction) =>
-  db
+const CHAT_ACTION_DEADLINE_NEEDS_ENDPOINT = new Set<ScheduledChatAction>([
+  "slack_board_message",
+  "slash_task_start",
+  "slack_session_sync",
+]);
+
+const nextChatActionAtStatements = preparedStatements((db, kind: ScheduledChatAction) => {
+  const base = db
     .select({ at: sql<string | null>`min(${chatActionDeadline(kind)})` })
-    .from(chatActions)
-    .leftJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
+    .from(chatActions);
+  const query = CHAT_ACTION_DEADLINE_NEEDS_ENDPOINT.has(kind)
+    ? base.leftJoin(
+        chatEndpoints,
+        and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)),
+      )
+    : base;
+  return query
     .where(pendingChatAction(kind))
-    .prepare(`chat_action_next_at_${kind}`),
-);
+    .prepare(`chat_action_next_at_${kind}`);
+});
 
 export async function nextChatActionAt(db: Db, kind: ScheduledChatAction): Promise<number | null> {
   const [row] = await nextChatActionAtStatements(db, kind).execute();

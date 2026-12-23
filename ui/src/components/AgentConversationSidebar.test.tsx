@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
+import * as refresh from "@/lib/ui-refresh";
+import * as character from "./AgentCharacter";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -54,13 +56,14 @@ describe("AgentConversationSidebar row kebab menu", () => {
     root = null;
     container.remove();
     document.body.innerHTML = "";
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
   function renderSidebar(props: Partial<React.ComponentProps<typeof AgentConversationSidebar>> = {}) {
     const agents = props.agents ?? [
       makeAgent({ id: "agent-1", name: "Antigravity", urlKey: "antigravity" }),
-      makeAgent({ id: "agent-2", name: "Former Helper", urlKey: "former-helper", status: "terminated" }),
+      makeAgent({ id: "agent-2", name: "Second Helper", urlKey: "second-helper" }),
     ];
     root = createRoot(container);
     act(() => {
@@ -101,6 +104,42 @@ describe("AgentConversationSidebar row kebab menu", () => {
     });
     return trigger!;
   }
+
+  it.each(["Escape", "button"])("clears the shared search with %s and keeps focus in the chat list", (action) => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    renderSidebar({ initialSearch: "Second" });
+    const input = container.querySelector<HTMLInputElement>('[data-toolbar-search] input[aria-label="Search chats"]')!;
+    expect(input.value).toBe("Second");
+    expect(container.querySelectorAll("nav a")).toHaveLength(1);
+    act(() => {
+      if (action === "button") {
+        container.querySelector<HTMLButtonElement>("[data-toolbar-clear]")!.click();
+      } else {
+        input.focus();
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      }
+    });
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+    expect(container.querySelectorAll("nav a")).toHaveLength(2);
+  });
+
+  it("tracks the page pointer only for the current chat with UI Refresh enabled", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    const live = vi.spyOn(character, "AgentCharacter");
+    renderSidebar();
+    expect(live).toHaveBeenCalledTimes(1);
+    expect(live.mock.calls[0]?.[0]).toMatchObject({
+      agent: { id: "agent-1" }, trackingScope: "page", followCursor: true, size: 40,
+    });
+  });
+
+  it("keeps the selected portrait static with UI Refresh off", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(false);
+    const live = vi.spyOn(character, "AgentCharacter");
+    renderSidebar();
+    expect(live).not.toHaveBeenCalled();
+  });
 
   it("places the kebab menu to the left of the pin and shows only 'Configure <Agent name>'", () => {
     const onSelect = vi.fn();
@@ -143,7 +182,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
       .querySelector<HTMLButtonElement>('button[aria-label="More actions for Antigravity"]')
       ?.closest(".agent-contact-pin-row");
     const unpinnedRow = container
-      .querySelector<HTMLButtonElement>('button[aria-label="More actions for Former Helper"]')
+      .querySelector<HTMLButtonElement>('button[aria-label="More actions for Second Helper"]')
       ?.closest(".agent-contact-pin-row");
     expect(
       [...(pinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
@@ -154,7 +193,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
       [...(unpinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
         button.getAttribute("aria-label"),
       ),
-    ).toEqual(["More actions for Former Helper", "Pin Former Helper"]);
+    ).toEqual(["More actions for Second Helper", "Pin Second Helper"]);
   });
 
   it("keeps kebab left of pin without overlap when pinnedAgentIds is passed without onReorderPins", () => {
@@ -172,14 +211,49 @@ describe("AgentConversationSidebar row kebab menu", () => {
     ).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
   });
 
-  it("routes terminated agents to their configuration page by id", () => {
-    renderSidebar();
-    openMenu("Former Helper");
+  it("does not show terminated agents in the chat sidebar even when pinned or matched by search", () => {
+    renderSidebar({
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" }),
+      ],
+      pinnedAgentIds: ["agent-2"],
+      onReorderPins: vi.fn(),
+    });
 
-    const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
-    expect(items).toHaveLength(1);
-    expect(items[0]?.textContent).toBe("Configure Former Helper");
-    expect(items[0]?.getAttribute("href")).toBe("/PAP/agents/agent-2/runtime");
+    const links = [...container.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Agent conversations"] a')];
+    expect(links.map((link) => link.getAttribute("aria-label"))).toEqual(["Open chat with Antigravity"]);
+    expect(container.textContent).not.toContain("Dot 2");
+    expect(container.textContent).not.toContain("Terminated");
+  });
+
+  it("shows empty chat state when only terminated agents are provided", () => {
+    renderSidebar({
+      agents: [makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" })],
+    });
+
+    expect(container.querySelector('nav[aria-label="Agent conversations"]')).toBeNull();
+    expect(container.textContent).toContain("No chats yet");
+    expect(container.textContent).not.toContain("Dot 2");
+  });
+
+  it("ignores terminated agents in mobileSwitcher unread counts", () => {
+    renderSidebar({
+      mobileSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" }),
+      ],
+      activeId: "agent-1",
+      unreadMessageCounts: new Map([
+        ["agent-1", 1],
+        ["agent-2", 7],
+      ]),
+    });
+
+    const trigger = container.querySelector('[data-mobile-contextual-nav="agent-chat"]');
+    expect(trigger?.textContent).toContain("Antigravity");
+    expect(trigger?.textContent).not.toContain("7");
   });
 
   it("keeps pinned unread rows readable on touch pointers by anchoring the badge to the avatar", () => {

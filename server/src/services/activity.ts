@@ -1,15 +1,22 @@
-import { runWorkPreview } from "./heartbeat/run-work-preview.js";
+import { queryWorkPreviewsForRuns, type WorkMark } from "./heartbeat/run-work-preview.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
-import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
-import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
-import { executionProjectionsForRuns } from "./execution-projection.js";
+import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
+import {
+  activityRunProjectionRestColumns,
+  buildPreloadedExecutionRunFromProjected,
+  type ProjectedActivityRunRow,
+} from "./activity-run-projection.js";
 import {
   buildMatchedRunsForIssuesSubquery,
   buildRankedActivityForIssuesSubquery,
+  queryActivityEnvironmentLeasesForRuns,
   queryActivityInputFactsForIssues,
+  queryActivityLivenessEventStatsForRuns,
+  queryActivityRetryExhaustionForRuns,
 } from "./activity-issue-queries.js";
+import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -22,16 +29,14 @@ import {
   documents,
   environmentLeases,
   environments,
-  heartbeatRunEvents,
   heartbeatRuns,
-  workspaceRestoreFailureCodesSql,
   issueComments,
   issueDocuments,
   issues,
   issueWorkProducts,
   workspaceOperations,
 } from "@paperclipai/db";
-import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -64,6 +69,17 @@ const RUN_LIVENESS_CLEAN_TTL_MS = 10 * 60_000;
 const RUN_LIVENESS_CLEAN_MAX_ENTRIES = 10_000;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const normalizeAgentActorUuid = (actorId: string) => (UUID_PATTERN.test(actorId) ? actorId.toLowerCase() : null);
+
+function resolveActivityActorName(
+  row: { actorType: string; actorId: string },
+  agentName: string | null | undefined,
+  userName: string | null | undefined,
+): string {
+  if (row.actorType === "agent") return agentName ?? activityActorFallbackName(row.actorType, row.actorId);
+  if (row.actorType === "user" && row.actorId !== "local-board" && userName?.trim()) return userName.trim();
+  return activityActorFallbackName(row.actorType, row.actorId);
+}
 
 /** A person-facing name for an activity actor, so readers never see a raw id such as local-board. */
 export function activityActorFallbackName(actorType: string, actorId: string) {
@@ -120,124 +136,6 @@ export function activityService(db: Db) {
     }
   }
   const issueEntityUuid = sql<string | null>`case when ${activityLog.entityType} = 'issue' then ${textAsUuid(activityLog.entityId)} else null end`;
-  const summarizedUsageJson = sql<Record<string, unknown> | null>`
-    case
-      when ${heartbeatRuns.usageJson} is null then null
-      else jsonb_strip_nulls(jsonb_build_object(
-        'inputTokens', coalesce(${heartbeatRuns.usageJson} -> 'inputTokens', ${heartbeatRuns.usageJson} -> 'input_tokens'),
-        'input_tokens', coalesce(${heartbeatRuns.usageJson} -> 'input_tokens', ${heartbeatRuns.usageJson} -> 'inputTokens'),
-        'outputTokens', coalesce(${heartbeatRuns.usageJson} -> 'outputTokens', ${heartbeatRuns.usageJson} -> 'output_tokens'),
-        'output_tokens', coalesce(${heartbeatRuns.usageJson} -> 'output_tokens', ${heartbeatRuns.usageJson} -> 'outputTokens'),
-        'cachedInputTokens', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cachedInputTokens',
-          ${heartbeatRuns.usageJson} -> 'cached_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cache_read_input_tokens'
-        ),
-        'cached_input_tokens', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cached_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cachedInputTokens',
-          ${heartbeatRuns.usageJson} -> 'cache_read_input_tokens'
-        ),
-        'cache_read_input_tokens', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cache_read_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cached_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cachedInputTokens'
-        ),
-        'billingType', coalesce(${heartbeatRuns.usageJson} -> 'billingType', ${heartbeatRuns.usageJson} -> 'billing_type'),
-        'billing_type', coalesce(${heartbeatRuns.usageJson} -> 'billing_type', ${heartbeatRuns.usageJson} -> 'billingType'),
-        'costUsd', coalesce(
-          ${heartbeatRuns.usageJson} -> 'costUsd',
-          ${heartbeatRuns.usageJson} -> 'cost_usd',
-          ${heartbeatRuns.usageJson} -> 'total_cost_usd'
-        ),
-        'cost_usd', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cost_usd',
-          ${heartbeatRuns.usageJson} -> 'costUsd',
-          ${heartbeatRuns.usageJson} -> 'total_cost_usd'
-        ),
-        'total_cost_usd', coalesce(
-          ${heartbeatRuns.usageJson} -> 'total_cost_usd',
-          ${heartbeatRuns.usageJson} -> 'cost_usd',
-          ${heartbeatRuns.usageJson} -> 'costUsd'
-        )
-      ))
-    end
-  `.as("usageJson");
-  // A denied user needs the selected connection's name to repair their task.
-  // Other readers need the connection's existing human sharing permission.
-  // A malformed present Stop receipt must stay unconfirmed, not disappear.
-  const summarizedResultJson = (viewerUserId: string | null) => sql<Record<string, unknown> | null>`
-    case
-      when ${heartbeatRuns.resultJson} is null then null
-      else jsonb_strip_nulls(jsonb_build_object(
-        'conversationReset', ${heartbeatRuns.resultJson} -> 'conversationReset',
-        'executionCancellation', case when ${heartbeatRuns.resultJson} ? 'executionCancellation'
-          then jsonb_build_object('state', case
-            when jsonb_typeof(${heartbeatRuns.resultJson} -> 'executionCancellation') = 'object'
-              and ${heartbeatRuns.resultJson} #>> '{executionCancellation,state}' in ('requested', 'acknowledged')
-            then ${heartbeatRuns.resultJson} #>> '{executionCancellation,state}' else 'unknown' end) end,
-        'nativeCancellation', case
-          when jsonb_typeof(${heartbeatRuns.resultJson} -> 'nativeCancellation') = 'object'
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,schema}' = 'paperclip.native-cancellation.v1'
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,runId}' = ${heartbeatRuns.id}::text
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,companyId}' = ${heartbeatRuns.companyId}::text
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,dispatchState}' in ('pending', 'acknowledged')
-          then jsonb_build_object('schema', 'paperclip.native-cancellation.v1',
-            'runId', ${heartbeatRuns.id}, 'companyId', ${heartbeatRuns.companyId},
-            'dispatchState', ${heartbeatRuns.resultJson} #>> '{nativeCancellation,dispatchState}') end,
-        'configurationIncomplete', case
-          when ${heartbeatRuns.resultJson} -> 'configurationIncomplete' ->> 'reason' = 'workspace_base_ref_unresolved'
-          then jsonb_build_object('reason', 'workspace_base_ref_unresolved')
-          when ${heartbeatRuns.errorCode} = 'configuration_incomplete'
-          and (${heartbeatRuns.resultJson} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
-            or ${heartbeatRuns.error} = 'This credential is not shared with the responsible user')
-          then jsonb_build_object(
-            'selectionFailure', case when ${heartbeatRuns.resultJson} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
-              then 'ai_connection_credential_not_shared' end,
-            'credentialAccess', jsonb_build_object(
-              'connectionName', ${credentialAccessConnectionNameSql(viewerUserId)}
-            )
-          ) end,
-        'workspaceRestoreFailure', case when ${heartbeatRuns.resultJson} ->> 'workspaceRestoreFailure'
-          in (${workspaceRestoreFailureCodesSql})
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure' end,
-        'workspaceRestorePath', case when length(${heartbeatRuns.resultJson} ->> 'workspaceRestorePath') <= 180
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestorePath' end,
-        -- A failed /swarm offers Retry unless the swarm route said the person must
-        -- change something first (task-interruption-presentation.ts decides the same).
-        'providerFailure', case when ${heartbeatRuns.errorCode} = 'antigravity_swarm_unavailable'
-          and jsonb_typeof(${heartbeatRuns.resultJson} -> 'providerFailure') = 'object'
-          then jsonb_strip_nulls(jsonb_build_object(
-            'provider', ${heartbeatRuns.resultJson} #>> '{providerFailure,provider}',
-            'retryability', ${heartbeatRuns.resultJson} #>> '{providerFailure,retryability}')) end,
-        'finalResponseRecorded', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'finalResponseRecorded') = 'boolean'
-          then ${heartbeatRuns.resultJson} -> 'finalResponseRecorded' end,
-        'billingType', coalesce(${heartbeatRuns.resultJson} -> 'billingType', ${heartbeatRuns.resultJson} -> 'billing_type'),
-        'billing_type', coalesce(${heartbeatRuns.resultJson} -> 'billing_type', ${heartbeatRuns.resultJson} -> 'billingType'),
-        'costUsd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'costUsd',
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd'
-        ),
-        'cost_usd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'costUsd',
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd'
-        ),
-        'total_cost_usd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd',
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'costUsd'
-        ),
-        'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
-        'effectiveTimeoutSec', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutSec',
-        'effectiveTimeoutMs', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutMs',
-        'timeoutConfigured', ${heartbeatRuns.resultJson} -> 'timeoutConfigured',
-        'timeoutSource', ${heartbeatRuns.resultJson} -> 'timeoutSource',
-        'timeoutFired', ${heartbeatRuns.resultJson} -> 'timeoutFired'
-      ))
-    end
-  `.as("resultJson");
 
   function countValue(value: unknown) {
     const parsed = Number(value ?? 0);
@@ -287,6 +185,12 @@ export function activityService(db: Db) {
       .from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
       .then((rows) => rows[0] ?? null);
+
+    const eventStatsByRunId = await queryActivityLivenessEventStatsForRuns(
+      db,
+      companyId,
+      runs.map((run) => run.id),
+    );
 
     for (const run of runs) {
       const context = asRecord(run.contextSnapshot);
@@ -358,13 +262,7 @@ export function activityService(db: Db) {
         .from(activityLog)
         .where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, run.id)));
 
-      const [eventStats] = await db
-        .select({
-          count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-          latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
-        })
-        .from(heartbeatRunEvents)
-        .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id)));
+      const eventStats = eventStatsByRunId.get(run.id);
 
       const classification = classifyRunLiveness({
         runStatus: run.status,
@@ -436,50 +334,32 @@ export function activityService(db: Db) {
     ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>
   >;
 
-  const runProjectionRestColumns = (viewerUserId: string | null) => ({
-    workPreview: runWorkPreview, runtimeMode: heartbeatRuns.runtimeMode,
-    wakeupRequestId: heartbeatRuns.wakeupRequestId, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
-    adapterType: agents.adapterType, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt,
-    createdAt: heartbeatRuns.createdAt, invocationSource: heartbeatRuns.invocationSource,
-    responsibleUserId: heartbeatRuns.responsibleUserId, errorCode: heartbeatRuns.errorCode,
-    error: sql<string | null>`case when ${heartbeatRuns.status} = 'failed'
-      and ${heartbeatRuns.errorCode} = 'native_provider_model_rejected' then left(${heartbeatRuns.error}, 2000)
-      when ${heartbeatRuns.status} = 'failed' and ${heartbeatRuns.error} = 'This credential is not shared with the responsible user'
-      then 'This credential is not shared with the responsible user' else null end`,
-    usageJson: summarizedUsageJson, resultJson: summarizedResultJson(viewerUserId),
-    failureCause: sql<string | null>`case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'failureCause') = 'string'
-      then left(${heartbeatRuns.resultJson} ->> 'failureCause', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end`,
-    logBytes: heartbeatRuns.logBytes, retryOfRunId: heartbeatRuns.retryOfRunId,
-    scheduledRetryAt: heartbeatRuns.scheduledRetryAt, scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
-    scheduledRetryReason: heartbeatRuns.scheduledRetryReason, livenessState: heartbeatRuns.livenessState,
-    livenessReason: heartbeatRuns.livenessReason, continuationAttempt: heartbeatRuns.continuationAttempt,
-    lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt, nextAction: heartbeatRuns.nextAction,
-    wakeCommentIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
-    firstTurnCommentIds: acceptedFirstTurnCommentIdsSql(heartbeatRuns),
-    queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`,
-    triggeringChatInputId: sql<string | null>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = 'issue_commented'
-      then coalesce(${heartbeatRuns.contextSnapshot} ->> 'interactionId',
-        ${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId', ${heartbeatRuns.contextSnapshot} ->> 'commentId') end`,
-    wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
-    contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
-    contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-    taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
-  });
+  const runProjectionRestColumns = activityRunProjectionRestColumns;
+  type ProjectedRunRow = ProjectedActivityRunRow;
 
-  const sampleProjectedRunSelect = (viewerUserId: string | null) =>
-    db.select({ runId: heartbeatRuns.id, ...runProjectionRestColumns(viewerUserId) }).from(heartbeatRuns)
-      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)));
-  type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number];
+  function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
+    return queryActivityEnvironmentLeasesForRuns(db, companyId, runIds);
+  }
+
+  type PrecomputedLeaseRows = ReturnType<typeof queryEnvironmentLeasesForRuns>;
 
   async function enrichRunsForIssues(
     companyId: string,
     runsByIssue: ReadonlyMap<string, ProjectedRunRow[]>,
     precomputedExecutionProjections?: PrecomputedExecutionProjections,
+    precomputedLeaseRows?: PrecomputedLeaseRows,
+    precomputedExecutionProjectionsLiveOnly = false,
   ) {
     const allRuns = [...runsByIssue.values()].flat();
     const runIds = [...new Set(allRuns.map((run) => run.runId))];
     if (runIds.length === 0) {
       return new Map([...runsByIssue.keys()].map((id) => [id, [] as Array<ReturnType<typeof formatRun>>]));
+    }
+    const preloadedByRunId = new Map<string, ExecutionProjectionRunInput>();
+    for (const run of allRuns) {
+      if (!preloadedByRunId.has(run.runId)) {
+        preloadedByRunId.set(run.runId, buildPreloadedExecutionRunFromProjected(companyId, run));
+      }
     }
     const exhaustionCandidateRunIds = [...new Set(
       allRuns
@@ -492,23 +372,20 @@ export function activityService(db: Db) {
         .map((run) => run.runId),
     )];
     const exhaustionRowsQuery = exhaustionCandidateRunIds.length
-      ? db.select({ runId: heartbeatRunEvents.runId, message: heartbeatRunEvents.message })
-          .from(heartbeatRunEvents)
-          .where(and(eq(heartbeatRunEvents.companyId, companyId), inUuidArray(heartbeatRunEvents.runId, exhaustionCandidateRunIds),
-            eq(heartbeatRunEvents.eventType, "lifecycle"), sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`))
-          .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
+      ? queryActivityRetryExhaustionForRuns(db, companyId, exhaustionCandidateRunIds)
       : Promise.resolve([]);
 
-    const leaseRowsQuery = db.select({
-      lease: environmentLeases,
-      environment: { id: environments.id, name: environments.name, driver: environments.driver },
-    }).from(environmentLeases)
-      .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
-      .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
-      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
+    const nativeRunIds = [...new Set(
+      allRuns.filter((run) => run.runtimeMode === "native").map((run) => run.runId),
+    )];
+    const workPreviewsQuery = nativeRunIds.length
+      ? queryWorkPreviewsForRuns(db, companyId, nativeRunIds)
+      : Promise.resolve(new Map<string, WorkMark[]>());
+
+    const leaseRowsQuery = precomputedLeaseRows ?? queryEnvironmentLeasesForRuns(companyId, runIds);
 
     const restoreFailureIssueIds = [...runsByIssue.entries()]
-      .filter(([issueId, issueRuns]) => UUID_PATTERN.test(issueId) && issueRuns.some((run) => hasWorkspaceRestoreFailure(run.resultJson)))
+      .filter(([issueId, issueRuns]) => UUID_PATTERN.test(issueId) && issueRuns.some((run) => hasWorkspaceRestoreFailure(run._resultBundle?.resultJson ?? null)))
       .map(([issueId]) => issueId);
     const savedPlansQuery = restoreFailureIssueIds.length
       ? db.select({ issueId: issueDocuments.issueId, revisionId: documentRevisions.id, runId: documentRevisions.createdByRunId })
@@ -519,8 +396,14 @@ export function activityService(db: Db) {
           .where(and(eq(issueDocuments.companyId, companyId), inUuidArray(issueDocuments.issueId, restoreFailureIssueIds), eq(issueDocuments.key, "plan")))
       : Promise.resolve([]);
 
-    const retryWakeId = (run: ProjectedRunRow) => run.taskRetryRequestId && UUID_PATTERN.test(run.taskRetryRequestId)
-      ? run.taskRetryRequestId : run.retryOfRunId ? run.wakeupRequestId : null;
+    const retryWakeId = (run: ProjectedRunRow) => {
+      const taskRetryRequestId = run._ctxBundle?.taskRetryRequestId ?? null;
+      return taskRetryRequestId && UUID_PATTERN.test(taskRetryRequestId)
+        ? taskRetryRequestId
+        : run.retryOfRunId
+          ? run.wakeupRequestId
+          : null;
+    };
     const retryWakeIds = [...new Set(allRuns.flatMap((run) => { const id = retryWakeId(run); return id ? [id] : []; }))];
     const retryWakesQuery = retryWakeIds.length
       ? db.select({
@@ -541,19 +424,35 @@ export function activityService(db: Db) {
           .where(and(eq(agentWakeupRequests.companyId, companyId), inUuidArray(agentWakeupRequests.id, retryWakeIds)))
       : Promise.resolve([]);
 
-    const executionProjectionsPromise = precomputedExecutionProjections
-      ? precomputedExecutionProjections.then(async (precomputed) => {
+    const hasLiveRuns = allRuns.some((run) => run.status === "queued" || run.status === "running");
+    const usePrecomputedProjections = Boolean(
+      precomputedExecutionProjections && (!precomputedExecutionProjectionsLiveOnly || hasLiveRuns),
+    );
+    // When skipping a caller-provided live-only promise for settled runs, attach
+    // a rejection handler immediately so a concurrent presence failure cannot
+    // surface as an unhandled rejection.
+    if (precomputedExecutionProjections && !usePrecomputedProjections) {
+      void precomputedExecutionProjections.catch(() => {});
+    }
+    const executionProjectionsPromise = usePrecomputedProjections
+      ? precomputedExecutionProjections!.then(async (precomputed) => {
           const missingRunIds = runIds.filter((id) => !precomputed.has(id));
           if (missingRunIds.length === 0) return precomputed;
-          const fetched = await executionProjectionsForRuns(db, companyId, missingRunIds, new Date(), { retryDatabaseReads: true });
+          const fetched = await executionProjectionsForRuns(db, companyId, missingRunIds, new Date(), {
+            retryDatabaseReads: true,
+            preloadedRuns: missingRunIds.map((id) => preloadedByRunId.get(id)!),
+          });
           const merged = new Map(precomputed);
           for (const [id, value] of fetched) merged.set(id, value);
           return merged;
         })
-      : executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true });
+      : executionProjectionsForRuns(db, companyId, runIds, new Date(), {
+          retryDatabaseReads: true,
+          preloadedRuns: runIds.map((id) => preloadedByRunId.get(id)!),
+        });
 
-    const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes] = await Promise.all([
-      exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery,
+    const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes, workPreviewsByRunId] = await Promise.all([
+      exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery, workPreviewsQuery,
     ]);
     const savedPlanByIssueId = new Map(savedPlans.map((plan) => [plan.issueId, plan]));
     const retryWakeById = new Map(retryWakes.map((wake) => [wake.id, wake]));
@@ -564,7 +463,15 @@ export function activityService(db: Db) {
       const personName = wake?.requestedByActorType === "user" && actorId
         ? (wake.requestedByUserName?.trim() || activityActorFallbackName("user", actorId))
         : null;
-      return describeRunRetry(run, wake, personName);
+      return describeRunRetry(
+        {
+          retryOfRunId: run.retryOfRunId,
+          taskRetryRequestId: run._ctxBundle?.taskRetryRequestId ?? null,
+          invocationSource: run.invocationSource,
+        },
+        wake,
+        personName,
+      );
     };
     const retryExhaustedReasonByRunId = new Map<string, string>();
     for (const row of exhaustionRows) {
@@ -580,18 +487,35 @@ export function activityService(db: Db) {
     function formatRun(issueId: string, run: ProjectedRunRow) {
       const savedPlan = savedPlanByIssueId.get(issueId);
       const leaseRow = leaseByRunId.get(run.runId);
-      const leaseMetadata = leaseRow?.lease.metadata ?? null;
-      const workspacePath = typeof leaseMetadata?.remoteCwd === "string" && leaseMetadata.remoteCwd.trim().length > 0
-        ? leaseMetadata.remoteCwd
-        : typeof leaseMetadata?.remoteWorkspacePath === "string" && leaseMetadata.remoteWorkspacePath.trim().length > 0
-          ? leaseMetadata.remoteWorkspacePath : null;
+      const workspacePath = leaseRow?.lease.workspacePath ?? null;
+      const {
+        _resultBundle,
+        _ctxBundle,
+        _driverKind: _dk,
+        _executionControlDeadlineAt: _ecda,
+        _lastOutputAt: _loa,
+        _nativeIssueId: _nid,
+        _processPid: _pp,
+        ...publicRun
+      } = run;
+      const rawResultJson = _resultBundle?.resultJson ?? null;
+      const rawFailureCause = _resultBundle?.failureCause ?? null;
       return {
-        ...run,
-        failureCause: normalizeRunFailureCause(run.failureCause),
-        resultJson: run.resultJson ? {
-          ...run.resultJson,
-          ...(Object.hasOwn(run.resultJson, "workspaceRestorePath") ? { workspaceRestorePath: safeWorkspaceRestorePath(run.resultJson.workspaceRestorePath) } : {}),
-          ...(hasWorkspaceRestoreFailure(run.resultJson) && savedPlan?.runId === run.runId ? { savedPlanRevisionId: savedPlan.revisionId } : {}),
+        ...publicRun,
+        wakeCommentIds: _ctxBundle?.wakeCommentIds ?? null,
+        firstTurnCommentIds: _ctxBundle?.firstTurnCommentIds ?? null,
+        queuedCommentSourceWakeIds: _ctxBundle?.queuedCommentSourceWakeIds ?? null,
+        triggeringChatInputId: _ctxBundle?.triggeringChatInputId ?? null,
+        wakeCommentId: _ctxBundle?.wakeCommentId ?? null,
+        contextCommentId: _ctxBundle?.contextCommentId ?? null,
+        contextIssueId: _ctxBundle?.contextIssueId ?? null,
+        taskRetryRequestId: _ctxBundle?.taskRetryRequestId ?? null,
+        workPreview: run.runtimeMode === "native" ? (workPreviewsByRunId.get(run.runId) ?? []) : [],
+        failureCause: normalizeRunFailureCause(rawFailureCause),
+        resultJson: rawResultJson ? {
+          ...rawResultJson,
+          ...(Object.hasOwn(rawResultJson, "workspaceRestorePath") ? { workspaceRestorePath: safeWorkspaceRestorePath(rawResultJson.workspaceRestorePath) } : {}),
+          ...(hasWorkspaceRestoreFailure(rawResultJson) && savedPlan?.runId === run.runId ? { savedPlanRevisionId: savedPlan.revisionId } : {}),
         } : null,
         execution: executionByRunId.get(run.runId) ?? null,
         environment: leaseRow ? { id: leaseRow.environment.id, name: leaseRow.environment.name, driver: leaseRow.environment.driver } : null,
@@ -609,56 +533,73 @@ export function activityService(db: Db) {
     return new Map([...runsByIssue.entries()].map(([issueId, issueRuns]) => [issueId, issueRuns.map((run) => formatRun(issueId, run))]));
   }
 
+  async function buildMatchedActivitySubquery(filters: ActivityFilters) {
+    const limit = normalizeActivityLimit(filters.limit);
+    const limitLiteral = sqlPositiveIntLiteral(limit);
+    const joinsIssues = !filters.entityType || filters.entityType === "issue";
+    const needsDashboardActivityFilter = !filters.entityType || isDashboardActivity(filters.entityType);
+    const needsConversationFilter = !filters.entityType
+      || ["issue", "issue_comment", "issue_document"].includes(filters.entityType);
+    const skillCondition = filters.skillCondition
+      ?? await skillAccessService(db).activityCondition(filters.companyId, filters.entityType);
+    const conditions: SQL[] = [
+      eq(activityLog.companyId, filters.companyId),
+      skillCondition,
+      ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
+      ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
+      ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
+    ];
+    if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
+    if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
+    if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+    if (joinsIssues) {
+      conditions.push(or(
+        sql`${activityLog.entityType} != 'issue'`,
+        and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
+      )!);
+    }
+
+    const optionalIssuesJoinSql = joinsIssues
+      ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
+          and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
+      : sql``;
+    return sql`(
+      select inner_matched.matched_id,
+        row_number() over (order by inner_matched.matched_created_at desc, inner_matched.matched_id desc) as ord
+      from (
+        select ${activityLog.id} as matched_id, ${activityLog.createdAt} as matched_created_at
+        from ${activityLog}
+        ${optionalIssuesJoinSql}
+        where ${and(...conditions)}
+        order by ${activityLog.createdAt} desc
+        limit ${limitLiteral}
+      ) inner_matched
+    ) as matched`;
+  }
+
   return {
     list: async (filters: ActivityFilters) => {
       if (filters.entityType === "case") return [];
-      const limit = normalizeActivityLimit(filters.limit);
-      const limitLiteral = sqlPositiveIntLiteral(limit);
-      const joinsIssues = !filters.entityType || filters.entityType === "issue";
-      const needsDashboardActivityFilter = !filters.entityType || isDashboardActivity(filters.entityType);
-      const needsConversationFilter = !filters.entityType
-        || ["issue", "issue_comment", "issue_document"].includes(filters.entityType);
-      const skillCondition = filters.skillCondition
-        ?? await skillAccessService(db).activityCondition(filters.companyId, filters.entityType);
-      const conditions: SQL[] = [
-        eq(activityLog.companyId, filters.companyId),
-        skillCondition,
-        ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
-        ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
-        ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
-      ];
-      if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
-      if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
-      if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
-      if (joinsIssues) {
-        conditions.push(or(
-          sql`${activityLog.entityType} != 'issue'`,
-          and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
-        )!);
-      }
-
-      const optionalIssuesJoinSql = joinsIssues
-        ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
-            and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
-        : sql``;
-      const matchedSubquery = sql`(
-        select inner_matched.matched_id,
-          row_number() over (order by inner_matched.matched_created_at desc, inner_matched.matched_id desc) as ord
-        from (
-          select ${activityLog.id} as matched_id, ${activityLog.createdAt} as matched_created_at
-          from ${activityLog}
-          ${optionalIssuesJoinSql}
-          where ${and(...conditions)}
-          order by ${activityLog.createdAt} desc
-          limit ${limitLiteral}
-        ) inner_matched
-      ) as matched`;
-
+      const matchedSubquery = await buildMatchedActivitySubquery(filters);
       return db.select({ activityLog }).from(activityLog)
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
         .where(eq(activityLog.companyId, filters.companyId))
         .orderBy(sql`matched.ord asc`)
         .then((rows) => rows.map((r) => r.activityLog));
+    },
+
+    listWithActorNames: async (filters: ActivityFilters) => {
+      if (filters.entityType === "case") return [];
+      const matchedSubquery = await buildMatchedActivitySubquery(filters);
+      const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
+      return db.select({ activityLog, agentName: agents.name, userName: authUsers.name })
+        .from(activityLog)
+        .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
+        .leftJoin(agents, and(eq(activityLog.actorType, "agent"), eq(agents.companyId, activityLog.companyId), sql`${agents.id} = ${actorAgentUuid}`))
+        .leftJoin(authUsers, and(eq(activityLog.actorType, "user"), sql`${activityLog.actorId} <> 'local-board'`, eq(authUsers.id, activityLog.actorId)))
+        .where(eq(activityLog.companyId, filters.companyId))
+        .orderBy(sql`matched.ord asc`)
+        .then((rows) => rows.map((row) => ({ ...row.activityLog, actorName: resolveActivityActorName(row.activityLog, row.agentName, row.userName) })));
     },
 
     inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {
@@ -688,17 +629,21 @@ export function activityService(db: Db) {
 
     /** Adds actorName to each row; agents and API readers name the actor without its raw id. */
     withActorNames: async <T extends { actorType: string; actorId: string; companyId: string }>(rows: T[]): Promise<Array<T & { actorName: string }>> => {
-      // actorId is free text; only a UUID can name a row in agents.
-      const agentIds = [...new Set(rows.filter(row => row.actorType === "agent" && UUID_PATTERN.test(row.actorId)).map(row => row.actorId))];
+      const agentIds = [...new Set(rows.filter(row => row.actorType === "agent").map(row => normalizeAgentActorUuid(row.actorId)).filter((id): id is string => id !== null))];
       const userIds = [...new Set(rows.filter(row => row.actorType === "user" && row.actorId !== "local-board").map(row => row.actorId))];
       const [agentRows, userRows] = await Promise.all([
         agentIds.length ? db.select({ id: agents.id, companyId: agents.companyId, name: agents.name }).from(agents).where(inUuidArray(agents.id, agentIds)) : [],
         userIds.length ? db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(sql`${authUsers.id} = any(${sql.param(userIds)}::text[])`) : [],
       ]);
-      const agentNames = new Map(agentRows.map(row => [`${row.companyId}:${row.id}`, row.name]));
-      const userNames = new Map(userRows.filter(row => row.name?.trim()).map(row => [row.id, row.name!.trim()]));
-      return rows.map(row => ({ ...row, actorName: (row.actorType === "agent" ? agentNames.get(`${row.companyId}:${row.actorId}`)
-        : row.actorType === "user" ? userNames.get(row.actorId) : undefined) ?? activityActorFallbackName(row.actorType, row.actorId) }));
+      const agentNames = new Map(agentRows.map(row => [`${row.companyId}:${row.id.toLowerCase()}`, row.name]));
+      const userNames = new Map(userRows.map(row => [row.id, row.name]));
+      return rows.map((row) => {
+        const normalizedAgentId = row.actorType === "agent" ? normalizeAgentActorUuid(row.actorId) : null;
+        return {
+          ...row,
+          actorName: resolveActivityActorName(row, normalizedAgentId ? agentNames.get(`${row.companyId}:${normalizedAgentId}`) : undefined, row.actorType === "user" ? userNames.get(row.actorId) : undefined),
+        };
+      });
     },
 
     forIssue: (issueId: string, limit?: number, companyId?: string) => {
@@ -738,13 +683,48 @@ export function activityService(db: Db) {
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
           ),
         );
+      const recordBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "record"),
+            inArray(activityLog.action, [
+              "record.created",
+              "record.upserted",
+              "record.updated",
+              "record.document_updated",
+              "record.attachment_uploaded",
+              "record.relations_linked",
+              "record.relations_unlinked",
+            ]),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
+      const routineBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "routine"),
+            inArray(activityLog.action, [
+              "routine.revision_created",
+              "routine.revision_restored",
+            ]),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
       const combined = limit === undefined
-        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase)
+        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase, recordBranchBase, routineBranchBase)
           .orderBy(...orderCols)
         : unionAll(
             issueBranchBase.orderBy(...orderCols).limit(limit),
             projectBranchBase.orderBy(...orderCols).limit(limit),
             skillBranchBase.orderBy(...orderCols).limit(limit),
+            recordBranchBase.orderBy(...orderCols).limit(limit),
+            routineBranchBase.orderBy(...orderCols).limit(limit),
           )
           .orderBy(...orderCols)
           .limit(limit);
@@ -768,6 +748,38 @@ export function activityService(db: Db) {
       return result;
     },
 
+    forIssueWithActorNames: async (companyId: string, issueId: string, limit = 50) => {
+      if (!issueId) return [] as Array<typeof activityLog.$inferSelect & { actorName: string }>;
+      const rankedSubquery = buildRankedActivityForIssuesSubquery(companyId, [issueId], limit);
+      const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
+      const rows = await db
+        .select({ activity: activityLog, agentName: agents.name, userName: authUsers.name })
+        .from(activityLog)
+        .innerJoin(rankedSubquery, sql`${activityLog.id} = ranked.activity_id`)
+        .leftJoin(
+          agents,
+          and(
+            eq(activityLog.actorType, "agent"),
+            eq(agents.companyId, activityLog.companyId),
+            sql`${agents.id} = ${actorAgentUuid}`,
+          ),
+        )
+        .leftJoin(
+          authUsers,
+          and(
+            eq(activityLog.actorType, "user"),
+            sql`${activityLog.actorId} <> 'local-board'`,
+            eq(authUsers.id, activityLog.actorId),
+          ),
+        )
+        .where(eq(activityLog.companyId, companyId))
+        .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
+      return rows.map((row) => ({
+        ...row.activity,
+        actorName: resolveActivityActorName(row.activity, row.agentName, row.userName),
+      }));
+    },
+
     runsForIssue: async (
       companyId: string,
       issueId: string,
@@ -780,17 +792,34 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: PrecomputedExecutionProjections;
+        precomputedExecutionProjectionsLiveOnly?: boolean;
+        conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
+      if (options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly) {
+        void options.precomputedExecutionProjections.catch(() => {});
+      }
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!UUID_PATTERN.test(issueId)) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+      const uniqueSelectedRunIds = selectedRunIds ? [...new Set(selectedRunIds)] : undefined;
       const matchedRunsSubquery = buildMatchedRunsForIssuesSubquery({
         companyId,
         validIssueIds: [issueId],
         limitPerIssue: limit,
-        selectedRunIds,
+        selectedRunIds: uniqueSelectedRunIds,
+        conversationIssueIds: options.conversationIssueIds,
       });
+      const localExecutionProjections =
+        !options.precomputedExecutionProjections && uniqueSelectedRunIds
+          ? executionProjectionsForRuns(db, companyId, uniqueSelectedRunIds, new Date(), { retryDatabaseReads: true })
+          : undefined;
+      if (localExecutionProjections) void localExecutionProjections.catch(() => {});
+      const precomputedExecutionProjections = options.precomputedExecutionProjections ?? localExecutionProjections;
+      const precomputedLeaseRows = uniqueSelectedRunIds
+        ? queryEnvironmentLeasesForRuns(companyId, uniqueSelectedRunIds)
+        : undefined;
+      if (precomputedLeaseRows) void precomputedLeaseRows.catch(() => {});
       const runs = await db
         .select({
           runId: heartbeatRuns.id,
@@ -802,7 +831,13 @@ export function activityService(db: Db) {
         .where(eq(heartbeatRuns.companyId, companyId))
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
       if (runs.length === 0) return [];
-      const enriched = await enrichRunsForIssues(companyId, new Map([[issueId, runs]]), options.precomputedExecutionProjections);
+      const enriched = await enrichRunsForIssues(
+        companyId,
+        new Map([[issueId, runs]]),
+        precomputedExecutionProjections,
+        precomputedLeaseRows,
+        Boolean(options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly),
+      );
       return enriched.get(issueId) ?? [];
     },
 
@@ -814,9 +849,13 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: PrecomputedExecutionProjections;
+        precomputedExecutionProjectionsLiveOnly?: boolean;
         conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
+      if (options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly) {
+        void options.precomputedExecutionProjections.catch(() => {});
+      }
       const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
       const validIssueIds = uniqueIssueIds.filter((id) => UUID_PATTERN.test(id));
       if (!options.skipLivenessBackfill) {
@@ -845,67 +884,28 @@ export function activityService(db: Db) {
         const { targetIssueId, ...run } = row;
         runsByIssue.get(targetIssueId)?.push(run);
       }
-      return enrichRunsForIssues(companyId, runsByIssue, options.precomputedExecutionProjections);
+      return enrichRunsForIssues(
+        companyId,
+        runsByIssue,
+        options.precomputedExecutionProjections,
+        undefined,
+        Boolean(options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly),
+      );
     },
 
-    issuesForRun: async (runId: string, readCondition: SQL<boolean>) => {
-      const run = await db
-        .select({
-          companyId: heartbeatRuns.companyId,
-          issueId: heartbeatRuns.issueId,
-        })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId))
-        .then((rows) => rows[0] ?? null);
+    issuesForRun: async (runId: string, readCondition: SQL<boolean>, knownRun?: KnownRunForIssues) => {
+      const run = knownRun
+        ? knownRun
+        : await db
+            .select({
+              companyId: heartbeatRuns.companyId,
+              issueId: heartbeatRuns.issueId,
+            })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, runId))
+            .then((rows) => rows[0] ?? null);
       if (!run) return [];
-
-      const fromActivity = await db
-        .selectDistinctOn([issues.id], {
-          issueId: issues.id,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-        })
-        .from(activityLog)
-        .innerJoin(issues, sql`${issues.id} = ${issueEntityUuid}`)
-        .where(
-          and(
-            eq(activityLog.companyId, run.companyId),
-            eq(activityLog.runId, runId),
-            eq(activityLog.entityType, "issue"),
-            eq(issues.companyId, run.companyId),
-            visibleIssueCondition(),
-            readCondition,
-          ),
-        )
-        .orderBy(issues.id);
-
-      const contextIssueId = run.issueId;
-      if (!contextIssueId) return fromActivity;
-      if (fromActivity.some((issue) => issue.issueId === contextIssueId)) return fromActivity;
-
-      const fromContext = await db
-        .select({
-          issueId: issues.id,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-        })
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, run.companyId),
-            eq(issues.id, contextIssueId),
-            visibleIssueCondition(),
-            readCondition,
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-
-      if (!fromContext) return fromActivity;
-      return [fromContext, ...fromActivity];
+      return queryIssuesForRun(db, runId, readCondition, run);
     },
 
     create: (data: typeof activityLog.$inferInsert) => db.transaction(async tx => {

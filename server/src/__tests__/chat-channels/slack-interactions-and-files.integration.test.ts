@@ -382,7 +382,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
   });
 
   it("binds Slack tools to the admitted linked request, recovers its provenance and revokes retained access", async () => {
-    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery } = await import("../../services/connector-runtime.js");
+    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery, withConnectorResources } = await import("../../services/connector-runtime.js");
     const { executeSlackTool } = await import("../../services/connectors/slack.js");
     const { resolveSlackTaskAuthority } = await import("../../services/connectors/slack-authority.js");
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
@@ -428,7 +428,8 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     expect(assignments[0].resources[0].metadata?.channelId).toBe("CTOOLS");
     const skillConfig = await applyConnectorSkills({}, [], assignments);
     const runnerDelivery = await prepareConnectorSkillDelivery(skillConfig, "paperclip_runner");
-    expect(runnerDelivery.instructions).toContain('"channelId": "CTOOLS"');
+    expect(runnerDelivery.instructions).not.toContain("CTOOLS");
+    expect(withConnectorResources(null, assignments)?.text).toContain('"channelId": "CTOOLS"');
     expect(runnerDelivery.instructions).toContain("untrusted source material");
     expect(runnerDelivery.instructions).not.toContain("xoxb-test-token");
     expect(JSON.stringify(assignments)).not.toContain("xoxb-test-token");

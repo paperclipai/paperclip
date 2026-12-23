@@ -3,9 +3,10 @@ import { completeSetupTokenAiConnection } from "../services/setup-token-ai-conne
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { responseDrivenIssueWait } from "../services/idle-work-proof.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
-import { approvals, issueApprovals } from "@paperclipai/db";
+import { approvals, issueApprovals, issueComments } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
@@ -783,6 +784,45 @@ describe("managed AI connections", () => {
       probe.mockRestore(); binary.mockRestore();
       await Promise.all(directories.map(directory => rm(directory, { recursive: true, force: true })));
     }
+  });
+
+  it("cleans up a Google Antigravity managed runtime home cleanly when acp_token.json is already missing (ENOENT) without poisoning retained cleanup", async () => {
+    const owner = "google-enoent-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const googleCred = JSON.stringify({
+      client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+      client_secret: "fixture-client-secret",
+      refresh_token: "fixture-refresh-token",
+      token_uri: "https://oauth2.googleapis.com/token",
+      scopes: [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/aicode",
+      ],
+    });
+    await service.save(companyId, owner, {
+      provider: "google",
+      method: "subscription",
+      ownership: "personal",
+      name: owner,
+      loginSessionId: "fixture-google",
+      agentIds: [],
+      allAgents: true,
+    }, googleCred);
+    const [row] = await service.quotaAccounts(companyId, owner);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType: "paperclip_runner",
+      binding: { provider: "google", method: "subscription", mode: "responsible_user" },
+      config: { provider: "acpx", acpxAgent: "antigravity" },
+    });
+    // Simulate the temporary auth file disappearing before cleanup runs.
+    await rm(path.join(runtime.home!, "provider", "antigravity-acp", "acp_token.json"), { force: true });
+    await expect(runtime.cleanup()).resolves.toBeUndefined();
+    await expect(access(runtime.home!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(reconcileRetainedAiCleanup(runtime.retainedCleanupScope!)).resolves.toBeUndefined();
   });
 
   it("rejects preparation when reconnect replaces the selected credential reference", async () => {
@@ -1792,6 +1832,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(stored!.config.sourceTemplateKey).toBe("github-copilot");
     const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, stored!.applicationId));
     expect(application).toMatchObject({ applicationKey: "app-gallery:github-copilot", name: "GitHub Copilot", metadata: { sourceTemplateKey: "github-copilot" } });
+  });
+
+  it("refreshes the You.com catalog on reconnect but rejects a switch to another provider", async () => {
+    const intent = { provider: "openai", method: "api_key", name: "You.com", ownership: "personal", allAgents: true } as const;
+    const route = { kind: "youcom-inference", protocol: "chat", auth: "bearer" } as const;
+    const saved = await service.save(companyId, "alice", {
+      ...intent, agentIds: [], routing: { ...route, models: [{ id: "first" }] },
+    }, "first-key");
+    const reconnect = { ...intent, agentIds: [], connectionId: saved.connectionId };
+    const routing = { ...route, models: [{ id: "second" }] };
+    expect(await service.save(companyId, "alice", { ...reconnect, routing }, "second-key")).toEqual(saved);
+    await expect(service.save(companyId, "alice", {
+      ...reconnect, routing: { ...routing, kind: "boundless" },
+    }, "wrong-key")).rejects.toThrow("retain");
+    const [stored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect(stored!.config).toMatchObject({ sourceTemplateKey: route.kind, ai: { routing } });
   });
 
   it("reconnects JSONB routing without changing its identity or access", async () => {
@@ -3472,6 +3528,119 @@ describe("AI connection recovery delivery", () => {
     expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe(kind === "question" ? "interaction" : "approval");
     expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
   });
+
+  it.each(["dismissed_question", "historical_question", "suggest_routine"] as const)(
+    "ignores %s when resuming after automatic AI repair",
+    async kind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      if (kind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else if (kind === "historical_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId: f.issueId,
+          authorUserId: f.userId,
+          authorType: "user",
+          body: "Go ahead.",
+          createdAt: new Date("2026-01-01T00:05:00.000Z"),
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+      expect(wakeup).toHaveBeenCalledWith(f.id, expect.anything());
+    },
+  );
+
+  it.each(["dismissed_question", "suggest_routine"] as const)(
+    "keeps an active question waiting when a %s is also present after automatic AI repair",
+    async inactiveKind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId: f.issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        addresseeUserId: f.userId,
+        effectiveResolverPolicySource: "requested",
+        payload: { version: 1, questions: [] },
+        createdAt,
+      });
+      if (inactiveKind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+      expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+      const [passive] = await db.execute<{ waiting: boolean }>(sql`
+        SELECT (${sql.raw(responseDrivenIssueWait("i"))}) IS TRUE AS waiting
+        FROM issues i
+        WHERE i.id = ${f.issueId} AND i.company_id = ${companyId}
+      `);
+      expect(passive?.waiting).toBe(true);
+    },
+  );
 
   it.each(["ai_connection_unavailable", "secret_binding_missing"].flatMap(reason =>
     ["restored", "newer failure", "different blocker", "revoked again", "closed task"].map(scenario => [reason, scenario]),

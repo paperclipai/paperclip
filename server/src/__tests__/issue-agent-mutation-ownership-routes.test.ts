@@ -1217,6 +1217,43 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("allows comment-only PATCH with summary under issue:comment without requiring issue:mutate", async () => {
+    mockAccessService.decide.mockImplementation(async (input: { action: string }) => ({
+      allowed: input.action === "issue:comment" || input.action === "issue:read",
+      action: input.action,
+      reason:
+        input.action === "issue:comment"
+          ? "allow_issue_mention_grant"
+          : "deny_missing_grant",
+      explanation:
+        input.action === "issue:comment"
+          ? "Allowed by a mention-scoped issue comment grant."
+          : "Missing issue:mutate permission.",
+    }));
+
+    const app = await createApp(peerActor());
+    const commentRes = await request(app)
+      .patch(`/api/issues/${issueId}`)
+      .send({ summary: "Status note via summary alias." });
+
+    expect(commentRes.status, JSON.stringify(commentRes.body)).toBe(200);
+    expect(mockAccessService.decide).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: "issue:mutate" }),
+    );
+    expect(mockIssueService.addComment).toHaveBeenCalledWith(
+      issueId,
+      "Status note via summary alias.",
+      expect.any(Object),
+      expect.any(Object),
+      expect.any(Object),
+    );
+
+    const mutateRes = await request(app)
+      .patch(`/api/issues/${issueId}`)
+      .send({ summary: "Also changing status", status: "done" });
+    expect(mutateRes.status, JSON.stringify(mutateRes.body)).toBe(403);
+  });
+
   it("denies cross-company agents before comment authorization is evaluated", async () => {
     const res = await request(await createApp(peerActor({ companyId: "99999999-9999-4999-8999-999999999999" })))
       .post(`/api/issues/${issueId}/comments`)

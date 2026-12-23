@@ -17,6 +17,52 @@ import {
   matchesAbandonedPreparedRemoteWorkspace,
   matchesReleasedUnchangedRemoteWorkspace,
 } from "./remote-workspace-abandoned-preparation.js";
+import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
+
+const recoveryWorkspacesByIdsStatement = preparedStatement((db: Db) =>
+  db
+    .select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata })
+    .from(executionWorkspaces)
+    .where(and(
+      eq(executionWorkspaces.companyId, sql.placeholder("companyId")),
+      sql`${executionWorkspaces.id} = any(${sql.placeholder("workspaceIds")}::uuid[])`,
+    ))
+    .prepare("workspace_recovery_workspaces_by_ids"),
+);
+
+const recoveryOperationsByRunsStatements = preparedStatements((db: Db, shape: "recovery_only" | "with_snapshot") =>
+  db
+    .select({
+      id: workspaceOperations.id,
+      issueId: workspaceOperations.issueId,
+      heartbeatRunId: workspaceOperations.heartbeatRunId,
+      phase: workspaceOperations.phase,
+      metadata: workspaceOperations.metadata,
+    })
+    .from(workspaceOperations)
+    .where(and(
+      eq(workspaceOperations.companyId, sql.placeholder("companyId")),
+      sql`${workspaceOperations.heartbeatRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      shape === "with_snapshot"
+        ? sql`${workspaceOperations.phase} in ('workspace_recovery', 'workspace_recovery_snapshot')`
+        : sql`${workspaceOperations.phase} = 'workspace_recovery'`,
+      sql`${workspaceOperations.status} = 'succeeded'`,
+    ))
+    .orderBy(desc(workspaceOperations.createdAt))
+    .prepare(`workspace_recovery_ops_by_runs_${shape}`),
+);
+
+const recoveryCommittedSnapshotsByIdsStatement = preparedStatement((db: Db) =>
+  db
+    .select()
+    .from(executionWorkspaceSnapshots)
+    .where(and(
+      eq(executionWorkspaceSnapshots.companyId, sql.placeholder("companyId")),
+      sql`${executionWorkspaceSnapshots.id} = any(${sql.placeholder("snapshotIds")}::uuid[])`,
+      sql`${executionWorkspaceSnapshots.status} = 'committed'`,
+    ))
+    .prepare("workspace_recovery_committed_snapshots_by_ids"),
+);
 
 export const workspaceRecoverySchema = z.object({
   schema: z.literal("paperclip.workspace-recovery.v1"),
@@ -203,28 +249,36 @@ async function resolveWorkspaceRepairBatch(
   const snapshotIds = [...new Set(parsedRuns.flatMap(e =>
     (e.needsRemoteSaved && e.remote?.snapshotId && UUID_RE.test(e.remote.snapshotId) ? [e.remote.snapshotId] : [])))];
 
+  const canPrepare = supportsPreparedStatements(db);
   const [workspaceRows, recoveryOpRows, snapshotRows] = await Promise.all([
     workspaceIds.length
-      ? db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
-        .where(and(eq(executionWorkspaces.companyId, companyId), inArray(executionWorkspaces.id, workspaceIds)))
+      ? (canPrepare
+        ? recoveryWorkspacesByIdsStatement(db).execute({ companyId, workspaceIds })
+        : db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+          .where(and(eq(executionWorkspaces.companyId, companyId), inArray(executionWorkspaces.id, workspaceIds))))
       : [],
     opRunIds.length
-      ? db.select({
-        id: workspaceOperations.id, issueId: workspaceOperations.issueId, heartbeatRunId: workspaceOperations.heartbeatRunId,
-        phase: workspaceOperations.phase, metadata: workspaceOperations.metadata,
-      }).from(workspaceOperations).where(and(
-        eq(workspaceOperations.companyId, companyId), inArray(workspaceOperations.heartbeatRunId, opRunIds),
-        needsSnapshotOpPhase
-          ? sql`${workspaceOperations.phase} in ('workspace_recovery', 'workspace_recovery_snapshot')`
-          : sql`${workspaceOperations.phase} = 'workspace_recovery'`,
-        sql`${workspaceOperations.status} = 'succeeded'`,
-      )).orderBy(desc(workspaceOperations.createdAt))
+      ? (canPrepare
+        ? recoveryOperationsByRunsStatements(db, needsSnapshotOpPhase ? "with_snapshot" : "recovery_only")
+          .execute({ companyId, runIds: opRunIds })
+        : db.select({
+          id: workspaceOperations.id, issueId: workspaceOperations.issueId, heartbeatRunId: workspaceOperations.heartbeatRunId,
+          phase: workspaceOperations.phase, metadata: workspaceOperations.metadata,
+        }).from(workspaceOperations).where(and(
+          eq(workspaceOperations.companyId, companyId), inArray(workspaceOperations.heartbeatRunId, opRunIds),
+          needsSnapshotOpPhase
+            ? sql`${workspaceOperations.phase} in ('workspace_recovery', 'workspace_recovery_snapshot')`
+            : sql`${workspaceOperations.phase} = 'workspace_recovery'`,
+          sql`${workspaceOperations.status} = 'succeeded'`,
+        )).orderBy(desc(workspaceOperations.createdAt)))
       : [],
     snapshotIds.length
-      ? db.select().from(executionWorkspaceSnapshots).where(and(
-        eq(executionWorkspaceSnapshots.companyId, companyId), inArray(executionWorkspaceSnapshots.id, snapshotIds),
-        sql`${executionWorkspaceSnapshots.status} = 'committed'`,
-      ))
+      ? (canPrepare
+        ? recoveryCommittedSnapshotsByIdsStatement(db).execute({ companyId, snapshotIds })
+        : db.select().from(executionWorkspaceSnapshots).where(and(
+          eq(executionWorkspaceSnapshots.companyId, companyId), inArray(executionWorkspaceSnapshots.id, snapshotIds),
+          sql`${executionWorkspaceSnapshots.status} = 'committed'`,
+        )))
       : [],
   ]);
 

@@ -270,7 +270,10 @@ export async function resolveRemotePaperclipRunnerBinary(input: {
   const [os, arch] = probe.stdout.trim().split(/\r?\n/);
   const platform = os === "Linux" ? "linux" : os === "Darwin" ? "darwin" : null;
   const architecture = arch === "x86_64" ? "x64" : arch === "aarch64" || arch === "arm64" ? "arm64" : null;
-  if (probe.exitCode !== 0 || probe.timedOut || !platform || !architecture) {
+  if (probe.exitCode !== 0 || probe.timedOut) {
+    throw new Error("runner_remote_platform_probe_failed: could not probe the remote OS and architecture; retry once the execution environment responds");
+  }
+  if (!platform || !architecture) {
     throw new Error("runner_remote_artifact_platform_mismatch: could not identify a supported remote OS and architecture; check the selected execution environment and retry");
   }
   const configured = input.configuredPath?.trim();

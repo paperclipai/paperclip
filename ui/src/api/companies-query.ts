@@ -2,13 +2,16 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import type { BoardBootstrap, Company } from "@paperclipai/shared";
 import { authApi } from "./auth";
 import { companiesApi } from "./companies";
-import { heartbeatsApi } from "./heartbeats";
 import { instanceSettingsApi } from "./instanceSettings";
 import { ApiError } from "./client";
 import { queryKeys } from "../lib/queryKeys";
 import { LIVE_EVENT_FREE_STALE_TIME_MS } from "../lib/live-reconcile";
 import { useBootstrapQuery } from "./bootstrap-query";
 import { hasUnverifiedSession } from "../lib/cached-session";
+import {
+  COMPANY_LIVE_RUNS_STALE_TIME_MS,
+  companyLiveRunsQueryOptions,
+} from "../hooks/useCompanyLiveRunsQuery";
 
 export type CompanyListResult = { companies: Company[]; unauthorized: boolean };
 
@@ -16,7 +19,7 @@ export type CompanyListResult = { companies: Company[]; unauthorized: boolean };
 export const COMPANY_LIST_STALE_TIME_MS = 2 * 60_000;
 export const ACCOUNT_SESSION_STALE_TIME_MS = 2 * 60_000;
 export const EXPERIMENTAL_SETTINGS_STALE_TIME_MS = LIVE_EVENT_FREE_STALE_TIME_MS;
-export const LIVE_RUNS_STALE_TIME_MS = 30_000;
+export const LIVE_RUNS_STALE_TIME_MS = COMPANY_LIVE_RUNS_STALE_TIME_MS;
 
 // Single source of truth for the company-list query. Every consumer reads the
 // same cache entry, so they must agree on the shape — returning a bare
@@ -77,12 +80,7 @@ export const experimentalSettingsQueryOptions = {
 } as const;
 
 export function liveRunsQueryOptions(companyId: string) {
-  return {
-    queryKey: queryKeys.liveRuns(companyId),
-    queryFn: () => heartbeatsApi.liveRunsForCompany(companyId),
-    staleTime: LIVE_RUNS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  } as const;
+  return companyLiveRunsQueryOptions(companyId);
 }
 
 /** Observe the shared session read when a surface needs error and retry state. */

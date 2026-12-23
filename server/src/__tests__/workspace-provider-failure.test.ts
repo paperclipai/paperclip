@@ -193,6 +193,19 @@ describe("workspace provider call failures", () => {
     }
   });
 
+  it.each([true, false])("names a Git repository that was in use and claims an automatic retry only when one continues (%s)", continuesAutomatically => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: id(18),
+      recoveryOwner: null,
+      continuesAutomatically,
+      sourceRun: { id: id(19), status: "failed", errorCode: "workspace_repository_busy" },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Task files were in use");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).toContain(continuesAutomatically ? "Paperclip tries again automatically." : "Press Retry to start it again.");
+    if (!continuesAutomatically) expect(notice.body).not.toContain("tries again automatically");
+  });
+
   it("names incomplete workspace storage without claiming a retry that recovery did not schedule", () => {
     const saved = readWorkspaceProviderFailure({
       workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },
@@ -222,6 +235,24 @@ describe("workspace provider call failures", () => {
       workspaceProviderCallFailure(new Error("Workspace provider changed the preparation deadline")),
       workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE, message: "worker exited" })),
     ]) expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
+  });
+
+  it("retries a retryable provider error with null reason as incomplete storage while leaving unmapped reasons null", async () => {
+    const unclassifiedProvider = workspaceProviderCallFailure(
+      new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "private provider failure" }),
+    );
+    expect(unclassifiedProvider.summary()).toEqual({ kind: "provider", reason: null, retryable: true });
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: unclassifiedProvider }))).toBe("workspace_storage_incomplete");
+
+    for (const reason of ["context_changed", "deadline_exceeded"] as const) {
+      const failure = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError(reason, "private detail")));
+      expect(failure.summary()).toEqual({ kind: "provider", reason, retryable: true });
+      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_storage_incomplete");
+    }
+
+    const nonRetryable = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError("credential_unavailable", "private detail")));
+    expect(nonRetryable.summary()).toEqual({ kind: "provider", reason: "credential_unavailable", retryable: false });
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: nonRetryable }))).toBeNull();
   });
 
   it("waits for an updating runtime in its own setup lane and names it when that wait ends", async () => {

@@ -366,6 +366,72 @@ describe("RecordMediaPreviewDialog gallery", () => {
     expect(dialog.querySelector("[data-gallery-counter]")?.textContent).toBe("3 / 3");
   });
 
+  it("uses a fixed safe-area-bounded dialog only for video and scales video proportionally", async () => {
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={SAMPLE_ATTACHMENTS}
+          initialIndex={2}
+          open
+          onOpenChange={vi.fn()}
+          contextLabel="File"
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]')!;
+    const video = dialog.querySelector<HTMLVideoElement>(
+      'video[aria-label="Video player for walkthrough.mp4"]',
+    )!;
+
+    expect(dialog.className).toContain("h-(--record-media-dialog-video-h)");
+    expect(dialog.className).toContain("overflow-hidden");
+    expect(video.className.split(/\s+/)).not.toContain("w-full");
+    expect(video.className).toContain("object-contain");
+
+    // Navigating to an image switches back to the content-sized scrolling dialog without clipping the stage
+    const nextBtn = dialog.querySelector<HTMLButtonElement>('button[aria-label="Next file"]')!;
+    await act(async () => {
+      nextBtn.click();
+    });
+    const image = dialog.querySelector<HTMLImageElement>('img[alt="pr-artifacts-prompt-instructions.png"]')!;
+    const imageFrame = image.parentElement!;
+    const imageStage = imageFrame.parentElement!;
+    expect(dialog.className).not.toContain("h-(--record-media-dialog-video-h)");
+    expect(dialog.className).toContain("max-h-(--record-media-dialog-max-h)");
+    expect(imageStage.className).toContain("shrink-0");
+    expect(imageStage.className).not.toContain("overflow-hidden");
+    expect(imageFrame.className).not.toContain("overflow-hidden");
+  });
+
+  it("keeps non-video attachments compact with a safe-area-bounded max height", async () => {
+    const docAttachment: RecordHydratedAttachment = {
+      id: "att-doc",
+      assetId: "11111111-1111-4111-8111-111111111199",
+      columnId: "col-files",
+      filename: "report.pdf",
+      contentType: "application/pdf",
+      byteSize: 42000,
+      mediaKind: "document",
+      contentPath: "/api/assets/11111111-1111-4111-8111-111111111199/content",
+      createdAt: "2026-12-16T13:35:00.000Z",
+    };
+
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachment={docAttachment}
+          open
+          onOpenChange={vi.fn()}
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]')!;
+    expect(dialog.className).not.toContain("h-(--record-media-dialog-video-h)");
+    expect(dialog.className).toContain("max-h-(--record-media-dialog-max-h)");
+  });
+
   it("uses one unified notes gallery in RecordDocumentSection excluding unrelated column files", async () => {
     const notesAttachments: RecordHydratedAttachment[] = [
       {

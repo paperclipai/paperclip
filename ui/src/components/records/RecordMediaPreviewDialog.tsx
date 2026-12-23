@@ -20,6 +20,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, formatDateTime } from "@/lib/utils";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { formatRecordByteSize } from "./record-utils";
@@ -139,6 +140,7 @@ export function RecordMediaPreviewDialog({
 
   const formattedSize = formatRecordByteSize(current.byteSize);
   const formattedCreatedAt = formatAttachmentTimestamp(current.createdAt);
+  const isVideo = current.mediaKind === "video";
   const metadataParts = [
     contextLabel?.trim() || null,
     current.contentType || null,
@@ -149,7 +151,13 @@ export function RecordMediaPreviewDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-(--agent-detail-dialog-max-h) flex-col gap-4 overflow-y-auto sm:max-w-4xl"
+        className={cn(
+          "flex flex-col gap-3 p-4 sm:max-w-4xl sm:gap-4 sm:p-6",
+          isVideo
+            ? "h-(--record-media-dialog-video-h) overflow-hidden"
+            : "max-h-(--record-media-dialog-max-h) overflow-y-auto",
+          ANALYTICS_WORK_CONTENT_CLASS,
+        )}
         aria-describedby={undefined}
       >
         <DialogHeader className="shrink-0 gap-1.5 pr-8 text-left">
@@ -185,7 +193,14 @@ export function RecordMediaPreviewDialog({
           ) : null}
         </DialogHeader>
 
-        <div className="flex min-h-48 flex-1 items-center justify-center gap-2 overflow-hidden rounded-lg border border-border bg-muted/20 p-3">
+        <div
+          className={cn(
+            "flex items-center justify-center gap-1.5 rounded-lg border border-border bg-muted/20 p-2 sm:gap-2 sm:p-3",
+            isVideo
+              ? "min-h-0 flex-1 overflow-hidden"
+              : "min-h-48 shrink-0",
+          )}
+        >
           {hasMultiple ? (
             <Button
               type="button"
@@ -194,19 +209,24 @@ export function RecordMediaPreviewDialog({
               onClick={goPrev}
               aria-label="Previous file"
               title="Previous file (←)"
-              className="shrink-0 rounded-full bg-background/80"
+              className="size-8 shrink-0 rounded-full bg-background/80 sm:size-9"
             >
               <ChevronLeft className="size-4" />
             </Button>
           ) : null}
 
-          <div className="flex h-full min-h-0 min-w-0 flex-1 items-center justify-center">
+          <div
+            className={cn(
+              "flex min-w-0 flex-1 items-center justify-center",
+              isVideo && "h-full min-h-0 self-stretch overflow-hidden",
+            )}
+          >
             {current.mediaKind === "image" ? (
               <img
                 key={current.assetId}
                 src={current.contentPath}
                 alt={current.filename}
-                className="max-h-full w-auto max-w-full rounded-md object-contain"
+                className="h-auto max-h-(--record-media-dialog-image-max-h) w-auto max-w-full rounded-md object-contain"
               />
             ) : current.mediaKind === "video" ? (
               <video
@@ -225,7 +245,7 @@ export function RecordMediaPreviewDialog({
                   }
                 }}
                 aria-label={`Video player for ${current.filename}`}
-                className="max-h-full w-full rounded-md bg-muted/40"
+                className="h-auto max-h-full w-auto max-w-full rounded-md bg-muted/40 object-contain"
               />
             ) : current.mediaKind === "audio" ? (
               <audio
@@ -260,7 +280,7 @@ export function RecordMediaPreviewDialog({
               onClick={goNext}
               aria-label="Next file"
               title="Next file (→)"
-              className="shrink-0 rounded-full bg-background/80"
+              className="size-8 shrink-0 rounded-full bg-background/80 sm:size-9"
             >
               <ChevronRight className="size-4" />
             </Button>
@@ -312,7 +332,7 @@ export function RecordMediaPreviewDialog({
           </div>
         ) : null}
 
-        <DialogFooter className="shrink-0 flex-row items-center justify-between gap-3 border-t border-border pt-4 sm:flex-row sm:justify-between">
+        <DialogFooter className="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-border pt-3 sm:flex-row sm:justify-between sm:gap-3 sm:pt-4">
           <div className="flex items-center gap-2">
             <Button
               type="button"

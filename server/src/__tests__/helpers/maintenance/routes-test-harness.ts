@@ -1,10 +1,8 @@
 import { createDb } from "@paperclipai/db";
-import { setTimeout as delay } from "node:timers/promises";
 import { describe, it, vi } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "../embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../external-test-database.js";
 import { maintenanceDatabaseSupport } from "./environment.js";
-import { startMaintenanceServer } from "./server-harness.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_MAINTENANCE_BOOT_TEST_DATABASE_URL");
 const databaseSupport = await maintenanceDatabaseSupport(externalDatabaseUrl);
@@ -46,14 +44,7 @@ export const maintenanceTest = it.extend<{ databaseUrl: string }>({
   },
 });
 
-export async function settleClock(server: Awaited<ReturnType<typeof startMaintenanceServer>>) {
-  for (let step = 0; step < 60; step++) {
-    if (server.proxy.pending === 0 && (await server.snapshot()).idle.active === 0) return server.settled(100);
-    if (server.proxy.pending === 0) await server.advance(1_000);
-    await delay(50);
-  }
-  return server.settled();
-}
+export { settleClock } from "./settle-clock.js";
 
 export function receipt(queries: Array<{ protocol: string; sql: string; fingerprint: string }>) {
   const groups = new Map<string, { fingerprint: string; protocol: string; calls: number; tables: string[] }>();

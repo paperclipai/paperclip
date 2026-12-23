@@ -100,14 +100,15 @@ preflight", "Start Dev", "Quick Health Checks", and "Database in Dev" in
 4. **Keep behavior with its owning module.**
    Provider protocols, payload parsing, and feature-specific sequencing belong to the module that owns them. Shared code uses narrow, normalized contracts. Explain any substantive change outside the owning module. See [`rules/module-boundaries.mdc`](rules/module-boundaries.mdc).
 
-5. **Default to plugins and keep deployment policy out of Core.**
-   Do not implement hosted-only, vendor-specific, internal QA, or optional
-   deployment integrations directly in Core, and do not hardcode Cloud
-   allowlists, provider choices, or deployment-specific defaults here. Build
-   those capabilities as external or private plugins; touch Core only to add a
+5. **Build paperclip-cloud work as plugins and keep deployment policy out of Core.**
+   Build hosted-only, Cloud deployment-specific, and internal QA capabilities
+   as external or private plugins, not in Core; touch Core only to add a
    minimal, generic, documented plugin contract or configuration mechanism when
-   no existing one suffices. Changing a deployment policy must not require a
-   Core code change. See [`rules/prefer-plugins-over-core.mdc`](rules/prefer-plugins-over-core.mdc)
+   no existing one suffices. Do not hardcode Cloud allowlists, provider choices,
+   or deployment-specific defaults here. Changing a deployment policy must not
+   require a Core code change. General-purpose integrations that any
+   self-hosted user can use, such as AI providers and connectors, may live in
+   Core. See [`rules/prefer-plugins-over-core.mdc`](rules/prefer-plugins-over-core.mdc)
    and [harness availability](doc/harness-availability.md).
 
 ## 6. Database Changes

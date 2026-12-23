@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { databaseConnectionBudget } from "@paperclipai/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { currentControllerBootId, processExists, processStartsDefinitelyDiffer, serverDatabaseClientOptions } from "./controller-process-identity.js";
 import { isPidAlive, isProcessGroupAlive } from "./local-service-supervisor.js";
@@ -15,6 +16,86 @@ describe("server database client options", () => {
 
   it("keeps an operator's DATABASE_APPLICATION_NAME", () => {
     expect(serverDatabaseClientOptions({ DATABASE_APPLICATION_NAME: "paperclip-web" }).applicationName).toBe("paperclip-web");
+  });
+
+  it("partitions PAPERCLIP_CONTAINER_DB_POOL_MAX strictly across primary, nested dedicated, private, and listener pools", () => {
+    const { privatePools, listeners } = databaseConnectionBudget();
+    const fixedReserve = privatePools + listeners;
+    const minimumProcessBudget = fixedReserve + 3;
+
+    for (const containerCap of [5 * minimumProcessBudget, 5 * minimumProcessBudget + 10, 5 * minimumProcessBudget + 25]) {
+      // Split 1 web + 4 workers: aggregate worst-case connections across all 5 processes <= containerCap
+      const web = serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "web",
+        PAPERCLIP_WEB_COUNT: "1",
+        PAPERCLIP_WORKER_COUNT: "4",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(containerCap),
+      });
+      const worker = serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "worker",
+        PAPERCLIP_WEB_COUNT: "1",
+        PAPERCLIP_WORKER_COUNT: "4",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(containerCap),
+      });
+      expect(web.maxConnections).toBeGreaterThanOrEqual(1);
+      expect(web.dedicatedConnectionMax).toBe(1);
+      expect(worker.maxConnections).toBeGreaterThanOrEqual(1);
+      expect(worker.dedicatedConnectionMax).toBeGreaterThanOrEqual(1);
+      const webWorstCase = web.maxConnections! + 2 * web.dedicatedConnectionMax! + fixedReserve;
+      const workerWorstCase = worker.maxConnections! + 2 * worker.dedicatedConnectionMax! + fixedReserve;
+      expect(webWorstCase + 4 * workerWorstCase).toBeLessThanOrEqual(containerCap);
+    }
+
+    // Single-process all-in-one with container cap (including minimum budget and 24): primary + 2*dedicated + privatePools + listeners <= cap
+    for (const containerCap of [minimumProcessBudget, 24, 48]) {
+      const all = serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "all",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(containerCap),
+      });
+      expect(all.maxConnections).toBeGreaterThanOrEqual(1);
+      expect(all.dedicatedConnectionMax).toBeGreaterThanOrEqual(1);
+      expect(all.maxConnections! + 2 * all.dedicatedConnectionMax! + fixedReserve).toBeLessThanOrEqual(containerCap);
+    }
+  });
+
+  it("rejects a PAPERCLIP_CONTAINER_DB_POOL_MAX cap too small for a process's required pools", () => {
+    const { privatePools, listeners } = databaseConnectionBudget();
+    const belowMinimum = privatePools + listeners + 2;
+    expect(() =>
+      serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "all",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: String(belowMinimum),
+      }),
+    ).toThrow(/PAPERCLIP_CONTAINER_DB_POOL_MAX/);
+
+    expect(() =>
+      serverDatabaseClientOptions({
+        PAPERCLIP_PROCESS_ROLE: "worker",
+        PAPERCLIP_WEB_COUNT: "1",
+        PAPERCLIP_WORKER_COUNT: "4",
+        PAPERCLIP_CONTAINER_DB_POOL_MAX: "24",
+      }),
+    ).toThrow(/PAPERCLIP_CONTAINER_DB_POOL_MAX/);
+  });
+
+  it("respects explicit per-process or dedicated pool overrides without re-partitioning", () => {
+    const withProcessOverride = serverDatabaseClientOptions({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "4",
+      PAPERCLIP_CONTAINER_DB_POOL_MAX: "48",
+      PAPERCLIP_PROCESS_DB_POOL_MAX: "10",
+    });
+    expect(withProcessOverride.maxConnections).toBe(10);
+    expect(withProcessOverride.dedicatedConnectionMax).toBeUndefined();
+
+    const withDedicatedOverride = serverDatabaseClientOptions({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "4",
+      PAPERCLIP_CONTAINER_DB_POOL_MAX: "48",
+      DATABASE_DEDICATED_CONNECTION_MAX: "3",
+    });
+    expect(withDedicatedOverride.maxConnections).toBe(9);
+    expect(withDedicatedOverride.dedicatedConnectionMax).toBe(3);
   });
 });
 

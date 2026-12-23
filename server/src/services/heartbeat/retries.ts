@@ -1,3 +1,4 @@
+import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -98,6 +99,11 @@ import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
+import {
+  nativeAttachmentStagingRefusalAction,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
@@ -574,6 +580,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         outcome: "not_scheduled" as const,
         reason: "The run was stopped because its issue was reassigned.",
         errorCode: "issue_reassigned" as const,
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
+    if (
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED
+    ) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: nativeAttachmentStagingRefusalAction(run.errorCode),
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }
@@ -1577,7 +1593,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         issues,
         and(
           eq(issues.companyId, heartbeatRuns.companyId),
-          sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)),
         ),
       )
       .where(
@@ -1590,7 +1606,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
             runOwnerFenceHeldSql()),
           eq(issues.projectWorkspaceId, input.projectWorkspaceId),
-          ne(sql`${issues.id}::text`, input.excludeIssueId),
+          isCanonicalUuid(input.excludeIssueId) ? ne(issues.id, input.excludeIssueId) : undefined,
           ...(input.honorIsolatedWorkspaceModes
             ? [
                 or(
@@ -1645,7 +1661,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           eq(issues.executionWorkspaceId, input.executionWorkspaceId),
           or(
             eq(issues.executionRunId, heartbeatRuns.id),
-            sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
+            eq(issues.id, textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`)),
           ),
         ),
       )

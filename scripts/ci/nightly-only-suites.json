@@ -56,6 +56,12 @@
       "measuredMs": 11921
     },
     {
+      "path": "server/src/__tests__/company-search-broad-scale-perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Large-scale broad-term search TOAST/GIN benchmark (5k issues, 15k comments, 2k documents; ~17s)",
+      "measuredMs": 17018
+    },
+    {
       "path": "server/src/__tests__/controller-instance-lease.test.ts",
       "category": "restart-lease-soak",
       "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (26.8s in run 45238253588)",

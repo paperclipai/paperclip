@@ -661,6 +661,61 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(remainingTrustRules.map((policy) => policy.id)).toEqual([trustRule.id]);
   });
 
+  it("returns 409 when a tool policy create or rename reuses an existing company policy name", async () => {
+    const company = await createCompany(db);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: "board-user",
+        userName: "Board User",
+        userEmail: null,
+        isInstanceAdmin: true,
+        source: "local_implicit",
+      };
+      next();
+    });
+    app.use("/api", toolAccessRoutes(db));
+    app.use(errorHandler);
+    const policyBody = (name: string) => ({
+      name,
+      description: "Require approval before outbound sends.",
+      policyType: "require_approval",
+      priority: 10,
+      enabled: true,
+      selectors: { toolNames: ["send_email"] },
+      conditions: null,
+      config: null,
+    });
+
+    const first = await request(app)
+      .post(`/api/companies/${company.id}/tools/policies`)
+      .send(policyBody("Require approval for outbound sends"))
+      .expect(201);
+    const duplicate = await request(app)
+      .post(`/api/companies/${company.id}/tools/policies`)
+      .send(policyBody("Require approval for outbound sends"));
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.error).toBe("A tool policy with that name already exists");
+
+    const second = await request(app)
+      .post(`/api/companies/${company.id}/tools/policies`)
+      .send(policyBody("Second outbound policy"))
+      .expect(201);
+    const rename = await request(app)
+      .patch(`/api/companies/${company.id}/tools/policies/${second.body.id}`)
+      .send({ name: "Require approval for outbound sends" });
+    expect(rename.status).toBe(409);
+    expect(rename.body.error).toBe("A tool policy with that name already exists");
+
+    const rows = await db.select({ id: toolPolicies.id, name: toolPolicies.name })
+      .from(toolPolicies)
+      .where(eq(toolPolicies.companyId, company.id));
+    expect(rows.map((row) => row.name).sort()).toEqual(["Require approval for outbound sends", "Second outbound policy"]);
+    expect(rows.map((row) => row.id)).toContain(first.body.id);
+  });
+
   it("treats glob-looking action-name selectors as exact names", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

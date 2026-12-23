@@ -1188,33 +1188,21 @@ async function loadCompanyAccessSummary(
   req: Request,
   access: ReturnType<typeof accessService>,
   companyId: string,
+  opts?: { knownCanManageMembers?: boolean },
 ) {
   if (req.actor.type !== "board") {
-    return {
-      currentUserRole: null,
-      canManageMembers: false,
-      canInviteUsers: false,
-      canApproveJoinRequests: false,
-    };
+    return { currentUserRole: null, canManageMembers: false, canInviteUsers: false, canApproveJoinRequests: false };
   }
   if (isLocalImplicit(req)) {
-    return {
-      currentUserRole: "owner" as const,
-      canManageMembers: true,
-      canInviteUsers: true,
-      canApproveJoinRequests: true,
-    };
+    return { currentUserRole: "owner" as const, canManageMembers: true, canInviteUsers: true, canApproveJoinRequests: true };
   }
   const userId = req.actor.userId ?? null;
-  const membership =
-    userId ? await access.getMembership(companyId, "user", userId) : null;
-  const [canManageMembers, canInviteUsers, canApproveJoinRequests] =
-    await Promise.all([
-      access.canUser(companyId, userId, "users:manage_permissions"),
-      access.canUser(companyId, userId, "users:invite"),
-      access.canUser(companyId, userId, "joins:approve"),
-    ]);
-
+  const [membership, canManageMembers, canInviteUsers, canApproveJoinRequests] = await Promise.all([
+    userId ? access.getMembership(companyId, "user", userId) : null,
+    opts?.knownCanManageMembers ? true : access.canUser(companyId, userId, "users:manage_permissions"),
+    access.canUser(companyId, userId, "users:invite"),
+    access.canUser(companyId, userId, "joins:approve"),
+  ]);
   return {
     currentUserRole:
       membership?.status === "active" && membership.membershipRole
@@ -1226,10 +1214,19 @@ async function loadCompanyAccessSummary(
   };
 }
 
-async function loadCompanyMemberRecords(
+async function loadInstanceAdminUserIds(db: Db, userIds: string[]): Promise<Set<string>> {
+  if (userIds.length === 0) return new Set();
+  const rows = await db
+    .select({ userId: instanceUserRoles.userId })
+    .from(instanceUserRoles)
+    .where(and(inArray(instanceUserRoles.userId, userIds), eq(instanceUserRoles.role, "instance_admin")));
+  return new Set(rows.map((row) => row.userId));
+}
+
+async function loadCompanyMemberRecordsWithAdmins(
   db: Db,
   companyId: string,
-  options: { includeArchived?: boolean } = {},
+  options: { includeArchived?: boolean; includeInstanceAdmins?: boolean } = {},
 ) {
   const members = await db
     .select()
@@ -1244,7 +1241,7 @@ async function loadCompanyMemberRecords(
     .orderBy(desc(companyMemberships.updatedAt));
 
   const userIds = [...new Set(members.map((member) => member.principalId))];
-  const [userMap, grants] = await Promise.all([
+  const [userMap, grants, instanceAdminUserIds] = await Promise.all([
     loadUsersById(db, userIds),
     userIds.length > 0
       ? db
@@ -1258,6 +1255,7 @@ async function loadCompanyMemberRecords(
             ),
           )
       : Promise.resolve([]),
+    options.includeInstanceAdmins ? loadInstanceAdminUserIds(db, userIds) : Promise.resolve(undefined),
   ]);
 
   const grantsByPrincipalId = new Map<string, typeof grants>();
@@ -1267,15 +1265,22 @@ async function loadCompanyMemberRecords(
     grantsByPrincipalId.set(grant.principalId, existing);
   }
 
-  return members.map((member) => ({
-    ...member,
-    principalType: "user" as const,
-    membershipRole: member.membershipRole
-      ? normalizeHumanRole(member.membershipRole, "operator")
-      : null,
-    user: userMap.get(member.principalId) ?? null,
-    grants: grantsByPrincipalId.get(member.principalId) ?? [],
-  }));
+  return {
+    members: members.map((member) => ({
+      ...member,
+      principalType: "user" as const,
+      membershipRole: member.membershipRole
+        ? normalizeHumanRole(member.membershipRole, "operator")
+        : null,
+      user: userMap.get(member.principalId) ?? null,
+      grants: grantsByPrincipalId.get(member.principalId) ?? [],
+    })),
+    instanceAdminUserIds,
+  };
+}
+
+async function loadCompanyMemberRecords(db: Db, companyId: string, options: { includeArchived?: boolean } = {}) {
+  return (await loadCompanyMemberRecordsWithAdmins(db, companyId, options)).members;
 }
 
 type CompanyMemberRecord = Awaited<ReturnType<typeof loadCompanyMemberRecords>>[number];
@@ -1330,7 +1335,7 @@ async function getProtectedMemberReason(
     if (targetRole === "admin") return "Company admins cannot be removed from company access.";
   }
 
-  const actorRole = opts?.actorRole ?? await resolveActorHumanRole(req, access, companyId);
+  const actorRole = opts && "actorRole" in opts ? opts.actorRole : await resolveActorHumanRole(req, access, companyId);
   if (!actorRole) return "Only active company members can remove users.";
   if (humanRoleRank[targetRole] >= humanRoleRank[actorRole]) {
     return "You can only remove users below your company role.";
@@ -1356,20 +1361,13 @@ async function addCompanyMemberRemovalAccess(
   access: ReturnType<typeof accessService>,
   companyId: string,
   members: CompanyMemberRecord[],
+  opts?: { actorRole?: HumanCompanyMembershipRole | null; instanceAdminUserIds?: ReadonlySet<string> },
 ) {
-  const actorRole = await resolveActorHumanRole(req, access, companyId);
-  const userIds = [...new Set(members
-    .filter((member) => member.principalType === "user")
-    .map((member) => member.principalId))];
-  const instanceAdminUserIds = userIds.length > 0
-    ? new Set(
-      await db
-        .select({ userId: instanceUserRoles.userId })
-        .from(instanceUserRoles)
-        .where(and(inArray(instanceUserRoles.userId, userIds), eq(instanceUserRoles.role, "instance_admin")))
-        .then((rows) => rows.map((row) => row.userId)),
-    )
-    : new Set<string>();
+  const userIds = [...new Set(members.filter((m) => m.principalType === "user").map((m) => m.principalId))];
+  const [actorRole, instanceAdminUserIds] = await Promise.all([
+    opts && "actorRole" in opts ? opts.actorRole : resolveActorHumanRole(req, access, companyId),
+    opts?.instanceAdminUserIds ?? loadInstanceAdminUserIds(db, userIds),
+  ]);
   return Promise.all(
     members.map(async (member) => {
       const reason = await getProtectedMemberReason(req, access, companyId, member, {
@@ -1377,13 +1375,7 @@ async function addCompanyMemberRemovalAccess(
         instanceAdminUserIds,
         operation: "archive",
       });
-      return {
-        ...member,
-        removal: {
-          canArchive: !reason,
-          reason,
-        },
-      };
+      return { ...member, removal: { canArchive: !reason, reason } };
     }),
   );
 }
@@ -4641,12 +4633,13 @@ export function accessRoutes(
   router.get("/companies/:companyId/members", async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertCompanyPermission(req, companyId, "users:manage_permissions");
-    const [members, currentAccess] = await Promise.all([
-      loadCompanyMemberRecords(db, companyId),
-      loadCompanyAccessSummary(req, access, companyId),
+    const [{ members, instanceAdminUserIds }, currentAccess] = await Promise.all([
+      loadCompanyMemberRecordsWithAdmins(db, companyId, { includeInstanceAdmins: true }),
+      loadCompanyAccessSummary(req, access, companyId, { knownCanManageMembers: true }),
     ]);
+    const actorRole = req.actor.type === "board" && req.actor.isInstanceAdmin ? "owner" : currentAccess.currentUserRole;
     res.json({
-      members: await addCompanyMemberRemovalAccess(req, db, access, companyId, members),
+      members: await addCompanyMemberRemovalAccess(req, db, access, companyId, members, { actorRole, instanceAdminUserIds }),
       access: currentAccess,
     });
   });

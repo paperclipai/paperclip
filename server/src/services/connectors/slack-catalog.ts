@@ -1,7 +1,7 @@
 import { prepareSlackEndpoints } from "./slack-endpoint-preparation.js";
 import { createHash } from "node:crypto";
 import { measureRunPhase } from "../execution-preparation-timing.js";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import {
   chatEndpoints,
@@ -33,23 +33,57 @@ const catalogDefinitions = SLACK_TOOLS.map(tool => ({
   })).digest("hex"),
 }));
 
+export async function slackBotCatalogEntriesByConnection(
+  db: Db,
+  companyId: string,
+  connectionIds: readonly string[],
+): Promise<Map<string, boolean>> {
+  const uniqueConnectionIds = [...new Set(connectionIds.filter(Boolean))];
+  const result = new Map<string, boolean>();
+  if (uniqueConnectionIds.length === 0) return result;
+  const entries = await db
+    .select({
+      connectionId: toolCatalogEntries.connectionId,
+      name: toolCatalogEntries.name,
+      versionHash: toolCatalogEntries.versionHash,
+    })
+    .from(toolCatalogEntries)
+    .where(and(
+      eq(toolCatalogEntries.companyId, companyId),
+      inArray(toolCatalogEntries.connectionId, uniqueConnectionIds),
+    ));
+  const hashesByConnection = new Map<string, Map<string, string | null>>();
+  for (const entry of entries) {
+    if (!entry.connectionId) continue;
+    let map = hashesByConnection.get(entry.connectionId);
+    if (!map) {
+      map = new Map();
+      hashesByConnection.set(entry.connectionId, map);
+    }
+    map.set(entry.name, entry.versionHash);
+  }
+  for (const connectionId of uniqueConnectionIds) {
+    const hashes = hashesByConnection.get(connectionId);
+    result.set(
+      connectionId,
+      Boolean(hashes && catalogDefinitions.every(({ tool, hash }) => hashes.get(`slack_bot:${tool.name}`) === hash)),
+    );
+  }
+  return result;
+}
+
 export async function slackBotCatalogIsCurrent(
   db: Db,
   endpoint: { id: string; companyId: string; connectionId: string },
 ): Promise<boolean> {
-  const [entries, profiles] = await Promise.all([
-    db.select({ name: toolCatalogEntries.name, versionHash: toolCatalogEntries.versionHash })
-      .from(toolCatalogEntries).where(and(
-        eq(toolCatalogEntries.companyId, endpoint.companyId),
-        eq(toolCatalogEntries.connectionId, endpoint.connectionId),
-      )),
+  const [entriesCurrent, profiles] = await Promise.all([
+    slackBotCatalogEntriesByConnection(db, endpoint.companyId, [endpoint.connectionId]),
     db.select({ id: toolProfiles.id }).from(toolProfiles).where(and(
       eq(toolProfiles.companyId, endpoint.companyId),
       eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
     )).limit(1),
   ]);
-  const hashes = new Map(entries.map(entry => [entry.name, entry.versionHash]));
-  return profiles.length > 0 && catalogDefinitions.every(({ tool, hash }) => hashes.get(`slack_bot:${tool.name}`) === hash);
+  return profiles.length > 0 && entriesCurrent.get(endpoint.connectionId) === true;
 }
 
 export async function syncSlackBotTools(
@@ -207,6 +241,7 @@ async function slackToolsForEndpoint(
     | "approvedSlackInvocationId"
   >,
   endpointId: string,
+  entryIds?: readonly string[],
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
   let authority: SlackTaskAuthorization;
@@ -244,6 +279,7 @@ async function slackToolsForEndpoint(
       and(
         eq(toolCatalogEntries.companyId, session.companyId),
         eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId),
+        entryIds && inArray(toolCatalogEntries.id, [...entryIds]),
         eq(toolCatalogEntries.status, "active"),
         isNull(toolCatalogEntries.quarantinedAt),
       ),
@@ -272,6 +308,7 @@ export async function slackToolsForSession(
   db: Db,
   session: Parameters<typeof slackToolsForEndpoint>[1],
   candidateConnectionIds?: ReadonlySet<string>,
+  entryIds?: readonly string[],
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
   if (candidateConnectionIds?.size === 0) return [];
@@ -283,5 +320,5 @@ export async function slackToolsForSession(
     ? endpoints.filter((endpoint) => candidateConnectionIds.has(endpoint.connectionId))
     : endpoints;
   if (!filtered.length) return [];
-  return prepareSlackEndpoints(filtered, endpoint => slackToolsForEndpoint(db, session, endpoint.id));
+  return prepareSlackEndpoints(filtered, endpoint => slackToolsForEndpoint(db, session, endpoint.id, entryIds));
 }

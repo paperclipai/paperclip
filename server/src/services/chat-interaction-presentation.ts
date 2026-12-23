@@ -50,6 +50,12 @@ export function chatInteractionPresentation(interaction: IssueThreadInteraction,
       }
       return { title: payload.prompt, body: context.join("\n\n") };
     }
+    case "request_decision_view": {
+      const { payload } = interaction;
+      context.push(payload.prompt);
+      context.push("Open the interactive review in Paperclip to inspect details, make tweaks, and submit your decision.");
+      return { title: interaction.title ?? payload.prompt, body: context.join("\n\n") };
+    }
     case "suggest_tasks": {
       for (const task of interaction.payload.tasks.filter(item => !item.hiddenInPreview)) {
         if (options.compactChoices && task.title.length <= 60 && (task.description?.length ?? 0) <= 75) continue;

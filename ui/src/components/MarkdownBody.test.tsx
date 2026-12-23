@@ -165,6 +165,30 @@ describe("MarkdownBody", () => {
     expect(html).toContain('decoding="async"');
   });
 
+  it("renders renderUnresolvedImage fallback instead of img when resolveImageSrc returns null", () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ThemeProvider>
+          <MarkdownBody
+            resolveImageSrc={(src) => (src.startsWith("https://") ? src : null)}
+            renderUnresolvedImage={({ src, alt }) => (
+              <span data-testid="unresolved-img">
+                {alt}: {src}
+              </span>
+            )}
+          >
+            {"![Missing hero](./screenshots/light/hero.png)\n\n![Remote](https://cdn.example.com/ok.png)"}
+          </MarkdownBody>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(html).toContain('data-testid="unresolved-img"');
+    expect(html).toContain("Missing hero: ./screenshots/light/hero.png");
+    expect(html).not.toContain('src="./screenshots/light/hero.png"');
+    expect(html).toContain('src="https://cdn.example.com/ok.png"');
+  });
+
   it("renders decision images as inert references without resolving or preloading them", () => {
     const resolveImageSrc = vi.fn((src: string) => `https://resolver.invalid/${src}`);
     const html = renderMarkdown(

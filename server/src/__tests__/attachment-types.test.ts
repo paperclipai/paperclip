@@ -225,13 +225,38 @@ describe("normalizeUploadAttachmentContentType", () => {
       }),
     ).toBe("application/octet-stream");
   });
+
+  it("keeps non-Office generic binary downloads generic unless inferCommonExtensions is enabled", () => {
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "sample.txt",
+      }),
+    ).toBe("application/octet-stream");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "sample.txt",
+        inferCommonExtensions: true,
+      }),
+    ).toBe("text/plain");
+    expect(
+      normalizeUploadAttachmentContentType({
+        contentType: "application/octet-stream",
+        originalFilename: "diagram.svg",
+        inferCommonExtensions: true,
+      }),
+    ).toBe("image/svg+xml");
+  });
 });
 
 describe("isInlineAttachmentContentType", () => {
-  it("allows the configured inline-safe types", () => {
-    for (const contentType of ["image/png", "image/svg+xml", "application/pdf", "text/plain", "video/mp4"]) {
+  it("allows the configured inline-safe types while excluding SVG and HTML", () => {
+    for (const contentType of ["image/png", "application/pdf", "text/plain", "video/mp4"]) {
       expect(isInlineAttachmentContentType(contentType)).toBe(true);
     }
+    expect(isInlineAttachmentContentType("image/svg+xml")).toBe(false);
+    expect(isInlineAttachmentContentType("image/svg+xml; charset=utf-8")).toBe(false);
   });
 
   it("rejects potentially unsafe or binary download types", () => {

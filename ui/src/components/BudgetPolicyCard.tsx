@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { centsToUsd, usdToCents } from "@paperclipai/shared";
 import { useEffect, useId, useState } from "react";
 import type { BudgetPolicySummary, BudgetWindowKind } from "@paperclipai/shared";
@@ -60,10 +61,26 @@ function formatRunCount(value: number) {
   return `${Math.round(value)} ${Math.round(value) === 1 ? "run" : "runs"}`;
 }
 
-function statusTone(status: BudgetPolicySummary["status"]) {
-  if (status === "hard_stop") return "text-red-700 dark:text-red-300 border-red-500/30 bg-red-500/10";
-  if (status === "warning") return "text-amber-700 dark:text-amber-200 border-amber-500/30 bg-amber-500/10";
-  return "text-emerald-700 dark:text-emerald-200 border-emerald-500/30 bg-emerald-500/10";
+function policyIndicator({ status, paused, metric }: BudgetPolicySummary) {
+  if (!uiRefresh) {
+    const hard = status === "hard_stop";
+    const warning = status === "warning";
+    return {
+      label: paused ? "Paused" : warning ? "Warning" : hard ? "Hard stop" : "Healthy",
+      icon: hard ? ShieldAlert : warning ? AlertTriangle : metric === "attempted_runs" ? Clock : Wallet,
+      text: hard ? "text-red-700 dark:text-red-300" : warning ? "text-amber-800 dark:text-amber-200" : "text-muted-foreground",
+      surface: hard ? "text-red-700 dark:text-red-300 border-red-500/30 bg-red-500/10"
+        : warning ? "text-amber-700 dark:text-amber-200 border-amber-500/30 bg-amber-500/10"
+        : "text-emerald-700 dark:text-emerald-200 border-emerald-500/30 bg-emerald-500/10",
+    };
+  }
+  if (status === "hard_stop") {
+    return { label: paused ? "Paused" : "Hard stop", icon: ShieldAlert, text: "text-destructive", surface: "border-destructive/30 bg-danger-surface" };
+  }
+  if (paused || status === "warning") {
+    return { label: paused ? "Paused" : "Warning", icon: paused ? PauseCircle : AlertTriangle, text: "text-warning", surface: "border-warning/30 bg-warning-surface" };
+  }
+  return { label: "Healthy", icon: metric === "attempted_runs" ? Clock : Wallet, text: "text-success", surface: "border-success/30 bg-success-surface" };
 }
 
 export function BudgetPolicyCard({
@@ -129,7 +146,7 @@ export function BudgetPolicyCard({
   const parsedDraft = isRunCap ? parseRunCapInput(draftBudget) : parseDollarInput(draftBudget);
   const canSave = typeof parsedDraft === "number" && parsedDraft !== summary.amount && Boolean(onSave);
   const progress = summary.amount > 0 ? Math.min(100, summary.utilizationPercent) : 0;
-  const StatusIcon = summary.status === "hard_stop" ? ShieldAlert : summary.status === "warning" ? AlertTriangle : isRunCap ? Clock : Wallet;
+  const { label, icon: StatusIcon, text, surface } = policyIndicator(summary);
   const isPlain = variant === "plain";
   const formatAmount = (value: number) => (isRunCap ? formatRunCount(value) : formatCents(value));
 
@@ -158,7 +175,7 @@ export function BudgetPolicyCard({
     </div>
   ) : (
     <div className="grid gap-3 sm:grid-cols-2">
-      <div className="rounded-xl border border-border/70 bg-black/[0.18] px-4 py-3">
+      <div className={`rounded-xl border border-border/70 ${uiStyle("bg-black/[0.18]", "bg-muted")} px-4 py-3`}>
         <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
           {isRunCap ? `Attempted starts (${WINDOW_SHORT_LABELS[summary.windowKind]})` : "Observed"}
         </div>
@@ -167,7 +184,7 @@ export function BudgetPolicyCard({
           {summary.amount > 0 ? `${summary.utilizationPercent}% of limit` : "No cap configured"}
         </div>
       </div>
-      <div className="rounded-xl border border-border/70 bg-black/[0.18] px-4 py-3">
+      <div className={`rounded-xl border border-border/70 ${uiStyle("bg-black/[0.18]", "bg-muted")} px-4 py-3`}>
         <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
           {isRunCap ? "Hard cap" : "Budget"}
         </div>
@@ -223,7 +240,7 @@ export function BudgetPolicyCard({
   );
 
   const pausedPane = summary.paused ? (
-    <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-900 dark:text-red-100">
+    <div className={cn("flex items-start gap-2 rounded-xl border px-3 py-2 text-sm", uiRefresh ? [text, surface] : "border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-100")}>
       <PauseCircle className="mt-0.5 h-4 w-4 shrink-0" />
       <div>
         {summary.scopeType === "project"
@@ -307,15 +324,11 @@ export function BudgetPolicyCard({
           <div
             className={cn(
               "inline-flex items-center gap-2 text-(length:--text-micro) uppercase tracking-(--tracking-caps)",
-              summary.status === "hard_stop"
-                ? "text-red-700 dark:text-red-300"
-                : summary.status === "warning"
-                  ? "text-amber-800 dark:text-amber-200"
-                  : "text-muted-foreground",
+              text,
             )}
           >
             <StatusIcon className="h-3.5 w-3.5" />
-            {summary.paused ? "Paused" : summary.status === "warning" ? "Warning" : summary.status === "hard_stop" ? "Hard stop" : "Healthy"}
+            {label}
           </div>
         </div>
 
@@ -344,9 +357,9 @@ export function BudgetPolicyCard({
             <CardTitle className="mt-1 text-base">{summary.scopeName}</CardTitle>
             <CardDescription className="mt-1">{windowLabel(summary.windowKind, summary.metric)}</CardDescription>
           </div>
-          <div className={cn("inline-flex items-center gap-2 rounded-full border px-3 py-1 text-(length:--text-micro) uppercase tracking-(--tracking-caps)", statusTone(summary.status))}>
+          <div className={cn("inline-flex items-center gap-2 rounded-full border px-3 py-1 text-(length:--text-micro) uppercase tracking-(--tracking-caps)", text, surface)}>
             <StatusIcon className="h-3.5 w-3.5" />
-            {summary.paused ? "Paused" : summary.status === "warning" ? "Warning" : summary.status === "hard_stop" ? "Hard stop" : "Healthy"}
+            {label}
           </div>
         </div>
       </CardHeader>

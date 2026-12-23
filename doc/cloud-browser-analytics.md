@@ -1,5 +1,7 @@
 # Cloud Browser Product Analytics
 
+> **Retired from Core:** Built-in Cloud browser analytics (`server/src/services/cloud-posthog-browser.ts`, `server/src/routes/posthog-proxy.ts`, `/_ph`, and `ProductAnalyticsGate`) has been retired from Paperclip Core. Hosted deployments now provide browser analytics through deployment-managed plugins mounted in the `appShellOverlay` slot and wired via the `paperclip:product-analytics-client` and `paperclip:refresh-session-replay` DOM bridges. Self-hosted installs continue to load no analytics scripts. The sections below remain as historical reference for privacy and masking invariants.
+
 On Paperclip Cloud, the board UI can send page views, sessions, autocapture
 clicks, heatmaps, Web Vitals and session replays to PostHog. Self-hosted
 installs never do this: they do not download `posthog-js` and do not serve the

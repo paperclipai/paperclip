@@ -5,19 +5,24 @@ import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import {
   materializeNativeRuntimeSkills,
+  remoteSkillNameFormatter,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { redactSensitiveText } from "../../redaction.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
-import { remoteStagingFailure } from "./remote-runner-disk-reserve.js";
+import { isSandboxDiskFullText, remoteStagingFailure } from "./remote-runner-disk-reserve.js";
+import { deliverSkillPackages, type RemoteSkillDelivery } from "./remote-skill-delivery.js";
 
 type StageAsset = {
   sourcePath: string;
   targetPath: string;
   mode: number;
+  signal?: AbortSignal;
 };
 
 type LaunchAssetsInput = {
   scope?: "launch" | "recovery";
+  retainedSession?: boolean;
   root: string;
   transport: "ssh" | "sandbox";
   runner: CommandManagedRuntimeRunner;
@@ -30,6 +35,8 @@ type LaunchAssetsInput = {
     source: NativeRuntimeContextSnapshot;
     target: NativeRuntimeContextSnapshot;
     filesystemRoot: string;
+    skillDelivery?: RemoteSkillDelivery;
+    deferredSkills?: boolean;
   } | null;
   caBundleMapping: { sourcePath: string; targetPath: string } | null;
   stageFile: (input: StageAsset) => Promise<void>;
@@ -43,6 +50,25 @@ const RUNTIME_CONTEXT_STAGE_CONCURRENCY = 8;
 const FILE_COMPARE_CHUNK_BYTES = 64 * 1024;
 const MAX_INLINE_SKILL_MD_BYTES = 16 * 1024;
 const MAX_MIRROR_PAYLOAD_BYTES = 64 * 1024;
+const MAX_REMOTE_COMMAND_DIAGNOSTIC_CHARS = 1_024;
+
+function remoteCodexCommandFailure(
+  code: string,
+  result: { exitCode: number | null; timedOut: boolean; signal?: string | null; stdout?: string; stderr?: string },
+): Error {
+  const rawOutput = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
+  const redactedOutput = rawOutput
+    ? redactSensitiveText(rawOutput).trim().slice(-MAX_REMOTE_COMMAND_DIAGNOSTIC_CHARS)
+    : "";
+  const detail = [
+    `exitCode=${result.exitCode ?? "null"}`,
+    `timedOut=${result.timedOut}`,
+    ...(result.signal ? [`signal=${result.signal}`] : []),
+    ...(redactedOutput ? [redactedOutput] : []),
+  ].join("; ");
+  const error = new Error(`${code}: ${detail}`);
+  return isSandboxDiskFullText(rawOutput) ? Object.assign(error, { code: "ENOSPC" }) : error;
+}
 
 function createConcurrencyLimiter(limit: number) {
   const maxActive = Math.max(1, limit);
@@ -280,17 +306,24 @@ let current = fs.realpathSync(workspace);
 if (!fs.lstatSync(current).isDirectory()) throw Error("unsafe_workspace_root");
 for (const segment of relative.split(path.sep)) {
   current = path.join(current, segment);
-  if (!fs.lstatSync(current, { throwIfNoEntry: false })) fs.mkdirSync(current, { mode: 0o700 });
+  if (!fs.lstatSync(current, { throwIfNoEntry: false })) {
+    try {
+      fs.mkdirSync(current, { mode: 0o700 });
+    } catch (error) {
+      if (!error || error.code !== "EEXIST") throw error;
+    }
+  }
   const stat = fs.lstatSync(current);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error("unsafe_codex_home");
 }
+fs.chmodSync(current, 0o700);
 for (const name of ["auth.json", "config.toml"]) {
   const file = fs.lstatSync(path.join(current, name), { throwIfNoEntry: false });
   if (file && (!file.isFile() || file.isSymbolicLink() || file.nlink > 1)) throw Error("unsafe_codex_launch_file");
 }
 `;
 
-const clearRemoteCodexSkills = `${validateRemoteCodexHome}
+const resetSkills = `
 const skills = path.join(current, "skills");
 function unseal(directory) {
   const stat = fs.lstatSync(directory);
@@ -310,6 +343,7 @@ if (fs.lstatSync(skills, { throwIfNoEntry: false })) {
 fs.mkdirSync(skills, { mode: 0o700 });
 fs.chmodSync(skills, 0o700);
 `;
+const clearRemoteCodexSkills = validateRemoteCodexHome + resetSkills;
 
 const prepareRemoteCodexRecoveryHome = `${validateRemoteCodexHome}
 if (process.argv[3] === "remove-auth") fs.rmSync(path.join(current, "auth.json"), { force: true });
@@ -321,6 +355,8 @@ process.stdout.write(skillsStat ? "skills_present\\n" : "skills_absent\\n");
 
 const mirrorRemoteCodexSkills = `${validateRemoteCodexHome}
 const crypto = require("node:crypto");
+const fromPackages = process.argv[3] === "packages";
+if (fromPackages) {${resetSkills}}
 const skills = path.join(current, "skills");
 const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
 if (!skillsStat || skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) throw Error("unsafe_skills_root");
@@ -328,7 +364,8 @@ const ctxRoot = path.resolve(process.argv[4]);
 if (!fs.lstatSync(ctxRoot, { throwIfNoEntry: false })) { process.stdout.write("mirror_unavailable\\n"); process.exit(0); }
 const realCtxRoot = fs.realpathSync(ctxRoot);
 if (!fs.lstatSync(realCtxRoot).isDirectory()) throw Error("unsafe_skill_source");
-const mappings = JSON.parse(process.argv[3]);
+if (fromPackages && realCtxRoot !== path.join(fs.realpathSync(workspace), path.relative(workspace, ctxRoot))) throw Error("unsafe_context");
+const mappings = JSON.parse(fromPackages ? fs.readFileSync(0, "utf8") : process.argv[3]);
 const resolvedSources = [];
 for (const item of mappings) {
   if (typeof item.runtimeName !== "string" || !item.runtimeName || item.runtimeName.includes("\\0") || path.isAbsolute(item.runtimeName)) throw Error("unsafe_skill_name");
@@ -368,7 +405,7 @@ function verifyAndCopyFile(srcRoot, dstRoot, relPath, expectedSha256, executable
     src = path.join(src, segments[i]);
     const st = fs.lstatSync(src);
     if (st.isSymbolicLink()) throw Error("unsafe_skill_source");
-    if (i < segments.length - 1 ? !st.isDirectory() : !st.isFile()) throw Error("unsafe_skill_source");
+    if (i < segments.length - 1 ? !st.isDirectory() : !st.isFile() || st.nlink !== 1) throw Error("unsafe_skill_source");
   }
   const dstParent = ensureParent(dstRoot, segments.slice(0, -1), createdDirs);
   const dst = path.join(dstParent, segments[segments.length - 1]);
@@ -396,10 +433,28 @@ for (const item of resolvedSources) {
   const segments = item.runtimeName.split("/");
   const parent = ensureParent(skills, segments.slice(0, -1), null);
   const dstRoot = path.join(parent, segments[segments.length - 1]);
-  fs.mkdirSync(dstRoot, { mode: 0o700 });
   const createdDirs = new Set([dstRoot]);
-  for (const [relPath, sha256Hex, executable] of item.files) {
-    verifyAndCopyFile(item.sourceDir, dstRoot, relPath, sha256Hex, executable, createdDirs);
+  if (fromPackages && item.files === null) {
+    // Runner just rebuilt this slot from a verified archive.
+    fs.cpSync(item.sourceDir, dstRoot, { recursive: true, mode: fs.constants.COPYFILE_FICLONE, filter(file) {
+      const st = fs.lstatSync(file);
+      if (!st.isDirectory() && (!st.isFile() || st.nlink !== 1)) throw Error("unsafe_skill_source");
+      return true;
+    }});
+  } else {
+    fs.mkdirSync(dstRoot, { mode: 0o700 });
+    for (const [relPath, sha256Hex, executable] of item.files) {
+      verifyAndCopyFile(item.sourceDir, dstRoot, relPath, sha256Hex, executable, createdDirs);
+    }
+  }
+  if (fromPackages) {
+    const entry = path.join(dstRoot, "SKILL.md");
+    const text = fs.readFileSync(entry, "utf8"), aligned = formatName(text, item.runtimeName);
+    if (aligned !== text) {
+      fs.chmodSync(entry, 0o600);
+      fs.writeFileSync(entry, aligned);
+      fs.chmodSync(entry, 0o444);
+    }
   }
   if (item.skillMdBase64 !== null) {
     const skillMdDst = path.join(dstRoot, "SKILL.md");
@@ -433,34 +488,118 @@ for (const runtimeName of names) {
 fs.chmodSync(skills, 0o700);
 `;
 
+// Ask once for the actual v1 digests in a retained session. Neither the
+// directory name (a short prefix) nor the last launch JSON proves its contents.
+const readRetainedSkills = `const fs = require("node:fs"), path = require("node:path");
+const hash = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+const root = process.argv[1];
+function digest([relative, count, bytes]) {
+  try {
+    const dir = path.join(root, relative);
+    if (fs.realpathSync(dir) !== path.join(fs.realpathSync(root), relative)) return null;
+    const files = [];
+    function walk(folder, prefix, depth) {
+      if (depth > 68 || !fs.lstatSync(folder).isDirectory()) throw Error();
+      const names = fs.readdirSync(folder);
+      if (!names.length || names.length > count) throw Error();
+      for (const name of names) {
+        const file = path.join(folder, name), stat = fs.lstatSync(file);
+        if (stat.isDirectory()) { walk(file, prefix + name + "/", depth + 1); continue; }
+        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o7222) || --count < 0 || (bytes -= stat.size) < 0) throw Error();
+        const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        try {
+          const opened = fs.fstatSync(fd);
+          if (!opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev || opened.size !== stat.size) throw Error();
+          const data = Buffer.alloc(stat.size);
+          if (fs.readSync(fd, data) !== stat.size) throw Error();
+          files.push({ path: prefix + name, sha256: hash(data), mode: stat.mode & 0o555, size: stat.size });
+        } finally { fs.closeSync(fd); }
+      }
+    }
+    walk(dir, "", 0);
+    if (count || bytes) return null;
+    return hash(JSON.stringify(files.sort((a, b) => a.path.localeCompare(b.path))));
+  } catch { return null; }
+}
+process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map(digest)));`;
+
+async function retainedSkillDigests(input: LaunchAssetsInput, context: NonNullable<LaunchAssetsInput["runtimeContext"]>) {
+  if (!input.retainedSession || !context.source.skills.length) return [];
+  const remaining = context.target.skills.flatMap(({ bundle }, index) =>
+    context.skillDelivery?.packages.has(index) ? [] : [{ index, bundle }]);
+  if (!remaining.length) return [];
+  const targets = remaining.map(({ bundle }) =>
+    [posix.relative(context.filesystemRoot, bundle.rootPath), bundle.fileCount, bundle.totalBytes] as const);
+  if (targets.some(([relative]) => !/^context\/skills\/\d+-[a-f0-9]{12}$/.test(relative))) return [];
+  const request = JSON.stringify(targets);
+  if (Buffer.byteLength(request) > 96 * 1024) return [];
+  try {
+    const result = await input.runner.execute({ command: "node",
+      args: ["-e", readRetainedSkills, context.filesystemRoot, request], bypassSession: true, timeoutMs: 5000 });
+    if (result.exitCode === 0 && !result.timedOut) {
+      const digests: unknown = JSON.parse(result.stdout);
+      if (Array.isArray(digests) && digests.length === targets.length) {
+        const retained: unknown[] = [];
+        remaining.forEach(({ index }, i) => { retained[index] = digests[i]; });
+        return retained;
+      }
+    }
+  } catch { /* A provider without a usable probe uses the normal transfer. */ }
+  return [];
+}
+
 export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise<void> {
   const measure = async (name: string, operation: () => Promise<void>) =>
     input.trace ? input.trace.measure(name, operation) : operation();
-  const materializeLaunchState = () => measure("harness_state.launch_material", async () => {
-    for (const directory of input.persistenceDirectories) {
-      if (directory.location !== "filesystem") continue;
-      const targetPath = directory.targetPath;
-      if (!targetPath) throw new Error("runner_harness_state_mismatch: bootstrap_target_unavailable");
-      const escapedTarget = targetPath.replaceAll("'", "'\\''");
-      const created = await input.runner.execute({
-        command: "sh",
-        args: ["-c", `umask 077; install -d -m 0700 '${escapedTarget}'`],
-        bypassSession: true,
-        timeoutMs: 10_000,
-      });
-      if (created.exitCode !== 0 || created.timedOut) {
-        throw remoteStagingFailure("runner_remote_directory_staging_failed", created);
+  const allowConcurrent =
+    input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true;
+  const materializeLaunchState = (alreadyValidatedDirs?: ReadonlySet<string>) =>
+    measure("harness_state.launch_material", async () => {
+      const filesystemDirs: Array<{ name: string; targetPath: string }> = [];
+      for (const directory of input.persistenceDirectories) {
+        if (directory.location !== "filesystem") continue;
+        if (!directory.targetPath) throw new Error("runner_harness_state_mismatch: bootstrap_target_unavailable");
+        filesystemDirs.push({ name: directory.name, targetPath: directory.targetPath });
       }
-      if (directory.name !== "codex-home") continue;
-      const localDirectory = resolve(input.root, directory.name);
-      for (const name of input.scope === "recovery" ? ["config.toml", "auth.json"] : ["auth.json", "config.toml"]) {
-        const sourcePath = resolve(localDirectory, name);
-        if (input.scope === "recovery" && name === "config.toml" && !existsSync(sourcePath)) throw new Error("runner_remote_codex_recovery_config_missing");
-        if (!existsSync(sourcePath)) continue;
-        await input.stageFile({ sourcePath, targetPath: posix.join(targetPath, name), mode: 0o600 });
+      const dirsToCreate = filesystemDirs
+        .map(dir => dir.targetPath)
+        .filter(targetPath => !alreadyValidatedDirs?.has(targetPath));
+      if (dirsToCreate.length > 0) {
+        const escapedTargets = dirsToCreate.map(path => `'${path.replaceAll("'", "'\\''")}'`).join(" ");
+        const created = await input.runner.execute({
+          command: "sh",
+          args: ["-c", `umask 077; install -d -m 0700 ${escapedTargets}`],
+          bypassSession: true,
+          timeoutMs: 10_000,
+        });
+        if (created.exitCode !== 0 || created.timedOut) {
+          throw remoteStagingFailure("runner_remote_directory_staging_failed", created);
+        }
       }
-    }
-  });
+      const filesToStage: StageAsset[] = [];
+      for (const directory of filesystemDirs) {
+        if (directory.name !== "codex-home") continue;
+        const localDirectory = resolve(input.root, directory.name);
+        for (const name of input.scope === "recovery" ? ["config.toml", "auth.json"] : ["auth.json", "config.toml"]) {
+          const sourcePath = resolve(localDirectory, name);
+          if (input.scope === "recovery" && name === "config.toml" && !existsSync(sourcePath)) {
+            throw new Error("runner_remote_codex_recovery_config_missing");
+          }
+          if (!existsSync(sourcePath)) continue;
+          filesToStage.push({ sourcePath, targetPath: posix.join(directory.targetPath, name), mode: 0o600 });
+        }
+      }
+      if (allowConcurrent && input.scope !== "recovery" && filesToStage.length > 1) {
+        const outcomes = await Promise.allSettled(filesToStage.map(asset => input.stageFile(asset)));
+        for (const outcome of outcomes) {
+          if (outcome.status === "rejected") throw outcome.reason;
+        }
+      } else {
+        for (const asset of filesToStage) {
+          await input.stageFile(asset);
+        }
+      }
+    });
   if (input.scope === "recovery") {
     const home = input.persistenceDirectories.find(directory => directory.name === "codex-home" && directory.location === "filesystem");
     if (!home?.targetPath || !input.isolatedCodexSkills) throw new Error("runner_remote_codex_credentials_path_invalid");
@@ -471,8 +610,10 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       bypassSession: true,
       timeoutMs: 10_000,
     });
-    if (validated.exitCode !== 0 || validated.timedOut) throw new Error("runner_remote_codex_credentials_path_invalid");
-    await materializeLaunchState();
+    if (validated.exitCode !== 0 || validated.timedOut) {
+      throw remoteCodexCommandFailure("runner_remote_codex_credentials_path_invalid", validated);
+    }
+    await materializeLaunchState(new Set([home.targetPath]));
     const localSkillsPath = resolve(input.root, "codex-home", "skills");
     if (validated.stdout.trim() === "skills_absent") {
       if (!existsSync(localSkillsPath) && input.runtimeContext && input.runtimeContext.source.skills.length > 0) {
@@ -494,7 +635,9 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
             bypassSession: true,
             timeoutMs: 10_000,
           });
-          if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+          if (cleared.exitCode !== 0 || cleared.timedOut) {
+            throw remoteCodexCommandFailure("runner_remote_codex_skills_reset_failed", cleared);
+          }
           await input.stageDirectory({
             sourcePath: localSkillsPath,
             targetPath: posix.join(home.targetPath!, "skills"),
@@ -505,8 +648,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     }
     return;
   }
-  const allowConcurrent =
-    input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true;
+  const delivery = input.runtimeContext?.skillDelivery;
+  const usePackages = Boolean(delivery?.packages.size);
   const stageRuntimeContext = async () => {
     const context = input.runtimeContext;
     if (!context) return;
@@ -516,27 +659,26 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         targetPath: context.target.instructions.bundle.rootPath,
         mode: 0o555,
       });
-      if (allowConcurrent) {
-        await runWithConcurrency(
-          context.source.skills,
-          RUNTIME_CONTEXT_STAGE_CONCURRENCY,
-          async (skill, index) => {
-            await input.stageDirectory({
-              sourcePath: skill.bundle.rootPath,
-              targetPath: context.target.skills[index]!.bundle.rootPath,
-              mode: 0o555,
-            });
-          },
-        );
-      } else {
-        for (let index = 0; index < context.source.skills.length; index += 1) {
+      if (delivery) {
+        // The fallback buffers an entire base64 file. Only overlap native
+        // uploads on transports that explicitly allow concurrent sync.
+        const limit = allowConcurrent && input.runner.syncIn ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1;
+        await deliverSkillPackages(delivery, context.filesystemRoot, input.runner, input.stageFile,
+          jobs => runWithConcurrency(jobs, limit, job => job()));
+      }
+      const retained = await retainedSkillDigests(input, context);
+      await runWithConcurrency(
+        context.source.skills,
+        allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,
+        async (skill, index) => {
+          if (delivery?.packages.has(index) || retained[index] === skill.bundle.digest) return;
           await input.stageDirectory({
-            sourcePath: context.source.skills[index]!.bundle.rootPath,
+            sourcePath: skill.bundle.rootPath,
             targetPath: context.target.skills[index]!.bundle.rootPath,
             mode: 0o555,
           });
-        }
-      }
+        },
+      );
       await input.stageFile({
         sourcePath: resolve(input.root, "runtime-context.json"),
         targetPath: posix.join(context.filesystemRoot, "runtime-context.json"),
@@ -555,7 +697,10 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     };
   })();
   const verifyCodexSkills = async () => {
-    if (!codexSkillsContext) return;
+    if (!codexSkillsContext || usePackages) return;
+    if (input.runtimeContext?.deferredSkills) {
+      await materializeNativeRuntimeSkills(input.runtimeContext.source, codexSkillsContext.sourcePath);
+    }
     await measure("stage.asset.codex_skills.verify", () =>
       assertSelectedSkillsTree(
         codexSkillsContext.sourcePath,
@@ -566,11 +711,14 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     if (!codexSkillsContext) return;
     const cleared = await input.runner.execute({
       command: "node",
-      args: ["-e", clearRemoteCodexSkills, codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot],
+      args: ["-e", usePackages ? validateRemoteCodexHome : clearRemoteCodexSkills,
+        codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot],
       bypassSession: true,
       timeoutMs: 10_000,
     });
-    if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+    if (cleared.exitCode !== 0 || cleared.timedOut) {
+      throw remoteCodexCommandFailure("runner_remote_codex_skills_reset_failed", cleared);
+    }
   };
   const uploadCodexSkills = async () => {
     if (!codexSkillsContext) return;
@@ -587,6 +735,37 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     const context = input.runtimeContext;
     if (!context || context.source.skills.length === 0) {
       await uploadCodexSkills();
+      return;
+    }
+    if (usePackages && delivery) {
+      const format = remoteSkillNameFormatter(context.target, codexSkillsContext.targetPath);
+      // A failed archive acquisition also falls back to a directory. Only
+      // Runner-installed slots may be copied whole from a retained workspace.
+      const limit = createConcurrencyLimiter(SKILLS_TREE_VERIFY_CONCURRENCY);
+      const mappings = await Promise.all(context.target.skills.map(async (skill, index) => {
+        let files: ApprovedMirrorFile[] | null = null;
+        const installed = delivery.packages.get(index)?.reference;
+        if (installed) {
+          const slot = posix.join(context.filesystemRoot, "context/skills", index + "-" + installed.digest.slice(0, 12));
+          if (installed.index !== index || skill.bundle.digest !== installed.digest || skill.bundle.rootPath !== slot) {
+            throw new Error("runner_skill_assignment_failed");
+          }
+        } else {
+          const { readLocalManifest } = await import("./runtime-skill-preservation.js");
+          const { entries } = await limit(() => readLocalManifest(context.source.skills[index]!.bundle));
+          files = entries.map(file => [file.path, file.sha256, file.mode & 0o111 ? 1 : 0]);
+        }
+        return { runtimeName: skill.runtimeName, sourceRemotePath: skill.bundle.rootPath, files };
+      }));
+      const projected = await input.runner.execute({
+        command: "node", args: ["-e", `const formatName = ${format};\n${mirrorRemoteCodexSkills}`,
+          codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot, "packages", posix.join(context.filesystemRoot, "context")],
+        stdin: JSON.stringify(mappings),
+        bypassSession: true, timeoutMs: 30_000,
+      });
+      if (projected.exitCode !== 0 || projected.timedOut || projected.stdout.trim() !== "mirrored") {
+        throw remoteCodexCommandFailure("runner_skill_assignment_failed", projected);
+      }
       return;
     }
     const mirrorable: Array<{ runtimeName: string; sourceRemotePath: string; files: ApprovedMirrorFile[]; skillMdBase64?: string }> = [];
@@ -638,7 +817,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       timeoutMs: 10_000,
     });
     if (mirrored.exitCode !== 0 || mirrored.timedOut) {
-      throw new Error("runner_remote_codex_skills_mirror_failed");
+      throw remoteCodexCommandFailure("runner_remote_codex_skills_mirror_failed", mirrored);
     }
     if (mirrored.stdout.trim() !== "mirrored") {
       await uploadCodexSkills();
@@ -669,15 +848,24 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         timeoutMs: 10_000,
       });
       if (sealed.exitCode !== 0 || sealed.timedOut) {
-        throw new Error("runner_remote_codex_skills_mirror_failed");
+        throw remoteCodexCommandFailure("runner_remote_codex_skills_mirror_failed", sealed);
       }
     }
+  };
+  const stageCaBundle = async () => {
+    if (!input.caBundleMapping) return;
+    const mapping = input.caBundleMapping;
+    await measure("stage.asset.ca_bundle", () => input.stageFile({ ...mapping, mode: 0o600 }));
   };
   await verifyCodexSkills();
   if (allowConcurrent) {
     const prepareCodexHome = async () => {
-      if (codexSkillsContext) await clearCodexSkills();
-      await materializeLaunchState();
+      if (codexSkillsContext) {
+        await clearCodexSkills();
+        await materializeLaunchState(new Set([codexSkillsContext.targetPath]));
+      } else {
+        await materializeLaunchState();
+      }
     };
     const outcomes = await Promise.allSettled([prepareCodexHome(), stageRuntimeContext()]);
     for (const outcome of outcomes) {
@@ -689,15 +877,14 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
   } else {
     if (codexSkillsContext) {
       await clearCodexSkills();
+      await materializeLaunchState(new Set([codexSkillsContext.targetPath]));
+    } else {
+      await materializeLaunchState();
     }
-    await materializeLaunchState();
     await stageRuntimeContext();
     if (codexSkillsContext) {
       await measure("stage.asset.codex_skills", () => stageCodexSkillsAfterRuntimeContext());
     }
   }
-  if (input.caBundleMapping) {
-    const mapping = input.caBundleMapping;
-    await measure("stage.asset.ca_bundle", () => input.stageFile({ ...mapping, mode: 0o600 }));
-  }
+  await stageCaBundle();
 }

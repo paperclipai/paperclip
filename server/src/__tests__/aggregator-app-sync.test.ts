@@ -6,6 +6,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { companies, companyMemberships, connectionGrants, createDb, toolApplications, toolCatalogEntries, toolConnections, toolConnectionAppSnapshots, toolConnectionAppSyncs } from "@paperclipai/db";
 import { toolAccessService } from "../services/tool-access.js";
+import { createAggregatorAccounts } from "../services/tool-access/catalog/aggregator-accounts.js";
 import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";
 import { secretService } from "../services/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -602,5 +603,132 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     const syncRows = await db.select().from(toolConnectionAppSyncs).where(eq(toolConnectionAppSyncs.connectionId, connection.id));
     expect(syncRows).toHaveLength(1);
     expect(syncRows[0]?.status).toBe("ready");
+  });
+
+  it("reads Arcade vault grant only once during listAggregatorApps and runs discovery probe concurrently with app sync load", async () => {
+    const f = await fixture("arcade");
+    await db
+      .update(toolConnections)
+      .set({ authKind: "oauth", credentialPolicy: "shared" })
+      .where(eq(toolConnections.id, f.connection.id));
+
+    const capture = await captureClientQueries(db, () =>
+      f.access.listAggregatorApps(f.connection.id, f.actor),
+    );
+    expect(capture.result.discovery.availability).toBe("setup_required");
+    // One vaultGrantForConnection call checks user grant then organization grant (2 queries total, down from 4).
+    const grantQueries = capture.queries.filter((q) => q.query.includes('"connection_grants"'));
+    expect(grantQueries).toHaveLength(2);
+
+    // Also prove Arcade OAuth calls vaultGrantForConnection exactly once (reused by aggregatorDiscoveryState)
+    const arcadeVaultSpy = vi.fn(async () => null);
+    const fakeArcadeSelect = () => ({
+      from: () => ({
+        where: () => {
+          const promise = Promise.resolve([]);
+          return Object.assign(promise, { orderBy: () => promise });
+        },
+      }),
+    });
+    const arcadeAccounts = createAggregatorAccounts(
+      { select: fakeArcadeSelect, execute: vi.fn(async () => []) } as unknown as ReturnType<typeof createDb>,
+      {
+        options: {},
+        secrets: {} as never,
+        audit: vi.fn() as never,
+        credentials: {
+          vaultGrantForConnection: arcadeVaultSpy,
+          resolveCredentialHeaders: vi.fn() as never,
+          resolvedRemoteEndpoint: vi.fn() as never,
+        } as never,
+        getConnectionRow: vi.fn() as never,
+        requestRemoteHttpEndpoint: vi.fn() as never,
+        remoteTools: vi.fn() as never,
+      },
+    );
+    const arcadeConn = {
+      id: "conn-arcade-1",
+      companyId: "company-1",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      credentialSecretRefs: [],
+      config: { sourceTemplateKey: "arcade", url: "https://api.arcade.dev/mcp/test" },
+    } as unknown as typeof toolConnections.$inferSelect;
+    await arcadeAccounts.listAggregatorApps(arcadeConn, { actorType: "user", actorId: "user-1" });
+    expect(arcadeVaultSpy).toHaveBeenCalledTimes(1);
+
+    // Prove hasActiveDiscoveryTool runs concurrently with loadComposioAppsAndSync (without waiting for vaultGrantForConnection)
+    let releaseGrant!: () => void;
+    const grantGate = new Promise<void>((resolve) => { releaseGrant = resolve; });
+    let discoveryExecutedWhileGrantPending = false;
+    let grantResolved = false;
+
+    const fakeSelect = () => ({
+      from: () => ({
+        where: () => {
+          const promise = Promise.resolve([]);
+          return Object.assign(promise, { orderBy: () => promise });
+        },
+      }),
+    });
+    const fakeDb = {
+      select: fakeSelect,
+      execute: vi.fn(async () => {
+        if (!grantResolved) {
+          discoveryExecutedWhileGrantPending = true;
+          releaseGrant();
+        }
+        return [{ hasDiscoveryTool: true }];
+      }),
+    } as unknown as ReturnType<typeof createDb>;
+
+    const fakeConnection = {
+      id: "conn-1",
+      companyId: "company-1",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      credentialSecretRefs: [],
+      config: { sourceTemplateKey: "composio", url: "https://composio.example/mcp" },
+    } as unknown as typeof toolConnections.$inferSelect;
+
+    const accounts = createAggregatorAccounts(fakeDb, {
+      options: {},
+      secrets: {} as never,
+      audit: vi.fn() as never,
+      credentials: {
+        vaultGrantForConnection: vi.fn(async () => {
+          await grantGate;
+          grantResolved = true;
+          return null;
+        }),
+        resolveCredentialHeaders: vi.fn() as never,
+        resolvedRemoteEndpoint: vi.fn() as never,
+      } as never,
+      getConnectionRow: vi.fn(async () => fakeConnection),
+      requestRemoteHttpEndpoint: vi.fn() as never,
+      remoteTools: vi.fn() as never,
+    });
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const raceResult = await Promise.race([
+      accounts.listAggregatorApps(fakeConnection, { actorType: "user", actorId: "user-1" }),
+      new Promise<"timed_out">((resolve) => {
+        timer = setTimeout(() => {
+          releaseGrant();
+          resolve("timed_out");
+        }, 500);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+
+    expect(raceResult).not.toBe("timed_out");
+    expect(discoveryExecutedWhileGrantPending).toBe(true);
   });
 });

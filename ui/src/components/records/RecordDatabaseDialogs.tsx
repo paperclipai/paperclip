@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { RecordDialogFooter } from "./RecordPrimitives";
 import { slugifyPathSegment, splitDatabaseFolderAndLeaf } from "./record-utils";
@@ -82,7 +83,7 @@ export function RenameFolderDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
+      <DialogContent aria-describedby={undefined} className={cn("sm:max-w-sm", ANALYTICS_WORK_CONTENT_CLASS)}>
         <DialogHeader>
           <DialogTitle>Rename folder</DialogTitle>
         </DialogHeader>
@@ -207,7 +208,7 @@ export function EditDatabaseDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent aria-describedby={undefined} className="sm:max-w-md">
+      <DialogContent aria-describedby={undefined} className={cn("sm:max-w-md", ANALYTICS_WORK_CONTENT_CLASS)}>
         <DialogHeader>
           <DialogTitle>Edit database</DialogTitle>
         </DialogHeader>
@@ -356,7 +357,7 @@ export function AddViewDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
+      <DialogContent aria-describedby={undefined} className={cn("sm:max-w-sm", ANALYTICS_WORK_CONTENT_CLASS)}>
         <DialogHeader>
           <DialogTitle>New view</DialogTitle>
         </DialogHeader>
@@ -476,7 +477,7 @@ export function RecordDatabaseViewTabs({
 }) {
   return (
     <div
-      className="flex flex-wrap items-center gap-1"
+      className={cn("flex flex-wrap items-center gap-1", ANALYTICS_WORK_CONTENT_CLASS)}
       role="tablist"
       aria-label="Database views"
     >

@@ -4,15 +4,20 @@ import {
   createInMemoryPaperclipBackend,
   paperclip,
 } from "./sdk/index.js";
+import { matchesMemoryRecordClause } from "./sdk/records.js";
 import {
+  canonicalizeRecordViewFilters,
   computeRecordNaturalKeyHash,
   deriveRecordDatabaseFolders,
   deriveRecordDatabaseJsonSchema,
   findRecordDatabasePathCollision,
   flattenRecordDatabaseFolders,
+  isRecordIdFilterField,
   mergeNormalizedRecordValues,
   normalizeRecordPropertiesInput,
   projectRecordPropertiesOutput,
+  projectRecordViewFilters,
+  resolveBuiltinRecordIdFilterField,
   sha256Hex,
   type RecordSchemaColumnLike,
 } from "./records-schema.js";
@@ -1243,5 +1248,200 @@ describe("@paperclipai/shared/sdk board.records", () => {
     });
     expect(archivedFound.id).toBe(createdId);
     expect(archivedFound.archivedAt).not.toBeNull();
+  });
+
+  it("canonicalizes, projects, and evaluates builtin recordId filters without shadowing custom id columns", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const canonical = canonicalizeRecordViewFilters(
+      [{ field: "ID", operator: "in", value: [id1, id2] }],
+      [],
+    );
+    expect(canonical).toEqual({
+      ok: true,
+      filters: [{ field: "recordId", operator: "in", value: [id1, id2] }],
+    });
+    expect(projectRecordViewFilters([{ field: "ID", operator: "eq", value: id1 }], [])).toEqual([
+      { field: "recordId", operator: "eq", value: id1 },
+    ]);
+
+    const customIdCol: RecordSchemaColumnLike = {
+      id: "00000000-0000-0000-0000-000000000999",
+      key: "id",
+      name: "External ID",
+      kind: "text",
+      config: null,
+      required: false,
+    };
+    expect(
+      canonicalizeRecordViewFilters(
+        [
+          { field: "id", operator: "eq", value: "INV-001" },
+          { field: "recordId", operator: "in", value: [id1, id2] },
+        ],
+        [customIdCol],
+      ),
+    ).toEqual({
+      ok: true,
+      filters: [
+        { field: customIdCol.id, operator: "eq", value: "INV-001" },
+        { field: "recordId", operator: "in", value: [id1, id2] },
+      ],
+    });
+    expect(
+      projectRecordViewFilters(
+        [
+          { field: customIdCol.id, operator: "eq", value: "INV-001" },
+          { field: "recordId", operator: "eq", value: id1 },
+        ],
+        [customIdCol],
+      ),
+    ).toEqual([
+      { field: "id", operator: "eq", value: "INV-001" },
+      { field: "recordId", operator: "eq", value: id1 },
+    ]);
+
+    // Custom column keyed `recordid` must not be hijacked by camelCase `recordId` filters
+    const customRecordidCol: RecordSchemaColumnLike = {
+      id: "00000000-0000-0000-0000-000000000998",
+      key: "recordid",
+      name: "Legacy Record ID",
+      kind: "text",
+      config: null,
+      required: false,
+    };
+    expect(isRecordIdFilterField("recordId", [customRecordidCol])).toBe(false);
+    expect(isRecordIdFilterField("record_id", [customRecordidCol])).toBe(true);
+    expect(resolveBuiltinRecordIdFilterField([customRecordidCol])).toBe("record_id");
+
+    // Three-way collision: custom `id`, `recordid`, and `record_id` all exist simultaneously
+    const customRecordSnakeIdCol: RecordSchemaColumnLike = {
+      id: "00000000-0000-0000-0000-000000000997",
+      key: "record_id",
+      name: "Snake Record ID",
+      kind: "text",
+      config: null,
+      required: false,
+    };
+    const allThreeCustomIdCols = [customIdCol, customRecordidCol, customRecordSnakeIdCol];
+    expect(isRecordIdFilterField("id", allThreeCustomIdCols)).toBe(false);
+    expect(isRecordIdFilterField("recordId", allThreeCustomIdCols)).toBe(false);
+    expect(isRecordIdFilterField("record_id", allThreeCustomIdCols)).toBe(false);
+    expect(isRecordIdFilterField("$recordId", allThreeCustomIdCols)).toBe(true);
+    expect(resolveBuiltinRecordIdFilterField(allThreeCustomIdCols)).toBe("$recordId");
+    expect(
+      canonicalizeRecordViewFilters(
+        [{ field: "$recordId", operator: "eq", value: id1 }],
+        allThreeCustomIdCols,
+      ),
+    ).toEqual({
+      ok: true,
+      filters: [{ field: "$recordId", operator: "eq", value: id1 }],
+    });
+    expect(
+      canonicalizeRecordViewFilters(
+        [
+          { field: "recordId", operator: "eq", value: "LEG-01" },
+          { field: "id", operator: "eq", value: id1 },
+        ],
+        [customRecordidCol],
+      ),
+    ).toEqual({
+      ok: true,
+      filters: [
+        { field: customRecordidCol.id, operator: "eq", value: "LEG-01" },
+        { field: "record_id", operator: "eq", value: id1 },
+      ],
+    });
+
+    // In-memory SDK matcher parity for eq, neq, in, not_in, and custom column shadowing
+    const memRec = {
+      id: id1,
+      companyId: "co-1",
+      databaseId: "db-1",
+      databasePath: "items",
+      recordKey: null,
+      title: "Item 1",
+      values: { [customRecordidCol.id]: "LEG-01" },
+      properties: { recordid: "LEG-01" },
+      generation: 1,
+      position: 0,
+      archivedAt: null,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    } as unknown as Parameters<typeof matchesMemoryRecordClause>[0];
+
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "eq",
+        value: ` ${id1.toUpperCase()} `,
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "eq",
+        value: "not-a-uuid",
+      }),
+    ).toBe(false);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "neq",
+        value: id2,
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "recordId",
+        operator: "neq",
+        value: id1.toUpperCase(),
+      }),
+    ).toBe(false);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "id",
+        operator: "in",
+        value: [id1.toUpperCase(), id2],
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "id",
+        operator: "not_in",
+        value: [id2],
+      }),
+    ).toBe(true);
+    expect(
+      matchesMemoryRecordClause(memRec, [], {
+        field: "id",
+        operator: "not_in",
+        value: [id1.toUpperCase()],
+      }),
+    ).toBe(false);
+    expect(
+      matchesMemoryRecordClause(
+        memRec,
+        [
+          {
+            ...customRecordidCol,
+            required: false,
+            companyId: "co-1",
+            databaseId: "db-1",
+            description: null,
+            position: 0,
+            config: {},
+            relationTargetDatabaseId: null,
+            pairedColumnId: null,
+            isCanonicalEdgeOwner: false,
+            archivedAt: null,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+        { field: "recordid", operator: "eq", value: "LEG-01" },
+      ),
+    ).toBe(true);
   });
 });

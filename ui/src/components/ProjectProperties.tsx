@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { authApi } from "@/api/auth";
 import { accessApi } from "@/api/access";
 import { canManageProjectPrivacy } from "@/lib/issuePrivacy";
@@ -92,7 +93,7 @@ function SaveIndicator({ state }: { state: ProjectFieldSaveState }) {
   }
   if (state === "saved") {
     return (
-      <span className="inline-flex items-center gap-1 text-(length:--text-micro) text-green-600 dark:text-green-400">
+      <span className={`inline-flex items-center gap-1 text-(length:--text-micro) ${uiStyle("text-green-600 dark:text-green-400", "text-success")}`}>
         <Check className="h-3 w-3" />
         Saved
       </span>
@@ -472,7 +473,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
               value={project.name}
               onCommit={(name) => commitField("name", { name })}
               immediate
-              className="w-full rounded border border-border bg-transparent px-2 py-1 text-sm outline-none"
+              className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-sm outline-none", "field-outline bg-transparent px-2 py-1 text-sm")}`}
               placeholder="Project name"
             />
           ) : (
@@ -679,9 +680,9 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                           className={cn(
                             "px-1.5 text-(length:--text-nano) uppercase tracking-wide",
                             service.status === "running"
-                              ? "bg-green-500/15 text-green-700 dark:text-green-300"
+                              ? uiStyle("bg-green-500/15 text-green-700 dark:text-green-300", "bg-success-surface text-success")
                               : service.status === "failed"
-                                ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                                ? uiStyle("bg-red-500/15 text-red-700 dark:text-red-300", "bg-danger-surface text-destructive")
                                 : "bg-muted text-muted-foreground",
                           )}
                         >
@@ -727,7 +728,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
             <div className="space-y-1.5 rounded-md border border-border p-2">
               <div className="flex items-center gap-2">
                 <input
-                  className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs font-mono outline-none"
+                  className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
                   value={workspaceCwd}
                   onChange={(e) => setWorkspaceCwd(e.target.value)}
                   placeholder="/absolute/path/to/workspace"
@@ -882,7 +883,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                       </div>
                       {onUpdate || onFieldUpdate ? (
                         <select
-                          className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs outline-none"
+                          className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs outline-none", "field-outline bg-transparent px-2 py-1 text-xs")}`}
                           aria-label="Shared workspace concurrency"
                           value={executionWorkspaceSharedConcurrency}
                           onChange={(e) =>
@@ -951,7 +952,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                                 })!,
                               })}
                             immediate
-                            className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs font-mono outline-none"
+                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
                             placeholder="origin/main"
                           />
                         </div>
@@ -975,7 +976,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                                 })!,
                               })}
                             immediate
-                            className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs font-mono outline-none"
+                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
                             placeholder="{{issue.identifier}}-{{slug}}"
                           />
                         </div>
@@ -999,7 +1000,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                                 })!,
                               })}
                             immediate
-                            className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs font-mono outline-none"
+                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
                             placeholder=".paperclip/worktrees"
                           />
                         </div>
@@ -1023,7 +1024,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                                 })!,
                               })}
                             immediate
-                            className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs font-mono outline-none"
+                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
                             placeholder="bash ./scripts/provision-worktree.sh"
                           />
                         </div>
@@ -1047,7 +1048,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                                 })!,
                               })}
                             immediate
-                            className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs font-mono outline-none"
+                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
                             placeholder="bash ./scripts/provision-worktree-runtime.sh"
                           />
                           <p className="mt-1 text-xs text-muted-foreground">
@@ -1074,7 +1075,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                                 })!,
                               })}
                             immediate
-                            className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs font-mono outline-none"
+                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
                             placeholder="bash ./scripts/teardown-worktree.sh"
                           />
                         </div>

@@ -348,6 +348,15 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(corruptRes.headers["etag"]).toBe(`"${corruptAtt.sha256}"`);
     expect(Buffer.from(corruptRes.body)).toEqual(corruptBytes);
 
+    const corruptWebpRes = await request(app)
+      .get("/api/attachments/att-corrupt/content?size=256")
+      .set("Accept", "image/webp")
+      .expect(200);
+    expect(corruptWebpRes.headers["accept-ranges"]).toBe("bytes");
+    expect(corruptWebpRes.headers["etag"]).toBe(`"${corruptAtt.sha256}"`);
+    expect(corruptWebpRes.headers["content-type"]).toBe("image/png");
+    expect(Buffer.from(corruptWebpRes.body)).toEqual(corruptBytes);
+
     // Authz failure returns 404 even when ?size=invalid (no parameter-validation oracle).
     mockAccessService.decide.mockResolvedValueOnce({ allowed: false, explanation: "Denied" });
     await request(app).get("/api/attachments/att-corrupt/content?size=invalid").expect(404);
@@ -472,5 +481,115 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     expect(cached1600.headers["etag"]).toBe(`"${sha}-s1600"`);
     expect(Buffer.from(cached1600.body)).toEqual(body1600);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
+  });
+
+  it("negotiates image/webp on ?size= thumbnails when Accept includes image/webp without cross-poisoning PNG cache or ETags", async () => {
+    const width = 900;
+    const height = 600;
+    const raw = Buffer.allocUnsafe(width * height * 4);
+    let seed = 0x2468ace1;
+    for (let i = 0; i < raw.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      raw[i] = seed & 0xff;
+      raw[i + 1] = (seed >>> 8) & 0xff;
+      raw[i + 2] = (seed >>> 16) & 0xff;
+      raw[i + 3] = 255;
+    }
+    const largePng = await sharp(raw, { raw: { width, height, channels: 4 } })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    const sha = sha256Hex(largePng);
+    const attachment = makeAttachment({
+      id: "att-webp-neg",
+      objectKey: "company-1/issues/issue-1/webp-neg.png",
+      contentType: "image/png",
+      byteSize: largePng.byteLength,
+      sha256: sha,
+      originalFilename: "webp-neg.png",
+    });
+    mockIssueService.getAttachmentById.mockResolvedValue(attachment);
+
+    const storage = createStorage(
+      new Map([[attachment.objectKey, { body: largePng, contentType: "image/png" }]]),
+    );
+    const app = await createApp(storage);
+
+    const webpRes = await request(app)
+      .get("/api/attachments/att-webp-neg/content?size=512")
+      .set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+      .expect(200);
+    expect(webpRes.headers["content-type"]).toBe("image/webp");
+    expect(webpRes.headers["vary"]).toContain("Accept");
+    expect(webpRes.headers["etag"]).toBe(`"${sha}-s512-webp"`);
+    const webpBody = Buffer.from(webpRes.body);
+    const webpMeta = await sharp(webpBody).metadata();
+    expect(webpMeta.format).toBe("webp");
+    expect(webpMeta.width).toBeLessThanOrEqual(512);
+    expect(webpMeta.height).toBeLessThanOrEqual(512);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    const webp304 = await request(app)
+      .get("/api/attachments/att-webp-neg/content?size=512")
+      .set("Accept", "image/webp")
+      .set("If-None-Match", `"${sha}-s512-webp"`)
+      .expect(304);
+    expect(webp304.headers["etag"]).toBe(`"${sha}-s512-webp"`);
+    expect(webp304.headers["vary"]).toContain("Accept");
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    const pngRes = await request(app)
+      .get("/api/attachments/att-webp-neg/content?size=512")
+      .set("Accept", "image/png")
+      .set("If-None-Match", `"${sha}-s512-webp"`)
+      .expect(200);
+    expect(pngRes.headers["content-type"]).toBe("image/png");
+    expect(pngRes.headers["vary"]).toContain("Accept");
+    expect(pngRes.headers["etag"]).toBe(`"${sha}-s512"`);
+    const pngBody = Buffer.from(pngRes.body);
+    const pngMeta = await sharp(pngBody).metadata();
+    expect(pngMeta.format).toBe("png");
+    expect(webpBody.byteLength).toBeLessThan(pngBody.byteLength / 2);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    const wildcardRes = await request(app)
+      .get("/api/attachments/att-webp-neg/content?size=512")
+      .set("Accept", "*/*")
+      .expect(200);
+    expect(wildcardRes.headers["content-type"]).toBe("image/png");
+    expect(wildcardRes.headers["etag"]).toBe(`"${sha}-s512"`);
+    expect(wildcardRes.headers["vary"]).toContain("Accept");
+
+    const rejectedWebpRes = await request(app)
+      .get("/api/attachments/att-webp-neg/content?size=512")
+      .set("Accept", "image/webp;q=0, image/png;q=1")
+      .expect(200);
+    expect(rejectedWebpRes.headers["content-type"]).toBe("image/png");
+    expect(rejectedWebpRes.headers["etag"]).toBe(`"${sha}-s512"`);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    const cachedWebp = await request(app)
+      .get("/api/attachments/att-webp-neg/content?size=512")
+      .set("Accept", "image/webp")
+      .expect(200);
+    expect(cachedWebp.headers["content-type"]).toBe("image/webp");
+    expect(Buffer.from(cachedWebp.body)).toEqual(webpBody);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    const rawRes = await request(app)
+      .get("/api/attachments/att-webp-neg/content")
+      .set("Accept", "image/webp")
+      .expect(200);
+    expect(rawRes.headers["content-type"]).toBe("image/png");
+    expect(rawRes.headers["etag"]).toBe(`"${sha}"`);
+    expect(Buffer.from(rawRes.body).byteLength).toBe(largePng.byteLength);
+
+    const downloadRes = await request(app)
+      .get("/api/attachments/att-webp-neg/content?download=1&size=512")
+      .set("Accept", "image/webp")
+      .expect(200);
+    expect(downloadRes.headers["content-type"]).toBe("image/png");
+    expect(downloadRes.headers["content-disposition"]).toBe('attachment; filename="webp-neg.png"');
+    expect(downloadRes.headers["etag"]).toBe(`"${sha}"`);
+    expect(Buffer.from(downloadRes.body).byteLength).toBe(largePng.byteLength);
   });
 });

@@ -462,7 +462,7 @@ describe("NativeExecutionInputV1", () => {
       agentServerVersion: "0.73.0",
       agentProfileVersion: 1,
       agentRuntimePackage: "@anthropic-ai/claude-agent-sdk",
-      agentRuntimeVersion: "0.3.328",
+      agentRuntimeVersion: "0.3.354",
     };
     const saved = {
       ...input,
@@ -826,6 +826,7 @@ describe("native task context ownership", () => {
     ] };
     const completeInput = parseNativeExecutionInput({
       ...execution,
+      resumedTaskPrompt: "Continue this task.",
       completionContract: { ...execution.completionContract, contract },
       completionSources: { promptSha256: createHash("sha256").update(execution.task.prompt).digest("hex"), contractRevision: contract.revision, criteria: [{ id: "objective", source }] },
     });
@@ -837,6 +838,14 @@ describe("native task context ownership", () => {
       { id: "independent", requirement: "Also report a measured result." },
     ]);
     expect(completeInput.completionContract).toEqual(before);
+    expect(buildNativeModelEnvelope(completeInput, { resumedSession: true })).toMatchObject({
+      task: { prompt: execution.task.prompt },
+      completionContract: envelope.completionContract,
+    });
+    const withoutSources = { ...completeInput, completionSources: undefined };
+    expect(buildNativeModelEnvelope(withoutSources, { resumedSession: true })).toMatchObject({
+      task: { prompt: "Continue this task." },
+    });
     // A different prompt or contract revision invalidates the projection, never the saved contract.
     for (const stale of [
       { ...completeInput, task: { ...completeInput.task, prompt: "Recovery without the original brief" } },

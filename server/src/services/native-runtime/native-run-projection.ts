@@ -112,15 +112,42 @@ export function nativeRunProjectionNeedsRepair(projectedStatus: "succeeded" | "f
 
 export function pendingNativeRunProjectionCondition(db: Db) {
   const status = nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson);
-  return exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
-    eq(nativeRunResults.id, nativeRunFinalizations.resultId),
-    eq(nativeRunResults.runId, nativeRunFinalizations.runId),
-    eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
-    eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
-    eq(nativeRunResults.schemaStatus, "accepted"),
-    inArray(status, ["succeeded", "failed", "cancelled"]),
-    nativeRunProjectionNeedsRepair(status),
-  )));
+  // Pre-filter on heartbeat_runs before probing native_run_results so cleanly
+  // projected committed runs never scan native_run_results or detoast result_json.
+  const runMayNeedRepair = and(
+    eq(heartbeatRuns.runtimeMode, "native"),
+    nativeRunnerOwnershipNotHeldCondition(),
+    or(
+      inArray(heartbeatRuns.status, ["queued", "running", "failed"]),
+      and(inArray(heartbeatRuns.status, ["succeeded", "cancelled"]), claimedNativeWakeNeedsSettlement()),
+      and(
+        eq(heartbeatRuns.status, "succeeded"),
+        or(
+          isNotNull(heartbeatRuns.error),
+          isNotNull(heartbeatRuns.errorCode),
+          eq(heartbeatRuns.livenessState, "failed"),
+          isNull(heartbeatRuns.finishedAt),
+          sql`${heartbeatRuns.nativePhase} is distinct from 'committed'`,
+          sql`${heartbeatRuns.resultJson}->>'finalizationPhase' is distinct from 'committed'`,
+          sql`${heartbeatRuns.resultJson}->>'nextAttemptAt' is not null`,
+          sql`${heartbeatRuns.resultJson}->>'failureCode' is not null`,
+          sql`${heartbeatRuns.resultJson}->>'originalFailureCode' is not null`,
+        ),
+      ),
+    ),
+  );
+  return and(
+    runMayNeedRepair,
+    exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+      eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+      eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+      eq(nativeRunResults.schemaStatus, "accepted"),
+      inArray(status, ["succeeded", "failed", "cancelled"]),
+      nativeRunProjectionNeedsRepair(status),
+    ))),
+  )!;
 }
 
 export function recoveredExecutionFailureMetadata() {

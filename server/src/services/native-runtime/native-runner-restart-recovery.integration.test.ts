@@ -4613,12 +4613,38 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       const [disposition] = await claimNativeRestartRecoveries({
         db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId], now: at,
       });
-      if (disposition?.kind === "resume_dead_runner") {
+      if (disposition && "leaseOwner" in disposition) {
         await fixture.db.update(nativeRunFinalizations).set({ controllerBootId: randomUUID(), controllerPid: 2_000_000_001 })
           .where(eq(nativeRunFinalizations.runId, fixture.runId));
       }
-      return disposition?.kind === "resume_dead_runner" ? disposition.kind
-        : (disposition as { reason?: string } | undefined)?.reason ?? disposition?.kind;
+      return disposition?.kind === "blocked" || disposition?.kind === "awaiting_evidence" || disposition?.kind === "already_finalized"
+        ? disposition.reason
+        : disposition?.kind;
+    }
+
+    async function seedRemoteReattachRun(label: string, attempt = 1) {
+      const fixture = await seedRun(label);
+      await fixture.db.update(heartbeatRuns).set({
+        processPid: null,
+        processStartedAt: new Date("2020-01-01T00:00:00Z"),
+        runnerProfileJson: {
+          nativeWorkspaceSync: remotePreparedWorkspace(),
+          sessionCheckpoint: {
+            identity: {
+              companyId, agentId, issueId: fixture.issueId, runId: fixture.runId,
+              sessionId: fixture.native.normalizedSessionId,
+            },
+            providerSessionId: "provider-session",
+          },
+        },
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      await fixture.db.update(nativeRunFinalizations).set({ attempt, controllerGeneration: 1 })
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await appendRunEvents(fixture, [
+        { eventType: "native.process_start_requested" },
+        { eventType: "turn.accepted", turnId: "active-turn" },
+      ]);
+      return fixture;
     }
 
     it("ends a run whose generations show no progress at the deadline from the first interruption, not per generation", async () => {
@@ -4690,6 +4716,91 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       expect(await claimAt(fixture, new Date(start))).toBe("resume_dead_runner");
       await appendRunEvents(fixture, providerNeverStarted);
       await suspendByGracefulDrain(fixture, new Date(start + 15 * MINUTE));
+      expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    it.each([0, 1])("restarts the clock when a run cleanly reattaches via session.reconciled and runs longer than 15 minutes before another restart (attempt %i)", async (attempt) => {
+      const fixture = await seedRemoteReattachRun(`DEADLINE-REATTACH-RECONCILED-${attempt}`, attempt);
+      const start = Date.now();
+      expect(await claimAt(fixture, new Date(start))).toBe("reattach_remote_runner");
+      await appendRunEvents(fixture, [{
+        eventType: "session.reconciled",
+        payload: {
+          prpEvent: {
+            runId: fixture.runId,
+            eventType: "session.reconciled",
+            sourceKind: "runner",
+            turnId: "active-turn",
+            payload: { activeTurnId: "active-turn", terminalTurnId: null },
+          },
+        },
+      }]);
+      expect(await claimAt(fixture, new Date(start + 20 * MINUTE))).toBe("reattach_remote_runner");
+      expect(await lastClaimEntry(fixture)).toMatchObject({ interruptionStartedAt: start + 20 * MINUTE });
+      // Subsequent restarts without a new reattach or provider progress still hit the 15-minute bound.
+      expect(await claimAt(fixture, new Date(start + 30 * MINUTE))).toBe("reattach_remote_runner");
+      expect(await claimAt(fixture, new Date(start + 36 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    it("still hits the interruption deadline when session.reconciled is followed by turn.failed without progress", async () => {
+      const fixture = await seedInterruptedCheckpoint("DEADLINE-RECONCILED-THEN-FAILED");
+      const start = Date.now();
+      expect(await claimAt(fixture, new Date(start))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, [
+        { eventType: "native.process_start_requested" },
+        { eventType: "session.reconciled" },
+        { eventType: "turn.failed", turnId: "interrupted-turn" },
+      ]);
+      expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, providerNeverStarted);
+      expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    it("still hits the interruption deadline when turn.failed precedes session.reconciled on restore (Codex reconcile order)", async () => {
+      const fixture = await seedInterruptedCheckpoint("DEADLINE-FAILED-THEN-RECONCILED");
+      const start = Date.now();
+      expect(await claimAt(fixture, new Date(start))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, [
+        { eventType: "native.process_start_requested" },
+        { eventType: "turn.failed", turnId: "interrupted-turn" },
+        {
+          eventType: "session.reconciled",
+          payload: {
+            prpEvent: {
+              runId: fixture.runId,
+              eventType: "session.reconciled",
+              sourceKind: "runner",
+              payload: { activeTurnId: null, terminalTurnId: "interrupted-turn" },
+            },
+          },
+        },
+      ]);
+      expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, providerNeverStarted);
+      expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    it("still hits the interruption deadline when session.reconciled is followed by turn.interrupted or settles a null active turn", async () => {
+      const fixture = await seedInterruptedCheckpoint("DEADLINE-RECONCILED-INTERRUPTED");
+      const start = Date.now();
+      expect(await claimAt(fixture, new Date(start))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, [
+        { eventType: "native.process_start_requested" },
+        {
+          eventType: "session.reconciled",
+          payload: {
+            prpEvent: {
+              runId: fixture.runId,
+              eventType: "session.reconciled",
+              sourceKind: "runner",
+              payload: { activeProviderTurnId: null },
+            },
+          },
+        },
+        { eventType: "turn.interrupted", turnId: "interrupted-turn" },
+      ]);
+      expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, providerNeverStarted);
       expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
     });
   });

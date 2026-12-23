@@ -56,7 +56,8 @@ export interface NativeInteractionResponseEnvelope {
     | "ask_user_questions"
     | "request_confirmation"
     | "request_checkbox_confirmation"
-    | "request_item_verdicts";
+    | "request_item_verdicts"
+    | "request_decision_view";
   response: Record<string, unknown>;
 }
 
@@ -97,6 +98,18 @@ export interface NativeAwsAgentCoreProfileSnapshot {
   contextKmsKeyArn: string;
   qualificationRevision: string;
   eventExpiryDays: 90;
+}
+
+export interface NativeAzureFoundryProfileSnapshot {
+  profileId: string;
+  connectionId: string;
+  projectEndpoint: string;
+  agentName: string;
+  agentVersion?: string;
+  protocol: "responses" | "a2a";
+  foundryPortalUrl?: string;
+  enablePaperclipMcp: boolean;
+  companyContextInstructions?: string;
 }
 
 export type NativeAcpxAgent = keyof typeof QUALIFIED_ACPX_PROFILE_DATA;
@@ -147,6 +160,12 @@ export type NativeProviderConfig =
       };
     }
   | {
+      kind: "azure_foundry";
+      model: string | null;
+      azureFoundryProfile: NativeAzureFoundryProfileSnapshot;
+      maxEstimatedSessionCostUsd: number;
+    }
+  | {
       kind: "acpx";
       agent: NativeAcpxAgent;
       model: string;
@@ -162,7 +181,7 @@ export type NativeProviderConfig =
 export type NativeProviderConfigV4 =
   | { kind: "codex"; model: string | null; approvalPolicy: NativeCodexApprovalPolicy }
   | { kind: "opencode"; model: string; permissionMode: NativeOpenCodePermissionMode }
-  | Extract<NativeProviderConfig, { kind: "claude_managed" | "aws_agentcore" | "cursor_cloud" }>
+  | Extract<NativeProviderConfig, { kind: "claude_managed" | "aws_agentcore" | "azure_foundry" | "cursor_cloud" }>
   | {
       kind: "acpx";
       agent: NativeAcpxAgent;
@@ -205,7 +224,7 @@ export interface NativeExecutionInputV1 {
   };
   session: {
     normalizedSessionId: string | null;
-    driverKind: "cursor_cloud_api" | "codex_app_server" | "opencode_server" | "claude_managed_agents_api" | "aws_agentcore_harness_api" | "acpx_runtime";
+    driverKind: "cursor_cloud_api" | "codex_app_server" | "opencode_server" | "claude_managed_agents_api" | "aws_agentcore_harness_api" | "azure_foundry_agent_api" | "acpx_runtime";
     protocolVersion: 1;
     lifecyclePolicy: NativeSessionLifecyclePolicy;
   };
@@ -239,6 +258,8 @@ export interface NativeExecutionInputV4 extends Omit<NativeExecutionInputV3, "sc
   provider: NativeProviderConfigV4;
   /** Used only after the runtime proves provider-session recovery succeeded. */
   continuationPrompt?: string | null;
+  /** A wake that needs the full model envelope but can omit previously delivered history. */
+  resumedTaskPrompt?: string;
   /** Restored only when starting a fresh provider session, never on a resume. */
   initialCommunicationGuidance?: string | null;
 }
@@ -463,7 +484,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     "credentialBindings",
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
-    ...(isV4 ? ["continuationPrompt", "initialCommunicationGuidance"] : []),
+    ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
     ...(isV5 ? ["completionSources"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
@@ -550,6 +571,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       && session.driverKind !== "opencode_server"
       && session.driverKind !== "claude_managed_agents_api"
       && session.driverKind !== "aws_agentcore_harness_api"
+      && session.driverKind !== "azure_foundry_agent_api"
       && session.driverKind !== "acpx_runtime"
     )
     || session.protocolVersion !== 1
@@ -590,9 +612,10 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     && provider.kind !== "opencode"
     && provider.kind !== "claude_managed"
     && provider.kind !== "aws_agentcore"
+    && provider.kind !== "azure_foundry"
     && provider.kind !== "acpx"
   ) {
-    throw new NativeExecutionInputError("input.provider.kind must be cursor_cloud, codex, opencode, claude_managed, aws_agentcore, or acpx");
+    throw new NativeExecutionInputError("input.provider.kind must be cursor_cloud, codex, opencode, claude_managed, aws_agentcore, azure_foundry, or acpx");
   }
   exactKeys(
     provider,
@@ -602,6 +625,8 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       ? ["kind", "model", "managedProfile", "maxSessionListCostUsd"]
       : provider.kind === "aws_agentcore"
         ? ["kind", "model", "agentCoreProfile", "maxEstimatedSessionCostUsd", "invocationLimits"]
+      : provider.kind === "azure_foundry"
+        ? ["kind", "model", "azureFoundryProfile", "maxEstimatedSessionCostUsd"]
       : provider.kind === "acpx"
         ? ["kind", "agent", "model", isV4 ? "permissionMode" : "permissionPolicy", "profile", "piThinkingLevel", ...(isV4 ? ["mode", "swarmRequest"] : []), ...(isV9 ? ["claudeEffort"] : []), ...(isV10 ? ["grokEffort", "grokDisableWebSearch"] : [])]
       : provider.kind === "codex" && isV4
@@ -617,6 +642,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     || (provider.kind === "opencode" && session.driverKind !== "opencode_server")
     || (provider.kind === "claude_managed" && session.driverKind !== "claude_managed_agents_api")
     || (provider.kind === "aws_agentcore" && session.driverKind !== "aws_agentcore_harness_api")
+    || (provider.kind === "azure_foundry" && session.driverKind !== "azure_foundry_agent_api")
     || (provider.kind === "acpx" && session.driverKind !== "acpx_runtime")
   ) {
     throw new NativeExecutionInputError("input.provider.kind does not match input.session.driverKind");
@@ -727,6 +753,54 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       },
       maxEstimatedSessionCostUsd: provider.maxEstimatedSessionCostUsd,
       invocationLimits: { maxIterations, maxOutputTokens, timeoutSeconds },
+    };
+  } else if (provider.kind === "azure_foundry") {
+    const profile = record(provider.azureFoundryProfile, "input.provider.azureFoundryProfile");
+    exactKeys(
+      profile,
+      [
+        "profileId",
+        "connectionId",
+        "projectEndpoint",
+        "agentName",
+        "agentVersion",
+        "protocol",
+        "foundryPortalUrl",
+        "enablePaperclipMcp",
+        "companyContextInstructions",
+      ],
+      "input.provider.azureFoundryProfile",
+    );
+    if (profile.protocol !== "responses" && profile.protocol !== "a2a") {
+      throw new NativeExecutionInputError("input.provider.azureFoundryProfile.protocol must be responses or a2a");
+    }
+    if (typeof profile.enablePaperclipMcp !== "boolean") {
+      throw new NativeExecutionInputError("input.provider.azureFoundryProfile.enablePaperclipMcp must be a boolean");
+    }
+    if (
+      typeof provider.maxEstimatedSessionCostUsd !== "number"
+      || !Number.isFinite(provider.maxEstimatedSessionCostUsd)
+      || provider.maxEstimatedSessionCostUsd <= 0
+    ) {
+      throw new NativeExecutionInputError("input.provider.maxEstimatedSessionCostUsd must be a positive finite number");
+    }
+    parsedProvider = {
+      kind: "azure_foundry",
+      model: providerModel,
+      azureFoundryProfile: {
+        profileId: text(profile.profileId, "input.provider.azureFoundryProfile.profileId"),
+        connectionId: text(profile.connectionId, "input.provider.azureFoundryProfile.connectionId"),
+        projectEndpoint: text(profile.projectEndpoint, "input.provider.azureFoundryProfile.projectEndpoint"),
+        agentName: text(profile.agentName, "input.provider.azureFoundryProfile.agentName"),
+        ...(profile.agentVersion !== undefined ? { agentVersion: text(profile.agentVersion, "input.provider.azureFoundryProfile.agentVersion") } : {}),
+        protocol: profile.protocol,
+        ...(profile.foundryPortalUrl !== undefined ? { foundryPortalUrl: text(profile.foundryPortalUrl, "input.provider.azureFoundryProfile.foundryPortalUrl") } : {}),
+        enablePaperclipMcp: profile.enablePaperclipMcp,
+        ...(typeof profile.companyContextInstructions === "string" && profile.companyContextInstructions.length > 0
+          ? { companyContextInstructions: profile.companyContextInstructions }
+          : {}),
+      },
+      maxEstimatedSessionCostUsd: provider.maxEstimatedSessionCostUsd,
     };
   } else if (provider.kind === "acpx") {
     if (provider.piThinkingLevel !== undefined && (provider.agent !== "pi" || (typeof provider.piThinkingLevel !== "string" || !["off", "low", "high", "max"].includes(provider.piThinkingLevel)))) {
@@ -870,6 +944,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       "request_confirmation",
       "request_checkbox_confirmation",
       "request_item_verdicts",
+      "request_decision_view",
     ].includes(String(response.kind))) {
       throw new NativeExecutionInputError(`input.interactionResponses[${index}].kind is unsupported`);
     }
@@ -955,6 +1030,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   const withPermissions = {
     ...withRuntimeContext,
     ...(input.continuationPrompt !== undefined ? { continuationPrompt: nullableText(input.continuationPrompt, "input.continuationPrompt") } : {}),
+    ...(input.resumedTaskPrompt !== undefined ? { resumedTaskPrompt: text(input.resumedTaskPrompt, "input.resumedTaskPrompt") } : {}),
     ...(input.initialCommunicationGuidance !== undefined ? { initialCommunicationGuidance: nullableText(input.initialCommunicationGuidance, "input.initialCommunicationGuidance") } : {}),
     provider: parsedProvider as NativeProviderConfigV4,
   };
@@ -1024,6 +1100,12 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
     };
   }
+  // Source references are bound to task.prompt. Keep that text and its
+  // references together if an input supplies both forms.
+  const taskPrompt = options?.resumedSession && "resumedTaskPrompt" in input &&
+    !("completionSources" in input && input.completionSources)
+    ? input.resumedTaskPrompt ?? input.task.prompt
+    : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
     return {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V1,
@@ -1049,7 +1131,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
         title: input.task.title,
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
           ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-          : input.task.prompt,
+          : taskPrompt,
         workMode: input.task.workMode,
       },
       ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
@@ -1075,7 +1157,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       ...structuredClone(input.task),
       prompt: !options?.resumedSession && "initialCommunicationGuidance" in input && input.initialCommunicationGuidance
         ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-        : input.task.prompt,
+        : taskPrompt,
     },
     executionMode: input.executionMode,
     planningContext: structuredClone(input.planningContext),

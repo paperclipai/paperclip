@@ -443,6 +443,17 @@ export function pluginLifecycleManager(
         "plugin lifecycle: failed to wake availability notifications after activation",
       );
     });
+    if (workerManager?.isRunning(pluginId)) {
+      const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
+      await aiProviderPluginService(db, workerManager)
+        .ensureManagedConnectionsForPlugin(loadResult.plugin.pluginKey)
+        .catch((err) => {
+          log.warn(
+            { pluginId, err: err instanceof Error ? err.message : String(err) },
+            "plugin lifecycle: failed to auto-enable managed AI provider connections after activation",
+          );
+        });
+    }
   }
 
   async function deactivatePluginRuntime(

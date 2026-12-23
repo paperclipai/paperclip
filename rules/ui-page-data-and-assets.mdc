@@ -1,0 +1,129 @@
+---
+description: Keep pages fast with shared queryOptions factories, live-reconcile-aware caching, parallel or deferred reads, lean list projections, sized media thumbnails, and bounded DOM rendering.
+globs: "ui/src/**/*.tsx,ui/src/**/*.ts"
+alwaysApply: false
+---
+
+# UI page data-fetching, caching, and asset performance
+
+Applies to pages, components, hooks, query helpers, and UI cache tests under
+`ui/src/**` that fetch API data, subscribe to live updates, or render media and
+large collections.
+
+## Requirements
+
+1. **One canonical `queryOptions` factory per shared `queryKey` (`ui/src/lib/*-query.ts`).**
+   - TanStack Query evaluates `staleTime` and `refetchOnWindowFocus` per
+     observer: a single co-mounted observer with default options triggers focus
+     and mount refetches for every observer of that key.
+   - When two or more components or hooks read the same `queryKey` (for example
+     a page, sidebar rail, picker, and dialog), share one `queryOptions(...)`
+     helper in `ui/src/lib/*-query.ts`. Keep plain API client modules
+     (`ui/src/api/<resource>.ts`) free of query-option exports (existing
+     dedicated `ui/src/api/*-query.ts` modules such as `companies-query.ts`,
+     `board-access-query.ts`, and `bootstrap-query.ts` are grandfathered).
+   - Canonicalize slug or identifier and UUID aliases so navigating by slug or
+     task identifier does not fetch the same resource twice under two keys.
+
+2. **Match cache freshness and tab-return behavior to live-event coverage.**
+   - Check the production `QueryClient` defaults in `ui/src/main.tsx`
+     (`staleTime: 30_000`, `refetchOnWindowFocus: true`), the live socket and
+     tab-return (`wasHidden`) reconciliation in
+     `ui/src/context/LiveUpdatesProvider.tsx`, and the event-free query-key
+     helpers in `ui/src/lib/live-reconcile.ts` (`LIVE_EVENT_FREE_QUERY_KEYS`)
+     before tuning per-query flags; do not add redundant no-op overrides.
+   - `LiveUpdatesProvider` already reconciles active non-excluded queries
+     (`isLiveReconciledQuery`) on `hidden -> visible` tab return, socket
+     reconnect, and disconnected poll recovery, so `refetchOnWindowFocus: false`
+     is safe on live-reconciled queries. Never combine
+     `refetchOnWindowFocus: false` with a `LIVE_EVENT_FREE_QUERY_KEYS` exclusion
+     unless the data cannot change outside this browser tab (either strictly
+     immutable after creation or modifiable only by this user's own local
+     mutations that directly invalidate the key); shared event-free reads such
+     as `instance.generalSettings` can change from another browser or admin and
+     must keep `refetchOnWindowFocus: true` (with `LIVE_EVENT_FREE_STALE_TIME_MS`
+     from `applyLiveEventFreeQueryDefaults`).
+   - Do not add `staleTime` to destructive confirmation pre-checks (such as
+     assigned-work counts before removing a member) unless every mutating path
+     invalidates that key.
+
+3. **Avoid client waterfalls, skeleton flashes, and eager off-screen fetches.**
+   - Start independent page queries in parallel. Do not block primary page data
+     behind a two-hop settings, session, or parent-list waterfall when route
+     parameters or warm shell queries already identify the request.
+   - Seed detail routes from warm list caches (`initialData`) when compatible,
+     and keep `placeholderData` across filter, sort, or period switches on the
+     same entity scope so transitions update in place without full-page skeleton
+     flashes.
+   - Gate secondary tab, drawer, popover, and modal queries (`enabled: open` or
+     active tab) so expensive catalogs, histories, dry-runs, or secret lists are
+     not fetched on initial page mount.
+   - Scope background preload and warmup hooks strictly to routes that consume
+     them.
+   - Forward TanStack Query's `{ signal }` to `api.*` readers that accept
+     `RequestOptions` (and add `RequestOptions` when extending a reader on a
+     rapidly switched route or search input) so superseded requests abort.
+
+4. **Use narrow projections and progressive rendering for collections.**
+   - List, table, sidebar, picker, and autocomplete views must request lean
+     endpoints or query projections (`index`, `list`, `summary`,
+     `autocomplete`), never full detail payloads carrying markdown bodies,
+     transcripts, or file inventories.
+   - Render the first page immediately and load more on demand (`"Show more"`
+     or cursor/infinite pagination). Never loop `offset = 0..N` sequentially
+     before first paint, and cap initial DOM card or row mounts on large
+     catalogs.
+
+5. **Size every image or avatar thumbnail and defer unplayed video.**
+   - Pass explicit display-matched `?size=<px>` parameters (and
+     `loading="lazy" decoding="async"` below the fold) on avatars, attachments,
+     and table thumbnails so views never download multi-megabyte raw images.
+   - Set `preload="none"` on non-playing `<video>` previews and cards.
+
+6. **Bound polling and report truthful page readiness.**
+   - Any `refetchInterval` must gate on active non-terminal state, set
+     `refetchIntervalInBackground: false`, and share one observer across
+     co-mounted widgets.
+   - Wire `usePageContentReady` (`isQueryViewSettled`) to primary above-the-fold
+     queries (settling cleanly on error states too), never on deferred or
+     optional secondary queries.
+   - When optimizing or modifying UI components, verify they are reachable from
+     a live route in `ui/src/App.tsx`.
+
+## Examples
+
+- **Shared query factory:** `ui/src/lib/company-agents-query.ts` defines
+  `queryKey`, `{ signal }` forwarding, `staleTime`, and
+  `refetchOnWindowFocus: false` once because `LiveUpdatesProvider` invalidates
+  that key on live agent events (while `ui/src/lib/company-projects-query.ts`
+  shares one `includeArchived: true` cache key across active and full project
+  consumers via `select`).
+- **Lean list projection & sized thumbnails:** Requesting
+  `issues?view=index` or `routines?view=autocomplete` instead of full markdown
+  bodies for pickers, and rendering `?size=48` / `?size=512` thumbnails instead
+  of raw upload URLs in tables and grids.
+
+## Exceptions
+
+- Tiny, one-shot local queries owned by a single leaf component with no other
+  observers do not need a separate `ui/src/lib/*-query.ts` file when production
+  `QueryClient` defaults already match their freshness needs.
+- Explicit full-resolution media viewers (such as an open lightbox zoom) may
+  fetch original assets on demand.
+
+## Review criteria
+
+- Flag duplicate inline `useQuery` definitions sharing a `queryKey` with
+  divergent `staleTime` or `refetchOnWindowFocus` options, or new query-option
+  exports added to plain `ui/src/api/<resource>.ts` client modules instead of
+  `ui/src/lib/*-query.ts`.
+- Flag combinations of `refetchOnWindowFocus: false` and unconditional
+  `live-reconcile.ts` exclusions that leave company resources permanently stale
+  across tab returns, WebSocket reconnects, or disconnected polling.
+- Flag serial client query waterfalls, eager queries for closed dialogs or
+  inactive tabs, full-detail list fetches where a summary/index projection
+  exists, unsized raw image/avatar URLs in lists, eager `<video>` preloads, and
+  unbounded `refetchInterval` polling.
+- Flag UI cache tests that instantiate a bare `new QueryClient()` without
+  production defaults or `LiveUpdatesProvider` visibility/reconnect coverage
+  when testing tab-return behavior.

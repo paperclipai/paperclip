@@ -509,6 +509,44 @@ describe("image build source monitor", () => {
     assert.ok(f.messages.some(message => message.startsWith("::warning") && message.includes("120s")));
     assert.ok(f.messages.some(message => message.includes("Release runner wait: amd64")));
   });
+
+  test("transient image job snapshot skew during job materialization recovers on the next poll without cancelling", async () => {
+    const f = fixture();
+    let time = 0;
+    const waits = [];
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`) && time < 5_000) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    const result = await watchReleaseSource({
+      ...f,
+      now: () => time,
+      sleep: async ms => { waits.push(ms); time += ms; },
+    });
+    assert.equal(result.jobId, proof.id);
+    assert.deepEqual(f.cancellations, []);
+    assert.ok(waits.includes(10_000));
+  });
+
+  test("persistent incomplete image job listing still fails after bounded poll retries", async () => {
+    const f = fixture();
+    let time = 0;
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`)) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    await assert.rejects(
+      watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } }),
+      /Incomplete image job listing/,
+    );
+    assert.deepEqual(f.cancellations, []);
+  });
 });
 
 describe("release candidate admission", () => {
@@ -606,6 +644,44 @@ describe("release candidate admission", () => {
     // Backwards compatibility: a legacy in-flight docker.yml run with no admit job still admits.
     f.jobs[dockerRun.id] = [{ ...job(dockerRun, "build-and-push", null), status: "in_progress" }];
     assert.equal(await releaseAdmitted(sha, f), true);
+  });
+
+  test("polls briefly while docker.yml Admit master image build is queued or in_progress, admitting on success and stopping immediately on cancellation", async () => {
+    for (const imageOnly of [false, true]) {
+      const f = fixture();
+      const dockerRun = run("docker.yml", { status: "queued" });
+      f.runs["docker.yml"] = [dockerRun];
+      f.jobs[dockerRun.id] = [{ ...job(dockerRun, dockerMasterAdmitJob, null), status: "queued" }];
+
+      let sleeps = 0;
+      f.sleep = async (ms) => {
+        f.waits.push(ms);
+        sleeps += 1;
+        if (sleeps === 1) {
+          dockerRun.status = "in_progress";
+          f.jobs[dockerRun.id] = [{ ...job(dockerRun, dockerMasterAdmitJob, null), status: "in_progress" }];
+        } else if (sleeps === 2) {
+          f.jobs[dockerRun.id] = [job(dockerRun, dockerMasterAdmitJob, "success")];
+        }
+      };
+
+      assert.equal(await releaseAdmitted(sha, { ...f, imageOnly }), true, `imageOnly=${imageOnly}`);
+      assert.deepEqual(f.waits, [3_000, 3_000]);
+    }
+
+    // If a newer push supersedes and cancels Admit master image build while we poll, stop immediately and return false.
+    const cancelledFixture = fixture();
+    const cancelledRun = run("docker.yml", { status: "in_progress" });
+    cancelledFixture.runs["docker.yml"] = [cancelledRun];
+    cancelledFixture.jobs[cancelledRun.id] = [{ ...job(cancelledRun, dockerMasterAdmitJob, null), status: "in_progress" }];
+    cancelledFixture.sleep = async (ms) => {
+      cancelledFixture.waits.push(ms);
+      cancelledRun.status = "completed";
+      cancelledRun.conclusion = "cancelled";
+      cancelledFixture.jobs[cancelledRun.id] = [job(cancelledRun, dockerMasterAdmitJob, "cancelled")];
+    };
+    assert.equal(await releaseAdmitted(sha, cancelledFixture), false);
+    assert.deepEqual(cancelledFixture.waits, [3_000]);
   });
 
   test("manual and retry requests admit exact source without consumer discovery", async () => {

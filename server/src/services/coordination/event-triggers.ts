@@ -7,8 +7,9 @@ import {
 } from "@paperclipai/db";
 import {
   evaluateCelBoolean, humanizeRoutineEventTrigger, type CanonicalRecordView, type RecordEventType,
-  type ReviewEventType, type RoutineEventTriggerDto, type UpsertRoutineEventTriggerInput,
+  type ReviewEventType, type RoutineEventTriggerDto, type SourceTrustMetadata, type UpsertRoutineEventTriggerInput,
 } from "@paperclipai/shared";
+import { filterRecordEventTriggersForTrustInTx } from "./event-trigger-trust.js";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
@@ -287,6 +288,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
   beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterView: CanonicalRecordView;
+  recordSourceTrust?: SourceTrustMetadata | null;
   now?: Date;
 }): Promise<void> {
   const {
@@ -299,12 +301,17 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
     beforeRelations,
     afterRelations,
     afterView,
+    recordSourceTrust,
   } = params;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
 
   const triggers = await tx
-    .select({ trigger: routineEventTriggers })
+    .select({
+      trigger: routineEventTriggers,
+      assigneeAgentId: routines.assigneeAgentId,
+      projectId: routines.projectId,
+    })
     .from(routineEventTriggers)
     .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
     .where(
@@ -317,7 +324,14 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
       ),
     );
 
-  for (const { trigger } of triggers) {
+  const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
+    tx,
+    companyId,
+    triggers,
+    recordSourceTrust,
+  });
+
+  for (const { trigger } of eligibleTriggers) {
     if (!(trigger.eventTypes ?? []).includes(eventType)) continue;
 
     if (trigger.filterCel) {
@@ -382,37 +396,34 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
   recordRequirementId: string;
   reviewEventType: ReviewEventType;
   afterView: CanonicalRecordView;
+  recordSourceTrust?: SourceTrustMetadata | null;
   note?: string | null;
   now?: Date;
 }): Promise<void> {
-  const {
-    tx,
-    companyId,
-    databaseId,
-    recordId,
-    requirementId,
-    recordRequirementId,
-    reviewEventType,
-    afterView,
-  } = params;
+  const { tx, companyId, databaseId, recordId, requirementId, recordRequirementId, reviewEventType, afterView } = params;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
-
   const triggers = await tx
-    .select({ trigger: routineEventTriggers })
+    .select({ trigger: routineEventTriggers, assigneeAgentId: routines.assigneeAgentId, projectId: routines.projectId })
     .from(routineEventTriggers)
     .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
-    .where(
-      and(
-        eq(routineEventTriggers.companyId, companyId),
-        eq(routineEventTriggers.watchDatabaseId, databaseId),
-        eq(routineEventTriggers.kind, "review_event"),
-        eq(routineEventTriggers.enabled, true),
-        eq(routines.status, "active"),
-      ),
-    );
-
-  for (const { trigger } of triggers) {
+    .where(and(
+      eq(routineEventTriggers.companyId, companyId),
+      eq(routineEventTriggers.watchDatabaseId, databaseId),
+      eq(routineEventTriggers.kind, "review_event"),
+      eq(routineEventTriggers.enabled, true),
+      eq(routines.status, "active"),
+    ));
+  if (triggers.length === 0) return;
+  const resolvedSourceTrust = params.recordSourceTrust !== undefined
+    ? params.recordSourceTrust
+    : await tx.select({ sourceTrust: records.sourceTrust }).from(records)
+        .where(and(eq(records.companyId, companyId), eq(records.id, recordId))).limit(1)
+        .then((rows) => rows[0]?.sourceTrust ?? null);
+  const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
+    tx, companyId, triggers, recordSourceTrust: resolvedSourceTrust,
+  });
+  for (const { trigger } of eligibleTriggers) {
     if (trigger.watchRequirementId && trigger.watchRequirementId !== requirementId) continue;
     if (!(trigger.eventTypes ?? []).includes(reviewEventType)) continue;
 

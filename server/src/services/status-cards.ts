@@ -1050,7 +1050,10 @@ export function statusCardService(
           inputTokens: sql<number>`coalesce(sum(${costEvents.inputTokens}), 0)::int`,
           outputTokens: sql<number>`coalesce(sum(${costEvents.outputTokens}), 0)::int`,
           costCents: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-        }).from(costEvents).where(eq(costEvents.heartbeatRunId, actor.runId))
+        }).from(costEvents).where(and(
+          eq(costEvents.companyId, current.companyId),
+          eq(costEvents.heartbeatRunId, actor.runId),
+        ))
         : [];
       const existingUpdate = await tx.select().from(statusCardUpdates)
         .where(eq(statusCardUpdates.generationIssueId, input.generationIssueId))

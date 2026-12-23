@@ -23,6 +23,7 @@ export function companyProjectsQuery(companyId: string, opts: { includeArchived?
     queryKey: queryKeys.projects.list(companyId, { includeArchived: true }),
     queryFn: () => projectsApi.list(companyId, { includeArchived: true }),
     staleTime: COMPANY_PROJECTS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   };
   return opts.includeArchived
     ? queryOptions(base)

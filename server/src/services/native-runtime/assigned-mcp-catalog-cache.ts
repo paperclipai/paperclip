@@ -8,6 +8,8 @@ export type AssignedTool = Readonly<{
   displayName: string;
   description: string;
   risk: ToolGatewayDescriptor["risk"];
+  /** The gateway connection that serves this tool; a read-narrowing hint only. */
+  connectionId?: string | null;
 }>;
 export type AssignedCatalogTool = Readonly<{
   tool: AssignedTool;
@@ -85,7 +87,7 @@ export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
 export const ASSIGNED_CATALOG_RETAIN_ENTRIES = 64;
 export const ASSIGNED_CATALOG_RETAIN_BYTES = 32 * 1024 * 1024;
-export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 300_000;
+export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 30 * 60_000;
 export const ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES = 512;
 export const ASSIGNED_CATALOG_WARNING_DEDUP_MS = 10 * 60_000;
 export const ASSIGNED_CATALOG_MAX_SCOPE_IDS = 64;

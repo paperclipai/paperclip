@@ -214,7 +214,7 @@ export function ConnectionIntentInteractionBody({
       await Promise.all([
         invalidateTask(updatedInteraction),
         queryClient.invalidateQueries({ queryKey: ["agents"] }),
-        queryClient.invalidateQueries({ queryKey: ["ai-connections", interaction.companyId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) }),
       ]);
       setAdoptionConnectionId(null);
       setOpen(false);
@@ -286,7 +286,7 @@ export function ConnectionIntentInteractionBody({
             runtimeConfig: { ...agent.runtimeConfig, aiConnection: { ...binding, method: result.method, connectionId: result.connectionId, grantId: result.grantId } },
           }, interaction.companyId);
         }
-        await queryClient.invalidateQueries({ queryKey: ["ai-connections", interaction.companyId] });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) });
       }
       if (result.generation === setupGeneration.current) await finishNewConnection(result);
     },

@@ -22,10 +22,12 @@ vi.mock("@/components/MarkdownBody", () => ({
   MarkdownBody: ({
     children,
     resolveImageSrc,
+    renderUnresolvedImage,
     onImageClick,
   }: {
     children: string;
     resolveImageSrc?: (src: string) => string | null;
+    renderUnresolvedImage?: (info: { src: string; alt: string; title?: string }) => React.ReactNode | null;
     onImageClick?: (src: string) => void;
   }) => {
     const matches = Array.from(children.matchAll(/!\[([^\]]*)\]\(([^)]+)\)/g));
@@ -34,7 +36,14 @@ vi.mock("@/components/MarkdownBody", () => ({
         {matches.map((match, idx) => {
           const alt = match[1] ?? "";
           const rawSrc = match[2] ?? "";
-          const finalSrc = (resolveImageSrc ? resolveImageSrc(rawSrc) : null) ?? rawSrc;
+          const resolved = resolveImageSrc ? resolveImageSrc(rawSrc) : null;
+          if (resolved === null && rawSrc && renderUnresolvedImage) {
+            const fallback = renderUnresolvedImage({ src: rawSrc, alt });
+            if (fallback !== null) {
+              return <div key={`${rawSrc}-${idx}`}>{fallback}</div>;
+            }
+          }
+          const finalSrc = resolved ?? rawSrc;
           return (
             <img
               key={`${rawSrc}-${idx}`}
@@ -331,6 +340,109 @@ describe("Records image thumbnail sizing", () => {
     expect(untrackedDialog).not.toBeNull();
     const untrackedMainImg = untrackedDialog!.querySelector<HTMLImageElement>("img");
     expect(untrackedMainImg?.getAttribute("src")).toBe("/api/assets/untracked-9/content");
+  });
+
+  it("resolves relative markdown image paths from direct and 1-hop related attachments and renders an inert placeholder for unresolved paths", async () => {
+    const relatedShot: RecordHydratedAttachment = {
+      id: "att-rel-1",
+      assetId: "rel-asset-1",
+      columnId: "col-file",
+      filename: "01-w2-interactive-question-card.png",
+      contentType: "image/png",
+      byteSize: 210_000,
+      mediaKind: "image",
+      contentPath: "/api/assets/rel-asset-1/content",
+      createdAt: "2026-12-16T00:05:00.000Z",
+    };
+
+    const body = [
+      "![Direct hero](./screenshots/light/hero-banner.png)",
+      "![Related card](./screenshots/light/slack/01-w2-interactive-question-card.png)",
+      "![Missing shot](./screenshots/light/missing.png)",
+      "![Traversal attempt](../../../api/companies/secret.png)",
+    ].join("\n\n");
+
+    await act(async () => {
+      root!.render(
+        <RecordDocumentSection
+          companyId="company-1"
+          recordId="rec-1"
+          body={body}
+          document={null}
+          attachments={[LOCAL_IMG_1]}
+          relatedImageCandidates={[
+            {
+              attachment: relatedShot,
+              tier: 2,
+              contextText: "Wave 2 Tutorial Workflow Screenshots",
+            },
+          ]}
+          readOnly
+          onSaveBody={vi.fn()}
+        />,
+      );
+    });
+
+    const renderedImgs = Array.from(
+      container.querySelectorAll<HTMLImageElement>('img[data-markdown-image="true"]'),
+    );
+    expect(renderedImgs).toHaveLength(2);
+    expect(renderedImgs[0]?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=512");
+    expect(renderedImgs[1]?.getAttribute("src")).toBe("/api/assets/rel-asset-1/content?size=512");
+
+    // Unresolved relative and traversal paths never render <img> tags.
+    const placeholders = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-unresolved-markdown-image="true"]'),
+    );
+    expect(placeholders).toHaveLength(2);
+    expect(placeholders[0]?.getAttribute("data-unresolved-markdown-image-src")).toBe(
+      "./screenshots/light/missing.png",
+    );
+    expect(placeholders[1]?.getAttribute("data-unresolved-markdown-image-src")).toBe(
+      "../../../api/companies/secret.png",
+    );
+
+    // Clicking a resolved Tier 2 image opens the lightbox with full-res URL and real attachment filename.
+    await act(async () => {
+      renderedImgs[1]!.click();
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain("01-w2-interactive-question-card.png");
+    const mainLightboxImg = dialog!.querySelector<HTMLImageElement>(
+      'img[alt="01-w2-interactive-question-card.png"]',
+    );
+    expect(mainLightboxImg?.getAttribute("src")).toBe("/api/assets/rel-asset-1/content");
+  });
+
+  it("does not duplicate a page-level image attachment in the attachment gallery when already resolved via a relative markdown path", async () => {
+    const pageHero: RecordHydratedAttachment = {
+      ...LOCAL_IMG_1,
+      id: "att-page-hero",
+      assetId: "page-hero-1",
+      columnId: null,
+      filename: "hero-banner.png",
+      contentPath: "/api/assets/page-hero-1/content",
+    };
+
+    await act(async () => {
+      root!.render(
+        <RecordDocumentSection
+          companyId="company-1"
+          recordId="rec-1"
+          body="![Direct hero](./screenshots/light/hero-banner.png)"
+          document={null}
+          attachments={[pageHero]}
+          readOnly
+          onSaveBody={vi.fn()}
+        />,
+      );
+    });
+
+    const mdImg = container.querySelector<HTMLImageElement>('img[data-markdown-image="true"]');
+    expect(mdImg?.getAttribute("src")).toBe("/api/assets/page-hero-1/content?size=512");
+    expect(container.querySelector('[aria-label="Attached media and files"]')).toBeNull();
   });
 
   it("uses ?size=128 for RecordMediaPreviewDialog filmstrip thumbnails while keeping main stage and links full-res", async () => {

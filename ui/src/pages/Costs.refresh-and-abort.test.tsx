@@ -770,7 +770,7 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
     await act(async () => {
       await queryClient.invalidateQueries({
         queryKey: ["costs", "company-1"],
-        predicate: (query) => query.queryKey.includes("overview"),
+        predicate: (query) => query.queryKey.includes("overview") || query.queryKey.includes("by-agent"),
       });
     });
     await vi.waitFor(() => {

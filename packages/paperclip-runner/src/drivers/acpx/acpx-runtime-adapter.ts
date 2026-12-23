@@ -6,6 +6,7 @@ import { createGrokPromptUsageCollector } from "./grok-usage.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveGrokEffort, createGrokEffortAdmission } from "./grok-effort.js";
 import { createGrokSessionOpenGuard } from "./grok-session-rules.js";
+import { createGrokSubagentProtocolGuard } from "./grok-subagent-protocol.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
@@ -581,7 +582,8 @@ export async function openQualifiedAcpxRuntime(
     ...(options.profile.agent === "grok" ? { protocolGuardFactory: () => {
       const open = createGrokSessionOpenGuard({ rules: options.systemInstructions ?? "", model: options.profile.reportedModelId });
       const effort = effortAdmission?.createGuard();
-      return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); };
+      const subagents = createGrokSubagentProtocolGuard();
+      return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); subagents(direction, message); };
     } } : effortAdmission ? { protocolGuardFactory: () => effortAdmission.createGuard() } : {}),
     sessionStore,
     agentRegistry: createRegistry({
@@ -1388,7 +1390,7 @@ function nonEmptyRuntimeIdentity(
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-const CONNECT_ON_OPEN_AGENTS: ReadonlySet<string> = new Set(["claude"]);
+const CONNECT_ON_OPEN_AGENTS: ReadonlySet<string> = new Set(["claude", "grok"]);
 
 function connectsOnOpen(agent: string, record: AcpSessionRecord): boolean {
   if (!CONNECT_ON_OPEN_AGENTS.has(agent)) return false;

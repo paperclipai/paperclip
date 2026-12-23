@@ -13,7 +13,9 @@ import {
   readBoundedStreamBuffer,
   tryResizeRasterAssetImage,
   type AssetContentCache,
+  type AssetThumbnailFormat,
 } from "./asset-content-cache.js";
+import { resolveThumbnailNegotiation } from "./asset-thumbnail-negotiation.js";
 
 export const ATTACHMENT_THUMBNAIL_MAX_ENTRY_BYTES = 1024 * 1024;
 const ATTACHMENT_THUMBNAIL_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
@@ -56,93 +58,33 @@ class AttachmentThumbnailRawFallbackError extends Error {
   }
 }
 
-interface ComputeSemaphore {
-  acquire(signal: AbortSignal): Promise<() => void>;
+export function createAttachmentThumbnailCache(options?: {
+  maxEntryBytes?: number;
+  maxTotalBytes?: number;
+  maxInFlightComputes?: number;
+  maxQueuedComputes?: number;
+  maxComputeSourceBytes?: number;
+}): AssetContentCache {
+  return createAssetContentCache({
+    maxEntryBytes: options?.maxEntryBytes ?? ATTACHMENT_THUMBNAIL_MAX_ENTRY_BYTES,
+    maxTotalBytes: options?.maxTotalBytes ?? ATTACHMENT_THUMBNAIL_MAX_TOTAL_BYTES,
+    maxInFlightComputes:
+      options?.maxInFlightComputes ?? ATTACHMENT_THUMBNAIL_MAX_CONCURRENT_COMPUTES,
+    maxQueuedComputes: options?.maxQueuedComputes ?? ATTACHMENT_THUMBNAIL_MAX_QUEUED_COMPUTES,
+    maxComputeSourceBytes:
+      options?.maxComputeSourceBytes ?? Math.max(MAX_ATTACHMENT_BYTES, 16 * 1024 * 1024),
+  });
 }
 
-function createComputeSemaphore(maxConcurrent: number, maxQueued: number): ComputeSemaphore {
-  let active = 0;
-  const queue: Array<{
-    resolve: (release: () => void) => void;
-    reject: (err: Error) => void;
-    signal: AbortSignal;
-    onAbort: () => void;
-  }> = [];
+const cacheByStorage = new WeakMap<StorageService, AssetContentCache>();
 
-  const makeRelease = () => {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      active = Math.max(0, active - 1);
-      while (queue.length > 0 && active < maxConcurrent) {
-        const next = queue.shift()!;
-        next.signal.removeEventListener("abort", next.onAbort);
-        if (next.signal.aborted) {
-          next.reject(new AssetCacheClientAbortedError());
-          continue;
-        }
-        active += 1;
-        next.resolve(makeRelease());
-      }
-    };
-  };
-
-  return {
-    acquire(signal: AbortSignal): Promise<() => void> {
-      if (signal.aborted) {
-        return Promise.reject(new AssetCacheClientAbortedError());
-      }
-      if (active < maxConcurrent) {
-        active += 1;
-        return Promise.resolve(makeRelease());
-      }
-      if (queue.length >= maxQueued) {
-        return Promise.reject(new AssetCacheBypassError());
-      }
-      return new Promise<() => void>((resolve, reject) => {
-        const entry = {
-          resolve,
-          reject,
-          signal,
-          onAbort: () => {
-            const idx = queue.indexOf(entry);
-            if (idx !== -1) queue.splice(idx, 1);
-            reject(new AssetCacheClientAbortedError());
-          },
-        };
-        signal.addEventListener("abort", entry.onAbort, { once: true });
-        queue.push(entry);
-      });
-    },
-  };
-}
-
-interface AttachmentThumbnailRuntime {
-  cache: AssetContentCache;
-  semaphore: ComputeSemaphore;
-}
-
-const runtimeByStorage = new WeakMap<StorageService, AttachmentThumbnailRuntime>();
-
-function getAttachmentThumbnailRuntime(storage: StorageService): AttachmentThumbnailRuntime {
-  let runtime = runtimeByStorage.get(storage);
-  if (!runtime) {
-    runtime = {
-      cache: createAssetContentCache({
-        maxEntryBytes: ATTACHMENT_THUMBNAIL_MAX_ENTRY_BYTES,
-        maxTotalBytes: ATTACHMENT_THUMBNAIL_MAX_TOTAL_BYTES,
-        maxInFlightComputes: ATTACHMENT_THUMBNAIL_MAX_CONCURRENT_COMPUTES,
-        maxComputeSourceBytes: Math.max(MAX_ATTACHMENT_BYTES, 16 * 1024 * 1024),
-      }),
-      semaphore: createComputeSemaphore(
-        ATTACHMENT_THUMBNAIL_MAX_CONCURRENT_COMPUTES,
-        ATTACHMENT_THUMBNAIL_MAX_QUEUED_COMPUTES,
-      ),
-    };
-    runtimeByStorage.set(storage, runtime);
+function getAttachmentThumbnailCache(storage: StorageService): AssetContentCache {
+  let cache = cacheByStorage.get(storage);
+  if (!cache) {
+    cache = createAttachmentThumbnailCache();
+    cacheByStorage.set(storage, cache);
   }
-  return runtime;
+  return cache;
 }
 
 function setAttachmentDisposition(
@@ -161,10 +103,11 @@ async function computeAttachmentThumbnail(options: {
   storage: StorageService;
   attachment: AttachmentThumbnailTarget;
   effectiveThumbnailSize: AssetThumbnailSize;
+  format: AssetThumbnailFormat;
   resolveResponseContentType: (objectContentType?: string) => string;
   signal: AbortSignal;
 }): Promise<{ body: Buffer; contentType: string; cacheable: boolean }> {
-  const { storage, attachment, effectiveThumbnailSize, resolveResponseContentType, signal } = options;
+  const { storage, attachment, effectiveThumbnailSize, format, resolveResponseContentType, signal } = options;
   const object = await storage.getObject(attachment.companyId, attachment.objectKey, { signal });
   if (object.contentLength !== undefined && object.contentLength > MAX_ATTACHMENT_BYTES) {
     if (!object.stream.destroyed) object.stream.destroy();
@@ -182,6 +125,7 @@ async function computeAttachmentThumbnail(options: {
     sourceContentType,
     effectiveThumbnailSize,
     signal,
+    { format },
   );
   if (!resized) {
     throw new AttachmentThumbnailRawFallbackError(sourceBuffer, sourceContentType);
@@ -203,6 +147,7 @@ export async function tryServeAttachmentThumbnail(options: {
   requestedSize: AssetThumbnailSize | null;
   forceDownload: boolean;
   resolveResponseContentType: (objectContentType?: string) => string;
+  cache?: AssetContentCache;
 }): Promise<"handled" | "fallback"> {
   const {
     req,
@@ -213,6 +158,7 @@ export async function tryServeAttachmentThumbnail(options: {
     requestedSize,
     forceDownload,
     resolveResponseContentType,
+    cache: explicitCache,
   } = options;
 
   const storedResponseContentType = resolveResponseContentType(undefined);
@@ -234,10 +180,14 @@ export async function tryServeAttachmentThumbnail(options: {
     return "fallback";
   }
 
+  const thumbnailVariant = resolveThumbnailNegotiation(storedResponseContentType, req.headers.accept);
   const etagToken = validSha256
-    ? formatAssetEtagToken(validSha256, effectiveThumbnailSize)
+    ? formatAssetEtagToken(validSha256, effectiveThumbnailSize, thumbnailVariant.format)
     : null;
   res.setHeader("Accept-Ranges", "none");
+  if (thumbnailVariant.varyAccept) {
+    res.vary("Accept");
+  }
   if (etagToken) {
     res.setHeader("ETag", `"${etagToken}"`);
     if (matchesIfNoneMatch(req.headers["if-none-match"], etagToken)) {
@@ -249,10 +199,10 @@ export async function tryServeAttachmentThumbnail(options: {
   }
 
   const cacheKey = validSha256
-    ? `attachment:${attachment.companyId}:${attachment.id}:${validSha256}:s${effectiveThumbnailSize}`
-    : `attachment:${attachment.companyId}:${attachment.id}:${attachment.objectKey}:${attachment.byteSize}:s${effectiveThumbnailSize}`;
+    ? `attachment:${attachment.companyId}:${attachment.id}:${validSha256}:s${effectiveThumbnailSize}${thumbnailVariant.cacheKeySuffix}`
+    : `attachment:${attachment.companyId}:${attachment.id}:${attachment.objectKey}:${attachment.byteSize}:s${effectiveThumbnailSize}${thumbnailVariant.cacheKeySuffix}`;
 
-  const runtime = getAttachmentThumbnailRuntime(storage);
+  const cache = explicitCache ?? getAttachmentThumbnailCache(storage);
   const requestAbort = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) {
@@ -262,43 +212,20 @@ export async function tryServeAttachmentThumbnail(options: {
   res.on("close", onClose);
 
   try {
-    let body: Buffer;
-    let contentType: string | undefined;
-
-    const cached = runtime.cache.get(cacheKey);
-    if (cached) {
-      body = cached.body;
-      contentType = cached.contentType;
-    } else {
-      const release = await runtime.semaphore.acquire(requestAbort.signal);
-      let loaderPromise: Promise<unknown> | null = null;
-      try {
-        const loaded = await runtime.cache.getOrCompute(
-          cacheKey,
-          attachment.byteSize,
-          (signal) => {
-            const p = computeAttachmentThumbnail({
-              storage,
-              attachment,
-              effectiveThumbnailSize,
-              resolveResponseContentType,
-              signal,
-            });
-            loaderPromise = p;
-            return p;
-          },
-          { signal: requestAbort.signal },
-        );
-        body = loaded.body;
-        contentType = loaded.contentType;
-      } finally {
-        if (loaderPromise) {
-          void Promise.resolve(loaderPromise).then(release, release);
-        } else {
-          release();
-        }
-      }
-    }
+    const { body, contentType } = await cache.getOrCompute(
+      cacheKey,
+      attachment.byteSize,
+      (signal) =>
+        computeAttachmentThumbnail({
+          storage,
+          attachment,
+          effectiveThumbnailSize,
+          format: thumbnailVariant.format,
+          resolveResponseContentType,
+          signal,
+        }),
+      { signal: requestAbort.signal },
+    );
 
     if (res.writableEnded || res.destroyed) {
       return "handled";

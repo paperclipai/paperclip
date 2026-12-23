@@ -127,7 +127,9 @@ export function approvalSnapshotsMatch(reviewed: unknown, live: Record<string, u
   // continuity for credentials that changed before this contract was recorded.
   const durable = saved.approvalSnapshotVersion === 2;
   if (durable && live.approvalSnapshotVersion !== 2) return false;
-  return canonicalToolArguments(comparable(saved, durable)) === canonicalToolArguments(comparable(live, durable));
+  const current = comparable(live, durable);
+  if (!Object.hasOwn(saved, "projectedSchemaHash")) delete current.projectedSchemaHash;
+  return canonicalToolArguments(comparable(saved, durable)) === canonicalToolArguments(current);
 }
 
 export function approvalTargetChangeMessage(reviewed: unknown, live: Record<string, unknown> | null): string {
@@ -139,7 +141,7 @@ export function approvalTargetChangeMessage(reviewed: unknown, live: Record<stri
     if (changed(["credentialGrantId", "credentialGrantIdentityHash", "credentialGrantRefsHash",
       "credentialSecretVersions", "headerCredentialVersions"]))
       return "The connected account, credentials, or permissions changed. A new review is required.";
-    if (changed(["catalogEntryId", "catalogVersionHash", "catalogSchemaHash", "upstreamToolName", "riskLevel"]))
+    if (changed(["catalogEntryId", "catalogVersionHash", "catalogSchemaHash", "projectedSchemaHash", "upstreamToolName", "riskLevel"]))
       return "The tool definition changed. A new review is required.";
     if (changed(["connectionId", "connectionIdentityHash", "connectionConfigHash", "connectionTransportConfigHash",
       "connectionAuthorizationConfigHash", "connectionAuthorizationTransportConfigHash"]))

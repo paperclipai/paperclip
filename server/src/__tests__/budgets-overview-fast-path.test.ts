@@ -24,6 +24,7 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { budgetService, computeObservedSpends } from "../services/budgets.js";
+import { tryEmptyBudgetOverviewFastPath } from "../services/budget-overview-fast-path.js";
 import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -1220,6 +1221,168 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
           Number(n["Actual Loops"] ?? 0) > 0,
       );
       expect(executedDataScans).toHaveLength(0);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("tryEmptyBudgetOverviewFastPath matches budgetService.overview for 0-policy companies, 404s on missing companies, and falls back when policies or open incidents exist", async () => {
+    const companyId = randomUUID();
+    const agentA = randomUUID();
+    const agentB = randomUUID();
+    const projectId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Zero Policy Fast Path Co",
+      issuePrefix: "ZPF",
+      budgetMonthlyCents: 25_000,
+      spentMonthlyCents: 1_250,
+    });
+    await db.insert(agents).values([
+      {
+        id: agentA,
+        companyId,
+        name: "Paused Agent",
+        role: "engineer",
+        status: "paused",
+        pauseReason: "budget",
+        lifecycleHolds: ["budget"],
+      },
+      {
+        id: agentB,
+        companyId,
+        name: "Active Agent",
+        role: "engineer",
+        status: "active",
+      },
+    ]);
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Paused Project",
+      status: "in_progress",
+      pausedAt: new Date("2026-06-01T00:00:00Z"),
+      pauseReason: "budget",
+    });
+    await db.insert(costEvents).values({
+      companyId,
+      agentId: agentA,
+      projectId,
+      provider: "openai",
+      biller: "openai",
+      billingType: "metered_api",
+      costStatus: "reported",
+      model: "gpt-5",
+      inputTokens: 100,
+      cachedInputTokens: 0,
+      outputTokens: 50,
+      costCents: 420,
+      occurredAt: new Date("2026-06-10T00:00:00Z"),
+    });
+
+    const service = budgetService(db);
+
+    // (a) 0-policy / 0-incident company with cost events + paused scopes + legacy company budget columns
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const fastCapture = await captureClientQueries(planDb, () =>
+        tryEmptyBudgetOverviewFastPath(planDb, companyId),
+      );
+      expect(fastCapture.queries).toHaveLength(1);
+      const sqlText = fastCapture.queries[0]!.query.toLowerCase();
+      expect(sqlText).not.toContain("cost_events");
+      expect(sqlText).not.toContain("heartbeat_runs");
+      expect(sqlText).not.toContain("browser_use_runs");
+      expect(sqlText).not.toContain("budget_run_attempts");
+
+      const expectedOverview = await service.overview(companyId);
+      expect(fastCapture.result).toEqual(expectedOverview);
+      expect(fastCapture.result).toEqual({
+        companyId,
+        policies: [],
+        activeIncidents: [],
+        pausedAgentCount: 0,
+        pausedProjectCount: 0,
+        pendingApprovalCount: 0,
+      });
+
+      // (b) Missing company preserves exact 404 parity
+      const missingCompanyId = randomUUID();
+      await expect(tryEmptyBudgetOverviewFastPath(planDb, missingCompanyId)).rejects.toMatchObject({
+        status: 404,
+        message: "Company not found",
+      });
+      await expect(service.overview(missingCompanyId)).rejects.toMatchObject({
+        status: 404,
+        message: "Company not found",
+      });
+
+      // (c) Inactive policy -> returns null so full overview includes it
+      const [inactivePolicy] = await db
+        .insert(budgetPolicies)
+        .values({
+          companyId,
+          scopeType: "agent",
+          scopeId: agentA,
+          metric: "billed_cents",
+          windowKind: "calendar_month_utc",
+          amount: 5000,
+          isActive: false,
+          unpricedUsagePolicy: "allow",
+        })
+        .returning();
+      expect(await tryEmptyBudgetOverviewFastPath(planDb, companyId)).toBeNull();
+      expect(
+        await tryEmptyBudgetOverviewFastPath(planDb, companyId, { scopeType: "agent", scopeId: agentA }),
+      ).toBeNull();
+
+      // Scoped query for a different agent with 0 policies still takes fast path with exact parity
+      const emptyAgentFast = await tryEmptyBudgetOverviewFastPath(planDb, companyId, {
+        scopeType: "agent",
+        scopeId: agentB,
+      });
+      expect(emptyAgentFast).toEqual(
+        await service.overview(companyId, { scopeType: "agent", scopeId: agentB }),
+      );
+
+      // Resolved incident with 0 matching policies still takes fast path; open incident falls back to null
+      await db.insert(budgetIncidents).values({
+        companyId,
+        policyId: inactivePolicy!.id,
+        scopeType: "agent",
+        scopeId: agentB,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        windowStart: new Date("2026-06-01T00:00:00Z"),
+        windowEnd: new Date("2026-07-01T00:00:00Z"),
+        thresholdType: "soft",
+        amountLimit: 1000,
+        amountObserved: 900,
+        status: "resolved",
+        approvalId: null,
+      });
+      expect(
+        await tryEmptyBudgetOverviewFastPath(planDb, companyId, { scopeType: "agent", scopeId: agentB }),
+      ).toEqual(await service.overview(companyId, { scopeType: "agent", scopeId: agentB }));
+
+      await db.insert(budgetIncidents).values({
+        companyId,
+        policyId: inactivePolicy!.id,
+        scopeType: "agent",
+        scopeId: agentB,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        windowStart: new Date("2026-06-01T00:00:00Z"),
+        windowEnd: new Date("2026-07-01T00:00:00Z"),
+        thresholdType: "hard",
+        amountLimit: 1000,
+        amountObserved: 1100,
+        status: "open",
+        approvalId: null,
+      });
+      expect(
+        await tryEmptyBudgetOverviewFastPath(planDb, companyId, { scopeType: "agent", scopeId: agentB }),
+      ).toBeNull();
     } finally {
       await planDb.$client.end();
     }

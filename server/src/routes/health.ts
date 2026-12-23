@@ -5,8 +5,9 @@ import { localOperatorCredential } from "../middleware/local-operator-credential
 import { Router } from "express";
 import { onboardingModels } from "../services/onboarding-models.js";
 import type { Db } from "@paperclipai/db";
-import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
+import { and, count, eq, gt, isNull, sql } from "drizzle-orm";
+import { healthDb, heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
+import { preparedStatement } from "../services/prepared-statements.js";
 import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import {
   readPersistedDevServerStatus,
@@ -46,6 +47,31 @@ import {
   removeHotRestartIntent,
   writeHotRestartIntent,
 } from "../services/hot-restart.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
+import {
+  resolvePaperclipProcessRole,
+  type PaperclipProcessRole,
+} from "../services/plugin-worker-topology.js";
+
+function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const activeHeartbeatRunCountStatement = preparedStatement((db: Db) =>
+  db
+    .select({ count: count() })
+    .from(heartbeatRuns)
+    .where(sql`${heartbeatRuns.status} in ('queued', 'running')`)
+    .prepare("health_active_heartbeat_run_count"),
+);
+
+function resolveHealthProcessRole(env: CloudInstanceEnv): PaperclipProcessRole {
+  try {
+    return resolvePaperclipProcessRole(env);
+  } catch {
+    return "all";
+  }
+}
 
 function shouldExposeFullHealthDetails(
   actorType: "none" | "board" | "agent" | null | undefined,
@@ -179,7 +205,7 @@ export function healthRoutes(
     const preflightActiveRunIds = await db
       .select({ id: heartbeatRuns.id })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.status, "running"))
+      .where(sql`${heartbeatRuns.status} = 'running'`)
       .then((rows) => rows.map((row) => row.id));
     let intent: Awaited<ReturnType<typeof writeHotRestartIntent>> | null = null;
     try {
@@ -285,6 +311,14 @@ export function healthRoutes(
       ? { userId: requestedHandoffUserId, email: requestedHandoffUserEmail }
       : null;
 
+    const processIdentity = exposeFullDetails
+      ? {
+          processRole: resolveHealthProcessRole(runtimeEnv),
+          bootId: currentControllerBootId(),
+          pid: process.pid,
+        }
+      : {};
+
     if (!db) {
       res.json(
         exposeFullDetails
@@ -297,6 +331,7 @@ export function healthRoutes(
               ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
               ...(cloud ? { cloud } : {}),
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
+              ...processIdentity,
               ...operatorSignIn,
             }
           : {
@@ -332,7 +367,12 @@ export function healthRoutes(
     const hasSelect = typeof (db as { select?: unknown }).select === "function";
     const persistedDevServerStatus = readPersistedDevServerStatus();
 
-    const probePromise = measureCloudBootstrapPhase("health.database_probe", () => db.execute(sql`SELECT 1`));
+    // Route required `/api/health` reads onto the dedicated private health pool
+    // so health checks neither queue behind primary-pool run bursts nor contend
+    // with native execution lease renewals on `livenessDb`. `healthDb(db)`
+    // returns test doubles unchanged and fails closed if Postgres is unreachable.
+    const probeDb = healthDb(db);
+    const probePromise = measureCloudBootstrapPhase("health.database_probe", () => probeDb.execute(sql`SELECT 1`));
     const workspaceReadinessPromise = exposeWorkspaceReadiness
       ? measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
           logger.warn({ err: error }, "workspace readiness probe failed");
@@ -343,7 +383,7 @@ export function healthRoutes(
     const bootstrapPromise: Promise<{ bootstrapStatus: "ready" | "bootstrap_pending"; bootstrapInviteActive: boolean }> =
       opts.deploymentMode === "authenticated" && !isCloudManagedInstance(runtimeEnv) && hasSelect
         ? (async () => {
-            const roleCount = await db
+            const roleCount = await probeDb
               .select({ count: count() })
               .from(instanceUserRoles)
               .where(sql`${instanceUserRoles.role} = 'instance_admin'`)
@@ -353,7 +393,7 @@ export function healthRoutes(
               return { bootstrapStatus: status, bootstrapInviteActive: false };
             }
             const now = new Date();
-            const inviteCount = await db
+            const inviteCount = await probeDb
               .select({ count: count() })
               .from(invites)
               .where(
@@ -376,10 +416,12 @@ export function healthRoutes(
             const instanceSettings = instanceSettingsService(db);
             const [settledExperimental, settledActiveRuns] = await Promise.allSettled([
               measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental()),
-              db
-                .select({ count: count() })
-                .from(heartbeatRuns)
-                .where(inArray(heartbeatRuns.status, ["queued", "running"]))
+              (supportsPreparedStatements(db)
+                ? activeHeartbeatRunCountStatement(db).execute()
+                : db
+                    .select({ count: count() })
+                    .from(heartbeatRuns)
+                    .where(sql`${heartbeatRuns.status} in ('queued', 'running')`))
                 .then((rows) => Number(rows[0]?.count ?? 0)),
             ]);
             if (settledExperimental.status === "rejected") throw settledExperimental.reason;
@@ -398,11 +440,16 @@ export function healthRoutes(
     databaseBackupPromise.catch(() => {});
 
     const nativeRecoveryPromise = exposeFullDetails
-      ? measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(db)).catch((error) => {
+      ? measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(probeDb)).catch((error) => {
           logger.warn({ err: error }, "native recovery health summary failed");
           return {};
         })
       : Promise.resolve(undefined);
+
+    const experimentalFeaturesPromise =
+      exposeFullDetails && hasSelect
+        ? measureCloudBootstrapPhase("health.details", () => instanceSettingsService(probeDb).getExperimental()).catch(() => null)
+        : Promise.resolve(null);
 
     try {
       await probePromise;
@@ -421,25 +468,32 @@ export function healthRoutes(
           : null;
       res.status(503).json({
         status: "unhealthy",
-        version: serverVersion,
-        serverVersion,
+        ...(exposeFullDetails ? { version: serverVersion, serverVersion } : {}),
         commit,
         error: "database_unreachable",
         ...(exposeFullDetails ? { serverInfo } : {}),
         ...(workspace ? { workspace } : {}),
         ...(cloud ? { cloud } : {}),
+        ...processIdentity,
       });
       return;
     }
 
-    const [settledBootstrap, settledDevServer, settledWorkspace, settledDatabaseBackup, settledNativeRecovery] =
-      await Promise.allSettled([
-        bootstrapPromise,
-        devServerPromise,
-        workspaceReadinessPromise,
-        databaseBackupPromise,
-        nativeRecoveryPromise,
-      ]);
+    const [
+      settledBootstrap,
+      settledDevServer,
+      settledWorkspace,
+      settledDatabaseBackup,
+      settledNativeRecovery,
+      settledExperimentalFeatures,
+    ] = await Promise.allSettled([
+      bootstrapPromise,
+      devServerPromise,
+      workspaceReadinessPromise,
+      databaseBackupPromise,
+      nativeRecoveryPromise,
+      experimentalFeaturesPromise,
+    ]);
     if (settledBootstrap.status === "rejected") throw settledBootstrap.reason;
     if (settledDevServer.status === "rejected") throw settledDevServer.reason;
     if (settledWorkspace.status === "rejected") throw settledWorkspace.reason;
@@ -450,6 +504,9 @@ export function healthRoutes(
     const workspaceReadiness = settledWorkspace.value;
     const databaseBackup = settledDatabaseBackup.value;
     const nativeRecovery = settledNativeRecovery.value;
+    const interactiveDecisionViewsEnabled =
+      settledExperimentalFeatures.status === "fulfilled"
+      && settledExperimentalFeatures.value?.enableInteractiveDecisionViews === true;
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
@@ -494,6 +551,7 @@ export function healthRoutes(
       bootstrapInviteActive,
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
+        ...(interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
       },
       serverInfo,
       startupRecovery,
@@ -504,6 +562,7 @@ export function healthRoutes(
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
       ...(cloud ? { cloud } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
+      ...processIdentity,
       ...operatorSignIn,
     });
   }));

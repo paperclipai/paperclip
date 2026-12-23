@@ -63,9 +63,10 @@ describe("app connect policy", () => {
   });
 
   it("admits hidden providers only for known-provider retained setup routes", () => {
-    expect(canEnterAppsConnect(new URLSearchParams("source=monday"))).toBe(false);
-    expect(canEnterAppsConnect(new URLSearchParams("source=monday&resume=connection-1"))).toBe(true);
-    expect(canEnterAppsConnect(new URLSearchParams("source=monday&reconnect=connection-1"))).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=monday"))).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=clickup"))).toBe(false);
+    expect(canEnterAppsConnect(new URLSearchParams("source=clickup&resume=connection-1"))).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=clickup&reconnect=connection-1"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=unknown&resume=connection-1"))).toBe(false);
   });
 

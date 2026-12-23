@@ -14,6 +14,7 @@ import {
   syncRecordReviewFromBoardApproval,
 } from "./coordination/reviews.js";
 
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 export function approvalRecords(db: Db) {
@@ -150,20 +151,22 @@ export function approvalRecords(db: Db) {
         .then((rows) => rows[0]), { approvalId: id });
     },
 
-    listComments: async (approvalId: string) => {
-      const existing = await getExistingApproval(approvalId);
-      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      return db
-        .select()
-        .from(approvalComments)
-        .where(
-          and(
-            eq(approvalComments.approvalId, approvalId),
-            eq(approvalComments.companyId, existing.companyId),
-          ),
-        )
-        .orderBy(asc(approvalComments.createdAt))
-        .then((comments) => comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs)));
+    listComments: async (approvalId: string, options?: { companyId?: string }) => {
+      const companyId = options?.companyId ?? (await getExistingApproval(approvalId)).companyId;
+      const [{ censorUsernameInLogs }, comments] = await Promise.all([
+        instanceSettings.getGeneral(),
+        db
+          .select()
+          .from(approvalComments)
+          .where(
+            and(
+              eq(approvalComments.approvalId, approvalId),
+              eq(approvalComments.companyId, companyId),
+            ),
+          )
+          .orderBy(asc(approvalComments.createdAt)),
+      ]);
+      return comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs));
     },
 
     addComment: async (
@@ -215,6 +218,17 @@ export function approvalService(db: Db) {
     const approval = await getExistingApproval(id);
     if (approval.type === "hire_agent") {
       const result = await decideHire({ approvalId: id }, status, userId, note);
+      if (result?.applied) {
+        void decisionPrioritizationService(db)
+          .recordBehaviorForCard({
+            companyId: approval.companyId,
+            userId,
+            sourceKind: "approval",
+            sourceId: id,
+            action: "resolved",
+          })
+          .catch(() => {});
+      }
       return { approval: result!.approval!, applied: result!.applied };
     }
     if (approval.payload?.kind === "record_requirement_review") {
@@ -233,6 +247,17 @@ export function approvalService(db: Db) {
         userId,
         note: note ?? null,
       });
+    }
+    if (resolved.applied) {
+      void decisionPrioritizationService(db)
+        .recordBehaviorForCard({
+          companyId: approval.companyId,
+          userId,
+          sourceKind: "approval",
+          sourceId: id,
+          action: "resolved",
+        })
+        .catch(() => {});
     }
     return resolved;
   }

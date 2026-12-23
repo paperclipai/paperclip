@@ -12,6 +12,7 @@ import {
   chatExternalPrincipals,
   chatMessageLinks,
   chatPublications,
+  chatVoiceInboundCalls,
   chatVoicePhoneLines,
   chatVoiceSessions,
   companies,
@@ -735,6 +736,23 @@ function signWebhook(
       .set(signWebhook(preCallBody, signingSecret))
       .send(preCallBody);
     expect(startedRes.status).toBe(200);
+    const waitToken = startedRes.body?.toolSecrets?.paperclip_session_token as string;
+    expect(waitToken).toBeTruthy();
+
+    // Materialize the voice session via get_updates (before caller speaks submit_request).
+    const checkToolId = `tc_wait_${randomUUID()}`;
+    const checkBody = JSON.stringify({
+      session_id: providerSessionId,
+      tool_call_id: checkToolId,
+      idempotency_key: `${providerSessionId}:${checkToolId}`,
+      tool: "get_updates",
+      args: { cursor: 0 },
+    });
+    const checkRes = await request(app)
+      .post(`/api/voice-webhooks/${publicId}/tools`)
+      .set({ ...signWebhook(checkBody, signingSecret), authorization: `Bearer ${waitToken}` })
+      .send(checkBody);
+    expect(checkRes.status).toBe(200);
 
     const [session] = await db
       .select()
@@ -782,5 +800,195 @@ function signWebhook(
     for (const run of guestRuns) {
       await heartbeat.cancelRun(run.id).catch(() => {});
     }
+  });
+
+  it("bounds first allowlisted tool call under membership lock contention and returns approvalCode on revoked-caller fallback", async () => {
+    const companyId = randomUUID();
+    const endpointId = randomUUID();
+    const publicId = randomBytes(32).toString("base64url");
+    const agentId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const callerId = randomUUID();
+    const signingSecret = makeSigningSecret();
+    const providerAgentId = `agent_${randomUUID().slice(0, 8)}`;
+    const providerAccountId = `org_${randomUUID().slice(0, 8)}`;
+    const currentSeq = ++seq;
+    const providerNumberId = `pn_lock_${currentSeq}_${randomUUID().slice(0, 6)}`;
+    const phoneNumber = `+1201555${String(4000 + currentSeq).slice(-4)}`;
+    const callerPhone = `+1661607${String(7000 + currentSeq).slice(-4)}`;
+    const providerSessionId = `call_${randomUUID()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Allowlist Lock Co",
+      issuePrefix: `AL${currentSeq.toString(36).padStart(2, "0")}${companyId.slice(0, 4)}`.toUpperCase(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: callerId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Speko Lock Agent",
+      role: "operator",
+      status: "idle",
+      adapterType: "paperclip_runner",
+    });
+    await db.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      applicationKey: `chat:speko:${endpointId}`,
+      name: "Speko",
+      type: "chat",
+      status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId,
+      name: "Speko Lock",
+      uid: endpointId,
+      connectionPurpose: "channel",
+      transport: "voice",
+      config: { provider: "speko" },
+      status: "active",
+      enabled: true,
+    });
+    await db.insert(chatEndpoints).values({
+      id: endpointId,
+      companyId,
+      connectionId,
+      provider: "speko",
+      providerAccountId,
+      publicId,
+      assignedAgentId: agentId,
+      status: "active",
+      setup: { step: "complete", runtimeGeneration: 1 } as InternalSetupState,
+    });
+    await db.insert(chatVoicePhoneLines).values({
+      companyId,
+      endpointId,
+      providerNumberId,
+      phoneNumber,
+      enabled: true,
+      guestIntake: false,
+      callerAllowlistEnabled: true,
+      allowedCallerNumbers: [callerPhone],
+      configuredByUserId: callerId,
+      configuredByAuthority: "member",
+    });
+
+    const voiceService = voiceSessionService(db, {
+      allowLocalBoard: false,
+      credentials: async () => ({
+        apiKey: "sk_lock_test",
+        agentId: providerAgentId,
+        signingSecret,
+      }),
+      provider: () => ({
+        sendCallMessage: vi.fn(async () => ({ messageId: `msg_${randomUUID()}` })),
+      }) as unknown as ReturnType<typeof createSpekoProvider>,
+      onQuestionAnswered: vi.fn(),
+    });
+    const app = express();
+    app.use(express.json({
+      limit: "256kb",
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    }));
+    app.use(voiceWebhookRoutes(db, voiceService));
+    app.use(errorHandler);
+
+    const preCallBody = JSON.stringify({
+      type: "call.pre_call",
+      call_id: providerSessionId,
+      session_id: providerSessionId,
+      organization_id: providerAccountId,
+      agent_id: providerAgentId,
+      direction: "inbound",
+      phone_number_id: providerNumberId,
+      dialed_number: phoneNumber,
+      caller_number: callerPhone,
+    });
+    const preCallRes = await request(app)
+      .post(`/api/voice-webhooks/${publicId}/events`)
+      .set(signWebhook(preCallBody, signingSecret))
+      .send(preCallBody);
+    expect(preCallRes.status).toBe(200);
+    const toolToken = preCallRes.body?.toolSecrets?.paperclip_session_token as string;
+    expect(toolToken).toBeTruthy();
+
+    // 1. Hold an exclusive lock on the caller's membership row while the first
+    //    allowlisted tool call attempts to reserve the session -> must fail fast
+    //    with 503 inside the 500ms lock_timeout and keep admission in "approving".
+    let notifyLockHeld!: () => void;
+    const lockHeld = new Promise<void>((r) => { notifyLockHeld = r; });
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>((r) => { releaseLock = r; });
+    const lockTx = db.transaction(async (tx) => {
+      await tx
+        .select({ id: companyMemberships.id })
+        .from(companyMemberships)
+        .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, callerId)))
+        .for("update");
+      notifyLockHeld();
+      await lockGate;
+    });
+    await lockHeld;
+
+    const busyToolId = `tc_busy_${randomUUID()}`;
+    const busyBody = JSON.stringify({
+      session_id: providerSessionId,
+      tool_call_id: busyToolId,
+      idempotency_key: `${providerSessionId}:${busyToolId}`,
+      tool: "submit_request",
+      args: { text: "Check status while membership row is locked" },
+    });
+    const busyRes = await request(app)
+      .post(`/api/voice-webhooks/${publicId}/tools`)
+      .set({ ...signWebhook(busyBody, signingSecret), authorization: `Bearer ${toolToken}` })
+      .send(busyBody);
+    releaseLock();
+    await lockTx;
+
+    expect(busyRes.status).toBe(503);
+    const [admissionAfterLock] = await db
+      .select()
+      .from(chatVoiceInboundCalls)
+      .where(eq(chatVoiceInboundCalls.providerSessionId, providerSessionId));
+    expect(admissionAfterLock?.state).toBe("approving");
+
+    // 2. Revoke caller membership before the next tool call -> falls back to
+    //    awaiting_approval and returns the approvalCode + instructions for the phone agent.
+    await db
+      .update(companyMemberships)
+      .set({ status: "suspended" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, callerId)));
+
+    const revokedToolId = `tc_revoked_${randomUUID()}`;
+    const revokedBody = JSON.stringify({
+      session_id: providerSessionId,
+      tool_call_id: revokedToolId,
+      idempotency_key: `${providerSessionId}:${revokedToolId}`,
+      tool: "submit_request",
+      args: { text: "Request after membership suspended" },
+    });
+    const revokedRes = await request(app)
+      .post(`/api/voice-webhooks/${publicId}/tools`)
+      .set({ ...signWebhook(revokedBody, signingSecret), authorization: `Bearer ${toolToken}` })
+      .send(revokedBody);
+    expect(revokedRes.status).toBe(200);
+    expect(revokedRes.body).toMatchObject({
+      authorization: "awaiting_approval",
+      requestAccepted: false,
+      approvalCode: admissionAfterLock!.approvalCode,
+    });
+    expect(revokedRes.body.message).toContain(admissionAfterLock!.approvalCode.split("").join(" "));
   });
 });

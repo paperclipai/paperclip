@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "activity_log_company_source_issue_created_idx" ON "activity_log" USING btree ("company_id",("details" ->> 'sourceIssueId'),"created_at" DESC NULLS FIRST,"id" DESC NULLS FIRST) WHERE ("activity_log"."details" ->> 'sourceIssueId') IS NOT NULL;

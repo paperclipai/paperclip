@@ -241,15 +241,15 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await json(await request.post(`/api/agents/${f.agents[1].id}/terminate`));
     await page.goto(`/${f.company.issuePrefix}/chats`);
-    const betaRow = nav.locator(".agent-contact-row").filter({
-      has: page.getByRole("link", { name: "Open chat with Beta", exact: true }),
-    });
-    await expect(betaRow).toContainText("Terminated");
-    await betaLink.click();
+    await expect(alphaLink).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].id}`);
     await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[1].id}$`));
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
     await page.reload();
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
   } finally {
     await f.restore();
   }

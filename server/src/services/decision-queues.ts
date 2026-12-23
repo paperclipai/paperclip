@@ -1,4 +1,5 @@
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -744,7 +745,7 @@ export function decisionQueueService(db: Db) {
       actor: DecisionMutationActor;
     }) => {
       await requireSourceRead(db, input.authActor, input.companyId, input.sourceKind, input.sourceId);
-      return db.transaction(async (tx) => {
+      const triage = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         const lockKey = `decision-triage:${input.companyId}:${input.sourceKind}:${input.sourceId}`;
         await txDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
@@ -810,6 +811,35 @@ export function decisionQueueService(db: Db) {
         });
         return toTriage(row);
       });
+      if (input.actor.actorType === "user" && input.actor.userId) {
+        const isTodayOrPast =
+          input.decideBy === "today" ||
+          (Boolean(input.decideBy && /^\d{4}-\d{2}-\d{2}$/.test(input.decideBy)) &&
+            Date.parse(`${input.decideBy}T23:59:59.999Z`) <=
+              Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate(), 23, 59, 59, 999));
+        if (isTodayOrPast) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "decide_by_today",
+            })
+            .catch(() => {});
+        } else if (input.snoozedUntil) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "snoozed",
+            })
+            .catch(() => {});
+        }
+      }
+      return triage;
     },
 
     materializeSeedSources,

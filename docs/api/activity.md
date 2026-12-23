@@ -19,6 +19,19 @@ Query parameters:
 | `entityType` | Filter by entity type (`issue`, `agent`, `approval`) |
 | `entityId` | Filter by specific entity |
 
+## Create Activity
+
+```
+POST /api/companies/{companyId}/activity
+```
+
+Requires board access to the company. Records a custom activity entry for the company and returns `201`.
+
+Reserved plugin lifecycle events cannot be submitted directly through this endpoint and return `403`:
+
+- `entityType` equal to `plugin` (case-insensitive, trimmed)
+- `action` starting with `plugin.` (case-insensitive, trimmed)
+
 ## Activity Record
 
 Each entry includes:

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import {
   resolveResumedIncompleteHarnessRecovery,
+  shouldFastPathBrandNewWarmControllerRestore,
   shouldFastPathWarmControllerRestore,
 } from "./native-session-executor.js";
 
@@ -142,6 +143,42 @@ describe("shouldFastPathWarmControllerRestore", () => {
   });
 });
 
+describe("shouldFastPathBrandNewWarmControllerRestore", () => {
+  it("returns true only for a freshly minted remote session with no prior local state or continuity break", () => {
+    expect(shouldFastPathBrandNewWarmControllerRestore({
+      brandNewNativeSession: true,
+      runnerExecutionTarget: makeSandboxTarget("created"),
+      retiredContinuityBreak: false,
+      retainedRunId: undefined,
+      unconnected: null,
+      existingIdentity: null,
+      existingBackupIdentity: null,
+      hasLocalCheckpoint: false,
+    })).toBe(true);
+  });
+
+  it("fails closed when brandNewNativeSession is false/unset or any prior state exists", () => {
+    const base = {
+      brandNewNativeSession: true,
+      runnerExecutionTarget: makeSandboxTarget("created"),
+      retiredContinuityBreak: false,
+      retainedRunId: undefined,
+      unconnected: null,
+      existingIdentity: null,
+      existingBackupIdentity: null,
+      hasLocalCheckpoint: false,
+    };
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, brandNewNativeSession: false })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, brandNewNativeSession: undefined })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, retiredContinuityBreak: true })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, retainedRunId: "run-0" })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, unconnected: { replacementBootstrap: true } })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, existingIdentity: makeIdentity() })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, existingBackupIdentity: makeIdentity() })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, hasLocalCheckpoint: true })).toBe(false);
+  });
+});
+
 describe("resolveResumedIncompleteHarnessRecovery", () => {
   it("lazily restores a missing local backup on incomplete resumed state and requires retired-source proof", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pc-warm-late-recovery-"));
@@ -258,5 +295,63 @@ describe("resolveResumedIncompleteHarnessRecovery", () => {
     });
     expect(claimRejected).toHaveBeenCalledTimes(1);
     expect(failedDecision).toBe("fail_closed");
+  });
+  // Sentry PAPERCLIP-BACKEND-BM (staging run c1c5abd7): after a continuity break
+  // retired the prior runner, a restart loaded that retired runner's stored
+  // backup. No restore path accepts it, yet it held the untouched session.
+  it.each([
+    { label: "a retired runner's backup is ignored", runnerInstanceId: "runner-retired", manifest: "valid", expected: "untouched_session" },
+    { label: "the current runner's backup still holds", runnerInstanceId: "runner-current", manifest: "valid", expected: "fail_closed" },
+    { label: "an unreadable manifest still holds", runnerInstanceId: "runner-retired", manifest: "unreadable", expected: "fail_closed" },
+  ] as const)("after a continuity break, $label", async ({ runnerInstanceId, manifest, expected }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-retired-lineage-"));
+    tempDirs.push(root);
+    const restore = vi.fn(async () => {
+      const current = path.join(root, "failover-backups", "current");
+      await mkdir(current, { recursive: true });
+      await writeFile(path.join(current, "manifest.json"), manifest === "valid"
+        ? JSON.stringify({ schema: "paperclip.native-harness-backup.v1", normalizedSessionId: "session-1", runnerInstanceId })
+        : "{");
+    });
+    const claim = vi.fn(async () => true);
+    const decision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: false,
+      incompleteReason: "unavailable",
+      reusableLeaseConfigured: true,
+      restartableBootstrap: false,
+      restoreDurableBackup: restore,
+      takeProvenBootstrapRestart: vi.fn(async () => false),
+      retiredSourceBackupAuthorized: vi.fn(async () => false),
+      claimUntouchedRemoteSession: claim,
+      retiredLineage: { normalizedSessionId: "session-1", currentRunnerInstanceIds: ["runner-current"] },
+    });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(decision).toBe(expected);
+    expect(claim).toHaveBeenCalledTimes(expected === "untouched_session" ? 1 : 0);
+  });
+
+  it("without a continuity break, any stored backup still holds the session", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-no-break-"));
+    tempDirs.push(root);
+    const current = path.join(root, "failover-backups", "current");
+    await mkdir(current, { recursive: true });
+    await writeFile(path.join(current, "manifest.json"), JSON.stringify({
+      schema: "paperclip.native-harness-backup.v1", normalizedSessionId: "session-1", runnerInstanceId: "runner-other",
+    }));
+    const claim = vi.fn(async () => true);
+    const decision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: true,
+      incompleteReason: "unavailable",
+      reusableLeaseConfigured: false,
+      restartableBootstrap: false,
+      restoreDurableBackup: vi.fn(async () => undefined),
+      takeProvenBootstrapRestart: vi.fn(async () => false),
+      retiredSourceBackupAuthorized: vi.fn(async () => false),
+      claimUntouchedRemoteSession: claim,
+    });
+    expect(decision).toBe("fail_closed");
+    expect(claim).not.toHaveBeenCalled();
   });
 });

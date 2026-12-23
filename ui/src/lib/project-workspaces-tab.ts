@@ -10,6 +10,8 @@ export type ProjectWorkspaceLinkedIssue = Pick<Issue, "id" | "identifier" | "tit
   description?: string | null;
   blockerAttention?: Issue["blockerAttention"];
   projectId?: string | null;
+  projectWorkspaceId?: string | null;
+  executionWorkspaceId?: string | null;
   project?: Issue["project"];
   originKind?: Issue["originKind"];
   originId?: string | null;
@@ -59,7 +61,7 @@ function primaryWorkspaceId(project: ProjectWorkspaceLike): string | null {
 
 function isDefaultSharedExecutionWorkspace(input: {
   executionWorkspace: ExecutionWorkspace;
-  issue: Issue;
+  issue: ProjectWorkspaceLinkedIssue;
   primaryWorkspaceId: string | null;
 }) {
   const linkedProjectWorkspaceId =
@@ -95,7 +97,7 @@ function runtimeServiceSummary(
  */
 export function selectProjectTabExecutionWorkspaceIds(input: {
   project: ProjectWorkspaceLike;
-  issues: readonly Pick<Issue, "executionWorkspaceId" | "projectWorkspaceId">[];
+  issues: readonly Pick<ProjectWorkspaceLinkedIssue, "executionWorkspaceId" | "projectWorkspaceId">[];
   summaries: readonly Pick<ExecutionWorkspaceSummary, "id" | "mode" | "status" | "projectWorkspaceId">[];
 }): string[] {
   const primaryId = primaryWorkspaceId(input.project);
@@ -120,7 +122,7 @@ export function selectProjectTabExecutionWorkspaceIds(input: {
 
 export function buildProjectWorkspaceSummaries(input: {
   project: ProjectWorkspaceLike;
-  issues: Issue[];
+  issues: readonly ProjectWorkspaceLinkedIssue[];
   executionWorkspaces: ExecutionWorkspace[];
 }): ProjectWorkspaceSummary[] {
   const primaryId = primaryWorkspaceId(input.project);

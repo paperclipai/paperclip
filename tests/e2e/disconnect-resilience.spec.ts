@@ -257,12 +257,19 @@ test("a reload during a 20-second outage restores settings, sidebar and a recent
     await expect(page.locator('input[type="text"]').first()).toHaveValue(data.company.name);
     await expectReconnecting(page);
     await page.goBack();
-    await expect(page.getByRole("link").filter({ hasText: data.issue.title }).first()).toBeVisible();
+    await expect(page).toHaveURL(data.route);
+    const sidebar = page.getByRole("navigation", { name: "Workspace navigation" });
+    const tasks = sidebar.getByRole("link", { name: "Tasks", exact: true });
+    await expect(tasks).toBeVisible();
+    await expect(tasks).toHaveAttribute("href", `/${data.company.issuePrefix}/issues`);
     await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: data.issue.title, exact: true })).toBeVisible();
     await expectReconnecting(page);
     await expect(page.getByText(data.issue.description, { exact: true }).first()).toBeVisible();
     interruption.end();
     await expect(page.locator('[data-connection-status="back_online"]')).toBeVisible({ timeout: 35_000 });
+    const recentTask = sidebar.getByRole("link").filter({ hasText: data.issue.title });
+    await expect(recentTask).toBeVisible();
+    await expect(recentTask).toHaveAttribute("href", data.route);
   } finally {
     await request.patch(`/api/companies/${data.company.id}`, { data: { status: "archived" } });
   }

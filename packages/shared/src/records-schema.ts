@@ -15,8 +15,13 @@ import {
   isPlainRecordObject,
   type RecordSchemaColumnLike,
 } from "./records-properties.js";
+import {
+  isRecordIdFilterField,
+  resolveBuiltinRecordIdFilterField,
+} from "./records-id-filter.js";
 
 export * from "./records-properties.js";
+export * from "./records-id-filter.js";
 
 export function classifyRecordAttachmentMediaKind(
   contentType: string | null | undefined,
@@ -732,6 +737,10 @@ export function canonicalizeRecordViewFilters(
   for (const clause of filters) {
     const field = clause.field.trim();
     const lower = field.toLowerCase();
+    if (isRecordIdFilterField(field, activeColumns)) {
+      out.push({ ...clause, field: resolveBuiltinRecordIdFilterField(activeColumns) });
+      continue;
+    }
     const builtin = BUILTIN_FILTER_FIELD_MAP[lower];
     if (builtin) {
       out.push({ ...clause, field: builtin });
@@ -825,6 +834,10 @@ export function projectRecordViewFilters(
   for (const clause of filters) {
     const field = clause.field.trim();
     const lower = field.toLowerCase();
+    if (isRecordIdFilterField(field, activeColumns)) {
+      out.push({ ...clause, field: resolveBuiltinRecordIdFilterField(activeColumns) });
+      continue;
+    }
     const builtin = BUILTIN_FILTER_FIELD_MAP[lower];
     if (builtin) {
       out.push({ ...clause, field: builtin });

@@ -189,10 +189,14 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     const state = async (taskId: string = taskA) => JSON.parse(await readFile(join(runnerRoot(taskId), "runner-state.json"), "utf8"));
     const hostRestorable = (live: Record<string, unknown>) => live.lifecycle === "suspended" || isSettledReadyRunnerState(live);
     const sameSource = (a: DurableRecoveryIdentity, b: DurableRecoveryIdentity) => Object.entries(a).every(([key, value]) => b[key as keyof DurableRecoveryIdentity] === value);
+    const describeRequests = new Map<string, number>();
     const task = async (raw: unknown, authorityRunId: string, taskId: string): Promise<unknown> => {
       const host = hosts.get(taskId)!;
       const operation = environmentTaskOperationSchema.parse(raw);
+      // A sandbox host admits a new task when it is described, and refuses every earlier operation.
+      if (operation.kind !== "describe" && !describeRequests.has(taskId) && !cleaning) throw new Error("Fixture task has not been admitted");
       if (operation.kind === "describe") {
+        describeRequests.set(taskId, (describeRequests.get(taskId) ?? 0) + 1);
         if (unavailableResume && authorityRunId !== runId && !inspectedLive) {
           expect(handles.get(taskA)?.isExitConfirmed?.()).toBe(false);
           inspectedLive = true;
@@ -439,6 +443,8 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       if (denied || mode === "bare unavailable") return;
       if (switched) {
         expect(releases).toHaveLength(firstLifecycle === "warm" ? 1 : 0);
+        // The start reuses the description that admitted the task.
+        expect(describeRequests.get(taskB)).toBe(1);
         await handles.get(taskB)!.completion;
       } else await waitForCondition("automatic release B", () => releases.length === 2);
       if (!switched) expect(await proof()).toBeUndefined();

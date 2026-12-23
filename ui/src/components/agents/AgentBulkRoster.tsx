@@ -3,11 +3,10 @@ import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Ellipsis, Pencil, X } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { bindAccount } from "@/lib/account-scope";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
@@ -17,7 +16,7 @@ import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
 import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
-import { queryKeys } from "@/lib/queryKeys";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { Identity } from "@/components/Identity";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AgentStatusBadge } from "@/components/StatusBadge";
@@ -113,12 +112,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   const { columns: visibleColumns, toggleColumn, resetColumns } = useAgentRosterColumnPreferences(companyId);
   const visibleColumnSet = useMemo(() => new Set<AgentRosterColumnId>(visibleColumns), [visibleColumns]);
   const showCreatedBy = visibleColumnSet.has("createdBy");
-  const accounts = useQuery({ queryKey: ["ai-connections", companyId], queryFn: () => aiConnectionsApi.list(companyId) });
-  const userDirectory = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
-    enabled: showCreatedBy,
-  });
+  const accounts = useQuery(aiConnectionsQueryOptions(companyId));
+  const userDirectory = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled: showCreatedBy }));
   const userDirectoryView = useQueryView(userDirectory);
   const userDirectoryFailed = showCreatedBy && userDirectoryView.kind === "error" && userDirectory.data === undefined;
   const userProfiles = useMemo(

@@ -6,6 +6,8 @@ import {
   activityLog,
   authUsers,
   companies,
+  companySkills,
+  folders,
   companyMemberships,
   createDb,
   instanceUserRoles,
@@ -74,6 +76,8 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
     await db.delete(issues);
+    await db.delete(companySkills);
+    await db.delete(folders);
     await db.delete(companies);
     await db.delete(instanceUserRoles);
     await db.delete(authUsers);

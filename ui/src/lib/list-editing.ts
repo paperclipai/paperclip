@@ -21,9 +21,12 @@ import {
   type LexicalNode,
   type RangeSelection,
 } from "lexical";
-import { isTextareaSelectionInList } from "./textarea-list-editing";
+import {
+  isSelectionInsideList,
+  type ComposerSubmitKey,
+} from "./list-selection";
 
-export type ComposerSubmitKey = "enter" | "mod-enter";
+export { isSelectionInsideList, type ComposerSubmitKey };
 
 const MAX_LIST_INDENT_DEPTH = 7;
 
@@ -179,14 +182,15 @@ function liftTopLevelListItemToParagraph(
 
   const prevSiblings = item.getPreviousSiblings();
   const nextSiblings = item.getNextSiblings();
-  item.remove();
 
   if (prevSiblings.length === 0 && nextSiblings.length === 0) {
     listNode.replace(paragraph);
   } else if (prevSiblings.length === 0) {
+    item.remove();
     listNode.insertBefore(paragraph);
     unwrapLeadingNestedLists(listNode);
   } else {
+    item.remove();
     listNode.insertAfter(paragraph);
     if (nextSiblings.length > 0) {
       const trailingList = $copyNode(listNode);
@@ -196,16 +200,18 @@ function liftTopLevelListItemToParagraph(
     }
   }
 
-  if (selection) {
+  const liveSelection = $getSelection();
+  const targetSelection = $isRangeSelection(liveSelection) ? liveSelection : selection;
+  if (targetSelection) {
     if (anchorWasItem) {
-      selection.anchor.set(
+      targetSelection.anchor.set(
         paragraph.getKey(),
         Math.min(anchorOffset, paragraph.getChildrenSize()),
         "element",
       );
     }
     if (focusWasItem) {
-      selection.focus.set(
+      targetSelection.focus.set(
         paragraph.getKey(),
         Math.min(focusOffset, paragraph.getChildrenSize()),
         "element",
@@ -458,48 +464,3 @@ export const listEditingPlugin = realmPlugin<ListEditingPluginParams>({
     ]);
   },
 });
-
-function nodeClosestList(node: Node | null): Element | null {
-  if (!node) return null;
-  const element = node instanceof Element ? node : node.parentElement;
-  return element?.closest("li, ul, ol") ?? null;
-}
-
-/**
- * Determine whether the active selection or event target sits inside a rich
- * list item (or a markdown list line in a plain-text fallback textarea).
- * Used by composer wrappers so Shift+Tab dedents lists instead of triggering
- * wrapper-level shortcuts.
- */
-export function isSelectionInsideList(target: EventTarget | null): boolean {
-  if (target instanceof HTMLTextAreaElement) {
-    return isTextareaSelectionInList(
-      target.value,
-      target.selectionStart ?? 0,
-      target.selectionEnd ?? 0,
-    );
-  }
-
-  if (typeof window !== "undefined") {
-    const selection = window.getSelection();
-    if (selection && selection.rangeCount > 0) {
-      if (nodeClosestList(selection.anchorNode) || nodeClosestList(selection.focusNode)) {
-        return true;
-      }
-      if (!selection.isCollapsed) {
-        const range = selection.getRangeAt(0);
-        const ancestor = range.commonAncestorContainer;
-        const container = ancestor instanceof Element ? ancestor : ancestor.parentElement;
-        if (container) {
-          for (const li of container.querySelectorAll("li")) {
-            if (typeof selection.containsNode === "function" && selection.containsNode(li, true)) {
-              return true;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return target instanceof Node && Boolean(nodeClosestList(target));
-}

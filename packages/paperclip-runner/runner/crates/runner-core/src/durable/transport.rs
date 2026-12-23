@@ -1816,6 +1816,7 @@ mod tests {
     #[cfg(unix)]
     include!("tests/acpx_park_relaunch.rs");
     include!("tests/ack_release_poll.rs");
+    include!("tests/exit_reason.rs");
     include!("tests/indeterminate_terminal_ack.rs");
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { CsvPreview } from "./CsvPreview";
 import { createUnifiedDiffClassifier, isPatchFile } from "@/lib/patch";
 import { isCsvFile } from "@/lib/csv-preview";
@@ -128,14 +129,14 @@ export function describeDenial(code: string, fallback: string): { title: string;
   const lower = code.toLowerCase();
   if (lower.includes("policy") || lower.includes("denied") || lower.includes("sensitive")) {
     return {
-      icon: <Lock aria-hidden="true" className="h-6 w-6 text-amber-500" />,
+      icon: <Lock aria-hidden="true" className={uiStyle("h-6 w-6 text-amber-500", "h-6 w-6 text-warning")} />,
       title: "Viewer blocked for this file",
       body: "This file is not available through the viewer because it may contain sensitive data.",
     };
   }
   if (lower.includes("outside") || lower.includes("traversal")) {
     return {
-      icon: <Ban aria-hidden="true" className="h-6 w-6 text-red-500" />,
+      icon: <Ban aria-hidden="true" className={uiStyle("h-6 w-6 text-red-500", "h-6 w-6 text-destructive")} />,
       title: "Path is outside the workspace",
       body: "The viewer can only open files that live under the issue's workspace.",
     };
@@ -149,27 +150,27 @@ export function describeDenial(code: string, fallback: string): { title: string;
   }
   if (lower.includes("remote")) {
     return {
-      icon: <AlertTriangle aria-hidden="true" className="h-6 w-6 text-amber-500" />,
+      icon: <AlertTriangle aria-hidden="true" className={uiStyle("h-6 w-6 text-amber-500", "h-6 w-6 text-warning")} />,
       title: "Remote workspace preview not supported",
       body: "This workspace is hosted remotely and is not available for inline preview yet.",
     };
   }
   if (lower.includes("too_large") || lower.includes("size")) {
     return {
-      icon: <AlertTriangle aria-hidden="true" className="h-6 w-6 text-amber-500" />,
+      icon: <AlertTriangle aria-hidden="true" className={uiStyle("h-6 w-6 text-amber-500", "h-6 w-6 text-warning")} />,
       title: "File is too large to preview",
       body: "This file exceeds the supported preview size.",
     };
   }
   if (lower.includes("binary") || lower.includes("unsupported")) {
     return {
-      icon: <AlertTriangle aria-hidden="true" className="h-6 w-6 text-amber-500" />,
+      icon: <AlertTriangle aria-hidden="true" className={uiStyle("h-6 w-6 text-amber-500", "h-6 w-6 text-warning")} />,
       title: "Preview not supported for this file type",
       body: "This file does not have a text, image, or video preview available.",
     };
   }
   return {
-    icon: <Ban aria-hidden="true" className="h-6 w-6 text-red-500" />,
+    icon: <Ban aria-hidden="true" className={uiStyle("h-6 w-6 text-red-500", "h-6 w-6 text-destructive")} />,
     title: "Can't preview this file",
     body: fallback || "The viewer was unable to load this file.",
   };
@@ -294,7 +295,7 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
     if (!dataUrl) {
       return (
         <FileViewerStateView
-          icon={<AlertTriangle aria-hidden="true" className="h-6 w-6 text-amber-500" />}
+          icon={<AlertTriangle aria-hidden="true" className={uiStyle("h-6 w-6 text-amber-500", "h-6 w-6 text-warning")} />}
           title="Image preview unavailable"
         />
       );
@@ -317,7 +318,7 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
     if (!dataUrl) {
       return (
         <FileViewerStateView
-          icon={<AlertTriangle aria-hidden="true" className="h-6 w-6 text-amber-500" />}
+          icon={<AlertTriangle aria-hidden="true" className={uiStyle("h-6 w-6 text-amber-500", "h-6 w-6 text-warning")} />}
           title="Video preview unavailable"
         />
       );
@@ -339,7 +340,7 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
   if (resource.previewKind === "unsupported" || !lines) {
     return (
       <FileViewerStateView
-        icon={<AlertTriangle aria-hidden="true" className="h-6 w-6 text-amber-500" />}
+        icon={<AlertTriangle aria-hidden="true" className={uiStyle("h-6 w-6 text-amber-500", "h-6 w-6 text-warning")} />}
         title="Preview not supported for this file type"
         body={resource.contentType ? `Content type: ${resource.contentType}` : undefined}
       />
@@ -832,7 +833,7 @@ export function FileViewerSheet({
                   {copyingField === "content" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : copiedField === "content" ? (
-                    <Check className="h-4 w-4 text-green-500" />
+                    <Check className={uiStyle("h-4 w-4 text-green-500", "h-4 w-4 text-success")} />
                   ) : (
                     <Copy className="h-4 w-4" />
                   )}
@@ -851,7 +852,7 @@ export function FileViewerSheet({
                   {copyingField === "link" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : copiedField === "link" ? (
-                    <Check className="h-4 w-4 text-green-500" />
+                    <Check className={uiStyle("h-4 w-4 text-green-500", "h-4 w-4 text-success")} />
                   ) : (
                     <Link2 className="h-4 w-4" />
                   )}

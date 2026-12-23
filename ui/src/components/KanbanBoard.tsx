@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useMemo, useState } from "react";
 import { Link } from "@/lib/router";
@@ -26,10 +27,11 @@ import type { Issue, IssueDisplayStatus, IssueStatus, Project } from "@paperclip
 import { AlertTriangle } from "lucide-react";
 import { isSuccessfulRunHandoffRequired } from "../lib/successful-run-handoff";
 import { collectSubtreeLiveCounts } from "../lib/liveIssueIds";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { brandChipBadge } from "@/lib/status-colors";
+import { brandChipBadge, issueStatusColor, issueStatusText } from "@/lib/status-colors";
 import { HorizontalScrollViewport } from "./HorizontalScrollViewport";
 
 export const KANBAN_BOARD_HIGH_VOLUME_THRESHOLD = 100;
@@ -55,7 +57,7 @@ const defaultKanbanColumnTone = {
   rail: "border-border bg-muted/20",
   railOver: "bg-accent/50 ring-1 ring-primary/20",
   header: "text-muted-foreground",
-  count: "text-muted-foreground/60",
+  count: uiStyle("text-muted-foreground/60", "text-muted-foreground"),
   body: "bg-muted/20",
   bodyOver: "bg-accent/40",
   card: "",
@@ -67,66 +69,66 @@ const defaultKanbanColumnTone = {
 export const kanbanColumnTones: Partial<Record<IssueDisplayStatus, typeof defaultKanbanColumnTone>> = {
   backlog: {
     rail: "border-border bg-muted/30",
-    railOver: "bg-muted/50 ring-1 ring-neutral-400/25",
+    railOver: uiStyle("bg-muted/50 ring-1 ring-neutral-400/25", "bg-muted/50 ring-1 ring-muted-foreground/30"),
     header: "text-muted-foreground",
-    count: "text-muted-foreground/60",
+    count: uiStyle("text-muted-foreground/60", "text-muted-foreground"),
     body: "bg-muted/30 ring-1 ring-inset ring-border/50",
-    bodyOver: "bg-muted/50 ring-1 ring-inset ring-neutral-400/25",
+    bodyOver: uiStyle("bg-muted/50 ring-1 ring-inset ring-neutral-400/25", "bg-muted/50 ring-1 ring-inset ring-muted-foreground/30"),
     card: "",
   },
   todo: {
-    rail: "border-amber-500/25 bg-amber-50/60 dark:bg-amber-950/20",
-    railOver: "bg-amber-100/70 ring-1 ring-amber-500/25 dark:bg-amber-950/35",
-    header: "text-amber-700 dark:text-amber-300",
-    count: "text-amber-700/65 dark:text-amber-300/65",
-    body: "bg-amber-50/45 ring-1 ring-inset ring-amber-500/15 dark:bg-amber-950/15",
-    bodyOver: "bg-amber-100/70 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-950/30",
+    rail: uiStyle("border-amber-500/25 bg-amber-50/60 dark:bg-amber-950/20", "border-warning/25 bg-warning-surface"),
+    railOver: uiStyle("bg-amber-100/70 ring-1 ring-amber-500/25 dark:bg-amber-950/35", "bg-warning/15 ring-1 ring-warning/50"),
+    header: uiStyle("text-amber-700 dark:text-amber-300", issueStatusText.todo),
+    count: uiStyle("text-amber-700/65 dark:text-amber-300/65", issueStatusText.todo),
+    body: uiStyle("bg-amber-50/45 ring-1 ring-inset ring-amber-500/15 dark:bg-amber-950/15", "bg-warning-surface/60 ring-1 ring-inset ring-warning/15"),
+    bodyOver: uiStyle("bg-amber-100/70 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-950/30", "bg-warning/15 ring-1 ring-inset ring-warning/50"),
     card: "",
   },
   in_progress: {
-    rail: "border-blue-500/25 bg-blue-50/60 dark:bg-blue-950/20",
-    railOver: "bg-blue-100/70 ring-1 ring-blue-500/25 dark:bg-blue-950/35",
-    header: "text-blue-700 dark:text-blue-300",
-    count: "text-blue-700/65 dark:text-blue-300/65",
-    body: "bg-blue-50/45 ring-1 ring-inset ring-blue-500/15 dark:bg-blue-950/15",
-    bodyOver: "bg-blue-100/70 ring-1 ring-inset ring-blue-500/25 dark:bg-blue-950/30",
+    rail: uiStyle("border-blue-500/25 bg-blue-50/60 dark:bg-blue-950/20", "border-info/25 bg-info-surface"),
+    railOver: uiStyle("bg-blue-100/70 ring-1 ring-blue-500/25 dark:bg-blue-950/35", "bg-info/15 ring-1 ring-info/50"),
+    header: uiStyle("text-blue-700 dark:text-blue-300", issueStatusText.in_progress),
+    count: uiStyle("text-blue-700/65 dark:text-blue-300/65", issueStatusText.in_progress),
+    body: uiStyle("bg-blue-50/45 ring-1 ring-inset ring-blue-500/15 dark:bg-blue-950/15", "bg-info-surface/60 ring-1 ring-inset ring-info/15"),
+    bodyOver: uiStyle("bg-blue-100/70 ring-1 ring-inset ring-blue-500/25 dark:bg-blue-950/30", "bg-info/15 ring-1 ring-inset ring-info/50"),
     card: "",
   },
   blocked: {
-    rail: "border-red-500/25 bg-red-50/60 dark:bg-red-950/20",
-    railOver: "bg-red-100/70 ring-1 ring-red-500/25 dark:bg-red-950/35",
-    header: "text-red-700 dark:text-red-300",
-    count: "text-red-700/65 dark:text-red-300/65",
-    body: "bg-red-50/45 ring-1 ring-inset ring-red-500/15 dark:bg-red-950/15",
-    bodyOver: "bg-red-100/70 ring-1 ring-inset ring-red-500/25 dark:bg-red-950/30",
+    rail: uiStyle("border-red-500/25 bg-red-50/60 dark:bg-red-950/20", "border-destructive/25 bg-danger-surface"),
+    railOver: uiStyle("bg-red-100/70 ring-1 ring-red-500/25 dark:bg-red-950/35", "bg-destructive/15 ring-1 ring-destructive/50"),
+    header: uiStyle("text-red-700 dark:text-red-300", issueStatusText.blocked),
+    count: uiStyle("text-red-700/65 dark:text-red-300/65", issueStatusText.blocked),
+    body: uiStyle("bg-red-50/45 ring-1 ring-inset ring-red-500/15 dark:bg-red-950/15", "bg-danger-surface/60 ring-1 ring-inset ring-destructive/15"),
+    bodyOver: uiStyle("bg-red-100/70 ring-1 ring-inset ring-red-500/25 dark:bg-red-950/30", "bg-destructive/15 ring-1 ring-inset ring-destructive/50"),
     card: "",
   },
   in_review: {
-    rail: "border-violet-500/25 bg-violet-50/60 dark:bg-violet-950/20",
-    railOver: "bg-violet-100/70 ring-1 ring-violet-500/25 dark:bg-violet-950/35",
-    header: "text-violet-700 dark:text-violet-300",
-    count: "text-violet-700/65 dark:text-violet-300/65",
-    body: "bg-violet-50/45 ring-1 ring-inset ring-violet-500/15 dark:bg-violet-950/15",
-    bodyOver: "bg-violet-100/70 ring-1 ring-inset ring-violet-500/25 dark:bg-violet-950/30",
+    rail: uiStyle("border-violet-500/25 bg-violet-50/60 dark:bg-violet-950/20", "border-review/25 bg-review-surface"),
+    railOver: uiStyle("bg-violet-100/70 ring-1 ring-violet-500/25 dark:bg-violet-950/35", "bg-review/15 ring-1 ring-review/50"),
+    header: uiStyle("text-violet-700 dark:text-violet-300", issueStatusText.in_review),
+    count: uiStyle("text-violet-700/65 dark:text-violet-300/65", issueStatusText.in_review),
+    body: uiStyle("bg-violet-50/45 ring-1 ring-inset ring-violet-500/15 dark:bg-violet-950/15", "bg-review-surface/60 ring-1 ring-inset ring-review/15"),
+    bodyOver: uiStyle("bg-violet-100/70 ring-1 ring-inset ring-violet-500/25 dark:bg-violet-950/30", "bg-review/15 ring-1 ring-inset ring-review/50"),
     card: "",
   },
   done: {
-    rail: "border-green-500/25 bg-green-50/60 dark:bg-green-950/20",
-    railOver: "bg-green-100/70 ring-1 ring-green-500/25 dark:bg-green-950/35",
-    header: "text-green-700 dark:text-green-300",
-    count: "text-green-700/65 dark:text-green-300/65",
-    body: "bg-green-50/45 ring-1 ring-inset ring-green-500/15 dark:bg-green-950/15",
-    bodyOver: "bg-green-100/70 ring-1 ring-inset ring-green-500/25 dark:bg-green-950/30",
+    rail: uiStyle("border-green-500/25 bg-green-50/60 dark:bg-green-950/20", "border-success/25 bg-success-surface"),
+    railOver: uiStyle("bg-green-100/70 ring-1 ring-green-500/25 dark:bg-green-950/35", "bg-success/15 ring-1 ring-success/50"),
+    header: uiStyle("text-green-700 dark:text-green-300", issueStatusText.done),
+    count: uiStyle("text-green-700/65 dark:text-green-300/65", issueStatusText.done),
+    body: uiStyle("bg-green-50/45 ring-1 ring-inset ring-green-500/15 dark:bg-green-950/15", "bg-success-surface/60 ring-1 ring-inset ring-success/15"),
+    bodyOver: uiStyle("bg-green-100/70 ring-1 ring-inset ring-green-500/25 dark:bg-green-950/30", "bg-success/15 ring-1 ring-inset ring-success/50"),
     card: "",
   },
   cancelled: {
-    rail: "border-neutral-300/70 bg-muted/25 opacity-80 dark:border-neutral-700/70 dark:bg-neutral-900/20",
-    railOver: "bg-muted/45 opacity-90 ring-1 ring-neutral-400/25 dark:bg-neutral-900/35",
-    header: "text-muted-foreground/80",
-    count: "text-muted-foreground/50",
+    rail: uiStyle("border-neutral-300/70 bg-muted/25 opacity-80 dark:border-neutral-700/70 dark:bg-neutral-900/20", "border-border bg-muted/25"),
+    railOver: uiStyle("bg-muted/45 opacity-90 ring-1 ring-neutral-400/25 dark:bg-neutral-900/35", "bg-muted/45 ring-1 ring-muted-foreground/30"),
+    header: uiStyle("text-muted-foreground/80", "text-muted-foreground"),
+    count: uiStyle("text-muted-foreground/50", "text-muted-foreground"),
     body: "bg-muted/25 ring-1 ring-inset ring-border/50",
-    bodyOver: "bg-muted/45 ring-1 ring-inset ring-neutral-400/25",
-    card: "bg-muted/35 text-muted-foreground opacity-80 hover:shadow-none",
+    bodyOver: uiStyle("bg-muted/45 ring-1 ring-inset ring-neutral-400/25", "bg-muted/45 ring-1 ring-inset ring-muted-foreground/30"),
+    card: uiStyle("bg-muted/35 text-muted-foreground opacity-80 hover:shadow-none", "bg-muted/35 text-muted-foreground hover:shadow-none"),
   },
 };
 
@@ -216,7 +218,7 @@ function KanbanColumn({
         <span className={cn("mt-2 [writing-mode:vertical-rl] rotate-180 text-(length:--text-nano) font-semibold uppercase tracking-wide", tone.header)}>
           {statusLabel(status)}
         </span>
-        <Badge variant="ghost" className={cn("mt-auto bg-background px-1.5 text-(length:--text-nano) tabular-nums", tone.header)}>
+        <Badge variant="ghost" className={cn("count-status mt-auto bg-background px-1.5 text-(length:--text-nano) tabular-nums", tone.header)}>
           {issues.length}
         </Badge>
       </div>
@@ -230,7 +232,7 @@ function KanbanColumn({
         <span className={cn("text-xs font-semibold uppercase tracking-wide", tone.header)}>
           {statusLabel(status)}
         </span>
-        <span className={cn("ml-auto text-xs tabular-nums", tone.count)}>
+        <span className={cn("count-badge count-status ml-auto text-xs tabular-nums", uiStyle(tone.count, brandChipBadge[issueStatusColor[status] ?? "gray"]))}>
           {issues.length}
         </span>
       </div>
@@ -348,7 +350,7 @@ function KanbanCard({
           </span>
           {isSuccessfulRunHandoffRequired(issue) ? (
             <Badge variant="outline"
-              className="border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+              className={uiStyle("border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300", "border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) text-warning")}
               title="This task needs a next step"
               aria-label="Needs next step"
             >
@@ -357,10 +359,10 @@ function KanbanCard({
             </Badge>
           ) : null}
           {isLive && (
-            <span className="inline-flex shrink-0 items-center gap-1 text-(length:--text-nano) font-medium text-blue-600 dark:text-blue-400">
+            <span className={`inline-flex shrink-0 items-center gap-1 text-(length:--text-nano) font-medium ${uiStyle("text-blue-600 dark:text-blue-400", "text-info")}`}>
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+                <span className={uiStyle("relative inline-flex rounded-full h-2 w-2 bg-blue-500", "relative inline-flex rounded-full h-2 w-2 bg-interactive")} />
               </span>
               {compact ? "Live" : null}
             </span>
@@ -375,7 +377,7 @@ function KanbanCard({
             </Badge>
           )}
         </div>
-        <p className={`${compact ? "mb-1.5 text-xs" : "mb-2 text-sm"} leading-snug line-clamp-2`}>{issue.title}</p>
+        <p className={cn(compact ? "mb-1.5 text-xs" : "mb-2 text-sm", "leading-snug line-clamp-2", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</p>
         <div className="flex items-center gap-2 min-w-0">
           {/* PAP-411: priority UI hidden behind SHOW_TASK_PRIORITY_UI. */}
           {SHOW_TASK_PRIORITY_UI && <PriorityIcon priority={issue.priority} />}

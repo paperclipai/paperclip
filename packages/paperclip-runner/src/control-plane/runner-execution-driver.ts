@@ -98,6 +98,7 @@ export interface RunnerExecutionDriver {
     processGroupId: number | null;
     startedAt: string | null;
     isAlive: () => Promise<boolean> | boolean;
+    readExitError?: () => Promise<Error | null> | Error | null;
     signal?: (signal: NodeJS.Signals) => Promise<boolean> | boolean;
   };
 }

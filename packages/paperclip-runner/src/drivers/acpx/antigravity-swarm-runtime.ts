@@ -18,7 +18,7 @@ import {
   type AntigravitySwarmReceipt,
 } from "./antigravity-swarm-guard.js";
 import { GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL, GENERATED_ANTIGRAVITY_SWARM_ENVELOPE_SCHEMA, GENERATED_ANTIGRAVITY_SWARM_REQUEST_FIELD, GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS } from "./generated-sidecar-contract.js";
-import { antigravitySwarmEvent, antigravitySwarmLine, createAntigravityTerminalHintFilter } from "./antigravity-swarm-presentation.js";
+import { antigravitySwarmEvent, antigravitySwarmLine, createAntigravityTerminalHintFilter, resolveWorkspaceVariants } from "./antigravity-swarm-presentation.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
 import { awaitVerifiedAcpxProviderOwnership } from "./installation-integrity.js";
 import { canonicalRunnerToolName } from "../runner-tool-bridge.js";
@@ -422,6 +422,7 @@ export async function openAntigravitySwarmRuntime(
     };
     // The token counts the CLI last streamed during the current prompt, kept only when that prompt's own answer never arrives.
     let streamedUsage: Json | null = null;
+    const workspaceVariants = resolveWorkspaceVariants(workspace);
 
     updateListener = params => {
       try { guard.observe(params); } catch (error) {
@@ -465,7 +466,7 @@ export async function openAntigravitySwarmRuntime(
         blocked += 1;
         show(line(`blocked-${blocked}`, "A helper was blocked from changing something outside the task folder"));
       }
-      const event = antigravitySwarmEvent(update, workspace);
+      const event = antigravitySwarmEvent(update, workspaceVariants);
       if (event) show(event);
     };
     connection.onRequest = async (method, params) => {

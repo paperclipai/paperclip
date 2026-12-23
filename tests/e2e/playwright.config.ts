@@ -62,8 +62,6 @@ export const SERIAL_SPECS = [
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
-  "smoke-lab-p1-p4.spec.ts",
-  "smoke-lab-p5-p7.spec.ts",
 ];
 
 function extractCliSpecBasenames(argv: string[]): string[] {

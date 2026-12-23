@@ -200,6 +200,12 @@ The composer assignee picker shows up to five recent choices for the company,
 most recent first. Remaining agents appear before the remaining people. Use
 **No assignee** at the end of the list or find it with search.
 
+In chat, task replies and new tasks, type `@` to see recent tasks or search
+by task ID or title. The current task is omitted from the suggestions.
+Press Enter or Tab to insert the highlighted result. While a task search has
+no results yet, both keys leave the draft unchanged. Hover over a task chip
+to see its title, status and assignee.
+
 Task reply and new-task composers submit with Enter by default; Shift+Enter
 adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
 restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter
@@ -297,9 +303,12 @@ Source feeds and project task lists retain their existing access rules.
 Company skills are shared operating capabilities, not privileged objects by default. Every authenticated agent in a company can create, import, install, edit, update, test, reset, and remove that company's skills unless the company has configured an explicit restriction.
 
 Paperclip-managed skills are immutable saved versions. Studio and API authoring
-publish complete content before acknowledging a save; stale edits return a version
-conflict and Studio retains the draft. Installed repository skills use the same
-version-based reads and execution selection. Web-server files are disposable caches
+publish complete content before acknowledging a save. Stale edits return a version
+conflict and Studio retains the draft. Explicit versions of imported skills also
+honor the caller’s expected version. Core commits the revision, current version
+and associated activity together. Independent snapshots without a base version
+can still append in sequence. Installed repository skills use the same version-based
+reads and execution selection. Web-server files are disposable caches
 and staging, so compatible replacement servers can read, edit and deliver protected
 versions from the same database and remote object storage. Explicit linked-local
 sources retain local behavior. Active or recovering run pins prevent deletion even

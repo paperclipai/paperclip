@@ -33,6 +33,14 @@ vi.mock("../services/heartbeat.js", () => ({
   }),
 }));
 
+vi.mock("../services/openrouter-models.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/openrouter-models.js")>();
+  return {
+    ...actual,
+    warmOpenRouterModelsCache: vi.fn(),
+  };
+});
+
 import { promptInjectionPreventionRoutes } from "../routes/prompt-injection-prevention.js";
 import { decisionModelRoutes } from "../routes/decision-models.js";
 import { secretService } from "../services/secrets.js";

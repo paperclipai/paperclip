@@ -161,6 +161,8 @@ export type WorkspaceStorageRetryCode =
 const RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE: Partial<Record<PluginWorkspaceOperationFailureReason, WorkspaceStorageRetryCode>> = {
   storage_pending: WORKSPACE_STORAGE_PENDING_CODE,
   remote_incomplete: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  deadline_exceeded: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  context_changed: WORKSPACE_STORAGE_INCOMPLETE_CODE,
   runtime_updating: WORKSPACE_RUNTIME_UPDATING_CODE,
   runtime_unavailable: WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
 };
@@ -192,7 +194,8 @@ export function findRetryableWorkspaceStorageSetupCode(error: unknown): Workspac
   const direct = findWorkspaceProviderFailure(error);
   if (direct?.kind === "timeout") return WORKSPACE_STORAGE_INCOMPLETE_CODE;
   const failure = direct ? direct.summary() : findWorkspaceProviderFailureSummary(error);
-  if (failure?.kind !== "provider" || !failure.reason) return null;
+  if (failure?.kind !== "provider" || !failure.retryable) return null;
+  if (!failure.reason) return WORKSPACE_STORAGE_INCOMPLETE_CODE;
   return RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE[failure.reason] ?? null;
 }
 

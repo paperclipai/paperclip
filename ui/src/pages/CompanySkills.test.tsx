@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { act, Profiler, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { agentCompanySkillsListQueryOptions } from "./agent-detail/overview-queries";
 import { CompanySkills } from "./CompanySkills";
 import { CompanySkills as ProductionCompanySkills } from "./CompanySkills.production";
 
@@ -413,6 +414,79 @@ it("keeps disk-backed local_path SKILL.md reads live via /files?path=SKILL.md in
     { timeout: 5000 },
   );
   expect(requestedUrls).toContain("/api/companies/company-1/skills/skill-1/files?path=SKILL.md");
+
+  await act(async () => root.unmount());
+}, 60_000);
+
+it("keeps an in-flight /skills?view=list request alive across navigation into AgentSkillsTab", async () => {
+  let resolveList!: (response: Response) => void;
+  let listAborted = false;
+  const listUrls: string[] = [];
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+    const url = new URL(input, "http://localhost");
+    const reply = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/companies/company-1/skills") {
+      listUrls.push(`${url.pathname}${url.search}`);
+      init?.signal?.addEventListener("abort", () => {
+        listAborted = true;
+      });
+      return new Promise<Response>((resolve, reject) => {
+        resolveList = resolve;
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    }
+    if (url.pathname.endsWith("/folders")) return reply({ folders: [], unfiledCount: 1, allCount: 1 });
+    return reply([]);
+  });
+
+  function AgentSkillsObserver() {
+    const { data } = useQuery(agentCompanySkillsListQueryOptions({ companyId: "company-1" }));
+    return <div data-testid="observer-count">{data?.length ?? "loading"}</div>;
+  }
+
+  let go: (to: string) => void = () => {};
+  const Navigate = () => { go = useNavigate(); return null; };
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/skills?tab=installed"]}>
+          <Navigate />
+          <TooltipProvider>
+            <Routes>
+              <Route path="/skills/*" element={<CompanySkills />} />
+              <Route path="/agents/agent-1/skills" element={<AgentSkillsObserver />} />
+            </Routes>
+          </TooltipProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  );
+
+  await vi.waitFor(() => {
+    expect(listUrls).toEqual(["/api/companies/company-1/skills?view=list"]);
+  });
+
+  await act(async () => go("/agents/agent-1/skills"));
+  expect(listAborted).toBe(false);
+  expect(listUrls).toEqual(["/api/companies/company-1/skills?view=list"]);
+
+  await act(async () => {
+    resolveList(new Response(JSON.stringify([skill]), { status: 200, headers: { "content-type": "application/json" } }));
+  });
+
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(host.querySelector('[data-testid="observer-count"]')?.textContent).toBe("1");
+  });
+  expect(listUrls).toEqual(["/api/companies/company-1/skills?view=list"]);
 
   await act(async () => root.unmount());
 }, 60_000);

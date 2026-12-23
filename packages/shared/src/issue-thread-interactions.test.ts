@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   ISSUE_THREAD_INTERACTION_CANONICAL_RESOLVER_POLICIES,
   ISSUE_THREAD_INTERACTION_LEGACY_RESOLVER_POLICY_ALIASES,
+  REQUEST_DECISION_VIEW_MAX_DATA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_HTML_BYTES,
+  REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES,
   legacyIssueThreadInteractionResolverPolicyAlias,
   normalizeIssueThreadInteractionResolverPolicy,
 } from "./constants.js";
@@ -13,7 +16,9 @@ import {
   paperclipQuestionSetPayloadSchema,
   requestConfirmationPayloadSchema,
   requestConfirmationResultSchema,
+  requestDecisionViewResultSchema,
   requestItemVerdictsResultSchema,
+  submitIssueThreadInteractionDecisionSchema,
   submitIssueThreadInteractionVerdictsSchema,
 } from "./validators/issue.js";
 
@@ -652,5 +657,102 @@ describe("issue thread interaction schemas", () => {
         { id: "api", verdict: "reject", reason: "Needs revision" },
       ],
     })).toThrow("verdict item ids must be unique");
+  });
+
+  it("parses request_decision_view payloads with defaults and safe media", () => {
+    const parsed = createIssueThreadInteractionSchema.parse({
+      kind: "request_decision_view",
+      title: "Review Wave 1 copy",
+      payload: {
+        version: 1,
+        prompt: "Review and approve or tweak the Wave 1 launch copy.",
+        html: "<div>Hello decision view</div>",
+        data: { items: [{ id: "blog", approved: true }] },
+        media: {
+          hero_a: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        },
+      },
+    });
+
+    expect(parsed.kind).toBe("request_decision_view");
+    if (parsed.kind !== "request_decision_view") return;
+    expect(parsed.continuationPolicy).toBe("wake_assignee");
+    expect(parsed.payload.requireDraft).toBe(true);
+    expect(parsed.payload.media?.hero_a).toContain("data:image/svg+xml");
+  });
+
+  it("rejects oversized HTML, oversized data, and unsafe media URIs on request_decision_view", () => {
+    expect(() => createIssueThreadInteractionSchema.parse({
+      kind: "request_decision_view",
+      payload: {
+        version: 1,
+        prompt: "Oversized HTML",
+        html: "a".repeat(REQUEST_DECISION_VIEW_MAX_HTML_BYTES + 1),
+      },
+    })).toThrow("Decision view HTML exceeds");
+
+    expect(() => createIssueThreadInteractionSchema.parse({
+      kind: "request_decision_view",
+      payload: {
+        version: 1,
+        prompt: "Oversized data",
+        html: "<div>ok</div>",
+        data: { big: "x".repeat(REQUEST_DECISION_VIEW_MAX_DATA_BYTES + 1) },
+      },
+    })).toThrow("Decision view data exceeds");
+
+    expect(() => createIssueThreadInteractionSchema.parse({
+      kind: "request_decision_view",
+      payload: {
+        version: 1,
+        prompt: "Unsafe media",
+        html: "<div>ok</div>",
+        media: { bad: "https://evil.example/tracker.png" },
+      },
+    })).toThrow("data:image/*");
+
+    expect(() => createIssueThreadInteractionSchema.parse({
+      kind: "request_decision_view",
+      payload: {
+        version: 1,
+        prompt: "Unsafe javascript media",
+        html: "<div>ok</div>",
+        media: { bad: "javascript:alert(1)" },
+      },
+    })).toThrow("data:image/*");
+
+    const padded = createIssueThreadInteractionSchema.parse({
+      kind: "request_decision_view",
+      payload: {
+        version: 1,
+        prompt: "Whitespace-padded media is trimmed on parse",
+        html: "<div>ok</div>",
+        media: { hero: "   data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=   " },
+      },
+    });
+    expect(padded.kind).toBe("request_decision_view");
+    if (padded.kind === "request_decision_view") {
+      expect(padded.payload.media?.hero).toBe("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=");
+    }
+  });
+
+  it("validates request_decision_view submission and result bounds", () => {
+    const submitted = submitIssueThreadInteractionDecisionSchema.parse({
+      value: { approved: ["blog", "docs"], tweaks: { x: "Shorten hook" } },
+      summary: "Approve 2 deliverables; request tweaks on X thread",
+    });
+    expect(submitted.summary).toBe("Approve 2 deliverables; request tweaks on X thread");
+
+    expect(() => submitIssueThreadInteractionDecisionSchema.parse({
+      value: { huge: "y".repeat(REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES + 1) },
+      summary: "Too large",
+    })).toThrow("Decision value exceeds");
+
+    expect(requestDecisionViewResultSchema.parse({
+      version: 1,
+      outcome: "submitted",
+      value: submitted.value,
+      summary: submitted.summary,
+    })).toMatchObject({ outcome: "submitted" });
   });
 });

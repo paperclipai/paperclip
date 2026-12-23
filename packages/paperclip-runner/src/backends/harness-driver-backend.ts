@@ -219,6 +219,7 @@ function completedSemanticTurn(
   const terminalTurns = snapshot.terminalTurns ?? [];
   for (let index = terminalTurns.length - 1; index >= 0; index -= 1) {
     const terminal = terminalTurns[index]!;
+    if (snapshot.activeSemanticTurnId && snapshot.activeSemanticTurnId === snapshot.activeTurnId && terminal.turnId !== snapshot.activeTurnId) continue;
     try {
       const value: unknown = JSON.parse(terminal.fingerprint);
       const record = plainRecord(value);
@@ -412,7 +413,7 @@ class HarnessNativeSession implements NativeSession {
   #terminal: PrpTerminalState | null = null;
   #explicitlyCancelled = false;
   #stopRequested = false;
-  #providerTurnWaitCancelled = false;
+  #providerTurnWaitEnded = false;
   #protocolIntegrityFailure: NativeSessionProtocolIntegrityError | null = null;
 
   #assertProtocolIntegrity(): void {
@@ -536,7 +537,7 @@ class HarnessNativeSession implements NativeSession {
     this.#terminal = null;
     this.#explicitlyCancelled = false;
     this.#stopRequested = false;
-    this.#providerTurnWaitCancelled = false;
+    this.#providerTurnWaitEnded = false;
   }
 
   async release(): Promise<DurableRecoveryIdentity | false> {
@@ -631,15 +632,21 @@ class HarnessNativeSession implements NativeSession {
               : null;
           if (requestId) observedPendingInputs.delete(requestId);
         }
-        if (this.#explicitlyCancelled && event.eventType === "item.completed"
+        if (event.eventType === "turn.started"
+          || (event.eventType === "turn.completed" && event.payload.awaitingProviderTurn === true)) {
+          this.#providerTurnWaitEnded = false;
+        }
+        if (event.eventType === "item.completed"
           && event.payload.status === "provider_turn_wait_ended") {
-          this.#providerTurnWaitCancelled = true;
-          this.#terminal = {
-            schema: "paperclip.prp.terminal.v1",
-            turnTerminalState: "cancelled",
-            runTerminalState: "cancelled",
-            reportedWorkDisposition: "yielded",
-          };
+          this.#providerTurnWaitEnded = true;
+          if (this.#explicitlyCancelled) {
+            this.#terminal = {
+              schema: "paperclip.prp.terminal.v1",
+              turnTerminalState: "cancelled",
+              runTerminalState: "cancelled",
+              reportedWorkDisposition: "yielded",
+            };
+          }
         }
         if (event.eventType === "run.terminal") {
           sawTerminal = true;
@@ -929,6 +936,8 @@ class HarnessNativeSession implements NativeSession {
       semanticResult: this.#explicitlyCancelled
         ? null
         : (snapshot.semanticResult?.result ?? null),
+      ...(!this.#explicitlyCancelled && snapshot.activeTurnId && snapshot.semanticResult?.turnId === snapshot.activeTurnId
+        ? { activeSemanticTurnId: snapshot.activeTurnId } : {}),
       terminal: this.#terminal,
       // Harness snapshots use an explicit null to record a settled turn. Keep
       // the semantic-result fallback solely for legacy snapshots that omitted
@@ -946,7 +955,7 @@ class HarnessNativeSession implements NativeSession {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
-      ...(snapshot.awaitingProviderTurn === true && !this.#providerTurnWaitCancelled ? { awaitingProviderTurn: true } : {}),
+      ...(snapshot.awaitingProviderTurn === true && !this.#providerTurnWaitEnded ? { awaitingProviderTurn: true } : {}),
     };
   }
 

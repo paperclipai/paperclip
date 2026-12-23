@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogState } from "@/context/DialogContext";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useLocation } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { MODAL_SELECTOR, useModalOpen, useOnboardingInProgress } from "./AnnouncementWell";
@@ -59,8 +60,9 @@ export function GitHubStarPrompt() {
   const [open, setOpen] = useState(false);
   const [milestone, setMilestone] = useState<{ companyId: string; eligible: boolean } | null>(null);
   const health = useQuery({ queryKey: queryKeys.health, queryFn: () => healthApi.get(), enabled: false });
+  const chatChromeReady = useChatInitialLoadSettled();
   const selfHosted = health.isSuccess && !health.data.cloud;
-  const onboardingCheckCompanyId = selfHosted && !seen && !loading && !onboardingOpen ? selectedCompanyId : null;
+  const onboardingCheckCompanyId = chatChromeReady && selfHosted && !seen && !loading && !onboardingOpen ? selectedCompanyId : null;
   const onboardingInProgress = useOnboardingInProgress(onboardingCheckCompanyId);
   const eligible = Boolean(onboardingCheckCompanyId) && !onboardingInProgress;
   const done = useQuery({

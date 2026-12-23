@@ -73,4 +73,7 @@ export const attentionApi = {
   /** Route a card to a different person; they become its addressee. */
   transfer: (companyId: string, sourceKind: AttentionSourceKind, sourceId: string, input: AttentionTransferInput) =>
     api.post<AttentionTransferResult>(cardPath(companyId, sourceKind, sourceId, "transfer"), input),
+  /** Clear the requesting user's learned /decisions priority profile and cached scores. */
+  resetPrioritization: (companyId: string) =>
+    api.post<{ ok: boolean }>(`/companies/${companyId}/attention/prioritization/reset`, {}),
 };

@@ -29,6 +29,26 @@ describe("plugin Runner selected credentials", () => {
     expect(transfer.writeback).toBeUndefined();
     expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
   });
+  it("throws typed codex_auth_required without leaking host paths when codex auth.json is missing", async () => {
+    const emptyHome = await mkdtemp(join(tmpdir(), "plugin-runner-codex-empty-"));
+    homes.push(emptyHome);
+    const result = preparePluginRunnerCredentials({
+      provider: "codex",
+      identity: "revision",
+      accountIdentity: "account",
+      home: emptyHome,
+      environment: { OPENROUTER_API_KEY: "fixture-openrouter" },
+    });
+    await expect(result).rejects.toMatchObject({
+      status: 422,
+      details: { code: "codex_auth_required" },
+    });
+    await result.catch((error: Error) => {
+      expect(error.message).not.toContain("/proc/self/fd");
+      expect(error.message).not.toContain(emptyHome);
+      expect(error.message).not.toContain("ENOENT");
+    });
+  });
   it("transfers only the selected Claude authentication variable", async () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "claude", identity: "revision", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth", HOME: "/controller/private", OTHER_SECRET: "fixture-unrelated" } });
     expect(transfer.credential).toEqual({ type: "claude-env", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth" } });

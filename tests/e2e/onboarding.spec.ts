@@ -218,6 +218,7 @@ test.describe("Onboarding wizard", () => {
       expect(bounds.width).toBeCloseTo(resting[index]!.width, 1);
       expect(bounds.height).toBeCloseTo(resting[index]!.height, 1);
     }
+    await page.unrouteAll({ behavior: "wait" });
   });
 
   test("connect step starts the sign-in when the source is chosen, rather than hiring, when the signal reports no credential", async ({

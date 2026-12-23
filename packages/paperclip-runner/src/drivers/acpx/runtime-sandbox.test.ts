@@ -263,6 +263,7 @@ describe("ACPX runtime sandbox", () => {
     expect(config).toContain('login_shell_capture = false');
     expect(config).toContain('exclude = ["XAI_API_KEY"]');
     expect(config).toContain('[compat.claude]\nhooks = false\nmcps = false');
+    expect(config).toContain('[subagents]\nenabled = true');
     expect(await readFile(requirementsPath, "utf8")).toContain('disable_bypass_permissions_mode = true');
     expect((await stat(requirementsPath)).mode & 0o777).toBe(0o600);
   });

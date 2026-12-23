@@ -27,6 +27,7 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 import { enrichColumnRows } from "./columns.js";
 
 async function assembleDatabaseSummariesInTx(
@@ -44,8 +45,13 @@ async function assembleDatabaseSummariesInTx(
 ): Promise<RecordDatabase[]> {
   if (dbRows.length === 0) return [];
 
+  const targetDbById = new Map(opts?.preloadedTargetDbById);
+  for (const dbRow of dbRows) {
+    targetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
+  }
+
   const enrichedCols = await enrichColumnRows(tx, companyId, activeColRows, {
-    targetDbById: opts?.preloadedTargetDbById,
+    targetDbById,
     columnKeyById: opts?.preloadedColumnKeyById,
   });
 
@@ -156,6 +162,30 @@ function buildEligibleDatabaseConditions(
       (Boolean(actor.isLocalImplicit) ||
         Boolean(actor.isInstanceAdmin) ||
         actor.membershipRole === "owner"));
+
+  if (isLowTrustRecordActor(actor)) {
+    if (!actor?.agentId || actor.trustDeniedDetail) {
+      conditions.push(sql`false`);
+      return conditions;
+    }
+    conditions.push(
+      exists(
+        db
+          .select({ id: recordDatabasePermissions.id })
+          .from(recordDatabasePermissions)
+          .where(
+            and(
+              eq(recordDatabasePermissions.companyId, companyId),
+              eq(recordDatabasePermissions.databaseId, recordDatabases.id),
+              eq(recordDatabasePermissions.principalType, "agent"),
+              eq(recordDatabasePermissions.principalId, actor.agentId),
+              eq(recordDatabasePermissions.canRead, true),
+            ),
+          ),
+      ),
+    );
+    return conditions;
+  }
 
   if (!isCompanyWidePrivilegedUser) {
     const restrictedReadableGrant = exists(

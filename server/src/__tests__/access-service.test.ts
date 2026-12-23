@@ -5,8 +5,10 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   applyPendingMigrations,
+  activityLog,
   agents,
   companySecretBindings,
+  companySecretVersions,
   companySecrets,
   companies,
   companyMemberships,
@@ -14,11 +16,13 @@ import {
   connectionGrantDelegations,
   connectionGrantMembers,
   connectionGrants,
+  googlePendingRevocations,
   instanceUserRoles,
   issues,
   principalPermissionGrants,
   toolAccessAuditEvents,
   toolApplications,
+  toolConnectionContentDeletions,
   toolConnections,
   userSecretDeclarations,
   userSecretDefinitions,
@@ -71,6 +75,9 @@ describeEmbeddedPostgres("access service", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(toolConnectionContentDeletions);
+    await db.delete(googlePendingRevocations);
     await db.delete(toolAccessAuditEvents);
     await db.delete(userSecretDeclarations);
     await db.delete(companySecretBindings);
@@ -79,6 +86,7 @@ describeEmbeddedPostgres("access service", () => {
     await db.delete(connectionGrants);
     await db.delete(toolConnections);
     await db.delete(toolApplications);
+    await db.delete(companySecretVersions);
     await db.delete(companySecrets);
     await db.delete(userSecretDefinitions);
     await db.delete(issues);
@@ -1430,5 +1438,99 @@ describeEmbeddedPostgres("access service", () => {
       .set("Authorization", `Bearer ${scopedKey.token}`)
       .expect(200);
     expect(scopedMe.body.memberships[0].permissionKeys).toEqual(["tools:view_audit"]);
+  });
+
+  it("queues personal Google OAuth token revocation before deleting secrets on member suspension, while skipping secrets still shared elsewhere", async () => {
+    const { secretService } = await import("../services/secrets.js");
+    const { company, owner } = await createCompanyWithOwner(db);
+    const member = await db
+      .insert(companyMemberships)
+      .values({
+        companyId: company.id,
+        principalType: "user",
+        principalId: `member-${randomUUID()}`,
+        status: "active",
+        membershipRole: "operator",
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+    const secrets = secretService(db);
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id,
+      name: "Google Drive",
+      type: "mcp_http",
+      metadata: { sourceTemplateKey: "google-drive" },
+    }).returning();
+    const [privateConn, sharedConn] = await db.insert(toolConnections).values([
+      {
+        companyId: company.id,
+        applicationId: application!.id,
+        name: "Drive Private",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        authKind: "oauth",
+        status: "active",
+        config: { sourceTemplateKey: "google-drive", oauth: { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" } },
+      },
+      {
+        companyId: company.id,
+        applicationId: application!.id,
+        name: "Drive Shared",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        authKind: "oauth",
+        status: "active",
+        config: { sourceTemplateKey: "google-drive", oauth: { strategy: "direct_oauth", tokenUrl: "https://oauth2.googleapis.com/token" } },
+      },
+    ]).returning();
+    const [privateDef, sharedDef] = await db.insert(userSecretDefinitions).values([
+      { companyId: company.id, key: `tool_oauth.${privateConn!.id}.refresh`, name: "Private refresh", provider: "local_encrypted" },
+      { companyId: company.id, key: `tool_oauth.${sharedConn!.id}.refresh`, name: "Shared refresh", provider: "local_encrypted" },
+    ]).returning();
+    const privateSecret = await secrets.createCurrentUserSecretValue(company.id, member.principalId, { definitionId: privateDef!.id, value: "private-google-refresh-token" });
+    const sharedSecret = await secrets.createCurrentUserSecretValue(company.id, member.principalId, { definitionId: sharedDef!.id, value: "shared-google-refresh-token" });
+    const [privateGrant] = await db.insert(connectionGrants).values([
+      {
+        companyId: company.id,
+        connectionId: privateConn!.id,
+        kind: "user",
+        subjectUserId: member.principalId,
+        status: "active",
+        credentialSecretRefs: [{ secretId: privateSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh" }] as never,
+      },
+      {
+        companyId: company.id,
+        connectionId: sharedConn!.id,
+        kind: "user",
+        subjectUserId: member.principalId,
+        status: "active",
+        credentialSecretRefs: [{ secretId: sharedSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh" }] as never,
+      },
+      {
+        companyId: company.id,
+        connectionId: sharedConn!.id,
+        kind: "organization",
+        status: "active",
+        credentialSecretRefs: [{ secretId: sharedSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "Refresh" }] as never,
+      },
+    ]).returning();
+
+    await accessService(db).updateMemberAndPermissions(
+      company.id,
+      member.id,
+      { status: "suspended", grants: [] },
+      owner.principalId,
+    );
+
+    const pending = await db.select().from(googlePendingRevocations).where(eq(googlePendingRevocations.companyId, company.id));
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({
+      companyId: company.id,
+      connectionId: privateConn!.id,
+      grantId: privateGrant!.id,
+      sourceSecretId: privateSecret.id,
+      profile: "direct_oauth",
+      reason: "grant_revoked",
+    });
   });
 });
