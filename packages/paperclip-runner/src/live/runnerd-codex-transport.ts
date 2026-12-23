@@ -1578,7 +1578,7 @@ function hasRemoteRunnerCloseOptions(options: RemoteRunnerCloseOptions): boolean
 }
 
 function runnerCloseGraceMs(
-  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs"> &
+  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs" | "readRunnerState"> &
     RemoteRunnerCloseOptions,
 ): number {
   // Native Pi retirement allows thirty seconds for snapshot cleanup and five
@@ -6430,12 +6430,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
 
+  #isPreStartupConnectedFailure(): boolean {
+    return (
+      this.#failure !== null &&
+      !this.#startupComplete &&
+      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
+      this.#core !== null &&
+      this.#core.activeRunnerConnectionCount() > 0
+    );
+  }
+
   #effectiveCloseGraceMs(): number {
     const graceMs = runnerCloseGraceMs(this.options);
     if (this.options.closeGraceMs !== undefined || this.#startupComplete) return graceMs;
     if (this.options.provider === "acpx" && this.options.acpxAgent === "pi") return graceMs;
-    // Failed or aborted pre-startup sessions never require durable remote
-    // suspension proof; keep their cleanup bounded to the 10 s local grace.
+    if (this.#isPreStartupConnectedFailure()) return graceMs;
+    // Failed or aborted pre-startup sessions with no connected runner never
+    // require durable remote suspension proof; keep their cleanup bounded to 10 s.
     return Math.min(graceMs, 10_000);
   }
 
@@ -6541,12 +6552,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Suspend it cleanly when its connection is still open so the next recovery
     // attempt sees a settled suspended state instead of a SIGKILLed "ready"
     // Runner that fails process verification.
-    const preStartupConnectedFailure =
-      this.#failure !== null &&
-      !this.#startupComplete &&
-      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
-      this.#core !== null &&
-      this.#core.activeRunnerConnectionCount() > 0;
+    const preStartupConnectedFailure = this.#isPreStartupConnectedFailure();
     if (
       this.#core !== null &&
       (this.#handle !== null || adoptedRunner !== undefined) &&
@@ -6596,7 +6602,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         timings.stopMs = Date.now() - stopStartedAt;
         const drainStartedAt = Date.now();
         if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
-          const drainCapMs = hasRemoteRunnerCloseOptions(this.options) && this.#startupComplete ? 15_000 : 5_000;
+          const drainCapMs = hasRemoteRunnerCloseOptions(this.options) && (this.#startupComplete || preStartupConnectedFailure) ? 15_000 : 5_000;
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
             Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,

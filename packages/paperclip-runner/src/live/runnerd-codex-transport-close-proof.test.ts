@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -349,6 +350,187 @@ it.each([
     await rm(stateDirectory, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("gives a pre-startup connected failure with remote options the 30s close grace when drain and suspend exceed 10s", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-prestartup-remote-slow-"));
+  const identity = identityFor("prestartup-remote-slow");
+  const diagnostics: string[] = [];
+  const binary = defaultCapabilityRunnerdBinary();
+  const first = createCapabilityRunnerdCodexTransport({
+    runnerBinary: binary,
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory),
+    stateDirectory,
+    closeGraceMs: 6_000,
+    lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+    prpIdentity: identity,
+  });
+  first.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  let second: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
+  let queueSpy: ReturnType<typeof vi.spyOn> | null = null;
+  let attachSpy: ReturnType<typeof vi.spyOn> | null = null;
+  try {
+    const opened = (await first.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] })).thread as {
+      id: string;
+      sessionId: string;
+    };
+    await expect(first.transport.close("attempt 1 finished")).resolves.toBeUndefined();
+
+    const controlPlaneStatePath = join(stateDirectory, "control-plane", "control-plane-state.json");
+    const cpState = JSON.parse(await readFile(controlPlaneStatePath, "utf8")) as {
+      committedEvents: Array<Record<string, unknown>>;
+      ackedSourceSeq: number;
+    };
+    const nextSeq = cpState.ackedSourceSeq;
+    cpState.committedEvents.push({
+      sourceEventId: `${identity.runnerInstanceId}:${identity.runId}:${nextSeq}:semantic`,
+      sourceSeq: nextSeq,
+      eventType: "semantic_tool.input",
+      priority: 1,
+      deliveryCount: 1,
+      logicalEffectCount: 1,
+      envelope: {
+        schema: "paperclip.prp.event.v1",
+        payload: {
+          schema: "paperclip.prp.event.v1",
+          schemaVersion: 1,
+          sourceInstanceId: identity.runnerInstanceId,
+          sourceEventId: `${identity.runnerInstanceId}:${identity.runId}:${nextSeq}:semantic`,
+          sourceSeq: nextSeq,
+          sourceKind: "runner",
+          runId: identity.runId,
+          normalizedSessionId: identity.normalizedSessionId,
+          turnId: identity.turnId,
+          itemId: identity.itemId,
+          eventType: "semantic_tool.input",
+          priority: 1,
+          emittedAt: new Date().toISOString(),
+          payload: {
+            semantic_tool: {
+              callId: "exec-unsettled-remote-1",
+              operationId: "call_api",
+              input: { path: "/api/test" },
+              correlation: {
+                runId: identity.runId,
+                normalizedSessionId: identity.normalizedSessionId,
+                turnId: identity.turnId,
+                itemId: identity.itemId,
+              },
+            },
+          },
+        },
+      },
+    });
+    await writeFile(controlPlaneStatePath, `${JSON.stringify(cpState, null, 2)}\n`, { mode: 0o600 });
+
+    let delayCloseCommands = false;
+    let activeDelayedCommandType: "runner.drain" | "runner.suspend" | null = null;
+    const delayedCommandTypes: Array<"runner.drain" | "runner.suspend"> = [];
+    let holdUntilMs = 0;
+    let sendChain = Promise.resolve();
+    const originalAttach = DurablePrpControlPlane.prototype.attachWireConnection;
+    attachSpy = vi.spyOn(DurablePrpControlPlane.prototype, "attachWireConnection").mockImplementation(function (
+      this: DurablePrpControlPlane,
+      wire,
+    ) {
+      const wrapped: typeof wire = {
+        sendJson: (value) => {
+          if (activeDelayedCommandType !== null) {
+            delayedCommandTypes.push(activeDelayedCommandType);
+            holdUntilMs = Math.max(holdUntilMs, Date.now() + 11_000);
+          }
+          const targetMs = holdUntilMs;
+          if (targetMs <= Date.now()) {
+            wire.sendJson(value);
+            return;
+          }
+          sendChain = sendChain.then(async () => {
+            const remaining = targetMs - Date.now();
+            if (remaining > 0) await pause(remaining);
+            wire.sendJson(value);
+          });
+        },
+        close: () => wire.close(),
+        onJson: (receive) => wire.onJson(receive),
+        onClose: (listener) => wire.onClose(listener),
+      };
+      return originalAttach.call(this, wrapped);
+    });
+    const originalQueueCommand = DurablePrpControlPlane.prototype.queueCommand;
+    queueSpy = vi.spyOn(DurablePrpControlPlane.prototype, "queueCommand").mockImplementation(function (
+      this: DurablePrpControlPlane,
+      type,
+      ...rest
+    ) {
+      if (delayCloseCommands && (type === "runner.drain" || type === "runner.suspend")) {
+        activeDelayedCommandType = type;
+        try {
+          return originalQueueCommand.call(this, type, ...rest);
+        } finally {
+          activeDelayedCommandType = null;
+        }
+      }
+      return originalQueueCommand.call(this, type, ...rest);
+    });
+
+    const runnerStatePath = join(stateDirectory, "runner", "runner-state.json");
+    second = createCapabilityRunnerdCodexTransport({
+      runnerBinary: binary,
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(stateDirectory),
+      stateDirectory,
+      runnerProcessLauncher: (spec) => {
+        const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
+        return {
+          child,
+          completion: new Promise((resolveExit, reject) => {
+            child.once("error", reject);
+            child.once("exit", (code, signal) => resolveExit({ code, signal, stdout: "", stderr: "" }));
+          }),
+        };
+      },
+      lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      prpIdentity: identity,
+      resumeDynamicTools: [],
+      resumeProviderSession: { driverSessionId: opened.id, providerSessionId: opened.sessionId },
+      recoverSemanticToolInput: async () => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const state = JSON.parse(await readFile(runnerStatePath, "utf8")) as { lifecycle?: string };
+          if (state.lifecycle === "ready") break;
+          await pause(20);
+        }
+        delayCloseCommands = true;
+        throw new Error("Durable PRP command journal bound exceeded: command_journal_full.");
+      },
+      onDiagnostic: message => diagnostics.push(message),
+    });
+    second.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+
+    await expect(second.transport.request("thread/read", {})).rejects.toThrow(/command_journal_full/);
+    const closeStartedAt = Date.now();
+    await expect(second.transport.close("recovery failed")).resolves.toBeUndefined();
+    const closeElapsedMs = Date.now() - closeStartedAt;
+    expect(delayedCommandTypes).toEqual(["runner.suspend"]);
+    expect(second.evidence().runnerExited).toBe(true);
+    expect(settlementOf(diagnostics)).toBeNull();
+
+    const runnerState = JSON.parse(await readFile(runnerStatePath, "utf8")) as {
+      lifecycle: string;
+      outbox: unknown[];
+    };
+    expect(runnerState.lifecycle).toBe("suspended");
+    expect(runnerState.outbox).toEqual([]);
+    expect(attachSpy).toHaveBeenCalledTimes(1);
+    expect(closeElapsedMs).toBeGreaterThanOrEqual(10_500);
+  } finally {
+    queueSpy?.mockRestore();
+    attachSpy?.mockRestore();
+    await second?.transport.close().catch(() => undefined);
+    await first.transport.close().catch(() => undefined);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 40_000);
 
 it("uses a remote close grace default when remote or adopted options are present", () => {
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({ provider: "codex" })).toBe(10_000);

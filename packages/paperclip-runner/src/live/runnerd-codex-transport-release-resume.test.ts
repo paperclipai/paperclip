@@ -601,15 +601,25 @@ it.skipIf(process.platform === "win32")(
               await new Promise(resolveWait => setTimeout(resolveWait, 10));
               continue;
             }
+            let holdUntilMs = 0;
+            let sendChain = Promise.resolve();
             const wrapped: PrpWireConnection = adopting
               ? {
                   sendJson: (value) => {
                     if (activeDelayedCommandType !== null) {
                       delayedCommandTypes.push(activeDelayedCommandType);
-                      setTimeout(() => candidate.sendJson(value), 5_500);
+                      holdUntilMs = Math.max(holdUntilMs, Date.now() + 5_500);
+                    }
+                    const targetMs = holdUntilMs;
+                    if (targetMs <= Date.now()) {
+                      candidate.sendJson(value);
                       return;
                     }
-                    candidate.sendJson(value);
+                    sendChain = sendChain.then(async () => {
+                      const remaining = targetMs - Date.now();
+                      if (remaining > 0) await new Promise(resolveWait => setTimeout(resolveWait, remaining));
+                      candidate.sendJson(value);
+                    });
                   },
                   close: () => candidate.close(),
                   onJson: (receive) => candidate.onJson(receive),
