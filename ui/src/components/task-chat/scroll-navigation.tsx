@@ -2,7 +2,13 @@ import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { type ThreadScrollAnchor, threadScrollAnchorDelta } from "./scroll-anchor";
 import { createContext, useContext } from "react";
 
-export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string; pathname?: string } | null>(null);
+export const TaskChatScrollNavigation = createContext<{
+  key: string;
+  restore: boolean;
+  hash: string;
+  pathname?: string;
+  startAtTitle?: boolean;
+} | null>(null);
 export const TaskChatScrollReady = createContext(true);
 
 /** Decision links name the conversation anchor separately from the artifact. */
@@ -36,7 +42,9 @@ export function useTaskChatScrollNavigation() {
   // Native hash links can reuse React Router's history key. Keep those entries
   // separate so their POP event does not restore the previous hash's position.
   const positionKey = navigation ? JSON.stringify([navigation.key, navigation.hash]) : null;
+  const startAtTitle = Boolean(navigation?.startAtTitle && !navigation.hash && !navigation.restore);
   return {
+    startAtTitle,
     key: navigation?.key,
     hash: navigation?.hash,
     pathname: navigation?.pathname,
@@ -59,7 +67,7 @@ export function useTaskChatScrollNavigation() {
         const target = id ? document.getElementById(id) : null;
         if (target && root.contains(target)) return scrollTop + target.getBoundingClientRect().top - viewportTop;
       }
-      return null;
+      return startAtTitle ? 0 : null;
     },
     remember(top: number, anchor: ThreadScrollAnchor | null, followBottom: boolean) {
       if (!positionKey || !ready) return;

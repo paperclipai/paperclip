@@ -1,6 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { Link } from "@/lib/router";
-import { Menu, PanelRightClose, PanelRightOpen } from "lucide-react";
+import { ChevronRight, Menu, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useCompany } from "../context/CompanyContext";
@@ -138,6 +138,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   );
 
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
+  const taskHeader = taskDetailLayout && currentCrumb.taskHeaderRef;
   const isTaskTrail = Boolean(currentCrumb.identifier);
   const mobileBaseBreadcrumbs = isMobile && isTaskTrail && breadcrumbs.length > 1 ? breadcrumbs.slice(1) : breadcrumbs;
   const visibleBreadcrumbs = isMobile && mobileBaseBreadcrumbs.length > 2
@@ -161,8 +162,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   }
 
   const breadcrumbTrail = (
-    <div className="min-w-0 overflow-hidden flex-1">
-      <Breadcrumb className="min-w-0 overflow-hidden">
+    <div className={cn("min-w-0 flex-1", !taskHeader && "overflow-hidden")}>
+      <Breadcrumb className={cn("min-w-0", !taskHeader && "overflow-hidden")}>
         <BreadcrumbList className="flex-nowrap">
           {visibleBreadcrumbs.map((crumb, i) => {
             const isLast = i === visibleBreadcrumbs.length - 1;
@@ -171,6 +172,39 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
             const pinnedIdentifier = (taskDetailLayout || isMobile) && isLast && Boolean(crumb.identifier);
             const label = isTask ? taskTitleLabel(crumb.label) : crumb.label;
             const accessibleLabel = [crumb.label, crumb.identifier].filter(Boolean).join(" ");
+            if (taskHeader && isLast) {
+              return (
+                <BreadcrumbItem key={i} aria-current="page" className="min-w-0 flex-1">
+                  <div
+                    ref={taskHeader}
+                    className="relative z-10 flex min-w-0 flex-1 items-center gap-2.5"
+                  >
+                    <ChevronRight aria-hidden data-slot="task-separator" className="size-3.5 shrink-0 opacity-0" />
+                    <span className="flex shrink-0">
+                      <span data-slot="task-compact-status" className="invisible flex text-foreground">{crumb.leading}</span>
+                    </span>
+                    <span className="relative min-w-0 flex-1">
+                      <span
+                        role="heading"
+                        aria-level={2}
+                        data-slot="task-compact-title"
+                        title={crumb.label}
+                        className={cn(
+                          "invisible block w-fit max-w-full origin-left truncate text-base font-semibold tracking-title text-foreground",
+                          workClass,
+                        )}
+                      >
+                        {crumb.label}
+                      </span>
+                    </span>
+                    <span data-slot="task-compact-meta" className="invisible flex min-w-0 shrink-0 items-center gap-3 pr-2 text-label">
+                      <span data-slot="task-title-identifier" className="truncate font-mono">{crumb.identifier}</span>
+                      {crumb.trailing}
+                    </span>
+                  </div>
+                </BreadcrumbItem>
+              );
+            }
             return (
               <Fragment key={i}>
                 {i > 0 && <BreadcrumbSeparator className="shrink-0" />}
@@ -219,7 +253,9 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                           title={crumb.label} aria-label={accessibleLabel}
                           className={cn(
                             "min-w-0 truncate",
-                            i === 0 && !isTask && `${uiStyle("font-semibold uppercase tracking-wider", "font-medium")} text-muted-foreground hover:text-foreground`,
+                            i === 0 && !isTask && (taskHeader
+                              ? "inline-flex min-h-11 items-center text-section font-semibold tracking-title text-foreground hover:underline"
+                              : `${uiStyle("font-semibold uppercase tracking-wider", "font-medium")} text-muted-foreground hover:text-foreground`),
                             workClass,
                           )}
                         >
@@ -273,6 +309,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   // Multiple breadcrumbs = breadcrumb trail
   return (
     <div
+      data-task-header={taskHeader ? "desktop" : undefined}
       className={cn(
         "relative h-(--sz-60px) shrink-0 flex items-center border-b border-border",
         "px-4 md:px-6",
