@@ -97,6 +97,7 @@ import {
 import { createToolGatewayService } from "../tool-gateway.js";
 import { withIgnoredAssignedMcpNewUnboundProfileInsert } from "../assigned-mcp-invalidation-guard.js";
 import { toolAccessService } from "../tool-access.js";
+import { readCachedToolProfileEntriesByProfileIds } from "../tool-access-read-cache.js";
 import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
   buildDocumentReviewContext,
@@ -1477,15 +1478,11 @@ async function gatewayConnectionIds(input: {
         ),
       )
       .then((rows) => rows[0] ?? null),
-    input.db
-      .select()
-      .from(toolProfileEntries)
-      .where(
-        and(
-          eq(toolProfileEntries.companyId, input.companyId),
-          eq(toolProfileEntries.profileId, input.gateway.profileId),
-        ),
-      ),
+    readCachedToolProfileEntriesByProfileIds(
+      input.db,
+      input.companyId,
+      [input.gateway.profileId],
+    ),
     input.db
       .select({
         id: toolCatalogEntries.id,

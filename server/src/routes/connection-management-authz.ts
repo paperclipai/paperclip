@@ -275,7 +275,7 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         const [profile] = await db.select().from(toolProfiles).where(eq(toolProfiles.id, uuid(profileId)));
         bindCompany(profile); resource.profileId = profile.id;
         if (req.method !== "GET") {
-          const entries = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, profile.id));
+          const entries = await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, profile.companyId), eq(toolProfileEntries.profileId, profile.id)));
           addSelectors(entries);
           const bindings = await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.profileId, profile.id));
           for (const binding of bindings) {
