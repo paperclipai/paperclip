@@ -19,6 +19,7 @@ export {
 } from "./native-finalization.js";
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,

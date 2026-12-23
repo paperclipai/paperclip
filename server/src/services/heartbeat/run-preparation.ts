@@ -2,6 +2,7 @@ import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
+import { inUuidArray } from "../../database-id-filter.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -697,14 +698,14 @@ export function applyRunScopedMentionedSkillKeys(
   ]);
 }
 
-export async function resolveRunScopedMentionedSkillKeys(input: {
+export async function resolveRunScopedMentionedSkills(input: {
   db: Db;
   companyId: string;
   issueId: string | null;
   commentIds?: string[];
   actor?: AuthorizationActor;
-}): Promise<string[]> {
-  if (!input.issueId) return [];
+}): Promise<{ skillKeys: string[]; userAuthorizedSkillIds: string[] }> {
+  if (!input.issueId) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   const issue = await input.db
     .select({
@@ -716,9 +717,21 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)),
     )
     .then((rows) => rows[0] ?? null);
-  if (!issue) return [];
+  if (!issue) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   let sources: string[];
+  const invokingUserIdsBySkillId = new Map<string, Set<string>>();
+  const recordUserInvocations = (userId: string | null | undefined, texts: string[]) => {
+    if (!userId) return;
+    for (const skillId of extractMentionedSkillIdsFromSources(texts)) {
+      let set = invokingUserIdsBySkillId.get(skillId);
+      if (!set) {
+        set = new Set<string>();
+        invokingUserIdsBySkillId.set(skillId, set);
+      }
+      set.add(userId);
+    }
+  };
   const githubConversations = await input.db.select({ id: chatConversations.id })
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(
@@ -754,41 +767,100 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       .orderBy(desc(chatDeliveries.createdAt), desc(chatDeliveries.id)).limit(1);
     sources = rows.flatMap((row) => githubConfiguredInstructionSources(row.event));
   } else {
-    const comments = await input.db.select({ body: issueComments.body }).from(issueComments)
+    const comments = await input.db.select({
+      body: issueComments.body,
+      authorUserId: issueComments.authorUserId,
+      authorAgentId: issueComments.authorAgentId,
+      authorType: issueComments.authorType,
+    }).from(issueComments)
       .where(and(
         eq(issueComments.issueId, input.issueId),
         eq(issueComments.companyId, input.companyId),
         isNull(issueComments.deletedAt),
       ));
     sources = [issue.title, issue.description ?? "", ...comments.map((comment) => comment.body)];
+    // Only attribute skill invocations from immutable user-authored comments; mutable issue
+    // title/description fields can be edited by other actors without changing createdByUserId.
+    for (const comment of comments) {
+      if (comment.authorUserId && !comment.authorAgentId && comment.authorType === "user") {
+        recordUserInvocations(comment.authorUserId, [comment.body]);
+      }
+    }
   }
   const mentionedSkillIds = extractMentionedSkillIdsFromSources(sources);
-  if (mentionedSkillIds.length === 0) return [];
+  if (mentionedSkillIds.length === 0) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
-  const skillRows = await input.db
-    .select({
-      id: companySkillsTable.id,
-      key: companySkillsTable.key,
-    })
-    .from(companySkillsTable)
-    .where(
-      and(
-        eq(companySkillsTable.companyId, input.companyId),
-        inArray(companySkillsTable.id, mentionedSkillIds),
+  // Evaluate the agent's standing skill access without any saved grant on the current run so
+  // restart recovery re-verifies human comment invocations instead of mistaking the saved grant
+  // for ordinary agent access and clearing it, while still keeping input.actor.runId so run-scoped
+  // execution policies (such as a low-trust run policy on a standard agent) remain enforced.
+  const [skillRows, agentReadableRows] = await Promise.all([
+    input.db
+      .select({
+        id: companySkillsTable.id,
+        key: companySkillsTable.key,
+      })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+        ),
       ),
-    );
+    input.db
+      .select({ id: companySkillsTable.id })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+          await skillAccessService(input.db, input.actor).condition(input.companyId, { includeRunGrants: false }),
+        ),
+      ),
+  ]);
+  const agentReadableIds = new Set(agentReadableRows.map((row) => row.id));
+  const missingInvokingUsersBySkillId = new Map<string, Set<string>>();
   for (const skillId of mentionedSkillIds) {
-    try { await skillAccessService(input.db, input.actor).assertSkill(input.companyId, skillId); }
-    catch {
+    if (agentReadableIds.has(skillId)) continue;
+    const invokers = invokingUserIdsBySkillId.get(skillId);
+    if (invokers && invokers.size > 0) {
+      missingInvokingUsersBySkillId.set(skillId, invokers);
+    }
+  }
+  const userAuthorizedIds = new Set(
+    missingInvokingUsersBySkillId.size > 0
+      ? await skillAccessService(input.db, input.actor).filterUserReadableSkillIds(
+          input.companyId,
+          missingInvokingUsersBySkillId,
+        )
+      : [],
+  );
+
+  for (const skillId of mentionedSkillIds) {
+    if (!agentReadableIds.has(skillId) && !userAuthorizedIds.has(skillId)) {
       throw new ConfigurationIncompleteFailure("A referenced skill is unavailable or you do not have project access. Update the task's skill reference or project access.", {
         configurationIncomplete: { reason: "skill_unavailable", companyId: input.companyId, actionUrl: "/skills" },
       });
     }
   }
   const skillKeyById = new Map(skillRows.map((row) => [row.id, row.key]));
-  return mentionedSkillIds
-    .map((skillId) => skillKeyById.get(skillId) ?? null)
-    .filter((skillKey): skillKey is string => Boolean(skillKey));
+  return {
+    skillKeys: mentionedSkillIds
+      .map((skillId) => skillKeyById.get(skillId) ?? null)
+      .filter((skillKey): skillKey is string => Boolean(skillKey)),
+    userAuthorizedSkillIds: mentionedSkillIds.filter((skillId) => userAuthorizedIds.has(skillId)),
+  };
+}
+
+export async function resolveRunScopedMentionedSkillKeys(input: {
+  db: Db;
+  companyId: string;
+  issueId: string | null;
+  commentIds?: string[];
+  actor?: AuthorizationActor;
+}): Promise<string[]> {
+  const { skillKeys } = await resolveRunScopedMentionedSkills(input);
+  return skillKeys;
 }
 
 

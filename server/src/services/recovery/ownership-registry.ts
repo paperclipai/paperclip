@@ -777,7 +777,8 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   // Native runtime and Runner
   withNativeRestartRecheck(nrfKind("native_executor_claim", "Executor execution claim (fresh run)", "ownership",
     and(sql`${nativeRunFinalizations.phase} = 'observed'`, isNull(nativeRunFinalizations.resultId),
-      isNotNull(nativeRunFinalizations.leaseOwner), notFinalizerOrCleanup, isNull(nativeRunFinalizations.recoveryState)))),
+      isNotNull(nativeRunFinalizations.leaseOwner), isNotNull(nativeRunFinalizations.leaseExpiresAt),
+      notFinalizerOrCleanup, isNull(nativeRunFinalizations.recoveryState)))),
   withNativeRestartRecheck(nrfKind("native_restart_recovery_claim", "Restart-recovery claim", "ownership",
     and(isNotNull(nativeRunFinalizations.recoveryState),
       inArray(nativeRunFinalizations.recoveryState, ["awaiting_runner_reattach", "resuming_session", "bootstrap_incomplete"])))),
@@ -824,7 +825,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
 
   }, nrfVersionLock),
   runKind("native_ownership_unverified_hold", "Ownership-unverified hold", "ownership",
-    and(eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "running"), or(
+    and(sql`${heartbeatRuns.runtimeMode} = 'native'`, sql`${heartbeatRuns.status} = 'running'`, or(
       and(eq(heartbeatRuns.errorCode, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE), eq(heartbeatRuns.nativePhase, "terminal_failure")),
       eq(heartbeatRuns.errorCode, NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT))),
     () => ({ kind: "none" }), [1, 2, 7]),
@@ -838,7 +839,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
         leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt, generation: nativeRunFinalizations.controllerGeneration })
         .from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
           eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
-        .where(and(eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.runnerProfileJson} ? 'nativeStartupContext'`))
+        .where(and(sql`${heartbeatRuns.status} = 'running'`, sql`${heartbeatRuns.runnerProfileJson} ? 'nativeStartupContext'`))
         .orderBy(asc(heartbeatRuns.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => {
@@ -1241,9 +1242,9 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
       })) };
     },
   },
-  runKind("queued_run", "Queued run", "ownership", eq(heartbeatRuns.status, "queued"),
+  runKind("queued_run", "Queued run", "ownership", sql`${heartbeatRuns.status} = 'queued'`,
     () => ({ kind: "operator", ownerType: "run_dispatch" }), [4]),
-  runKind("scheduled_retry_run", "Scheduled retry run", "ownership", eq(heartbeatRuns.status, "scheduled_retry"),
+  runKind("scheduled_retry_run", "Scheduled retry run", "ownership", sql`${heartbeatRuns.status} = 'scheduled_retry'`,
     () => ({ kind: "operator", ownerType: "retry_schedule" }), [4]),
   agentLifecycleLeaseKind,
 ];

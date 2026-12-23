@@ -109,6 +109,8 @@ export interface CommentReassignment {
 export interface TaskChatComposerPendingItem {
   id: string;
   label: string;
+  /** Distinguishing excerpt rendered ahead of the shared label when batch items collide. */
+  detail?: string;
   active: boolean;
 }
 
@@ -1616,17 +1618,30 @@ export function TaskChatComposer({
                 <button
                   key={item.id}
                   type="button"
+                  title={item.detail ? `${item.detail} (${item.label})` : item.label}
                   aria-current={item.active ? "step" : undefined}
                   onClick={() => takeover.onSelectPending?.(item.id)}
                   className={cn(
-                    "inline-flex max-w-44 shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    item.detail ? "max-w-64" : "max-w-44",
                     item.active
                       ? "border-border bg-selected font-medium text-foreground"
                       : "border-transparent bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground",
                   )}
                 >
                   <span className="shrink-0 tabular-nums opacity-75">{idx + 1}.</span>
-                  <span className="truncate">{item.label}</span>
+                  {item.detail ? (
+                    <>
+                      <span data-testid="pending-queue-item-detail" className="min-w-0 flex-1 truncate">
+                        {item.detail}
+                      </span>
+                      <span className="max-w-24 shrink-0 truncate opacity-70">
+                        · {item.label}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="truncate">{item.label}</span>
+                  )}
                 </button>
               ))}
             </div>

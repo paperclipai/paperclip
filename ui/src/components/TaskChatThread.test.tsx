@@ -5258,6 +5258,112 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(body()).not.toContain("Second action body");
   });
 
+  it("disambiguates pending batch queue pills and timeline rows when multiple tool-action approvals share the same tool name or metadata", async () => {
+    const { pendingToolActionWriteInteraction } = await import("@/fixtures/issueThreadInteractionFixtures");
+    const makeToolReply = (
+      id: string,
+      appDisplayName: string,
+      toolDisplayName: string,
+      previewMarkdown: string,
+      createdAt: string,
+    ): IssueThreadInteraction => ({
+      ...pendingToolActionWriteInteraction,
+      id,
+      title: "Approve tool action",
+      createdAt: new Date(createdAt),
+      updatedAt: new Date(createdAt),
+      payload: {
+        ...pendingToolActionWriteInteraction.payload,
+        toolAction: {
+          ...pendingToolActionWriteInteraction.payload.toolAction!,
+          actionRequestId: `req-${id}`,
+          invocationId: `inv-${id}`,
+          appDisplayName,
+          toolDisplayName,
+          risk: "destructive",
+          previewMarkdown,
+        },
+      },
+    });
+    const joshua = makeToolReply(
+      "plain-1",
+      "Plain Customer Support",
+      "replyToCustomerSupportThread",
+      "replyToCustomerSupportThread. This can permanently change or remove data.\n\n**Markdown Content:**\n\nHi Joshua,\n\nSorry you ran into this bug — we merged #26155.",
+      "2026-08-23T10:05:00Z",
+    );
+    const kareem = makeToolReply(
+      "plain-2",
+      "Plain Customer Support",
+      "replyToCustomerSupportThread",
+      "replyToCustomerSupportThread. This can permanently change or remove data. · **Subject:** Re: Hermes Gateway\n\n**Markdown Content:**\n\nHi Kareem,\n\nThanks for reporting this.",
+      "2026-08-23T10:04:00Z",
+    );
+    const slackSupportOne = makeToolReply(
+      "slack-1",
+      "Slack",
+      "postMessage",
+      "postMessage. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Text:**\n\nDeploy v2.4.1 completed cleanly.",
+      "2026-08-23T10:03:00Z",
+    );
+    const slackSupportTwo = makeToolReply(
+      "slack-2",
+      "Slack",
+      "postMessage",
+      "postMessage. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Text:**\n\nRollback playbook verified on staging.",
+      "2026-08-23T10:02:00Z",
+    );
+    const slackIncidents = makeToolReply(
+      "slack-3",
+      "Slack",
+      "postMessage",
+      "postMessage. This can permanently change or remove data. · **Channel:** #incidents\n\n**Text:**\n\nAll green after canary check.",
+      "2026-08-23T10:01:00Z",
+    );
+
+    render(
+      <TaskChatThread
+        {...props}
+        comments={[]}
+        interactions={[joshua, kareem, slackSupportOne, slackSupportTwo, slackIncidents]}
+        onAcceptInteraction={vi.fn()}
+        onRejectInteraction={vi.fn()}
+      />,
+    );
+
+    const queue = takeover()?.querySelector('[data-testid="task-chat-composer-pending-queue"]');
+    expect(queue).not.toBeNull();
+    const queueButtonEls = Array.from(queue!.querySelectorAll("button"));
+    const queueButtons = queueButtonEls.map((btn) => btn.textContent ?? "");
+    const queueDetails = Array.from(queue!.querySelectorAll('[data-testid="pending-queue-item-detail"]')).map(
+      (el) => el.textContent ?? "",
+    );
+    expect(queueButtons).toHaveLength(5);
+    expect(queueDetails).toHaveLength(5);
+    expect(new Set(queueDetails).size).toBe(5);
+
+    // Excerpt leads before the shared long app/tool label so truncation cannot hide it
+    expect(queueButtons[0]!.indexOf("Hi Joshua")).toBeGreaterThan(-1);
+    expect(queueButtons[0]!.indexOf("Hi Joshua")).toBeLessThan(
+      queueButtons[0]!.indexOf("Plain Customer Support"),
+    );
+    expect(queueButtons[1]).toContain("Re: Hermes Gateway");
+
+    // Two Slack posts to the same #customer-support channel fall back to distinguishing body text
+    expect(queueButtons[2]).toContain("Deploy v2.4.1 completed cleanly.");
+    expect(queueButtons[3]).toContain("Rollback playbook verified on staging.");
+    expect(queueButtons[4]).toContain("Channel: #incidents");
+
+    // Timeline rows also render body excerpts even when the first paragraph contains metadata
+    const timelineRows = Array.from(container.querySelectorAll('[data-testid="task-chat-tool-review"]')).map(
+      (el) => el.textContent ?? "",
+    );
+    expect(timelineRows.some((text) => text.includes("Hi Joshua"))).toBe(true);
+    expect(timelineRows.some((text) => text.includes("Hi Kareem"))).toBe(true);
+    expect(timelineRows.some((text) => text.includes("Deploy v2.4.1 completed cleanly."))).toBe(true);
+    expect(timelineRows.some((text) => text.includes("Rollback playbook verified on staging."))).toBe(true);
+  });
+
   it.each(["request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"] as const)("keeps dismissed %s in the feed through reload", async kind => {
     const fixtures = await import("@/fixtures/issueThreadInteractionFixtures");
     const source = {

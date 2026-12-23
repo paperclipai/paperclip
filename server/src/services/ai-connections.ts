@@ -54,6 +54,7 @@ import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 import { defaultEntraTokenCache } from "./microsoft-foundry/entra-token-cache.js";
+import { instanceSettingsService } from "./instance-settings.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -720,6 +721,15 @@ export function aiConnectionService(db: Db) {
     const existingRouting = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).routing
       : undefined;
+    if (!reconnect && routing?.kind === "microsoft-foundry") {
+      const experimental = await instanceSettingsService(db).getExperimental();
+      if (experimental.enableAzureFoundry !== true) {
+        throw unprocessable(
+          "Azure Foundry is experimental and disabled on this instance.",
+          { code: "microsoft_foundry_disabled" },
+        );
+      }
+    }
     const refreshCatalog =
       routing?.kind === "plugin" ||
       routing?.kind === "youcom-inference" ||
