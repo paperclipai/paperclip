@@ -1,3 +1,12 @@
+import { isDeepStrictEqual } from "node:util";
+import { parseObject } from "../../adapters/utils.js";
+import { GROK_CHAT_OFFER_MARKDOWN_KEY } from "../../lib/task-markdown-context.js";
+import {
+  buildNativeModelEnvelope,
+  NATIVE_EXECUTION_INPUT_SCHEMA_V6,
+  NATIVE_MODEL_ENVELOPE_SCHEMA,
+  parseNativeExecutionInput,
+} from "../../vendor/paperclip-runner/index.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
 
 type GrokWakeReceipt = {
@@ -15,9 +24,9 @@ const GROK_DIRECT_CHAT_TOOLS = new Set([
 ]);
 
 function splitGrokTools<T extends { operationId: string }>(tools: readonly T[], immediateIds: ReadonlySet<string>) {
-  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
-  const available = new Set(immediate.map(tool => tool.operationId));
+  const available = new Set(tools.map(tool => tool.operationId));
   if ([...GROK_DIRECT_CHAT_TOOLS].some(id => !available.has(id))) return undefined;
+  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
   const deferredToolIds = tools.filter(tool => !immediateIds.has(tool.operationId)).map(tool => tool.operationId);
   return { tools: immediate, deferredToolIds };
 }
@@ -25,6 +34,84 @@ function splitGrokTools<T extends { operationId: string }>(tools: readonly T[], 
 export function previewGrokDirectChatTools<T extends { operationId: string }>(tools: readonly T[]) {
   const preview = splitGrokTools(tools, GROK_DIRECT_CHAT_TOOLS);
   return preview?.deferredToolIds.length ? preview : undefined;
+}
+
+const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
+
+export function compactGrokChatOffer<T extends { operationId: string }>(input: {
+  projection: Record<string, unknown>;
+  context: Record<string, unknown> | null | undefined;
+  runnerProfile: Record<string, unknown> | null | undefined;
+  tools: readonly T[];
+  assignmentInboxAfter: number;
+}) {
+  const { projection, context, runnerProfile, tools } = input;
+  const fullNote = context?.paperclipTaskMarkdownAssignment;
+  const compactNote = context?.[GROK_CHAT_OFFER_MARKDOWN_KEY];
+  const noteStart = runnerProfile?.nativeGrokChatNoteStart;
+  if (typeof projection.text !== "string" || typeof fullNote !== "string" || !fullNote.trim()
+    || typeof compactNote !== "string" || !compactNote.trim()
+    || typeof noteStart !== "number" || !Number.isSafeInteger(noteStart) || noteStart < 0) return undefined;
+
+  let execution: ReturnType<typeof parseNativeExecutionInput>;
+  let admitted: Record<string, unknown>;
+  try {
+    execution = parseNativeExecutionInput(runnerProfile?.nativeExecutionInput);
+    admitted = parseObject(JSON.parse(projection.text));
+  } catch {
+    return undefined;
+  }
+  if (execution.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V6
+    || execution.provider.kind !== "grok_bot" || execution.completionSources) return undefined;
+  const model = buildNativeModelEnvelope(execution);
+  const admittedTask = parseObject(admitted.task);
+  const admittedPrompt = admittedTask.prompt;
+  if (model.schema !== NATIVE_MODEL_ENVELOPE_SCHEMA || typeof admittedPrompt !== "string"
+    || !admittedPrompt.endsWith(model.task.prompt)
+    || !isDeepStrictEqual({ ...admitted, task: { ...admittedTask, prompt: model.task.prompt } }, model)) return undefined;
+  const runnerHandoff = admittedPrompt.slice(0, admittedPrompt.length - model.task.prompt.length);
+  if (runnerHandoff && !runnerHandoff.endsWith("\n\n")) return undefined;
+
+  const taskPrompt = execution.task.prompt;
+  const noteEnd = noteStart + fullNote.trim().length;
+  if (taskPrompt.slice(noteStart, noteEnd) !== fullNote.trim()) return undefined;
+  const prompt = taskPrompt.slice(0, noteStart) + compactNote.trim() + taskPrompt.slice(noteEnd);
+  const { revision, criteria } = model.completionContract;
+  const criterionIds = criteria.map(criterion => criterion.id);
+  if (!criterionIds.length || !isDeepStrictEqual(projection.completionContract, { revision, criterionIds })) return undefined;
+
+  const preview = splitGrokTools(tools, COMPACT_CHAT_CONTEXT_TOOLS);
+  if (!preview) return undefined;
+  const compactModel = buildNativeModelEnvelope({ ...execution, task: { ...execution.task, prompt } });
+  compactModel.task.prompt = runnerHandoff + compactModel.task.prompt;
+
+  return {
+    offerView: "compact_direct_chat" as const,
+    text: JSON.stringify(compactModel),
+    ...preview,
+    completionInstructions: "If the acceptance receipt supplies feedback status and completionInstructions, follow them. Otherwise check feedback before finishing. " +
+      grokAssignmentInboxInstructions(input.assignmentInboxAfter) +
+      " For a self-contained text reply with no new follow_up, check each completion criterion. Only when every criterion is satisfied, set replyReport.arguments.summary to the exact reply, set replyReport.arguments.reportedWorkDisposition to completed, set its completionClaim.objectiveSatisfied to true, and give each criterion status satisfied. " +
+      "Call paperclip_grok_finish with assignmentId, distinct stable UUIDs for requestId and reportRequestId, and replyReport as report. " +
+      "Paperclip posts the summary in this chat. Submit only this reply. For pending results, check paperclip_grok_operation_status using the report or finish UUID for that phase. " +
+      "For blocking, evidence, or other work, load the full accepted assignment.",
+    toolUsageInstructions: "After acceptance, use the completed replyReport with paperclip_grok_finish. For another workflow, native app, or deferred operation, call paperclip_grok_read once with this assignmentId first to load the full context and catalog. Incorporate new feedback with get_task_history. Honor existing permissions and approvals.",
+    replyReport: {
+      name: "paperclip_finish",
+      arguments: {
+        reportedWorkDisposition: null,
+        summary: "",
+        completionClaim: {
+          contractRevision: revision,
+          objectiveSatisfied: false,
+          criteria: criterionIds.map(criterionId => ({ criterionId, status: "unknown", evidenceRefs: [] })),
+          remainingWork: [],
+        },
+        evidence: [],
+        verification: [],
+      },
+    },
+  };
 }
 
 async function readCurrentOffer(
@@ -43,13 +130,17 @@ async function readCurrentOffer(
 /** Attach an offer only while the acknowledged wake still has current authority. */
 export async function maybeIncludeGrokWakeOffer<TReceipt extends GrokWakeReceipt, TAssignment extends GrokAssignment>(
   receipt: TReceipt,
-  includeAssignment: boolean,
+  includeAssignment: boolean | "compact",
   readAssignment: (assignmentId: string) => Promise<TAssignment>,
 ): Promise<Record<string, unknown>> {
   if (!includeAssignment || !receipt.assignmentId) return receipt;
 
   const assignment = await readCurrentOffer(receipt.assignmentId, readAssignment);
-  if (assignment) return { ...receipt, assignment };
+  if (assignment) {
+    return includeAssignment === "compact" && assignment.replyReport === undefined
+      ? receipt
+      : { ...receipt, assignment };
+  }
   const { assignmentId: _assignmentId, ...contact } = receipt;
   return { ...contact, offerAvailable: false };
 }
