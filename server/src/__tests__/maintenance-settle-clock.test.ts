@@ -1,15 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { SETTLE_CLOCK_STEP_MS, settleClock } from "./helpers/maintenance/settle-clock.js";
-
-// A frozen maintenance server whose one idle hold is a 30s throttled worker:
-// it releases only after 30 virtual seconds. A slow database keeps a query in
-// flight whenever the harness looks, and each query finishes a moment later.
 function throttledServer(options: { releaseAfterMs: number; busyReads: number }) {
   let now = 0, reads = 0, pending = 0, advances = 0, inFlightAdvances = 0;
   const server = {
     proxy: {
       get pending() {
-        // The first reads after every advance see the woken worker's query.
         if (pending > 0 && ++reads > options.busyReads) { pending = 0; reads = 0; }
         return pending;
       },
