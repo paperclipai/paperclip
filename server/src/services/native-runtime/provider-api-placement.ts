@@ -27,7 +27,7 @@ function isProviderApiProvider(value: unknown): value is ProviderApiProvider {
 export function managedCursorApiDefaultEnabled(experimental: {
   enableManagedSandboxOnly?: boolean; enableNativeRunner?: boolean;
 } | null | undefined): boolean {
-  return experimental?.enableManagedSandboxOnly === true && experimental.enableNativeRunner === true;
+  return experimental?.enableManagedSandboxOnly === true;
 }
 
 export function assertProviderApiPlacementPolicy(

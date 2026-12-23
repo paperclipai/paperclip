@@ -122,6 +122,13 @@ describe("instance settings service", () => {
       enableMemoryConnectors: true,
     });
   });
+  it("always enables Paperclip Runner and ignores stored or patched off values", () => {
+    for (const stored of [undefined, null, {}, { enableNativeRunner: false }, { enableNativeRunner: "invalid" }]) {
+      expect(normalizeExperimentalSettings(stored).enableNativeRunner).toBe(true);
+    }
+    const saved = applyExperimentalSettingsPatch({}, { enableNativeRunner: false });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved))).enableNativeRunner).toBe(true);
+  });
   it("ignores retired experimental flags without resetting current settings", () => {
     expect(normalizeExperimentalSettings({
       enableEnvironments: true,
@@ -143,7 +150,7 @@ describe("instance settings service", () => {
       enableCases: true,
     })).toEqual({
       enableEnvironments: true,
-      enableNativeRunner: false,
+      enableNativeRunner: true,
       remoteWorkspaceStorageEnabled: true,
       enableAiConnectionRouters: false,
       enableManagedSandboxOnly: false,
