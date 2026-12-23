@@ -7,6 +7,14 @@ export const SCHEDULER_TRANSIENT_RETRY_REASON = "transient_failure";
 export const AUTOMATIC_RETRY_REASONS = [SCHEDULER_TRANSIENT_RETRY_REASON, "server_restart", "interrupted_preparation"];
 export const SHARED_CONTINUATION_WINDOW_MS = 60 * 60_000;
 export const FRESH_CONTINUATION_SCHEMA = "paperclip.fresh-continuation.v1" as const;
+/**
+ * Consecutive runs of a task that failed the same way (see `runFailureSignature`)
+ * after which no further fresh continuation starts until a run succeeds or a
+ * person intervenes (`freshContinuationResetAt`).
+ */
+export const FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES = 3;
+/** Runs read between the compared continuations; more than this is not treated as identical. */
+const IDENTICAL_FAILURE_WINDOW_RUNS = 64;
 
 export function startedOrPendingAutomaticRetry() {
   return sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null
@@ -59,12 +67,16 @@ function toValidDate(value: unknown): Date | null {
  * milliseconds. Fresh continuations recorded before it no longer count toward
  * the consecutive caps.
  */
-export async function freshContinuationResetAt(db: Db, companyId: string, issueId: string): Promise<number | null> {
-  const runForIssue = or(
+function runOfIssue(issueId: string) {
+  return or(
     eq(heartbeatRuns.nativeIssueId, issueId),
     eq(heartbeatRuns.issueId, issueId),
     sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
   );
+}
+
+export async function freshContinuationResetAt(db: Db, companyId: string, issueId: string): Promise<number | null> {
+  const runForIssue = runOfIssue(issueId);
   const [[succeededRun], [humanComment], [humanWake], [humanRetryRun]] = await Promise.all([
     db.select({ at: sql<Date | string | null>`max(${heartbeatRuns.finishedAt})` }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId),
@@ -117,7 +129,7 @@ function freshContinuationsSince(companyId: string, issueId: string, lastResetMs
 
 /**
  * Counts consecutive fresh continuations recorded for an issue since the most
- * recent real progress or explicit human intervention (see
+ * recent real progress or explicit human intervention (`lastResetMs`, from
  * `freshContinuationResetAt`). Bounded by `limit` so the query remains O(1) on
  * long-lived issues.
  */
@@ -126,49 +138,68 @@ export async function consecutiveFreshContinuationCount(
   companyId: string,
   issueId: string,
   limit: number,
+  lastResetMs: number | null,
 ): Promise<number> {
   if (limit <= 0) return 0;
-  const lastResetMs = await freshContinuationResetAt(db, companyId, issueId);
   const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
     .where(freshContinuationsSince(companyId, issueId, lastResetMs)).limit(limit);
   return rows.length;
 }
 
 const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * A stable identity for how a run failed: its error code plus its error text
- * with run-specific values (UUIDs, long hex ids, numbers) removed, so the same
- * deterministic failure on two runs has the same signature. `null` when the run
- * recorded neither, which never counts as identical to anything.
+ * A stable identity for how a run failed: its error code plus its complete
+ * error text with run-specific values (UUIDs, long hex ids, numbers) removed, so
+ * the same deterministic failure on two runs has the same signature. `null` when
+ * the run recorded neither, which never counts as identical to anything.
  */
 export function runFailureSignature(run: { errorCode?: string | null; error?: string | null }): string | null {
   const code = run.errorCode?.trim() ?? "";
   const text = (run.error ?? "").toLowerCase().replace(UUID_PATTERN, "<id>").replace(/\b[0-9a-f]{8,}\b/g, "<hex>")
-    .replace(/[0-9]+/g, "#").replace(/\s+/g, " ").trim().slice(0, 240);
+    .replace(/[0-9]+/g, "#").replace(/\s+/g, " ").trim();
   return code || text ? `${code}|${text}` : null;
 }
 
 /**
- * Failure signatures of the source runs of the most recent fresh continuations
- * of an issue since its last reset (`freshContinuationResetAt`), newest first.
- * A source run that is missing yields `null`.
+ * Whether `run` and the source runs of the previous
+ * `FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES - 1` fresh continuations since the
+ * reset all failed the same way, and so did every other run of the task between
+ * them (automatic retries and the fresh runs themselves). A fresh session will
+ * not fix such a deterministic failure. Any run in that window that failed
+ * differently, a missing source run, or a window larger than
+ * `IDENTICAL_FAILURE_WINDOW_RUNS` keeps the general caps in charge.
  */
-export async function recentFreshContinuationFailureSignatures(
-  db: Db,
-  companyId: string,
-  issueId: string,
-  limit: number,
-): Promise<Array<string | null>> {
-  if (limit <= 0) return [];
-  const lastResetMs = await freshContinuationResetAt(db, companyId, issueId);
+export async function identicalFailureLimitReached(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  run: { id: string; errorCode?: string | null; error?: string | null };
+  resetAt: number | null;
+  limit?: number;
+}): Promise<boolean> {
+  const { companyId, issueId, run, resetAt } = input;
+  const previousCount = (input.limit ?? FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES) - 1;
+  const signature = runFailureSignature(run);
+  if (!signature || previousCount <= 0) return false;
   const records = await db.select({ sourceRunId: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}'` })
-    .from(issueRecoveryActions).where(freshContinuationsSince(companyId, issueId, lastResetMs))
-    .orderBy(desc(sql`(${recordedAtSql})::timestamptz`), desc(issueRecoveryActions.id)).limit(limit);
-  const runIds = [...new Set(records.map(record => record.sourceRunId)
-    .filter((id): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)))];
-  const runs = runIds.length ? await db.select({ id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds))) : [];
-  const byId = new Map(runs.map(run => [run.id.toLowerCase(), runFailureSignature(run)]));
-  return records.map(record => (record.sourceRunId ? byId.get(record.sourceRunId.toLowerCase()) : undefined) ?? null);
+    .from(issueRecoveryActions).where(freshContinuationsSince(companyId, issueId, resetAt))
+    .orderBy(desc(sql`(${recordedAtSql})::timestamptz`), desc(issueRecoveryActions.id)).limit(previousCount);
+  const sourceRunIds = records.map(record => record.sourceRunId);
+  if (sourceRunIds.length < previousCount || !sourceRunIds.every(id => typeof id === "string" && UUID_TEXT.test(id))) return false;
+  const sources = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, errorCode: heartbeatRuns.errorCode,
+    error: heartbeatRuns.error }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, sourceRunIds as string[])));
+  if (sources.length < new Set(sourceRunIds.map(id => id!.toLowerCase())).size) return false;
+  if (!sources.every(source => runFailureSignature(source) === signature)) return false;
+  // Every run of the task from the oldest compared source run on.
+  const windowStart = new Date(Math.min(...sources.map(source => source.createdAt.getTime())));
+  const window = await db.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), runOfIssue(issueId), gte(heartbeatRuns.createdAt, windowStart)))
+    .limit(IDENTICAL_FAILURE_WINDOW_RUNS + 1);
+  if (window.length > IDENTICAL_FAILURE_WINDOW_RUNS) return false;
+  return window.every(other => {
+    const otherSignature = runFailureSignature(other);
+    return otherSignature === null || otherSignature === signature;
+  });
 }

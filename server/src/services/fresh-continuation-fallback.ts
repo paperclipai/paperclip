@@ -31,11 +31,8 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import {
-  FRESH_CONTINUATION_SCHEMA,
-  consecutiveFreshContinuationCount,
-  recentFreshContinuationFailureSignatures,
-  runFailureSignature,
-  sharedContinuationAttempts,
+  FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA, consecutiveFreshContinuationCount, freshContinuationResetAt,
+  identicalFailureLimitReached, sharedContinuationAttempts,
 } from "./recovery/continuation-ledger.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
@@ -79,14 +76,11 @@ export { AUTOMATIC_CONTINUATION_WAKE_REASONS, PERSON_OWNED_FAILURE_CODES, isPers
  * most `FRESH_CONTINUATIONS_PER_HOUR` continuations in a rolling hour (then it
  * backs off and is checked again), and at most
  * `FRESH_CONTINUATION_MAX_CONSECUTIVE` consecutive non-progressing fresh
- * continuations across hours until a run succeeds or a person intervenes. A
- * failure that repeats identically is deterministic, so a fresh session will not
- * fix it: after `FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES` consecutive runs that
- * failed the same way, the fallback stops sooner, with the same reason and the
- * same reset.
+ * continuations across hours until a run succeeds or a person intervenes, or
+ * fewer when consecutive runs failed the same way (`identicalFailureLimitReached`).
  */
 
-export { FRESH_CONTINUATION_SCHEMA };
+export { FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA };
 export const FRESH_CONTINUATION_ACTOR = "fresh-continuation" as const;
 /** Cause of the record written when the run left no hold of its own. Not an execution blocker. */
 export const FRESH_CONTINUATION_CAUSE = "fresh_continuation" as const;
@@ -96,12 +90,6 @@ export const FRESH_CONTINUATION_CAUSE = "fresh_continuation" as const;
 export const FRESH_CONTINUATIONS_PER_HOUR = 6;
 /** Hard cap on consecutive non-progressing fresh continuations across hours/cadences. */
 export const FRESH_CONTINUATION_MAX_CONSECUTIVE = 8;
-/**
- * Consecutive runs of a task that failed the same way (same error code and the
- * same error text apart from ids and numbers) after which no further fresh
- * continuation starts until a run succeeds or a person intervenes.
- */
-export const FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES = 3;
 export const FRESH_CONTINUATION_WINDOW_MS = 60 * 60_000;
 const PERSON_RECHECK_MS = 60 * 60_000;
 /** Consecutive pending checks (about 12 minutes) before the fallback stops waiting. */
@@ -604,21 +592,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (c) Bounded per task: hard consecutive non-progressing cap across hours and
   // cadences, plus the restart lane's rolling hourly cap with backoff.
-  // A failure that repeated identically on this run and on the source runs of
-  // the previous continuations will not be fixed by another fresh session.
-  const signature = runFailureSignature(run);
-  if (signature) {
-    const previous = await recentFreshContinuationFailureSignatures(tx, companyId, issue.id,
-      FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES - 1);
-    if (previous.length === FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES - 1 && previous.every(prior => prior === signature)) {
-      logger.warn(
-        { runId: run.id, issueId: issue.id, failureCode: run.errorCode, identicalFailures: FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES },
-        "Fresh continuation stopped: the task failed the same way on consecutive runs",
-      );
-      return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
-    }
+  const resetAt = await freshContinuationResetAt(tx, companyId, issue.id);
+  if (await identicalFailureLimitReached(tx, { companyId, issueId: issue.id, run, resetAt })) {
+    logger.warn({ runId: run.id, issueId: issue.id, failureCode: run.errorCode, limit: FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES },
+      "Fresh continuation stopped: the task failed the same way on consecutive runs");
+    return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
   }
-  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE);
+  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE, resetAt);
   if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
     logger.warn(
       { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },

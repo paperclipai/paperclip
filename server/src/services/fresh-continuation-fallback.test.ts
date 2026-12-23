@@ -2454,6 +2454,14 @@ suite("fresh-continuation fallback", () => {
     expect(await ensureFreshContinuation(db, { companyId, runId: mixed.runId, trigger: "recovery_refused", now }))
       .toMatchObject({ kind: "continued" });
 
+    // Long failure texts that share their start but differ after 240 characters.
+    const longPrefix = `${"Runner execution failed while preparing the plugin environment. ".repeat(5)}cause: `;
+    const long = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: `${longPrefix}disk full` });
+    await seedPriorContinuationOf(long.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: `${longPrefix}disk full` });
+    await seedPriorContinuationOf(long.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: `${longPrefix}DNS lookup failed` });
+    expect(await ensureFreshContinuation(db, { companyId, runId: long.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
     // Identical failures before a person's comment no longer count.
     const reset = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
     await seedPriorContinuationOf(reset.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
@@ -2461,6 +2469,23 @@ suite("fresh-continuation fallback", () => {
     await db.insert(issueComments).values({ companyId, issueId: reset.issueId, authorType: "user", authorUserId: userId,
       body: "The plugin environment is fixed now", createdAt: new Date(now.getTime() - 5 * 60_000), updatedAt: new Date(now.getTime() - 5 * 60_000) });
     expect(await ensureFreshContinuation(db, { companyId, runId: reset.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+  }, 60_000);
+
+  it("keeps continuing when a run between the identical failures failed differently", async () => {
+    // Fail X (continued), the fresh run fails Y and its automatic retry fails X
+    // (continued), then X again: the continuation source runs all match, but
+    // consecutive runs of the task did not fail the same way.
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "failed", errorCode: "native_session_interrupted",
+      error: "runner_ingress_unavailable: PRP command session.open timed out", contextSnapshot: { issueId: f.issueId },
+      createdAt: new Date(now.getTime() - 34 * 60_000), startedAt: new Date(now.getTime() - 34 * 60_000),
+      finishedAt: new Date(now.getTime() - 33 * 60_000), nativePhase: "terminal_failure" });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
       .toMatchObject({ kind: "continued" });
   }, 60_000);
 
