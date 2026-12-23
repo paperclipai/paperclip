@@ -1195,10 +1195,10 @@ export class PaperclipRunnerToolAuthority {
       input.contextDigest === this.#fullContextSnapshot?.snapshot.contextDigest;
     const context = await this.#boundContext({ tool: call.tool, omitTaskText: cachedPage });
     if (call.tool === READ_CHAT_ATTACHMENT_TOOL_NAME) {
+      if (this.binding.firstPartyOnly) return grokAttachmentDenied();
       const scope = this.binding.chatAttachmentReadScope;
       const identityKeys = ["companyId", "issueId", "runId", "agentId"] as const;
       if (!scope || identityKeys.some((key) => scope.options.binding[key] !== this.binding[key])) {
-        if (this.binding.firstPartyOnly) return grokAttachmentDenied();
         throw new Error("paperclip_runner_chat_attachment_read_scope_unavailable");
       }
       if (Object.keys(input).some((key) => key !== "sourceCommentId" && key !== "attachmentId")) {
@@ -1227,6 +1227,7 @@ export class PaperclipRunnerToolAuthority {
       );
     }
     if (call.tool === LIST_CHAT_ATTACHMENTS_TOOL_NAME) {
+      if (this.binding.firstPartyOnly) return grokAttachmentDenied();
       return this.#grokAttachmentResult(() => listAuthorizedChatAttachments({
         db: this.db,
         binding: this.binding,

@@ -109,6 +109,20 @@ function unwrapList(value: unknown): Record<string, unknown> {
   return pick(candidate, listFields);
 }
 
+function unwrapTaskRecord(value: unknown): Record<string, unknown> {
+  const candidate = record(value);
+  if (typeof candidate.id !== "string" || candidate.id.trim().length === 0) {
+    throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid CRM task record.");
+  }
+  if (
+    candidate.properties !== undefined &&
+    (typeof candidate.properties !== "object" || candidate.properties === null || Array.isArray(candidate.properties))
+  ) {
+    throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid CRM task record.");
+  }
+  return pick(candidate, crmObjectFields);
+}
+
 export function hubspotClient(
   headers: Record<string, string>,
   request: HubspotRequest,
@@ -300,7 +314,7 @@ export function hubspotClient(
           properties: props,
         }));
         result = {
-          tasks: asResults(value).map(item => pick(item, crmObjectFields)),
+          tasks: asResults(value).map(unwrapTaskRecord),
           nextAfter: nextCursor(value),
         };
         break;
@@ -319,7 +333,7 @@ export function hubspotClient(
           properties,
           ...(associations.length > 0 ? { associations } : {}),
         });
-        result = pick(created, crmObjectFields);
+        result = unwrapTaskRecord(created);
         break;
       }
       case "hubspot_search_lists": {

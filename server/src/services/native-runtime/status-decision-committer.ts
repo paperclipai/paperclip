@@ -2498,6 +2498,7 @@ export async function commitNativeStatusDecision(input: {
     const continuesTurn = input.decision.effects.some(
       (effect) =>
         effect.kind === "enqueue_continuation" ||
+        effect.kind === "schedule_retry" ||
         effect.kind === "record_recovery" ||
         effect.kind === "record_finalization_error",
     );

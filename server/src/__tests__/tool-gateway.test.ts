@@ -2006,6 +2006,66 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     ).resolves.toBeNull();
   });
 
+  it("still fences recovery when a prior Slack write failed with generic slack_operation_rejected", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await createRemoteMcpTool(db, company.id);
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const [source] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "failed",
+      createdAt: new Date(Date.now() - 60_000),
+    }).returning();
+    const intentId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: intentId,
+      companyId: company.id,
+      agentId: agent.id,
+      runId: run.id,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "coalesced",
+      requestedByActorType: "user",
+      requestedByActorId: "board",
+      payload: {
+        issueId: issue.id,
+        taskRetry: {
+          schema: "paperclip.task-retry.v1",
+          generationId: intentId,
+          sourceRunId: source.id,
+          actorId: "board",
+          strategy: "fresh_isolated_workspace",
+        },
+      },
+    });
+    const [prior] = await db.insert(toolInvocations).values({
+      companyId: company.id,
+      issueId: issue.id,
+      runId: source.id,
+      agentId: agent.id,
+      connectionId: remote.connection.id,
+      toolName: "slack-bot.ep-1:slack_post_message",
+      riskLevel: "write",
+      status: "failed",
+      errorCode: "slack_operation_rejected",
+      startedAt: new Date(),
+    }).returning();
+    const { unresolvedRecoveryToolInvocation } = await import("../services/recovery-effect-receipts.js");
+    await expect(
+      unresolvedRecoveryToolInvocation(db, {
+        companyId: company.id,
+        issueId: issue.id,
+        runId: run.id,
+        connectionId: remote.connection.id,
+        toolName: "slack-bot.ep-1:slack_post_message",
+        risk: "write",
+      }),
+    ).resolves.toBe(prior.id);
+  });
+
   it("filters discovery, executes a remote HTTP fixture, and audits run and issue links", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

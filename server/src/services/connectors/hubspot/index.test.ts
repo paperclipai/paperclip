@@ -463,6 +463,10 @@ describe("hubspot REST connector", () => {
     await expect(client.invoke("hubspot_search_lists", {})).rejects.toThrow(/invalid CRM lists search response/i);
     await expect(client.invoke("hubspot_get_list", { listId: "42" })).rejects.toThrow(/invalid list record/i);
     await expect(client.invoke("hubspot_list_email_events", {})).rejects.toThrow(/invalid email events response/i);
+    await expect(client.invoke("hubspot_create_task", { subject: "Follow up" })).rejects.toThrow(/invalid CRM task record/i);
+
+    const malformedTaskList = hubspotClient(AUTH_HEADERS, async () => jsonResponse({ results: [{}] }));
+    await expect(malformedTaskList.invoke("hubspot_list_tasks", {})).rejects.toThrow(/invalid CRM task record/i);
 
     const rateLimited = hubspotClient(AUTH_HEADERS, async () => jsonResponse({}, 429));
     await expect(rateLimited.invoke("hubspot_list_contacts", {})).rejects.toThrow(/rate limited/i);

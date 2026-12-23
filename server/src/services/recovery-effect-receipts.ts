@@ -4,6 +4,7 @@ import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
 const SLACK_UNCERTAIN_ERROR_CODES = new Set([
+  "slack_operation_rejected",
   "slack_transport_uncertain",
   "slack_http_error",
   "slack_internal_error",
@@ -75,20 +76,38 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
         where id = ${input.runId} and company_id = ${input.companyId})`,
     ));
+  if (priors.length === 0) return null;
+  if (!input.toolName.startsWith("slack-bot.")) {
+    return priors[0]!.id;
+  }
+  const priorIds = priors.map((prior) => prior.id);
+  const actionRows = await db
+    .select({
+      invocationId: sql<string>`${chatActions.payload}->>'invocationId'`,
+      status: chatActions.status,
+    })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, input.companyId),
+        eq(chatActions.kind, "slack_tool_write"),
+        inArray(sql<string>`${chatActions.payload}->>'invocationId'`, priorIds),
+      ),
+    );
+  const actionStatusByInvocationId = new Map(
+    actionRows.map((row) => [row.invocationId, row.status]),
+  );
   for (const prior of priors) {
-    // Definite pre-flight or client-side Slack rejections never delivered a message.
-    if (prior.status === "failed" && isDefiniteSlackFailureCode(prior.errorCode)) continue;
-    // If a Slack durable action receipt for this invocation already reached a
-    // terminal state (processed or failed), the outcome is resolved.
-    if (input.toolName.startsWith("slack-bot.")) {
-      const [action] = await db.select({ status: chatActions.status }).from(chatActions)
-        .where(and(
-          eq(chatActions.companyId, input.companyId),
-          eq(chatActions.kind, "slack_tool_write"),
-          sql`${chatActions.payload}->>'invocationId' = ${prior.id}`,
-        )).limit(1);
-      if (action && (action.status === "processed" || action.status === "failed")) continue;
+    // Check the durable Slack receipt first so an uncertain transport attempt
+    // is never skipped even if the gateway recorded a generic error code.
+    const actionStatus = actionStatusByInvocationId.get(prior.id);
+    if (actionStatus !== undefined) {
+      if (actionStatus === "processed" || actionStatus === "failed") continue;
+      return prior.id;
     }
+    // Without a durable action row, a specific pre-flight Slack rejection code
+    // proves the call was rejected before transport.
+    if (prior.status === "failed" && isDefiniteSlackFailureCode(prior.errorCode)) continue;
     return prior.id;
   }
   return null;
