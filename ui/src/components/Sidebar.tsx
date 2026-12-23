@@ -2,7 +2,6 @@ import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import {
   Inbox,
-  ListChecks,
   CircleCheck,
   Target,
   LayoutDashboard,
@@ -44,7 +43,6 @@ import {
   liveRunsQueryOptions,
 } from "../api/companies-query";
 import { queryKeys } from "../lib/queryKeys";
-import { useCoordinatorAttentionCount } from "../hooks/useCoordinatorAttentionCount";
 import { useChatInitialLoadSettled } from "../hooks/useChatInitialLoadSettled";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useInboxMinePrefetchHandlers } from "../hooks/useInboxMineIssues";
@@ -116,15 +114,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const showRecords = experimentalSettings?.enableRecords === true;
   const goalsLinkPending = experimentalSettings === undefined;
   const showGoalsLink = experimentalSettings?.enableGoalsSidebarLink === true;
-  // Decisions (attention home) is an experimental surface (PAP-13481): the nav
-  // item is hidden entirely until the flag is enabled (same no-flash pattern as
-  // showWorkspacesLink — it defaults hidden, so no placeholder is needed).
-  const showDecisions = experimentalSettings?.enableDecisions === true;
-  // The shared "For you" badge: reuses cached feed counts on Decisions /
-  // Needs Attention and uses the lightweight summary endpoint off-surface.
-  const attentionCount = useCoordinatorAttentionCount(selectedCompanyId, showDecisions, {
-    refetchInterval: 60_000,
-  });
   // Conference Room Chat flag (PAP-136/PAP-137): the Conference Room nav item
   // is a new surface, hidden entirely while the flag is off (same no-flash
   // pattern as showWorkspacesLink above).
@@ -217,15 +206,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               {agentChatEnabled && !chatRail ? chatItem : null}
             </>
           )}
-          {showDecisions ? (
-            <SidebarNavItem
-              to="/decisions"
-              label="Decisions"
-              icon={ListChecks}
-              badge={attentionCount}
-              badgeLabel="decisions"
-            />
-          ) : null}
           {showStatusCards ? (
             <SidebarNavItem to="/status" label="Status" icon={LayoutGrid} textBadge="beta" />
           ) : null}

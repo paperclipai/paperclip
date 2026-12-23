@@ -40,6 +40,8 @@ export const patchInstanceGeneralSettingsSchema = z
 
 export const instanceExperimentalSettingsSchema = z.object({
   enableEnvironments: z.boolean().default(false),
+  // Deprecated compatibility key. Paperclip Runner graduated from Experimental
+  // and is always enabled; older stored rows, managed configs, and clients may still send it.
   enableNativeRunner: z.boolean().default(true),
   enableAiConnectionRouters: z.boolean().default(false),
   enableManagedSandboxOnly: z.boolean().default(false),
@@ -85,7 +87,10 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableLegacyComposerSubmit: z.boolean().default(false),
   enableIssuePlanDecompositions: z.boolean().default(false),
   enableExperimentalFileViewer: z.boolean().default(false),
-  enableExternalObjects: z.boolean().default(false),
+  // Deprecated compatibility key. External objects graduated from Experimental
+  // and are always enabled; older stored rows, managed configs, and clients may
+  // still send it.
+  enableExternalObjects: z.boolean().default(true),
   enableSmokeLab: z.boolean().default(false),
   enableBuiltInAgents: z.boolean().default(false),
   enableBetaSkills: z.boolean().default(false),
@@ -93,14 +98,18 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
   enableRecords: z.boolean().default(false),
+  // Deprecated compatibility key. The Decisions sidebar link was retired; older
+  // stored rows and clients may still send it.
   enableDecisions: z.boolean().default(false),
-  enableFastResponses: z.boolean().default(false),
+  // Deprecated compatibility key. Fast responses graduated from Experimental
+  // and are always enabled; older stored rows, managed configs, and clients may
+  // still send it.
+  enableFastResponses: z.boolean().default(true),
   enableDecisionPrioritization: z.boolean().default(false),
   enableGoalsSidebarLink: z.boolean().default(false),
   enableServerInfoDebugView: z.boolean().default(false),
   enablePaperclipDeveloperMode: z.boolean().default(false),
   enableSimplifiedEnglishInteractions: z.boolean().default(false),
-  enableFirstTaskPlanProposal: z.boolean().default(false),
   enableCloudTrialInference: z.boolean().default(false),
   autoRestartDevServerWhenIdle: z.boolean().default(false),
   enableWorkspaceBranchReconcileForward: z.boolean().default(true),
@@ -115,11 +124,14 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableMcpTasks: z.boolean().default(false),
   // Trusted /swarm for Google Antigravity agents (Antigravity CLI route). Default off.
   enableAntigravitySwarm: z.boolean().default(false),
-  // Deprecated compatibility key. Runner ingress follows enableNativeRunner;
-  // this remains accepted so older stored rows and managed configs keep loading.
+  // Deprecated compatibility key. Provider WebSocket ingress is always enabled
+  // with Paperclip Runner; this remains accepted so older stored rows and managed configs keep loading.
   enableRunnerPreviewIngress: z.boolean().default(false),
   enableWorktreeRunExecution: z.boolean().default(false),
-  enableInteractiveDecisionViews: z.boolean().default(false),
+  // Deprecated compatibility key. Interactive decision views graduated from
+  // Experimental and are always enabled; older stored rows, managed configs,
+  // and clients may still send it.
+  enableInteractiveDecisionViews: z.boolean().default(true),
   enableCodeMode: z.boolean().default(false),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),

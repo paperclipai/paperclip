@@ -772,7 +772,7 @@ describe("openapi routes", () => {
     for (const operation of [experimental.get, experimental.patch]) {
       expect(operation.description).toContain("[Experimental settings](/<prefix>/company/settings/instance/experimental)");
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
-      expect(operation.description).toContain("Decisions via enableDecisions");
+      expect(operation.description).toContain("Status Cards via enableStatusCards");
     }
   });
 

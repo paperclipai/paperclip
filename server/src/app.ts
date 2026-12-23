@@ -1236,9 +1236,6 @@ export async function createApp(
     adapterRoutes({
       db,
       resolveRunnerTarget: (companyId, environmentId) => resolveAgentRunnerTargetForCompany(db, companyId, environmentId, undefined, workerManager),
-      getNativeRunnerEnabled: async () =>
-        (await instanceSettingsService(db).getExperimental())
-          .enableNativeRunner === true,
       getOpenAiDotEnabled: async () =>
         (await instanceSettingsService(db).getExperimental())
           .enableOpenAiDot === true,

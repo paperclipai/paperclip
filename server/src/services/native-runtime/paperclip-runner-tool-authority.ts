@@ -708,7 +708,7 @@ export class PaperclipRunnerToolAuthority {
       ).map((rawDescriptor) => {
         let descriptor = rawDescriptor;
         if (rawDescriptor.operationId === "request_human_input") {
-          descriptor = withInteractiveDecisionViewRequestHumanInput(rawDescriptor, this.binding.interactiveDecisionViewsEnabled === true);
+          descriptor = withInteractiveDecisionViewRequestHumanInput(rawDescriptor, true);
           if (this.binding.museRuntime) descriptor = withMuseQuestionGuidance(descriptor);
         }
         return {
@@ -3960,9 +3960,7 @@ export class PaperclipRunnerToolAuthority {
     if (!receipt) return undefined;
     const { result, publication } = receipt;
     if (publication) publishActivity(publication);
-    const syncExternalObjects = this.binding.syncIssueExternalObjects ?? externalObjectService(this.db, {
-      enabled: async () => (await instanceSettingsService(this.db).getExperimental()).enableExternalObjects === true,
-    }).syncIssueSafely;
+    const syncExternalObjects = this.binding.syncIssueExternalObjects ?? externalObjectService(this.db).syncIssueSafely;
     await syncExternalObjects(this.binding.issueId);
     return result;
   }
@@ -4882,9 +4880,6 @@ export class PaperclipRunnerToolAuthority {
 
   async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
     const interactionKind = requiredString(input.interactionKind);
-    if (interactionKind === "decision_view" && this.binding.interactiveDecisionViewsEnabled !== true) {
-      throw notFound("Interactive decision views are not enabled on this instance");
-    }
     const interactionKinds = {
       confirmation: "request_confirmation",
       project_git_authorization: "request_confirmation",

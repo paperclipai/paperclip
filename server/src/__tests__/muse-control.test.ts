@@ -531,7 +531,7 @@ describe("personal Muse control plane",()=>{
       expect((await db.select({status:assignments.status,acceptedResultAt:assignments.acceptedResultAt,finalizedAt:assignments.finalizedAt}).from(assignments).where(eq(assignments.id,f.assignment.id)))[0]).toEqual({status:"accepted",acceptedResultAt:null,finalizedAt:null});
     }finally{await f.detach();}
   });
-  it.each(["refresh_expired","muse_disabled","runner_disabled","grant_revoked","binding_revoked","assignment_fenced","qualification_expired","unchanged"] as const)("rechecks native Muse document authority after the real task-lock wait (%s)",async fault=>{
+  it.each(["refresh_expired","muse_disabled","grant_revoked","binding_revoked","assignment_fenced","qualification_expired","unchanged"] as const)("rechecks native Muse document authority after the real task-lock wait (%s)",async fault=>{
     const f=await active(await oauthFixture(true));
     await ensureHumanRoleDefaultGrants(db,{companyId:f.company.id,principalId:f.operatorId,membershipRole:"owner",grantedByUserId:f.operatorId});
     let release=()=>{},holder:Promise<void>|undefined,write:Promise<{result?:unknown;error?:unknown}>|undefined;
@@ -561,7 +561,6 @@ describe("personal Muse control plane",()=>{
       expect(checks).toEqual(["discovery"]);
       if(fault==="refresh_expired")await db.update(mcpOauthTokens).set({expiresAt:new Date(Date.now()-1)}).where(and(eq(mcpOauthTokens.grantId,f.binding.grantId!),eq(mcpOauthTokens.kind,"refresh")));
       if(fault==="muse_disabled")await instanceSettingsService(db).updateExperimental({enableMuse:false});
-      if(fault==="runner_disabled")await instanceSettingsService(db).updateExperimental({enableNativeRunner:false});
       if(fault==="grant_revoked")await db.update(mcpOauthGrants).set({revokedAt:new Date()}).where(eq(mcpOauthGrants.id,f.binding.grantId!));
       if(fault==="binding_revoked")await db.update(bindings).set({revokedAt:new Date(),status:"revoked"}).where(eq(bindings.id,f.binding.id));
       if(fault==="assignment_fenced")await db.update(assignments).set({status:"fenced"}).where(eq(assignments.id,f.assignment.id));
@@ -1724,6 +1723,47 @@ describe("personal Muse control plane",()=>{
     await db.delete(issueAccessGrants).where(eq(issueAccessGrants.id,grant.id));
     for(const request of reads)await expect(f.broker.inspect(f.subject,request)).rejects.toThrow();
     expect((await f.broker.inspect(f.subject,{version:1,query:"task.list"}) as {tasks:unknown[]}).tasks).toEqual([]);
+  });
+  it("keeps the OAuth idle task read within its database wait budget", async () => {
+    const f = await oauthFixture(true);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Proactive Muse read" }).returning();
+    const url = externalDatabaseUrl ?? temporary!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      const app = express();
+      app.use(museTransportRoutes(client, oauthOrigin), errorHandler);
+      const read = () => request(app).post("/api/muse/v1/queries")
+        .set("Authorization", `Bearer ${f.tokens!.access_token}`)
+        .send({ version: 1, query: "task.read", issueId: issue.id }).expect(200);
+      expect((await read()).body.task).toMatchObject({ id: issue.id, title: issue.title });
+      const before = meter.read();
+      const response = await read();
+      const after = meter.read();
+      expect(response.body.task).toMatchObject({ id: issue.id, title: issue.title });
+      const counts = { statements: after.statements - before.statements, waits: after.waits - before.waits };
+      if (process.env.PAPERCLIP_MUSE_REVERSE_READ_BENCHMARK === "1") {
+        const samples: number[] = [];
+        for (let wave = 0; wave < 10; wave++) {
+          const started = performance.now();
+          await Promise.all(Array.from({ length: 3 }, async () => {
+            const response = await read();
+            samples.push(performance.now() - started);
+            expect(response.body.task.id).toBe(issue.id);
+          }));
+        }
+        samples.sort((a, b) => a - b);
+        const percentile = (p: number) => Number(samples[Math.ceil(p * samples.length) - 1].toFixed(2));
+        console.log("Muse warm loopback OAuth task.read", { ...counts, n: samples.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95), maxMs: percentile(1) });
+      }
+      expect(counts.statements).toBeGreaterThan(0);
+      expect(counts.statements).toBeLessThanOrEqual(22);
+      expect(counts.waits).toBeGreaterThan(0);
+      expect(counts.waits).toBeLessThanOrEqual(21);
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 2 });
+    }
   });
   it("creates visible idle tasks with supported creation authority and a stable mutation receipt",async()=>{
     const f=await fixture(),command={version:1 as const,command:"task.create" as const,requestId:randomUUID(),title:"Idle intake",description:"Ordinary task intake"};
@@ -3355,7 +3395,7 @@ describe("personal Muse control plane",()=>{
     }finally{await f.detach();}
   });
 
-  it.each(["enableMuse","enableNativeRunner"] as const)("delivers only feature-disabled stop control while %s is off",async flag=>{
+  it.each(["enableMuse"] as const)("delivers only feature-disabled stop control while %s is off",async flag=>{
     const oauth=await oauthFixture(true),f=await active(oauth),app=transport();try {
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});
       const state=(await f.broker.bindingForAgent(f.company.id,f.agent.id))!;
@@ -3463,7 +3503,7 @@ describe("personal Muse control plane",()=>{
       expect((await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.id,hold.id)))[0].workerReportedAt).toBeNull();expect(f.sent).toHaveLength(1);
     }finally{release();await holder;await instanceSettingsService(db).updateExperimental({enableMuse:true,enableNativeRunner:true});await f.detach();}
   });
-  it.each(["enableMuse","enableNativeRunner"] as const)("disabled stop control requires a durable fence before using %s current credentials",async flag=>{
+  it.each(["enableMuse"] as const)("disabled stop control requires a durable fence before using %s current credentials",async flag=>{
     const f=await oauthFixture(true),app=transport();try {
       await instanceSettingsService(db).updateExperimental({[flag]:false});
       expect((await request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",f.binding.id)).body).toEqual({version:1,signal:null});

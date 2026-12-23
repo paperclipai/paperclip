@@ -88,9 +88,8 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
   },
   paperclip_runner: {
     label: "Paperclip Runner",
-    description: "Experimental Rust runner with a Codex provider",
+    description: "Native Rust runner for Paperclip agents",
     icon: Cpu,
-    experimental: true,
   },
   gemini_local: {
     label: "Gemini CLI",

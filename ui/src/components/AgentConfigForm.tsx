@@ -462,12 +462,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const adapterPickerDisabledTypes = useMemo(() => {
     const raw = new Set(disabledTypes);
     const next = new Set(raw);
-    // Fail closed while settings load. Existing native agents still render
-    // their current value in edit mode, but the picker does not offer a fresh
-    // native selection until the explicit experimental opt-in is known true.
-    if (experimentalSettings?.enableNativeRunner !== true) {
-      next.add("paperclip_runner");
-    }
     if (experimentalSettings?.enableOpenAiDot !== true || raw.has("paperclip_runner")) {
       next.add("openai_dot");
     }
@@ -476,7 +470,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       next.add("copilot_runtime");
     }
     return next;
-  }, [disabledTypes, experimentalSettings?.enableNativeRunner, experimentalSettings?.enableOpenAiDot]);
+  }, [disabledTypes, experimentalSettings?.enableOpenAiDot]);
   const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   // Managed-sandbox-only policy: every agent runs in the platform-managed
   // environment, so the form hides each host filesystem path and each
@@ -1426,7 +1420,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     perTurnOnly: runnerDiscovery.data?.find(item => item.type === "paperclip_runner")?.warmAdapters?.includes(productHarnessName) === false,
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
-    museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
+    museEnabled: experimentalSettings?.enableMuse === true,
     dotWorkspaceAccessUnsupported,
   };
 
@@ -2341,9 +2335,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 disabledTypes={adapterPickerDisabledTypes}
                 managedHarnesses={dropdownManagedHarnesses}
                 openAiDotEnabled={experimentalSettings?.enableOpenAiDot === true}
-                nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
+                nativeRunnerEnabled
                 nativeAcpxHarnessesEnabled
-                museEnabled={experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true}
+                museEnabled={experimentalSettings?.enableMuse === true}
                 onChange={(choice) => {
                   if (choice === currentHarnessChoice) return;
                   const nextManagedKey = parseManagedAiHarnessChoiceId(choice);
@@ -4802,7 +4796,7 @@ export function AdapterTypeDropdown({
   managedHarnesses = [],
   openAiDotEnabled = false,
   museEnabled = false,
-  nativeRunnerEnabled = false,
+  nativeRunnerEnabled = true,
   nativeAcpxHarnessesEnabled = false,
 }: {
   value: string;

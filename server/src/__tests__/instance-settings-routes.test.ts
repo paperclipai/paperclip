@@ -821,6 +821,24 @@ describe("instance settings routes", () => {
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
     });
 
+    it("ignores retired always-on enableNativeRunner writes even when experimental settings are hidden", async () => {
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental";
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableEnvironments: false,
+        enableNativeRunner: true,
+      });
+      const app = await createApp(adminActor);
+
+      const res = await request(app)
+        .patch("/api/instance/settings/experimental")
+        .send({ enableNativeRunner: false });
+
+      expect(res.status).toBe(200);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
+        enableNativeRunner: false,
+      });
+    });
+
     it("enforces a wildcard allowlist at the API and preserves hidden values", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
         "instance.experimental.*,!instance.experimental.enableIsolatedWorkspaces";

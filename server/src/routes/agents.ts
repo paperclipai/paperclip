@@ -2044,15 +2044,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const experimental = await instanceSettings.getExperimental();
       const selected = asRecord(config);
       const antigravityPending = antigravityReleasePending();
-      let antigravityCandidate: ReturnType<typeof resolveAntigravityCandidateAdmission>;
       if (companyId && selected?.provider === "acpx" && selected.acpxAgent === "antigravity"
         && antigravityPending && typeof selected.model === "string" && selected.model.trim()) {
-        try { antigravityCandidate = resolveAntigravityCandidateAdmission({ companyId, model: selected.model }); }
+        try { resolveAntigravityCandidateAdmission({ companyId, model: selected.model }); }
         catch { throw unprocessable("This Google Antigravity candidate requires the exact enabled model and a current operator authorization.", { code: "paperclip_runner_antigravity_candidate_invalid" }); }
       }
-      let kimiCandidate: ReturnType<typeof resolveKimiCandidateAdmission>;
       if (companyId && selected?.provider === "acpx" && selected.acpxAgent === "kimi" && typeof selected.model === "string") {
-        try { kimiCandidate = resolveKimiCandidateAdmission({ companyId, model: selected.model }); }
+        try { resolveKimiCandidateAdmission({ companyId, model: selected.model }); }
         catch { throw unprocessable("This Kimi candidate requires the exact enabled model and a current operator authorization.", { code: "paperclip_runner_kimi_candidate_invalid" }); }
       }
       if (asRecord(config)?.provider === "openai_dot") {
@@ -2066,17 +2064,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
           { code: "paperclip_runner_azure_foundry_disabled" },
         );
       } else if (asRecord(config)?.provider === "muse") {
-        if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
-      } else if (asRecord(config)?.provider === "grok_bot" && (experimental.enableGrokBot !== true || experimental.enableNativeRunner !== true)) {
-        throw unprocessable("Enable Grok Bot and Paperclip Runner before connecting this agent.", { code: "paperclip_runner_grok_disabled" });
-      } else if (!([undefined, "codex", "opencode"].includes(asRecord(config)?.provider as string | undefined)) &&
-        !(asRecord(config)?.provider === "acpx" && (asRecord(config)?.acpxAgent === "copilot" || (asRecord(config)?.acpxAgent === "antigravity" && !antigravityPending))) &&
-        !["claude_local", "pi_local", "grok_local"].includes(agentHarnessType("paperclip_runner", asRecord(config) ?? {})) &&
-        experimental.enableNativeRunner !== true && !antigravityCandidate && !kimiCandidate) {
-        throw unprocessable(
-          "Paperclip Runner is experimental and disabled on this instance.",
-          { code: "paperclip_runner_rollout_disabled" },
-        );
+        if (experimental.enableMuse !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
+      } else if (asRecord(config)?.provider === "grok_bot" && experimental.enableGrokBot !== true) {
+        throw unprocessable("Enable Grok Bot before connecting this agent.", { code: "paperclip_runner_grok_disabled" });
       }
     }
     const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());

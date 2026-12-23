@@ -41,10 +41,7 @@ export interface InstanceGeneralSettings {
 
 export interface InstanceExperimentalSettings {
   enableEnvironments: boolean;
-  /**
-   * Exposes the experimental Paperclip Runner adapter for new selections.
-   * Existing native runs ignore later flag changes so they remain recoverable.
-   */
+  /** @deprecated Compatibility key only. Paperclip Runner is always enabled. */
   enableNativeRunner: boolean;
   enableAiConnectionRouters: boolean;
   /**
@@ -108,6 +105,7 @@ export interface InstanceExperimentalSettings {
   enableLegacyComposerSubmit: boolean;
   enableIssuePlanDecompositions: boolean;
   enableExperimentalFileViewer: boolean;
+  /** @deprecated Compatibility key only. External objects are always enabled. */
   enableExternalObjects: boolean;
   enableSmokeLab: boolean;
   enableBuiltInAgents: boolean;
@@ -118,8 +116,9 @@ export interface InstanceExperimentalSettings {
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  /** @deprecated Compatibility key only. The Decisions sidebar link is retired; /decisions remains reachable directly. */
   enableDecisions: boolean;
-  /** Show company connection settings and allow contextual fast-response acknowledgements. */
+  /** @deprecated Compatibility key only. Fast responses are always enabled. */
   enableFastResponses: boolean;
   /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
   enableDecisionPrioritization: boolean;
@@ -134,13 +133,6 @@ export interface InstanceExperimentalSettings {
    * behavior change outside interaction wording.
    */
   enableSimplifiedEnglishInteractions: boolean;
-  /**
-   * When the user's first onboarding request is a single task, the chief of
-   * staff proposes with a short plan document and a checkbox card instead of a
-   * one-card confirmation. Read once, when the onboarding first task is created;
-   * flipping it later does not change an existing first task.
-   */
-  enableFirstTaskPlanProposal: boolean;
   /**
    * Experimental Paperclip Cloud onboarding starter inference: provides a
    * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
@@ -178,8 +170,8 @@ export interface InstanceExperimentalSettings {
    */
   enableAntigravitySwarm: boolean;
   /**
-   * @deprecated Compatibility-only. Provider WebSocket ingress now follows
-   * enableNativeRunner and this value has no runtime effect.
+   * @deprecated Compatibility-only. Provider WebSocket ingress is always
+   * enabled with Paperclip Runner and this value has no runtime effect.
    */
   enableRunnerPreviewIngress: boolean;
   /**
@@ -189,11 +181,7 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
-  /**
-   * Allow agents to attach sandboxed interactive HTML/JS review and decision
-   * surfaces (`request_decision_view`) to task decisions. Agents only receive
-   * the decision view tool when enabled.
-   */
+  /** @deprecated Compatibility key only. Interactive decision views are always enabled. */
   enableInteractiveDecisionViews: boolean;
   /**
    * Expose the sandboxed `run_paperclip_script` tool (Code Mode) to Paperclip

@@ -122,6 +122,13 @@ describe("instance settings service", () => {
       enableMemoryConnectors: true,
     });
   });
+  it("always enables Paperclip Runner and ignores stored or patched off values", () => {
+    for (const stored of [undefined, null, {}, { enableNativeRunner: false }, { enableNativeRunner: "invalid" }]) {
+      expect(normalizeExperimentalSettings(stored).enableNativeRunner).toBe(true);
+    }
+    const saved = applyExperimentalSettingsPatch({}, { enableNativeRunner: false });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved))).enableNativeRunner).toBe(true);
+  });
   it("ignores retired experimental flags without resetting current settings", () => {
     expect(normalizeExperimentalSettings({
       enableEnvironments: true,
@@ -143,7 +150,7 @@ describe("instance settings service", () => {
       enableCases: true,
     })).toEqual({
       enableEnvironments: true,
-      enableNativeRunner: false,
+      enableNativeRunner: true,
       remoteWorkspaceStorageEnabled: true,
       enableAiConnectionRouters: false,
       enableManagedSandboxOnly: false,
@@ -172,7 +179,7 @@ describe("instance settings service", () => {
       enableConferenceRoomChat: false,
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
-      enableExternalObjects: false,
+      enableExternalObjects: true,
       enableSmokeLab: false,
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
@@ -184,13 +191,12 @@ describe("instance settings service", () => {
       enableResponsibilities: false,
       enableRecords: false,
       enableDecisions: false,
-      enableFastResponses: false,
+      enableFastResponses: true,
       enableDecisionPrioritization: false,
       enableGoalsSidebarLink: true,
       enableServerInfoDebugView: true,
       enablePaperclipDeveloperMode: true,
       enableSimplifiedEnglishInteractions: false,
-      enableFirstTaskPlanProposal: false,
       autoRestartDevServerWhenIdle: true,
       enableWorkspaceBranchReconcileForward: true,
       enableWorkspaceDirtyQuarantineRepair: false,
@@ -200,7 +206,7 @@ describe("instance settings service", () => {
       enableAntigravitySwarm: false,
       enableRunnerPreviewIngress: false,
       enableWorktreeRunExecution: false,
-      enableInteractiveDecisionViews: false,
+      enableInteractiveDecisionViews: true,
       enableCodeMode: false,
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
@@ -228,6 +234,15 @@ describe("instance settings service", () => {
       normalizeExperimentalSettings({ enableRunnerPreviewIngress: true })
         .enableRunnerPreviewIngress,
     ).toBe(true);
+  });
+
+  it("strips the removed enableFirstTaskPlanProposal key from stored settings", () => {
+    const normalized = normalizeExperimentalSettings({
+      enableFirstTaskPlanProposal: true,
+      enablePaperclipDeveloperMode: true,
+    });
+    expect(normalized).not.toHaveProperty("enableFirstTaskPlanProposal");
+    expect(normalized.enablePaperclipDeveloperMode).toBe(true);
   });
 
   it("defaults enableConferenceRoomChat to false for empty and legacy stored settings", () => {
@@ -299,12 +314,22 @@ describe("instance settings service", () => {
     ).toBe(false);
   });
 
-  it("defaults enableDecisions to false for empty and legacy stored settings", () => {
+  it("keeps enableDecisions off and promoted features on across stored and managed values", () => {
     expect(normalizeExperimentalSettings(undefined).enableDecisions).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableDecisions).toBe(false);
-    expect(
-      normalizeExperimentalSettings({ enableStreamlinedLeftNavigation: true }).enableDecisions,
-    ).toBe(false);
+    expect(normalizeExperimentalSettings({ enableDecisions: true }).enableDecisions).toBe(false);
+    for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews"] as const) {
+      expect(instanceExperimentalSettingsSchema.parse({})[key]).toBe(true);
+      expect(INSTANCE_FEATURE_CATALOG[key]).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
+      expect(normalizeExperimentalSettings({ [key]: false })[key]).toBe(true);
+      expect(applyExperimentalSettingsPatch({}, { [key]: false })[key]).toBe(true);
+      const config: ManagedInstanceConfig = {
+        v: 1, mode: "cloud", catalogVersion: "test", plugins: { autoInstall: [] }, environments: [], pluginEnvironments: [],
+        features: { [key]: false },
+      };
+      const result = applyManagedExperimentalOverlay(normalizeExperimentalSettings({ [key]: false }), config);
+      expect(result.experimental[key]).toBe(true);
+      expect(result.managedKeys[key]).toBeUndefined();
+    }
   });
 
   it("defaults workspace branch repair settings to true for empty and legacy stored settings", () => {
