@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Loader2, RotateCcw, Sparkles } from "lucide-react";
-import type { AiConnectionBinding } from "@paperclipai/shared";
+import type { AiConnectionBinding, AiProvider } from "@paperclipai/shared";
+import { adaptersApi } from "@/api/adapters";
 import { describeError } from "@/api/errors";
+import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -11,9 +13,19 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { queryKeys } from "@/lib/queryKeys";
+import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
+import { CONNECT_SOURCE_NAMES } from "../AdapterLoginChrome";
+import { ModelSourceMark } from "../onboarding/ModelSourceMark";
+import { ModelSourceTiles } from "../onboarding/ModelSourceTiles";
+import { OnboardingCloudProviderSetup } from "../onboarding/OnboardingGatewaySetup";
+import type { ProviderAuthAdapterType } from "../provider-auth/ProviderAuthStep";
+import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
 import { AiProviderSetup } from "./AiProviderSetup";
 
 export const AI_PROVIDER_CONNECT_EVENT = "paperclip:connect-ai-provider" as const;
@@ -42,11 +54,215 @@ export interface ConnectAiProviderEventDetail {
 
 type DialogPhase = "connect" | "applying" | "done" | "error";
 
+const STEP2_CORE_ADAPTERS: ReadonlyArray<{
+  type: ProviderAuthAdapterType;
+  provider: Extract<AiProvider, "anthropic" | "openai" | "xai" | "google">;
+  label: string;
+  defaultName: (method: "subscription" | "api_key") => string;
+}> = [
+  {
+    type: "claude_local",
+    provider: "anthropic",
+    label: "Claude",
+    defaultName: (method) => (method === "subscription" ? "Claude subscription" : "Anthropic API key"),
+  },
+  {
+    type: "codex_local",
+    provider: "openai",
+    label: "OpenAI",
+    defaultName: (method) => (method === "subscription" ? "OpenAI subscription" : "OpenAI API key"),
+  },
+  {
+    type: "grok_local",
+    provider: "xai",
+    label: "Grok",
+    defaultName: (method) => (method === "subscription" ? "Grok subscription" : "xAI API key"),
+  },
+  {
+    type: "antigravity_runtime",
+    provider: "google",
+    label: "Antigravity",
+    defaultName: (method) => (method === "subscription" ? "Google subscription" : "Gemini API key"),
+  },
+];
+
+function Step2ConnectModelContent({
+  companyId,
+  agentIds,
+  submitLabel,
+  onCancel,
+  onComplete,
+}: {
+  companyId: string;
+  agentIds?: string[];
+  submitLabel?: string;
+  onCancel: () => void;
+  onComplete: (binding: ConnectableAiBinding) => void;
+}) {
+  const [selectedAdapter, setSelectedAdapter] = useState<ProviderAuthAdapterType | null>(null);
+  const cloud = useCloudInstance();
+  const harnessPolicy = useCloudHarnessPolicy();
+
+  const targetAgentIds = agentIds ?? [];
+  const primaryAgentId = targetAgentIds[0];
+
+  const adaptersQuery = useQuery({
+    queryKey: queryKeys.adapters.all,
+    queryFn: () => adaptersApi.list(),
+  });
+  const accountsQuery = useQuery(aiConnectionsQueryOptions(companyId));
+  const accountsView = useQueryView(accountsQuery);
+  const agentsQuery = useQuery({
+    ...companyAgentsQuery(companyId),
+    enabled: Boolean(primaryAgentId),
+  });
+
+  const recommendedSources = useMemo(() => {
+    const listed = adaptersQuery.data;
+    if (!listed) {
+      return STEP2_CORE_ADAPTERS.filter((entry) => !cloud || harnessPolicy.isCloudHarnessAllowed(entry.type));
+    }
+    const enabledTypes = new Set(
+      listed
+        .filter((adapter) => !adapter.disabled)
+        .map((adapter) => adapter.type),
+    );
+    const disabledTypes = new Set(
+      listed
+        .filter((adapter) => adapter.disabled)
+        .map((adapter) => adapter.type),
+    );
+    return STEP2_CORE_ADAPTERS.filter(
+      (entry) =>
+        enabledTypes.has(entry.type) &&
+        !disabledTypes.has(entry.type) &&
+        (!cloud || harnessPolicy.isCloudHarnessAllowed(entry.type)),
+    );
+  }, [adaptersQuery.data, cloud, harnessPolicy]);
+
+  const selectedEntry = selectedAdapter
+    ? STEP2_CORE_ADAPTERS.find((entry) => entry.type === selectedAdapter) ?? null
+    : null;
+
+  const canManageConnections = Boolean(accountsQuery.data?.canManageConnections);
+  const ownership: "shared" | "personal" = canManageConnections ? "shared" : "personal";
+  const targetAgent = primaryAgentId
+    ? agentsQuery.data?.find((agent) => agent.id === primaryAgentId)
+    : undefined;
+  const targetEnvironmentId = targetAgent?.defaultEnvironmentId ?? undefined;
+  const resolvedLoginAgentId = targetAgent ? targetAgent.id : undefined;
+
+  if (
+    (adaptersQuery.isPending && !adaptersQuery.data) ||
+    ((accountsView.kind === "loading" || accountsView.kind === "reconnecting") && !accountsView.data) ||
+    (Boolean(primaryAgentId) && agentsQuery.isPending && !agentsQuery.data)
+  ) {
+    return (
+      <div className="flex items-center justify-center py-8 text-sm text-muted-foreground" role="status">
+        <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" />
+        Loading model providers…
+      </div>
+    );
+  }
+
+  if (accountsView.kind === "error" && !accountsView.data) {
+    return (
+      <div className="space-y-4 py-2">
+        <p className="text-sm text-muted-foreground">
+          Could not load model connection permissions. Try again before connecting a provider.
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="ghost" onClick={onCancel}>
+            Close
+          </Button>
+          <Button type="button" onClick={accountsView.retry}>
+            <RotateCcw className="mr-1.5 size-3.5" aria-hidden="true" />
+            Try again
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (recommendedSources.length === 0) {
+    return (
+      <AiProviderSetup
+        companyId={companyId}
+        initialAgentIds={agentIds}
+        environmentId={targetEnvironmentId}
+        providerGrid
+        hideCancel
+        hideProviderHeading
+        submitLabel={submitLabel}
+        onCancel={onCancel}
+        onComplete={onComplete}
+      />
+    );
+  }
+
+  if (selectedEntry) {
+    return (
+      <AiConnectionCredentialStep
+        providerDialog
+        hideName
+        companyId={companyId}
+        provider={selectedEntry.provider}
+        name={selectedEntry.defaultName("subscription")}
+        nameForMethod={(method) =>
+          selectedEntry.defaultName(method === "api_key" ? "api_key" : "subscription")
+        }
+        ownership={ownership}
+        allAgents={canManageConnections}
+        agentIds={targetAgentIds}
+        environmentId={targetEnvironmentId}
+        loginAgentId={resolvedLoginAgentId}
+        onOtherModels={() => setSelectedAdapter(null)}
+        onCancel={() => setSelectedAdapter(null)}
+        onComplete={(result) => {
+          onComplete({
+            provider: selectedEntry.provider,
+            method: result.method,
+            mode: ownership === "shared" ? "shared" : "delegated",
+            connectionId: result.connectionId,
+            grantId: result.grantId,
+          });
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <ModelSourceTiles
+        label="Model source"
+        sources={recommendedSources.map((entry) => ({
+          id: entry.type,
+          label: CONNECT_SOURCE_NAMES[entry.type] ?? entry.label,
+          icon: <ModelSourceMark type={entry.type} Fallback={Sparkles} />,
+        }))}
+        mode={null}
+        selectedId={null}
+        collapsed={false}
+        onSelect={(id) => {
+          const match = STEP2_CORE_ADAPTERS.find((entry) => entry.type === id);
+          if (match) setSelectedAdapter(match.type);
+        }}
+      />
+      <OnboardingCloudProviderSetup
+        companyId={companyId}
+        agentId={resolvedLoginAgentId}
+        environmentId={targetEnvironmentId}
+        onComplete={onComplete}
+      />
+    </div>
+  );
+}
+
 /**
  * Generic app-shell host dialog that lets any host surface or plugin UI slot
- * open Paperclip's native AI provider setup flow via a DOM CustomEvent
- * (`paperclip:connect-ai-provider`) without embedding provider-specific logic
- * in Core.
+ * open Paperclip's Step 2 ("Connect a model") provider flow via a DOM
+ * CustomEvent (`paperclip:connect-ai-provider`) without embedding
+ * provider-specific logic in Core.
  */
 export function AiProviderConnectHostDialog() {
   const queryClient = useQueryClient();
@@ -144,8 +360,8 @@ export function AiProviderConnectHostDialog() {
     }
   };
 
-  const title = request.title?.trim() || "Connect a model provider";
-  const description = request.description?.trim();
+  const title = request.title?.trim() || "Connect a model";
+  const description = request.description?.trim() || "Paperclip works with your subscription or API keys.";
 
   return (
     <Dialog
@@ -184,13 +400,10 @@ export function AiProviderConnectHostDialog() {
               )}
             </DialogHeader>
             <div className="pt-2">
-              <AiProviderSetup
+              <Step2ConnectModelContent
                 key={requestState.id}
                 companyId={request.companyId}
-                initialAgentIds={request.agentIds}
-                providerGrid
-                hideCancel
-                hideProviderHeading
+                agentIds={request.agentIds}
                 submitLabel={request.submitLabel}
                 onCancel={closeDialog}
                 onComplete={(binding) => {
@@ -205,9 +418,9 @@ export function AiProviderConnectHostDialog() {
           <div className="flex flex-col items-center justify-center gap-3 py-10 text-center">
             <Loader2 className="size-7 animate-spin text-muted-foreground" aria-hidden="true" />
             <div className="space-y-1">
-              <p className="text-base font-medium text-foreground">Updating your agents…</p>
+              <p className="text-base font-medium text-foreground">Updating your agent…</p>
               <p className="text-sm text-muted-foreground">
-                Switching your agents onto the newly connected model provider.
+                Switching onto your newly connected model provider.
               </p>
             </div>
           </div>
@@ -240,7 +453,7 @@ export function AiProviderConnectHostDialog() {
           <div className="space-y-5 py-2">
             <div className="space-y-1">
               <h2 className="text-base font-semibold text-foreground">
-                Could not finish updating agents
+                Could not finish updating your agent
               </h2>
               <p className="text-sm text-muted-foreground">
                 {errorMessage || "Something went wrong while applying your new model provider."}

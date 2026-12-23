@@ -188,6 +188,24 @@ create, hire, import, and provider-switch requests fail with `422` and
 `details.code` set to `paperclip_runner_azure_foundry_disabled`. Existing
 `azure_foundry` agents can still be edited without changing their provider.
 
+### Single-agent starter inference limit
+
+An AI provider plugin whose manifest declares both
+`aiProvider.managedHarness.hideFromProviderPicker: true` and
+`aiProvider.managedHarness.onboardingAutoAssign: true` is limited to one
+non-terminated agent per company:
+
+- Binding a second non-terminated agent in the same company to a connection
+  from that starter plugin through `POST /api/companies/{companyId}/agents`,
+  `POST /api/companies/{companyId}/agent-hires`, `PATCH /api/agents/{agentId}`,
+  configuration rollback, or pending-approval hire activation fails with `422`
+  and `details.code` set to `ai_connection_single_agent_limit`.
+- Re-saving the same agent that already holds the starter connection, or
+  binding an agent after the previous starter agent is terminated, is allowed.
+- Adding a single-agent starter connection to an AI connection pool or binding
+  an agent to a pool that contains one also fails with `422` and
+  `details.code` set to `ai_connection_single_agent_limit`.
+
 ## Pause Agent
 
 ```
