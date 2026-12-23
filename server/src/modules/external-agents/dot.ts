@@ -1068,11 +1068,14 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
       if (name === "paperclip_dot_set_avatar") result = await broker.setAvatar(principal, setAgentAvatarSchema.parse(input));
       else if (name === "paperclip_dot_capabilities") result = await broker.capabilities(principal);
       else if (name === "paperclip_dot_request_turn" || name === "paperclip_dot_request_work") {
-        const receipt = name === "paperclip_dot_request_turn"
+        const isRequestTurn = name === "paperclip_dot_request_turn";
+        const receipt = isRequestTurn
           ? await broker.requestTurn(principal, String(input.prompt), String(input.requestId), input.projectId ? String(input.projectId) : undefined)
           : await broker.requestWork(principal, String(input.issueId), String(input.requestId));
+        const wantsCompactOffer = isRequestTurn && input.includeAssignment === undefined;
+        const offerMode = input.includeAssignment === true ? "full" : wantsCompactOffer ? "compact" : "reference";
         result = provider === "grok_bot"
-          ? await maybeIncludeGrokIntakeOffer(receipt, input.includeAssignment === true, id => broker.read(principal, id))
+          ? await maybeIncludeGrokIntakeOffer(receipt, offerMode, id => broker.read(principal, id))
           : receipt;
       }
       else if (name === "paperclip_dot_tasks") result = await broker.tasks(principal, input.after ? String(input.after) : null);

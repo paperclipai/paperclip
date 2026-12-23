@@ -65,10 +65,16 @@ The originating conversation checks the same request while admission is queued.
 A recently started Runner can return its offer in that call. Paperclip gives
 startup up to 15 seconds within the admission request before returning a pending
 receipt. Bot-initiated admission delivers its offer to the originating
-conversation. Keep the request ID and arguments stable. Set
-`includeAssignment: true` on `paperclip_grok_request_turn` or
-`paperclip_grok_request_work` to get the current `offer` with the admission
-receipt. Use that offer directly. If only an assignment ID is available,
+conversation. Keep the request ID and arguments stable. On clients without
+an `includeAssignment` option, `paperclip_grok_request_turn` can return the
+current `offer` with schemas for task lookup, creation and completion. Use
+that offer directly. After acceptance, load the full catalog once with
+`paperclip_grok_read` if you need an operation in `deferredToolIds`.
+
+Set `includeAssignment: true` on `paperclip_grok_request_turn` or
+`paperclip_grok_request_work` for the full current offer. Explicit `false`
+keeps the ID-only response, which is also the default for existing-task
+requests through `paperclip_grok_request_work`. If only an assignment ID is available,
 read it with `paperclip_grok_read`. Accept offered work separately with
 `paperclip_grok_accept`. Never accept the same work twice.
 
