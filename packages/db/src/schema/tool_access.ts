@@ -16,6 +16,7 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import type {
+  ConnectionCredentialDestinations,
   ToolCallProgress,
   ConnectionAgentInstructions,
   ConnectionTokenIssuanceOutcome,
@@ -139,6 +140,8 @@ export const toolConnections = pgTable(
     transportConfig: jsonb("transport_config").$type<Record<string, unknown>>().notNull().default({}),
     credentialRefs: jsonb("credential_refs").$type<McpConnectionCredentialRef[]>().notNull().default([]),
     credentialSecretRefs: jsonb("credential_secret_refs").$type<ToolCredentialSecretRef[]>().notNull().default([]),
+    /** Origins the saved credentials were issued for. Server-written; null until the first credential use. */
+    credentialDestinations: jsonb("credential_destinations").$type<ConnectionCredentialDestinations>(),
     healthStatus: text("health_status").$type<ToolConnectionHealthStatus>().notNull().default("unchecked"),
     healthMessage: text("health_message"),
     healthCheckedAt: timestamp("health_checked_at", { withTimezone: true }),
@@ -191,6 +194,8 @@ export const connectionGrants = pgTable(
       externalId?: string;
       oauth?: {
         strategy?: string;
+        /** Pinned OAuth broker identifier (`"legacy"` or `"plugin:<pluginKey>"`) that minted this grant. */
+        brokerId?: string;
         accessTokenExpiresAt?: string | null;
         scopes?: string[];
         /**
@@ -414,6 +419,10 @@ export const toolCatalogEntries = pgTable(
     index("tool_catalog_entries_application_idx").on(table.applicationId),
     index("tool_catalog_entries_connection_idx").on(table.connectionId),
     index("tool_catalog_entries_company_status_idx").on(table.companyId, table.status),
+    index("tool_catalog_entries_company_active_tool_name_idx")
+      .on(table.companyId, table.toolName, table.connectionId)
+      .where(sql`${table.status} = 'active'`)
+      .concurrently(),
     uniqueIndex("tool_catalog_entries_connection_name_uq").on(table.connectionId, table.name),
   ],
 );
@@ -733,6 +742,7 @@ export const toolGatewaySessions = pgTable(
     index("tool_gateway_sessions_run_idx").on(table.companyId, table.runId),
     index("tool_gateway_sessions_issue_idx").on(table.companyId, table.issueId),
     index("tool_gateway_sessions_gateway_idx").on(table.companyId, table.gatewayId),
+    index("tool_gateway_sessions_gateway_token_idx").on(table.gatewayTokenId).where(sql`${table.gatewayTokenId} is not null`).concurrently(),
   ],
 );
 
@@ -771,6 +781,7 @@ export const toolInvocations = pgTable(
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     issueId: uuid("issue_id").references(() => issues.id, { onDelete: "set null" }),
     runId: uuid("run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
+    executionRunId: uuid("execution_run_id"),
     gatewayId: uuid("gateway_id").references(() => toolMcpGateways.id, { onDelete: "set null" }),
     gatewayTokenId: uuid("gateway_token_id").references(() => toolMcpGatewayTokens.id, { onDelete: "set null" }),
     gatewayPublicId: text("gateway_public_id"),
@@ -817,6 +828,7 @@ export const toolInvocations = pgTable(
     index("tool_invocations_run_idx").on(table.companyId, table.runId),
     index("tool_invocations_issue_idx").on(table.companyId, table.issueId),
     index("tool_invocations_gateway_idx").on(table.companyId, table.gatewayId),
+    index("tool_invocations_gateway_token_idx").on(table.gatewayTokenId).where(sql`${table.gatewayTokenId} is not null`).concurrently(),
     index("tool_invocations_connection_error_idx").on(table.connectionId, table.createdAt).where(sql`${table.errorMessage} is not null`),
     uniqueIndex("tool_invocations_company_idempotency_uq").on(table.companyId, table.idempotencyKey),
   ],
@@ -1144,7 +1156,11 @@ export const toolCallEvents = pgTable(
     index("tool_call_events_issue_idx").on(table.companyId, table.issueId),
     index("tool_call_events_invocation_idx").on(table.invocationId),
     index("tool_call_events_gateway_idx").on(table.companyId, table.gatewayId),
+    index("tool_call_events_gateway_token_idx").on(table.gatewayTokenId).where(sql`${table.gatewayTokenId} is not null`).concurrently(),
     index("tool_call_events_connection_error_idx").on(table.connectionId, table.createdAt).where(sql`${table.errorMessage} is not null`),
+    index("tool_call_events_company_connection_created_idx")
+      .on(table.companyId, table.connectionId, table.createdAt.desc().nullsFirst())
+      .concurrently(),
   ],
 );
 
@@ -1254,5 +1270,6 @@ export const toolAccessAuditEvents = pgTable(
     index("tool_access_audit_company_created_idx").on(table.companyId, table.createdAt),
     index("tool_access_audit_connection_idx").on(table.connectionId),
     index("tool_access_audit_gateway_idx").on(table.companyId, table.gatewayId),
+    index("tool_access_audit_events_gateway_token_idx").on(table.gatewayTokenId).where(sql`${table.gatewayTokenId} is not null`).concurrently(),
   ],
 );

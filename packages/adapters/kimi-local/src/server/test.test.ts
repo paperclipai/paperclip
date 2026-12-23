@@ -6,6 +6,8 @@ const maybeInstallMock = vi.hoisted(() => vi.fn(async () => null));
 const runProcessMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
+  adapterExecutionTargetSetupEnv: (target: { kind?: string } | null | undefined, ownEnv: unknown, localEnv: unknown) =>
+    target?.kind === "remote" ? ownEnv : localEnv,
   describeAdapterExecutionTarget: () => "local",
   ensureAdapterExecutionTargetCommandResolvable: ensureCommandMock,
   ensureAdapterExecutionTargetDirectory: ensureDirectoryMock,

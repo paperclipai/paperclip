@@ -56,10 +56,11 @@ export function toolInputError(validator: ValidateFunction | undefined, input?: 
   const detail = otherErrors.map(error => `${error.instancePath || "/"} ${error.message ?? "is invalid"}`).join("; ");
   const guidance = new Set<string>();
   for (const error of errors) {
-    if (error.keyword !== "required" || error.instancePath !== "") continue;
+    if (error.keyword !== "required") continue;
     const key = error.params.missingProperty;
-    if (typeof key !== "string" || !properties || !Object.hasOwn(properties, key)) continue;
-    const description = properties[key]?.description;
+    const parent = schemaAtInstancePath(rootSchema, error.instancePath)?.properties;
+    if (typeof key !== "string" || !parent || !Object.hasOwn(parent, key)) continue;
+    const description = parent[key]?.description;
     if (typeof description === "string" && description.trim()) guidance.add(description.slice(0, 1000));
     if (guidance.size === 3) break;
   }

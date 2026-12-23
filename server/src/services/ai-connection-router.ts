@@ -1,8 +1,8 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
-import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
+import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage, type AiManagedConnectionSummary } from "@paperclipai/shared";
 import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
 import { models as grokModels, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
@@ -92,14 +92,35 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       .where(and(eq(aiConnectionPools.companyId, companyId), ne(toolConnections.status, "archived")));
     return rows.map(({ pool: row }): AiConnectionPool => ({ ...row.config, id: row.id, companyId, pluginKey: row.pluginKey, revision: row.revision }));
   }
-  async function selectable(companyId: string, userId: string) {
+  async function selectable(
+    companyId: string,
+    userId: string,
+    preloadedAccounts?:
+      | readonly Pick<AiManagedConnectionSummary, "id" | "grantId">[]
+      | PromiseLike<readonly Pick<AiManagedConnectionSummary, "id" | "grantId">[]>,
+  ) {
     if (!(await instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) return [];
-    const accounts = await aiConnectionService(db).list(companyId, userId);
+    const [accounts, allPools] = await Promise.all([
+      preloadedAccounts ?? aiConnectionService(db).list(companyId, userId),
+      list(companyId),
+    ]);
+    const enabledPools = allPools.filter((pool) => pool.enabled);
+    if (enabledPools.length === 0) return [];
+    const uniquePluginKeys = [...new Set(enabledPools.map((pool) => pool.pluginKey))];
+    const pluginRows = await db
+      .select({ pluginKey: plugins.pluginKey, status: plugins.status, manifestJson: plugins.manifestJson })
+      .from(plugins)
+      .where(inArray(plugins.pluginKey, uniquePluginKeys));
+    const readyPluginKeys = new Set(
+      pluginRows
+        .filter((plugin) => plugin.status === "ready" && plugin.manifestJson.capabilities.includes("ai.connections.route"))
+        .map((plugin) => plugin.pluginKey),
+    );
+    const accountKeys = new Set(accounts.map((account) => `${account.id}:${account.grantId}`));
     const result: AiConnectionPool[] = [];
-    for (const pool of await list(companyId)) {
-      if (!pool.enabled) continue;
-      try { await owner(pool.pluginKey); } catch { continue; }
-      const members = pool.members.filter(member => accounts.some(account => account.id === member.binding.connectionId && account.grantId === member.binding.grantId));
+    for (const pool of enabledPools) {
+      if (!readyPluginKeys.has(pool.pluginKey)) continue;
+      const members = pool.members.filter((member) => accountKeys.has(`${member.binding.connectionId}:${member.binding.grantId}`));
       if (members.length) result.push({ ...pool, members });
     }
     return result;

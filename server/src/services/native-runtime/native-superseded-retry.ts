@@ -10,16 +10,16 @@ export async function retireSupersededNativeRetry(db: Db, input: {
   coordinator: typeof nativeRunFinalizations.$inferSelect;
   issueExecutionRunId: string | null;
   now: Date;
-}): Promise<boolean> {
+}): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const { run, coordinator, now } = input;
   if (run.runtimeMode !== "native" || run.status !== "failed" || !run.startedAt || !run.finishedAt
     || run.processPid !== null || run.processGroupId !== null
     || coordinator.phase !== "retryable_failure" || coordinator.resultId || coordinator.leaseOwner
     || coordinator.companyId !== run.companyId || coordinator.issueId !== run.nativeIssueId
     || coordinator.runId !== run.id || input.issueExecutionRunId === run.id
-    || run.runnerProfileJson?.nativeWorkspaceFinalizationOwner || nativeRunHasNoWorkspaceAccess(run)) return false;
+    || run.runnerProfileJson?.nativeWorkspaceFinalizationOwner || nativeRunHasNoWorkspaceAccess(run)) return null;
   const reference = readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync);
-  if (reference?.state !== "prepared") return false;
+  if (reference?.state !== "prepared") return null;
 
   const [successor] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, coordinator.issueId),
@@ -29,7 +29,7 @@ export async function retireSupersededNativeRetry(db: Db, input: {
     sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${run.id}`,
     sql`nullif(${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId', '') is not null`,
   )).orderBy(desc(heartbeatRuns.startedAt)).limit(1);
-  if (!successor) return false;
+  if (!successor) return null;
   const [source] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.id, reference.leaseId), eq(environmentLeases.companyId, run.companyId),
     eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.issueId, coordinator.issueId),
@@ -37,7 +37,7 @@ export async function retireSupersededNativeRetry(db: Db, input: {
     sql`${environmentLeases.metadata}->>'remoteCwd' = ${reference.remoteCwd}`,
     sql`(${environmentLeases.executionWorkspaceId} is null or ${environmentLeases.executionWorkspaceId}::text = ${reference.workspaceId})`,
   )).limit(1);
-  if (!source) return false;
+  if (!source) return null;
 
   await notifyExecutionRunWork(db, { companyId: run.companyId, runId: run.id });
   await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null,
@@ -52,5 +52,5 @@ export async function retireSupersededNativeRetry(db: Db, input: {
   if (!preserved || !hasRequiredWorkspaceRecovery(preserved.resultJson)) {
     throw new Error("superseded_native_retry_preservation_not_recorded");
   }
-  return true;
+  return preserved;
 }

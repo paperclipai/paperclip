@@ -149,6 +149,7 @@ export async function skillSourceSetupContext(db: Db, setup: Setup): Promise<Ski
       publications.push(publication);
     },
     publishCommittedActivity: () => { for (const publication of publications.splice(0)) publishActivity(publication); },
+    checkpointActivity: () => { const mark = publications.length; return () => { publications.splice(mark); }; },
   };
 }
 
@@ -273,14 +274,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
       if (shutdown.signal.aborted) break;
       const source = await recoverSetup(entry);
       try {
-        const context = await contextFor(source);
-        if (!options.context) {
-          try { await skillAccessService(db, setupActor(source)).assertSource(source.companyId, source.id); }
-          catch (error) {
-            if (!(error instanceof Error && 'status' in error && error.status === 404)) throw error;
-            throw forbidden('The person who connected this source no longer has project access. Choose another GitHub connection.');
-          }
-        }
+        const context = await authorizedSetup(source);
         await sources.refresh(source.companyId, source.id, context, undefined, undefined, { checkCommit: true, automatic: true, now, signal: shutdown.signal });
         checked++;
       } catch (error) {
@@ -300,24 +294,29 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     for (const id of ids) await admitDeferredSkillImports(db, id, new Date());
     return { imported, checked };
   }
-  async function performRefreshSource(companyId: string, sourceId: string, initiator: SkillSourceContext) {
-    const [source] = await db.select().from(companySkillSources).where(and(eq(companySkillSources.companyId, companyId), eq(companySkillSources.id, sourceId)));
-    if (!source) throw notFound('Skill source not found');
-    await initiator.authorize('skills.update', { sourceType: 'git', sourceLocator: source.repositoryUrl });
-    if (!source.refreshUserId && !source.refreshLocalTrusted) return sources.refresh(companyId, sourceId, initiator);
+  async function authorizedSetup(source: typeof companySkillSources.$inferSelect) {
     const setup = await contextFor(source);
     if (!options.context) {
-      try { await skillAccessService(db, setupActor(source)).assertSource(companyId, sourceId); }
+      try { await skillAccessService(db, setupActor(source)).assertSource(source.companyId, source.id); }
       catch (error) {
         if (!(error instanceof Error && 'status' in error && error.status === 404)) throw error;
         throw forbidden('The person who connected this source no longer has project access. Choose another GitHub connection.');
       }
     }
-    return sources.refresh(companyId, sourceId, { ...setup, actor: initiator.actor,
+    return setup;
+  }
+
+  async function performRefreshSource(companyId: string, sourceId: string, initiator: SkillSourceContext) {
+    const [source] = await db.select().from(companySkillSources).where(and(eq(companySkillSources.companyId, companyId), eq(companySkillSources.id, sourceId)));
+    if (!source) throw notFound('Skill source not found');
+    await initiator.authorize('skills.update', { sourceType: 'git', sourceLocator: source.repositoryUrl });
+    const setup = source.refreshUserId || source.refreshLocalTrusted || source.refreshAgentId ? await authorizedSetup(source) : null;
+    return sources.refresh(companyId, sourceId, !setup ? initiator : { ...setup, actor: initiator.actor,
       publishCommittedActivity: initiator.publishCommittedActivity,
+      checkpointActivity: initiator.checkpointActivity,
       authorize: async (action, resource) => { await initiator.authorize(action, resource); await setup.authorize(action, resource); },
       audit: async (tx, id, action, details) => initiator.audit(tx, id, action, { ...details, refreshUserId: source.refreshUserId }),
-    });
+    }, undefined, undefined, { checkCommit: true, signal: initiator.signal });
   }
   function tick(now = new Date()) {
     if (shutdown.signal.aborted) return Promise.resolve({ imported: 0, checked: 0 });

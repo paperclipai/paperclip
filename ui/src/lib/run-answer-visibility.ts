@@ -38,16 +38,56 @@ export function semanticProgressCommentIds(value: unknown): Set<string> {
   return ids;
 }
 
+export interface RunAnswerVisibilityComment {
+  id: string;
+  authorType: string;
+  body: string;
+  deletedAt?: Date | string | null;
+  runId?: string | null;
+  createdByRunId?: string | null;
+  derivedCreatedByRunId?: string | null;
+}
+
+export function indexVisibleAgentCommentIdsByRun(
+  comments: ReadonlyArray<RunAnswerVisibilityComment>,
+): Map<string, string[]> {
+  const byRun = new Map<string, string[]>();
+  for (const comment of comments) {
+    if (
+      comment.authorType !== "agent" ||
+      comment.deletedAt ||
+      !comment.body.trim() ||
+      comment.body === LEGACY_WITHHELD_RUN_COMMENT
+    ) {
+      continue;
+    }
+    const runId = comment.runId ?? comment.createdByRunId ?? comment.derivedCreatedByRunId;
+    if (!runId) continue;
+    const list = byRun.get(runId);
+    if (list) list.push(comment.id);
+    else byRun.set(runId, [comment.id]);
+  }
+  return byRun;
+}
+
+export function hasIndexedVisibleRunAnswer(
+  commentIdsByRun: ReadonlyMap<string, readonly string[]>,
+  runId: string,
+  resultJson: unknown,
+): boolean {
+  const commentIds = commentIdsByRun.get(runId);
+  if (!commentIds || commentIds.length === 0) return false;
+  const presentationCommentId = presentationDecisionCommentId(resultJson);
+  const progressCommentIds = semanticProgressCommentIds(resultJson);
+  return commentIds.some(
+    (commentId) =>
+      !progressCommentIds.has(commentId) &&
+      (presentationCommentId === undefined || presentationCommentId === commentId),
+  );
+}
+
 export function hasVisibleRunAnswer(
-  comments: ReadonlyArray<{
-    id: string;
-    authorType: string;
-    body: string;
-    deletedAt?: Date | string | null;
-    runId?: string | null;
-    createdByRunId?: string | null;
-    derivedCreatedByRunId?: string | null;
-  }>,
+  comments: ReadonlyArray<RunAnswerVisibilityComment>,
   runId: string,
   resultJson: unknown,
 ): boolean {

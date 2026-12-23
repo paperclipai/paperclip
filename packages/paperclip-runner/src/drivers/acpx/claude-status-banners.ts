@@ -19,6 +19,77 @@ export interface ClaudeStatusBanner {
   phase?: "running" | "completed" | "failed";
 }
 
+export const CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE = "context_window_exhausted" as const;
+
+export interface ClaudeCompactionLoopTrip {
+  code: typeof CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE;
+  reason: "compaction_loop" | "compaction_failed";
+  detail: string;
+  message: string;
+}
+
+const TRANSIENT_COMPACTION_ABORT_RE =
+  /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset|overloaded|rate[- ]?limit|too many requests|429|502|503|504|529|service unavailable|temporarily unavailable|try again)\b/i;
+const CONTEXT_WINDOW_EXHAUSTED_RE =
+  /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
+
+export function isClaudeContextWindowExhaustedText(text: string): boolean {
+  return CONTEXT_WINDOW_EXHAUSTED_RE.test(text);
+}
+
+/**
+ * Detects when Claude enters an unproductive compaction loop (repeated
+ * "Compacting..." banners with no tool call or assistant output in between)
+ * or fails compaction because the conversation no longer fits in the window.
+ */
+export function createClaudeCompactionLoopGuard(options?: { maxUnproductiveCompactions?: number }) {
+  const maxUnproductive = Math.max(2, options?.maxUnproductiveCompactions ?? 2);
+  let compactionsWithoutProgress = 0;
+  let tripped: ClaudeCompactionLoopTrip | null = null;
+
+  return {
+    observeProgress(): void {
+      compactionsWithoutProgress = 0;
+    },
+    observeBanner(banner: ClaudeStatusBanner): ClaudeCompactionLoopTrip | null {
+      if (tripped || banner.category !== "context_compaction") return null;
+      if (banner.phase === "failed") {
+        if (TRANSIENT_COMPACTION_ABORT_RE.test(banner.summary)) {
+          compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
+          return null;
+        }
+        tripped = {
+          code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+          reason: "compaction_failed",
+          detail: banner.summary,
+          message:
+            "This session's context window is full and compaction could not free enough space. "
+            + "The session has been reset so the next run continues fresh with a summary of progress.",
+        };
+        return tripped;
+      }
+      if (banner.phase === "running") {
+        compactionsWithoutProgress += 1;
+        if (compactionsWithoutProgress >= maxUnproductive) {
+          tripped = {
+            code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+            reason: "compaction_loop",
+            detail: `Compaction repeated ${compactionsWithoutProgress} times without progress.`,
+            message:
+              "This session's context window is full and repeated compaction could not free enough space. "
+              + "The session has been reset so the next run continues fresh with a summary of progress.",
+          };
+          return tripped;
+        }
+      }
+      return null;
+    },
+    get tripped(): ClaudeCompactionLoopTrip | null {
+      return tripped;
+    },
+  };
+}
+
 const INFORMATIONAL = /^\*\*(Notice|Suggestion|Warning):\*\* ([\s\S]+)$/;
 const FALLBACK = /^\*\*Model fallback:\*\* ([\s\S]+)$/;
 const FALLBACK_SUMMARY = /^(\S+) declined this request(?: \(([^)]+)\))?; retried with (\S+?)\./;

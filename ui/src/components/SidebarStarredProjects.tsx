@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useMemo } from "react";
 import { NavLink, useLocation } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
@@ -25,6 +26,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { Project } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 
 // Sidebar star reveals with the row's own group, not the shared unnamed group.
 const STAR_ROW_REVEAL =
@@ -41,10 +43,11 @@ export function SidebarStarredProjects() {
   const { selectedCompanyId } = useCompany();
   const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
+  const chatChromeReady = useChatInitialLoadSettled();
 
   const { data: projects } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
   });
   const membershipsQuery = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);
@@ -176,7 +179,7 @@ export function SidebarStarredProjects() {
                     {unstarPending ? (
                       <Loader2 className="size-4 motion-safe:animate-spin" />
                     ) : (
-                      <Star className="size-4 fill-amber-500 text-amber-500" />
+                      <Star className={uiStyle("size-4 fill-amber-500 text-amber-500", "size-4 fill-current text-warning")} />
                     )}
                     <span>Remove from starred</span>
                   </DropdownMenuItem>

@@ -44,6 +44,31 @@ export function nativeProviderUsageLimitFromEvent(
   return category === "quota_exhausted" || category === "rate_limit";
 }
 
+/**
+ * The provider failure a failed attempt records, and the message it shows.
+ *
+ * A turn can fail with a typed usage limit and the attempt then end on a later
+ * error, such as a busy agent-directory checkpoint after the turn. That error
+ * carries no provider failure, so the limit the stream already reported stays
+ * the run's failure and explanation; the later error stays in the stderr tail.
+ */
+export function nativeAttemptProviderFailure(input: {
+  sourceFailureCode: string;
+  errorFailure: ProviderFailure | null;
+  observedUsageLimit: ProviderFailure | null;
+  errorMessage: string;
+}): { providerFailure: ProviderFailure | null; message: string } {
+  if (input.errorFailure) return { providerFailure: input.errorFailure, message: input.errorMessage };
+  if (input.sourceFailureCode !== "native_provider_usage_limit" || !input.observedUsageLimit) {
+    return { providerFailure: null, message: input.errorMessage };
+  }
+  const observedMessage = input.observedUsageLimit.message.trim();
+  return {
+    providerFailure: input.observedUsageLimit,
+    message: observedMessage || input.errorMessage,
+  };
+}
+
 /** An API-key Codex turn whose configured model the Responses API answers with 404. */
 export const NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC = {
   provider: "codex",
@@ -107,6 +132,7 @@ export interface NativeCodexTurnFailureDiagnostic {
 const OPENCODE_TURN_FAILURE_RUNNER_CODES: ReadonlySet<string> = new Set([
   "opencode_server_exited", "opencode_event_stream_lost", "provider_terminal_error_missing",
   "opencode_empty_response", "opencode_output_limit_reached",
+  "opencode_turn_stalled", "opencode_retry_stalled",
 ]);
 const PROVIDER_FAILURE_CATEGORIES: ReadonlySet<string> = new Set<ProviderFailure["category"]>([
   "rate_limit", "quota_exhausted", "authentication", "permission", "model_unavailable", "invalid_request",
@@ -142,6 +168,33 @@ export interface NativeOpenCodeTurnFailureDiagnostic {
   exitCode?: number;
   signal?: string;
   connectionError?: string;
+  /** Whether the kernel recorded an OOM kill in `opencode serve`'s cgroup, for a signal death. */
+  memoryKill?: "observed" | "not_observed";
+  /** The nearest cgroup memory limit over `opencode serve`, and that cgroup's peak use. */
+  memoryLimitBytes?: number;
+  memoryPeakBytes?: number;
+  /** `opencode serve`'s resident set at the last memory sample, and its high-water mark. */
+  opencodeRssBytes?: number;
+  opencodePeakRssBytes?: number;
+  /** The limited cgroup's anonymous, shared and file memory at the last sample. */
+  cgroupAnonBytes?: number;
+  cgroupShmemBytes?: number;
+  cgroupFileBytes?: number;
+  /** The largest other process at the last sample: a kernel task name and its resident set. */
+  largestProcessName?: string;
+  largestProcessRssBytes?: number;
+  memorySampleAgeMs?: number;
+  /** Model traffic through Runner's provider proxy since `opencode serve` started, for a signal death. */
+  providerRequests?: number;
+  providerResponsesCompleted?: number;
+  providerResponsesInterrupted?: number;
+  providerRequestBytes?: number;
+  providerResponseBytes?: number;
+  providerInflightResponses?: number;
+  providerInflightResponseBytes?: number;
+  providerInflightMs?: number;
+  providerInterruptedResponseBytes?: number;
+  providerInterruptedMs?: number;
   /** The stream failure's HTTP status, or else the provider error's status. */
   httpStatus?: number;
   /** The provider error's category and retryability, when the turn carried one. */
@@ -161,6 +214,53 @@ function runnerFailureCodeField(value: unknown, codes: ReadonlySet<string> = NAT
   return { runnerFailureCode: codes.has(value) ? value : "unrecognized" };
 }
 
+type OpenCodeMemoryCountKey =
+  | "memoryLimitBytes" | "memoryPeakBytes" | "opencodeRssBytes" | "opencodePeakRssBytes"
+  | "cgroupAnonBytes" | "cgroupShmemBytes" | "cgroupFileBytes" | "largestProcessRssBytes" | "memorySampleAgeMs"
+  | "providerRequests" | "providerResponsesCompleted" | "providerRequestBytes" | "providerResponseBytes"
+  | "providerInflightResponses" | "providerInflightResponseBytes" | "providerInflightMs"
+  | "providerResponsesInterrupted" | "providerInterruptedResponseBytes" | "providerInterruptedMs";
+
+/** A kernel count: a safe integer, positive for a limit, otherwise zero or more. */
+function memoryCountField<K extends OpenCodeMemoryCountKey>(key: K, value: unknown, minimum = 0): { [P in K]?: number } {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum
+    ? { [key]: value } as { [P in K]?: number } : {};
+}
+
+/** Kernel task names are at most 15 bytes; the driver reports any other name as `other`. */
+const OPENCODE_PROCESS_NAME = /^[A-Za-z0-9._+:-]{1,15}$/;
+
+function openCodeMemoryFields(
+  entry: Record<string, unknown>,
+): Pick<NativeOpenCodeTurnFailureDiagnostic, OpenCodeMemoryCountKey | "memoryKill" | "largestProcessName"> {
+  const { memoryKill, largestProcessName } = entry;
+  return {
+    ...(memoryKill === "observed" || memoryKill === "not_observed"
+      ? { memoryKill: memoryKill as "observed" | "not_observed" } : {}),
+    ...memoryCountField("memoryLimitBytes", entry.memoryLimitBytes, 1),
+    ...memoryCountField("memoryPeakBytes", entry.memoryPeakBytes, 1),
+    ...memoryCountField("opencodeRssBytes", entry.opencodeRssBytes),
+    ...memoryCountField("opencodePeakRssBytes", entry.opencodePeakRssBytes),
+    ...memoryCountField("cgroupAnonBytes", entry.cgroupAnonBytes),
+    ...memoryCountField("cgroupShmemBytes", entry.cgroupShmemBytes),
+    ...memoryCountField("cgroupFileBytes", entry.cgroupFileBytes),
+    ...(typeof largestProcessName === "string" && OPENCODE_PROCESS_NAME.test(largestProcessName)
+      ? { largestProcessName: largestProcessName as string } : {}),
+    ...memoryCountField("largestProcessRssBytes", entry.largestProcessRssBytes),
+    ...memoryCountField("memorySampleAgeMs", entry.memorySampleAgeMs),
+    ...memoryCountField("providerRequests", entry.providerRequests),
+    ...memoryCountField("providerResponsesCompleted", entry.providerResponsesCompleted),
+    ...memoryCountField("providerRequestBytes", entry.providerRequestBytes),
+    ...memoryCountField("providerResponseBytes", entry.providerResponseBytes),
+    ...memoryCountField("providerInflightResponses", entry.providerInflightResponses),
+    ...memoryCountField("providerInflightResponseBytes", entry.providerInflightResponseBytes),
+    ...memoryCountField("providerInflightMs", entry.providerInflightMs),
+    ...memoryCountField("providerResponsesInterrupted", entry.providerResponsesInterrupted),
+    ...memoryCountField("providerInterruptedResponseBytes", entry.providerInterruptedResponseBytes),
+    ...memoryCountField("providerInterruptedMs", entry.providerInterruptedMs),
+  };
+}
+
 function openCodeStreamFailureFields(value: unknown): Omit<NativeOpenCodeTurnFailureDiagnostic, "provider" | "category" | "runnerFailureCode"> {
   const entry = record(value);
   const kind = entry.kind ?? entry.streamFailure;
@@ -171,6 +271,7 @@ function openCodeStreamFailureFields(value: unknown): Omit<NativeOpenCodeTurnFai
     ...(typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 ? { exitCode } : {}),
     ...(typeof signal === "string" && OPENCODE_EXIT_SIGNALS.has(signal) ? { signal } : {}),
     ...(typeof connectionError === "string" && OPENCODE_CONNECTION_ERRORS.has(connectionError) ? { connectionError } : {}),
+    ...openCodeMemoryFields(entry),
     ...httpStatusField(entry.httpStatus),
   };
 }
@@ -266,6 +367,8 @@ export function createNativeProviderFailureObservation(
   let overloadedTurnId: string | null = null;
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
+  /** The first typed usage limit a failed turn reported in this attempt. */
+  let usageLimitFailure: ProviderFailure | null = null;
   /** A driver-classified, action-required model rejection; `forTerminal` classifies it, so it is not "unclassified". */
   const modelUnavailableTurn = (turnId: string) => {
     const failure = providerFailures.get(turnId);
@@ -277,6 +380,9 @@ export function createNativeProviderFailureObservation(
         && event.payload.status === "failed") {
         const failure = readProviderFailure(record(event.payload.error).providerFailure);
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
+        if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
+          usageLimitFailure = failure;
+        }
         // Antigravity's owned patch types Google's 503 as a transient overload:
         // it takes the same bounded capacity retry as Codex's serverOverloaded.
         if (antigravity && failure?.category === "overloaded" && failure.retryability === "transient") {
@@ -325,6 +431,10 @@ export function createNativeProviderFailureObservation(
       if (response.type !== "error" || response.status !== 400 || error.type !== "invalid_request_error" ||
           error.message !== `The '${provider.model}' model is not supported when using Codex with a ChatGPT account.`) return;
       rejectedTurnId = event.turnId;
+    },
+    /** The typed usage limit a failed turn reported, for an attempt that ends on a later error. */
+    usageLimitFailure(): ProviderFailure | null {
+      return usageLimitFailure;
     },
     providerFailureForTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;

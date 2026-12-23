@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
@@ -63,5 +64,9 @@ export const workspaceOperations = pgTable(
       table.issueId,
       table.startedAt,
     ),
+    activeOrUncertainIdIdx: index("workspace_operations_active_or_uncertain_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} NOT IN ('succeeded', 'failed', 'cancelled') OR (${table.metadata}->>'uncertain') = 'true'`)
+      .concurrently(),
   }),
 );

@@ -1,3 +1,6 @@
+import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../connection-credential-destination.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -25,65 +28,89 @@ type GrantDependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   assertSecretRefs: ReturnType<typeof createConnectionCredentialValidation>;
   vercelConnect: VercelConnectClient | null;
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   secrets: Pick<ReturnType<typeof secretService>, "remove">;
 };
+
+export async function readConnectionGrantRows(
+  db: Db,
+  companyId: string,
+  connectionId: string,
+  schedule?: <T>(task: () => Promise<T>) => Promise<T>,
+) {
+  const run = schedule ?? (<T>(task: () => Promise<T>) => task());
+  const grants = await run(() =>
+    db
+      .select()
+      .from(connectionGrants)
+      .where(
+        and(
+          eq(connectionGrants.companyId, companyId),
+          eq(connectionGrants.connectionId, connectionId),
+        ),
+      )
+      .orderBy(
+        desc(connectionGrants.isDefault),
+        desc(connectionGrants.updatedAt),
+      )
+      .then((rows) => rows),
+  );
+  const grantIds = grants.map((grant) => grant.id);
+  const [members, delegations] =
+    grantIds.length === 0
+      ? [[], []]
+      : await Promise.all([
+          run(() =>
+            db
+              .select()
+              .from(connectionGrantMembers)
+              .where(
+                and(
+                  eq(connectionGrantMembers.companyId, companyId),
+                  inArray(connectionGrantMembers.grantId, grantIds),
+                ),
+              )
+              .then((rows) => rows),
+          ),
+          run(() =>
+            db
+              .select()
+              .from(connectionGrantDelegations)
+              .where(
+                and(
+                  eq(connectionGrantDelegations.companyId, companyId),
+                  inArray(connectionGrantDelegations.grantId, grantIds),
+                ),
+              )
+              .then((rows) => rows),
+          ),
+        ]);
+  return grants.map((grant) => ({
+    ...toConnectionGrant(grant),
+    members: members.filter((member) => member.grantId === grant.id),
+    delegations: delegations.filter((delegation) => delegation.grantId === grant.id),
+  }));
+}
 
 export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretRefs, vercelConnect, currentCloudConnector, secrets }: GrantDependencies) {
   const managedGoogleAccess = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
   const antigravitySignIn = createAntigravitySignInRemoval(db, { secrets });
   return {
-    listConnectionGrants: async (idOrUid: string, companyId?: string) => {
-      const connection = await getConnectionRow(idOrUid, companyId);
-      const grants = await db
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.companyId, connection.companyId),
-            eq(connectionGrants.connectionId, connection.id),
-          ),
-        )
-        .orderBy(
-          desc(connectionGrants.isDefault),
-          desc(connectionGrants.updatedAt),
-        );
-      const grantIds = grants.map((grant) => grant.id);
-      const [members, delegations] =
-        grantIds.length === 0
-          ? [[], []]
-          : await Promise.all([
-              db
-                .select()
-                .from(connectionGrantMembers)
-                .where(
-                  and(
-                    eq(connectionGrantMembers.companyId, connection.companyId),
-                    inArray(connectionGrantMembers.grantId, grantIds),
-                  ),
-                ),
-              db
-                .select()
-                .from(connectionGrantDelegations)
-                .where(
-                  and(
-                    eq(
-                      connectionGrantDelegations.companyId,
-                      connection.companyId,
-                    ),
-                    inArray(connectionGrantDelegations.grantId, grantIds),
-                  ),
-                ),
-            ]);
+    listConnectionGrants: async (
+      idOrUid: string,
+      companyId?: string,
+      existingConnection?: typeof toolConnections.$inferSelect,
+    ) => {
+      const connection =
+        existingConnection
+        && (existingConnection.id === idOrUid || existingConnection.uid === idOrUid)
+        && (companyId === undefined || existingConnection.companyId === companyId)
+          ? existingConnection
+          : await getConnectionRow(idOrUid, companyId);
+      const grants = await readConnectionGrantRows(db, connection.companyId, connection.id);
       return {
         connection: { id: connection.id, uid: connection.uid },
-        grants: grants.map((grant) => ({
-          ...toConnectionGrant(grant),
-          members: members.filter((member) => member.grantId === grant.id),
-          delegations: delegations.filter(
-            (delegation) => delegation.grantId === grant.id,
-          ),
-        })),
+        grants,
       };
     },
     /**
@@ -163,6 +190,7 @@ replaceConnectionGrantMembers: async (
       ];
       const binding = actorBinding(actor);
       const members = await db.transaction(async (tx) => {
+        if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
         // Serialize replacements before taking the current audience snapshot.
         // Otherwise a second replacement could read the old rows, wait behind
         // an in-flight replacement, and then miss locking a newly-added member.
@@ -450,33 +478,39 @@ replaceConnectionGrantMembers: async (
         connection.companyId,
         input.credentialSecretRefs ?? [],
       );
-      if (input.isDefault) {
-        await db
-          .update(connectionGrants)
-          .set({ isDefault: false, updatedAt: new Date() })
-          .where(
-            and(
-              eq(connectionGrants.connectionId, connection.id),
-              eq(connectionGrants.kind, "organization"),
-            ),
-          );
-      }
       const binding = actorBinding(actor);
-      const [grant] = await db
-        .insert(connectionGrants)
-        .values({
-          companyId: connection.companyId,
-          connectionId: connection.id,
-          kind: "organization",
-          providerTenant: input.providerTenant,
-          credentialSecretRefs: input.credentialSecretRefs ?? [],
-          status: "active",
-          isDefault: input.isDefault ?? false,
-          createdByAgentId:
-            binding.actorType === "agent" ? binding.actorId : null,
-          createdByUserId: connectionActorUserId(actor),
-        })
-        .returning();
+      const grant = await db.transaction(async (tx) => {
+        const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
+        if (!locked) throw notFound("Tool connection not found");
+        await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
+        if (input.isDefault) {
+          await tx
+            .update(connectionGrants)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(
+              and(
+                eq(connectionGrants.connectionId, connection.id),
+                eq(connectionGrants.kind, "organization"),
+              ),
+            );
+        }
+        const [created] = await tx
+          .insert(connectionGrants)
+          .values({
+            companyId: connection.companyId,
+            connectionId: connection.id,
+            kind: "organization",
+            providerTenant: input.providerTenant,
+            credentialSecretRefs: input.credentialSecretRefs ?? [],
+            status: "active",
+            isDefault: input.isDefault ?? false,
+            createdByAgentId:
+              binding.actorType === "agent" ? binding.actorId : null,
+            createdByUserId: connectionActorUserId(actor),
+          })
+          .returning();
+        return created;
+      });
       if (!grant) throw new Error("Failed to create connection installation");
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
@@ -548,14 +582,12 @@ replaceConnectionGrantMembers: async (
       const releasedWaitPublications: ActivityPublication[] = [];
       const grant = await db.transaction(async (tx) => {
         await notifyGitHubCredentialChange(tx, connection);
-        const [lockedGrant] = await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+        const [lockedGrant] = await tx.select({ id: connectionGrants.id, kind: connectionGrants.kind }).from(connectionGrants)
           .where(and(eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
           .for("update");
         if (!lockedGrant) throw notFound("Connection grant not found");
-        await tx.select({ id: agents.id }).from(agents)
-          .where(and(eq(agents.companyId, connection.companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
-          .orderBy(agents.id).for("no key update");
-        const removedDelegations = await tx
+        await lockAgentRuntimeEvents(tx, connection.companyId, { allActive: true });
+        const removedDelegations = lockedGrant.kind === "agent" ? [] : await tx
           .delete(connectionGrantDelegations)
           .where(
             and(

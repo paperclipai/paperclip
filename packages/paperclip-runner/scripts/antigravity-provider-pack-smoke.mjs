@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -34,8 +34,8 @@ export function assertAntigravityProviderPackInventory(manifest, profile, pins, 
 /**
  * Launches the packaged closure through the Runner's own installation verifier
  * and private launch snapshot. Without `apiKey` it is credential-free: only
- * `initialize`. With `apiKey` it also opens one API-key session and checks the
- * exact-model native admission receipt. It never sends a prompt.
+ * `initialize` against pinned `agy acp`. With `apiKey` it also authenticates
+ * with `gemini-api-key`, opens one session, and selects `model`. It never sends a prompt.
  */
 export async function smokeAntigravityProviderPack(directory, { apiKey, model = ANTIGRAVITY_SMOKE_MODEL } = {}) {
   const started = performance.now();
@@ -47,9 +47,9 @@ export async function smokeAntigravityProviderPack(directory, { apiKey, model = 
   if (process.env.PAPERCLIP_EXPECTED_SOURCE_REVISION) assert.equal(manifest.payload.runnerSourceRevision, process.env.PAPERCLIP_EXPECTED_SOURCE_REVISION);
   const load = path => import(pathToFileURL(join(pack, "dist/drivers/acpx", path)));
   const [{ verifyAntigravityInstallation }, { QUALIFIED_ACPX_PROFILES, resolveQualifiedAcpxProfile }, { ANTIGRAVITY_DISTRIBUTION_PINS, ANTIGRAVITY_RUNTIME_VERSION },
-    { bindAcpxCandidateAdmission }, { antigravityPrivateEnvironment, retireAntigravityProcess }, { createAntigravityAdmission }] = await Promise.all([
+    { bindAcpxCandidateAdmission }, { antigravityPrivateEnvironment, retireAntigravityProcess }] = await Promise.all([
     load("antigravity-installation.js"), load("qualified-profiles.js"), load("generated-profiles.js"),
-    load("candidate-admission.js"), load("antigravity-process.js"), load("antigravity-admission.js"),
+    load("candidate-admission.js"), load("antigravity-process.js"),
   ]);
   const release = QUALIFIED_ACPX_PROFILES.antigravity;
   const provider = assertAntigravityProviderPackInventory(manifest, release, ANTIGRAVITY_DISTRIBUTION_PINS);
@@ -70,18 +70,13 @@ export async function smokeAntigravityProviderPack(directory, { apiKey, model = 
   let lease, child, closed;
   try {
     let phase = performance.now();
-    const installation = await verifyAntigravityInstallation(profile, admission);
+    const installation = await verifyAntigravityInstallation(profile, admission, ["--gemini-dir", home, "--disable-telemetry"]);
     timings.verifyMs = elapsed(phase);
     phase = performance.now();
     lease = await installation.openCommand();
     timings.launchSnapshotMs = elapsed(phase);
     const env = await antigravityPrivateEnvironment(home);
-    if (apiKey) {
-      await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
-      await writeFile(join(home, "antigravity-acp", "settings.json"), `${JSON.stringify({ auth: { type: "gemini-api-key" } })}\n`, { mode: 0o600 });
-      env.GEMINI_API_KEY = apiKey;
-    }
-    const guard = createAntigravityAdmission(SMOKE_INSTRUCTIONS, model).createGuard();
+    if (apiKey) env.GEMINI_API_KEY = apiKey;
     phase = performance.now();
     child = lease.spawn([], { cwd: workspace, stdio: "pipe", env });
     closed = once(child, "close").then(() => undefined);
@@ -99,8 +94,14 @@ export async function smokeAntigravityProviderPack(directory, { apiKey, model = 
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
         if (!line.trim()) continue;
         let value;
-        try { value = JSON.parse(line); guard("inbound", value); } catch (error) { fail(error instanceof SyntaxError ? new Error("Antigravity emitted malformed ACP JSON") : error); return; }
-        const request = pending.get(value.id);
+        try { value = JSON.parse(line); } catch { fail(new Error("Antigravity emitted malformed ACP JSON")); return; }
+        if (typeof value?.method === "string") {
+          if (value.id !== undefined) {
+            child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: value.id, error: { code: -32601, message: "unsupported" } })}\n`);
+          }
+          continue;
+        }
+        const request = pending.get(value?.id);
         if (request && value.method === undefined) {
           pending.delete(value.id);
           if (value.error) request.reject(new Error(`Antigravity rejected ACP request (${value.error.code})`));
@@ -114,26 +115,32 @@ export async function smokeAntigravityProviderPack(directory, { apiKey, model = 
       const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`Antigravity ${method} timed out`)); }, timeoutMs);
       const settle = callback => value => { clearTimeout(timeout); callback(value); };
       pending.set(id, { resolve: settle(accept), reject: settle(reject) });
-      try { guard("outbound", message); } catch (error) { pending.delete(id); clearTimeout(timeout); reject(error); return; }
       child.stdin.write(`${JSON.stringify(message)}\n`);
     });
     const initialized = await request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "paperclip-provider-pack-smoke", version: "1" } }, 60_000);
     timings.initializeMs = elapsed(phase);
-    assert.equal(initialized.agentInfo?.name, "antigravity-acp");
+    assert.equal(initialized.agentInfo?.name, "Antigravity ACP Server");
     assert.equal(initialized.agentInfo?.version, ANTIGRAVITY_RUNTIME_VERSION);
     assert.equal(initialized.agentInfo.version, provider.version);
-    assert.equal(initialized.agentCapabilities?._meta?.antigravity?.paperclipAdmission, 1);
-    assert.equal(initialized.agentCapabilities._meta.antigravity.paperclipModels, 1);
+    assert.equal(initialized.agentCapabilities?._meta?.antigravity?.systemPrompt?.append, true);
+    assert.ok(Array.isArray(initialized.authMethods) && initialized.authMethods.some(m => m?.id === "oauth-personal"),
+      "Antigravity initialize must advertise oauth-personal auth method");
+    assert.ok(initialized.authMethods.some(m => m?.id === "gemini-api-key"),
+      "Antigravity initialize must advertise gemini-api-key auth method");
     let session = null;
     if (apiKey) {
       phase = performance.now();
-      const created = await request("session/new", { cwd: workspace, mcpServers: [] }, 90_000);
+      await request("authenticate", { methodId: "gemini-api-key" }, 30_000);
+      const created = await request("session/new", {
+        cwd: workspace,
+        mcpServers: [],
+        _meta: { antigravity: { systemPrompt: { append: SMOKE_INSTRUCTIONS } } },
+      }, 90_000);
       timings.sessionNewMs = elapsed(phase);
-      const receipt = created._meta?.paperclipAntigravityAdmission;
-      // The guard already rejected a missing, stale or different-model receipt.
-      assert.equal(receipt?.model, model);
-      assert.equal(receipt.sessionId, created.sessionId);
-      session = { authMethod: "gemini-api-key", model: receipt.model, receiptSchema: receipt.schema, receiptMatched: true };
+      assert.equal(typeof created.sessionId, "string");
+      assert.ok(created.sessionId.length > 0, "session/new must return a sessionId");
+      await request("session/set_model", { sessionId: created.sessionId, modelId: model }, 30_000);
+      session = { authMethod: "gemini-api-key", model, sessionId: created.sessionId };
     }
     phase = performance.now();
     await retireAntigravityProcess(child, closed);
@@ -144,7 +151,7 @@ export async function smokeAntigravityProviderPack(directory, { apiKey, model = 
     timings.totalMs = elapsed(started);
     return { schema: "paperclip.antigravity-provider-pack-smoke.v1", sourceRevision: manifest.payload.runnerSourceRevision, providerPackDigest: manifest.digest,
       platform: process.platform, architecture: process.arch, runtimeVersion: initialized.agentInfo.version, qualification: provider.qualification,
-      profileDigest: provider.profileDigest, closureDigest: provider.closureDigest, paperclipAdmission: 1, session, timings,
+      profileDigest: provider.profileDigest, closureDigest: provider.closureDigest, systemPromptAppend: true, session, timings,
       providerPrompts: 0, providerCredentials: Boolean(apiKey) };
   } finally {
     try {

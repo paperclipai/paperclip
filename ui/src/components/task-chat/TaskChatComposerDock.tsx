@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 interface TaskChatComposerDockProps {
   children: ReactNode;
@@ -15,7 +16,11 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     if (placeholder) return;
     const dock = dockRef.current;
     const thread = dock?.closest<HTMLElement>('[data-testid="task-chat-thread"]');
-    if (!dock || !thread || !thread.closest(".coordinator-workspace")) return;
+    if (!dock || !thread) return;
+    const coordinator = thread.closest(".coordinator-workspace") !== null;
+    // Coordinator overlays the dock on the thread; mobile collapses it while
+    // the auto-hiding chrome is tucked away. Both need its measured height.
+    if (!coordinator && !mobile) return;
     const forwardGapWheel = (event: WheelEvent) => {
       if (event.target !== dock || event.ctrlKey || event.defaultPrevented) return;
       const scroller = thread.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]');
@@ -34,7 +39,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
         : deltaMode === WheelEvent.DOM_DELTA_PAGE ? scroller.clientWidth : 1;
       scroller.scrollBy({ left: deltaX * horizontalUnit, top: deltaY * verticalUnit, behavior: "instant" });
     };
-    dock.addEventListener("wheel", forwardGapWheel, { passive: false });
+    if (coordinator) dock.addEventListener("wheel", forwardGapWheel, { passive: false });
     const measure = () => thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
     measure();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
@@ -44,7 +49,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
       observer?.disconnect();
       thread.style.removeProperty("--task-composer-dock-height");
     };
-  }, [placeholder]);
+  }, [placeholder, mobile]);
   return <div
     ref={dockRef}
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
@@ -53,6 +58,9 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     aria-hidden={concealed || placeholder || undefined}
     className={cn(
       "task-chat-composer-dock flex max-w-(--tc-shell-max-w) shrink-0 flex-col gap-2",
+      // Customer content (queued messages, turn status, drafts): masked in
+      // session replay. The task chat container itself carries no mask.
+      ANALYTICS_MASK_CLASS,
       concealed && "invisible",
       mobile
         ? cn("w-auto px-1 pb-1", streamlined ? "-mx-2" : "mx-2")

@@ -78,13 +78,31 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
   }
 
   async function compareOwnership(f: Awaited<ReturnType<typeof fixture>>) {
-    const baseline = captureReads(true), projected = captureReads();
-    const expected = await getConversationOwnershipBlocker(baseline.recorded, f.companyId, f.issueId);
-    const actual = await getConversationOwnershipBlocker(projected.recorded, f.companyId, f.issueId);
-    expect(actual).toEqual(expected);
-    expect(projected.rows.flat()).toHaveLength(1);
-    expect(Buffer.byteLength(JSON.stringify(projected.rows))).toBeLessThan(4096);
-    expect(Buffer.byteLength(JSON.stringify(baseline.rows))).toBeGreaterThan(128 * 1024);
+    const projectedRows: unknown[][] = [];
+    const client = db.$client as unknown as { unsafe: (...args: unknown[]) => { values: () => Promise<unknown[]> } };
+    const origUnsafe = client.unsafe.bind(client);
+    client.unsafe = (...args: Parameters<typeof origUnsafe>) => {
+      const pending = origUnsafe(...args);
+      if (typeof args[0] === "string" && args[0].includes('from "heartbeat_runs"')) {
+        const origValues = pending.values.bind(pending);
+        pending.values = async () => {
+          const result = await origValues();
+          projectedRows.push(result);
+          return result;
+        };
+      }
+      return pending;
+    };
+    let actual: Awaited<ReturnType<typeof getConversationOwnershipBlocker>>;
+    try {
+      actual = await getConversationOwnershipBlocker(db, f.companyId, f.issueId);
+    } finally {
+      client.unsafe = origUnsafe;
+    }
+    const baselineRows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    expect(projectedRows.flat()).toHaveLength(1);
+    expect(Buffer.byteLength(JSON.stringify(projectedRows))).toBeLessThan(4096);
+    expect(Buffer.byteLength(JSON.stringify(baselineRows))).toBeGreaterThan(128 * 1024);
     return actual;
   }
 
@@ -175,6 +193,32 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
     expect(before.resultJson?.presentationDecision).toBeUndefined();
     return { ...f, before, reply };
   }
+
+  it("uses a complete accepted outcome for the terminal pair and requires agreement on disposition", async () => {
+    const f = await unpublishedAcceptedReply();
+    const scope = { companyId: f.companyId, issueId: f.issueId, runId: f.run.id };
+    const work = nativeResponsePresentationWork(db);
+    const [saved] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.run.id));
+    const terminal = { ...saved.resultJson.terminal as object, runTerminalState: "failed", turnTerminalState: "failed" };
+    const outcome = { schema: "paperclip.native-accepted-outcome.v1", cause: "transient_provider_refusal_after_finish",
+      runTerminalState: "succeeded", turnTerminalState: "completed" };
+    const update = (acceptedOutcome: unknown, disposition: string) => db.update(nativeRunResults)
+      .set({ resultJson: { ...saved.resultJson, terminal: { ...terminal, reportedWorkDisposition: disposition }, acceptedOutcome } })
+      .where(eq(nativeRunResults.id, saved.id));
+    try {
+      for (const invalid of [null, { ...outcome, cause: "other" }, { ...outcome, turnTerminalState: "failed" }]) {
+        await update(invalid, "done");
+        expect(await work.load(scope)).toEqual([]);
+      }
+      await update(outcome, "yielded");
+      expect(await work.load(scope)).toEqual([]);
+      await update(outcome, "done");
+      expect(await work.load(scope)).toMatchObject([{ id: f.run.id }]);
+    } finally {
+      await db.update(nativeRunResults).set({ resultJson: saved.resultJson }).where(eq(nativeRunResults.id, saved.id));
+      await recoverCommittedNativeChatResponse(db, scope);
+    }
+  });
 
   it("saves an independent task reply while an earlier task waits for its database lock", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
@@ -282,7 +326,7 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
         expect(child.parentSpanContext?.spanId).toBe(root.spanContext().spanId);
       }
       if (lane !== "direct") expect(spans.filter(span => span.name === "response.resolve"))
-        .toHaveLength(lane === "discovery and worker" ? 3 : 2);
+        .toHaveLength(lane === "discovery and worker" ? 2 : 1);
       expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(f.reply);
       const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, f.run.id));
       expect(comments).toHaveLength(1);

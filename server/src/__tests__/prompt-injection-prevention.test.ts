@@ -1,4 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+vi.mock("../services/openrouter-models.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/openrouter-models.js")>();
+  return {
+    ...actual,
+    warmOpenRouterModelsCache: vi.fn(),
+  };
+});
 import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -222,6 +230,28 @@ describe("prompt injection service", () => {
       await expect(f.service.classify(f.context, "Ordinary tool content")).rejects.toBe(error);
       expect(f.provider).not.toHaveBeenCalled();
     } finally { select.mockRestore(); }
+  });
+  it("completes a deferred context only when prevention applies and keeps its company", async () => {
+    const f = await fixture();
+    const completeContext = vi.fn(async () => f.context);
+    await f.service.configure(f.companyId, "alice", { ...f.config, enabled: false });
+    expect(await f.service.classify(f.context, "sample", undefined, { completeContext })).toMatchObject({ reason: "disabled" });
+    expect(completeContext).not.toHaveBeenCalled();
+
+    await f.service.configure(f.companyId, "alice", f.config);
+    // The completed context replaces the base one for selection and admission.
+    expect((await f.service.classify({ ...f.context, responsibleUserId: "stale-user" }, "sample", undefined, { completeContext })).status).toBe("classified");
+    expect(completeContext).toHaveBeenCalledTimes(1);
+
+    // A completion for another company is refused without classifying.
+    f.provider.mockClear();
+    expect((await f.service.classify(f.context, "sample", undefined, {
+      completeContext: async () => ({ ...f.context, companyId: randomUUID() }),
+    })).status).toBe("unavailable");
+    expect(f.provider).not.toHaveBeenCalled();
+    // A failing completion propagates its error.
+    const failure = new Error("identity read failed");
+    await expect(f.service.classify(f.context, "sample", undefined, { completeContext: async () => { throw failure; } })).rejects.toBe(failure);
   });
   it("returns defaults without inserting settings or resolving credentials", async () => {
     const f = await fixture(); await db.delete(companyPromptInjectionPrevention).where(eq(companyPromptInjectionPrevention.companyId, f.companyId));

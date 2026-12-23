@@ -2,7 +2,7 @@ import type { ExecutionAgentQueue, IssueStatus } from "@paperclipai/shared";
 import { agentQueueWaitOf, isWaitingToStart } from "./agent-queue-wait";
 import type { LiveRunForIssue } from "../api/heartbeats";
 
-function isLiveRunStatus(status: string): boolean {
+export function isLiveRunStatus(status: string | undefined): boolean {
   return status === "queued" || status === "running";
 }
 

@@ -2,8 +2,11 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { describe, expect, it, vi } from "vitest";
 import { executeRunnerApi, RUNNER_API_INLINE_BYTES, type RunnerApiIo } from "./runner-api-client.js";
+import { RUNNER_API_CAPTURE_BUSY, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+
 const context = { companyId: "company-a", issueId: "issue-a", runId: "run-a", workMode: "standard" };
 const projects = "GET /api/companies/{companyId}/projects";
+const createProject = "POST /api/companies/{companyId}/projects";
 const io = (fetcher: typeof fetch): RunnerApiIo => ({
   apiUrl: "http://127.0.0.1:3100", token: "private-agent-token", fetch: fetcher,
   readFile: async () => { throw new Error("not an upload"); },
@@ -81,5 +84,31 @@ describe("complete authorized read export", () => {
     const saveResponse = vi.fn(io(fetch).saveResponse);
     expect(await executeRunnerApi({ operationId: projects }, context, { ...io(async () => Response.json([])), saveResponse })).toMatchObject({ data: [] });
     expect(saveResponse).not.toHaveBeenCalled();
+  });
+});
+
+describe("busy response capture receipts", () => {
+  it.each([24, 32 * 1024])("gives retry guidance for a busy read capture (%i bytes)", async size => {
+    const fetcher = vi.fn(async () => new Response("x".repeat(size), { headers: { "content-type": "text/plain" } }));
+    const reserveResponseCapture = vi.fn(async () => { throw new RunnerApiResponseLimitError(RUNNER_API_CAPTURE_BUSY, "fixture busy"); });
+    const result = await executeRunnerApi({ operationId: projects, saveResponse: true }, context, {
+      ...io(fetcher), reserveResponseCapture,
+    });
+    expect(result).toMatchObject({ ok: false, error: RUNNER_API_CAPTURE_BUSY, outcome: "read_failed", retryAfter: "2",
+      guidance: expect.stringContaining("Retry this read") });
+    expect(reserveResponseCapture).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("returns a busy mutation receipt without wait or retry guidance", async () => {
+    const fetcher = vi.fn(async () => new Response("x".repeat(32 * 1024), { status: 201 }));
+    const reserveResponseCapture = vi.fn(async () => { throw new RunnerApiResponseLimitError(RUNNER_API_CAPTURE_BUSY, "fixture busy"); });
+    const result = await executeRunnerApi({ operationId: createProject, body: { name: "Once" } }, context, {
+      ...io(fetcher), reserveResponseCapture,
+    });
+    expect(result).toMatchObject({ ok: false, error: RUNNER_API_CAPTURE_BUSY, outcome: "unknown" });
+    expect(result).not.toHaveProperty("retryAfter");
+    expect(reserveResponseCapture).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(fetcher).toHaveBeenCalledOnce();
   });
 });

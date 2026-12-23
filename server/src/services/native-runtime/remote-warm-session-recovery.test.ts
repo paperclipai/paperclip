@@ -1,0 +1,83 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { ISSUE_STATUSES } from "@paperclipai/shared";
+import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
+import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
+import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
+
+const saved = vi.hoisted(() => ({ runId: "" }));
+vi.mock("../../vendor/paperclip-runner/index.js", async original => ({ ...(await original<object>()),
+  parseNativeExecutionInput: () => ({ binding: { runId: saved.runId },
+    session: { driverKind: "acpx_runtime", lifecyclePolicy: { mode: "warm", idleTimeoutMs: 1 } } }) }));
+
+describeEmbeddedPostgres("warm session recovery revalidation", () => {
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), environmentId = randomUUID();
+
+  beforeAll(async () => {
+    temporary = await startRecoveryPostgres("remote-warm-session-recovery-");
+    db = createDb(temporary.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Warm recovery", issuePrefix: "WSR" });
+    await db.insert(agents).values([agentId, otherAgentId].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner" })));
+    await db.insert(environments).values({ id: environmentId, name: "Remote", driver: "sandbox" });
+  }, 60_000);
+  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
+
+  async function fixture() {
+    const issueId = randomUUID(), priorRunId = randomUUID(), runId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
+    const identity = { runId: priorRunId, normalizedSessionId: randomUUID(), runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
+      turnId: "turn", itemId: "item" };
+    const controller = await currentNativeControllerIdentity();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Follow up", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values([
+      { id: priorRunId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId, finishedAt: new Date(0) },
+      { id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId }]);
+    const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract/v1",
+      policyVersion: "v1", risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {},
+      canonicalSha256: "a".repeat(64), createdByActorType: "system", createdByActorId: "test" }).returning();
+    await db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, priorRunId));
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: priorRunId, completionContractId: contract!.id,
+      serverFingerprint: priorRunId, schemaStatus: "accepted", resultJson: { terminalState: "succeeded" }, canonicalSha256: "b".repeat(64) }).returning();
+    await db.insert(nativeRunFinalizations).values([
+      { runId: priorRunId, companyId, issueId, phase: "committed", resultId: result!.id, controllerBootId: randomUUID(), controllerPid: 2 ** 22 + 1,
+        controllerHostHash: controller.hostHash, controllerProcessStartedAt: new Date(0) },
+      { runId, companyId, issueId, phase: "observed", leaseOwner: "owner", leaseExpiresAt: new Date(Date.now() + 60_000),
+        controllerBootId: controller.bootId, controllerPid: controller.pid }]);
+    await db.insert(environmentLeases).values([
+      { id: identity.environmentLeaseId, heartbeatRunId: priorRunId, status: "expired" },
+      { id: leaseId, heartbeatRunId: runId, status: "active" }].map(lease => ({ ...lease, companyId, environmentId, issueId, provider: "remote",
+      providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd: "." } })));
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    saved.runId = priorRunId;
+    const recovery = await inspectRemoteWarmSessionRecovery({ db, identity, matchesExecution: () => true, canReuseProcess: () => true,
+      execution: { binding: { runId, companyId, agentId, issueId } } as never,
+      target: { kind: "remote", transport: "sandbox", leaseId, environmentId, providerKey: "remote", remoteCwd: ".",
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId } } as never,
+      readControlState: () => ({ identity, commands: [], committedEvents: [{ eventType: "run.terminal", envelope: identity }] }),
+      loadCheckpoint: () => ({ identity: { runId: priorRunId, companyId, issueId, agentId, sessionId: identity.normalizedSessionId },
+        driverKind: "acpx_runtime", providerSessionId: "provider", activeTurnId: null, pendingRuntimeRequests: [] }) as never });
+    return { issueId, runId, revalidate: () => recovery!.revalidate("owner") };
+  }
+
+  it.each(ISSUE_STATUSES)("resumes the saved session of a task that is %s", async status => {
+    const f = await fixture();
+    await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+    await expect(f.revalidate()).resolves.toBeUndefined();
+  });
+
+  it.each([
+    ["the task is reassigned", (f: { issueId: string }) => db.update(issues).set({ assigneeAgentId: otherAgentId }).where(eq(issues.id, f.issueId))],
+    ["the run no longer owns the task", (f: { issueId: string }) => db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId))],
+    ["the run ended", (f: { runId: string }) => db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId))],
+    ["the run is being cancelled", (f: { runId: string }) => db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { requested: true } } })
+      .where(eq(heartbeatRuns.id, f.runId))],
+  ] as const)("refuses when %s", async (_label, change) => {
+    const f = await fixture();
+    await change(f);
+    await expect(f.revalidate()).rejects.toThrow("warm_recovery_refused=current_run_not_admitted");
+  });
+});

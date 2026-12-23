@@ -89,11 +89,13 @@ function localAdminActor() {
 
 describe("instance settings routes", () => {
   const routeModules = hoistModuleGraph(registerModuleMocks, async () => {
+    // Use dynamic import() rather than vi.importActual() so middleware and routes
+    // share the same module instances (and WeakMap/replay-fence state) in Vitest.
     const [{ errorHandler }, { instanceSettingsRoutes }, { cloudControlMiddleware }, controlIdentity] = await Promise.all([
-      vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-      vi.importActual<typeof import("../routes/instance-settings.js")>("../routes/instance-settings.js"),
-      vi.importActual<typeof import("../middleware/cloud-control.js")>("../middleware/cloud-control.js"),
-      vi.importActual<typeof import("../services/cloud-runtime-identity.js")>("../services/cloud-runtime-identity.js"),
+      import("../middleware/index.js"),
+      import("../routes/instance-settings.js"),
+      import("../middleware/cloud-control.js"),
+      import("../services/cloud-runtime-identity.js"),
     ]);
     return { errorHandler, instanceSettingsRoutes, cloudControlMiddleware, controlIdentity };
   });

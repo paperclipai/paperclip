@@ -1,3 +1,4 @@
+import type { ResponsibilityAccessMode } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -15,6 +16,7 @@ import {
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { companySkills } from "./company_skills.js";
+import { documents } from "./documents.js";
 import { issues } from "./issues.js";
 import { projects } from "./projects.js";
 import { routines } from "./routines.js";
@@ -94,6 +96,13 @@ export const responsibilities = pgTable(
     sortOrder: integer("sort_order").notNull().default(0),
     proposedByAgentId: uuid("proposed_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    accessMode: text("access_mode")
+      .$type<ResponsibilityAccessMode>()
+      .notNull()
+      .default("company_open"),
+    standardsDocumentId: uuid("standards_document_id").references(() => documents.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

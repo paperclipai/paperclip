@@ -579,7 +579,7 @@ export function RoutinePage({
         <Field label="Project">
           {project ? (
             <Link
-              to={`/projects/${project.urlKey ?? project.id}`}
+              to={`/projects/${project.id}`}
               className="flex w-fit max-w-full items-center gap-2 py-1.5 text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span className="h-3.5 w-3.5 shrink-0 rounded-sm" style={{ backgroundColor: project.color ?? "var(--project-none)" }} aria-hidden="true" />

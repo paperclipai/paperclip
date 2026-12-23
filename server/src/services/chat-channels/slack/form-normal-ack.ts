@@ -4,7 +4,7 @@ import { stageSlackFormNormalAck, acceptSlackFormAckReceipt } from "./form-ack-w
 import { slackFormConnectorIdentity } from "./cloud-consumer.js";
 import { SlackCloudReceiptError } from "./cloud-event.js";
 
-export async function acknowledgeSlackFormDeliveries(db: Db, input: { connector: PaperclipCloudConnector;
+export async function acknowledgeSlackFormDeliveries(db: Db, input: { connector: Pick<PaperclipCloudConnector, "acknowledgeEvents" | "acknowledgeEventsWithReceipts" | "instanceIdentity">;
   values: { subject: string; companyId: string; leaseId: string; deliveryIds: string[] }; companies: ReadonlyMap<string, string> }): Promise<void> {
       const formIds = input.values.deliveryIds.filter(id => /^slack_form_[a-f0-9]{64}$/.test(id));
       const values = input.values;

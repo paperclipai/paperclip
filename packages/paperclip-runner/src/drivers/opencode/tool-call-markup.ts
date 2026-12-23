@@ -169,6 +169,32 @@ function scaffoldingStart(content: string, forms: readonly string[], lineForms: 
   return -1;
 }
 
+// Where each textual call opens: a DSML or `<function_calls>` invoke, a
+// `<tool_call>` object, or a DeepSeek call-begin token. Closing tags and
+// wrappers open no call.
+const CALL_OPENING = /<[|｜]DSML[|｜]\s*invoke\b|<invoke\b|<tool_call>|<[|｜]tool[▁_]call[▁_]begin[|｜]>/g;
+const OPENING_NAME = [
+  /^<[|｜]DSML[|｜]\s*invoke\s+name\s*=\s*"([^"]+)"/,
+  /^<invoke\s+name\s*=\s*"([^"]+)"/,
+  /^<tool_call>\s*\{\s*"name"\s*:\s*"([^"]+)"/,
+];
+
+/**
+ * The tool name of every call that textual markup opens, in order, or null
+ * when any call's name cannot be read (DeepSeek call-begin tokens, say).
+ * Markup that opens no call, such as closing tags alone, yields [].
+ */
+export function toolCallMarkupNames(markup: string): string[] | null {
+  const names: string[] = [];
+  for (const opening of markup.matchAll(CALL_OPENING)) {
+    const rest = markup.slice(opening.index);
+    const name = OPENING_NAME.map(pattern => pattern.exec(rest)?.[1]?.trim()).find(Boolean);
+    if (!name) return null;
+    names.push(name);
+  }
+  return names;
+}
+
 export function containsToolCallMarkup(content: string): boolean {
   return toolCallMarkupStart(content) >= 0;
 }

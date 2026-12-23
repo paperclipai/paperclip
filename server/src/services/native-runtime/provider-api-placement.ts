@@ -2,12 +2,26 @@ import { parseObject } from "../../adapters/utils.js";
 import { unprocessable } from "../../errors.js";
 import { isExecutionForcedToKubernetes, type ExecutionPolicy } from "../execution-allowlist.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { resolvePaperclipRunnerNativeProviderInput } from "./provider-profile.js";
+import {
+  resolvePaperclipRunnerNativeProviderInput,
+  resolvePaperclipRunnerProviderProfile,
+} from "./provider-profile.js";
+
+export type ProviderApiProvider = "cursor_cloud" | "azure_foundry";
 
 export interface ProviderApiPlacement {
   kind: "provider_api";
-  provider: "cursor_cloud";
+  provider: ProviderApiProvider;
   controller: "paperclip";
+}
+
+const PROVIDER_API_BACKENDS: Record<ProviderApiProvider, string> = {
+  cursor_cloud: "cursor_cloud_api",
+  azure_foundry: "azure_foundry_agent_api",
+};
+
+function isProviderApiProvider(value: unknown): value is ProviderApiProvider {
+  return value === "cursor_cloud" || value === "azure_foundry";
 }
 
 export function managedCursorApiDefaultEnabled(experimental: {
@@ -16,9 +30,13 @@ export function managedCursorApiDefaultEnabled(experimental: {
   return experimental?.enableManagedSandboxOnly === true && experimental.enableNativeRunner === true;
 }
 
-export function assertProviderApiPlacementPolicy(policy: ExecutionPolicy): void {
+export function assertProviderApiPlacementPolicy(
+  policy: ExecutionPolicy,
+  provider: ProviderApiProvider = "cursor_cloud",
+): void {
   if (isExecutionForcedToKubernetes(policy)) {
-    throw unprocessable("Cursor Cloud API execution is unavailable under the Kubernetes-only policy.", {
+    const label = provider === "azure_foundry" ? "Microsoft Foundry API" : "Cursor Cloud API";
+    throw unprocessable(`${label} execution is unavailable under the Kubernetes-only policy.`, {
       code: "provider_api_kubernetes_execution_unsupported",
     });
   }
@@ -27,7 +45,7 @@ export function assertProviderApiPlacementPolicy(policy: ExecutionPolicy): void 
 /** Held setup may be incomplete. This only skips unused Computer preparation;
  * active hire and verification must still derive a fully validated placement. */
 export function isProviderApiSetupDraft(agent: { adapterType?: string; adapterConfig?: unknown }): boolean {
-  return agent.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "cursor_cloud";
+  return agent.adapterType === "paperclip_runner" && isProviderApiProvider(parseObject(agent.adapterConfig).provider);
 }
 
 /** Placement is server-owned. A provider's API client is not an agent Computer. */
@@ -38,23 +56,33 @@ export function resolveProviderApiPlacement(input: {
   const profile = parseObject(input.run?.runnerProfileJson);
   const persisted = input.run?.runtimeMode === "native" && profile.nativeExecutionInput !== undefined
     ? parseNativeExecutionInput(profile.nativeExecutionInput) : null;
-  if (persisted?.provider.kind === "cursor_cloud"
-    && ((profile.backend != null && profile.backend !== "cursor_cloud_api")
-      || (input.run?.driverKind != null && input.run.driverKind !== "cursor_cloud_api"))) {
-    throw new Error("provider_api_placement_binding_mismatch");
+  if (persisted && isProviderApiProvider(persisted.provider.kind)) {
+    const expectedBackend = PROVIDER_API_BACKENDS[persisted.provider.kind];
+    if ((profile.backend != null && profile.backend !== expectedBackend)
+      || (input.run?.driverKind != null && input.run.driverKind !== expectedBackend)) {
+      throw new Error("provider_api_placement_binding_mismatch");
+    }
   }
   const saved = profile.executionPlacement;
   const savedRecord = parseObject(saved);
   if (saved !== undefined && (Object.keys(savedRecord).sort().join(",") !== "controller,kind,provider"
-      || savedRecord.kind !== "provider_api" || savedRecord.provider !== "cursor_cloud" || savedRecord.controller !== "paperclip"
-      || persisted?.provider.kind !== "cursor_cloud" || profile.backend !== "cursor_cloud_api")) {
+      || savedRecord.kind !== "provider_api" || !isProviderApiProvider(savedRecord.provider) || savedRecord.controller !== "paperclip"
+      || persisted?.provider.kind !== savedRecord.provider
+      || profile.backend !== PROVIDER_API_BACKENDS[savedRecord.provider])) {
     throw new Error("provider_api_placement_binding_mismatch");
   }
-  if (persisted) return persisted.provider.kind === "cursor_cloud"
-    ? { kind: "provider_api", provider: "cursor_cloud", controller: "paperclip" } : null;
+  if (persisted) {
+    return isProviderApiProvider(persisted.provider.kind)
+      ? { kind: "provider_api", provider: persisted.provider.kind, controller: "paperclip" }
+      : null;
+  }
   const config = parseObject(input.agent.adapterConfig);
-  if (input.agent.adapterType !== "paperclip_runner" || config.provider !== "cursor_cloud") return null;
+  if (input.agent.adapterType !== "paperclip_runner" || !isProviderApiProvider(config.provider)) return null;
   // Validate the provider's complete launch contract before granting placement.
-  resolvePaperclipRunnerNativeProviderInput({ backend: "cursor_cloud_api", adapterConfig: config });
-  return { kind: "provider_api", provider: "cursor_cloud", controller: "paperclip" };
+  if (config.provider === "cursor_cloud") {
+    resolvePaperclipRunnerNativeProviderInput({ backend: "cursor_cloud_api", adapterConfig: config });
+    return { kind: "provider_api", provider: "cursor_cloud", controller: "paperclip" };
+  }
+  resolvePaperclipRunnerProviderProfile(config);
+  return { kind: "provider_api", provider: "azure_foundry", controller: "paperclip" };
 }

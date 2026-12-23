@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Request, RequestHandler } from "express";
 import { isPostHogDirectDeliveryEnabled, resolveCloudPostHogConfig } from "../cloud-posthog-config.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../../telemetry-company-scope.js";
+import {
+  scopedTelemetryCompanyId,
+  scopedTelemetryPerson,
+  scopedTelemetryRunId,
+  scopedTelemetryTaskId,
+} from "../../telemetry-company-scope.js";
 
 /**
  * Request-scoped analytics context for Paperclip Cloud direct delivery.
@@ -27,6 +32,10 @@ export type PostHogEventContext = {
   userId?: string;
   attributedVia?: PostHogAttribution;
   companyId?: string;
+  // The task and run an event is about. Cloud-only: never part of the
+  // telemetry contract or the self-hosted collector payload.
+  taskId?: string;
+  runId?: string;
   sessionId?: string;
   windowId?: string;
 };
@@ -68,13 +77,32 @@ export function postHogRequestContextMiddleware(): RequestHandler {
 
 /**
  * The request-context middleware for this process, or null when direct
- * delivery is off (every self-hosted install, a Cloud stack without a token
+ * delivery is off and no dynamic plugin-activity predicate is provided (every
+ * self-hosted install without telemetry plugins, a Cloud stack without a token
  * or environment, or the PAPERCLIP_POSTHOG_DIRECT=0 kill switch).
+ *
+ * When `options.isPluginActive` is supplied, direct-off processes still mount
+ * a zero-overhead gated wrapper that opens the AsyncLocalStorage context only
+ * while a server telemetry plugin subscriber is active and telemetry is not
+ * opted out.
  */
 export function postHogRequestContextMiddlewareForEnv(
   env: Record<string, string | undefined> = process.env,
+  options?: { isPluginActive?: () => boolean },
 ): RequestHandler | null {
-  return isPostHogDirectDeliveryEnabled(resolveCloudPostHogConfig(env)) ? postHogRequestContextMiddleware() : null;
+  if (isPostHogDirectDeliveryEnabled(resolveCloudPostHogConfig(env))) {
+    return postHogRequestContextMiddleware();
+  }
+  const isPluginActive = options?.isPluginActive;
+  if (!isPluginActive) return null;
+  const inner = postHogRequestContextMiddleware();
+  return (req, res, next) => {
+    if (!isPluginActive()) {
+      next();
+      return;
+    }
+    inner(req, res, next);
+  };
 }
 
 function actingUserId(req: Request): string | undefined {
@@ -125,5 +153,9 @@ export function capturePostHogEventContext(): PostHogEventContext | undefined {
     const scopedCompanyId = scopedTelemetryCompanyId();
     if (scopedCompanyId) context.companyId = scopedCompanyId;
   }
+  const scopedTaskId = scopedTelemetryTaskId();
+  if (scopedTaskId) context.taskId = scopedTaskId;
+  const scopedRunId = scopedTelemetryRunId();
+  if (scopedRunId) context.runId = scopedRunId;
   return Object.keys(context).length > 0 ? context : undefined;
 }

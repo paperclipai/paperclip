@@ -233,6 +233,99 @@ describe("captureRunFailure", () => {
     expect(JSON.stringify(fingerprints)).not.toMatch(/workspace|timed out|plain failure/i);
   });
 
+  it("separates coded setup conflicts from each other and from uncoded ones", async () => {
+    const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
+    const { conflict } = await import("../errors.js");
+    const { collectRunFailureDiagnostics } = await import("../services/run-failure-diagnostics.js");
+    const setupFailure = (error: Error) => baseEvent({
+      errorCode: "setup_failed", agentAdapter: "paperclip_runner", errorMessage: error.message,
+      diagnostics: collectRunFailureDiagnostics({ resultJson: null } as Parameters<typeof collectRunFailureDiagnostics>[0],
+        { error, phase: "setup" }),
+    });
+
+    sentryModule.captureRunFailure(setupFailure(conflict("The workspace still has an unfinished writer or save operation.",
+      { code: "remote_workspace_writer_pending" })));
+    sentryModule.captureRunFailure(setupFailure(conflict("This workspace requires a supported remote execution environment.",
+      { code: "remote_workspace_execution_required" })));
+    sentryModule.captureRunFailure(setupFailure(conflict("The task workspace selection changed.")));
+
+    const prefix = ["setup_failed", "paperclip_runner", "setup"];
+    expect(captureException.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      [...prefix, "remote_workspace_writer_pending"],
+      [...prefix, "remote_workspace_execution_required"],
+      [...prefix, "exception:Error", "status:409"],
+    ]);
+    expect(captureException.mock.calls[0]![1]?.tags).toMatchObject({ root_error_code: "remote_workspace_writer_pending" });
+  });
+
+  it("separates coded lease-acquisition setup failures from the uncoded catch-all", async () => {
+    const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
+    const { EnvironmentRunError } = await import("../services/environment-run-orchestrator.js");
+    const { collectRunFailureDiagnostics } = await import("../services/run-failure-diagnostics.js");
+    const { pluginRunnerTaskCleanupError } = await import("../services/plugin-runner-task-cleanup-pending-error.js");
+    const setupFailure = (cause: Error) => {
+      const error = new EnvironmentRunError("lease_acquire_failed", `Failed to acquire lease: ${cause.message}`, { cause });
+      return baseEvent({
+        errorCode: "setup_failed", agentAdapter: "paperclip_runner", errorMessage: error.message,
+        diagnostics: collectRunFailureDiagnostics({ resultJson: null } as Parameters<typeof collectRunFailureDiagnostics>[0],
+          { error, phase: "setup" }),
+      });
+    };
+
+    sentryModule.captureRunFailure(setupFailure(pluginRunnerTaskCleanupError({
+      message: "Plugin Runner termination is unconfirmed; the saved lease requires cleanup",
+      reason: "credential_provider_mismatch", cleanupDiagnostic: { reason: "credential_provider_mismatch" },
+    })));
+    sentryModule.captureRunFailure(setupFailure(Object.assign(new Error("sandbox_snapshot_qualification_required: check failed"),
+      { code: "sandbox_snapshot_qualification_required" })));
+    sentryModule.captureRunFailure(setupFailure(new Error("an uncoded failure")));
+
+    const prefix = ["setup_failed", "paperclip_runner", "setup"];
+    expect(captureException.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      [...prefix, "plugin_runner_task_cleanup_failed"],
+      [...prefix, "sandbox_snapshot_qualification_required"],
+      [...prefix, "exception:Error"],
+    ]);
+  });
+
+  it("groups an opted-in refusal by its own code when the deepest cause has no code", async () => {
+    const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
+    const { collectRunFailureDiagnostics } = await import("../services/run-failure-diagnostics.js");
+    const setupFailure = (error: Error) => baseEvent({
+      errorCode: "setup_failed", agentAdapter: "paperclip_runner", errorMessage: error.message,
+      diagnostics: collectRunFailureDiagnostics({ resultJson: null } as Parameters<typeof collectRunFailureDiagnostics>[0],
+        { error, phase: "setup" }),
+    });
+    const refusal = (cause: unknown, groupsUncodedCause = true) => Object.assign(
+      new Error("native_plugin_recovery_termination_unconfirmed", { cause }),
+      { code: "native_plugin_recovery_termination_unconfirmed", ...(groupsUncodedCause ? { groupsUncodedCause } : {}) },
+    );
+
+    // Uncoded plain and HTTP causes take the refusal's code.
+    sentryModule.captureRunFailure(setupFailure(refusal(new Error("Pending cleanup teardown did not return a bound termination receipt."))));
+    sentryModule.captureRunFailure(setupFailure(refusal(Object.assign(new Error("conflict"), { status: 409 }))));
+    // A coded cause, including a numeric code, keeps its own grouping.
+    sentryModule.captureRunFailure(setupFailure(refusal(Object.assign(new Error("cleanup"), { code: "plugin_runner_task_cleanup_failed" }))));
+    sentryModule.captureRunFailure(setupFailure(refusal(Object.assign(new Error("rpc"), { name: "JsonRpcCallError", code: -32002 }))));
+    // Without the opt-in, an uncoded cause keeps the class-name fallback.
+    sentryModule.captureRunFailure(setupFailure(refusal(new Error("plain"), false)));
+
+    const prefix = ["setup_failed", "paperclip_runner", "setup"];
+    expect(captureException.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+      [...prefix, "native_plugin_recovery_termination_unconfirmed"],
+      [...prefix, "native_plugin_recovery_termination_unconfirmed"],
+      [...prefix, "plugin_runner_task_cleanup_failed"],
+      [...prefix, "exception:JsonRpcCallError", "code:-32002"],
+      [...prefix, "exception:Error"],
+    ]);
+    expect(captureException.mock.calls[0]![1]?.tags).toMatchObject({ root_error_code: "native_plugin_recovery_termination_unconfirmed" });
+    // The cause remains in the reported exception chain.
+    expect(captureException.mock.calls[0]![0]).toMatchObject({
+      message: "native_plugin_recovery_termination_unconfirmed",
+      cause: { message: "Pending cleanup teardown did not return a bound termination receipt." },
+    });
+  });
+
   it("separates native turn failures by their runner failure code", async () => {
     const { sentryModule, captureException } = await importFreshSentryWithGateOpen();
     const turnFailure = (provider: NonNullable<RunFailureEvent["diagnostics"]>["provider"]) => baseEvent({

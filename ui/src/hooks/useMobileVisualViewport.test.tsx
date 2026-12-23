@@ -138,3 +138,28 @@ it("releases keyboard sizing when zoom starts and the keyboard closes while zoom
   });
   expect(shell.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
 });
+
+it("reveals the mobile question field after keyboard resize and lets the user scroll afterwards", () => {
+  act(() => root.render(<Host />));
+  const shell = container.firstElementChild as HTMLElement;
+  shell.dataset.mobile = "true";
+  const page = document.createElement("div");
+  page.className = "tc-question-page";
+  const input = document.createElement("textarea");
+  input.scrollIntoView = vi.fn();
+  page.append(input);
+  shell.append(page);
+  input.focus();
+  viewport.height = 358;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(input.scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+  page.dispatchEvent(new Event("scroll"));
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(1);
+  input.blur();
+  input.focus();
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(2);
+  delete shell.dataset.mobile;
+  viewport.height = 340;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(input.scrollIntoView).toHaveBeenCalledTimes(2);
+});

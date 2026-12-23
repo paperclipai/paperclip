@@ -50,9 +50,13 @@ Paperclip should support explicit review and approval stages as first-class work
 
 Paperclip needs a clearer path from solo operator to real human teams. That means shared board access, safer collaboration, and a better model for several humans supervising the same autonomous company.
 
+### ✅ Private tasks and projects
+
+Work is company-open by default. A task or project can be marked private so its title, discussion, documents, attachments, work products, and agent run traces are limited to named participants. Privacy flows through descendants, private projects have their own member lists, and assignment or sharing grants stay independent. See [Private tasks and projects](doc/ISSUE-PRIVACY.md).
+
 ### ✅ Cloud / Sandbox agent support
 
-Sandbox provider plugins support remote execution while preserving the Paperclip control-plane model. Providers include E2B, Cloudflare, Daytona, Modal, Novita, and Kubernetes. Execution requires a configured provider and a compatible adapter; environment and isolated-workspace surfaces depend on instance settings.
+Sandbox provider plugins support remote execution while preserving the Paperclip control-plane model. Providers include E2B, Cloudflare, Daytona, Modal, Novita, boxd, exe.dev, and Kubernetes. Execution requires a configured provider and a compatible adapter; environment and isolated-workspace surfaces depend on instance settings.
 
 ### ✅ Artifacts & Work Products
 
@@ -112,11 +116,19 @@ Search tasks, comments, documents, agents, projects, and artifacts within compan
 
 ### ✅ Multi-Model & Multi-Harness Teams
 
-Choose models and supported harnesses per agent while keeping tasks, skills, and history in one organization. Built-in adapters cover Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Pi, Hermes, Grok, Kimi Code, OpenClaw, and process or HTTP integrations.
+Choose models and supported harnesses per agent while keeping tasks, skills, and history in one organization. Built-in adapters cover Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Pi, Hermes, Grok, Kimi Code, GitHub Copilot, Google Antigravity, OpenClaw, and process or HTTP integrations.
 
 ### 🟡 Memory / Knowledge
 
 Experimental memory connections support Mem0, Zep, Supermemory, Cognee, and Honcho. The optional LLM Wiki plugin provides another knowledge workflow. A broader memory and knowledge surface for companies, agents, and projects remains a direction for future work. See [memory connections](doc/connections/MEMORY.md) for setup and availability.
+
+### 🟡 Databases & Records
+
+Record Databases give a company structured state that outlives individual tasks: typed columns, natural keys, bidirectional relations, table and board views, Markdown record pages, task links, and permissions. Agents use the REST API, `pc records`, and the SDK. The browse-and-edit UI remains behind the `enableRecords` experiment. See [Record databases](doc/plans/2026-12-11-record-databases.md).
+
+### 🟡 Voice calls (Speko)
+
+The experimental Speko connection lets a configured agent answer and place task calls, with task-linked transcripts, call reports, and retention controls. It requires chat connectors, a public HTTPS address, and a Speko workspace. See [Speko](https://docs.paperclip.ing/connectors/speko/) for setup and limits.
 
 ### ⚪ MAXIMIZER MODE
 

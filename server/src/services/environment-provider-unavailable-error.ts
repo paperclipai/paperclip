@@ -192,3 +192,43 @@ export function findEnvironmentProviderUnavailableError(error: unknown): Environ
   }
   return null;
 }
+
+const UPSTREAM_TRANSIENT_HTTP_MESSAGE_RE = /^Request failed with status code (50[234])\b/i;
+
+/**
+ * Find a plugin/sandbox JsonRpcCallError carrying a transient upstream HTTP
+ * status (structured `data.httpStatus`/`statusCode`/`status`, validated acquire
+ * envelope, or an upstream HTTP client 502/503/504 status message) outside of
+ * `acquireLease`.
+ */
+export function findTransientEnvironmentRpcUnavailableError(error: unknown): EnvironmentProviderUnavailableError | null {
+  for (let cause = error, depth = 0; cause && depth < 4; cause = own(cause, "cause"), depth++) {
+    if (!(cause instanceof JsonRpcCallError)) continue;
+    const envelope = readEnvironmentAcquireErrorDiagnostic(cause);
+    const data = cause.data && typeof cause.data === "object" && !Array.isArray(cause.data)
+      ? cause.data as Record<string, unknown>
+      : null;
+    const structuredStatus = envelope?.httpStatus
+      ?? [data?.httpStatus, data?.statusCode, data?.status].find((v): v is number => typeof v === "number" && Number.isInteger(v));
+    if (structuredStatus !== undefined) {
+      if (!isRetryableEnvironmentHttpStatus(structuredStatus)) return null;
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { httpStatus: structuredStatus },
+        cause,
+      });
+    }
+    const match = UPSTREAM_TRANSIENT_HTTP_MESSAGE_RE.exec(cause.message);
+    if (match) {
+      const httpStatus = Number(match[1]);
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { httpStatus },
+        cause,
+      });
+    }
+  }
+  return null;
+}

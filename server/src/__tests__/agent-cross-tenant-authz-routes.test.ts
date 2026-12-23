@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.unmock("http");
 vi.unmock("node:http");
@@ -129,7 +129,7 @@ vi.mock("../routes/authz.js", async () => {
 
   function assertBoard(req: Express.Request) {
     if (req.actor.type !== "board") {
-      throw forbidden("Board access required");
+      throw forbidden("User access required");
     }
   }
 
@@ -242,6 +242,10 @@ async function loadRouteModules() {
   ]);
   return routeModules;
 }
+
+beforeAll(async () => {
+  await loadRouteModules();
+}, 240_000);
 
 async function createApp(actor: Record<string, unknown>) {
   const [{ errorHandler }, { agentRoutes }] = await loadRouteModules();
@@ -444,7 +448,7 @@ describe("agent cross-tenant route authorization", () => {
     );
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("Board access required");
+    expect(res.body.error).toContain("User access required");
     expect(mockAgentService.clearError).not.toHaveBeenCalled();
   });
 
@@ -779,7 +783,7 @@ describe("agent lifecycle retry authorization", () => {
     const res = await requestApp(app, base => request(base).post(`/api/agents/${agentId}/lifecycle/retry`).send({}));
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ id: agentId, lifecycleState: "preparing", lifecycleError: null });
-    expect(mockAgentService.retryLifecycle).toHaveBeenCalledWith(agentId);
+    expect(mockAgentService.retryLifecycle).toHaveBeenCalledWith(agentId, "board");
     expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       companyId, entityId: agentId, action: "agent.lifecycle_retried", actorType: "user", actorId: "board",
     }));

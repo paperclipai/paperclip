@@ -36,7 +36,7 @@ Use `/<company-prefix>/onboarding` to resume an existing company's agent setup;
 the unprefixed route starts at organization naming on self-hosted instances.
 Cloud-managed instances reuse their existing company for agent setup.
 
-First-agent onboarding offers only Claude and Codex, subject to instance adapter
+First-agent onboarding offers only Claude, Codex, and Grok, subject to instance adapter
 availability. Other providers remain available through Add agent after onboarding.
 A saved draft for another provider requires a new choice.
 
@@ -56,7 +56,7 @@ Automated: [onboarding browser suite](../../tests/e2e/onboarding.spec.ts) suppli
   the [verification skill](../../.agents/skills/verify-paperclip/SKILL.md). Run
   `node .agents/skills/verify-paperclip/scripts/onboarding-smoke.mjs --evidence-dir "$VERIFY_EVIDENCE_DIR"`.
   The helper opens `/onboarding` in a fresh self-hosted instance, enters a unique
-  name in `e.g. Northwind Labs`, and chooses `Continue`. The agent-name field must
+  name in the **Name** field, and chooses `Continue`. The agent-name field must
   appear and the saved company must have no invented goal. Reopen the
   company-prefixed onboarding route and reload; the agent step must appear
   without creating another company. Screenshots and a trace capture the real UI action and result.

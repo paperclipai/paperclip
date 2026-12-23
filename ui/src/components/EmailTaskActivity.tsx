@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "./QueryView";
-import type { EmailPublicationSummary } from "@paperclipai/shared";
+import type { EmailPublicationSummary, ExternalChannelBindingSummary } from "@paperclipai/shared";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -16,14 +16,24 @@ import { cn } from "@/lib/utils";
 export function EmailTaskActivity({
   companyId,
   issueId,
+  externalChannelBinding,
+  disabled = false,
 }: {
   companyId: string;
   issueId: string;
+  externalChannelBinding?: ExternalChannelBindingSummary | null;
+  disabled?: boolean;
 }) {
   const cache = useQueryClient();
   const threadKey = ["email-thread", companyId, issueId];
-  const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
-  const thread = useEmailThread(companyId, issueId);
+  const nonEmailChannelBound =
+    externalChannelBinding != null && externalChannelBinding.provider !== "agentmail";
+  const queryEnabled =
+    !disabled &&
+    Boolean(companyId && issueId) &&
+    !issueId.startsWith("chat:") &&
+    !nonEmailChannelBound;
+  const thread = useEmailThread(companyId, queryEnabled ? issueId : "");
   const threadView = useQueryView(thread);
   if (!queryEnabled) return null;
   if (threadView.kind === "stale" || threadView.kind === "ready") {

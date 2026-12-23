@@ -3154,11 +3154,12 @@ export class CapabilityLiveSession {
 
 export function capabilityInteractionKindFromMock(
   kind: CapabilityInteractionKind,
-): "ask_user_questions" | "request_confirmation" | "request_checkbox_confirmation" | "request_item_verdicts" | "suggest_tasks" {
+): "ask_user_questions" | "request_confirmation" | "request_checkbox_confirmation" | "request_item_verdicts" | "request_decision_view" | "suggest_tasks" {
   if (kind === "questions") return "ask_user_questions";
   if (kind === "confirmation") return "request_confirmation";
   if (kind === "checkbox") return "request_checkbox_confirmation";
   if (kind === "item_verdicts") return "request_item_verdicts";
+  if (kind === "decision_view") return "request_decision_view";
   return "suggest_tasks";
 }
 

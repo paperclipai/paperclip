@@ -84,6 +84,8 @@ function settledHoldAwaitingBlockedStatusCondition(runId: SQL | string): SQL {
   )!;
 }
 
+const NATIVE_SESSION_CLEANUP_QUARANTINED_LITERAL = sql.raw(`'${NATIVE_SESSION_CLEANUP_QUARANTINED.replaceAll("'", "''")}'`);
+
 /** Coordinators of completed-turn cleanup quarantines that still have a
  * settleable no-replay hold, or a settled hold whose task is still Blocked
  * with no recorded decision about that status. */
@@ -92,7 +94,7 @@ export function completedTurnCleanupHoldWhere(): SQL {
     isNull(nativeRunFinalizations.leaseOwner),
     sql`exists (select 1 from heartbeat_runs run where run.company_id = ${nativeRunFinalizations.companyId}
       and run.id = ${nativeRunFinalizations.runId} and run.runtime_mode = 'native' and run.status = 'failed'
-      and run.error_code = ${NATIVE_SESSION_CLEANUP_QUARANTINED} and ${COMPLETED_TURN_CHECKPOINT})`,
+      and run.error_code = ${NATIVE_SESSION_CLEANUP_QUARANTINED_LITERAL} and ${COMPLETED_TURN_CHECKPOINT})`,
     or(
       sql`exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${nativeRunFinalizations.companyId}
         and ${settleableHoldCondition(sql`${nativeRunFinalizations.runId}`)})`,

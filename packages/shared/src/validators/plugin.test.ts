@@ -26,9 +26,35 @@ function buildSandboxProviderManifest(driver: Record<string, unknown>) {
   };
 }
 
+it("validates ordered login drivers against the same manifest", () => {
+  const manifest = buildSandboxProviderManifest({ kind: "environment_driver", supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1 });
+  const key = manifest.environmentDrivers[0]!.driverKey;
+  expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: [key] }).success).toBe(true);
+  for (const preference of [[], [key, key], ["undeclared"]]) {
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, loginDriverPreference: preference }).success).toBe(false);
+  }
+  expect(pluginManifestV1Schema.safeParse({ ...buildSandboxProviderManifest({}), loginDriverPreference: [key] }).success).toBe(false);
+});
+
 describe("plugin capability constants", () => {
   it("exposes each capability once", () => {
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
+  });
+
+  it("includes telemetry.events.subscribe and validates manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("telemetry.events.subscribe");
+    const parsed = pluginManifestV1Schema.parse({
+      id: "example.telemetry-sink",
+      apiVersion: 1,
+      version: "0.1.0",
+      displayName: "Telemetry Sink",
+      description: "Receives host telemetry events.",
+      author: "Tests",
+      categories: ["automation"],
+      capabilities: ["telemetry.events.subscribe"],
+      entrypoints: { worker: "./dist/worker.js" },
+    });
+    expect(parsed.capabilities).toEqual(["telemetry.events.subscribe"]);
   });
 });
 
@@ -339,9 +365,50 @@ describe("plugin UI slot validators", () => {
     if (parsed.success) return;
     expect(parsed.error.issues.some((issue) => issue.message.includes("reserved by the host"))).toBe(true);
   });
+
+  it("accepts mountScope on appShellOverlay slots and rejects it on other slot types", () => {
+    const sessionSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "runtime-analytics",
+      displayName: "Analytics",
+      exportName: "AnalyticsRuntime",
+      mountScope: "session",
+    });
+    expect(sessionSlot.mountScope).toBe("session");
+
+    const shellSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "support-chat",
+      displayName: "Support",
+      exportName: "SupportChat",
+      mountScope: "shell",
+    });
+    expect(shellSlot.mountScope).toBe("shell");
+
+    const invalid = pluginUiSlotDeclarationSchema.safeParse({
+      type: "sidebar",
+      id: "bad-scope",
+      displayName: "Bad Scope",
+      exportName: "BadScope",
+      mountScope: "session",
+    });
+    expect(invalid.success).toBe(false);
+    if (invalid.success) return;
+    expect(invalid.error.issues[0]?.message).toBe("mountScope is only supported for appShellOverlay slots");
+  });
 });
 
 describe("sandbox provider capability declaration validators", () => {
+  it("bounds an optional per-agent concurrency default", () => {
+    for (const value of [1, 2, 50]) {
+      const parsed = pluginManifestV1Schema.parse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value }));
+      expect(parsed.environmentDrivers?.[0]?.defaultMaxConcurrentRuns).toBe(value);
+    }
+    for (const value of [0, 51, 1.5, "2"]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ defaultMaxConcurrentRuns: value })).success).toBe(false);
+    }
+  });
+
   it("preserves a declared acquisition budget and keeps it optional", () => {
     const parsed = pluginManifestV1Schema.parse(
       buildSandboxProviderManifest({ defaultAcquireTimeoutMs: 300_000 }),
@@ -557,6 +624,50 @@ describe("plugin task side-panel declarations", () => {
   it.each([[], [{ ...route, method: "POST" }], [{ ...route, auth: "agent" }], [{ ...route, companyResolution: { from: "query", key: "companyId" } }]].map(apiRoutes => ({ apiRoutes })))("requires a declared board GET route scoped to the supplied agent", ({ apiRoutes }) => {
     expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes }).success).toBe(false);
   });
+  describe("close path", () => {
+    const closePath = "/agents/:entityId/view/close";
+    const closing = { ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath } };
+    const closeRoute = { ...route, routeKey: "view.close", method: "POST", path: closePath };
+    const withClose = { ...manifest, ui: { slots: [closing] }, apiRoutes: [route, closeRoute] };
+    it("accepts an optional close path backed by an authorized POST route", () => {
+      expect(pluginManifestV1Schema.parse(withClose).ui?.slots?.[0]?.taskSidePanel?.closePath).toBe(closePath);
+      expect(pluginManifestV1Schema.parse(manifest).ui?.slots?.[0]?.taskSidePanel?.closePath).toBeUndefined();
+    });
+    it("accepts a close path that shares the availability path", () => {
+      const shared = { ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath: slot.taskSidePanel.availabilityPath } };
+      expect(pluginManifestV1Schema.safeParse({ ...manifest, ui: { slots: [shared] }, apiRoutes: [route, { ...route, routeKey: "view.close", method: "POST" }] }).success).toBe(true);
+    });
+    it.each(["https://example.test/:entityId", "//example/:entityId", "/../:entityId", "/agents/:entityId?redirect=elsewhere", "/agents/:agentId/close", ""])("rejects unsafe or unsupported close path %j", closePath => {
+      expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, taskSidePanel: { ...slot.taskSidePanel, closePath } }).success).toBe(false);
+    });
+    it.each([[route], [route, { ...closeRoute, method: "GET" }], [route, { ...closeRoute, method: "DELETE" }], [route, { ...closeRoute, auth: "agent" }], [route, { ...closeRoute, companyResolution: { from: "query", key: "companyId" } }], [route, { ...closeRoute, companyResolution: { from: "agent", param: "agentId" } }], [closeRoute]].map(apiRoutes => ({ apiRoutes })))("requires a declared board POST route scoped to the supplied agent", ({ apiRoutes }) => {
+      expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes }).success).toBe(false);
+    });
+  });
+});
+
+describe("plugin chat-embed declarations", () => {
+  const activation = { namespace: "example.runtime", activityKey: "view.opened" };
+  const slot = { type: "detailTab", id: "browser", displayName: "Browser", exportName: "BrowserTab", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/browser/availability", activation, preferInline: true } };
+  const route = { routeKey: "browser.availability", method: "GET", path: slot.chatEmbed.availabilityPath, auth: "board", capability: "api.routes.register", companyResolution: { from: "agent", param: "entityId" } };
+  const manifest = { id: "example.live-view", apiVersion: 1, version: "1.0.0", displayName: "Live view", description: "Live view", author: "Tests", categories: ["ui"], capabilities: ["ui.detailTab.register", "api.routes.register"], entrypoints: { worker: "worker.js", ui: "ui.js" }, ui: { slots: [slot] }, apiRoutes: [route] };
+  it("accepts a chatEmbed backed by an authorized board GET route and required activation", () => {
+    expect(pluginManifestV1Schema.parse(manifest).ui?.slots?.[0]?.chatEmbed).toEqual(slot.chatEmbed);
+  });
+  it("rejects chatEmbed without activation, on non-agent slots, or without matching board GET route", () => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, chatEmbed: { availabilityPath: slot.chatEmbed.availabilityPath } }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, entityTypes: ["issue"] }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, type: "page" }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes: [] }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes: [{ ...route, auth: "agent" }] }).success).toBe(false);
+  });
+  it("requires a declared board POST route when chatEmbed specifies closePath", () => {
+    const closePath = "/agents/:entityId/browser/close";
+    const closeRoute = { ...route, routeKey: "browser.close", method: "POST", path: closePath };
+    const withClose = { ...manifest, ui: { slots: [{ ...slot, chatEmbed: { ...slot.chatEmbed, closePath } }] } };
+    expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes: [route] }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes: [route, closeRoute] }).success).toBe(true);
+  });
 });
 
 
@@ -567,5 +678,119 @@ describe("agent environment slot requirements", () => {
   });
   it.each([{ agentEnvironmentDriver: "" }, { entityTypes: ["issue"] }, { entityTypes: ["agent", "issue"] }, { type: "page" }])("rejects unsupported requirements %j", patch => {
     expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, ...patch }).success).toBe(false);
+  });
+});
+
+describe("supported adapters", () => {
+  const taskDriver = { kind: "environment_driver", supportsTasks: true, supportsLoginPty: true, creationOperationVersion: 1 };
+  it("accepts a task driver that hosts the sign-in of every listed adapter", () => {
+    const parsed = pluginManifestV1Schema.parse(buildSandboxProviderManifest({ ...taskDriver,
+      supportedAdapters: ["claude_local", "codex_local", "grok_local", "copilot_runtime", "opencode_local"] }));
+    expect(parsed.environmentDrivers?.[0]?.supportedAdapters).toEqual(["claude_local", "codex_local", "grok_local", "copilot_runtime", "opencode_local"]);
+  });
+  it("rejects an adapter with a Paperclip sign-in on a driver that cannot host it", () => {
+    for (const driver of [{ ...taskDriver, supportsLoginPty: false }, { ...taskDriver, creationOperationVersion: undefined }]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, supportedAdapters: ["grok_local"] })).success).toBe(false);
+    }
+    expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsLoginPty: false,
+      supportedAdapters: ["copilot_runtime", "opencode_local"] })).success).toBe(true);
+  });
+  it("rejects the list outside a Runner task environment driver, and duplicates", () => {
+    for (const kind of ["sandbox_provider", undefined]) {
+      expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, kind, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
+    }
+    expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportsTasks: false, supportedAdapters: ["copilot_runtime"] })).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...taskDriver, supportedAdapters: ["claude_local", "claude_local"] })).success).toBe(false);
+  });
+});
+
+it("negotiates skill archives only for task drivers implementing version one", () => {
+  const driver = { kind: "environment_driver", supportsTasks: true, runtimeSkillPackagesVersion: 1 };
+  const accepts = (overrides: Record<string, unknown>) =>
+    pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, ...overrides })).success;
+  expect(accepts({})).toBe(true);
+  expect(accepts({ supportsTasks: false })).toBe(false);
+  expect(accepts({ runtimeSkillPackagesVersion: 2 })).toBe(true);
+  expect(accepts({ runtimeSkillPackagesVersion: 3 })).toBe(false);
+});
+
+describe("warm adapters", () => {
+  const taskDriver = { kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1 };
+  const accepts = (driver: Record<string, unknown>) => pluginManifestV1Schema.safeParse(buildSandboxProviderManifest(driver)).success;
+  it("accepts a list only on a warm Runner task driver, without duplicates", () => {
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, warmAdapters: ["antigravity_runtime", "antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, warmTaskVersion: undefined, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+    expect(accepts({ ...taskDriver, supportsTasks: false, warmAdapters: ["antigravity_runtime"] })).toBe(false);
+  });
+  it("accepts only names from supportedAdapters when the driver lists them", () => {
+    const supportedAdapters = ["antigravity_runtime", "acme_runtime"];
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["acme_runtime"] })).toBe(true);
+    expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["antigravity"] })).toBe(false);
+  });
+});
+
+describe("webhooks.broker.provide capability", () => {
+  const baseBrokerManifest = {
+    id: "example.webhook-broker",
+    apiVersion: 1 as const,
+    version: "1.0.0",
+    displayName: "Webhook Broker",
+    description: "Generic webhook broker plugin",
+    author: "Tests",
+    categories: ["connector" as const],
+    capabilities: ["webhooks.broker.provide" as const],
+    entrypoints: { worker: "dist/worker.js" },
+  };
+
+  it("accepts webhooks.broker.provide capability with or without webhookBroker channel declaration", () => {
+    expect(pluginManifestV1Schema.safeParse(baseBrokerManifest).success).toBe(true);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-forms", "github-app", "photon-receiver"] },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("requires webhooks.broker.provide when webhookBroker is declared and rejects duplicate or unknown channels", () => {
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        capabilities: ["http.outbound"],
+        webhookBroker: { channels: ["slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["unknown-channel"] },
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("mcp.broker.provide capability", () => {
+  it("includes mcp.broker.provide in PLUGIN_CAPABILITIES and accepts manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("mcp.broker.provide");
+    expect(
+      pluginManifestV1Schema.safeParse({
+        id: "example.mcp-broker",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "MCP Broker",
+        description: "Generic MCP broker plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["mcp.broker.provide"],
+        entrypoints: { worker: "dist/worker.js" },
+      }).success,
+    ).toBe(true);
   });
 });

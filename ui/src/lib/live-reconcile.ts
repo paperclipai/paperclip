@@ -1,5 +1,7 @@
 import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
+import { isFreshOnlyStatusCardQueryKey } from "./status-cards-queries";
+import { isFreshOnlyToolQueryKey } from "./tools-queries";
 
 /**
  * Instance- and person-level reads that no company live event updates.
@@ -19,6 +21,7 @@ export const LIVE_EVENT_FREE_QUERY_KEYS: readonly QueryKey[] = [
   queryKeys.instance.generalSettings,
   queryKeys.instance.experimentalSettings,
   queryKeys.plugins.uiContributions,
+  queryKeys.cloud.stacks,
   ["workspace-preferences"],
   ["sidebar-preferences"],
   // A setup checklist's prompt token and URLs: created once per setup, never changed by an event
@@ -29,13 +32,36 @@ export const LIVE_EVENT_FREE_QUERY_KEYS: readonly QueryKey[] = [
 /** How long the reads above stay fresh. A window-focus refetch runs at most this often. */
 export const LIVE_EVENT_FREE_STALE_TIME_MS = 5 * 60_000;
 
-function startsWith(key: QueryKey, prefix: QueryKey) {
-  return prefix.length <= key.length && prefix.every((part, index) => part === key[index]);
+export function startsWithQueryKey(key: QueryKey, prefix: QueryKey) {
+  return prefix.length <= key.length && prefix.every((part, index) =>
+    Object.is(part, key[index]) || JSON.stringify(part) === JSON.stringify(key[index]),
+  );
+}
+
+function isFreshOnlyVisibilityQueryKey(key: QueryKey): boolean {
+  return isFreshOnlyStatusCardQueryKey(key) || isFreshOnlyToolQueryKey(key);
 }
 
 /** Whether a socket reconcile should refresh this query. */
 export function isLiveReconciledQuery(query: Pick<Query, "queryKey">) {
-  return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWith(query.queryKey, prefix));
+  return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWithQueryKey(query.queryKey, prefix));
+}
+
+function isQueryStaleNow(query: Pick<Query, "isStale"> & Partial<Pick<Query, "isStaleByTime" | "observers">>): boolean {
+  if (query.isStale()) return true;
+  if (typeof query.isStaleByTime !== "function" || !Array.isArray(query.observers)) return false;
+  return query.observers.some((observer) => {
+    const staleTime = observer.options?.staleTime;
+    return typeof staleTime === "number" ? query.isStaleByTime!(staleTime) : false;
+  });
+}
+
+export function isVisibilityReconciledQuery(
+  query: Pick<Query, "queryKey" | "isStale"> & Partial<Pick<Query, "isStaleByTime" | "observers">>,
+) {
+  if (!isLiveReconciledQuery(query)) return false;
+  if (isFreshOnlyVisibilityQueryKey(query.queryKey)) return isQueryStaleNow(query);
+  return true;
 }
 
 /** Gives the event-free reads a longer stale time, so tab focus does not refetch them each time. */

@@ -1,7 +1,16 @@
-import type { ToolConnectionHealthStatus } from "@paperclipai/shared";
+import {
+  UPSTREAM_MCP_OAUTH_FAILURE_CODES,
+  type ToolConnectionHealthStatus,
+} from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../../../errors.js";
+import { isUpstreamCredentialRejection } from "../../connectors/rest-transport.js";
+import { CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { mcpConnectionFailureReason, retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import type { ActorInfo } from "../types.js";
+
+const PRESERVED_UPSTREAM_FAILURE_CODES: ReadonlySet<string> = new Set(
+  UPSTREAM_MCP_OAUTH_FAILURE_CODES,
+);
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -26,6 +35,9 @@ export function isCallerAuthorizationFailure(error: unknown, actor?: ActorInfo):
     && asRecord(error.details).code === "agent_authorization_required";
 }
 
+/** A reviewed REST provider answered 401 or 403 to the connection's token. */
+export const CONNECTOR_CREDENTIAL_REJECTED_CODE = "connector_credential_rejected";
+
 export function healthFailureHttpStatus(failure: {
   status: ToolConnectionHealthStatus;
   code: string;
@@ -40,15 +52,41 @@ export function healthFailureHttpStatus(failure: {
   if (failure.code === "agent_authorization_required" || failure.code === "agent_authorization_ambiguous") return 422;
   if (failure.code === "github_installation_required") return 422;
   if (failure.code === "composio_broker_retired") return 422;
+  if (failure.code === CREDENTIAL_DESTINATION_CHANGED) return 422;
   if (failure.code === "tool_connection_transport_unsupported") return 422;
   if (failure.code === "cognee_access_unverified" || failure.code === "memory_api_key_rejected") return 422;
   if (failure.code.endsWith("_endpoint_rejected")) return 422;
   if (isAwsConfigurationFailureCode(failure.code)) return 422;
+  if (isGitHubAppConfigurationFailureCode(failure.code)) return 422;
+  if (ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(failure.code)) return 422;
+  if (OAUTH_CLIENT_SETUP_FAILURE_CODES.has(failure.code)) return 422;
+  if (failure.code === CONNECTOR_CREDENTIAL_REJECTED_CODE) return 422;
   return 502;
 }
 
+/**
+ * The connection or this server has no usable OAuth client for the provider.
+ * An administrator fixes this in setup, so it is not a server fault.
+ */
+const OAUTH_CLIENT_SETUP_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "oauth_client_not_configured",
+  "oauth_client_registration_unavailable",
+  "oauth_manual_client_required",
+  "oauth_instance_client_endpoint_mismatch",
+]);
+
+const ONEPASSWORD_CREDENTIAL_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "onepassword_credential_invalid",
+  "onepassword_auth_expired",
+  "onepassword_access_denied",
+]);
+
 function isAwsConfigurationFailureCode(code: string): boolean {
   return code.startsWith("aws_") && code !== "aws_unavailable";
+}
+
+function isGitHubAppConfigurationFailureCode(code: string): boolean {
+  return code.startsWith("github_app_") && code !== "github_app_unavailable";
 }
 
 export const UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE =
@@ -84,7 +122,7 @@ export function sanitizeHttpFailure(error: unknown): {
     if (code === "tool_connection_transport_unsupported") {
       return { status: "error", message: error.message, code };
     }
-    if (code === "composio_broker_retired") {
+    if (code === "composio_broker_retired" || code === CREDENTIAL_DESTINATION_CHANGED) {
       return { status: "error", message: error.message, code };
     }
     if (typeof code === "string" && code.startsWith("remote_http_")) {
@@ -117,7 +155,23 @@ export function sanitizeHttpFailure(error: unknown): {
     if (typeof code === "string" && isAwsConfigurationFailureCode(code)) {
       return { status: "error", message: error.message, code };
     }
+    if (typeof code === "string" && isGitHubAppConfigurationFailureCode(code)) {
+      return { status: "error", message: error.message, code };
+    }
+    if (typeof code === "string" && ONEPASSWORD_CREDENTIAL_FAILURE_CODES.has(code)) {
+      return { status: "error", message: error.message, code };
+    }
+    if (typeof code === "string" && OAUTH_CLIENT_SETUP_FAILURE_CODES.has(code)) {
+      return { status: "error", message: error.message, code };
+    }
     if (code === "aws_unavailable") return { status: "degraded", message: error.message, code };
+    if (code === "github_app_unavailable") return { status: "degraded", message: error.message, code };
+    // A reviewed REST provider refused the customer's token. Keep the
+    // provider's reconnect message; the HTTP status says it is setup, not a
+    // Paperclip outage.
+    if (isUpstreamCredentialRejection(error)) {
+      return { status: "error", message: error.message, code: CONNECTOR_CREDENTIAL_REJECTED_CODE };
+    }
     if (typeof code === "string" && code.startsWith("vercel_connect_")) {
       return {
         status:
@@ -135,6 +189,13 @@ export function sanitizeHttpFailure(error: unknown): {
       code === "oauth_refresh_superseded" ||
       code === "oauth_refresh_outcome_unknown"
     ) {
+      return {
+        status: "error",
+        message: error.message,
+        code,
+      };
+    }
+    if (typeof code === "string" && PRESERVED_UPSTREAM_FAILURE_CODES.has(code)) {
       return {
         status: "error",
         message: error.message,

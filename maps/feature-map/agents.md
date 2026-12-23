@@ -16,7 +16,7 @@ Agent access: [companion](../agent-access-map/agents.md).
 
 - `hire`: `agents/hire` — choose identity, harness, model, and required account settings; edit
   reporting relationships through the agent configuration afterward.
-- `grok-bot`: `agents/grok-bot` — experimental existing-Bot agent setup through remote OAuth, routine credentials, and an authenticated two-way challenge; current contact, stop and explicit recovery.
+- `grok-bot`: `agents/grok-bot` — connect an existing Grok Bot through remote OAuth, routine credentials, and an authenticated two-way challenge. Check contact, stop work, and recover the connection.
 - `instructions`: `agents/instructions` — edit agent configuration and instruction files with durable revisions.
 - `organization`: `agents/organization` — inspect and change reporting relationships through supported controls.
 - `primary-agent`: `agents/primary-agent` — choose a personal primary agent for the company, confirm replacement, and inspect its roster/sidebar and task/chat defaults.
@@ -330,7 +330,7 @@ Sources: [Managed-agent CLI](../../cli/src/commands/managed-agent.ts), [profile 
 
 Choose **Invite an external agent → Grok Bot**, identify the Bot by its desktop name, connect its remote MCP plugin, configure a webhook-only routine, and verify delivery plus authenticated reply. Save & exit resumes the same agent. Keep pairing codes in browser authorization and routine credentials in Paperclip’s fields. A working Bot web URL is not required.
 
-Prerequisites: authenticated public HTTPS, Assistant connections (MCP), Paperclip Runner and Grok Bot experimental settings. Cloud uses its normal managed Runner environment. Provider usage is unknown. Routine uncertainty blocks new assignments until explicit inspection and recovery; stopping work revokes Paperclip authority without confirming remote termination.
+Use an authenticated public HTTPS instance with Assistant connections (MCP) and Paperclip Runner. An instance administrator enables **Grok Bot** in **Settings → General**. If Paperclip Runner is off, enable it in **Settings → Experimental**. Contact the hosting operator if either required setting is managed or hidden. Cloud uses its normal managed Runner environment. Provider usage is unknown. Routine uncertainty blocks new assignments until explicit inspection and recovery. Stopping work revokes Paperclip authority without confirming remote termination.
 
 Evidence: source implementation and focused protocol tests; real provider assigned/proactive workflows and deployed managed acceptance remain release gates.
 ### Documentation scope: Agents, organization, and runtime setup

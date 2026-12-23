@@ -1,134 +1,102 @@
 {
   "schema": "paperclip.antigravity_distribution.v1",
-  "version": "1.5.2",
+  "version": "1.5.19",
+  "build": "1.5.19-4821414830800896",
+  "environment": {
+    "AGY_CLI_DISABLE_AUTO_UPDATE": "1"
+  },
   "platforms": {
     "darwin-arm64": {
-      "url": "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.2-darwin-arm64.zip",
-      "archiveSha256": "123a16d5c40a8ac99e20f01a62b68dd860fd96b1c528dfb8eaa37ca8733d4845",
-      "closureSha256": "ab9df40a64806a8e1812234ce5331e04d1c6b5f8c7e5bdbb456cd645e58c5aad",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/darwin-arm/cli_mac_arm64.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archiveSize": 85928527,
+      "archiveSha512": "d798b1b2f91eb88a43c304ea5075db13cb069f01219c3b9f370037dc2c89d7e6c36ee96f160f9019947c1f5b55e744d8102e8303271d618f70d71cdb0911b213",
+      "archiveSha256": "4f1603c9de8c993a83a12ec06b7342b6fb7c27853e9d9fb6c786286461d1ff50",
+      "archiveMember": "antigravity",
+      "closureSha256": "83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c",
       "provisioning": "verified-closure",
-      "executable": "agy_acp_server.par",
-      "args": [],
+      "executable": "agy",
+      "executableSha512": "f09f2667e63863e28fecce2aca3af7298107f4c568a2b702aa9a23b81bbc42c9d06fa11ab54aaaa324269c0e36898c7660d5564b57404b3e4e170464b842a0cc",
+      "args": [
+        "acp"
+      ],
       "entries": [
         {
-          "path": "agy_acp_server.par",
-          "sha256": "c716c4a665f3cdc1f2be40f3545be9e95b7433cd07cc536485a14a85d6570a59",
-          "size": 178875248,
-          "executable": true
-        },
-        {
-          "path": "localharness_external",
-          "sha256": "31ec5f444b8c849ddb14da1c0893a87dddab60f1d5e282b79db36dc41b2521ab",
-          "size": 129208672,
+          "path": "agy",
+          "sha256": "757cf6cc4e88ca128a797d8275991537af0cc7943fbefc1c207332d32aabf0f7",
+          "size": 229574304,
           "executable": true
         }
-      ],
-      "vendorEntries": [
-        {
-          "path": "agy_acp_server.par",
-          "sha256": "4cea3c96875a4bb66a1c136d972b5cfdc5f7c91579ff7b9cbfc158a4358270bc",
-          "size": 179921328,
-          "executable": true
-        },
-        {
-          "path": "localharness_external",
-          "sha256": "31ec5f444b8c849ddb14da1c0893a87dddab60f1d5e282b79db36dc41b2521ab",
-          "size": 129208672,
-          "executable": true
-        }
-      ],
-      "vendorClosureSha256": "d03a6f593b6400c4b41d33a1732f842b6ff887a50727fadecb38ee67eac7336b",
-      "patchVersion": "1.5.2-paperclip.2",
-      "admissionSourceSha256": "358998c3a120b92beb7a7332c60616e8a550bddc6ee3485dfbf636dbbb0ca3a8"
+      ]
     },
     "darwin-x64": {
-      "url": "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.2-darwin-x86_64.zip",
-      "archiveSha256": "92addb5580577b5356d35484d72d1a113d9c5312ad766bcb304983aa8e3fbb06",
-      "provisioning": "inventory-only",
-      "executable": "agy_acp_server.par",
-      "args": []
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/darwin-x64/cli_mac_x64.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archiveSize": 91516270,
+      "archiveSha512": "c989fa40e36858cecebaa1223ed93fbb9aaaba6fbaf3697d5d397cd451b4eea9ba7cebb3b5a6faf8ddec6dbce3730bdfda98b1c182062a522a7b9ea875d30894",
+      "archiveSha256": "a8507272963d5a93f18bede59f6ba1efc29f6978a193a4ee5c9ad39a247b993e",
+      "archiveMember": "antigravity",
+      "closureSha256": "4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca",
+      "provisioning": "verified-closure",
+      "executable": "agy",
+      "executableSha512": "6b8633f851feb0176a5fc01363e1a6bcc4cfa9844c36fce691687b5ecf6b9fca27af9c524163e23c1260caf5f4f0e50c2d6a26c6d8f5f56072a4d4d80a43ba2b",
+      "args": [
+        "acp"
+      ],
+      "entries": [
+        {
+          "path": "agy",
+          "sha256": "f991bce221d115f5fb3e1fae509d6f22aeaa68a904c05f236749dc20fe5ac1dc",
+          "size": 239536144,
+          "executable": true
+        }
+      ]
     },
     "linux-x64": {
-      "url": "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip",
-      "archiveSha256": "99dd8612450805011619d7b8447ce374c289e00549d8557f36790e1dd6256852",
-      "closureSha256": "be35d65a32667550b5474588d705e6987a813e2fa619cf5db7d82d141c3c05fb",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/linux-x64/cli_linux_x64.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archiveSize": 103658205,
+      "archiveSha512": "8160da6ceef2b7b62bb4a630b54b3fb4ee5283377509230736880c4ba4815e848a25cf346954a98134b647eb2f5d34e0364e77fbf74367ffd7dc29c525ddd82d",
+      "archiveSha256": "971a4aa707fb0886d4e1df5f1f50bad7b01aa492d0b1f13df4ea7402e96dae90",
+      "archiveMember": "antigravity",
+      "closureSha256": "8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6",
       "provisioning": "verified-closure",
-      "executable": "agy_acp_server.par",
+      "executable": "agy",
+      "executableSha512": "10f05a1b1fc8550860efd13f929c706dbd21f3bb1e7688780a22643e1a64f532f44f3f01050c977678cdb8aa9eadeaa45f9bebd38e9b9bc0fee1e007e6495e37",
       "args": [
-        "--uid="
+        "acp"
       ],
       "entries": [
         {
-          "path": "agy_acp_server.par",
-          "sha256": "69dc28c074628da7fdb3f26160850b7e7567458abdab0c81ca0e3c3ad5bac1dd",
-          "size": 714384320,
-          "executable": true
-        },
-        {
-          "path": "localharness_external",
-          "sha256": "072fc497e7814b0e25a7d80109bceddacd815eb351d2e48ce579a05510e0cfdf",
-          "size": 139194456,
+          "path": "agy",
+          "sha256": "1030610322de110757a2e4b811187ba06ff14a81a8f1cb10ac66935690250cbe",
+          "size": 281375456,
           "executable": true
         }
-      ],
-      "vendorEntries": [
-        {
-          "path": "agy_acp_server.par",
-          "sha256": "f472860b79c4816a32817e589afdb01cec0ca731e5fa428eae873b14be12387f",
-          "size": 714384320,
-          "executable": true
-        },
-        {
-          "path": "localharness_external",
-          "sha256": "072fc497e7814b0e25a7d80109bceddacd815eb351d2e48ce579a05510e0cfdf",
-          "size": 139194456,
-          "executable": true
-        }
-      ],
-      "vendorClosureSha256": "f1572eb45e2c3617527b0b31622fee555bc78ebfc1293614f02ae74aac770f7f",
-      "patchVersion": "1.5.2-paperclip.2",
-      "admissionSourceSha256": "358998c3a120b92beb7a7332c60616e8a550bddc6ee3485dfbf636dbbb0ca3a8"
+      ]
     },
     "linux-arm64": {
-      "url": "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip",
-      "archiveSha256": "e729e05ef54ef0763e48900032466b47fa7c9939cde257f93ba49410ab577acb",
-      "closureSha256": "46c36293779283c1f933eb438a143d116421a331f614601c754f1b94d9dc171a",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.19-4821414830800896/linux-arm/cli_linux_arm64.tar.gz",
+      "archiveFormat": "tar.gz",
+      "archiveSize": 94382838,
+      "archiveSha512": "eeecedfc2a63af281e245d73bb69f949a17c6d3ebcd3d023220056ddcc05e204a00d1d0ea77f68741b2fc15a1f66f740bc0e3bf800d734721c60938e61653010",
+      "archiveSha256": "aa316ff45b0d40b49ed83d29e3865857fca0c125f350fbb9d3c1cb9a640b49c4",
+      "archiveMember": "antigravity",
+      "closureSha256": "abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e",
       "provisioning": "verified-closure",
-      "executable": "agy_acp_server.par",
+      "executable": "agy",
+      "executableSha512": "bba25cfd06f672e755f4e8a99b18f860ce7f074ca8b157eec91a738e1275922d795c35aec958b63c4f2ed014d153662434ea5580e3e00768875ca09f2352ba93",
       "args": [
-        "--uid="
+        "acp"
       ],
       "entries": [
         {
-          "path": "agy_acp_server.par",
-          "sha256": "93b1280744a8ce256574a1be1e02898530c7ea9aab48cbbbb429130be3030d8b",
-          "size": 721649155,
-          "executable": true
-        },
-        {
-          "path": "localharness_external",
-          "sha256": "06b2fcf3c20d76cec15fc9db952731a2058356311e0760cb818feeabca6d6f91",
-          "size": 132598576,
+          "path": "agy",
+          "sha256": "f7eb360ab67f74f8307302fc5948775155be3a68b65763fe3c62aceda728a968",
+          "size": 263475936,
           "executable": true
         }
-      ],
-      "vendorEntries": [
-        {
-          "path": "agy_acp_server.par",
-          "sha256": "748dda64d889552943b5527c78aa2804b4e2b9fed7501ae63eb0890ad539380e",
-          "size": 721649155,
-          "executable": true
-        },
-        {
-          "path": "localharness_external",
-          "sha256": "06b2fcf3c20d76cec15fc9db952731a2058356311e0760cb818feeabca6d6f91",
-          "size": 132598576,
-          "executable": true
-        }
-      ],
-      "vendorClosureSha256": "99486e12ff9cb7f8ce2c3a582051bb1f5fa101173881a515c6c7b29a4bfd4730",
-      "patchVersion": "1.5.2-paperclip.2",
-      "admissionSourceSha256": "358998c3a120b92beb7a7332c60616e8a550bddc6ee3485dfbf636dbbb0ca3a8"
+      ]
     }
   }
 }

@@ -13,6 +13,7 @@ import {
   aiConnectionCatalogSlug,
   aiConnectionMetadataSchema,
   centsToUnits,
+  hidesCompanySection,
   unitsToCents,
 } from "@paperclipai/shared";
 import { applyCostCorrectionInTransaction } from "./accounting-corrections.js";
@@ -23,10 +24,12 @@ import type { AuthorizationActor } from "./authorization.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { budgetServiceInTransaction } from "./budgets.js";
+import { isCloudManagedInstance } from "./cloud-instance.js";
 import { createCostEventInTransaction } from "./costs.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fastResponseReceipt, runTextGenerationProvider, type FastResponseOutcome } from "./fast-response-provider.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { getHiddenSettings } from "./settings-visibility.js";
 import type {
   ResponsibilitySummaryFeature,
   ResponsibilitySummaryGenerationRequest,
@@ -72,6 +75,12 @@ export function responsibilitySummaryModelGenerator(db: Db, options: { provider?
 
   /** The fast-response configuration and the reader's use of its connection, or a closed reason. */
   async function resolve(executor: Db, companyId: string, userId: string, lock = false) {
+    if (
+      isCloudManagedInstance() ||
+      hidesCompanySection(getHiddenSettings(), "company.connections.fastResponses")
+    ) {
+      throw new SummaryUnavailable("not_configured");
+    }
     if (!(await instanceSettingsService(executor).getExperimental()).enableFastResponses) throw new SummaryUnavailable("disabled");
     const query = executor.select().from(companyFastResponses).where(eq(companyFastResponses.companyId, companyId));
     const [config] = await (lock ? query.for("share") : query);

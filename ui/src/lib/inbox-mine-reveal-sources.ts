@@ -1,5 +1,5 @@
 import type { Approval, InboxDismissal, JoinRequest } from "@paperclipai/shared";
-import { isApprovalVisibleInMine } from "./inbox";
+import { isApprovalVisibleInMine, type InboxIssueColumn } from "./inbox";
 
 /**
  * The approvals, join requests and dismissals that Mine showed on its last
@@ -60,4 +60,68 @@ export function readMineRevealSources(value: unknown, userId: string | null, com
   if (record.userId !== userId || record.companyId !== companyId || record.incomplete) return null;
   if (!Array.isArray(record.approvals) || !Array.isArray(record.joinRequests) || !Array.isArray(record.dismissals)) return null;
   return record as MineRevealSources;
+}
+
+export interface InboxOptionalRevealDeps {
+  tab: "mine" | "recent" | "unread" | "blocked" | "all";
+  groupBy: "none" | "type" | "assignee" | "project" | "workspace";
+  visibleColumns: ReadonlySet<InboxIssueColumn>;
+  availableColumns: ReadonlySet<InboxIssueColumn>;
+  hasSearchQuery: boolean;
+  hasExternalObjectFilter: boolean;
+  approvalCount: number;
+  joinRequestCount: number;
+  failedRunCount: number;
+}
+
+/**
+ * Decides which auxiliary reads actually affect rendered rows in Inbox so the
+ * initial reveal does not block behind optional metadata (experimental
+ * settings, projects, agents, or dismissals when there are no dismissible
+ * non-issue items) while preserving layout stability whenever a column, group,
+ * filter, or non-issue row depends on that source.
+ */
+export function resolveInboxOptionalRevealBlockers(deps: InboxOptionalRevealDeps) {
+  const workspaceColumnVisible = deps.visibleColumns.has("workspace") && deps.availableColumns.has("workspace");
+  const projectColumnVisible = deps.visibleColumns.has("project") && deps.availableColumns.has("project");
+  const assigneeOrCreatorColumnVisible =
+    (deps.visibleColumns.has("assignee") && deps.availableColumns.has("assignee")) ||
+    (deps.visibleColumns.has("kickedOffBy") && deps.availableColumns.has("kickedOffBy"));
+
+  const settingsAffectRows =
+    deps.groupBy === "workspace" ||
+    deps.visibleColumns.has("workspace") ||
+    deps.hasSearchQuery ||
+    deps.hasExternalObjectFilter;
+
+  const workspaceDataAffectsRows =
+    deps.groupBy === "workspace" ||
+    workspaceColumnVisible ||
+    deps.hasSearchQuery;
+
+  const projectsAffectRows =
+    deps.groupBy === "project" ||
+    deps.groupBy === "workspace" ||
+    projectColumnVisible ||
+    workspaceColumnVisible ||
+    deps.hasSearchQuery;
+
+  const agentsAffectRows =
+    deps.groupBy === "assignee" ||
+    assigneeOrCreatorColumnVisible ||
+    deps.hasSearchQuery ||
+    deps.approvalCount > 0 ||
+    deps.failedRunCount > 0;
+
+  const dismissalsAffectRows =
+    deps.tab !== "blocked" &&
+    (deps.approvalCount > 0 || deps.joinRequestCount > 0 || deps.failedRunCount > 0);
+
+  return {
+    settingsAffectRows,
+    workspaceDataAffectsRows,
+    projectsAffectRows,
+    agentsAffectRows,
+    dismissalsAffectRows,
+  };
 }

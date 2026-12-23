@@ -4,8 +4,26 @@ import { AI_PROVIDERS, type AiAuthMethod, type AiProvider } from "./ai-connectio
 const CLOUD_TRIAL_AUTH_METHODS = ["subscription", "api_key"] as const;
 
 export const CLOUD_TRIAL_EXHAUSTED_ERROR_CODE = "cloud_trial_exhausted" as const;
+export const CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE = "cloud_trial_work_requires_model" as const;
 export const CLOUD_TRIAL_DEFAULT_MODEL = "openrouter/openai/gpt-6-luna" as const;
 export const CLOUD_TRIAL_DEFAULT_LIMIT_USD_CENTS = 100 as const;
+
+export const ONBOARDING_FLOW_FLAG_KEY = "onboarding-flow" as const;
+export const DEFAULT_ONBOARDING_VARIANT = "baseline" as const;
+export const FREE_INFERENCE_ONBOARDING_VARIANT = "free_inference_1" as const;
+export type OnboardingVariant = string;
+
+export function normalizeOnboardingVariant(raw?: string | null): OnboardingVariant {
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : DEFAULT_ONBOARDING_VARIANT;
+}
+
+export function isFreeInferenceOnboardingVariant(variant?: string | null): boolean {
+  return normalizeOnboardingVariant(variant) === FREE_INFERENCE_ONBOARDING_VARIANT;
+}
+
+export const CLOUD_TRIAL_GATE_REASONS = ["exhausted", "work_requires_model"] as const;
+export type CloudTrialGateReason = (typeof CLOUD_TRIAL_GATE_REASONS)[number];
 
 /**
  * Canonical starter-trial model normalizer used across onboarding seed, UI,
@@ -35,11 +53,29 @@ export interface CloudTrialBlockedRunSummary {
   failedAt: string;
 }
 
+export interface CloudTrialHeldIssueSummary {
+  id: string;
+  identifier: string | null;
+  title: string;
+  assigneeAgentId: string | null;
+  heldAt: string;
+}
+
 export interface CloudTrialInferenceStatus {
   enabled: boolean;
+  /** Assigned onboarding experiment variant ("baseline", "free_inference_1", or future variants). */
+  onboardingVariant: OnboardingVariant;
   provider: "openrouter";
   status: CloudTrialInferenceState;
   reason?: string;
+  /** Active connect-model gate reason, or null when unblocked. */
+  gateReason: CloudTrialGateReason | null;
+  /** True when trial-only LLM/chat runs are blocked until the user connects a model provider. */
+  llmBlocked: boolean;
+  /** Issue IDs created while on trial-only inference whose execution is held until model connection. */
+  heldIssueIds: string[];
+  /** Human-readable summaries of held tasks/subtasks for modal copy. */
+  heldIssues: CloudTrialHeldIssueSummary[];
   limitUsdCents: number;
   spentUsdCents: number;
   remainingUsdCents: number;
@@ -82,6 +118,7 @@ export const cloudTrialTelemetryEventSchema = z.discriminatedUnion("event", [
   z.object({
     event: z.literal("modal_shown"),
     trialAgentCount: z.number().int().nonnegative().max(1000),
+    gateReason: z.enum(CLOUD_TRIAL_GATE_REASONS).optional(),
   }).strict(),
 ]);
 
@@ -101,6 +138,7 @@ export interface MigrateCloudTrialAgentsResult {
   agents: MigratedCloudTrialAgentSummary[];
   resumedRunIds: string[];
   resumedIssueId: string | null;
+  resumedIssueIds: string[];
 }
 
 export interface CloudTrialMigrationTarget {

@@ -2,9 +2,11 @@ import {
   bindRunnerLaunchResources,
   createRunnerProviderLaunch,
   runnerLaunchRequirementsDigest,
+  type PreparedRunnerProviderLaunch,
   type RunnerProviderLaunchRequirements,
 } from "./runner-provider-launch.js";
-import { coldAdmissionTimeoutMs, describeRunnerCommandStall, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
+import { coldAdmissionTimeoutMs, describeRunnerCommandStall, releasedResumeAdmissionTimeoutMs, revertUnattachedRelaunchRotation, RUNNER_MAX_STOPPED_CREDIT_MS, RUNNER_POST_STOP_GRACE_MS, RunnerStallLedger, waitForRunnerCommand } from "./runnerd-codex-transport.js";
+import { runnerRecoveryFailureClass } from "../contracts/harness-driver.js";
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -1034,6 +1036,36 @@ it("reopens Copilot with the current registered files after collecting the previ
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+it("retargets OpenCode command and proxy args to the current controller launch profile on rotation", () => {
+  const identity = {
+    runnerInstanceId: "runner", environmentLeaseId: "lease",
+    runId: "next-run", normalizedSessionId: "session", turnId: "turn", itemId: "item",
+  };
+  const provider = {
+    kind: "opencode", provider: "opencode", driver: "opencode_server",
+    command: "/old-workspace/node", args: ["/old-workspace/opencode-app-server-proxy.cjs"],
+    cwd: "/workspace", model: "openai/gpt-5", instructions: "Complete the task.",
+  };
+  const payload = runnerdRecoveryInternals.rotatedRunAttachPayload(
+    { runAttachTemplate: { provider } },
+    identity,
+    null,
+    undefined,
+    undefined,
+    undefined,
+    { command: "/new-pack/node", args: ["/new-pack/opencode-app-server-proxy.cjs"] },
+  );
+  expect(payload.provider).toMatchObject({
+    kind: "opencode",
+    command: "/new-pack/node",
+    args: ["/new-pack/opencode-app-server-proxy.cjs"],
+  });
+  expect(provider.command).toBe("/old-workspace/node");
+  expect(runnerdRecoveryInternals.rotatedRunAttachPayload(
+    { runAttachTemplate: { provider } }, identity, null, undefined,
+  ).provider).toEqual(provider);
+});
+
 it("refreshes Cloud instructions on cold rotation without replacing the pinned launch profile", () => {
   const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "next-run", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
   const provider = { kind: "cursor_cloud", provider: "cursor_cloud", instructions: "Prior instructions.", command: "/pinned/node", args: ["/pinned/proxy.cjs"], model: "pinned-model", conversationMode: "task" };
@@ -1529,6 +1561,24 @@ it("infers a remote provider turn until its own terminal event is durable", () =
   ).toBe(false);
 });
 
+it("holds a run terminal only while the run's last turn waits for the provider's own next turn", () => {
+  const event = (eventType: string, payload: Record<string, unknown> = {}, runId = "run") => ({ eventType, envelope: { runId, payload: { payload } } });
+  const waiting = event("turn.completed", { awaitingProviderTurn: true });
+  const held = (...events: ReturnType<typeof event>[]) => runnerdRecoveryInternals.runnerHoldsRunTerminal(events, "run");
+  expect(held(event("turn.started"), waiting)).toBe(true);
+  expect(held(event("turn.started"), waiting, event("turn.started", { origin: "provider" }), waiting)).toBe(true);
+  expect(held(waiting, event("item.completed", { kind: "usage" }))).toBe(true);
+  expect(held(waiting, event("run.terminal", {}, "earlier"))).toBe(true);
+  expect(held()).toBe(false);
+  expect(held(event("turn.completed"))).toBe(false);
+  expect(held(waiting, event("run.terminal"))).toBe(false);
+  expect(held(waiting, event("turn.started", { origin: "provider" }))).toBe(false);
+  expect(held(waiting, event("turn.completed"))).toBe(false);
+  expect(held(waiting, event("turn.interrupted"))).toBe(false);
+  expect(held(event("turn.completed", { awaitingProviderTurn: true }, "earlier"))).toBe(false);
+  expect(held(event("turn.failed", { awaitingProviderTurn: true }))).toBe(false);
+});
+
 it("accepts only the observed provider start correlated by the command result", () => {
   const requestedTurnId = "turn_lab_0123456789abcdef0123456789abcdef";
   expect(
@@ -1635,6 +1685,139 @@ it("settles a restored turn from the runner's reconciled result terminal", () =>
   expect(recovered([event("session.reconciled", { previousProviderTurnId: "turn-1", activeProviderTurnId: "turn-1" }), runTerminal], "turn-1")).toBeNull();
   expect(recovered([reconciled, event("turn.started", { providerTurnId: "turn-2" }), runTerminal], "turn-1")).toBeNull();
   expect(recovered([runTerminal], "turn-1")).toBeNull();
+});
+
+it("recovers a persisted active turn that turn.stop explicitly ended before suspension", () => {
+  const { runnerdStoppedTurnTerminal: stoppedTerminal } = runnerdRecoveryInternals;
+  const stopCommand = (
+    overrides: Partial<Parameters<typeof stoppedTerminal>[0][number]> = {},
+  ): Parameters<typeof stoppedTerminal>[0][number] => ({
+    type: overrides.type ?? "turn.stop",
+    status: overrides.status ?? "completed",
+    result:
+      overrides.result !== undefined
+        ? overrides.result
+        : {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-1",
+              reason: "turn.stop",
+              providerExitConfirmed: true,
+            },
+          },
+  });
+  const event = (eventType: string, payload: Record<string, unknown>, runId = "run-1") => ({
+    eventType,
+    envelope: { runId, payload: { payload } },
+  });
+
+  expect(stoppedTerminal([stopCommand()], "turn-1")).toEqual({
+    status: "failed",
+    error: {
+      code: "provider_turn_lost_on_restore",
+      recoverable: true,
+      message: "The runner stopped this turn before suspension without a recorded terminal.",
+    },
+  });
+
+  // When a non-fallback run.result.proposed was already committed for that turn
+  // before suspension, recovery settles it as completed rather than restarting.
+  expect(
+    stoppedTerminal(
+      [stopCommand()],
+      "turn-1",
+      [
+        event("turn.started", { providerTurnId: "turn-1" }),
+        event("run.result.proposed", { summary: "Done." }),
+      ],
+      "run-1",
+    ),
+  ).toEqual({ status: "completed", error: null });
+
+  // A runner fallback proposal must not disguise an incomplete stopped turn as completed.
+  expect(
+    stoppedTerminal(
+      [stopCommand()],
+      "turn-1",
+      [
+        event("turn.started", { providerTurnId: "turn-1" }),
+        event("run.result.proposed", { runnerFallback: true, summary: "Fallback." }),
+      ],
+      "run-1",
+    ),
+  ).toEqual({
+    status: "failed",
+    error: {
+      code: "provider_turn_lost_on_restore",
+      recoverable: true,
+      message: "The runner stopped this turn before suspension without a recorded terminal.",
+    },
+  });
+
+  // Fail closed when proof of stopping this exact turn is absent or superseded.
+  expect(stoppedTerminal([stopCommand()], "")).toBeNull();
+  expect(stoppedTerminal([stopCommand({ status: "failed" })], "turn-1")).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "already_settled",
+              providerTurnId: null,
+              providerExitConfirmed: true,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-1",
+              providerExitConfirmed: false,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand({
+          result: {
+            result: {
+              status: "stopped",
+              providerTurnId: "turn-other",
+              providerExitConfirmed: true,
+            },
+          },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
+  expect(
+    stoppedTerminal(
+      [
+        stopCommand(),
+        stopCommand({
+          type: "turn.start",
+          status: "completed",
+          result: { result: { providerTurnId: "turn-1" } },
+        }),
+      ],
+      "turn-1",
+    ),
+  ).toBeNull();
 });
 
 it("carries the provider-turn wait marker on a recovered turn terminal only when the PRP turn.completed has it", () => {
@@ -2752,6 +2935,42 @@ it("requires a remote OpenCode executable before resolving controller dependenci
   })).toBe("/provider-pack/opencode");
 });
 
+it("allows macOS remote provider paths inside the admitted pack root while rejecting leaked controller paths", () => {
+  const macRuntimeRoot = "/Users/remote-user/Paperclip/.paperclip-workspaces/ws/.paperclip-runtime/paperclip-runner";
+  const macPackRoot = `${macRuntimeRoot}/provider-pack`;
+  const macSessionFilesystemRoot = `${macRuntimeRoot}/sessions/${"a".repeat(64)}/filesystem`;
+  const macPreinstalledPackRoot = "/Users/remote-user/.local/share/paperclip-runner/provider-pack";
+  const macPackPaths = [
+    ["provider Node", `${macPackRoot}/node_modules/node/bin/node`],
+    ["OpenCode proxy", `${macPackRoot}/dist/cli/opencode-app-server-proxy.cjs`],
+    ["OpenCode executable", `${macPackRoot}/node_modules/opencode-ai/bin/opencode`],
+  ] as const;
+  expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+    macPackRoot,
+    macPackPaths,
+  )).not.toThrow();
+  expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+    macPreinstalledPackRoot,
+    [["provider Node", `${macPreinstalledPackRoot}/node_modules/node/bin/node`]],
+  )).not.toThrow();
+
+  for (const [admittedPackRoot, badPath] of [
+    [undefined, "/Users/controller/node"],
+    ["/workspace/.paperclip-runtime/paperclip-runner/provider-pack", "/Users/controller/node"],
+    [macSessionFilesystemRoot, `${macPackRoot}/node_modules/node/bin/node`],
+    [macPackRoot, "/Users/controller/node"],
+    [macPackRoot, `${macPackRoot}-other/node`],
+    [macPackRoot, `${macPackRoot}/../../other/node`],
+    ["/", "/Users/controller/node"],
+    ["Users/remote-user/provider-pack", "/Users/remote-user/provider-pack/node"],
+  ] as const) {
+    expect(() => runnerdLaunchProfileInternals.assertRemoteProviderPathsNotControllerHost(
+      admittedPackRoot,
+      [["provider Node", badPath]],
+    )).toThrow("runner_remote_provider_artifact_incompatible: provider Node path belongs to the controller host");
+  }
+});
+
 it("derives the ACPX package authority only from the verified dist/cli layout", () => {
   const runnerPackageRoot = fileURLToPath(new URL("../..", import.meta.url));
   expect(
@@ -2964,6 +3183,7 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
       },
       opencodeCommand: "/provider-pack/opencode",
       opencodeRuntimeDirectory: "/isolated/session/opencode",
+      harnessStateDirectory: "/durable/harness-state",
     },
     identity: {
       runnerInstanceId: "runner-1",
@@ -2980,6 +3200,7 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
   expect(environment).toMatchObject({
     PAPERCLIP_OPENCODE_PERMISSION_MODE: "deny",
     PAPERCLIP_OPENCODE_RUNTIME_DIR: "/isolated/session/opencode",
+    PAPERCLIP_RUNNER_HARNESS_STATE_DIR: "/durable/harness-state",
     PAPERCLIP_RUNNER_INSTANCE_ID: "runner-1",
     PAPERCLIP_RUN_ID: "run-1",
     PAPERCLIP_NORMALIZED_SESSION_ID: "session-1",
@@ -3019,6 +3240,7 @@ it("preserves OpenCode runtime bindings when a durable runner is respawned", () 
   expect(defaultPermissionEnvironment.PAPERCLIP_OPENCODE_PERMISSION_MODE).toBe(
     "allow",
   );
+  expect(defaultPermissionEnvironment).not.toHaveProperty("PAPERCLIP_RUNNER_HARNESS_STATE_DIR");
 });
 
 it("passes the configured Codex API key only through the provider process environment", () => {
@@ -3092,6 +3314,52 @@ it("passes only the Anthropic credential to Claude Managed runnerd", () => {
   expect(environment.PAPERCLIP_NATIVE_MCP_NAME).toBeUndefined();
   expect(environment.PAPERCLIP_NATIVE_MCP_URL).toBeUndefined();
   expect(environment.PAPERCLIP_NATIVE_MCP_TOKEN).toBeUndefined();
+  expect(environment.PAPERCLIP_API_KEY).toBeUndefined();
+  expect(environment.DATABASE_URL).toBeUndefined();
+});
+
+it("forwards direct OpenCode provider API keys without leaking Paperclip controller credentials", () => {
+  const environment = createCapabilityRunnerdProviderEnvironment({
+    provider: "opencode",
+    options: {
+      provider: "opencode",
+      environment: {
+        PATH: "/bin",
+        OPENROUTER_API_KEY: "openrouter-canary",
+        OPENAI_API_KEY: "openai-canary",
+        ANTHROPIC_API_KEY: "anthropic-canary",
+        GEMINI_API_KEY: "gemini-canary",
+        GOOGLE_GENERATIVE_AI_API_KEY: "google-genai-canary",
+        XAI_API_KEY: "xai-canary",
+        GROQ_API_KEY: "groq-canary",
+        OPENCODE_API_KEY: "opencode-canary",
+        PAPERCLIP_API_KEY: "must-not-reach-provider",
+        DATABASE_URL: "must-not-reach-provider",
+      },
+    },
+    identity: {
+      runnerInstanceId: "runner-1",
+      environmentLeaseId: "lease-1",
+      runId: "run-1",
+      normalizedSessionId: "session-1",
+      turnId: "turn-1",
+      itemId: "item-1",
+    },
+    codexHome: "/isolated/codex-home",
+    runtimeContextPath: "/isolated/runtime-context.json",
+    hasRuntimeContext: false,
+  });
+  expect(environment).toMatchObject({
+    PATH: "/bin",
+    OPENROUTER_API_KEY: "openrouter-canary",
+    OPENAI_API_KEY: "openai-canary",
+    ANTHROPIC_API_KEY: "anthropic-canary",
+    GEMINI_API_KEY: "gemini-canary",
+    GOOGLE_GENERATIVE_AI_API_KEY: "google-genai-canary",
+    XAI_API_KEY: "xai-canary",
+    GROQ_API_KEY: "groq-canary",
+    OPENCODE_API_KEY: "opencode-canary",
+  });
   expect(environment.PAPERCLIP_API_KEY).toBeUndefined();
   expect(environment.DATABASE_URL).toBeUndefined();
 });
@@ -3252,6 +3520,24 @@ it.each([
     expect(environment.DATABASE_URL).toBeUndefined();
   },
 );
+
+it.each([
+  ["codex", undefined, null], ["grok", undefined, null], ["antigravity", undefined, null], ["antigravity", "GEMINI_API_KEY", "ambiguous"], ["claude", undefined, "require a supported ACPX profile"],
+  ["codex", "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET", "ambiguous"], ["codex", "OPENAI_API_KEY", "ambiguous"],
+  ["codex", "CODEX_API_KEY", "ambiguous"], ["grok", "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "ambiguous"], ["grok", "XAI_API_KEY", "ambiguous"],
+] as const)("checks a %s host credential file beside %s before filtering", (agent, conflicting, error) => {
+  const prepare = () => createCapabilityRunnerdProviderEnvironment({
+    provider: "acpx",
+    options: { provider: "acpx", acpxAgent: agent, environment: {
+      PATH: "/bin", PAPERCLIP_ACPX_AUTH_JSON_FILE: "/host/auth.json", ...(conflicting ? { [conflicting]: "conflicting-canary" } : {}),
+    } },
+    identity: { runnerInstanceId: "runner-1", environmentLeaseId: "lease-1", runId: "run-1", normalizedSessionId: "session-1", turnId: "turn-1", itemId: "item-1" },
+    codexHome: "/isolated/codex-home", runtimeContextPath: "/isolated/runtime-context.json", hasRuntimeContext: false,
+    acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+  });
+  if (error) expect(prepare).toThrow(error);
+  else expect(prepare().PAPERCLIP_ACPX_AUTH_JSON_FILE).toBe("/host/auth.json");
+});
 
 it("does not bind ambient candidate credentials from an inherited or caller-supplied marker", () => {
   const forged = createAcpxCredentialBinding({ CURSOR_API_KEY: "ambient-secret" }, "cursor", "session-1")!;
@@ -3447,7 +3733,11 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
         await authority.start();
         registered.add(authority);
       }
-      return { release: releaseRoute, checkpoint };
+      return {
+        release: releaseRoute,
+        checkpoint,
+        activate: () => { configuration = authority.store.state.runAttachTemplate; },
+      };
     },
     runnerProcessLauncher: spec => {
       const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
@@ -3568,6 +3858,128 @@ it.each(["reuse", "large-instructions", "rotated-recovery", "removed-context", "
   // Up to three closes run under the 10s production close budget. Keep a close
   // regression visible as its settlement error, not as a bare test timeout.
 }, 60_000);
+
+it.each(["restored-checkpoint", "missing-binding", "policy-mismatch"] as const)(
+  "recovers exact-authority environment-prepared launch without local launch-preparation.json (%s)",
+  async mode => {
+    const root = await mkdtemp(join(tmpdir(), "runner-environment-fresh-recovery-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = { version: "0.3.0", digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}` };
+    const context = assignedRuntimeContext("/controller-only/skill", "/controller-only/instructions");
+    const coreInstructions = composeNativeSystemInstructions(context, "Agent instructions");
+    const resolved = structuredClone(context);
+    resolved.instructions.bundle.rootPath = "/guest/.agents";
+    resolved.skills[0]!.bundle.rootPath = "/guest/.agents/skills/assigned";
+    const materialize = vi.spyOn(runtimeMaterializer, "prepareIsolatedCodexHome").mockRejectedValue(new Error("unexpected Core materialization"));
+    const discover = vi.spyOn(codexCommandRuntime, "resolveCodexCommand").mockImplementation(() => { throw new Error("unexpected Core discovery"); });
+    const registered = new WeakSet<object>();
+    const prepareLaunch = vi.fn(async (requirements: RunnerProviderLaunchRequirements, recovery?: PreparedRunnerProviderLaunch) => {
+      if (recovery) return recovery;
+      return {
+        configurationId: `owned-${requirements.identity.runId}`,
+        requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+        provider: createRunnerProviderLaunch(
+          requirements.runtimeContext === null ? requirements : bindRunnerLaunchResources(requirements, resolved),
+          {
+            options: { codexArgs: fakeCodexArgs(root) }, root, cwd: root, codexHome: "/guest/.codex",
+            codexCommand: fakeCodex, providerNodeCommand: process.execPath,
+            opencodeProxyPath: "", acpxSidecarPath: "",
+          },
+        ),
+      };
+    });
+    const create = (overrides: Partial<Parameters<typeof createCapabilityRunnerdCodexTransport>[0]> = {}) =>
+      createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        runnerArtifact: artifact,
+        stateDirectory: root,
+        runtimeContext: context,
+        prpIdentity: {
+          runnerInstanceId: "runner-prepared",
+          environmentLeaseId: "lease-prepared",
+          runId: "run-prepared",
+          normalizedSessionId: "session-prepared",
+          turnId: "turn-prepared",
+          itemId: "item-prepared",
+        },
+        prepareLaunch,
+        controlPlaneRegistration: async authority => {
+          if (!registered.has(authority)) {
+            await authority.start();
+            registered.add(authority);
+          }
+          return { release: vi.fn(), checkpoint: vi.fn() };
+        },
+        runnerProcessLauncher: spec => {
+          const child = spawn(binary, [...spec.args], { env: spec.environment, stdio: "ignore" });
+          return {
+            child,
+            completion: new Promise((resolveExit, reject) => {
+              child.once("error", reject);
+              child.once("exit", (code, signal) => resolveExit({ code, signal, stdout: "", stderr: "" }));
+            }),
+          };
+        },
+        ...overrides,
+      });
+
+    const initial = create();
+    try {
+      const opened = await initial.transport.request("thread/start", {
+        cwd: "/controller-only/workspace",
+        model: "selected-model",
+        baseInstructions: coreInstructions,
+        dynamicTools: codexSemanticToolSpecs(),
+      });
+      expect(opened.thread).toHaveProperty("id");
+      await initial.transport.close();
+
+      // Simulate a fresh server container that restored control-plane-state.json
+      // from Postgres without the controller-local launch-preparation.json file.
+      await rm(join(root, "launch-preparation.json"));
+      if (mode === "missing-binding") {
+        const statePath = join(root, "control-plane", "control-plane-state.json");
+        const state = JSON.parse(await readFile(statePath, "utf8"));
+        delete state.preparedLaunchConfigurations;
+        await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+      }
+      prepareLaunch.mockClear();
+
+      const recovered = create(mode === "policy-mismatch" ? { disableCodexWebSearch: true } : {});
+      try {
+        if (mode === "missing-binding") {
+          await expect(recovered.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id }))
+            .rejects.toThrow("runner_launch_recovery_requirements_unavailable");
+          expect(prepareLaunch).not.toHaveBeenCalled();
+          return;
+        }
+        if (mode === "policy-mismatch") {
+          await expect(recovered.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id }))
+            .rejects.toThrow("runner_prepared_launch_requirements_mismatch");
+          expect(prepareLaunch).not.toHaveBeenCalled();
+          return;
+        }
+        await recovered.transport.request("thread/read", { threadId: (opened.thread as { id: string }).id });
+        expect(prepareLaunch).toHaveBeenCalledTimes(1);
+        expect(prepareLaunch.mock.calls[0]![1]).toMatchObject({
+          configurationId: "owned-run-prepared",
+        });
+        const rehydrated = JSON.parse(await readFile(join(root, "launch-preparation.json"), "utf8"));
+        expect(rehydrated.entries[0]).toMatchObject({
+          prepared: { configurationId: "owned-run-prepared" },
+        });
+      } finally {
+        await recovered.transport.close().catch(() => undefined);
+      }
+    } finally {
+      await initial.transport.close().catch(() => undefined);
+      materialize.mockRestore();
+      discover.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
 
 it("rejects an environment-prepared policy change before registration or process launch", async () => {
   const root = await mkdtemp(join(tmpdir(), "runner-environment-policy-"));
@@ -3892,6 +4304,36 @@ it("binds a durable semantic result to the active provider turn", () => {
       reportedWorkDisposition: "done",
     },
   });
+});
+
+it("strips runnerFallback from rehydrated results and marks them with the process-local fallback symbol", () => {
+  const notification = rehydrateRunnerdResultNotification(
+    {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      runnerFallback: true,
+    },
+    "opened-thread-1",
+    "provider-turn-1",
+    "item-fallback-1",
+  );
+  expect(notification).toMatchObject({
+    threadId: "opened-thread-1",
+    turnId: "provider-turn-1",
+    itemId: "item-fallback-1",
+    result: {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+    },
+  });
+  expect("runnerFallback" in (notification.result as Record<string, unknown>)).toBe(false);
+  expect(
+    Object.getOwnPropertySymbols(notification).some(
+      (sym) =>
+        sym.description === "paperclip.runnerd.synthesized-fallback"
+        && (notification as Record<PropertyKey, unknown>)[sym] === true,
+    ),
+  ).toBe(true);
 });
 
 it.each(["summary", "detail"])("preserves canonical reasoning %s deltas without publishing assistant text", (channel) => {
@@ -4283,6 +4725,35 @@ it("recovers provider readiness from an already-committed journal without replay
       },
     ]),
   ).toEqual(persistedReady);
+});
+
+it("preserves a model refusal through the native hello turn and confirms cleanup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-model-access-probe-"));
+  const command = join(root, "provider.cjs");
+  const cleanup = vi.fn(async () => {});
+  await writeFile(command, `
+    const { spawn } = require('node:child_process');
+    const child = spawn(${JSON.stringify(fakeCodex)}, ${JSON.stringify(fakeCodexArgs(root, "--fail-turn-immediately"))}, { stdio: ['pipe', 'pipe', 'pipe'] });
+    process.stdin.pipe(child.stdin);
+    child.stderr.pipe(process.stderr);
+    require('node:readline').createInterface({ input: child.stdout }).on('line', line => {
+      const event = JSON.parse(line);
+      if (event.params?.turn?.status === 'failed') event.params.turn.error = {
+        message: JSON.stringify({ error: { code: 'model_not_found', message: 'Fixture model is unavailable to this account' } })
+      };
+      process.stdout.write(JSON.stringify(event) + String.fromCharCode(10));
+    });
+    process.on('SIGTERM', () => child.kill('SIGTERM'));
+    child.on('exit', code => process.exit(code ?? 1));
+  `);
+  try {
+    await expect(probeNativeRunnerEnvironment({ runtimeDirectory: root, provider: "codex", model: "gpt-test",
+      environment: { PATH: process.env.PATH, OPENAI_API_KEY: "inert-probe-key" }, timeoutMs: 10_000,
+      transportOptions: { runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: process.execPath,
+        codexArgs: [command], sourceCodexHome: "" }, onCleanupConfirmed: cleanup,
+    })).rejects.toMatchObject({ providerFailure: { category: "model_unavailable", providerCode: "model_not_found" } });
+    expect(cleanup).toHaveBeenCalledOnce();
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 it("keeps the Copilot authentication launch requirements free of Codex search policy", async () => {
@@ -5656,6 +6127,56 @@ it("surfaces a runner exit while provider-ingress readiness is still pending", a
   }
 });
 
+it("confirms runner exit and closes cleanly when pre-dispatch staging rejects before launch", async () => {
+  const neverReady = new Promise<void>(() => undefined);
+  const stagingTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    runnerProcessLauncher: () => ({
+      child: {
+        pid: undefined,
+        exitCode: null,
+        signalCode: null,
+        kill: () => true,
+      },
+      completion: Promise.reject(stagingTimeout),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_128,
+        listenPath: "/api/runner/v1/connect/run-ingress-pre-dispatch-timeout",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({
+    success: true,
+    contentItems: [],
+  }));
+  let closedCleanly = false;
+  try {
+    await expect(
+      bundle.transport.request("thread/start", {
+        cwd: tmpdir(),
+        dynamicTools: [],
+      }),
+    ).rejects.toThrow(
+      "runner_ingress_unavailable: runnerd process failed: The operation was aborted due to timeout",
+    );
+  } finally {
+    await bundle.transport.close();
+    closedCleanly = true;
+  }
+  expect(closedCleanly).toBe(true);
+  expect(bundle.evidence().runnerExited).toBe(true);
+  expect(bundle.transport.runnerExitConfirmed?.()).toBe(true);
+});
+
 function processAlive(pid: number | null | undefined): boolean {
   if (!pid) return false;
   try {
@@ -5737,6 +6258,9 @@ it.each([
     expect(recorded.members.map((member: [number, number]) => member[0])).toContain(jobPid);
     if (!journal) await rm(lineage, { recursive: true, force: true });
     process.kill(runnerPid!, "SIGKILL");
+    const runnerStatePath = join(stateDirectory, "runner", "runner-state.json");
+    const saved = JSON.parse(await readFile(runnerStatePath, "utf8"));
+    await writeFile(runnerStatePath, JSON.stringify({ ...saved, diagnostics: [...saved.diagnostics, "transport reconnect scheduled"] }), { mode: 0o600 });
     await expect(
       Promise.race([
         notifications.next(),
@@ -5794,6 +6318,13 @@ it.each([
       // Nothing was signalled without proof.
       expect(processAlive(jobPid)).toBe(true);
     }
+    // The close says how the Runner ended and what its own saved state holds.
+    const suspension = "runner did not prove durable suspension before checkpoint: ";
+    const unanswered = diagnostics.find((message) => message.startsWith(suspension));
+    expect(JSON.parse(unanswered!.slice(suspension.length))).toMatchObject({
+      runnerExited: true, runnerSignal: "SIGKILL", failureCode: "native_runner_process_exited",
+      runnerNotes: expect.arrayContaining(["transport reconnect scheduled"]),
+    });
   } finally {
     for (const pid of [jobPid, providerPid, orphanPid]) {
       if (pid && processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
@@ -5885,6 +6416,10 @@ describe("cold process admission budget", () => {
     expect(coldAdmissionTimeoutMs("acpx", "claude", true)).toBe(60_000);
     expect(coldAdmissionTimeoutMs("acpx", "claude", false)).toBe(30_000);
   });
+  it("bounds a cold ACPX Antigravity session.open at 60 seconds", () => {
+    expect(coldAdmissionTimeoutMs("acpx", "antigravity", true)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("acpx", "antigravity", false)).toBe(30_000);
+  });
   it("bounds a cold OpenCode restore at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("opencode", undefined, true)).toBe(60_000);
   });
@@ -5936,6 +6471,29 @@ it.each(["RPC failed: Private provider explanation.", "failed to start ACPX prov
   // Runner composes the ACPX rejection from closed codes, so its classification stays reportable.
   if (message.startsWith("failed to start ACPX provider")) expect((failure as Error).message).toContain(message);
   else expect((failure as Error).message).toContain('"message":"Provider request failed"');
+});
+
+it.each([
+  ["ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH", "private sidecar detail", "provider_state_incompatible"],
+  ["ACPX_ADMISSION_IDENTITY", "ACPX recovery identity does not match the persisted runtime record", "provider_state_incompatible"],
+  ["ACPX_ADMISSION_IDENTITY", "private admission error", undefined],
+])("preserves the restore decision through provider failure redaction (%s, %s)", async (code, message, expected) => {
+  const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
+    category: "unknown", message: "private provider detail", retryability: "unknown" };
+  const result = { commandType: "run.attach", status: "failed", result: {
+    code: "command_execution_failed", message: providerFailure.message, providerFailure,
+    sidecarRejection: { command: "session.open", code, message },
+  } };
+  const failure: unknown = await waitForRunnerCommand({
+    type: "run.attach", deadline: Date.now() + 1000, abortOnClose: true,
+    isClosed: () => false, throwIfFailed: () => {}, command: () => ({ status: "failed", result }),
+    runnerHasExited: async () => false, failureCode: () => "startup_failed",
+  }).catch(error => error);
+  expect(runnerRecoveryFailureClass(failure)).toBe(expected);
+  expect(failure).toHaveProperty("message", `PRP command run.attach failed: ${JSON.stringify({
+    commandType: "run.attach", status: "failed",
+    result: { code: "command_execution_failed", classification: expected, message: "Provider request failed" },
+  })}`);
 });
 
 it("reports a generic failure when an ACPX rejection does not match Runner's closed text", async () => {
@@ -6192,5 +6750,16 @@ describe("a Runner command that gets no answer", () => {
     expect(describeRunnerCommandStall({ now, connectedRunners: 0, disconnectedForMs: 125_400, commandId: "command-1",
       commands: [command(1, "session.snapshot", "pending", "2026-11-12T07:13:00.000Z")], committedEvents: [] }))
       .toBe("runner disconnected 125s; pending ahead 0; last runner event none");
+  });
+});
+
+describe("releasedResumeAdmissionTimeoutMs", () => {
+  it("combines bootstrap ticket TTL with cold provider admission while keeping live warm attach at 30s", () => {
+    expect(releasedResumeAdmissionTimeoutMs("codex", undefined)).toBe(90_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "claude")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "antigravity")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("acpx", "pi")).toBe(120_000);
+    expect(releasedResumeAdmissionTimeoutMs("opencode", undefined)).toBe(120_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(30_000);
   });
 });

@@ -347,11 +347,27 @@ export function classifyChatPublicationError(
     return { kind: "failed", reason };
   }
 
+  const normalizedReason = reason.toLowerCase();
+  const hasTelegramMigrationTarget =
+    (typeof error === "object" &&
+      error !== null &&
+      typeof (error as { migrateToChatId?: unknown }).migrateToChatId === "string") ||
+    normalizedReason.includes("group chat was upgraded to a supergroup");
+  if (hasTelegramMigrationTarget) {
+    return {
+      kind: "retry",
+      retryAfterMs: Math.min(15_000, 2 ** Math.max(0, attempt) * 1_000),
+      reason,
+    };
+  }
+
   if (
     names.includes("ResourceNotFoundError") ||
     codes.includes("NOT_FOUND") ||
     status === 404 ||
     status === 410 ||
+    normalizedReason.includes("message to edit not found") ||
+    normalizedReason.includes("message can't be edited") ||
     [
       "channel_not_found",
       "channel_is_archived",
@@ -361,7 +377,7 @@ export function classifyChatPublicationError(
       "thread_not_found",
     ].some((platformCode) => platformCodes.includes(platformCode)) ||
     (names.includes("NetworkError") &&
-      reason.toLowerCase().includes("resource not found during"))
+      normalizedReason.includes("resource not found during"))
   ) {
     return { kind: "resource_unavailable", reason };
   }

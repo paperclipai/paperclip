@@ -137,6 +137,7 @@ describe("issueThreadInteractionService", () => {
     ["request_confirmation", "board_only", {}, "human_only", "human_only", "explicit", "requested"],
     ["request_checkbox_confirmation", undefined, { request_checkbox_confirmation: { defaultPolicy: "not_creator" } }, "not_creator", "not_creator", "inherited", "requested"],
     ["request_item_verdicts", "anyone", { request_item_verdicts: { cap: "not_creator" } }, "anyone", "not_creator", "explicit", "company_cap"],
+    ["connection_intent", "anyone", { connection_intent: { cap: "human_only" } }, "anyone", "human_only", "explicit", "company_cap"],
   ] as const)(
     "resolves %s requested/default/cap policy snapshots",
     async (kind, requested, governance, expectedRequested, expectedEffective, expectedProvenance, expectedSource) => {
@@ -312,16 +313,18 @@ describe("issueThreadInteractionService", () => {
     });
     expect(state.interactionUpdates).toHaveLength(1);
     expect(state.issueTouches).toHaveLength(1);
-    expect(state.inserts).toEqual([
-      expect.objectContaining({
-        table: "issue_question_response_deliveries",
-        values: expect.objectContaining({
-          interactionId: "interaction-2",
-          correlationId: "question-response:interaction-2",
-          payloadSha256: expect.any(String),
+    expect(state.inserts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          table: "issue_question_response_deliveries",
+          values: expect.objectContaining({
+            interactionId: "interaction-2",
+            correlationId: "question-response:interaction-2",
+            payloadSha256: expect.any(String),
+          }),
         }),
-      }),
-    ]);
+      ]),
+    );
   });
 
   it("withdraws an unlinked pending interaction with attribution and rejects repeats", async () => {

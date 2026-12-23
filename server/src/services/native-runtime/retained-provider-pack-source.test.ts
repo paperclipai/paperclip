@@ -476,3 +476,13 @@ it("refuses an oversized historical layer specification before any target effect
   expect(input.runner.syncIn).not.toHaveBeenCalled();
   expect(await fs.readFile(path.join(input.targetPath, "marker"), "utf8")).toBe("untouched");
 });
+
+it("refuses a historical archive-only pack before clearing the target when runner lacks syncIn", async () => {
+  const input = await fixture();
+  await fs.mkdir(input.targetPath);
+  await fs.writeFile(path.join(input.targetPath, "marker"), "untouched");
+  const runnerWithoutSyncIn = { execute: input.runner.execute } as never;
+  await expect(upload(input, { runner: runnerWithoutSyncIn })).rejects.toThrow("runner_remote_provider_archive_transport_unavailable");
+  expect(input.runner.execute).not.toHaveBeenCalled();
+  expect(await fs.readFile(path.join(input.targetPath, "marker"), "utf8")).toBe("untouched");
+});

@@ -1,6 +1,6 @@
 import { issues } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
-import { LOW_TRUST_REVIEW_PRESET, LOW_TRUST_REVIEW_PRESET_VERSION, LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION } from "@paperclipai/shared";
+import { LOW_TRUST_PR_PROPOSE_TOOL_CLASS, LOW_TRUST_REVIEW_PRESET, LOW_TRUST_REVIEW_PRESET_VERSION, LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION } from "@paperclipai/shared";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
 function policyRecord(value: unknown): Record<string, unknown> {
@@ -39,6 +39,7 @@ export async function applyChatTaskReviewContainment(taskTx: DbOrTransaction, en
             allowedAgentIds: [endpoint.assignedAgentId],
             allowedToolClasses: [
               "git.read",
+              LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
               "github.pr.read",
               "tests.local",
             ],

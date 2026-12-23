@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AnchorHTMLAttributes, ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -9,8 +12,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExternallyConnectedTaskBanner } from "./ExternallyConnectedTaskBanner";
 import { boardSendDraftKey, readBoardSendDraft } from "./board-send-draft";
 import { ApiError } from "@/api/client";
+import { resetAppBrandManifestCacheForTests } from "@/lib/app-brand-assets";
 import { queryKeys } from "@/lib/queryKeys";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
+
+const uiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const brandManifestJson = JSON.parse(
+  readFileSync(path.join(uiRoot, "public", "brands", "apps", "manifest.json"), "utf8"),
+) as unknown;
 const mockSession = vi.hoisted(() => ({ userId: "user-1" }));
 vi.mock("@/api/auth", () => ({
   authApi: { getSession: vi.fn(async () => ({ user: { id: mockSession.userId } })) },
@@ -135,10 +144,10 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     return queryClient;
   }
 
-  async function composeAndSubmit(value = "Visible board update") {
+  async function composeAndSubmit(value = "Visible task update") {
     await act(() => findButton(container, "Send to channel").click());
     const textarea = container.querySelector("textarea");
-    if (!textarea) throw new Error("Board update textarea missing");
+    if (!textarea) throw new Error("Task update textarea missing");
     await act(() => setTextareaValue(textarea, value));
     await act(() => {
       const sendButtons = [...container.querySelectorAll("button")].filter(
@@ -151,8 +160,15 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetAppBrandManifestCacheForTests();
     mockSession.userId = "user-1";
     sessionStorage.clear();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(brandManifestJson), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
     mockChatEndpointsApi.getPublicationBatchStatus.mockImplementation(
       () => new Promise(() => {}),
     );
@@ -174,13 +190,100 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
   afterEach(() => {
     flushSync(() => root.unmount());
     container.remove();
+    resetAppBrandManifestCacheForTests();
     vi.restoreAllMocks();
     autoResendOverride.stalled = false;
+  });
+
+  it.each([
+    {
+      provider: "github" as const,
+      label: "Connected to GitHub",
+      expectedSrcs: ["/brands/apps/github.svg", "/brands/apps/github-dark.svg"],
+    },
+    {
+      provider: "slack" as const,
+      label: "Connected to Slack",
+      expectedSrcs: ["/brands/apps/slack.svg"],
+    },
+    {
+      provider: "discord" as const,
+      label: "Connected to Discord",
+      expectedSrcs: ["/brands/apps/discord.svg", "/brands/apps/discord-dark.svg"],
+    },
+    {
+      provider: "microsoft-teams" as const,
+      label: "Connected to Microsoft Teams",
+      expectedSrcs: ["/brands/apps/microsoft-teams.svg"],
+    },
+    {
+      provider: "telegram" as const,
+      label: "Connected to Telegram",
+      expectedSrcs: ["/brands/apps/telegram.svg"],
+    },
+    {
+      provider: "imessage-photon" as const,
+      label: "Connected to iMessage Photon",
+      expectedSrcs: ["/brands/apps/imessage-photon.png"],
+    },
+  ])("shows the platform icon instead of the radio icon for $provider", async ({ provider, label, expectedSrcs }) => {
+    mockChatEndpointsApi.getIssueBinding.mockResolvedValue({
+      endpointId: "endpoint-1",
+      provider,
+      botLabel: "Maya",
+      externalLabel: "paperclipai/paperclip",
+      externalUrl: "https://example.test/thread/1",
+      conversationId: "conversation-1",
+      publicationState: null,
+      assignedAgentLocked: true,
+    });
+    const client = await renderBanner();
+    expect(container.textContent).toContain(label);
+    expect(container.querySelector("svg.lucide-radio")).toBeNull();
+    const imgSrcs = [...container.querySelectorAll("img")].map((img) => img.getAttribute("src"));
+    expect(imgSrcs).toEqual(expectedSrcs);
+    client.clear();
   });
 
   it("keeps the connected channel label out of session replay", async () => {
     const client = await renderBanner();
     expect(replayLeaks("#paperclip", container)).toEqual({ rendered: true, recorded: false });
+    client.clear();
+  });
+
+  it("renders matching action buttons and a settings icon link instead of bare Connection text", async () => {
+    mockChatEndpointsApi.getIssueBinding.mockResolvedValue({
+      endpointId: "endpoint-1",
+      provider: "github",
+      botLabel: "Paperclip",
+      externalLabel: "paperclipai/paperclip",
+      externalUrl: "https://github.com/paperclipai/paperclip/pull/24464",
+      conversationId: "conversation-1",
+      publicationState: null,
+      assignedAgentLocked: true,
+    });
+    const client = await renderBanner();
+    const openLink = container.querySelector<HTMLAnchorElement>('a[href="https://github.com/paperclipai/paperclip/pull/24464"]');
+    const sendButton = findButton(container, "Send to channel");
+    const settingsLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Connection settings"]');
+
+    expect(openLink).not.toBeNull();
+    expect(openLink?.getAttribute("data-slot")).toBe("button");
+    expect(openLink?.getAttribute("data-size")).toBe(sendButton.getAttribute("data-size"));
+    expect(openLink?.getAttribute("data-variant")).toBe(sendButton.getAttribute("data-variant"));
+
+    expect(settingsLink).not.toBeNull();
+    expect(settingsLink?.getAttribute("href")).toBe("/apps/chat/endpoint-1/conversations");
+    expect(settingsLink?.getAttribute("data-size")).toBe("icon-sm");
+    expect(settingsLink?.textContent?.trim()).toBe("");
+
+    // Keep DOM/keyboard focus order aligned with desktop visual order while
+    // pushing the action row below the title + settings row on mobile.
+    const focusables = [...container.querySelectorAll<HTMLElement>("a[href], button")];
+    expect(focusables).toEqual([openLink, sendButton, settingsLink]);
+    expect(settingsLink?.className).not.toMatch(/(^|[\s:])order-/);
+    expect(openLink?.parentElement?.className).toContain("order-1");
+    expect(openLink?.parentElement?.className).toContain("md:order-none");
     client.clear();
   });
 
@@ -321,13 +424,13 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     expect(mockChatEndpointsApi.publishBoardMessage).toHaveBeenCalledWith(
       "endpoint-1",
       "conversation-1",
-      "Visible board update",
+      "Visible task update",
       expect.any(String),
       [],
     );
     expect(pushToastMock).toHaveBeenCalledWith({
       title: "Sent to channel",
-      body: "The board update was published to the connected conversation.",
+      body: "The update was published to the connected conversation.",
       tone: "success",
     });
     expect(container.querySelector("textarea")).toBeNull();
@@ -375,7 +478,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     if (!checkbox) throw new Error("Attachment checkbox missing");
     await act(() => (checkbox as HTMLButtonElement).click());
     const textarea = container.querySelector("textarea");
-    if (!textarea) throw new Error("Board update textarea missing");
+    if (!textarea) throw new Error("Task update textarea missing");
     await act(() => setTextareaValue(textarea, "Send the requested file."));
     await act(() => {
       const sendButtons = [...container.querySelectorAll("button")].filter(
@@ -688,7 +791,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
       "text-part",
     );
     expect(container.querySelector("textarea")?.value).toBe(
-      "Visible board update",
+      "Visible task update",
     );
     expect(container.textContent).toContain("Queued for channel");
     mockChatEndpointsApi.getPublicationBatchStatus.mockResolvedValue({
@@ -726,7 +829,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
       "Delivery status could not be refreshed",
     );
     expect(container.querySelector("textarea")?.value).toBe(
-      "Visible board update",
+      "Visible task update",
     );
     expect(container.querySelector("textarea")?.disabled).toBe(true);
     expect(invalidated).toHaveBeenCalledWith({
@@ -786,7 +889,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
           "GitHub Apps cannot upload file bytes in comments.",
         );
         expect(container.textContent).toContain(
-          "GitHub receives an authenticated task link when this Board has a public URL, or a private-task notice otherwise.",
+          "GitHub receives an authenticated task link when this instance has a public URL, or a private-task notice otherwise.",
         );
       } else {
         expect(container.textContent).toContain(
@@ -826,7 +929,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
       await composeAndSubmit();
 
       const textarea = container.querySelector("textarea");
-      expect(textarea?.value).toBe("Visible board update");
+      expect(textarea?.value).toBe("Visible task update");
       expect(textarea?.disabled).toBe(true);
       expect(container.textContent).toContain(title);
       expect(
@@ -859,7 +962,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     await composeAndSubmit();
 
     const retainedDraft = container.querySelector("textarea");
-    expect(retainedDraft?.value).toBe("Visible board update");
+    expect(retainedDraft?.value).toBe("Visible task update");
     expect(retainedDraft?.disabled).toBe(true);
     expect(container.textContent).toContain("Delivery result not confirmed");
     expect(findButton(container, "Retry safely")).not.toBeNull();
@@ -1098,7 +1201,7 @@ describe("ExternallyConnectedTaskBanner publication truth", () => {
     await composeAndSubmit();
 
     const retainedDraft = container.querySelector("textarea");
-    expect(retainedDraft?.value).toBe("Visible board update");
+    expect(retainedDraft?.value).toBe("Visible task update");
     expect(retainedDraft?.disabled).toBe(true);
 
     expect(container.textContent).not.toContain("Start a new send");

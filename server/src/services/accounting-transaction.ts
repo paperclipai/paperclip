@@ -1,24 +1,63 @@
-import { eq } from "drizzle-orm";
-import { companies, type Db } from "@paperclipai/db";
+import { eq, is } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
+import { accountingDb, companies, type Db } from "@paperclipai/db";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { HttpError, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 
+const companyAccountingQueues = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+function enqueueCompanyAccounting<T>(targetDb: Db, companyId: string, fn: () => Promise<T>): Promise<T> {
+  let queues = companyAccountingQueues.get(targetDb);
+  if (!queues) {
+    queues = new Map();
+    companyAccountingQueues.set(targetDb, queues);
+  }
+  const previous = queues.get(companyId) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(fn);
+  const tracked = current.then(
+    () => undefined,
+    () => undefined,
+  ).finally(() => {
+    if (queues.get(companyId) === tracked) queues.delete(companyId);
+  });
+  queues.set(companyId, tracked);
+  return current;
+}
+
+function hasMockedTransaction(db: Db): boolean {
+  const txFn = (db as { transaction?: unknown }).transaction;
+  return typeof txFn === "function" && "mock" in txFn;
+}
+
+function resolveAccountingDb(db: Db): Db {
+  return is(db, PgTransaction) || hasMockedTransaction(db) ? db : accountingDb(db);
+}
+
+export function pendingCompanyAccountingQueueCount(db: Db): number {
+  return companyAccountingQueues.get(resolveAccountingDb(db))?.size ?? 0;
+}
+
 /** Serialize ledger and budget mutations in one company. Always acquire this
  * before locking a run or a policy, so concurrent writers use one lock order.
  * NO KEY UPDATE permits FK KEY SHARE locks held by recovery callers. */
 export async function withAccountingTransaction<T>(db: Db, companyId: string, work: (tx: Db, publications: ActivityPublication[]) => Promise<T>): Promise<T> {
-  const publications: ActivityPublication[] = [];
-  const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
-    const [company] = await withBudgetSpan("budget.accounting.lock_wait", () => tx.select({ id: companies.id }).from(companies)
-      .where(eq(companies.id, companyId)).for("no key update"));
-    if (!company) throw notFound("Company not found");
-    return work(tx, publications);
-  }));
-  publishAccountingActivities(companyId, publications);
-  return result;
+  const bypassPrivatePool = is(db, PgTransaction) || hasMockedTransaction(db);
+  const targetDb = bypassPrivatePool ? db : accountingDb(db);
+  const run = async () => {
+    const publications: ActivityPublication[] = [];
+    const result = await withBudgetSpan("budget.accounting.transaction", () => targetDb.transaction(async (transaction) => {
+      const tx = transaction as unknown as Db;
+      const [company] = await withBudgetSpan("budget.accounting.lock_wait", () => tx.select({ id: companies.id }).from(companies)
+        .where(eq(companies.id, companyId)).for("no key update"));
+      if (!company) throw notFound("Company not found");
+      return work(tx, publications);
+    }));
+    publishAccountingActivities(companyId, publications);
+    return result;
+  };
+  return bypassPrivatePool ? run() : enqueueCompanyAccounting(targetDb, companyId, run);
 }
 
 /** Independent paid operations share a consistent snapshot, never a company
@@ -30,14 +69,51 @@ export async function withAccountingTransaction<T>(db: Db, companyId: string, wo
 export async function withOperationAccountingTransaction<T>(db: Db, companyId: string,
   work: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
   options: { isolationLevel?: "read committed" } = {}): Promise<T> {
+  return withAccountingTransactionRetry(db, companyId, async (tx, publications) => {
+    const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+    if (!company) throw notFound("Company not found");
+    return work(tx, publications);
+  }, options);
+}
+
+/** Like `withOperationAccountingTransaction`, but lets callers pipeline their
+ * own `companies` lock query alongside sibling row locks in a single round trip
+ * while still enforcing the company existence/tenant check in the shared helper
+ * before `work` runs. */
+export async function withPipelinedCompanyLockAccountingTransaction<
+  T,
+  TLocks extends { company: { id: string } | null | undefined },
+>(
+  db: Db,
+  companyId: string,
+  acquireLocks: (tx: Db) => Promise<TLocks>,
+  work: (
+    tx: Db,
+    locks: Omit<TLocks, "company"> & { company: NonNullable<TLocks["company"]> },
+    publications: ActivityPublication[],
+  ) => Promise<T>,
+  options: { isolationLevel?: "read committed" } = {},
+): Promise<T> {
+  return withAccountingTransactionRetry(db, companyId, async (tx, publications) => {
+    const locks = await acquireLocks(tx);
+    if (!locks.company || locks.company.id !== companyId) throw notFound("Company not found");
+    return work(tx, locks as Omit<TLocks, "company"> & { company: NonNullable<TLocks["company"]> }, publications);
+  }, options);
+}
+
+async function withAccountingTransactionRetry<T>(
+  db: Db,
+  companyId: string,
+  runInTx: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
+  options: { isolationLevel?: "read committed" } = {},
+): Promise<T> {
+  const targetDb = resolveAccountingDb(db);
   for (let attempt = 0; ; attempt++) {
     const publications: ActivityPublication[] = [];
     try {
-      const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async transaction => {
+      const result = await withBudgetSpan("budget.accounting.transaction", () => targetDb.transaction(async transaction => {
         const tx = transaction as unknown as Db;
-        const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
-        if (!company) throw notFound("Company not found");
-        return work(tx, publications);
+        return runInTx(tx, publications);
       }, { isolationLevel: options.isolationLevel ?? "repeatable read" }));
       publishAccountingActivities(companyId, publications);
       return result;

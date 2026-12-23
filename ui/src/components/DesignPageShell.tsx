@@ -3,6 +3,7 @@ import { SidebarShell } from "./SidebarShell";
 import { DesignPageAside } from "./DesignPageAside";
 import { useScrollbarWhileScrolling } from "./side-panel";
 import { FlyoutAppearanceProvider } from "./ui/flyout";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 export type DesignPageShellProps = {
   sidebar: ReactNode;
@@ -24,7 +25,7 @@ export function DesignPageShell({
   sidebar,
   title,
   children,
-  sidebarStorageKey = "paperclip.design-proposal.sidebar-width",
+  sidebarStorageKey = DEVICE_STORAGE_KEYS.designSidebarWidth,
   headerActions,
   rightSidebar,
   rightSidebarTitle = "Details",

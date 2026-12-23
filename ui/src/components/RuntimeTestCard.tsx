@@ -1,6 +1,8 @@
+import { useState } from "react";
 import {
   CircleCheck,
   CircleAlert,
+  TriangleAlert,
   Loader2,
   Play,
   ChevronRight,
@@ -46,6 +48,76 @@ const prerequisiteCopy = {
   fail: { title: "Prerequisite check failed", description: "Review the setup details and retry.", action: "Retry check" },
 } as const;
 
+function RuntimeTestDetails({
+  state,
+  checks,
+  defaultOpen,
+}: {
+  state: TestState | "warn";
+  checks: AdapterEnvironmentTestResult["checks"];
+  defaultOpen: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <details
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className={cn(
+        "group border-t",
+        state === "warn"
+          ? "border-(--status-task-todo)/30"
+          : state === "fail"
+            ? "border-destructive/30"
+            : "border-border",
+      )}
+    >
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 px-4 py-2.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+        <ChevronRight
+          aria-hidden="true"
+          className="size-3 transition-transform group-open:rotate-90"
+        />
+        Test details
+      </summary>
+      <ul className="space-y-3 px-4 pb-4">
+        {checks.map((check) => (
+          <li
+            key={check.code}
+            className="flex gap-2 text-xs leading-relaxed"
+          >
+            {check.level === "error" ? (
+              <CircleAlert
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0 text-destructive"
+              />
+            ) : check.level === "warn" ? (
+              <TriangleAlert
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0 text-(--status-task-icon-todo)"
+              />
+            ) : (
+              <CircleCheck
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+              />
+            )}
+            <div className="min-w-0 space-y-1">
+              <p className="break-words text-foreground">{check.message}</p>
+              {check.detail && (
+                <p className="break-all text-muted-foreground">
+                  {check.detail}
+                </p>
+              )}
+              {check.hint && (
+                <p className="text-muted-foreground">{check.hint}</p>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 export function RuntimeTestCard({
   state,
   result,
@@ -81,25 +153,38 @@ export function RuntimeTestCard({
       ? Loader2
       : state === "pass"
         ? CircleCheck
-        : state === "fail" || state === "warn"
-          ? CircleAlert
-          : Play;
+        : state === "warn"
+          ? TriangleAlert
+          : state === "fail"
+            ? CircleAlert
+            : Play;
   return (
     <section
       aria-label="Runtime test"
       data-agent-tile={tone === "tile" ? "" : undefined}
-      className={tone === "tile" ? "rounded-lg bg-(--agent-detail-tile)" : "rounded-lg border border-border bg-card"}
+      className={cn(
+        "rounded-lg",
+        state === "warn"
+          ? "border border-(--status-task-todo)/40 bg-(--status-task-todo)/10"
+          : state === "fail"
+            ? "border border-destructive/40 bg-destructive/5"
+            : tone === "tile"
+              ? "bg-(--agent-detail-tile)"
+              : "border border-border bg-card",
+      )}
     >
       <div className={cn("flex items-start gap-3 sm:items-center", tone === "tile" ? "p-(--agent-detail-module-inset)" : "p-4")}>
         <span
           aria-hidden="true"
           className={cn(
-            "flex size-9 shrink-0 items-center justify-center rounded-full bg-muted",
+            "flex size-9 shrink-0 items-center justify-center rounded-full",
             state === "pass"
-              ? "text-green-600 dark:text-green-400"
-              : state === "fail"
-                ? "text-destructive"
-                : "text-muted-foreground",
+              ? "bg-(--status-task-done)/15 text-(--status-task-icon-done)"
+              : state === "warn"
+                ? "bg-(--status-task-todo)/15 text-(--status-task-icon-todo)"
+                : state === "fail"
+                  ? "bg-destructive/15 text-destructive"
+                  : "bg-muted text-muted-foreground",
           )}
         >
           <Icon
@@ -133,49 +218,12 @@ export function RuntimeTestCard({
         </div>
       </div>
       {result && result.checks.length > 0 && (
-        <details
+        <RuntimeTestDetails
           key={`${state}:${result.testedAt}`}
-          className="group border-t border-border"
-        >
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-4 py-2.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-            <ChevronRight
-              aria-hidden="true"
-              className="size-3 transition-transform group-open:rotate-90"
-            />
-            Test details
-          </summary>
-          <ul className="space-y-3 px-4 pb-4">
-            {result.checks.map((check) => (
-              <li
-                key={check.code}
-                className="flex gap-2 text-xs leading-relaxed"
-              >
-                {check.level === "error" || check.level === "warn" ? (
-                  <CircleAlert
-                    aria-hidden="true"
-                    className="mt-0.5 size-3.5 shrink-0 text-destructive"
-                  />
-                ) : (
-                  <CircleCheck
-                    aria-hidden="true"
-                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
-                  />
-                )}
-                <div className="min-w-0 space-y-1">
-                  <p className="break-words text-foreground">{check.message}</p>
-                  {check.detail && (
-                    <p className="break-all text-muted-foreground">
-                      {check.detail}
-                    </p>
-                  )}
-                  {check.hint && (
-                    <p className="text-muted-foreground">{check.hint}</p>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        </details>
+          state={state}
+          checks={result.checks}
+          defaultOpen={state === "warn" || state === "fail"}
+        />
       )}
     </section>
   );

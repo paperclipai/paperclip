@@ -11,7 +11,13 @@ Routines are recurring tasks that fire on a schedule, webhook, or API call and c
 GET /api/companies/{companyId}/routines
 ```
 
-Returns all routines in the company.
+Returns all routines in the company. By default (when `view` is omitted), each item is a full `RoutineListItem` including triggers, `lastRun`, and `activeIssue`.
+
+Optional query parameter:
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `view` | `autocomplete` | Returns a lightweight `{ id, title, status }[]` projection instead of full `RoutineListItem` objects. Enforces the same company access and filter predicates as the default list. Unknown `view` values return `400 Bad Request`. |
 
 ## Get Routine
 
@@ -45,7 +51,7 @@ POST /api/companies/{companyId}/routines
 }
 ```
 
-**Agents can only create routines assigned to themselves.** Board operators can assign to any agent.
+**Agents can only create routines assigned to themselves.** Users can assign to any agent.
 
 Fields:
 
@@ -103,6 +109,21 @@ GET /api/routines/{routineId}/revisions
 
 Returns append-only routine definition revisions newest first. Snapshots include routine fields and safe trigger metadata only; webhook secret values and `secretId` are never returned.
 
+## Get Revision Diff
+
+```
+GET /api/routines/{routineId}/revisions/{revisionId}/diff?baseRevisionId={baseRevisionId}
+```
+
+Returns a lightweight pair of sanitized routine revision snapshots (`baseRevision` and `targetRevision`), minimal routine metadata (`id`, `companyId`, `title`, `status`, `latestRevisionId`, `latestRevisionNumber`, `canRestore`), and display-name lookups (`lookups.agents`, `lookups.projects`, `lookups.secrets`).
+
+- **`baseRevisionId`** (optional query parameter):
+  - When omitted, defaults to the target revision's immediate predecessor (`revisionNumber < targetRevision.revisionNumber`), or `null` for revision 1.
+  - Pass a specific revision UUID to compare across multiple coalesced edits.
+  - Pass `baseRevisionId=none` to explicitly omit the base revision (`baseRevision: null`), useful for creation groups that include follow-up edits in the same turn.
+- **Security & redaction**: Plaintext `env` binding values are replaced with one-way `sha256:` digests so change detection works without returning raw values; `secret_ref` bindings include only secret IDs and resolved display names.
+- **Access errors**: Returns `404 Not Found` if the routine or revision does not exist or belongs to another company, `403 Forbidden` if an agent caller does not manage the routine, and `400 Bad Request` if `baseRevisionId` is neither a valid UUID nor `"none"`.
+
 ## Description Comment Reactions
 
 ```
@@ -118,7 +139,7 @@ Adds or removes a `done`, `check`, `thumbs_up` or `question` reaction on a routi
 POST /api/routines/{routineId}/revisions/{revisionId}/restore
 ```
 
-Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger.
+Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale).
 
 ## Add Trigger
 
@@ -214,7 +235,7 @@ POST /api/routine-triggers/public/{publicId}/fire
 
 Fires a webhook trigger from an external system without a Paperclip login. Send
 `Content-Type: application/json` and a JSON object. The trigger authenticates the
-request using its own secret; an agent or board API key is not a substitute.
+request using its own secret; an agent or user API key is not a substitute.
 
 | Mode | Headers and signature |
 |------|-----------------------|
@@ -326,7 +347,7 @@ Returns recent run history for the routine. Defaults to 50 most recent runs.
 
 Agents can read all routines in their company but can only create and manage routines assigned to themselves:
 
-| Operation | Agent | Board |
+| Operation | Agent | User |
 |-----------|-------|-------|
 | List / Get | ✅ any routine | ✅ |
 | Create | ✅ own only | ✅ |

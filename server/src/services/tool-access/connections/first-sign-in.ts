@@ -1,3 +1,4 @@
+import { lockConnectionAddress } from "../../connection-credential-destination.js";
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections, toolOauthStates } from "@paperclipai/db";
@@ -10,7 +11,12 @@ import { toConnection } from "./projection.js";
 import { INLINE_OAUTH_TOKEN_FIELDS } from "./removal.js";
 
 type ConnectionRow = typeof toolConnections.$inferSelect;
-type GrantEvidence = Pick<typeof connectionGrants.$inferSelect, "connectionId" | "credentialSecretRefs" | "providerTenant" | "externalCredential">;
+type GrantEvidence = Pick<typeof connectionGrants.$inferSelect, "connectionId" | "credentialSecretRefs"> & {
+  providerTenant?: typeof connectionGrants.$inferSelect["providerTenant"];
+  externalCredential?: typeof connectionGrants.$inferSelect["externalCredential"];
+  oauthConsentedAt?: string | null;
+  hasExternalCredential?: boolean;
+};
 
 const OAUTH_TOKEN_PATHS = new Set(["oauth.access_token", "oauth.refresh_token"]);
 const SIGN_IN_CANCELLED = "oauth_sign_in_cancelled";
@@ -36,8 +42,8 @@ export function connectionHasOAuthCredential(connection: ConnectionRow, grants: 
     || holdsInlineOAuthToken(connection.config)
     || holdsInlineOAuthToken(connection.transportConfig)
     || grants.some((grant) =>
-      Boolean(grant.externalCredential)
-      || Boolean(asRecord(asRecord(grant.providerTenant).oauth).consentedAt)
+      Boolean(grant.hasExternalCredential ?? grant.externalCredential)
+      || Boolean(grant.oauthConsentedAt ?? asRecord(asRecord(grant.providerTenant).oauth).consentedAt)
       || (grant.credentialSecretRefs ?? []).some((ref) => OAUTH_TOKEN_PATHS.has(ref.configPath)));
 }
 
@@ -52,11 +58,9 @@ export function connectionAwaitsFirstSignIn(connection: ConnectionRow, grants: G
 
 export async function lockConnectionForSignIn(
   tx: ToolAccessMutationDb,
-  connection: Pick<ConnectionRow, "id" | "companyId">,
+  connection: Pick<ConnectionRow, "id" | "companyId" | "config">,
 ) {
-  const [locked] = await tx.select({ status: toolConnections.status, lastError: toolConnections.lastError }).from(toolConnections)
-    .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
-    .for("update");
+  const locked = await lockConnectionAddress(tx, connection);
   if (locked && connectionRemovedOrSignInCancelled(locked)) {
     throw conflict("This sign-in was cancelled. Start the connection again.", { code: SIGN_IN_CANCELLED });
   }
@@ -79,15 +83,40 @@ async function grantEvidence(db: ToolAccessMutationDb, companyId: string, connec
     .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, connectionIds)));
 }
 
+export async function isConnectionAwaitingFirstSignIn(
+  db: ToolAccessMutationDb,
+  connection: ConnectionRow,
+): Promise<boolean> {
+  if (!connectionAwaitsFirstSignIn(connection, [])) return false;
+  return connectionAwaitsFirstSignIn(
+    connection,
+    await grantEvidence(db, connection.companyId, [connection.id]),
+  );
+}
+
 class KeptConnection {
   row: ConnectionRow | null = null;
 }
 
+export type FirstSignInGrantEvidence = GrantEvidence & { companyId?: string };
+
 export function createFirstSignInDrafts(db: Db, { removeConnection }: Dependencies) {
-  async function annotateFirstSignInPending(companyId: string, rows: ConnectionRow[], connections: ToolConnection[]) {
+  async function annotateFirstSignInPending(
+    companyId: string,
+    rows: ConnectionRow[],
+    connections: ToolConnection[],
+    preloadedGrants?: readonly FirstSignInGrantEvidence[],
+  ) {
     const candidates = rows.filter((row) => connectionAwaitsFirstSignIn(row, []));
     if (candidates.length === 0) return;
-    const grants = await grantEvidence(db, companyId, candidates.map((row) => row.id));
+    const candidateIds = new Set(candidates.map((row) => row.id));
+    const grants = preloadedGrants !== undefined
+      ? preloadedGrants.filter(
+          (grant) =>
+            (grant.companyId === undefined || grant.companyId === companyId) &&
+            candidateIds.has(grant.connectionId),
+        )
+      : await grantEvidence(db, companyId, [...candidateIds]);
     const grantsByConnection = new Map<string, GrantEvidence[]>();
     for (const grant of grants) grantsByConnection.set(grant.connectionId, [...(grantsByConnection.get(grant.connectionId) ?? []), grant]);
     const pending = new Set(candidates

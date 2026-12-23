@@ -8,6 +8,7 @@ export {
 export {
   capturePostHogEventContext,
   postHogRequestContextMiddleware,
+  postHogRequestContextMiddlewareForEnv,
   type PostHogEventContext,
 } from "./request-context.js";
 export {

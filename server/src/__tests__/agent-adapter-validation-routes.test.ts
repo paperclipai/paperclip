@@ -378,7 +378,7 @@ describe("agent routes adapter validation", () => {
 
   it("creates a qualified Google Antigravity agent without an operator candidate grant or experimental Runner flag", async () => {
     const { QUALIFIED_ACPX_PROFILES } = await import("../vendor/paperclip-runner/index.js");
-    expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(2);
+    expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(3);
     expect(QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus).toBeUndefined();
     const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "exact-antigravity-model" };
     vi.stubEnv("PAPERCLIP_ACPX_CANDIDATE_ADMISSION", undefined);

@@ -1,0 +1,275 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agents,
+  authUsers,
+  companies,
+  companyMemberships,
+  createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns,
+  issueLabels,
+  issues,
+  labels,
+} from "@paperclipai/db";
+import { eq, inArray } from "drizzle-orm";
+import { issueService } from "../services/issues.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+
+describe.skipIf(!support.supported)("issue checkout stale-lock consolidation and includeLabels option", () => {
+  let db!: ReturnType<typeof createDb>;
+  let database!: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  const createdCompanyIds: string[] = [];
+  const createdUserIds: string[] = [];
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-issue-checkout-perf-");
+    db = createDb(database.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  afterAll(async () => {
+    if (createdCompanyIds.length > 0 && db) {
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(inArray(issues.companyId, createdCompanyIds));
+      await db.delete(issueLabels).where(inArray(issueLabels.companyId, createdCompanyIds));
+      await db.delete(labels).where(inArray(labels.companyId, createdCompanyIds));
+      await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
+      await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
+      await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
+      await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, createdCompanyIds));
+      await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
+    }
+    if (createdUserIds.length > 0 && db) {
+      await db.delete(authUsers).where(inArray(authUsers.id, createdUserIds));
+    }
+    await db?.$client.end({ timeout: 1 });
+    await database?.cleanup();
+  });
+
+  async function seedIssueFixture(opts: {
+    staleExecutionStatus?: "succeeded" | "running";
+    staleCheckoutStatus?: "succeeded" | "running";
+    withLabel?: boolean;
+  } = {}) {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const nextRunId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    createdUserIds.push(userId);
+
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Checkout Perf User",
+      email: `${userId}@example.com`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Checkout Perf Co",
+      issuePrefix: `CKP${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Checkout Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" },
+    });
+
+    let staleExecutionRunId: string | null = null;
+    let staleCheckoutRunId: string | null = null;
+    if (opts.staleExecutionStatus) {
+      staleExecutionRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: staleExecutionRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: opts.staleExecutionStatus,
+        runtimeMode: "native",
+      });
+    }
+    if (opts.staleCheckoutStatus) {
+      staleCheckoutRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: staleCheckoutRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: opts.staleCheckoutStatus,
+        runtimeMode: "native",
+      });
+    }
+    await db.insert(heartbeatRuns).values({
+      id: nextRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "running",
+      runtimeMode: "native",
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Checkout Perf Issue",
+      status: "todo",
+      assigneeAgentId: agentId,
+      executionRunId: staleExecutionRunId,
+      checkoutRunId: staleCheckoutRunId,
+      createdByUserId: userId,
+      responsibleUserId: userId,
+    });
+
+    let labelId: string | null = null;
+    if (opts.withLabel) {
+      labelId = randomUUID();
+      await db.insert(labels).values({
+        id: labelId,
+        companyId,
+        name: "priority",
+        color: "#ff0000",
+      });
+      await db.insert(issueLabels).values({
+        companyId,
+        issueId,
+        labelId,
+      });
+    }
+
+    return { companyId, agentId, issueId, nextRunId, labelId };
+  }
+
+  it("clears terminal execution and checkout locks in a single cleanup transaction and skips label reads when includeLabels is false", async () => {
+    const f = await seedIssueFixture({
+      staleExecutionStatus: "succeeded",
+      staleCheckoutStatus: "succeeded",
+      withLabel: true,
+    });
+    const svc = issueService(db);
+
+    const txSelectCounts: number[] = [];
+    const txExecuteCounts: number[] = [];
+    const origTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((fn: unknown, ...rest: unknown[]) =>
+      (origTransaction as unknown as (cb: (tx: typeof db) => Promise<unknown>, ...args: unknown[]) => Promise<unknown>)(
+        async (tx) => {
+          let selects = 0;
+          let executes = 0;
+          const origSelect = tx.select.bind(tx);
+          tx.select = ((...args: unknown[]) => {
+            selects += 1;
+            return (origSelect as unknown as (...a: unknown[]) => unknown)(...args);
+          }) as typeof tx.select;
+          const origExecute = tx.execute.bind(tx);
+          tx.execute = ((...args: unknown[]) => {
+            executes += 1;
+            return (origExecute as unknown as (...a: unknown[]) => Promise<unknown>)(...args);
+          }) as typeof tx.execute;
+          try {
+            return await (fn as (t: typeof db) => Promise<unknown>)(tx);
+          } finally {
+            txSelectCounts.push(selects);
+            txExecuteCounts.push(executes);
+          }
+        },
+        ...rest,
+      )) as typeof db.transaction);
+
+    let result: Awaited<ReturnType<typeof svc.checkout>>;
+    let queries: Array<{ query: string }>;
+    try {
+      const captured = await captureClientQueries(db, () =>
+        svc.checkout(f.issueId, f.agentId, ["todo"], f.nextRunId, {
+          companyId: f.companyId,
+          includeLabels: false,
+        }),
+      );
+      result = captured.result;
+      queries = captured.queries;
+    } finally {
+      txSpy.mockRestore();
+    }
+
+    expect(result.status).toBe("in_progress");
+    expect(result.checkoutRunId).toBe(f.nextRunId);
+    expect(result.executionRunId).toBe(f.nextRunId);
+    expect(result.labelIds).toEqual([]);
+
+    const labelReads = queries.filter((q) => q.query.includes('"issue_labels"'));
+    expect(txSelectCounts).toHaveLength(2);
+    expect(txSelectCounts[0]).toBe(4);
+    expect(txExecuteCounts[0]).toBeLessThanOrEqual(3);
+    expect(labelReads).toHaveLength(0);
+  });
+
+  it("preserves non-terminal execution lock and rejects checkout when another run is still running", async () => {
+    const f = await seedIssueFixture({
+      staleExecutionStatus: "running",
+      staleCheckoutStatus: "succeeded",
+    });
+    const svc = issueService(db);
+
+    await expect(
+      svc.checkout(f.issueId, f.agentId, ["todo"], f.nextRunId, {
+        companyId: f.companyId,
+        includeLabels: false,
+      }),
+    ).rejects.toThrow();
+
+    const [row] = await db
+      .select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
+      .from(issues)
+      .where(eq(issues.id, f.issueId));
+    expect(row?.executionRunId).not.toBeNull();
+    expect(row?.checkoutRunId).not.toBeNull();
+  });
+
+  it("still loads labels by default when includeLabels is omitted", async () => {
+    const f = await seedIssueFixture({ withLabel: true });
+    const svc = issueService(db);
+
+    const checkedOut = await svc.checkout(f.issueId, f.agentId, ["todo"], f.nextRunId, {
+      companyId: f.companyId,
+    });
+    expect(checkedOut.labelIds).toEqual([f.labelId]);
+    expect(checkedOut.labels).toHaveLength(1);
+  });
+
+  it("skips label reads on already-owned checkout when includeLabels is false", async () => {
+    const f = await seedIssueFixture({ withLabel: true });
+    const svc = issueService(db);
+
+    await svc.checkout(f.issueId, f.agentId, ["todo"], f.nextRunId, {
+      companyId: f.companyId,
+      includeLabels: false,
+    });
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      svc.checkout(f.issueId, f.agentId, ["todo"], f.nextRunId, {
+        companyId: f.companyId,
+        includeLabels: false,
+      }),
+    );
+
+    expect(result.status).toBe("in_progress");
+    expect(result.checkoutRunId).toBe(f.nextRunId);
+    expect(result.labelIds).toEqual([]);
+    const labelReads = queries.filter((q) => q.query.includes('"issue_labels"'));
+    expect(labelReads).toHaveLength(0);
+  });
+});

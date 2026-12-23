@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "slug": "pinecone",
+  "name": "Pinecone",
+  "description": "Inspect Pinecone vector indexes, query and fetch embeddings, check index stats, and upsert or update vectors.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/pinecone.png"
+  },
+  "urlPatterns": [
+    "https://api.pinecone.io/*",
+    "https://app.pinecone.io/*",
+    "https://*.pinecone.io/*"
+  ],
+  "docsUrl": "https://docs.pinecone.io/reference/api/introduction",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "pinecone-default-v1",
+    "version": 1,
+    "text": "Use the connected Pinecone REST tools to inspect vector indexes, check index stats, and query, fetch, upsert, or update embeddings. Start with pinecone_list_indexes or pinecone_describe_index to verify index names, dimensions, and readiness before running data-plane calls (pinecone_describe_index_stats, pinecone_query_vectors, pinecone_fetch_vectors). Ensure vector lengths match the index dimension before calling pinecone_upsert_vectors or pinecone_update_vector, and inspect existing state before retrying a timed-out write."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a Pinecone API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect with a vaulted Pinecone project API key from the Pinecone Console.",
+      "defaults": {
+        "serverUrl": "https://api.pinecone.io"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Pinecone API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "pcsk_...",
+          "secret": true,
+          "helperMd": "Use a Pinecone project API key from the Pinecone Console (API Keys). The key scopes access to its Pinecone project."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Api-Key"
+      },
+      "guidanceMd": "Paste your Pinecone project API key below. Paperclip validates the key against `https://api.pinecone.io/indexes` and routes data-plane queries only to verified `*.pinecone.io` index hosts returned by the Pinecone control plane.",
+      "riskTier": "S3",
+      "askFirstRiskLevels": [],
+      "consoleLinks": {
+        "keys": "https://app.pinecone.io/",
+        "docs": "https://docs.pinecone.io/reference/api/introduction"
+      }
+    }
+  ]
+}

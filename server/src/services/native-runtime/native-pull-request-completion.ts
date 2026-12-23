@@ -1,10 +1,14 @@
-import { and, eq, ne } from "drizzle-orm";
-import { heartbeatRuns, issues, issueWorkProducts, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { and, eq, inArray, ne } from "drizzle-orm";
+import { agents, heartbeatRuns, issues, issueWorkProducts, nativeRunFinalizations, nativeRunResults, projects, type Db } from "@paperclipai/db";
 import { isConversation } from "../agent-conversations.js";
 import { createPullRequestMergeStateResolver, extractGitHubPullRequestReferences } from "../github-pull-request-merge.js";
 import { GIT_CREDENTIAL_TOKEN_ENV_KEY, resolveGitHubApiCredential, type GitHubApiCredential } from "../git-credentials.js";
 import { resolveGitHubCompletionCredentials } from "../github-operation-credentials.js";
+import { isLowTrustQuarantined } from "../source-trust.js";
+import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { parseWorkProductReference } from "../work-product-references.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
+import { LOW_TRUST_PR_BRANCH_PREFIX } from "./propose-pull-request-safety.js";
 
 export class NativePullRequestCompletionError extends Error {}
 
@@ -14,8 +18,72 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+function extractVerifiedLowTrustProposalReceipts(resultJson: unknown): {
+  workProductIds: Set<string>;
+  prKeysByWorkProductId: Map<string, string>;
+} {
+  const workProductIds = new Set<string>();
+  const prKeysByWorkProductId = new Map<string, string>();
+  const receipts = record(record(resultJson).proposePullRequestReceipts);
+  for (const rawReceipt of Object.values(receipts)) {
+    const receipt = record(rawReceipt);
+    if (receipt.state !== "completed") continue;
+    const res = record(receipt.result);
+    if (res.outcome !== "proposed") continue;
+    const workProductId = typeof res.workProductId === "string" ? res.workProductId.trim().toLowerCase() : "";
+    const pr = record(res.pullRequest);
+    if (!workProductId || pr.draft !== true) continue;
+    if (typeof pr.headRef !== "string" || !pr.headRef.startsWith(LOW_TRUST_PR_BRANCH_PREFIX)) continue;
+    const refs = extractGitHubPullRequestReferences([
+      pr.url,
+      typeof pr.repo === "string" && typeof pr.number === "number" ? `${pr.repo}#${pr.number}` : null,
+    ]);
+    if (refs.length !== 1) continue;
+    workProductIds.add(workProductId);
+    prKeysByWorkProductId.set(workProductId, nativePullRequestCompletionKey(refs[0]!));
+  }
+  return { workProductIds, prKeysByWorkProductId };
+}
+
+function isLowTrustProposedDraftPullRequestProduct(
+  product: {
+    id: string;
+    url: string | null;
+    status: string;
+    metadata: unknown;
+    sourceTrust: unknown;
+  },
+  verifiedReceipts: ReturnType<typeof extractVerifiedLowTrustProposalReceipts>,
+): boolean {
+  if (product.status !== "draft") return false;
+  if (!isLowTrustQuarantined(product.sourceTrust as Parameters<typeof isLowTrustQuarantined>[0])) return false;
+  const normalizedId = product.id.trim().toLowerCase();
+  const expectedPrKey = verifiedReceipts.prKeysByWorkProductId.get(normalizedId);
+  if (!expectedPrKey) return false;
+  const metadata = record(product.metadata);
+  const repo = metadata.repo ?? metadata.repository;
+  const identities = extractGitHubPullRequestReferences([
+    product.url,
+    metadata.url,
+    typeof repo === "string" && typeof metadata.number === "number" ? `${repo}#${metadata.number}` : null,
+  ]);
+  if (identities.length !== 1) return false;
+  return (
+    nativePullRequestCompletionKey(identities[0]!) === expectedPrKey &&
+    metadata.proposedByLowTrust === true &&
+    metadata.draft === true &&
+    typeof metadata.headRef === "string" &&
+    metadata.headRef.startsWith(LOW_TRUST_PR_BRANCH_PREFIX)
+  );
+}
+
 export async function nativePullRequestCompletionReferences(db: Db, binding: Binding, result: unknown) {
-  const sourceQuery = db.select({ issue: issues, context: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId }).from(issues)
+  const sourceQuery = db.select({
+    issue: issues,
+    context: heartbeatRuns.contextSnapshot,
+    resultJson: heartbeatRuns.resultJson,
+    agentId: heartbeatRuns.agentId,
+  }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.nativeIssueId, binding.issueId)))
     .where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).limit(1);
@@ -26,34 +94,130 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
   if (readNativeReviewAssignmentContext(source.context) && await getNativeReviewAssignment(db, {
     ...binding, agentId: source.agentId, contextSnapshot: source.context, allowResolvedByRunId: binding.runId,
   })) return [];
-  const query = db.select({ url: issueWorkProducts.url, metadata: issueWorkProducts.metadata }).from(issueWorkProducts)
+  const query = db.select({
+    id: issueWorkProducts.id,
+    url: issueWorkProducts.url,
+    status: issueWorkProducts.status,
+    metadata: issueWorkProducts.metadata,
+    sourceTrust: issueWorkProducts.sourceTrust,
+    createdByRunId: issueWorkProducts.createdByRunId,
+  }).from(issueWorkProducts)
     .where(and(eq(issueWorkProducts.companyId, binding.companyId), eq(issueWorkProducts.issueId, binding.issueId),
       eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"))).limit(21);
   const products = await (binding.lockSources ? query.for("share", { noWait: true }) : query);
   if (products.length > 20) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
+
+  const verifiedReceipts = extractVerifiedLowTrustProposalReceipts(source.resultJson);
+  const originatingRunIds = Array.from(
+    new Set(
+      products
+        .filter(
+          p =>
+            p.status === "draft" &&
+            typeof p.createdByRunId === "string" &&
+            p.createdByRunId !== binding.runId &&
+            isLowTrustQuarantined(p.sourceTrust as Parameters<typeof isLowTrustQuarantined>[0]),
+        )
+        .map(p => p.createdByRunId!),
+    ),
+  );
+  if (originatingRunIds.length > 0) {
+    const originatingRunsQuery = db.select({
+      resultJson: heartbeatRuns.resultJson,
+    }).from(heartbeatRuns)
+      .where(and(
+        inArray(heartbeatRuns.id, originatingRunIds),
+        eq(heartbeatRuns.companyId, binding.companyId),
+        eq(heartbeatRuns.nativeIssueId, binding.issueId),
+      ));
+    const originatingRuns = await (binding.lockSources
+      ? originatingRunsQuery.for("share", { noWait: true })
+      : originatingRunsQuery);
+    for (const originatingRun of originatingRuns) {
+      const priorReceipts = extractVerifiedLowTrustProposalReceipts(originatingRun.resultJson);
+      for (const wpId of priorReceipts.workProductIds) {
+        verifiedReceipts.workProductIds.add(wpId);
+      }
+      for (const [wpId, prKey] of priorReceipts.prKeysByWorkProductId) {
+        if (!verifiedReceipts.prKeysByWorkProductId.has(wpId)) {
+          verifiedReceipts.prKeysByWorkProductId.set(wpId, prKey);
+        }
+      }
+    }
+  }
+  let isLowTrustRun = false;
+  if (verifiedReceipts.workProductIds.size > 0 && products.some(p => isLowTrustProposedDraftPullRequestProduct(p, verifiedReceipts))) {
+    const [agent] = await db.select({ companyId: agents.companyId, permissions: agents.permissions })
+      .from(agents)
+      .where(and(eq(agents.id, source.agentId), eq(agents.companyId, binding.companyId)))
+      .limit(1);
+    const [project] = source.issue.projectId
+      ? await db.select({ companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+          .from(projects)
+          .where(and(eq(projects.id, source.issue.projectId), eq(projects.companyId, binding.companyId)))
+          .limit(1)
+      : [];
+    const trust = resolveCoreTrustPreset({
+      companyId: binding.companyId,
+      agent,
+      project,
+      issue: source.issue,
+      run: {
+        companyId: binding.companyId,
+        executionPolicy: record(source.context).executionPolicy,
+      },
+    });
+    isLowTrustRun = trust.kind === "low_trust_review";
+  }
+
+  const lowTrustProposedPrKeys = new Set<string>();
+  const sourcesById = new Map(products.map(product => {
+    const metadata = record(product.metadata);
+    const repo = metadata.repo ?? metadata.repository;
+    const values = [product.url, metadata.url, typeof repo === "string" && typeof metadata.number === "number"
+      ? `${repo}#${metadata.number}` : null];
+    const isLowTrustProposal = isLowTrustRun && isLowTrustProposedDraftPullRequestProduct(product, verifiedReceipts);
+    if (isLowTrustProposal) {
+      const identities = extractGitHubPullRequestReferences(values);
+      if (identities.length === 1) {
+        lowTrustProposedPrKeys.add(nativePullRequestCompletionKey(identities[0]!));
+      }
+    }
+    return [product.id, { values, isLowTrustProposal }] as const;
+  }));
   const artifacts = record(result).artifacts;
   const references = extractGitHubPullRequestReferences([
     ...(Array.isArray(artifacts) ? artifacts.flatMap(value => {
       const artifact = record(value);
       const ref = typeof value === "string" ? value : artifact.ref;
-      if (artifact.kind === "pull_request" && extractGitHubPullRequestReferences([ref]).length !== 1) {
-        throw new NativePullRequestCompletionError("A declared PR artifact has no verifiable GitHub identity. Register its canonical PR URL before completing the task.");
+      if (artifact.kind === "pull_request") {
+        const productId = typeof ref === "string" ? parseWorkProductReference(ref.trim()) : undefined;
+        if (productId !== undefined) {
+          const entry = sourcesById.get(productId.trim().toLowerCase());
+          if (!entry) throw new NativePullRequestCompletionError(
+            "A declared PR artifact work product is unavailable. Cite a registered PR on this task or its canonical GitHub URL.",
+          );
+          const identities = extractGitHubPullRequestReferences(entry.values);
+          if (identities.length > 1) throw new NativePullRequestCompletionError(
+            "A declared PR artifact work product has conflicting GitHub identities. Correct the registered URL and metadata so they identify the same PR.",
+          );
+          if (identities.length === 1) return [];
+        } else if (extractGitHubPullRequestReferences([ref]).length === 1) {
+          return [ref];
+        }
+        throw new NativePullRequestCompletionError("A declared PR artifact has no verifiable GitHub identity. Cite its canonical GitHub URL or a registered PR on this task with a single GitHub identity.");
       }
-      if (artifact.kind !== "pull_request" && (artifact.kind === "review_comment" ||
-          (typeof ref === "string" && /\/pull\/[1-9][0-9]*(?:[/?][^#\s]*)?#[^\s]+/u.test(ref)))) return [];
+      if (artifact.kind === "review_comment" ||
+          (typeof ref === "string" && /\/pull\/[1-9][0-9]*(?:[/?][^#\s]*)?#[^\s]+/u.test(ref))) return [];
       return [ref];
     }) : []),
-    ...products.flatMap(product => {
-      const metadata = record(product.metadata);
-      const repo = metadata.repo ?? metadata.repository;
-      const values = [product.url, metadata.url, typeof repo === "string" && typeof metadata.number === "number"
-        ? `${repo}#${metadata.number}` : null];
+    ...Array.from(sourcesById.values()).flatMap(({ values, isLowTrustProposal }) => {
       if (extractGitHubPullRequestReferences(values).length === 0) throw new NativePullRequestCompletionError(
         "A task pull request deliverable has no verifiable GitHub identity. Register its canonical PR URL before completing the task.",
       );
-      return values;
+      return isLowTrustProposal ? [] : values;
     }),
-  ]);
+  ]).filter(reference => !lowTrustProposedPrKeys.has(nativePullRequestCompletionKey(reference)));
   if (references.length > 20) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
   return references;
 }

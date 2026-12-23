@@ -12,6 +12,7 @@ export function hasExplicitWorkspaceStrategy(workspaceStrategies: unknown[]): bo
 export function shouldUseIsolatedTaskDirectory(input: {
   trustPreset: string;
   environmentDriver: string | null;
+  adapterType?: string | null;
   mode: string;
   hasProjectWorkspace: boolean;
   projectWorkspaceId: string | null;
@@ -19,7 +20,8 @@ export function shouldUseIsolatedTaskDirectory(input: {
   workspaceStrategies: unknown[];
 }): boolean {
   const supportedEnvironment = input.trustPreset === "low_trust_review"
-    ? input.environmentDriver === "sandbox"
+    ? input.environmentDriver === "sandbox" ||
+      (input.environmentDriver === "plugin" && input.adapterType === "paperclip_runner")
     : input.trustPreset === "standard" &&
       !input.hasSelectedExecutionWorkspace &&
       (input.environmentDriver === "local" ||

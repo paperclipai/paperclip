@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SecretStatus, UserSecretDefinition } from "@paperclipai/shared";
@@ -382,7 +383,7 @@ function CoverageBadge({
       <Users className="h-3 w-3" />
       Coverage: {coverageSummaryLabel(summary)}
       {summary && missing > 0 ? (
-        <span className="text-amber-600 dark:text-amber-400">· {missing} not set</span>
+        <span className={uiStyle("text-amber-600 dark:text-amber-400", "text-warning")}>· {missing} not set</span>
       ) : null}
     </p>
   );

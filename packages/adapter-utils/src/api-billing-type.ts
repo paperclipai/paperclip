@@ -5,6 +5,10 @@ const API_KEY_NAMES: Readonly<Record<string, readonly string[]>> = {
   openrouter: ["OPENROUTER_API_KEY"],
   anthropic: ["ANTHROPIC_API_KEY"],
   deepseek: ["DEEPSEEK_API_KEY"],
+  google: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  opencode: ["OPENCODE_API_KEY"],
 };
 
 /** A model/provider name alone does not prove billing. Only a matching API

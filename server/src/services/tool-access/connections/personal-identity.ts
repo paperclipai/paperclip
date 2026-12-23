@@ -58,7 +58,7 @@ async function fixedPersonalIdentityForReconnect(
     }
     if (actorUserId && subjectUserId !== actorUserId) {
       throw forbidden(
-        "Board users may only reconnect their own personal connection",
+        "Users may only reconnect their own personal connection",
       );
     }
     if (fixedSubjectUserId && subjectUserId !== fixedSubjectUserId) {

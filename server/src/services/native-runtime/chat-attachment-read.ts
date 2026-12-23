@@ -7,6 +7,7 @@ import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import {
   authorizeChatAttachmentReuse,
+  authorizePaperclipChatAttachmentReadInTransaction,
   isExternalChatWaitAuthorizationContention,
   resolveExternalChatResponseWaitAuthorizationInTransaction,
   type ChatAttachmentReuseSource,
@@ -49,6 +50,9 @@ async function authorizeHistoricalRunnerAttachmentOnce(
     const tx = transaction as unknown as Db;
     await tx.execute(sql`set local lock_timeout = '50ms'`);
     const authorization = await resolveExternalChatResponseWaitAuthorizationInTransaction(tx, binding, "nonblocking");
+    if (authorization === "not_applicable") {
+      return authorizePaperclipChatAttachmentReadInTransaction(tx, binding, input);
+    }
     if (authorization !== "authorized") throw new Error("paperclip_runner_chat_attachment_read_not_authorized");
     const [run] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, binding.runId)).limit(1);

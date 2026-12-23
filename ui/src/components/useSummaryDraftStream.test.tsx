@@ -288,4 +288,30 @@ describe("useSummaryDraftStream", () => {
     expect(captured.current?.draft).toBe("## Needs you\nRecovered after refresh.");
     expect(captured.current?.draftClosed).toBe(true);
   });
+
+  it("forwards AbortSignal to activeRunForIssue and aborts it when switching issues", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    mockHeartbeatsApi.activeRunForIssue.mockImplementation((_issueId: string, options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return new Promise(() => {});
+    });
+
+    const subscribers = new Set<CompanyLiveEventHandler>();
+    let rerender: (next: SummarySlotIssueRef | null) => void;
+    ({ root, rerender } = renderHarness(issue("1"), subscribers));
+
+    await vi.waitFor(() => {
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    });
+    const firstSignal = capturedSignal!;
+    expect(firstSignal.aborted).toBe(false);
+
+    await act(async () => {
+      rerender(issue("2"));
+    });
+
+    await vi.waitFor(() => {
+      expect(firstSignal.aborted).toBe(true);
+    });
+  });
 });

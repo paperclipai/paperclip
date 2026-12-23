@@ -1,15 +1,26 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runnerBinaryFileTarget } from "../packages/paperclip-runner/src/live/runner-binary.ts";
 
 const schema = "paperclip.runner.remote-runtime.v1";
-const target = "darwin-arm64";
+const defaultTarget = "darwin-arm64";
+const supportedTargets = Object.freeze({
+  "darwin-arm64": Object.freeze({ platform: "darwin", architecture: "arm64" }),
+  "linux-arm64": Object.freeze({ platform: "linux", architecture: "arm64" }),
+  "linux-x64": Object.freeze({ platform: "linux", architecture: "x64" }),
+});
 const sha = bytes => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
   : value && typeof value === "object" ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}` : JSON.stringify(value);
+
+function resolveTargetSpec(targetName) {
+  if (!Object.hasOwn(supportedTargets, targetName)) throw Error(`Unsupported remote runtime target: ${targetName}`);
+  return supportedTargets[targetName];
+}
 
 function shaFile(path, limit = 2 * 1024 ** 3) {
   const metadata = lstatSync(path);
@@ -61,48 +72,163 @@ export function createOpenCodeRuntimePack(source, destination) {
   return manifest;
 }
 
-export function verifyMacRuntime(directory, sourceRevision, inputsDigest) {
+export function verifyRemoteRuntime(directory, sourceRevision, inputsDigest, targetName = defaultTarget) {
+  const spec = resolveTargetSpec(targetName);
   const root = resolve(directory);
   if (realpathSync(root) !== root) throw Error("Remote runtime must be a canonical directory");
   const metadata = JSON.parse(readFileSync(join(root, "runtime.json"), "utf8"));
   const pack = JSON.parse(readFileSync(join(root, "provider-pack/provider-pack.json"), "utf8"));
   const binary = join(root, "bin/paperclip-runnerd"), runner = lstatSync(binary);
-  if (metadata.schema !== schema || metadata.target !== target || !/^[a-f0-9]{40}$/.test(sourceRevision ?? "")
+  if (metadata.schema !== schema || metadata.target !== targetName || !/^[a-f0-9]{40}$/.test(sourceRevision ?? "")
     || metadata.sourceRevision !== sourceRevision || pack.payload?.runnerSourceRevision !== sourceRevision
     || (inputsDigest !== undefined && metadata.runtimeInputsDigest !== inputsDigest)
     || pack.schema !== "paperclip-runner/remote-provider-pack/v1"
-    || pack.payload?.target?.platform !== "darwin" || pack.payload?.target?.architecture !== "arm64"
+    || pack.payload?.target?.platform !== spec.platform || pack.payload?.target?.architecture !== spec.architecture
     || pack.payload?.pins?.opencode !== "1.18.34"
     || metadata.providerPackDigest !== pack.digest || pack.digest !== sha(canonical(pack.payload))
     || !runner.isFile() || runner.isSymbolicLink() || (runner.mode & 0o111) === 0
-    || runnerBinaryFileTarget(binary) !== target || metadata.runnerSha256 !== shaFile(binary)) {
-    throw Error("Remote macOS runtime source, target, pin or digest mismatch");
+    || runnerBinaryFileTarget(binary) !== targetName || metadata.runnerSha256 !== shaFile(binary)) {
+    throw Error(`Remote ${targetName} runtime source, target, pin or digest mismatch`);
   }
   return metadata;
 }
 
-export function packageMacRuntime({ providerPack, runnerBinary, sourceRevision, output, inputsDigest }) {
+export function verifyMacRuntime(directory, sourceRevision, inputsDigest) {
+  return verifyRemoteRuntime(directory, sourceRevision, inputsDigest, defaultTarget);
+}
+
+export function packageRemoteRuntime({
+  target: targetName = defaultTarget,
+  providerPack,
+  runnerBinary,
+  sourceRevision,
+  output,
+  inputsDigest,
+  expectRunnerInputsDigest,
+}) {
+  resolveTargetSpec(targetName);
+  if (!/^[a-f0-9]{40}$/.test(sourceRevision ?? "")) throw Error("Invalid remote runtime source revision");
   if (inputsDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(inputsDigest)) throw Error("Invalid runtime inputs digest");
-  if (`${process.platform}-${process.arch}` !== target) throw Error("Build the macOS runtime on a native Apple Silicon host");
-  if (existsSync(output)) throw Error("Remote runtime output already exists");
-  const root = join(resolve(output), target);
+  if (expectRunnerInputsDigest !== undefined && !/^[a-f0-9]{64}$/.test(expectRunnerInputsDigest)) {
+    throw Error("Invalid expected runner inputs digest");
+  }
+  if (targetName === defaultTarget && `${process.platform}-${process.arch}` !== targetName) {
+    throw Error("Build the macOS runtime on a native Apple Silicon host");
+  }
+  const outputDir = resolve(output);
+  if (targetName === defaultTarget && existsSync(outputDir)) throw Error("Remote runtime output already exists");
+  const root = join(outputDir, targetName);
+  const archive = join(outputDir, `${targetName}.tar.gz`);
+  const manifestPath = join(outputDir, `${targetName}.json`);
+  if (existsSync(root) || existsSync(archive) || existsSync(manifestPath)) {
+    throw Error(`Remote runtime output for ${targetName} already exists`);
+  }
+  if (expectRunnerInputsDigest !== undefined) {
+    const sourcePack = JSON.parse(readFileSync(join(realpathSync(providerPack), "provider-pack.json"), "utf8"));
+    if (sourcePack.payload?.runnerInputsDigest !== expectRunnerInputsDigest) {
+      throw Error("Remote runtime runner inputs digest mismatch");
+    }
+  }
+  const createdOutputDir = !existsSync(outputDir);
   mkdirSync(join(root, "bin"), { recursive: true });
   try {
     createOpenCodeRuntimePack(providerPack, join(root, "provider-pack"));
     copyFileSync(runnerBinary, join(root, "bin/paperclip-runnerd"));
     chmodSync(join(root, "bin/paperclip-runnerd"), 0o755);
     const pack = JSON.parse(readFileSync(join(root, "provider-pack/provider-pack.json"), "utf8"));
-    writeFileSync(join(root, "runtime.json"), JSON.stringify({ schema, sourceRevision, target, ...(inputsDigest ? { runtimeInputsDigest: inputsDigest } : {}),
-      providerPackDigest: pack.digest, runnerSha256: shaFile(join(root, "bin/paperclip-runnerd")) }, null, 2) + "\n");
-    const metadata = verifyMacRuntime(root, sourceRevision);
-    const archive = join(resolve(output), `${target}.tar.gz`);
-    execFileSync("tar", ["-czf", archive, "-C", resolve(output), target], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
-    writeFileSync(join(resolve(output), `${target}.json`), JSON.stringify({ ...metadata, archiveSha256: shaFile(archive) }, null, 2) + "\n");
+    writeFileSync(join(root, "runtime.json"), JSON.stringify({
+      schema,
+      sourceRevision,
+      target: targetName,
+      ...(inputsDigest ? { runtimeInputsDigest: inputsDigest } : {}),
+      providerPackDigest: pack.digest,
+      runnerSha256: shaFile(join(root, "bin/paperclip-runnerd")),
+    }, null, 2) + "\n");
+    const metadata = verifyRemoteRuntime(root, sourceRevision, inputsDigest, targetName);
+    execFileSync("tar", ["-czf", archive, "-C", outputDir, targetName], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    writeFileSync(manifestPath, JSON.stringify({ ...metadata, archiveSha256: shaFile(archive) }, null, 2) + "\n");
     rmSync(root, { recursive: true });
     return metadata;
   } catch (error) {
-    rmSync(output, { recursive: true, force: true });
+    if (createdOutputDir) {
+      rmSync(outputDir, { recursive: true, force: true });
+    } else {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(archive, { force: true });
+      rmSync(manifestPath, { force: true });
+    }
     throw error;
+  }
+}
+
+export function packageMacRuntime({ providerPack, runnerBinary, sourceRevision, output, inputsDigest }) {
+  return packageRemoteRuntime({ target: defaultTarget, providerPack, runnerBinary, sourceRevision, output, inputsDigest });
+}
+
+const crossLinuxTargets = Object.freeze({
+  amd64: Object.freeze({ platform: "linux/arm64", target: "linux-arm64" }),
+  arm64: Object.freeze({ platform: "linux/amd64", target: "linux-x64" }),
+});
+
+export function extractRunnerArtifactsImage(buildContexts) {
+  for (const line of String(buildContexts ?? "").split(/\r?\n/)) {
+    const match = /^runner-artifacts=docker-image:\/\/(ghcr\.io\/paperclipai\/paperclip-runner@sha256:[a-f0-9]{64})$/.exec(line.trim());
+    if (match) return match[1];
+  }
+  throw Error("Missing verified runner-artifacts image reference");
+}
+
+export function packageCrossArchLinuxRuntime({
+  arch,
+  runnerBuildContexts,
+  runnerInputsDigest,
+  runtimeInputsDigest,
+  output,
+  extract = ({ platform, runnerImage, stageDir, emptyDir, dockerfilePath }) => {
+    execFileSync("docker", [
+      "buildx", "build",
+      "--platform", platform,
+      "--build-context", `runner=docker-image://${runnerImage}`,
+      "--file", dockerfilePath,
+      "--output", `type=local,dest=${stageDir}`,
+      emptyDir,
+    ], { stdio: "inherit" });
+  },
+}) {
+  if (!Object.hasOwn(crossLinuxTargets, arch)) throw Error(`Unsupported matrix arch: ${arch}`);
+  if (!/^[a-f0-9]{64}$/.test(runnerInputsDigest ?? "")) throw Error("Invalid expected runner inputs digest");
+  if (!/^sha256:[a-f0-9]{64}$/.test(runtimeInputsDigest ?? "")) throw Error("Invalid runtime inputs digest");
+  const { platform, target: targetName } = crossLinuxTargets[arch];
+  const runnerImage = extractRunnerArtifactsImage(runnerBuildContexts);
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), `paperclip-cross-linux-${targetName}-`)));
+  const emptyDir = join(workDir, "empty");
+  const stageDir = join(workDir, "stage");
+  const dockerfilePath = join(workDir, "Dockerfile");
+  mkdirSync(emptyDir);
+  mkdirSync(stageDir);
+  writeFileSync(dockerfilePath, [
+    "FROM --platform=$TARGETPLATFORM runner AS source",
+    "FROM scratch",
+    "COPY --from=source /paperclip-runnerd /paperclip-runnerd",
+    "COPY --from=source /provider-pack /provider-pack",
+    "",
+  ].join("\n"));
+  try {
+    extract({ platform, runnerImage, stageDir, emptyDir, dockerfilePath });
+    const pack = JSON.parse(readFileSync(join(stageDir, "provider-pack/provider-pack.json"), "utf8"));
+    const sourceRevision = pack?.payload?.runnerSourceRevision;
+    if (!/^[a-f0-9]{40}$/.test(sourceRevision ?? "")) throw Error("Invalid cross-arch provider pack source revision");
+    return packageRemoteRuntime({
+      target: targetName,
+      providerPack: join(stageDir, "provider-pack"),
+      runnerBinary: join(stageDir, "paperclip-runnerd"),
+      sourceRevision,
+      output,
+      inputsDigest: runtimeInputsDigest,
+      expectRunnerInputsDigest: runnerInputsDigest,
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 }
 
@@ -110,16 +236,38 @@ export function installMacRuntime({ input, output, sourceRevision, inputsDigest 
   if (inputsDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(inputsDigest)) throw Error("Invalid runtime inputs digest");
   const names = readdirSync(input).filter(name => name !== ".gitkeep").sort();
   if (names.length === 0) return false;
-  if (names.join() !== `${target}.json,${target}.tar.gz`) throw Error("Unexpected remote runtime input files");
-  const metadata = JSON.parse(readFileSync(join(input, `${target}.json`), "utf8"));
-  const archive = join(input, `${target}.tar.gz`);
-  if ((metadata.sourceRevision !== sourceRevision && (!inputsDigest || metadata.runtimeInputsDigest !== inputsDigest))
-    || (inputsDigest && metadata.runtimeInputsDigest !== inputsDigest)
-    || metadata.archiveSha256 !== shaFile(archive)) throw Error("Remote runtime archive source or digest mismatch");
-  if (existsSync(join(output, target))) throw Error("Remote runtime destination already exists");
+  const targetFiles = new Map();
+  for (const name of names) {
+    const match = /^([a-z0-9-]+)\.(json|tar\.gz)$/.exec(name);
+    if (!match || !Object.hasOwn(supportedTargets, match[1])) throw Error("Unexpected remote runtime input files");
+    const extensions = targetFiles.get(match[1]) ?? new Set();
+    extensions.add(match[2]);
+    targetFiles.set(match[1], extensions);
+  }
+  for (const extensions of targetFiles.values()) {
+    if (extensions.size !== 2) throw Error("Unexpected remote runtime input files");
+  }
+  const targets = [...targetFiles.keys()].sort();
+  const entries = targets.map(targetName => {
+    const metadata = JSON.parse(readFileSync(join(input, `${targetName}.json`), "utf8"));
+    const archive = join(input, `${targetName}.tar.gz`);
+    if (metadata.target !== targetName
+      || (metadata.sourceRevision !== sourceRevision && (!inputsDigest || metadata.runtimeInputsDigest !== inputsDigest))
+      || (inputsDigest && metadata.runtimeInputsDigest !== inputsDigest)
+      || metadata.archiveSha256 !== shaFile(archive)) {
+      throw Error("Remote runtime archive source or digest mismatch");
+    }
+    if (existsSync(join(output, targetName))) throw Error("Remote runtime destination already exists");
+    return { targetName, metadata, archive };
+  });
   mkdirSync(output, { recursive: true });
   if (realpathSync(output) !== resolve(output)) throw Error("Remote runtime output must be canonical");
-  execFileSync("python3", ["-c", `import pathlib,sys,tarfile
+  const installedDirs = [];
+  try {
+    for (const { targetName, metadata, archive } of entries) {
+      const destination = join(output, targetName);
+      installedDirs.push(destination);
+      execFileSync("python3", ["-c", `import pathlib,sys,tarfile
 archive,destination,target=sys.argv[1:]
 with tarfile.open(archive,'r:gz') as bundle:
  entries=bundle.getmembers()
@@ -131,9 +279,16 @@ with tarfile.open(archive,'r:gz') as bundle:
   if not(entry.isfile() or entry.isdir() or entry.issym() or entry.islnk()): raise RuntimeError('Unsafe runtime archive entry')
   names.add(entry.name)
  bundle.extractall(destination,filter='data')
-`, archive, output, target], { stdio: "pipe", timeout: 300_000 });
-  const { archiveSha256, ...expected } = metadata;
-  if (canonical(verifyMacRuntime(join(output, target), metadata.sourceRevision, inputsDigest)) !== canonical(expected)) throw Error("Remote runtime archive metadata mismatch");
+`, archive, output, targetName], { stdio: "pipe", timeout: 300_000 });
+      const { archiveSha256, ...expected } = metadata;
+      if (canonical(verifyRemoteRuntime(destination, metadata.sourceRevision, inputsDigest, targetName)) !== canonical(expected)) {
+        throw Error("Remote runtime archive metadata mismatch");
+      }
+    }
+  } catch (error) {
+    for (const dir of installedDirs) rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
   return true;
 }
 
@@ -141,9 +296,29 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [command, ...args] = process.argv.slice(2);
   if (command === "package" && [4, 5].includes(args.length)) {
     const [providerPack, runnerBinary, sourceRevision, output, inputsDigest] = args;
-    console.log(JSON.stringify(packageMacRuntime({ providerPack, runnerBinary, sourceRevision, output, inputsDigest })));
+    console.log(JSON.stringify(packageMacRuntime({ providerPack, runnerBinary, sourceRevision, output, inputsDigest: inputsDigest || undefined })));
+  } else if (command === "package-target" && [5, 6, 7].includes(args.length)) {
+    const [targetName, providerPack, runnerBinary, sourceRevision, output, inputsDigest, expectRunnerInputsDigest] = args;
+    console.log(JSON.stringify(packageRemoteRuntime({
+      target: targetName,
+      providerPack,
+      runnerBinary,
+      sourceRevision,
+      output,
+      inputsDigest: inputsDigest || undefined,
+      expectRunnerInputsDigest: expectRunnerInputsDigest || undefined,
+    })));
+  } else if (command === "package-cross-linux" && args.length === 5) {
+    const [arch, runnerBuildContexts, runnerInputsDigest, runtimeInputsDigest, output] = args;
+    console.log(JSON.stringify(packageCrossArchLinuxRuntime({
+      arch,
+      runnerBuildContexts,
+      runnerInputsDigest,
+      runtimeInputsDigest,
+      output,
+    })));
   } else if (command === "install" && [3, 4].includes(args.length)) {
     const [input, output, sourceRevision, inputsDigest] = args;
     console.log(JSON.stringify({ installed: installMacRuntime({ input, output, sourceRevision, inputsDigest: inputsDigest || undefined }) }));
-  } else throw Error(`Usage: ${basename(process.argv[1])} package PACK RUNNER SOURCE OUTPUT | install INPUT OUTPUT SOURCE`);
+  } else throw Error(`Usage: ${basename(process.argv[1])} package PACK RUNNER SOURCE OUTPUT [INPUTS_DIGEST] | package-target TARGET PACK RUNNER SOURCE OUTPUT [INPUTS_DIGEST] [EXPECT_RUNNER_INPUTS_DIGEST] | package-cross-linux ARCH BUILD_CONTEXTS RUNNER_INPUTS_DIGEST RUNTIME_INPUTS_DIGEST OUTPUT | install INPUT OUTPUT SOURCE [INPUTS_DIGEST]`);
 }

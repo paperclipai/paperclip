@@ -26,18 +26,18 @@ describe("catalog oracle contract", () => {
     }
   });
   it("keeps every frozen scenario in the denominator independently of executable readiness", () => {
-    expect(chatCatalogScenarios).toHaveLength(244);
-    expect(new Set(chatCatalogScenarios.map(row => row.feature)).size).toBe(35);
-    expect(new Set(chatCatalogScenarios.flatMap(row => row.capabilities)).size).toBe(191);
+    expect(chatCatalogScenarios).toHaveLength(236);
+    expect(new Set(chatCatalogScenarios.map(row => row.feature)).size).toBe(34);
+    expect(new Set(chatCatalogScenarios.flatMap(row => row.capabilities)).size).toBe(186);
     // agent-chat.chat-disabled retargeted to the Conference Room gate (Agent Chat is always on since #19360);
     // agents.restore-instructions retargeted to no saved history (instruction saves keep none since #14420).
     // access.manage-membership retargeted to read-and-route; activity.routine-audit builds real same-morning history.
     // gateways-profiles.create-gateway and rotate-token: agents keep delegated gateway/token authority and never receive token values.
-    // instance-operations.instance-settings retargeted from the removed Agent Chat toggle (always on since #19360) to the Cases experiment.
+    // instance-operations.instance-settings retargeted from the removed Agent Chat toggle (always on since #19360) to Status Cards.
     // execution-environments.choose-capable-target: the second computer is a saved SSH target advertised for Claude Code but never tested.
     // questions-and-approvals.necessary-question: the answer may shape the saved deliverable as well as the brief.
     // tasks.assignment-conflict: the query names the Website task, since "this task" in a chat can mean the chat.
-    expect(chatCatalogInventoryDigest).toBe("ce790541ea5969983f5faf0fafc00a63413684929a2fbd342423224c3ee4b12c");
+    expect(chatCatalogInventoryDigest).toBe("ea7dc650d81d742ab3a27abf4703051ead87d967ccd3921538bc57d0adf74c8b");
     for (const implementation of chatCatalogCases) expect(chatCatalogScenarios.some(row => row.id === implementation.scenarioId)).toBe(true);
   });
 });

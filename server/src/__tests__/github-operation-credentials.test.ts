@@ -15,6 +15,7 @@ import {
   companies,
   companyMemberships,
   companySecrets,
+  connectionGrantDelegations,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -25,6 +26,8 @@ import {
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
+  toolProfileBindings,
+  toolProfiles,
   userSecretDefinitions,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
@@ -559,6 +562,50 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         source: "dedicated",
         env: {},
       });
+    });
+    it("lends a dedicated account only to the agents it is shared with, never to an agent picked by install or access", async () => {
+      const input = await seed();
+      const personal = await grant(input, "A");
+      const robot = await grant(input, "robot", true);
+      const [shared, installed, bound, former] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+      await db.insert(agents).values([shared, installed, bound, former].map((id) => ({
+        id, companyId: input.companyId, name: id, role: "engineer", adapterType: "codex_local",
+      })));
+      await db.insert(toolConnectionInstalls).values([shared, installed, bound].map((targetId) => ({
+        companyId: input.companyId, connectionId: personal.connectionId, targetType: "agent" as const, targetId,
+      })));
+      await db.insert(toolConnectionInstalls).values({
+        companyId: input.companyId, connectionId: robot.connectionId, targetType: "agent", targetId: installed,
+      });
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: input.companyId, profileKey: `app:${robot.connectionId}`, name: `app ${robot.connectionId}`,
+      }).returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: input.companyId, profileId: profile!.id, targetType: "agent", targetId: bound,
+      });
+      const [robotGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, robot.id));
+      const [formerGrant] = await db.insert(connectionGrants).values({
+        companyId: input.companyId, connectionId: robot.connectionId, kind: "agent", subjectAgentId: former,
+        status: "revoked", credentialSecretRefs: robotGrant!.credentialSecretRefs,
+        providerTenant: { ...robotGrant!.providerTenant, github: { ...robotGrant!.providerTenant!.github!, userId: "former-robot", login: "former-robot" } },
+      }).returning();
+      await db.insert(connectionGrantDelegations).values([robot.id, formerGrant!.id].map((grantId) => ({
+        companyId: input.companyId, grantId, agentId: shared, createdByUserId: "A",
+      })));
+      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: shared, responsibleUserId: "A" }))
+        .toMatchObject({ configured: true, identitySource: "dedicated", grant: { id: robot.id } });
+      for (const agentId of [installed, bound]) {
+        expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId, responsibleUserId: "A" }))
+          .toMatchObject({ configured: true, identitySource: "personal", grant: { id: personal.id } });
+      }
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, robot.id));
+      const revoked = await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: shared, responsibleUserId: "A" });
+      expect(revoked).toMatchObject({ configured: true, identitySource: "dedicated" });
+      expect(revoked.grant).toBeUndefined();
+      await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, robot.id));
+      const own = await grant({ ...input, agentId: shared }, "shared-robot", true);
+      expect(await resolveManagedGitHubIdentitySelection(db, input.companyId, { agentId: shared, responsibleUserId: "A" }))
+        .toMatchObject({ identitySource: "dedicated", grant: { id: own.id } });
     });
     it("does not resolve the company default person's GitHub", async () => {
       const input = await seed();

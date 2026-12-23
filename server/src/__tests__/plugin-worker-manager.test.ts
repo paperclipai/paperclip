@@ -8,6 +8,7 @@ import {
   createHostClientHandlers,
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
+  readHostCallRefusalReason,
   type HostServices,
   type HostToWorkerMethods,
 } from "@paperclipai/plugin-sdk";
@@ -368,6 +369,37 @@ describe("plugin-worker-manager stderr failure context", () => {
             projectGit: { projectId: scope.projectId, workspaceId: scope.projectWorkspaceId, operation: "prepare" } } }),
         );
       }
+    } finally { await handle.stop().catch(() => undefined); }
+  });
+
+  // A project volume reconciliation for a private repository whose project has no
+  // GitHub authorization: the plugin must tell that refusal from a transient
+  // failure without reading Core's message text.
+  it("forwards a host refusal's closed reason to the worker, and nothing for an ordinary host error", async () => {
+    const projectGit = vi.fn(async (_params: unknown, _context: unknown): Promise<string | null> => {
+      throw Object.assign(new Error("Authorize this project's GitHub connection before provisioning private repositories"),
+        { status: 403, hostCallRefusalReason: "git_authorization_required" });
+    });
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: { "projects.resolveGitCredential": projectGit as never },
+    });
+    const params = { companyId: "company-a", projectId: "project-a", executionWorkspaceId: "workspace-a", runId: null, agentId: null,
+      params: { mode: "echo", requestedCompanyId: "company-a", hostMethod: "projects.resolveGitCredential" },
+      operation: { kind: "prepare", source: { id: "source-a" } } };
+    try {
+      await handle.start();
+      const refused = await handle.call("workspaceOperation", params as never).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(JsonRpcCallError);
+      expect(readHostCallRefusalReason(refused)).toBe("git_authorization_required");
+      expect((refused as JsonRpcCallError).data).toEqual({ schema: "paperclip/host-call-refusal/v1", reason: "git_authorization_required" });
+
+      projectGit.mockRejectedValueOnce(new Error("database unavailable"));
+      const failed = await handle.call("workspaceOperation", params as never).catch((error: unknown) => error);
+      expect(failed).toBeInstanceOf(JsonRpcCallError);
+      expect(readHostCallRefusalReason(failed)).toBeNull();
+      expect((failed as JsonRpcCallError).data).toBeUndefined();
     } finally { await handle.stop().catch(() => undefined); }
   });
 

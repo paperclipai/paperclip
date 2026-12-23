@@ -1,5 +1,9 @@
-import { slackMessageMeetsMentionRequirement } from "../slack/messages.js";
+import {
+  slackMessageMeetsMentionRequirement,
+  slackMessageMentionedBot,
+} from "../slack/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
+import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
@@ -55,8 +59,7 @@ type InboundAdmissionInput = {
   scheduledAt: number | null;
   envelope: Pick<InboundEnvelope, "providerEventId" | "addressed" | "eventKind" | "normalized" | "redactedDestinationNormalized" | "githubAutomatic" | "githubIssue">;
 };
-type GatewayAdmissionState = {
-  lost?: DiscordGatewayOwnership;
+type LeasedReceiverAdmissionState = {
   renewed?: { expiresAt: Date; ownership: DiscordGatewayOwnership };
 };
 type InboundAdmissionOptions = {
@@ -68,14 +71,14 @@ type InboundAdmissionOptions = {
   DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS: number;
 };
 export function createInboundAdmission(db: Db, options: InboundAdmissionOptions) {
-  const { runtimeGeneration, credentialFingerprint, leasedChatProvider, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
+  const { runtimeGeneration, credentialFingerprint, renewDiscordGatewayOwnershipForMessageAdmission, ensureResource, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS } = options;
   const { admitTeamsDestination } = createTeamsDestinationAdmission({ ensureResource });
   const { admitTelegramDestination } = createTelegramDestinationAdmission({ ensureResource });
   const { admitPhotonDestination } = createPhotonDestinationAdmission({ ensureResource });
-  async function admitInboundMessage(input: InboundAdmissionInput, discordGatewayAdmissionState: GatewayAdmissionState) {
+  async function admitInboundMessage(input: InboundAdmissionInput, leasedReceiverState: LeasedReceiverAdmissionState) {
     const { endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope } = input;
     const { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } = envelope;
-    return await db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       const currentEndpoint = await tx
         .select({
           status: chatEndpoints.status,
@@ -84,10 +87,14 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           requireAtMention: chatEndpoints.requireAtMention,
           allowGroupChats: chatEndpoints.allowGroupChats,
           botUsername: chatEndpoints.botUsername,
+          botExternalId: chatEndpoints.botExternalId,
         })
         .from(chatEndpoints)
         .where(eq(chatEndpoints.id, endpoint.id))
-        .for("update")
+        // FOR SHARE serializes against endpoint lifecycle mutations (pause,
+        // resume, revoke, config changes use FOR UPDATE) without serializing
+        // concurrent inbound webhooks on the same endpoint.
+        .for("share")
         .then((rows) => rows[0] ?? null);
       if (!currentEndpoint) return null;
       // An SDK callback can finish parsing after a pause/resume cycle. Each
@@ -117,7 +124,10 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         !staleActivation;
       if (
         endpointAccepting &&
-        leasedChatProvider(endpoint.provider) &&
+        isLeasedChatEndpoint({
+          provider: endpoint.provider,
+          setup: currentEndpoint.setup,
+        }) &&
         runtimeContext &&
         !admittedDeliveryId
       ) {
@@ -126,19 +136,19 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         // locked so a standby takeover cannot be followed by an obsolete
         // callback write. This renews only the exact token that authenticated
         // the callback; generation and credential checks above remain intact.
-        const gatewayOwnership =
+        const receiverOwnership =
           await renewDiscordGatewayOwnershipForMessageAdmission(
             tx,
             endpoint.id,
             runtimeContext,
           );
-        if (gatewayOwnership.kind === "lost") {
-          if (gatewayOwnership.ownership) {
-            discordGatewayAdmissionState.lost = gatewayOwnership.ownership;
-          }
-          return null;
+        if (receiverOwnership.kind === "lost") {
+          return {
+            kind: "lease_lost" as const,
+            ownership: receiverOwnership.ownership,
+          };
         }
-        discordGatewayAdmissionState.renewed = gatewayOwnership;
+        leasedReceiverState.renewed = receiverOwnership;
       }
       let provisionalTeamsSetupReply = false;
       let destinationAccepting = true;
@@ -166,9 +176,37 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
       ) {
         destinationAccepting = await admitPhotonDestination({ endpoint, currentEndpoint, thread }, tx);
       }
+      const slackMentionedBot =
+        endpoint.provider === "slack"
+          ? slackMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
       const mentionRequired =
         endpoint.provider === "slack" &&
         !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+      const admittedTrigger =
+        slackMentionedBot === false && normalized.trigger === "mention"
+          ? "unaddressed_message"
+          : normalized.trigger;
+      const admittedEventKind =
+        endpoint.provider === "slack"
+          ? admittedTrigger === "direct_message"
+            ? "direct_message"
+            : admittedTrigger === "mention"
+              ? "mention"
+              : "message"
+          : eventKind;
+      const admittedNormalized =
+        endpoint.provider === "slack" && slackMentionedBot !== null
+          ? {
+              ...normalized,
+              kind: admittedEventKind,
+              trigger: admittedTrigger,
+              message: {
+                ...normalized.message,
+                mentionedBot: slackMentionedBot,
+              },
+            }
+          : normalized;
       // GitHub sends the same comment to every installed App. Subscribed
       // conversations are a fallback for unaddressed replies, not permission
       // to wake every bot when the person addresses a different recipient.
@@ -231,15 +269,15 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
             deduplicationKey: createHash("sha256")
               .update(providerEventId)
               .digest("hex"),
-            eventKind,
+            eventKind: admittedEventKind,
             normalizedEvent: redactDestinationDelivery
               ? redactedDestinationNormalized
               : deferDrainUntilFollowup && accepting
                 ? {
-                    ...normalized,
+                    ...admittedNormalized,
                     providerThreadPending: true,
                   }
-                : normalized,
+                : admittedNormalized,
             state: accepting
               ? deferDrainUntilFollowup
                 ? "retry"
@@ -382,18 +420,29 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           .where(eq(chatDeliveries.id, candidate.id))
           .returning();
       }
-      if (!accepting && ignoredAt) {
-        await tx
-          .update(chatEndpoints)
-          .set({ lastEventAt: ignoredAt, updatedAt: ignoredAt })
-          .where(eq(chatEndpoints.id, endpoint.id));
-      }
       return {
+        kind: "admitted" as const,
         accepting,
         candidate: candidate ?? null,
         provisionalTeamsSetupReply,
+        ignoredAt,
       };
     });
+    if (result?.kind === "admitted") {
+      const { ignoredAt, ...admitted } = result;
+      if (!admitted.accepting && ignoredAt) {
+        const ignoredAtIso = ignoredAt.toISOString();
+        await db
+          .update(chatEndpoints)
+          .set({
+            lastEventAt: sql`greatest(coalesce(${chatEndpoints.lastEventAt}, ${ignoredAtIso}::timestamptz), ${ignoredAtIso}::timestamptz)`,
+            updatedAt: ignoredAt,
+          })
+          .where(eq(chatEndpoints.id, endpoint.id));
+      }
+      return admitted;
+    }
+    return result;
   }
   return { admitInboundMessage };
 }

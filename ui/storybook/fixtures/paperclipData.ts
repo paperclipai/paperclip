@@ -640,7 +640,6 @@ function createProject(overrides: Partial<Project> = {}): Project {
       enabled: true,
       defaultMode: "isolated_workspace",
       allowIssueOverride: true,
-      defaultProjectWorkspaceId: "workspace-board-ui",
       workspaceStrategy: {
         type: "git_worktree",
         baseRef: "master",
@@ -728,7 +727,6 @@ export const storybookProjects: Project[] = [
       enabled: false,
       defaultMode: "shared_workspace",
       allowIssueOverride: false,
-      defaultProjectWorkspaceId: null,
       workspaceStrategy: null,
       workspaceRuntime: null,
       branchPolicy: null,

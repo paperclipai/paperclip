@@ -78,7 +78,11 @@ const runStart = (execution: NativeExecutionInput, runnerExecutionTarget: Adapte
     runnerIngressAuthorized: true, runnerExecutionTarget });
 const INELIGIBLE = /paperclip_runner_antigravity_candidate_ineligible/;
 const COORDINATOR_CLAIM = /^native_finalization_coordinator_missing$/;
-const coordinatorReads = [{ table: "native_run_finalizations", locked: false }, { table: "native_run_finalizations", locked: true }];
+const coordinatorReads = [
+  { table: "native_run_finalizations", locked: false },
+  { table: "native_run_finalizations", locked: true },
+  { table: "heartbeat_runs", locked: true },
+];
 
 let ownerFactory: MockInstance<typeof pluginTaskRuntime.createPluginRunnerTaskOwner>;
 beforeEach(() => {
@@ -152,8 +156,9 @@ describe("Antigravity run start once the profile is released", () => {
         runnerExecutionTarget: pluginTarget() });
       await backend.options!.codexTransportFactory!();
       expect(ownerFactory).toHaveBeenCalledOnce();
-      expect(ownerFactory).toHaveBeenCalledWith(expect.objectContaining({ credential: { type: "provider-env", provider: "antigravity",
-        environment: method === "api_key" ? { GEMINI_API_KEY: "fixture-gemini" } : { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: signIn } } }));
+      expect(ownerFactory).toHaveBeenCalledWith(expect.objectContaining({ credential: method === "api_key"
+        ? { type: "provider-env", provider: "antigravity", environment: { GEMINI_API_KEY: "fixture-gemini" } }
+        : { type: "auth-file", provider: "antigravity", content: signIn } }));
       expect(handoff).toHaveBeenCalledTimes(method === "sign_in" ? 1 : 0);
     } finally {
       handoff.mockRestore();

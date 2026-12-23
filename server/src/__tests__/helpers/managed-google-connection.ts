@@ -75,7 +75,11 @@ export function toolsListFetch() {
   });
 }
 
-export async function connectManagedGmail(db: Db, grantKind: "user" | "organization" = "user") {
+export async function connectManagedGmail(
+  db: Db,
+  grantKind: "user" | "organization" = "user",
+  actorOverrides: Partial<Express.Request["actor"]> = {},
+) {
   const [company] = await db.insert(companies).values({
     name: `Google removal ${randomUUID()}`,
     issuePrefix: `GR${randomUUID().slice(0, 6).toUpperCase()}`,
@@ -109,6 +113,7 @@ export async function connectManagedGmail(db: Db, grantKind: "user" | "organizat
       type: "board", userId, sessionId: `session-${randomUUID()}`, userName: "Owner", userEmail: null,
       isInstanceAdmin: false, source: "session", companyIds: [company!.id],
       memberships: [{ companyId: company!.id, membershipRole: "owner", status: "active" }],
+      ...actorOverrides,
     };
     next();
   });

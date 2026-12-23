@@ -30,7 +30,7 @@ async function prepared(secrets = [{ name: "PUBLISHING_API_KEY", value: SECRET }
   const environment = { PATH: process.env.PATH, PUBLISHING_API_KEY: SECRET, PLAIN_SETTING: PLAIN,
     MULTILINE_KEY: "-----BEGIN KEY-----\nline-one-material\nline-two-material\n-----END KEY-----" };
   const custody = await prepareOpenCodeOutputCustody({
-    directory: join(root, "launch"), binDirectory: join(root, "bin"), configDirectory: join(root, "config"),
+    directory: join(root, "launch"), binDirectory: join(root, "bin"),
     environment, secrets,
   });
   return { root, environment, custody };
@@ -126,7 +126,7 @@ describe("OpenCode output custody", () => {
   it("keeps the executable wrapper byte-identical across launches", async () => {
     const first = await prepared();
     const second = await prepareOpenCodeOutputCustody({
-      directory: join(first.root, "launch-2"), binDirectory: join(first.root, "bin"), configDirectory: join(first.root, "config"),
+      directory: join(first.root, "launch-2"), binDirectory: join(first.root, "bin"),
       environment: first.environment, secrets: [{ name: "PUBLISHING_API_KEY", value: SECRET }],
     });
     expect(second!.config.shell).toBe(first.custody!.config.shell);
@@ -161,7 +161,7 @@ describe("secrets custody cannot protect", () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-output-custody-short-"));
     roots.push(root);
     await expect(prepareOpenCodeOutputCustody({
-      directory: join(root, "launch"), binDirectory: join(root, "bin"), configDirectory: join(root, "config"),
+      directory: join(root, "launch"), binDirectory: join(root, "bin"),
       environment: { PATH: process.env.PATH, SHORT_SECRET: value }, secrets: [{ name: "SHORT_SECRET", value }],
     })).rejects.toMatchObject({ code: "opencode_output_custody_unavailable" });
   });

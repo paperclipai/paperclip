@@ -2,13 +2,27 @@ import type { McpClientMirrorReceipt } from "./client-mirror-contract.js";
 import type { McpDiscovery } from "./discovery.js";
 import { createHash } from "node:crypto";
 import { PUBLIC_MCP_SCOPES, DOT_RUNNER_MCP_SCOPES } from "@paperclipai/shared";
-import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
   agents, authUsers, companies, companyMemberships, dotAgentBindings,
   mcpOauthGrants, mcpOauthTokens, type Db,
 } from "@paperclipai/db";
-import { mcpRevocationAuthorityId, parseMcpRevocationIndexReceipt, type McpRevocationIndexReceipt } from "./revocation-index-contract.js";
+import {
+  mcpRevocationAuthorityId,
+  mcpRevocationKeyId,
+  parseMcpRevocationIndexReceipt,
+  type McpRevocationIndexReceipt,
+} from "./revocation-index-contract.js";
 import { createMcpWakeAdmission, type McpWakeAdmission, type McpWakeProfile, type McpWakeTokenKind } from "./wake-admission.js";
+import { cloudStackAuthConfigFromEnv } from "../cloud-stack-jws.js";
+import {
+  createMcpBrokerScopedResolver,
+  getMcpBrokerCacheEpoch,
+  type McpBrokerIdentity,
+} from "../mcp-broker-plugin.js";
+import { getRegisteredPluginWorkerManager } from "../plugin-worker-registry.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
+import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 
 export interface IdleMcpWakeProof {
 
@@ -38,8 +52,24 @@ export interface IdleMcpCredentialRow {
   membershipRole: string | null;
 }
 export interface IdleMcpInspectionBudget { beforeRead(): Promise<void>; check(): void }
+export interface IdleMcpBrokerCompanyIdentityResolution {
+  readonly identity: McpBrokerIdentity | null;
+  readonly transientFailure: boolean;
+}
+export interface IdleMcpBrokerIdentitySnapshot {
+  readonly workerManager: PluginWorkerManager;
+  readonly cacheEpoch: number;
+  readonly hasCandidatePlugins: boolean;
+  readonly allowedCompanyIds: readonly string[] | null;
+  readonly disabledCompaniesByPlugin: ReadonlyMap<string, readonly string[]>;
+  readonly candidatePluginTokens: ReadonlyMap<string, symbol | null>;
+  readonly resolutionsByCompany: ReadonlyMap<string, IdleMcpBrokerCompanyIdentityResolution>;
+}
 export interface IdleMcpWakeProofInput {
   budget?: IdleMcpInspectionBudget;
+  brokerOwner?: object;
+  workerManager?: PluginWorkerManager | null;
+  brokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
   clientMirror?: McpClientMirrorReceipt;
   discovery?: McpDiscovery;
   stackId: string;
@@ -87,6 +117,127 @@ export function projectIdleMcpWakeProof(rows: IdleMcpCredentialRow[], input: Idl
 
 
 
+function normalizeAllowedCompanies(ids: readonly string[] | null): readonly string[] | null {
+  return ids ? [...ids].sort() : null;
+}
+
+function sameAllowedCompanies(left: readonly string[] | null, right: readonly string[] | null): boolean {
+  if (left === null || right === null) return left === right;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function normalizeDisabledCompaniesByPlugin(
+  map: ReadonlyMap<string, ReadonlySet<string>>,
+): ReadonlyMap<string, readonly string[]> {
+  const normalized = new Map<string, readonly string[]>();
+  for (const [pluginId, companyIds] of map.entries()) {
+    if (companyIds.size === 0) continue;
+    normalized.set(pluginId, [...companyIds].sort());
+  }
+  return normalized;
+}
+
+function sameDisabledCompaniesByPlugin(
+  left: ReadonlyMap<string, readonly string[]>,
+  right: ReadonlyMap<string, readonly string[]>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const [pluginId, leftCompanies] of left.entries()) {
+    const rightCompanies = right.get(pluginId);
+    if (!rightCompanies || leftCompanies.length !== rightCompanies.length) return false;
+    for (let i = 0; i < leftCompanies.length; i += 1) {
+      if (leftCompanies[i] !== rightCompanies[i]) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Refresh and capture verified company-scoped MCP broker plugin identities
+ * BEFORE plugin workers are held for idle sleep, so `readIdleMcpWakeProof`
+ * never issues live worker RPCs while workers are held.
+ */
+export async function prepareIdleMcpBrokerIdentitySnapshot(
+  db: Pick<Db, "select" | "selectDistinct">,
+  options: {
+    brokerOwner?: object;
+    workerManager?: PluginWorkerManager | null;
+    env?: NodeJS.ProcessEnv;
+    now?: () => Date;
+    timeoutMs?: number;
+  } = {},
+): Promise<IdleMcpBrokerIdentitySnapshot | undefined> {
+  const brokerOwner = (options.brokerOwner ?? db) as Db;
+  const workerManager = options.workerManager !== undefined
+    ? options.workerManager
+    : getRegisteredPluginWorkerManager(brokerOwner);
+  if (!workerManager) return undefined;
+
+  const cacheEpoch = getMcpBrokerCacheEpoch(workerManager);
+  const brokerPass = await createMcpBrokerScopedResolver(db as Db, {
+    method: "syncMcpRevocationIndex",
+    workerManager,
+    env: options.env,
+    now: options.now,
+    timeoutMs: options.timeoutMs,
+  });
+
+  const candidatePluginTokens = new Map<string, symbol | null>();
+  for (const candidate of brokerPass.candidatePlugins) {
+    candidatePluginTokens.set(candidate.pluginId, candidate.processToken);
+  }
+  const allowedCompanyIds = normalizeAllowedCompanies(brokerPass.allowedCompanyIds);
+  const disabledCompaniesByPlugin = normalizeDisabledCompaniesByPlugin(brokerPass.disabledCompaniesByPlugin);
+  const resolutionsByCompany = new Map<string, IdleMcpBrokerCompanyIdentityResolution>();
+
+  if (!brokerPass.hasCandidatePlugins) {
+    return {
+      workerManager,
+      cacheEpoch,
+      hasCandidatePlugins: false,
+      allowedCompanyIds,
+      disabledCompaniesByPlugin,
+      candidatePluginTokens,
+      resolutionsByCompany,
+    };
+  }
+
+  const companyRows = await db
+    .selectDistinct({ companyId: mcpOauthGrants.companyId })
+    .from(mcpOauthGrants)
+    .innerJoin(companies, and(eq(companies.id, mcpOauthGrants.companyId), sql`${companies.status} <> 'archived'`))
+    .where(and(isNull(mcpOauthGrants.revokedAt), isNotNull(mcpOauthGrants.revocationIndexReceipt)))
+    .orderBy(asc(mcpOauthGrants.companyId))
+    .limit(1001);
+  if (companyRows.length > 1000) {
+    throw new Error("Too many active MCP grant authorities");
+  }
+
+  await Promise.all(
+    companyRows.map(async ({ companyId }) => {
+      const pluginResolution = await brokerPass.resolveClientForCompany(companyId);
+      resolutionsByCompany.set(companyId, {
+        identity: pluginResolution.client?.identity ?? null,
+        transientFailure: pluginResolution.transientFailure,
+      });
+    }),
+  );
+
+  return {
+    workerManager,
+    cacheEpoch,
+    hasCandidatePlugins: true,
+    allowedCompanyIds,
+    disabledCompaniesByPlugin,
+    candidatePluginTokens,
+    resolutionsByCompany,
+  };
+}
+
 export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMcpWakeProofInput): Promise<IdleMcpWakeProof> {
   await input.budget?.beforeRead();
   const rows = await tx.select({
@@ -132,6 +283,7 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     .where(isNull(mcpOauthGrants.revokedAt)).orderBy(asc(mcpOauthGrants.id)).limit(1001);
   if (authorities.length > 1000) throw new Error("Too many active MCP grant authorities");
   const grantIds: string[] = [], dotBindingIds: string[] = [], revocationAuthorities: McpRevocationIndexReceipt[] = [];
+  const keyIdsByCompany = new Map<string, Set<string>>();
   for (const row of authorities) {
     input.budget?.check();
     const grant = row.grant;
@@ -146,8 +298,134 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     const receipt = parseMcpRevocationIndexReceipt(grant.revocationIndexReceipt);
     if (receipt.revision !== grant.revocationRevision || receipt.authorityId !== mcpRevocationAuthorityId(grant.id, receipt.keyId)) continue;
     grantIds.push(grant.id); if (dot) dotBindingIds.push(row.dotBindingId!); revocationAuthorities.push(receipt);
+    let companyKeyIds = keyIdsByCompany.get(grant.companyId);
+    if (!companyKeyIds) {
+      companyKeyIds = new Set<string>();
+      keyIdsByCompany.set(grant.companyId, companyKeyIds);
+    }
+    companyKeyIds.add(receipt.keyId);
   }
-  if (new Set(revocationAuthorities.map(receipt => receipt.keyId)).size > 1) throw new Error("MCP revocation key rotation is incomplete");
+  for (const companyKeyIds of keyIdsByCompany.values()) {
+    if (companyKeyIds.size > 1) throw new Error("MCP revocation key rotation is incomplete");
+  }
+  if (revocationAuthorities.length > 0) {
+    const derivedKeyIdCache = new Map<string, string>();
+    const expectedKeyIdForInstance = (instanceId: string): string => {
+      const cached = derivedKeyIdCache.get(instanceId);
+      if (cached !== undefined) return cached;
+      const derived = mcpRevocationKeyId(
+        deriveLocalEncryptedInstanceSecret(`mcp-revocation-index:v1:${instanceId}`, process.env, { readOnly: true }),
+      );
+      derivedKeyIdCache.set(instanceId, derived);
+      return derived;
+    };
+    const brokerOwner = (input.brokerOwner ?? tx) as Db;
+    const workerManager = input.workerManager !== undefined
+      ? input.workerManager
+      : getRegisteredPluginWorkerManager(brokerOwner);
+    const snapshot = input.brokerIdentitySnapshot;
+    let verifiedPerCompany = false;
+    if (workerManager) {
+      await input.budget?.beforeRead();
+      const brokerPass = await createMcpBrokerScopedResolver(tx as Db, {
+        method: "syncMcpRevocationIndex",
+        workerManager,
+        now: Number.isFinite(input.now) ? () => new Date(input.now) : undefined,
+      });
+      input.budget?.check();
+      if (snapshot) {
+        if (
+          snapshot.workerManager !== workerManager
+          || getMcpBrokerCacheEpoch(workerManager) !== snapshot.cacheEpoch
+          || snapshot.hasCandidatePlugins !== brokerPass.hasCandidatePlugins
+          || !sameAllowedCompanies(snapshot.allowedCompanyIds, normalizeAllowedCompanies(brokerPass.allowedCompanyIds))
+          || !sameDisabledCompaniesByPlugin(
+            snapshot.disabledCompaniesByPlugin,
+            normalizeDisabledCompaniesByPlugin(brokerPass.disabledCompaniesByPlugin),
+          )
+          || snapshot.candidatePluginTokens.size !== brokerPass.candidatePlugins.length
+        ) {
+          throw new Error("MCP revocation key rotation is incomplete");
+        }
+        for (const candidate of brokerPass.candidatePlugins) {
+          if (
+            !snapshot.candidatePluginTokens.has(candidate.pluginId)
+            || snapshot.candidatePluginTokens.get(candidate.pluginId) !== candidate.processToken
+            || !workerManager.isRunning(candidate.pluginId)
+          ) {
+            throw new Error("MCP revocation key rotation is incomplete");
+          }
+        }
+        if (brokerPass.hasCandidatePlugins) {
+          verifiedPerCompany = true;
+          const legacyConfig = cloudStackAuthConfigFromEnv();
+          for (const [companyId, companyKeyIds] of keyIdsByCompany.entries()) {
+            input.budget?.check();
+            const resolution = snapshot.resolutionsByCompany.get(companyId);
+            if (!resolution || resolution.transientFailure) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+            if (
+              resolution.identity
+              && (
+                !snapshot.candidatePluginTokens.has(resolution.identity.pluginId)
+                || snapshot.candidatePluginTokens.get(resolution.identity.pluginId) !== resolution.identity.processToken
+              )
+            ) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+            const expectedInstanceId = resolution.identity
+              ? resolution.identity.instanceId
+              : legacyConfig?.instanceId ?? null;
+            if (!expectedInstanceId) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+            const actualKeyId = companyKeyIds.values().next().value;
+            if (actualKeyId !== expectedKeyIdForInstance(expectedInstanceId)) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+          }
+        }
+      } else if (brokerPass.hasCandidatePlugins) {
+        verifiedPerCompany = true;
+        const legacyConfig = cloudStackAuthConfigFromEnv();
+        await Promise.all(
+          [...keyIdsByCompany.entries()].map(async ([companyId, companyKeyIds]) => {
+            const pluginResolution = await brokerPass.resolveClientForCompany(companyId);
+            input.budget?.check();
+            if (pluginResolution.transientFailure) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+            const expectedInstanceId = pluginResolution.client
+              ? pluginResolution.client.identity.instanceId
+              : legacyConfig?.instanceId ?? null;
+            if (!expectedInstanceId) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+            const actualKeyId = companyKeyIds.values().next().value;
+            if (actualKeyId !== expectedKeyIdForInstance(expectedInstanceId)) {
+              throw new Error("MCP revocation key rotation is incomplete");
+            }
+          }),
+        );
+      }
+    } else if (snapshot) {
+      throw new Error("MCP revocation key rotation is incomplete");
+    }
+    if (!verifiedPerCompany) {
+      const legacyConfig = cloudStackAuthConfigFromEnv();
+      if (legacyConfig) {
+        const expectedKeyId = expectedKeyIdForInstance(legacyConfig.instanceId);
+        for (const receipt of revocationAuthorities) {
+          if (receipt.keyId !== expectedKeyId) {
+            throw new Error("MCP revocation key rotation is incomplete");
+          }
+        }
+      } else if (new Set(revocationAuthorities.map(receipt => receipt.keyId)).size > 1) {
+        throw new Error("MCP revocation key rotation is incomplete");
+      }
+    }
+  }
   const allowed = new Set(grantIds);
   const tokensForAdmission = rows.filter(row => allowed.has(row.grantId));
   const rebuilt = createMcpWakeAdmission({ stackId: input.stackId, ownerId: input.ownerId, capabilityGeneration: input.capabilityGeneration,

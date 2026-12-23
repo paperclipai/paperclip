@@ -14,6 +14,9 @@ import { resolveAcpxQualification } from "./acpx-qualification.js";
 import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { antigravityReleasePending } from "./antigravity-release.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
+import { safeProviderFailureDiagnostics, setupProbeFailure } from "./setup-probe-failure.js";
+import { readProbeShutdownFacts } from "./probe-shutdown-facts.js";
+import { logger } from "../../middleware/logger.js";
 
 /** Core verifies a real Runner; providers only implement their task API. */
 export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTestContext,
@@ -30,6 +33,8 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
   const root = realpathSync(mkdtempSync(join(tmpdir(), "paperclip-runner-probe-")));
   let cleanupConfirmed = false;
   let probeStarted = false;
+  let probeProvider: string | undefined;
+  let probeModel: string | null | undefined;
   try {
     const environment = (context.config.env ?? {}) as NodeJS.ProcessEnv;
     const isAntigravityConfig = context.config.provider === "acpx" && context.config.acpxAgent === "antigravity";
@@ -46,6 +51,8 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       }
     }
     const profile = resolvePaperclipRunnerProviderProfile(context.config);
+    probeProvider = profile.provider === "acpx" ? (profile.acpxAgent ?? profile.provider) : profile.provider;
+    probeModel = profile.model;
     if (profile.provider !== "codex" && profile.provider !== "opencode" && profile.provider !== "acpx") throw new Error("Plugin Runner setup requires a workspace harness");
     if (!managed && (isAntigravityConfig || context.config.managedAiConnection || Object.values(environment).some(value => Boolean(value)))) {
       return { adapterType: "paperclip_runner", status: "fail", testedAt,
@@ -74,6 +81,11 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       environment: {},
       transportOptions: {
         ...owner.driver, runnerArtifact: description.runner,
+        onDiagnostic: message => {
+          const facts = readProbeShutdownFacts(message);
+          if (facts) logger.warn({ provider: profile.provider, environmentLeaseId: target.leaseId, probeRunId: binding.runId, ...facts },
+            "native account test has not confirmed its shutdown");
+        },
         ...(profile.provider === "opencode" ? { opencodePermissionMode: "deny" } : {}),
         ...(profile.provider === "acpx" ? { acpxAgent: profile.acpxAgent, acpxPermissionMode: "deny-all", acpxPermissionModePinned: true,
           ...(profile.acpxAgent === "pi" ? { piThinkingLevel: resolvePaperclipRunnerPiThinkingLevel("acpx", "pi", context.config.piThinkingLevel) } : {}),
@@ -99,9 +111,16 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
   } catch (error) {
     if (error instanceof NativeEnvironmentProbeCleanupError) throw error;
     if (isRunnerRevisionMismatch(error)) return runnerRevisionMismatchTestResult("paperclip_runner", testedAt);
+    const diagnostics = safeProviderFailureDiagnostics(error, { model: probeModel, fallbackProvider: probeProvider });
+    if (diagnostics) {
+      logger.warn(
+        { ...diagnostics, environmentLeaseId: target.leaseId, probeRunId: binding.runId },
+        "native account test failed with provider failure",
+      );
+    }
     // Provider failures may contain credentials or private addressing.
     return { adapterType: "paperclip_runner", status: "fail", testedAt,
-      checks: [{ code: "runner_hello_probe_failed", level: "error", message: "The selected plugin environment did not complete the Runner hello probe and confirmed cleanup. Check its runtime, account, and model access." }] };
+      checks: [setupProbeFailure(error, { model: probeModel })] };
   } finally {
     if (!probeStarted || cleanupConfirmed) rmSync(root, { recursive: true, force: true });
   }

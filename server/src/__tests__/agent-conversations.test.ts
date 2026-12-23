@@ -42,6 +42,7 @@ import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-uti
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   AGENT_CHAT_DIRECTIVE,
+  renderAgentChatDirective,
   conversationNativeDecision,
   deliverConversationComments,
   conversationReplay,
@@ -987,6 +988,16 @@ describe("conversation execution wake policy", () => {
 });
 
 describe("chat prompt policy", () => {
+  it("renders one canonical company-prefixed chat directive and isolates its foldable reference", () => {
+    const rendered = renderAgentChatDirective("ACME");
+    expect(rendered.text).toBe(AGENT_CHAT_DIRECTIVE.replaceAll("/<prefix>/", "/ACME/"));
+    expect(rendered.reference).toContain("Write replies for the person, not for the API.");
+    expect(rendered.reference).not.toContain("When the person asks for a terminal or CLI command,");
+    expect(rendered.text.startsWith(rendered.reference)).toBe(true);
+    expect(rendered.text.slice(rendered.reference.length)).toMatch(/^\n\nWhen the person asks for a terminal or CLI command,/);
+    expect(renderAgentChatDirective().text).toBe(AGENT_CHAT_DIRECTIVE);
+  });
+
   it("tells chat to name records the way the person sees them instead of raw IDs, internal codes, tool names or server paths", () => {
     expect(AGENT_CHAT_DIRECTIVE).toContain("give the specific reason returned by the platform, in plain words");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Write replies for the person, not for the API.");
@@ -1084,7 +1095,7 @@ describe("chat prompt policy", () => {
     expect(AGENT_CHAT_DIRECTIVE).toContain("instead of doing the work yourself, saving a file in your workspace or writing curl");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Fill in values you can read here, such as this company's id");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Write the Paperclip address as <your Paperclip URL>");
-    expect(AGENT_CHAT_DIRECTIVE).toContain("npx paperclipai run cancel <runId> stops a queued or running one (board users only)");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("npx paperclipai run cancel <runId> stops a queued or running one (users only)");
     expect(AGENT_CHAT_DIRECTIVE).toContain("a command whose output is piped cannot open the sign-in prompt");
     const prompt = buildPaperclipTaskMarkdown({ issue: { id: "chat", identifier: "RUN-1", title: "Chat", workMode: "ask", conversationAgentId: "agent" } });
     expect(prompt).toContain("npx paperclipai issue document:get <task id or identifier> <key> --json | jq -r .body > <file name>");

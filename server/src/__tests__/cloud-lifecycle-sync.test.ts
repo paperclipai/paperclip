@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import {
   isCloudPinnedPrimaryCompany,
@@ -37,6 +39,55 @@ describe("notifyCloudOfPrimaryCompanyLifecycleChange", () => {
     const headers = new Headers(init.headers);
     expect(headers.get("authorization")).toBe("Bearer tenant-token-test");
     expect(headers.get("x-paperclip-cloud-stack-id")).toBe(STACK_ID);
+  });
+
+  it("also presents this workspace's own server credential when Cloud issued one", async () => {
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
+    await notifyCloudOfPrimaryCompanyLifecycleChange(PRIMARY_ID, {
+      env: { ...CLOUD_ENV, PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "stack-credential-test" } as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    const [, init] = fetchImpl.mock.calls[0]! as unknown as [string, RequestInit];
+    const headers = new Headers(init.headers);
+    expect(headers.get("authorization")).toBe("Bearer tenant-token-test");
+    expect(headers.get("x-paperclip-cloud-tenant-stack-token")).toBe("stack-credential-test");
+    expect(headers.get("x-paperclip-cloud-stack-id")).toBe(STACK_ID);
+    expect(init.redirect).toBe("error");
+  });
+
+  it("rings with the workspace credential alone and never follows a redirect with it", async () => {
+    const reachedOther: string[] = [];
+    const other = createServer((req, res) => {
+      reachedOther.push(String(req.headers["x-paperclip-cloud-tenant-stack-token"] ?? "none"));
+      res.end("{}");
+    });
+    await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+    const otherOrigin = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+    const received: Array<Record<string, string | string[] | undefined>> = [];
+    const cloud = createServer((req, res) => {
+      received.push(req.headers);
+      res.writeHead(307, { location: `${otherOrigin}/v1/tenant/lifecycle-changed` });
+      res.end();
+    });
+    await new Promise<void>((resolve) => cloud.listen(0, "127.0.0.1", resolve));
+    try {
+      await notifyCloudOfPrimaryCompanyLifecycleChange(PRIMARY_ID, {
+        env: {
+          PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "stack-credential-test",
+          PAPERCLIP_CLOUD_STACK_ID: STACK_ID,
+          PAPERCLIP_CLOUD_API_ORIGIN: `http://127.0.0.1:${(cloud.address() as AddressInfo).port}`,
+        } as NodeJS.ProcessEnv,
+        fetchImpl: fetch,
+        sleep: async () => {},
+      });
+      expect(received.length).toBeGreaterThan(0);
+      expect(received[0]!.authorization).toBe("Bearer stack-credential-test");
+      expect(received[0]!["x-paperclip-cloud-tenant-stack-token"]).toBe("stack-credential-test");
+      expect(reachedOther).toEqual([]);
+    } finally {
+      other.close();
+      cloud.close();
+    }
   });
 
   it("is a silent no-op for non-primary companies and incomplete cloud metadata", async () => {

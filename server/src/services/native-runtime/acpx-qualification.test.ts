@@ -29,7 +29,7 @@ describe("host ACPX qualification admission", () => {
       vi.stubEnv(ANTIGRAVITY_CANDIDATE_ADMISSION_ENV, host);
       vi.stubEnv(ACPX_QUALIFICATION_ENV, host);
       const config = { provider: "acpx", acpxAgent: "antigravity", model: "exact-model" };
-      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(2);
+      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(3);
       expect(QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus).not.toBe("pending");
       expect(resolvePaperclipRunnerProviderProfile(config, { companyId: "candidate-company" })).toMatchObject(config);
       expect(resolvePaperclipRunnerNativeProviderInput({ companyId: "candidate-company", backend: "acpx_runtime", adapterConfig: config }))
@@ -90,15 +90,15 @@ describe("host ACPX qualification admission", () => {
     expect(resolvePaperclipRunnerNativeProviderInput({ backend: "acpx_runtime", adapterConfig }))
       .toMatchObject({ acpxAgent, model: "explicit-new-model" });
   });
-  it("admits Fable 5.2 because the bundled Agent SDK ships Claude Code 2.1.328", () => {
-    expect(QUALIFIED_ACPX_PROFILES.claude.agentRuntimeVersion).toBe("0.3.328");
-    for (const model of ["claude-fable-5-2", "claude-fable-5-2[1m]", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]) {
+  it("admits Opus 5.6 and Sonnet 5.6 because the bundled Agent SDK ships Claude Code 2.1.354", () => {
+    expect(QUALIFIED_ACPX_PROFILES.claude.agentRuntimeVersion).toBe("0.3.354");
+    for (const model of ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-fable-5-2[1m]", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]) {
       expect(resolvePaperclipRunnerProviderProfile({ provider: "acpx", acpxAgent: "claude", model }))
         .toMatchObject({ acpxAgent: "claude", model });
     }
   });
-  it("admits GPT-6.2 because the qualified ACPX runtime is Codex 0.170.0", () => {
-    expect(QUALIFIED_ACPX_PROFILES.codex.agentRuntimeVersion).toBe("0.170.0");
+  it("admits GPT-6.2 because the qualified ACPX runtime is Codex 0.177.4", () => {
+    expect(QUALIFIED_ACPX_PROFILES.codex.agentRuntimeVersion).toBe("0.177.4");
     for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"]) {
       expect(resolvePaperclipRunnerProviderProfile({ provider: "acpx", acpxAgent: "codex", model }))
         .toMatchObject({ acpxAgent: "codex", model });

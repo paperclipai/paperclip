@@ -29,7 +29,10 @@ export async function withMcpConnectionFailure<T>(request: () => Promise<T>): Pr
 
 /** Preserve the existing HTTP failure; classify only the actual remote status. */
 export function mcpDiscoveryHttpFailure(response: Response, message: string): HttpError {
-  return markMcpHttpResponseFailure(response, new HttpError(502, message, { status: response.status }));
+  return markMcpHttpResponseFailure(
+    response,
+    new HttpError(502, message, { code: "mcp_remote_http_error", status: response.status }),
+  );
 }
 
 /** Only an actual MCP response can attach this evidence to a protocol wrapper. */

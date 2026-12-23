@@ -27,7 +27,6 @@ export const projectExecutionWorkspacePolicySchema = z
     sharedWorkspaceConcurrency: z.enum(["auto", "serialize", "allow"]).optional(),
     defaultMode: z.enum(["shared_workspace", "isolated_workspace", "operator_branch", "adapter_default"]).optional(),
     allowIssueOverride: z.boolean().optional(),
-    defaultProjectWorkspaceId: z.string().guid().optional().nullable(),
     environmentId: z.string().guid().optional().nullable(),
     storageProviderPluginId: z.string().uuid().optional().nullable(),
     workspaceStrategy: executionWorkspaceStrategySchema.optional().nullable(),
@@ -66,30 +65,38 @@ const projectWorkspaceFields = {
   runtimeConfig: projectWorkspaceRuntimeConfigSchema.optional().nullable(),
 };
 
-function validateProjectWorkspace(value: Record<string, unknown>, ctx: z.RefinementCtx) {
-  const sourceType = value.sourceType ?? "local_path";
-  const hasCwd = typeof value.cwd === "string" && value.cwd.trim().length > 0;
-  const hasRepo = typeof value.repoUrl === "string" && value.repoUrl.trim().length > 0;
-  const hasRemoteRef = typeof value.remoteWorkspaceRef === "string" && value.remoteWorkspaceRef.trim().length > 0;
+function hasText(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
 
-  if (sourceType === "remote_managed") {
-    if (!hasRemoteRef && !hasRepo) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Remote-managed workspace requires remoteWorkspaceRef or repoUrl.",
-        path: ["remoteWorkspaceRef"],
-      });
-    }
-    return;
+/** Whether a project workspace names somewhere to prepare a task from, by the same rule the create/update validators enforce. */
+export function isProjectWorkspaceSourceConfigured(source: {
+  sourceType?: unknown;
+  cwd?: unknown;
+  repoUrl?: unknown;
+  remoteWorkspaceRef?: unknown;
+}): boolean {
+  if ((source.sourceType ?? "local_path") === "remote_managed") {
+    return hasText(source.remoteWorkspaceRef) || hasText(source.repoUrl);
   }
+  return hasText(source.cwd) || hasText(source.repoUrl);
+}
 
-  if (!hasCwd && !hasRepo) {
+function validateProjectWorkspace(value: Record<string, unknown>, ctx: z.RefinementCtx) {
+  if (isProjectWorkspaceSourceConfigured(value)) return;
+  if (value.sourceType === "remote_managed") {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "Workspace requires at least one of cwd or repoUrl.",
-      path: ["cwd"],
+      message: "Remote-managed workspace requires remoteWorkspaceRef or repoUrl.",
+      path: ["remoteWorkspaceRef"],
     });
+    return;
   }
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    message: "Workspace requires at least one of cwd or repoUrl.",
+    path: ["cwd"],
+  });
 }
 
 export const createProjectWorkspaceSchema = z.object({
@@ -131,6 +138,7 @@ export const createProjectSchema = z.object({
   environmentId: z.string().guid().optional(),
   expectedStorageProviderPluginId: z.string().guid().nullable().optional(),
   workspace: createProjectWorkspaceSchema.optional(),
+  gitAuthorizationGrantId: z.string().uuid().optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
 });

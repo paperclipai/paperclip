@@ -37,7 +37,7 @@ try {
   const create = page.getByRole('button', { name: /Build a new organization/ });
   if (await create.count()) await create.first().click();
   await expect(page.getByRole('heading', { name: 'What is the name of your organization?' })).toBeVisible({ timeout: 60_000 });
-  await page.getByPlaceholder('e.g. Northwind Labs').fill(companyName);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(companyName);
   await capture('before-create');
   await page.getByRole('button', { name: /^Continue/ }).click();
   await expect(page.locator('#onboarding-agent-name')).toBeVisible({ timeout: 30_000 });

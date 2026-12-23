@@ -5,7 +5,7 @@ import { adapterSettingsService, readLegacyAdapterSettings } from "./adapter-set
 import { getAdapterPluginStorePath } from "./adapter-plugin-store.js";
 import { cloudRuntimeConfigService, readLegacyCloudRuntimeConfig } from "./cloud-runtime-config.js";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
-import { cloudConfigurationDigest, externalRegistrationEvidenceSchema, inspectLegacyExternalRegistrations } from "./cloud-configuration-evidence.js";
+import { cloudConfigurationDigest, cloudRegistrationIdentityDigest, externalRegistrationEvidenceSchema, inspectLegacyExternalRegistrations } from "./cloud-configuration-evidence.js";
 import { cloudPackageEvidenceSchema, inspectCloudPackages, qualificationBlockerSchema } from "./cloud-package-qualification.js";
 import type { ResolvedBundledPlugin } from "./bundled-plugins.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -66,7 +66,7 @@ export function cloudConfigurationMigrationService(db: CloudConfigurationDb, opt
   async function registrationSnapshot(handle: CloudConfigurationDb, lock = false) {
     const query = handle.select({
       pluginKey: plugins.pluginKey, packageName: plugins.packageName, version: plugins.version,
-      manifestJson: plugins.manifestJson, status: plugins.status,
+      manifestJson: plugins.manifestJson,
     }).from(plugins).where(ne(plugins.status, "uninstalled")).orderBy(plugins.pluginKey);
     return lock ? query.for("share") : query;
   }
@@ -159,7 +159,7 @@ export function cloudConfigurationMigrationService(db: CloudConfigurationDb, opt
         const current = await currentConfiguration(tx);
         const registrations = await registrationSnapshot(tx, true);
         const blockers = [...evidence.blockers];
-        if (configurationBefore !== cloudConfigurationDigest(current) || cloudConfigurationDigest(registrationsBefore) !== cloudConfigurationDigest(registrations)) {
+        if (configurationBefore !== cloudConfigurationDigest(current) || cloudRegistrationIdentityDigest(registrationsBefore) !== cloudRegistrationIdentityDigest(registrations)) {
           blockers.push({ code: "configuration_changed_during_inspection", reason: "Configuration or plugin registration changed during image inspection; run qualification again" });
         }
         if (input.imageCatalogUnavailable) blockers.push({ code: "current_image_catalog_unavailable", reason: "The current image package catalog could not be verified" });

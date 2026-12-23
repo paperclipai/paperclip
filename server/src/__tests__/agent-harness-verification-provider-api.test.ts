@@ -6,11 +6,13 @@ import { eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environments, environmentLeases, executionWorkspaces, heartbeatRuns, plugins, type Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { requireServerAdapter } from "../adapters/index.js";
+import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
+import { registerServerAdapter, requireServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import { createAgentLifecycle, configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { environmentService } from "../services/environments.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -115,16 +117,17 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     await noComputerWork();
   });
 
-  it("keeps native Computer-backed setup preparation and warm-task defaults", async () => {
+  it.each([undefined, 7, 20])("applies Computer hire defaults with explicit concurrency %s", async maxConcurrentRuns => {
     const pluginId = randomUUID();
     await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "required-computer", version: "1.0.0", status: "ready",
-      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true, warmTaskVersion: 1 }] } as never });
+      manifestJson: { capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true, warmTaskVersion: 1, defaultMaxConcurrentRuns: 2 }] } as never });
     const [computer] = await db.insert(environments).values({ name: "Required Computer", driver: "plugin", status: "active",
       config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } }).returning();
     await instanceSettingsService(db).update({ defaultEnvironmentId: computer.id });
-    const draft = await createAgentLifecycle(db).requestHire(companyId, { name: "Codex setup", adapterType: "paperclip_runner",
+    const draft = await createAgentLifecycle(db).requestHire(companyId, { name: "Codex setup", adapterType: "paperclip_runner", runtimeConfig: { heartbeat: { maxConcurrentRuns } },
       adapterConfig: { provider: "codex", model: "gpt-5.6-luna", lifecycleMode: "per_turn" } }, { setupOnly: true, runnerResolved: true });
     expect(draft).toMatchObject({ status: "paused", lifecycleState: "preparing", lifecycleHolds: ["setup"], adapterConfig: { lifecycleMode: "warm" } });
+    expect(draft.runtimeConfig.heartbeat).toMatchObject({ maxConcurrentRuns: maxConcurrentRuns ?? 2 });
     expect(fetch).not.toHaveBeenCalled();
     await noComputerWork();
   });
@@ -134,6 +137,18 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     await expect(agentHarnessVerificationService(db, {} as never).verify(agent)).resolves.toBe("complete");
     expect(fetch).toHaveBeenCalledTimes(2);
     await noComputerWork();
+  });
+
+  it.each([true, false])("verifies with a saved outside folder only when the managed sandbox is not required (required=%s)", async required => {
+    await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false });
+    const probe = vi.fn(async (input: AdapterEnvironmentTestContext) => ({ adapterType: input.adapterType, status: "pass" as const,
+      testedAt: new Date().toISOString(), checks: [{ code: "example_hello_probe_passed", level: "info" as const, message: "ok" }] }));
+    registerServerAdapter({ type: "example_probe", execute: vi.fn(), testEnvironment: probe });
+    const agent = await saved("example_probe", { model: "m", cwd: "/srv/outside" } as never);
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try { await expect(agentHarnessVerificationService(db, {} as never).verify(agent)).resolves.toBe("complete"); }
+    finally { restore(); unregisterServerAdapter("example_probe"); }
+    expect(probe.mock.calls[0]![0].config.cwd).toBe(required ? undefined : "/srv/outside");
   });
 
   it("rejects Kubernetes-only activation before any provider probe", async () => {
@@ -160,5 +175,93 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     await expect(agentHarnessVerificationService(db, {} as never).verify(agent)).rejects.toMatchObject({ details: { code: "managed_sandbox_unavailable" } });
     expect(fetch).not.toHaveBeenCalled();
     await noComputerWork();
+  });
+
+  it("hires and verifies a Microsoft Foundry hosted agent on Cloud when the default environment is a plugin Computer", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableManagedSandboxOnly: true,
+      enableNativeRunner: true,
+      enableAzureFoundry: true,
+    });
+    const pluginId = randomUUID();
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey: pluginId,
+      packageName: "paperclip-cloud-agent-computer",
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{
+          driverKey: "tasks",
+          requiresAgent: true,
+          supportsTasks: true,
+          warmTaskVersion: 1,
+          supportedAdapters: ["codex_local", "claude_local", "opencode_local"],
+        }],
+      } as never,
+    });
+    const [computer] = await db.insert(environments).values({
+      name: "Paperclip Computer",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    await instanceSettingsService(db).update({ defaultEnvironmentId: computer.id });
+    expect(await environmentService(db).findManagedSandboxEnvironment(companyId)).toBeNull();
+
+    const foundryConfig = {
+      provider: "azure_foundry",
+      connectionId: "00000000-0000-4000-8000-000000000099",
+      foundryAgentName: "pc-langgraph-architect",
+      foundryAgentVersion: "2",
+      foundryProtocol: "responses",
+      enablePaperclipMcp: true,
+    };
+    const lifecycle = createAgentLifecycle(db);
+    const hired = await lifecycle.requestHire(companyId, {
+      name: "Foundry LangGraph Architect",
+      adapterType: "paperclip_runner",
+      adapterConfig: foundryConfig,
+      runtimeConfig: { heartbeat: { enabled: false } },
+    });
+    expect(hired).toMatchObject({
+      defaultEnvironmentId: null,
+      adapterType: "paperclip_runner",
+      adapterConfig: expect.objectContaining({
+        provider: "azure_foundry",
+        foundryAgentName: "pc-langgraph-architect",
+        lifecycleMode: "per_turn",
+      }),
+    });
+
+    const probe = vi.spyOn(requireServerAdapter("paperclip_runner"), "testEnvironment");
+    const driver = createLifecycleDriver(db, {} as never);
+    const worker = configureAgentLifecycle(db, driver);
+    workers.push(worker);
+    await worker.process(hired.id);
+
+    expect(await current(hired.id)).toMatchObject({
+      status: "idle",
+      lifecycleState: "ready",
+      lifecycleHolds: [],
+      defaultEnvironmentId: null,
+    });
+    expect(probe).toHaveBeenCalledOnce();
+    expect(await probe.mock.results[0]!.value).toMatchObject({
+      status: "pass",
+      checks: [{ code: "azure_foundry_profile_selected", level: "info" }],
+    });
+    await noComputerWork();
+
+    await instanceSettingsService(db).updateGeneral({ executionMode: "kubernetes" });
+    await expect(lifecycle.requestHire(companyId, {
+      name: "Forbidden Foundry Hire",
+      adapterType: "paperclip_runner",
+      adapterConfig: foundryConfig,
+    })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "provider_api_kubernetes_execution_unsupported" },
+    });
   });
 });

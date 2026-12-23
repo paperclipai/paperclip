@@ -109,9 +109,12 @@ failed/interrupted captures retain the full reservation to bound retry loops.
 A process restart does not reset that budget. Small inline responses without explicit export and reads
 of existing assets need no reservation. Concurrent large captures are limited
 to **two per company and four per server process**, including the storage upload
-and temporary-file cleanup. Budget exhaustion returns `api_response_capture_limit`;
-concurrency exhaustion returns `api_response_capture_busy` without queuing more
-large transfers. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
+and temporary-file cleanup. Budget exhaustion returns `api_response_capture_limit`.
+Successful REST reads can wait up to two seconds for a slot, with at most two
+waiting reads per company and eight per server process. A release lets an eligible
+read finish its existing response. If the queue is full or the wait expires, the
+read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
+responses still fail immediately at slot contention. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
 unattached reservations. Admission uses a company database lock, so runs and
 server processes share the same quota. Existing snapshots from before this
 change count too. Attaching an asset converts its reservation to actual stored

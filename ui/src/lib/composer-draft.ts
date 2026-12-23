@@ -339,7 +339,8 @@ export function loadStructuredDraft<T>(draftKey: string, fallback: T): T {
 export function saveStructuredDraft(draftKey: string, value: unknown) {
   try {
     draftStorage(draftKey).setItem(draftKey, JSON.stringify(value));
+    return true;
   } catch {
-    // Ignore browser storage failures.
+    return false;
   }
 }

@@ -280,7 +280,7 @@ export function readAttentionHandledDetails(details: unknown): AttentionHandledD
 
 /** SQL: the entry names this person as the one a card was for. */
 export function handledForUserCondition(userId: string) {
-  return sql<boolean>`(${activityLog.details} ->> 'handledForUserId') = ${userId}`;
+  return sql<boolean>`((${activityLog.details} ->> 'handledForUserId') IS NOT NULL AND (${activityLog.details} ->> 'handledForUserId') = ${userId})`;
 }
 
 export function attentionReceiptService(db: Db) {
@@ -323,9 +323,11 @@ export function attentionReceiptService(db: Db) {
 
       const keys = candidates.map((candidate) => attentionReceiptDismissalKey(candidate.id));
       const issueIds = [...new Set(candidates.map((candidate) => candidate.receipt.issueId).filter((id): id is string => Boolean(id)))];
-      const readCondition = await issueReadSqlCondition(db, options.actor);
       const approvalIds = candidates.filter(candidate => candidate.receipt.sourceKind === "approval").map(candidate => candidate.receipt.sourceId);
-      const approvalRead = await approvalReadSqlCondition(db, options.actor);
+      const [readCondition, approvalRead] = await Promise.all([
+        issueIds.length > 0 ? issueReadSqlCondition(db, options.actor) : Promise.resolve(null),
+        approvalIds.length > 0 ? approvalReadSqlCondition(db, options.actor) : Promise.resolve(null),
+      ]);
       const [dismissedRows, issueRows, company, approvalRows] = await Promise.all([
         db
           .select({ itemKey: inboxDismissals.itemKey })
@@ -339,11 +341,11 @@ export function attentionReceiptService(db: Db) {
           ? db
             .select({ id: issues.id, identifier: issues.identifier, title: issues.title })
             .from(issues)
-            .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), readCondition))
+            .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), readCondition!))
           : Promise.resolve([]),
         db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).then((r) => r[0] ?? null),
-        approvalIds.length ? db.select({ id: approvals.id }).from(approvals).where(and(
-          eq(approvals.companyId, companyId), inArray(approvals.id, approvalIds), approvalRead,
+        approvalIds.length > 0 ? db.select({ id: approvals.id }).from(approvals).where(and(
+          eq(approvals.companyId, companyId), inArray(approvals.id, approvalIds), approvalRead!,
         )) : Promise.resolve([]),
       ]);
       const dismissed = new Set(dismissedRows.map((row) => row.itemKey));

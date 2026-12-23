@@ -58,6 +58,17 @@ export function antigravityAccountDigest(email: string): string {
   return createHash("sha256").update(`paperclip.antigravity-account.v1:${email.trim().toLowerCase()}`, "utf8").digest("hex");
 }
 
+/** Read the connection's paid-credit setting from the prepared Antigravity home (defaults to true). */
+export async function readAntigravityUsePaidCredits(home: string): Promise<boolean> {
+  try {
+    const raw = await readLocalAiCredentialFile(join(home, "antigravity-acp", "settings.json"));
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    return parsed?.usePaidCredits !== false;
+  } catch {
+    return true;
+  }
+}
+
 /** Only explicit run credentials may enter Antigravity's isolated runtime. */
 export async function prepareAntigravityRunnerCredentials(input: {
   environment: NodeJS.ProcessEnv;
@@ -96,16 +107,26 @@ export async function prepareAntigravityRunnerCredentials(input: {
   } catch {
     throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
   }
+  const usePaidCredits = await readAntigravityUsePaidCredits(home);
   if (input.remote) {
-    environment[AUTH_SECRET] = credential;
+    if (usePaidCredits === false) {
+      const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false });
+      if (!facts) throw new Error("Antigravity credential facts do not match the sidecar contract");
+      environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
+    } else {
+      environment[AUTH_SECRET] = credential;
+    }
     return { environment, home, credential };
   }
-  // Run facts bound to this credential for the swarm route (channel, account
-  // digest). The Runner's credential sanitizer drops them before any write, so
+  // Run facts bound to this credential (channel, account digest, paid credits).
+  // The Runner's credential sanitizer drops them before any write, so
   // the staged token and its writeback comparison are unchanged.
   // Facts follow the declared sidecar schema (antigravitySwarmCredentialFacts); the reader proves the shape.
-  const facts = readGeneratedAntigravitySwarmCredentialFacts({ swarmChannel: antigravitySwarmChannel(),
-    ...(input.accountEmail ? { accountSha256: antigravityAccountDigest(input.accountEmail) } : {}) });
+  const facts = readGeneratedAntigravitySwarmCredentialFacts({
+    swarmChannel: antigravitySwarmChannel(),
+    ...(input.accountEmail ? { accountSha256: antigravityAccountDigest(input.accountEmail) } : {}),
+    ...(usePaidCredits === false ? { usePaidCredits: false } : {}),
+  });
   if (!facts) throw new Error("Antigravity swarm credential facts do not match the sidecar contract");
   environment[AUTH_SECRET] = JSON.stringify({ ...JSON.parse(credential) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
   return { environment, home, credential };
@@ -178,6 +199,7 @@ export function antigravityCredentialTurn(input: {
   managedHome: string;
   runtimeHome: string;
   credential: string;
+  saveRotation?: () => Promise<void>;
   /** Remote Core sandbox runs export and scrub rotated tokens over the sandbox runner. */
   runtimeStore?: { read: () => Promise<string>; remove: () => Promise<void> };
 }) {
@@ -356,67 +378,125 @@ export function antigravityCredentialTurn(input: {
   };
 }
 
+type BindAntigravityCredentialTurnInput = Parameters<typeof antigravityCredentialTurn>[0] & {
+  /** Durable account cleanup scope for warm sessions that outlive turn 1's disposable managed home. */
+  cleanupScope?: RetainedGoogleCleanupScope;
+  /** Keep the warm session alive across turns and run retire -> saveRotation -> remove on session close. */
+  deferHandoffToClose?: boolean;
+};
+
+type AntigravityCredentialOwner = {
+  input: BindAntigravityCredentialTurnInput;
+  callbacks: ReturnType<typeof antigravityCredentialTurn>;
+  retirement?: Promise<void>;
+  retired: boolean;
+  detached: boolean;
+  copied: boolean;
+  removed: boolean;
+  handoffRunning?: Promise<void>;
+  proveRetirement?: () => Promise<void>;
+  retryHandoff?: () => Promise<void>;
+  handoff: () => Promise<void>;
+};
+
+const antigravityCredentialOwners = new WeakMap<NativeSession, AntigravityCredentialOwner>();
+
 /** Google identity verification can itself rotate a refresh token. Retire the
  * native process before exporting its final token so no live in-memory client
  * can retain an older generation while the connection owner verifies/saves it. */
-export function bindAntigravityCredentialTurn(session: NativeSession, input: Parameters<typeof antigravityCredentialTurn>[0]): NativeSession {
-  const callbacks = antigravityCredentialTurn(input);
+export function bindAntigravityCredentialTurn(
+  session: NativeSession,
+  input: BindAntigravityCredentialTurnInput,
+): NativeSession {
+  const existing = antigravityCredentialOwners.get(session);
+  if (existing) {
+    if (existing.detached || existing.retired) {
+      throw new Error("managed_native_credential_session_retired");
+    }
+    existing.input = input;
+    existing.callbacks = antigravityCredentialTurn(input);
+    existing.copied = false;
+    existing.removed = false;
+    existing.retryHandoff = undefined;
+    bindManagedNativeCredentialTurn(session, {
+      copyBack: input.deferHandoffToClose && input.saveRotation ? async () => {} : existing.handoff,
+      remove: async () => {
+        if (existing.copied && !existing.removed) { await existing.callbacks.remove(); existing.removed = true; }
+      },
+    });
+    return session;
+  }
+
   const close = session.close.bind(session);
   const detach = session.detachControllerForRestart?.bind(session);
-  let retirement: Promise<void> | undefined;
-  let retired = false;
-  let detached = false;
-  let copied = false;
-  let removed = false;
-  let handoffRunning: Promise<void> | undefined;
-  let proveRetirement: (() => Promise<void>) | undefined;
-  const retryRetirement = async () => {
-    if (retired) return;
-    if (!proveRetirement) throw new Error("Google Antigravity runtime retirement remains unconfirmed.");
-    await proveRetirement();
-    retired = true;
+  const owner: AntigravityCredentialOwner = {
+    input,
+    callbacks: antigravityCredentialTurn(input),
+    retired: false,
+    detached: false,
+    copied: false,
+    removed: false,
+    handoff: async () => {},
   };
-  const retain = () => retainGoogleCredentialCleanupForHome(input.managedHome, {
-    cleanup: handoff, ...(retired ? {} : { retired: retirement, ...(proveRetirement ? { retryRetirement } : {}) }),
-  });
-  const retire: NativeSession["close"] = options => retirement ??= Promise.resolve().then(() => close(options)).catch(error => {
-    if (error && typeof error === "object") proveRetirement = retirementProofs.get(error);
+  const retryRetirement = async () => {
+    if (owner.retired) return;
+    if (owner.proveRetirement) {
+      await owner.proveRetirement();
+    } else {
+      await close({ reason: "Google Antigravity subscription credential handoff" });
+    }
+    owner.retired = true;
+  };
+  const retain = () => {
+    const options = {
+      cleanup: owner.handoff,
+      ...(owner.retired ? {} : { retired: owner.retirement, retryRetirement }),
+    };
+    return owner.retryHandoff ??= (owner.input.cleanupScope
+      ? retainGoogleCredentialCleanup({ scope: owner.input.cleanupScope, home: owner.input.managedHome, ...options })
+      : retainGoogleCredentialCleanupForHome(owner.input.managedHome, options));
+  };
+  const retire: NativeSession["close"] = options => owner.retirement ??= Promise.resolve().then(() => close(options)).catch(error => {
+    if (error && typeof error === "object") owner.proveRetirement = retirementProofs.get(error);
     // close() may be called before the turn-completion callback. It still
     // owns the same private credential and must keep that account fenced.
     retain();
     throw error;
   });
   session.close = retire;
-  if (detach) session.detachControllerForRestart = async () => { detached = true; await detach(); };
-  const handoff = (): Promise<void> => handoffRunning ??= (async () => {
-    if (detached) return;
+  if (detach) session.detachControllerForRestart = async () => { owner.detached = true; await detach(); };
+  owner.handoff = (): Promise<void> => owner.handoffRunning ??= (async () => {
+    if (owner.detached) return;
     try {
-      if (!retired) {
+      if (!owner.retired) {
         await retire({ reason: "Google Antigravity subscription credential handoff" });
-        retired = true;
+        owner.retired = true;
       }
-      if (!copied) { await callbacks.copyBack(); copied = true; }
-      if (!removed) { await callbacks.remove(); removed = true; }
+      if (!owner.copied) { await (owner.input.saveRotation ?? owner.callbacks.copyBack)(); owner.copied = true; }
+      if (!owner.removed) { await owner.callbacks.remove(); owner.removed = true; }
     } catch (error) {
       // Until copy-back succeeds, this private runtime can hold the only valid
       // rotated token. The same account must settle this owner before launch.
       retain();
       throw error;
     }
-  })().finally(() => { handoffRunning = undefined; });
+  })().finally(() => { owner.handoffRunning = undefined; });
+  antigravityCredentialOwners.set(session, owner);
   bindManagedNativeCredentialTurn(session, {
-    copyBack: handoff,
+    // When durable Postgres writeback is bound, keep warm sessions alive across
+    // turns and run the full retire -> saveRotation -> remove handoff on close.
+    copyBack: input.deferHandoffToClose && input.saveRotation ? async () => {} : owner.handoff,
     remove: async () => {
-      if (copied && !removed) { await callbacks.remove(); removed = true; }
+      if (owner.copied && !owner.removed) { await owner.callbacks.remove(); owner.removed = true; }
     },
   });
   const managedClose = session.close.bind(session);
   session.close = async options => {
-    if (detached) return;
+    if (owner.detached) return;
     await managedClose(options);
     // The shared turn manager settles a failed turn once. Google retains its
     // failed handoff, so a later close also retries the original private files.
-    if (!removed) await handoff();
+    if (!owner.removed) await (owner.retryHandoff ?? owner.handoff)();
   };
   return session;
 }

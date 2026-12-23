@@ -367,7 +367,7 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
       : userActionSaveRest === "sandbox_disk_full" && !waiting
-        ? "The sandbox disk was full when Paperclip saved the files. Free space, then use Retry to save them and finish the task."
+        ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
         ? "A Git operation was still in progress when Paperclip saved the files. Finish or abort it, then use Retry to save them and finish the task."
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
@@ -395,6 +395,6 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       {sourceReady && !current ? <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
     </> : accessView.kind === "error" ? <p role="alert" className="text-sm text-destructive">Task access could not be checked. Refresh before requesting file recovery.</p>
       : accessView.kind === "loading" || accessView.kind === "reconnecting" || !owner ? <p role="status" className="text-xs text-muted-foreground">Checking file recovery access…</p>
-        : <p className="text-xs text-muted-foreground">A board member with task access can request file recovery.</p>}
+        : <p className="text-xs text-muted-foreground">A user with task access can request file recovery.</p>}
   </div>;
 }

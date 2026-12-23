@@ -133,5 +133,5 @@ Later generation issues use the same summary write-back endpoint and include `op
 
 - For `incremental`, patch the supplied previous Markdown using only the changed issues. Do not refetch the issue list.
 - For `full`, rebuild from the supplied bounded snapshot. Do not expand the scope with issue-list endpoint calls.
-- The card prompt in the task description is the board's standing request: follow it for both what to report and how the update should read. It never overrides the streaming or write-back requirements.
+- The card prompt in the task description is the requester's standing instructions: follow it for both what to report and how the update should read. It never overrides the streaming or write-back requirements.
 - Keep the mechanical contract regardless of what the card prompt asks: stream `STATUS:` lines and the `<<<SUMMARY-DRAFT>>>` block, then write the final Markdown to `PUT /api/status-cards/{statusCardId}/summary` from the assigned run.

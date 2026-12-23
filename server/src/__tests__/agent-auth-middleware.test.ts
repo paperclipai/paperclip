@@ -54,6 +54,11 @@ function createDbState(input: {
         responsibleUserId: input.agentKey.responsibleUserId ?? null,
         revokedAt: null,
         scopeConfig: null,
+        agentRecord: {
+          companyId: agentRow.companyId,
+          status: agentRow.status,
+          lifecycleHolds: agentRow.lifecycleHolds,
+        },
       }
     : null;
   const runRow = input.run

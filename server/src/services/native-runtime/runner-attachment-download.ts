@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { assets, heartbeatRuns, issueAttachments, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
@@ -18,14 +18,15 @@ const maxBytes = Math.min(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
 const ttlMs = 30_000;
 const claimsSchema = z.object({
   companyId: z.uuid(), issueId: z.uuid(), runId: z.uuid(), agentId: z.uuid(),
-  attachmentId: z.uuid(), sourceCommentId: z.uuid(),
+  // Null only for a wake-staged attachment on the task description.
+  attachmentId: z.uuid(), sourceCommentId: z.uuid().nullable(),
   kind: z.enum(["wake", "history"]),
   turnId: z.string().min(1).max(160),
   contentType: z.string().min(1).max(128),
   byteSize: z.number().int().min(0).max(maxBytes),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: z.number().int(),
-}).strict();
+}).strict().refine((claims) => claims.kind === "wake" || claims.sourceCommentId !== null);
 
 function signingSecret(env: NodeJS.ProcessEnv) {
   return env.PAPERCLIP_AGENT_JWT_SECRET?.trim() || env.BETTER_AUTH_SECRET?.trim();
@@ -85,6 +86,7 @@ export function verifyRunnerAttachmentGrant(token: string, env: NodeJS.ProcessEn
 
 async function authorizedSource(db: Db, claims: z.infer<typeof claimsSchema>) {
   if (claims.kind === "history") {
+    if (claims.sourceCommentId === null) return null;
     const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, claims.companyId), eq(heartbeatRuns.id, claims.runId),
       eq(heartbeatRuns.nativeIssueId, claims.issueId), eq(heartbeatRuns.agentId, claims.agentId),
@@ -103,7 +105,11 @@ async function authorizedSource(db: Db, claims: z.infer<typeof claimsSchema>) {
     eq(assets.id, issueAttachments.assetId), eq(assets.companyId, claims.companyId),
   )).where(and(
     eq(issueAttachments.companyId, claims.companyId), eq(issueAttachments.issueId, claims.issueId),
-    eq(issueAttachments.id, claims.attachmentId), eq(issueAttachments.issueCommentId, claims.sourceCommentId),
+    eq(issueAttachments.id, claims.attachmentId),
+    // The wake selection above already decided which task files qualify.
+    claims.sourceCommentId === null
+      ? isNull(issueAttachments.issueCommentId)
+      : eq(issueAttachments.issueCommentId, claims.sourceCommentId),
   )).limit(1);
   return attachment ?? null;
 }

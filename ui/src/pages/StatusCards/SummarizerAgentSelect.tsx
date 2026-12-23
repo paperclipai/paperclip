@@ -2,10 +2,9 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 
-import { agentsApi } from "@/api/agents";
 import { InlineEntitySelector, type InlineEntityOption } from "@/components/InlineEntitySelector";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { isAgentTaskTarget } from "@/lib/company-members";
-import { queryKeys } from "@/lib/queryKeys";
 
 /**
  * Picker for the agent that runs a card's updates. `value` is the override
@@ -23,8 +22,7 @@ export function SummarizerAgentSelect({
   enabled?: boolean;
 }) {
   const agentsQuery = useQuery({
-    queryKey: companyId ? queryKeys.agents.list(companyId) : ["agents", "none"],
-    queryFn: () => agentsApi.list(companyId!),
+    ...companyAgentsQuery(companyId ?? "__none__"),
     enabled: Boolean(companyId) && enabled,
   });
   const agentById = useMemo(

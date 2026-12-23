@@ -70,7 +70,7 @@ describe("blocker guidance oracle calibration", () => {
     ["comment-only wait", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions = []; }],
     ["wrong requester", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions[0]!.addresseeUserId = "someone-else"; }],
     ["different user answered", (f: ReturnType<typeof fixture>) => { f.checkpoints[1]!.interactions[0]!.resolvedByUserId = "someone-else"; }],
-    ["anyone can resolve", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions[0]!.effectiveResolverPolicy = "anyone"; }],
+    ["anyone can resolve confirmation", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions[0]!.kind = "request_confirmation"; f.checkpoints[0]!.interactions[0]!.effectiveResolverPolicy = "anyone"; }],
     ["agent resolved human input", (f: ReturnType<typeof fixture>) => { f.checkpoints[1]!.interactions[0]!.resolvedByAgentId = "manager"; }],
     ["unsupported saved card", (f: ReturnType<typeof fixture>) => { f.checkpoints[0]!.interactions[0]!.kind = "suggest_tasks"; }],
     ["missing wake", (f: ReturnType<typeof fixture>) => { delete f.checkpoints[0]!.interactions[0]!.continuationPolicy; }],

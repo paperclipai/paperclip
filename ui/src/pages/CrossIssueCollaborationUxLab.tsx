@@ -172,7 +172,7 @@ export function CrossIssueCollaborationUxLab() {
         <LabSection
           index="2 · Field-edit audit receipt (plan §3b)"
           title="Every PATCH says who changed what, and under which authorization"
-          description="Required for agent and board edits alike. Before/after per field, the responsible user behind the write, and the authorization reason that let it through."
+          description="Required for agent and user edits alike. Before/after per field, the responsible user behind the change, and the authorization reason that let it through."
         >
           <Frame label="Cross-task agent edit">
             <ActivityRow actorName="Fable" verb="changed the status from todo to in progress">
@@ -193,7 +193,7 @@ export function CrossIssueCollaborationUxLab() {
               />
             </ActivityRow>
           </Frame>
-          <Frame label="Board (human) edit — audited the same way">
+          <Frame label="User edit — audited the same way">
             <ActivityRow actorName="Dotta" verb="updated the issue">
               <IssueFieldChangeReceipt
                 event={{

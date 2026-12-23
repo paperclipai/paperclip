@@ -22,9 +22,9 @@
  * the same path an operator-created plugin environment takes.
  */
 
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, exists, notExists, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companies, environments } from "@paperclipai/db";
+import { builtInManagedResources, companies, environments, plugins } from "@paperclipai/db";
 import type { PluginEnvironmentConfig } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { normalizeEnvironmentConfig } from "./environment-config.js";
@@ -274,6 +274,23 @@ export async function archiveManagedPluginEnvironment(
   });
   publications.forEach(publishActivity);
   return archived;
+}
+
+/** Active managed entries and any saved plugin default available to this company. */
+export function listManagedPluginEnvironmentRunnerCandidates(db: Db, companyId: string, markers: readonly string[], savedDefaultId?: string | null) {
+  const bindings = and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environments.id));
+  const bindingQuery = () => db.select({ id: builtInManagedResources.id }).from(builtInManagedResources);
+  const marker = sql<string | null>`${environments.metadata} ->> 'managedPluginEnvironment'`;
+  const declared = and(sql`${environments.metadata} -> 'managedByPaperclip' = 'true'::jsonb`,
+    sql`jsonb_typeof(${environments.metadata} -> 'managedPluginEnvironment') = 'string'`,
+    sql`(${marker}) = any(${sql.param(markers)}::text[])`);
+  return db.select({ id: environments.id, config: environments.config, marker,
+    plugin: { id: plugins.id, manifestJson: plugins.manifestJson },
+  }).from(environments).innerJoin(plugins, eq(plugins.pluginKey, sql`${environments.config} ->> 'pluginKey'`)).where(and(
+    eq(environments.driver, "plugin"), eq(environments.status, "active"),
+    savedDefaultId ? or(eq(environments.id, savedDefaultId), declared) : declared,
+    or(notExists(bindingQuery().where(bindings)), exists(bindingQuery().where(and(bindings, eq(builtInManagedResources.companyId, companyId))))),
+  ));
 }
 
 /** The marked row for one plugin entry, archived or not. */

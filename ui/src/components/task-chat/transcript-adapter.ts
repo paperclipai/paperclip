@@ -18,6 +18,7 @@ import type {
   TaskChatTurnChildItem,
   TaskChatTurnItem,
   TaskChatProviderActivityItem,
+  TaskChatProtocolChild,
   TaskChatProtocolDetail,
   TaskChatProtocolItem,
   TaskChatProtocolStep,
@@ -612,10 +613,48 @@ function meaningfulProviderToolSummary(value: string | undefined): boolean {
  * output, while earlier identity/progress fields survive when later frames
  * omit them or carry ACPX's literal `tool call` placeholder.
  */
+function mergeDelegationChildren(
+  previous: readonly TaskChatProtocolChild[],
+  incoming: readonly TaskChatProtocolChild[],
+): TaskChatProtocolChild[] {
+  if (incoming.length === 0) return [...previous];
+  const previousById = new Map(previous.map((child) => [child.id, child]));
+  const singleFallback =
+    previous.length === 1 && incoming.length === 1 ? previous[0] : undefined;
+  return incoming.map((child) => {
+    const prev = previousById.get(child.id) ?? singleFallback;
+    if (!prev) return child;
+    const role = child.role ?? prev.role;
+    const model = child.model ?? prev.model;
+    const summary = child.summary ?? prev.summary;
+    const prompt = child.prompt ?? prev.prompt;
+    const result = child.result ?? prev.result;
+    return {
+      ...child,
+      title: role ?? (child.title !== "Subagent" ? child.title : prev.title),
+      role,
+      model,
+      summary,
+      prompt,
+      result,
+      metadata: [model, child.progress].filter(Boolean).join(" · ") || undefined,
+    };
+  });
+}
+
 function mergeProviderActivityItem(
   previous: TaskChatProviderActivityItem,
   incoming: TaskChatProviderActivityItem,
 ): TaskChatProviderActivityItem {
+  if (previous.family === "delegation" && incoming.family === "delegation") {
+    return {
+      ...incoming,
+      id: previous.id,
+      startedAt: previous.startedAt ?? incoming.startedAt,
+      ...(previous.startedAtMs != null ? { startedAtMs: previous.startedAtMs } : {}),
+      children: mergeDelegationChildren(previous.children, incoming.children),
+    };
+  }
   if (
     previous.family !== "tool_execution" ||
     incoming.family !== "tool_execution"
@@ -879,6 +918,7 @@ export function transcriptToTaskChatItems(
             author: "agent",
             authorName: agentName,
             text: entry.text,
+            ...(channel === "final" ? { sourceRunId: runId } : {}),
             channel,
             streaming: running,
             // Explicit final-answer items stream durably. Unclassified text
@@ -2330,7 +2370,7 @@ export function buildActivityPhases(
   );
 }
 
-function formatDurationLabel(ms: number): string | undefined {
+export function formatDurationLabel(ms: number): string | undefined {
   if (!Number.isFinite(ms) || ms <= 0) return undefined;
   const totalSec = Math.round(ms / 1000);
   if (totalSec < 1) return "1s";
@@ -2497,6 +2537,12 @@ export interface SettledTurnMergeMeta {
   agentKey: string;
   /** Display name, used to keep another agent's bubble from bridging a merge. */
   agentName?: string;
+  /**
+   * Explicit reply comment id this turn anchored to (`null` = unanchored).
+   * Keeps unanchored or mismatched standaloneHeader turns from attaching above
+   * an earlier agent bubble and inverting chronology.
+   */
+  anchorCommentId: string | null;
   parts: TurnSummaryPart[];
 }
 
@@ -2541,6 +2587,15 @@ export function coalesceSettledTurns(
   let heldIdx = -1; // index in `out` of the last mergeable settled turn
   for (const item of items) {
     if (item.kind === "turn" && item.settled) {
+      // Paperclip Runner turns own an open chronological timeline rendered
+      // above their reply bubble (`beforeTurn`), including progress commentary.
+      // Never coalesce them across runs or replies: doing so steals earlier
+      // runs' timelines and stacks every prior commentary onto the newest reply.
+      if (item.standaloneHeader) {
+        out.push(item);
+        heldIdx = -1;
+        continue;
+      }
       const meta = metaFor(item.id);
       const held = heldIdx >= 0 ? (out[heldIdx] as TaskChatTurnItem) : null;
       const heldMeta = held ? metaFor(held.id) : undefined;
@@ -2557,6 +2612,7 @@ export function coalesceSettledTurns(
         const mcpStartupFailures = mergeMcpStartupFailures(held.mcpStartupFailures, item.mcpStartupFailures);
         out.push({
           ...held,
+          sourceRunId: item.sourceRunId ?? held.sourceRunId,
           items: [...held.items, ...item.items],
           ...(mcpStartupFailures ? { mcpStartupFailures } : {}),
           finalResponse: item.finalResponse ?? held.finalResponse,
@@ -2571,7 +2627,12 @@ export function coalesceSettledTurns(
       continue;
     }
     out.push(item);
-    if (item.kind === "message" && item.author === "agent") {
+    if (
+      item.kind === "message" &&
+      item.author === "agent" &&
+      item.origin !== "fast_response" &&
+      !item.chatMessage
+    ) {
       // The same agent's reply bubble sits between its runs — keep merging
       // across it. A different agent's bubble ends the run of turns.
       const heldMeta =
@@ -2607,15 +2668,18 @@ export function attachSettledTurns(
     if (
       item.kind === "turn" &&
       item.settled &&
+      !item.finalResponse &&
       prev?.kind === "message" &&
       prev.author === "agent" &&
       prev.origin !== "fast_response" &&
+      !prev.chatMessage &&
       !prev.interstitial &&
       !prev.streaming &&
       prev.attachedTurn == null
     ) {
       const meta = metaById.get(item.id);
-      if (meta != null && sameTurnAgent(meta, prev)) {
+      const standaloneOwnershipMatches = !item.standaloneHeader || meta?.anchorCommentId === prev.id;
+      if (meta != null && sameTurnAgent(meta, prev) && standaloneOwnershipMatches) {
         out[out.length - 1] = { ...prev, attachedTurn: item };
         continue;
       }

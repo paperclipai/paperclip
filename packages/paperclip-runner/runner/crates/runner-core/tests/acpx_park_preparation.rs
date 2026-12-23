@@ -70,13 +70,17 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        Self::configured(|_| {})
+        Self::configured_for_agent("claude", |_| {})
     }
 
     fn configured(adjust: impl FnOnce(&mut DurableRunnerConfig)) -> Self {
+        Self::configured_for_agent("claude", adjust)
+    }
+
+    fn configured_for_agent(agent: &str, adjust: impl FnOnce(&mut DurableRunnerConfig)) -> Self {
         let catalog: Value =
             serde_json::from_str(include_str!("../../../../acpx-profiles.json")).unwrap();
-        let profile = &catalog["profiles"]["claude"];
+        let profile = &catalog["profiles"][agent];
         let digest = profile["commandDigest"].as_str().unwrap();
         let fixture =
             Fixture(std::env::temp_dir().join(format!("acpx-park-prep-{}", uuid::Uuid::new_v4())));
@@ -132,9 +136,9 @@ impl Harness {
             turn_scoped: false,
             controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
         };
-        let descriptor = json!({
+        let mut descriptor = json!({
             "kind": "acpx", "provider": "acpx", "driver": "acpx_runtime",
-            "providerVersion": "0.22.0", "agent": "claude", "model": "explicit-model",
+            "providerVersion": "0.22.0", "agent": agent, "model": "explicit-model",
             "acpxVersion": "0.22.0", "agentServerPackage": profile["agentServerPackage"],
             "agentServerVersion": profile["agentServerVersion"], "agentRuntimePackage": profile["agentRuntimePackage"],
             "agentRuntimeVersion": profile["agentRuntimeVersion"], "commandDigest": digest,
@@ -148,6 +152,9 @@ impl Harness {
                 "mcp": {"assignmentSetId": "assignment-1", "digest": "e".repeat(64), "bindingId": "binding-run-1"},
             },
         });
+        if profile["requiresProviderPolicy"].as_bool() == Some(true) {
+            descriptor["providerPolicy"] = json!({"readOnly": false});
+        }
         adjust(&mut config);
         let mut executor = NativeProviderCommandExecutor::with_runner_config(&fixture.0, &config);
         executor
@@ -390,6 +397,72 @@ fn compatible_attach_keeps_the_prepared_provider_and_rebinds_its_run() {
     assert_eq!(snapshot.result["warmAttachReady"], true);
     assert!(harness.executor.host_park_ready().unwrap());
     harness.executor.shutdown().unwrap();
+}
+
+fn assert_park_preparation_rebinds_and_cold_falls_back(agent: &str) {
+    let mut harness = Harness::configured_for_agent(agent, |_| {});
+    let prepared_pid = prepared_park(&mut harness);
+    let before = harness.fixture.journal().len();
+    let (attached, _) = harness.attach("run-2", |_| {});
+    assert_eq!(attached.result["status"], "resumed");
+    assert_eq!(attached.result["processId"], prepared_pid);
+    assert_eq!(
+        attached.result["providerSessionId"],
+        harness.opened["providerSessionId"]
+    );
+    let journal = harness.fixture.journal();
+    assert_eq!(harness.fixture.process_starts().len(), 2);
+    assert_eq!(
+        commands_after(&journal, before),
+        [
+            "run.attach",
+            "session.goal.get",
+            "session.snapshot",
+            "session.goal.get"
+        ]
+    );
+    let events = harness.complete_turn("second");
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "harness.diagnostic"
+            && event["payload"]["details"]["pid"] == prepared_pid));
+    assert_eq!(harness.fixture.process_starts().len(), 2);
+    harness.executor.shutdown().unwrap();
+
+    let operations = vec![AuthorizedTool {
+        operation_id: "issues.read".to_owned(),
+        version: 1,
+        description: "Read an issue.".to_owned(),
+        input_schema: json!({"type":"object"}),
+        response_schema: json!({"type":"object"}),
+    }];
+    let tools = json!({
+        "schema": "paperclip.runner.authorized-tools.v1", "schemaVersion": 1,
+        "catalogDigest": authorized_tool_catalog_digest(&operations).unwrap(),
+        "operations": operations,
+    });
+    let mut cold_fallback = Harness::configured_for_agent(agent, |_| {});
+    let stale_pid = prepared_park(&mut cold_fallback);
+    let (attached, _) = cold_fallback.attach("run-2", |payload| {
+        payload["authorizedTools"] = tools.clone();
+    });
+    assert_eq!(attached.result["status"], "resumed");
+    assert!(!alive(&stale_pid));
+    cold_fallback.complete_turn("second");
+    assert_eq!(cold_fallback.fixture.process_starts().len(), 3);
+    cold_fallback.executor.shutdown().unwrap();
+}
+
+#[test]
+fn antigravity_park_preparation_rebinds_compatible_attach_and_takes_cold_path_on_tool_change() {
+    assert_park_preparation_rebinds_and_cold_falls_back("antigravity");
+}
+
+#[test]
+fn grok_and_codex_park_preparation_rebind_compatible_attach_and_take_cold_path_on_tool_change() {
+    for agent in ["grok", "codex"] {
+        assert_park_preparation_rebinds_and_cold_falls_back(agent);
+    }
 }
 
 #[test]

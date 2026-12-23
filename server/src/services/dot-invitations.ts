@@ -9,6 +9,7 @@ import { agentInstructionsService } from "./agent-instructions.js";
 import { loadDefaultAgentInstructionsBundle } from "./default-agent-instructions.js";
 import { logActivity } from "./activity-log.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
+import { resolveExternalRunnerEnvironmentId } from "./agent-runner-selection.js";
 import { notFound, unprocessable } from "../errors.js";
 
 /** One unfinished invitation per operator/company. Only non-secret references are persisted. */
@@ -57,8 +58,10 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
           if (completed) return describe(existing, database);
         }
         const svc = agentService(database);
+        const environmentId = existing ? undefined : await resolveExternalRunnerEnvironmentId(database, companyId, provider);
         let created = existing ?? await createAgentLifecycle(database).requestHire(companyId, {
           name: details?.name?.trim() || providerName, role: details?.role ?? "general", reportsTo: details?.reportsTo, adapterType: "paperclip_runner",
+          ...(environmentId ? { defaultEnvironmentId: environmentId } : {}),
           adapterConfig: { provider, lifecycleMode: "per_turn", allowUnmeteredProvider: true,
             dotWorkspaceAccess: false, dotAttachmentAccess: false },
           runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
