@@ -283,7 +283,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       probes.mockRestore();
     }
   });
-  it.each(["leader stop", "follower stop", "object failure"] as const)(
+  it.each(["leader stop", "follower stop", "both stop", "object failure"] as const)(
     "keeps shared artifact cleanup and retry correct after %s",
     async fault => {
       const f = await artifactFixture();
@@ -294,7 +294,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       await mkdir(home);
       const leaderRoot = join(home, "leader"), followerRoot = join(home, "follower");
       const leaderStop = new AbortController(), followerStop = new AbortController();
-      const started = deferred(), followerJoined = deferred(), release = deferred();
+      const started = deferred(), followerJoined = deferred(), release = deferred(), aborted = deferred();
       const signalListener = followerStop.signal.addEventListener.bind(followerStop.signal);
       const joined = vi.spyOn(followerStop.signal, "addEventListener").mockImplementation((...args) => {
         signalListener(...args);
@@ -303,12 +303,12 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       const getObject = f.storage.getObject.bind(f.storage);
       const faultReason = new Error(fault);
       let requests = 0;
+      let transportStopped = false;
       const reads = vi.spyOn(f.storage, "getObject").mockImplementation(async (...args) => {
         if (++requests === 1) {
           started.resolve();
           const signal = args[2]?.signal;
-          const aborted = deferred();
-          const onStop = () => aborted.resolve();
+          const onStop = () => { transportStopped = true; aborted.resolve(); };
           signal?.addEventListener("abort", onStop, { once: true });
           try {
             await Promise.race([release.promise, aborted.promise]);
@@ -326,21 +326,24 @@ describeEmbeddedPostgres("durable native provider backups", () => {
         follower = restoreNativeProviderArtifacts({ ...f, receipt, targetRoot: followerRoot, signal: followerStop.signal });
         void follower.catch(() => undefined);
         await followerJoined.promise;
-        if (fault === "leader stop") leaderStop.abort(faultReason);
-        else if (fault === "follower stop") followerStop.abort(faultReason);
+        if (fault === "leader stop" || fault === "both stop") leaderStop.abort(faultReason);
+        if (fault === "follower stop" || fault === "both stop") followerStop.abort(faultReason);
+        if (fault === "both stop") await aborted.promise;
         release.resolve();
         const results = await Promise.allSettled([leader, follower]);
+        const neitherRestored = fault === "both stop" || fault === "object failure";
         expect(results).toEqual(
-          (["leader stop", "follower stop"] as const).map(side => fault === side || fault === "object failure"
+          (["leader stop", "follower stop"] as const).map(side => fault === side || neitherRestored
             ? { status: "rejected", reason: faultReason } : { status: "fulfilled", value: undefined }),
         );
-        expect(requests).toBe(fault === "leader stop" ? 2 : 1);
+        expect(requests).toBe(1);
+        expect(transportStopped).toBe(fault === "both stop");
         const failed = fault === "follower stop" ? followerRoot : leaderRoot;
         await expect(stat(failed)).rejects.toHaveProperty("code", "ENOENT");
         await restoreNativeProviderArtifacts({ ...f, receipt, targetRoot: failed });
         expect(await readFile(join(failed, "opencodeProxy"), "utf8")).toBe(f.original.opencodeProxy);
-        expect(requests).toBe(fault === "leader stop" ? 3 : 2);
-        expect((await fs.readdir(home)).sort()).toEqual(fault === "object failure" ? ["leader"] : ["follower", "leader"]);
+        expect(requests).toBe(2);
+        expect((await fs.readdir(home)).sort()).toEqual(neitherRestored ? ["leader"] : ["follower", "leader"]);
       } finally {
         release.resolve();
         await Promise.allSettled(follower ? [leader, follower] : [leader]);
@@ -355,16 +358,21 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     const roots = Array.from({ length: 2 }, () => join(environment.current.runtimeRoot, randomUUID()));
     ownedHomes.push(...roots);
     const getObject = f.storage.getObject.bind(f.storage);
-    const started = deferred();
+    const started = deferred(), release = deferred();
     let artifactReads = 0;
     const reads = vi.spyOn(f.storage, "getObject").mockImplementation(async (...args) => {
       if (!args[1].includes("/native-provider-artifacts/") || ++artifactReads !== 1) return getObject(...args);
       started.resolve();
       const signal = args[2]!.signal!;
       signal.throwIfAborted();
-      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
-      signal.throwIfAborted();
-      throw new Error("expected a storage timeout");
+      const aborted = deferred();
+      const onStop = () => aborted.resolve();
+      signal.addEventListener("abort", onStop, { once: true });
+      try {
+        await Promise.race([release.promise, aborted.promise]);
+        signal.throwIfAborted();
+        return await getObject(...args);
+      } finally { signal.removeEventListener("abort", onStop); }
     });
     try {
       const stalled = fault === "download stall";
@@ -373,9 +381,13 @@ describeEmbeddedPostgres("durable native provider backups", () => {
         ...restore, backupRoot: roots[0]!, ...(stalled ? {} : { restoreMaxMs: 1_500 }),
       });
       await Promise.race([started.promise, leader]);
-      const [first, second] = await Promise.allSettled([
-        leader, restoreDurableNativeHarnessBackup({ ...restore, backupRoot: roots[1]! }),
-      ]);
+      const follower = restoreDurableNativeHarnessBackup({ ...restore, backupRoot: roots[1]! });
+      const outcomes = Promise.allSettled([leader, follower]);
+      if (!stalled) {
+        await leader.catch(() => undefined);
+        release.resolve();
+      }
+      const [first, second] = await outcomes;
       const rejection = (message: string) => ({
         status: "rejected", reason: expect.objectContaining({ message,
           nativeHarnessRestore: expect.objectContaining({ phase: "provider_artifacts" }) }),
@@ -384,9 +396,12 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       expect(second).toEqual(stalled
         ? rejection(NATIVE_HARNESS_DOWNLOAD_STALLED) : { status: "fulfilled", value: true });
       if (first.status === "rejected" && second.status === "rejected") expect(first.reason).not.toBe(second.reason);
-      expect(artifactReads).toBe(stalled ? 1 : 2);
+      expect(artifactReads).toBe(1);
       await expect(stat(join(roots[0]!, "current"))).rejects.toHaveProperty("code", "ENOENT");
-    } finally { reads.mockRestore(); }
+    } finally {
+      release.resolve();
+      reads.mockRestore();
+    }
   });
   it.each(["storage service", "database client"] as const)("keeps identical artifact references separate by %s", async boundary => {
     const f = await artifactFixture();

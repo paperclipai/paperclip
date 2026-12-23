@@ -19,7 +19,10 @@ import { canonicalProviderPackJson } from "./remote-provider-pack-verification.j
 export type ArtifactRestoreScope = {
   storage: StorageService;
   idleTimeoutMs?: number;
-  callerCancelled(): boolean;
+  runDownload(
+    signal: AbortSignal,
+    run: (storage: StorageService, signal?: AbortSignal) => Promise<void>,
+  ): Promise<void>;
 };
 
 export type RestoreNativeProviderArtifactsInput = {
@@ -32,7 +35,7 @@ export type RestoreNativeProviderArtifactsInput = {
   artifactRestoreScope?: ArtifactRestoreScope;
 };
 
-type Download = (reference: BlobReference, target: string) => Promise<void>;
+type Download = (reference: BlobReference, target: string, signal: AbortSignal) => Promise<void>;
 type WrappedMaterial = {
   schema: string;
   companyId: string;
@@ -44,11 +47,12 @@ type WrappedMaterial = {
   plaintext?: { sha256: string; byteSize: number };
 };
 
-type RestoreOutcome =
-  | { kind: "ready"; scratch: string }
-  | { kind: "leader_cancelled" }
-  | { kind: "download_aborted"; reason: Error };
-type RestoreFlight = { consumers: number; scratch?: string; ready: Promise<RestoreOutcome> };
+type RestoreFlight = {
+  consumers: number;
+  controller: AbortController;
+  scratch?: string;
+  ready: Promise<string>;
+};
 const activeRestores = new WeakMap<Db, WeakMap<StorageService, Map<string, RestoreFlight>>>();
 
 function flightsFor(input: RestoreNativeProviderArtifactsInput) {
@@ -60,7 +64,7 @@ function flightsFor(input: RestoreNativeProviderArtifactsInput) {
   return flights;
 }
 
-async function waitForRestore(ready: Promise<RestoreOutcome>, signal?: AbortSignal): Promise<RestoreOutcome> {
+async function waitForRestore(ready: Promise<string>, signal?: AbortSignal): Promise<string> {
   if (!signal) return ready;
   signal.throwIfAborted();
   let cancel!: () => void;
@@ -75,26 +79,15 @@ async function waitForRestore(ready: Promise<RestoreOutcome>, signal?: AbortSign
   }
 }
 
-function startRestore(input: RestoreNativeProviderArtifactsInput, prepare: () => Promise<string>): RestoreFlight {
+function startRestore(prepare: (signal: AbortSignal) => Promise<string>): RestoreFlight {
+  const controller = new AbortController();
   const flight: RestoreFlight = {
     consumers: 0,
-    ready: Promise.resolve().then(prepare).then(async scratch => {
+    controller,
+    ready: Promise.resolve().then(() => prepare(controller.signal)).then(async scratch => {
       if (flight.consumers === 0) await rm(scratch, { recursive: true, force: true });
       else flight.scratch = scratch;
-      return { kind: "ready", scratch } as const;
-    }, error => {
-      if (input.signal?.aborted) {
-        const reason: unknown = input.signal.reason;
-        if (error === reason || (error instanceof Error
-          && (error.cause === reason || (error.name === "AbortError" && error.cause === undefined)))) {
-          if (!input.artifactRestoreScope || input.artifactRestoreScope.callerCancelled()) {
-            return { kind: "leader_cancelled" } as const;
-          }
-          if (reason instanceof Error) return { kind: "download_aborted", reason } as const;
-          throw reason;
-        }
-      }
-      throw error;
+      return scratch;
     }),
   };
   return flight;
@@ -154,43 +147,32 @@ export async function restoreProviderArtifacts(input: RestoreNativeProviderArtif
     companyId: input.companyId, receipt, reference, descriptor: expectedDescriptor,
     idleTimeoutMs: input.artifactRestoreScope?.idleTimeoutMs ?? null,
   }));
-  while (true) {
-    input.signal?.throwIfAborted();
-    let flight = flights.get(key);
-    if (!flight) {
-      flight = startRestore(input, () => prepareProviderArtifacts(input, reference, expectedDescriptor, wrapped, download));
-      flights.set(key, flight);
-    }
-    flight.consumers++;
-    try {
-      const result = await waitForRestore(flight.ready, input.signal);
-      if (result.kind === "leader_cancelled") {
-        if (flights.get(key) === flight) flights.delete(key);
-        continue;
-      }
-      if (result.kind === "download_aborted") {
-        // The harness adds destination-specific progress to its error.
-        throw new Error(result.reason.message, { cause: result.reason });
-      }
-      await publishProviderArtifacts(input, join(result.scratch, "restored"), expectedDescriptor);
-      return;
-    } finally {
-      if (--flight.consumers === 0) {
-        if (flights.get(key) === flight) flights.delete(key);
-        if (flight.scratch) await rm(flight.scratch, { recursive: true, force: true });
-      }
+  let flight = flights.get(key);
+  if (!flight) {
+    flight = startRestore(signal => prepareProviderArtifacts(reference, expectedDescriptor, wrapped, download, signal));
+    flights.set(key, flight);
+  }
+  flight.consumers++;
+  try {
+    const scratch = await waitForRestore(flight.ready, input.signal);
+    await publishProviderArtifacts(input, join(scratch, "restored"), expectedDescriptor);
+  } finally {
+    if (--flight.consumers === 0) {
+      flights.delete(key);
+      if (flight.scratch) await rm(flight.scratch, { recursive: true, force: true });
+      else flight.controller.abort();
     }
   }
 }
 
 async function prepareProviderArtifacts(
-  input: RestoreNativeProviderArtifactsInput,
   reference: BlobReference,
   expectedDescriptor: Descriptor,
   wrapped: WrappedMaterial,
   download: Download,
+  signal: AbortSignal,
 ): Promise<string> {
-  const receipt = input.receipt;
+  signal.throwIfAborted();
   const scratch = await mkdtemp(
     join(tmpdir(), "pc-provider-artifacts-restore-"),
   );
@@ -201,34 +183,34 @@ async function prepareProviderArtifacts(
     const encrypted = join(scratch, "encrypted"),
       archive = join(scratch, "archive"),
       restored = join(scratch, "restored");
-    await download(reference, encrypted);
+    await download(reference, encrypted, signal);
     const decipher = createDecipheriv(
       "aes-256-gcm",
       key,
       Buffer.from(wrapped.iv, "base64"),
     );
-    decipher.setAAD(aad(input.companyId, reference.artifactId, receipt.closureDigest));
+    decipher.setAAD(aad(reference.companyId, reference.artifactId, reference.closureDigest));
     decipher.setAuthTag(Buffer.from(wrapped.tag, "base64"));
     await pipeline(
       createReadStream(encrypted),
       decipher,
       createWriteStream(archive, { flags: "wx", mode: 0o600 }),
-      { signal: input.signal },
+      { signal },
     );
-    const actual = await fileDigest(archive, input.signal);
+    const actual = await fileDigest(archive, signal);
     if (
       actual.sha256 !== wrapped.plaintext?.sha256 ||
       actual.byteSize !== wrapped.plaintext?.byteSize
     )
       fail("object_changed");
-    await restoreNativeHarnessArchive(archive, restored, input.signal);
+    await restoreNativeHarnessArchive(archive, restored, signal);
     const descriptor = await readDescriptor(join(restored, "manifest.json"));
     if (canonicalProviderPackJson(descriptor) !== canonicalProviderPackJson(expectedDescriptor)) fail("descriptor_invalid");
     for (const entry of descriptor.entries) {
-      const file = await fileDigest(join(restored, entry.name), input.signal);
+      const file = await fileDigest(join(restored, entry.name), signal);
       if (file.sha256 !== entry.sha256 || file.byteSize !== entry.byteSize) fail("object_changed");
     }
-    input.signal?.throwIfAborted();
+    signal.throwIfAborted();
     return scratch;
   } catch (error) {
     await rm(scratch, { recursive: true, force: true });

@@ -579,9 +579,14 @@ export async function retainExistingNativeProviderArtifacts(input: {
 }
 
 export function restoreNativeProviderArtifacts(input: RestoreNativeProviderArtifactsInput): Promise<void> {
-  return restoreProviderArtifacts(input, (reference, target) =>
-    boundedTransfer("download", reference.byteSize, input.signal, signal =>
-      receive(input.storage, reference, target, signal)));
+  return restoreProviderArtifacts(input, (reference, target, flightSignal) => {
+    const download = (storage: StorageService, signal?: AbortSignal) =>
+      boundedTransfer("download", reference.byteSize, signal, boundedSignal =>
+        receive(storage, reference, target, boundedSignal));
+    return input.artifactRestoreScope
+      ? input.artifactRestoreScope.runDownload(flightSignal, download)
+      : download(input.storage, flightSignal);
+  });
 }
 
 export async function pinNativeProviderArtifactsForBackup(

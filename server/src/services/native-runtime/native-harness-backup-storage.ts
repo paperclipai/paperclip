@@ -212,7 +212,7 @@ export function persistNativeHarnessBackup(input: PersistNativeHarnessBackupInpu
   transferIdleTimeoutMs?: number; persistMaxMs?: number;
 }): Promise<void> {
   return withTransferProgressDeadline({ storage: input.storage, signal: input.signal, idleTimeoutMs: input.transferIdleTimeoutMs,
-    maxMs: input.persistMaxMs ?? NATIVE_HARNESS_PERSIST_MAX_MS, deadlineCode: NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED },
+    deadline: { ms: input.persistMaxMs ?? NATIVE_HARNESS_PERSIST_MAX_MS, code: NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED } },
   (storage, signal) => waitOutStorageOutages(() => storageOutageWaitFor("saving the provider session",
     () => persistNativeHarnessBackupOnce({ ...input, storage, signal }))));
 }
@@ -326,8 +326,8 @@ async function withDownloadProgressDeadline<T>(
   run: (storage: StorageService, signal: AbortSignal | undefined) => Promise<T>,
 ): Promise<T> {
   return withTransferProgressDeadline({ storage: input.storage, signal: input.signal, idleTimeoutMs: input.downloadIdleTimeoutMs,
-    maxMs: input.restoreMaxMs ?? Math.max(input.downloadIdleTimeoutMs ?? 0, NATIVE_HARNESS_RESTORE_MAX_MS),
-    deadlineCode: NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED }, run);
+    deadline: { ms: input.restoreMaxMs ?? Math.max(input.downloadIdleTimeoutMs ?? 0, NATIVE_HARNESS_RESTORE_MAX_MS),
+      code: NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED } }, run);
 }
 
 /**
@@ -338,15 +338,16 @@ async function withDownloadProgressDeadline<T>(
  * Caller cancellation (Stop) keeps its own reason.
  */
 async function withTransferProgressDeadline<T>(
-  input: { storage: StorageService; signal?: AbortSignal; idleTimeoutMs?: number; maxMs: number; deadlineCode: string },
+  input: { storage: StorageService; signal?: AbortSignal; idleTimeoutMs?: number; deadline?: { ms: number; code: string } },
   run: (storage: StorageService, signal: AbortSignal | undefined) => Promise<T>,
 ): Promise<T> {
   const idleMs = input.idleTimeoutMs;
   if (idleMs === undefined) return run(input.storage, input.signal);
   if (!Number.isSafeInteger(idleMs) || idleMs <= 0) throw new Error("native_harness_storage_idle_timeout_invalid");
   const stall = new AbortController();
-  const outer = setTimeout(() => stall.abort(new Error(input.deadlineCode)), input.maxMs);
-  outer.unref?.();
+  const deadline = input.deadline;
+  const outer = deadline ? setTimeout(() => stall.abort(new Error(deadline.code)), deadline.ms) : undefined;
+  outer?.unref?.();
   const signal = input.signal ? AbortSignal.any([input.signal, stall.signal]) : stall.signal;
   const base = input.storage;
   const idleTimer = (code: string) => {
@@ -434,18 +435,19 @@ export async function restoreDurableNativeHarnessBackup(input: {
       const artifactRestoreScope: ArtifactRestoreScope = {
         storage: input.storage,
         idleTimeoutMs: input.downloadIdleTimeoutMs,
-        callerCancelled: () => {
-          if (!signal?.aborted) return false;
-          const reason: unknown = signal.reason;
-          return (input.signal?.aborted === true && reason === input.signal.reason)
-            || (reason instanceof Error && reason.message === NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED);
-        },
+        runDownload: (flightSignal, run) => withTransferProgressDeadline({
+          storage: input.storage, signal: flightSignal, idleTimeoutMs: input.downloadIdleTimeoutMs,
+        }, run),
       };
       return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress, artifactRestoreScope });
     });
   } catch (error) {
-    attachNativeHarnessRestoreProgress(error, atAbort ?? progress);
-    throw error;
+    const failure = progress.phase === "provider_artifacts" && error instanceof Error
+      && error.message === NATIVE_HARNESS_DOWNLOAD_STALLED && error !== input.signal?.reason
+      ? new Error(error.message, { cause: error })
+      : error;
+    attachNativeHarnessRestoreProgress(failure, atAbort ?? progress);
+    throw failure;
   }
 }
 
