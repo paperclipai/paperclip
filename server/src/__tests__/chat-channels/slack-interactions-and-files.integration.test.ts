@@ -348,7 +348,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await service.update(endpoint.id, { allowDirectMessages: true }, "owner-user");
     await service.revokeLink(endpoint.id, principal.id);
     await expect(resolveConnectorAssignments(db, binding)).resolves.toEqual([]);
-    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DROUTINE", text: "Revoked", idempotencyKey: randomUUID() })).rejects.toThrow();
+    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DROUTINE", text: "Revoked", idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 403, details: { code: "slack_account_not_linked" } });
   });
 
   it("keeps Slack tools callable after a native task continuation without wake JSON", async () => {
@@ -645,13 +645,14 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     const [slackProfile] = await db.select().from(toolProfiles).where(and(eq(toolProfiles.companyId, fixture.companyId), eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`)));
     const [removedBinding] = await db.delete(toolProfileBindings).where(and(eq(toolProfileBindings.profileId, slackProfile.id), eq(toolProfileBindings.targetId, binding.agentId))).returning();
     await expect(resolveConnectorAssignments(db, recovered)).resolves.toEqual([]);
+    await expect(executeConnectorTool(db, recovered, "slack_history", { channel: "CTOOLS" })).rejects.toMatchObject({ status: 403, details: { code: "connector_not_authorized" } });
     expect(await db.select().from(toolProfileBindings).where(eq(toolProfileBindings.id, removedBinding.id))).toEqual([]);
     // Restoring an explicit grant for this fixture lets us independently verify
     // identity revocation below; resolution itself must not restore it.
     await db.insert(toolProfileBindings).values(removedBinding);
     await db.update(chatIdentityLinks).set({ status: "revoked", revokedAt: new Date() }).where(eq(chatIdentityLinks.principalId, principal.id));
     await expect(resolveConnectorAssignments(db, recovered)).resolves.toEqual([]);
-    await expect(executeConnectorTool(db, recovered, "slack_history", { channel: "CTOOLS" })).rejects.toThrow("no longer assigned");
+    await expect(executeConnectorTool(db, recovered, "slack_history", { channel: "CTOOLS" })).rejects.toMatchObject({ status: 403, details: { code: "chat_action_authorization_changed" } });
     await service.shutdown();
   });
 

@@ -46,6 +46,7 @@ async function slackAssignedEndpoint(
   binding: Partial<SlackTaskBinding> & { companyId: string; agentId: string },
   endpoint: { id: string; connectionId: string },
   preloaded?: { catalogCurrent: boolean; enabledProfile: { id: string } | null },
+  onAuthorityDenial?: (error: unknown) => void,
 ) {
   if (!binding.runId || !binding.issueId) return [];
   let cachedAuthority: Awaited<ReturnType<typeof resolveSlackTaskAuthority>> | null | undefined;
@@ -56,6 +57,7 @@ async function slackAssignedEndpoint(
       return cachedAuthority;
     } catch (error) {
       if (error && typeof error === "object" && "status" in error && error.status === 403) {
+        onAuthorityDenial?.(error);
         cachedAuthority = null;
         return null;
       }
@@ -67,6 +69,7 @@ async function slackAssignedEndpoint(
       return await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthorization(db, binding as SlackTaskBinding));
     } catch (error) {
       if (error && typeof error === "object" && "status" in error && error.status === 403) {
+        onAuthorityDenial?.(error);
         return null;
       }
       throw error;
@@ -147,6 +150,7 @@ async function slackAssignedEndpoint(
 export async function slackAssignedResource(
   db: Db,
   binding: Partial<SlackTaskBinding> & { companyId: string; agentId: string },
+  options?: { throwOnAuthorityDenial?: boolean },
 ) {
   const endpoints = await measureRunPhase("connectors.slack.candidates", () => slackEndpointCandidates(db, binding));
   if (endpoints.length === 0 || !binding.runId || !binding.issueId) return [];
@@ -191,13 +195,22 @@ export async function slackAssignedResource(
       enabledProfileByEndpointId.set(row.endpointId, { id: row.profileId });
     }
   }
-  return prepareSlackEndpoints(endpoints, endpoint => slackAssignedEndpoint(db, {
+  let authorityDenial: unknown;
+  const resources = await prepareSlackEndpoints(endpoints, endpoint => slackAssignedEndpoint(db, {
     ...binding,
     endpointId: endpoint.id,
   }, endpoint, {
     catalogCurrent: hasProfileByEndpointId.has(endpoint.id) && entriesCurrentByConnection.get(endpoint.connectionId) === true,
     enabledProfile: enabledProfileByEndpointId.get(endpoint.id) ?? null,
-  }));
+  }, options?.throwOnAuthorityDenial
+    ? (error) => {
+        if (authorityDenial === undefined) authorityDenial = error;
+      }
+    : undefined));
+  if (resources.length === 0 && options?.throwOnAuthorityDenial && authorityDenial !== undefined) {
+    throw authorityDenial;
+  }
+  return resources;
 }
 
 const messageView = (

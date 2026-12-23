@@ -51,7 +51,11 @@ interface ConnectorDefinition {
   /** Retired bundled keys are removed from run-scoped selections and overlays. */
   legacySkillKeys?: string[];
   tools: Tool[];
-  resolve: (db: Db, binding: AgentBinding) => Promise<Resource[]>;
+  resolve: (
+    db: Db,
+    binding: AgentBinding,
+    options?: { throwOnAuthorityDenial?: boolean },
+  ) => Promise<Resource[]>;
   execute: (
     db: Db,
     binding: ToolBinding,
@@ -182,7 +186,11 @@ export async function executeConnectorTool(
   const connector = connectors.find((entry) =>
     entry.tools.some((tool) => tool.name === name),
   );
-  if (!connector || !(await connector.resolve(db, binding)).length)
+  if (
+    !connector ||
+    !(await connector.resolve(db, binding, { throwOnAuthorityDenial: true }))
+      .length
+  )
     throw forbidden("This connector is no longer assigned or authorized", {
       code: "connector_not_authorized",
     });

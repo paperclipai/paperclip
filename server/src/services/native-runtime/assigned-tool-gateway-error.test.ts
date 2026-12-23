@@ -223,10 +223,6 @@ describe("PaperclipRunnerToolAuthority assigned-tool gateway error boundary", ()
       runId,
       connectorAssignments: [
         {
-          key: "slack",
-          label: "Slack",
-          skillKey: "paperclipai/paperclip/slack",
-          resources: [],
           tools: [
             {
               name: "slack_post_message",
