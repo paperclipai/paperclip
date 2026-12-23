@@ -642,7 +642,7 @@ test.describe("Failed chat task and exact run retry", () => {
   // Cartesian product: all 3 outcomes on the primary Coordinator Tasks surface
   // plus one representative outcome on each secondary surface.
   const retryCases: Array<{
-    surface: "agent run" | "Inbox" | "Coordinator Tasks" | "Legacy Inbox";
+    surface: "agent run" | "Inbox" | "Coordinator Tasks";
     outcome: "queued" | "deferred" | "denied";
   }> = [
     { surface: "Coordinator Tasks", outcome: "queued" },
@@ -650,7 +650,6 @@ test.describe("Failed chat task and exact run retry", () => {
     { surface: "Coordinator Tasks", outcome: "denied" },
     { surface: "agent run", outcome: "queued" },
     { surface: "Inbox", outcome: "deferred" },
-    { surface: "Legacy Inbox", outcome: "denied" },
   ];
   for (const { surface, outcome } of retryCases) {
       test(`${surface}: selected run ${outcome} preserves exact retry authority and truthful feedback`, async ({
@@ -720,7 +719,7 @@ test.describe("Failed chat task and exact run retry", () => {
           if (pathname === "/api/instance/settings/experimental") {
             await fulfill(route, {
               enableChatConnectors: true,
-              enableStreamlinedUi: surface !== "Legacy Inbox",
+              enableStreamlinedUi: true,
             });
             return;
           }

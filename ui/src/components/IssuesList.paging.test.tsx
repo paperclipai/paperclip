@@ -57,10 +57,10 @@ beforeEach(async () => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); client.clear(); });
 
 it.each([
-  { streamlined: false, viewMode: "list" }, { streamlined: true, viewMode: "list" },
-  { streamlined: false, viewMode: "board" }, { streamlined: true, viewMode: "board" },
-])("owns one paging control and an explicit retry in %j", async ({ streamlined, viewMode }) => {
-  settings.streamlined = streamlined;
+  { viewMode: "list" },
+  { viewMode: "board" },
+])("owns one paging control and an explicit retry in %j", async ({ viewMode }) => {
+  settings.streamlined = true;
   localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode, groupBy: "none", nestingEnabled: false }));
   const loadMore = vi.fn();
   const retry = vi.fn();
@@ -79,8 +79,8 @@ it.each([
   expect(retry).toHaveBeenCalledTimes(1);
 });
 
-it.each([false, true])("renders provided board pages without per-status requests with streamlined=%s", async streamlined => {
-  settings.streamlined = streamlined;
+it("renders provided board pages without per-status requests", async () => {
+  settings.streamlined = true;
   localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "board", groupBy: "none", nestingEnabled: false }));
   await render(tasks.slice(0, 2));
   expect(container.querySelector("[data-board]")).not.toBeNull();
@@ -92,10 +92,10 @@ it.each([false, true])("renders provided board pages without per-status requests
 });
 
 it.each([
-  { streamlined: false, local: false }, { streamlined: true, local: false },
-  { streamlined: false, local: true }, { streamlined: true, local: true },
-])("uses provided search pages without replacement or local filtering (%j)", async ({ streamlined, local }) => {
-  settings.streamlined = streamlined;
+  { local: false },
+  { local: true },
+])("uses provided search pages without replacement or local filtering (%j)", async ({ local }) => {
+  settings.streamlined = true;
   localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "list", groupBy: "none", nestingEnabled: false }));
   await render(tasks.slice(0, 2), "match-in-a-comment", local);
   expect(titles()).toHaveLength(2);

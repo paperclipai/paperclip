@@ -102,9 +102,9 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: true,
   },
   enableStreamlinedUi: {
-    title: "Streamlined UI",
+    title: "Streamlined UI (compatibility)",
     description:
-      "Use the streamlined application shell, shared task collections, focused task detail layout, contextual navigation, and simplified main sidebar.",
+      "Deprecated compatibility key. Streamlined UI is always enabled; stored and managed values are ignored.",
     tier: "preference",
     cloudDefault: true,
     selfHostedDefault: true,

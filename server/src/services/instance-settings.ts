@@ -255,7 +255,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
       enableIsolatedWorkspacesByDefault: parsed.data.enableIsolatedWorkspacesByDefault ?? false,
       enableStreamlinedLeftNavigation: parsed.data.enableStreamlinedLeftNavigation ?? true,
-      enableStreamlinedUi: parsed.data.enableStreamlinedUi ?? true,
+      // Streamlined UI graduated from Experimental; ignore historical off values.
+      enableStreamlinedUi: true,
       // Apps graduated from Experimental. Ignore historical off values while
       // continuing to accept the compatibility key in stored settings.
       enableApps: true,
@@ -438,6 +439,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableInteractiveDecisionViews"
       || key === "enableStatusCards"
       || key === "enableSummaries"
+      || key === "enableStreamlinedUi"
     ) continue;
     next[key] = value;
     managedKeys[key] = { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY };
@@ -720,6 +722,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableInteractiveDecisionViews"
           || key === "enableStatusCards"
           || key === "enableSummaries"
+          || key === "enableStreamlinedUi"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {
           throw forbidden(`${key} is enabled by Paperclip Cloud and cannot be disabled on this instance`, {

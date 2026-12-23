@@ -107,6 +107,7 @@ const apiPrefixes: Record<string, string> = {
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
   "records.ts": "/api",
+  "records-export.ts": "/api",
   "records-history.ts": "/api",
   "records-trust.ts": "/api",
   "coordination.ts": "/api",

@@ -240,13 +240,13 @@ describe("instance settings service", () => {
     });
   });
 
-  it("defaults streamlined UI on without inheriting the retired navigation preference", () => {
+  it("keeps streamlined UI on for empty, legacy, and explicitly disabled stored settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableStreamlinedUi).toBe(true);
     expect(normalizeExperimentalSettings({}).enableStreamlinedUi).toBe(true);
     expect(
       normalizeExperimentalSettings({ enableStreamlinedLeftNavigation: false }).enableStreamlinedUi,
     ).toBe(true);
-    expect(normalizeExperimentalSettings({ enableStreamlinedUi: false }).enableStreamlinedUi).toBe(false);
+    expect(normalizeExperimentalSettings({ enableStreamlinedUi: false }).enableStreamlinedUi).toBe(true);
   });
 
   it("keeps Apps on for empty, legacy, and explicitly disabled stored settings", () => {
