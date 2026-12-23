@@ -4,6 +4,7 @@ import { CheckCircle2, Loader2, RotateCcw, Sparkles } from "lucide-react";
 import type { AiConnectionBinding, AiProvider } from "@paperclipai/shared";
 import { adaptersApi } from "@/api/adapters";
 import { describeError } from "@/api/errors";
+import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -110,6 +111,7 @@ function Step2ConnectModelContent({
     queryFn: () => adaptersApi.list(),
   });
   const accountsQuery = useQuery(aiConnectionsQueryOptions(companyId));
+  const accountsView = useQueryView(accountsQuery);
   const agentsQuery = useQuery({
     ...companyAgentsQuery(companyId),
     enabled: Boolean(primaryAgentId),
@@ -152,7 +154,7 @@ function Step2ConnectModelContent({
 
   if (
     (adaptersQuery.isPending && !adaptersQuery.data) ||
-    (accountsQuery.isPending && !accountsQuery.data) ||
+    ((accountsView.kind === "loading" || accountsView.kind === "reconnecting") && !accountsView.data) ||
     (Boolean(primaryAgentId) && agentsQuery.isPending && !agentsQuery.data)
   ) {
     return (
@@ -163,7 +165,7 @@ function Step2ConnectModelContent({
     );
   }
 
-  if (accountsQuery.isError && !accountsQuery.data) {
+  if (accountsView.kind === "error" && !accountsView.data) {
     return (
       <div className="space-y-4 py-2">
         <p className="text-sm text-muted-foreground">
@@ -173,12 +175,7 @@ function Step2ConnectModelContent({
           <Button type="button" variant="ghost" onClick={onCancel}>
             Close
           </Button>
-          <Button
-            type="button"
-            onClick={() => {
-              void accountsQuery.refetch();
-            }}
-          >
+          <Button type="button" onClick={accountsView.retry}>
             <RotateCcw className="mr-1.5 size-3.5" aria-hidden="true" />
             Try again
           </Button>
