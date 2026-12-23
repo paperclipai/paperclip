@@ -683,7 +683,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         await emitLine(stdoutBuffer, "");
       }
 
-      const parsed = parsePiJsonl(proc.stdout, { includeAssistantErrors: hasDifferentFallback });
+      const parsed = parsePiJsonl(proc.stdout);
       if (watchTools && !primaryUsedTools) {
         primaryUsedTools = parsed.toolCalls.length > 0 || proc.stdout.split("\n").some(isPiToolActivityLine);
       }
@@ -796,8 +796,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       const resumedPrimary = canResumeSession && !recoveredSession;
+      // Pi can report a terminal provider failure while still exiting with code 0.
+      // Keep that diagnostic separate from the legacy primary result.
       const failure = primaryAttempt.parsed.terminalError;
-      if (!fallback || !fallbackPath || !didFail(primaryAttempt) || !failure ||
+      if (!fallback || !fallbackPath || primaryAttempt.proc.timedOut || !failure ||
         !isRetryablePiProviderError(failure.category) || primaryAttempt.proc.exitCode === null ||
         primaryAttempt.proc.signal || ctx.signal?.aborted || (resumedPrimary && !unusedSnapshot)) {
         return toResult(primaryAttempt, recoveredSession);

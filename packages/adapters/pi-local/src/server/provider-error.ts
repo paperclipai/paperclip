@@ -19,7 +19,7 @@ export function classifyPiProviderError(message: string, status: unknown): PiPro
   if (/rate[_ -]limit|too many requests|resource[_ -]exhausted|throttl/i.test(message)) return "rate_limit";
   if (/\b(?:timeout|timed out|deadline[_ -]exceeded|ETIMEDOUT)\b/i.test(message)) return "timeout";
   if (/service[_ -]unavailable|provider[_ -]unavailable|server[_ -]error|overloaded|bad gateway|server is busy/i.test(message)) return "provider_unavailable";
-  if (/\b(?:ECONNRESET|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN)\b|network (?:error|failure)|fetch failed|socket hang up|connection (?:reset|refused|to model provider lost)/i.test(message)) return "network";
+  if (/\b(?:ECONNRESET|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN)\b|network (?:error|failure)|fetch failed|socket hang up|\bconnection (?:error|reset|refused|closed|lost|to model provider lost)\b/i.test(message)) return "network";
 
   switch (explicitStatus) {
     case 401: case 403: return "auth";

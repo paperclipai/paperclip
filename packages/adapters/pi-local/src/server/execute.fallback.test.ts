@@ -73,6 +73,10 @@ function failed(errorMessage: string, fields: Record<string, unknown> = {}) {
   return assistantEvents({ stopReason: "error", errorMessage, ...fields });
 }
 
+function legacyFailed(message: string) {
+  return `${failed(message)}\n${JSON.stringify({ type: "error", message })}`;
+}
+
 function flag(args: string[], name: string) {
   return args[args.indexOf(name) + 1];
 }
@@ -104,6 +108,7 @@ describe("pi-local terminal provider fallback", () => {
     ["rate_limit", "HTTP 429", {}],
     ["timeout", "Request timed out", {}],
     ["network", "fetch failed: ECONNRESET", {}],
+    ["network", "Connection error.", {}],
   ])("retries %s (%s) once and returns only the successful fallback result", async (reason, error, fields) => {
     const { ctx, logs } = fixture({ fallbackThinking: "low" });
     runChildProcess.mockResolvedValueOnce(processResult(failed(error, fields), "primary error output"));
@@ -136,7 +141,7 @@ describe("pi-local terminal provider fallback", () => {
     const { ctx } = fixture();
     const stdout = failed(error, fields);
     runChildProcess.mockResolvedValueOnce(processResult(stdout));
-    expect(await execute(ctx)).toMatchObject({ exitCode: 1, errorMessage: error, resultJson: { stdout, stderr: "" } });
+    expect(await execute(ctx)).toMatchObject({ exitCode: 0, errorMessage: null, resultJson: { stdout, stderr: "" } });
     expect(runChildProcess).toHaveBeenCalledTimes(1);
   });
 
@@ -178,7 +183,7 @@ describe("pi-local terminal provider fallback", () => {
     },
   ])("skips fallback after $name followed by a terminal 503", async ({ event, streamOnly }) => {
     const line = JSON.stringify(event) + "\n";
-    const stdout = (streamOnly ? "" : line) + failed("HTTP 503") + "\n" + JSON.stringify({ type: "error", message: "HTTP 503" });
+    const stdout = (streamOnly ? "" : line) + legacyFailed("HTTP 503");
     const primary = processResult(stdout, "primary stderr");
     function mockPrimary() {
       runChildProcess.mockImplementationOnce(async (_id, _command, _args, { onLog }) => {
@@ -205,7 +210,7 @@ describe("pi-local terminal provider fallback", () => {
 
   it.each([
     { name: "healthy", stdout: success, exitCode: 0, errorMessage: null },
-    { name: "failing", stdout: failed("HTTP 503"), exitCode: 1, errorMessage: "HTTP 503" },
+    { name: "failing", stdout: legacyFailed("HTTP 503"), exitCode: 1, errorMessage: "HTTP 503" },
   ])("runs a $name primary without fallback when the backup is absent from the model catalog", async ({ stdout, exitCode, errorMessage }) => {
     const { ctx, logs } = fixture();
     const models = await vi.importActual<typeof import("./models.js")>("./models.js");
@@ -234,7 +239,7 @@ describe("pi-local terminal provider fallback", () => {
     });
     ctx.onLog = onLog;
     vi.mocked(ensurePiModelConfiguredAndAvailable).mockResolvedValueOnce([{ id: primaryModel, label: primaryModel }]);
-    const stdout = failed("HTTP 503");
+    const stdout = legacyFailed("HTTP 503");
     runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
 
     const result = await execute(ctx);
@@ -265,7 +270,7 @@ describe("pi-local terminal provider fallback", () => {
           code: "EROFS", path: sessionFile, syscall: "open",
         });
       });
-    const stdout = failed("HTTP 503");
+    const stdout = legacyFailed("HTTP 503");
     runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
 
     const result = await execute(ctx);
@@ -351,7 +356,7 @@ describe("pi-local terminal provider fallback", () => {
         cancellation.abort();
       }
     };
-    const stdout = failed("HTTP 503");
+    const stdout = legacyFailed("HTTP 503");
     runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
     runChildProcess.mockResolvedValueOnce(processResult(success));
 
@@ -485,7 +490,7 @@ describe("pi-local terminal provider fallback", () => {
       await Promise.resolve();
       if (commandArgs?.includes("backup")) abort.abort();
     };
-    runChildProcess.mockResolvedValueOnce(processResult(failed("HTTP 503"))).mockResolvedValueOnce(processResult(success));
+    runChildProcess.mockResolvedValueOnce(processResult(legacyFailed("HTTP 503"))).mockResolvedValueOnce(processResult(success));
     const result = await execute(ctx);
     expect(abort.signal.aborted).toBe(true);
     expect(runChildProcess).toHaveBeenCalledTimes(1);
@@ -503,7 +508,7 @@ describe("pi-local terminal provider fallback", () => {
       if (type === "message_end") await onLog("stdout", marker + "\n");
       return processResult(stdout);
     }).mockResolvedValueOnce(processResult(success));
-    expect(await execute(ctx)).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", resultJson: { stdout, stderr: "" } });
+    expect(await execute(ctx)).toMatchObject({ exitCode: 0, errorMessage: null, resultJson: { stdout, stderr: "" } });
     expect(runChildProcess).toHaveBeenCalledTimes(1);
   });
 
@@ -526,7 +531,7 @@ describe("pi-local terminal provider fallback", () => {
     ctx.onLog = async (stream, chunk) => {
       if (stream === "stderr" && /Could not (copy|create)/.test(chunk)) throw new Error("log sink offline");
     };
-    const stdout = copy ? success : failed("HTTP 503");
+    const stdout = copy ? success : legacyFailed("HTTP 503");
     runChildProcess.mockResolvedValueOnce(processResult(stdout));
     expect(await execute(ctx)).toMatchObject({ exitCode: copy ? 0 : 1, errorMessage: copy ? null : "HTTP 503", resultJson: { stdout, stderr: "" } });
     expect(runChildProcess).toHaveBeenCalledTimes(1);
@@ -535,9 +540,13 @@ describe("pi-local terminal provider fallback", () => {
   it("does not retry a transient assistant error recovered by Pi before the terminal response", async () => {
     const { ctx } = fixture();
     const transient = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503" } });
-    const stdout = [transient, JSON.stringify({ type: "auto_retry_end", success: true }), success].join("\n");
+    const answer = "Primary recovered.";
+    const response = assistantEvents({ stopReason: "stop", content: [{ type: "text", text: answer }] });
+    const stdout = [transient, JSON.stringify({ type: "auto_retry_end", success: true }), response].join("\n");
     runChildProcess.mockResolvedValueOnce(processResult(stdout));
-    expect(await execute(ctx)).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", resultJson: { stdout, stderr: "" } });
+    const result = await execute(ctx);
+    expect(result).toMatchObject({ exitCode: 0, errorMessage: null, summary: answer, model: primaryModel });
+    expect(result.resultJson).toEqual({ stdout, stderr: "" });
     expect(runChildProcess).toHaveBeenCalledTimes(1);
   });
 
@@ -562,7 +571,7 @@ describe("pi-local terminal provider fallback", () => {
       };
       const copy = vi.mocked(copyPiSession).mockClear();
       if (recover) runChildProcess.mockResolvedValueOnce({ ...processResult("", "unknown session id"), exitCode: 1 });
-      const failedStdout = failed("HTTP 503");
+      const failedStdout = legacyFailed("HTTP 503");
       runChildProcess.mockResolvedValueOnce(processResult(failedStdout));
       runChildProcess.mockImplementationOnce(async (_id, _cmd, argv) => {
         const path = flag(argv, "--session");

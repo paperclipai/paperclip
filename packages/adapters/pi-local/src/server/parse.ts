@@ -32,10 +32,7 @@ function extractTextContent(content: string | Array<{ type: string; text?: strin
     .join("");
 }
 
-export function parsePiJsonl(
-  stdout: string,
-  { includeAssistantErrors = false }: { includeAssistantErrors?: boolean } = {},
-): ParsedPiOutput {
+export function parsePiJsonl(stdout: string): ParsedPiOutput {
   const result: ParsedPiOutput = {
     sessionId: null,
     messages: [],
@@ -80,18 +77,7 @@ export function parsePiJsonl(
       : eventType === "message_end" || eventType === "turn_end"
         ? [event.message]
         : [];
-    // Master historically counted only standalone errors and failed retry events.
-    // Keep that result for callers that did not opt into fallback diagnostics.
-    if (includeAssistantErrors) {
-      for (const rawMessage of terminalMessages) {
-        const message = asRecord(rawMessage);
-        if (message?.role !== "assistant" || message.stopReason !== "error") continue;
-        const error = asString(message.errorMessage, "").trim() || "Pi provider request failed.";
-        if (!result.errors.includes(error)) result.errors.push(error);
-      }
-    }
-
-    // Fallback eligibility is separate from the legacy accumulated errors.
+    // Keep assistant diagnostics separate from the legacy errors array.
     // agent_end contains earlier turns, so only consider its last assistant.
     let assistant: Record<string, unknown> | null = null;
     for (let index = terminalMessages.length - 1; index >= 0; index--) {

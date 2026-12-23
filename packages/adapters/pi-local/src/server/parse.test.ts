@@ -275,13 +275,13 @@ describe("isPiUnknownSessionError", () => {
 describe("terminal provider failures", () => {
   it.each([
     {
-      name: "retains an assistant error after successful Pi auto-retry without a terminal failure",
+      name: "leaves legacy errors empty after recovering from an assistant-only error",
       events: [
         { type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503" } },
         { type: "auto_retry_end", success: true },
         { type: "message_end", message: { role: "assistant", stopReason: "stop" } },
       ],
-      errors: ["HTTP 503"],
+      errors: [],
       terminalError: null,
     },
     {
@@ -306,23 +306,25 @@ describe("terminal provider failures", () => {
       terminalError: { message: "second", category: "unknown" },
     },
   ])("$name", ({ events, errors, terminalError }) => {
-    const parsed = parsePiJsonl(events.map((event) => JSON.stringify(event)).join("\n"), { includeAssistantErrors: true });
+    const parsed = parsePiJsonl(events.map((event) => JSON.stringify(event)).join("\n"));
     expect(parsed.errors).toEqual(errors);
     expect(parsed.terminalError).toEqual(terminalError);
   });
 
-  it("surfaces and deduplicates errors from Pi assistant messages", () => {
+  it("classifies repeated assistant diagnostics without adding legacy errors", () => {
     const message = { role: "assistant", content: [], stopReason: "error", errorMessage: "400 Context limit exceeded" };
     const parsed = parsePiJsonl([
       { type: "message_end", message },
       { type: "turn_end", message },
       { type: "agent_end", messages: [message] },
-    ].map(event => JSON.stringify(event)).join("\n"), { includeAssistantErrors: true });
-    expect(parsed.errors).toEqual(["400 Context limit exceeded"]);
+    ].map(event => JSON.stringify(event)).join("\n"));
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.terminalError).toEqual({ message: message.errorMessage, category: "context_length" });
   });
-  it("reports an error even when the provider omitted its message", () => {
+  it("reports a terminal diagnostic even when the provider omitted its message", () => {
     const stdout = JSON.stringify({ type: "turn_end", message: { role: "assistant", stopReason: "error" } });
-    expect(parsePiJsonl(stdout, { includeAssistantErrors: true }).errors).toEqual(["Pi provider request failed."]);
-    expect(parsePiJsonl(stdout).errors).toEqual([]);
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.terminalError).toEqual({ message: "Pi provider request failed.", category: "unknown" });
   });
 });
