@@ -1422,6 +1422,58 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     }
   });
 
+  it("bounds pending authorization rows per caller IP across unrelated clients and for HTTPS metadata clients", async () => {
+    const regA = await oauth.register({ client_name: "Unrelated A", redirect_uris: [redirectUri] }, "reg-a-" + randomUUID());
+    const regB = await oauth.register({ client_name: "Unrelated B", redirect_uris: [redirectUri] }, "reg-b-" + randomUUID());
+    const callerIp = "caller-" + randomUUID();
+    const otherCallerIp = "other-caller-" + randomUUID();
+    const metaClient1 = "https://meta-a.example.test/client-" + randomUUID() + ".json";
+    const metaClient2 = "https://meta-b.example.test/client-" + randomUUID() + ".json";
+    const metaOAuth = createPublicMcpOAuth(db, config, {
+      metadataFetch: async (url) => new Response(JSON.stringify({
+        client_id: url.toString(),
+        client_name: "Metadata Client",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }), { headers: { "content-type": "application/json", "cache-control": "max-age=60" } }),
+    });
+    const makeInput = (clientId: string) => ({
+      client_id: clientId, redirect_uri: redirectUri, response_type: "code",
+      resource: config.resource, code_challenge: challenge, code_challenge_method: "S256",
+    });
+    try {
+      // One caller IP authorizing clients registered by two different IPs is still capped at 10 total.
+      for (let i = 0; i < 6; i++) {
+        await expect(oauth.authorize(makeInput(regA.client_id), callerIp)).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 4; i++) {
+        await expect(oauth.authorize(makeInput(regB.client_id), callerIp)).resolves.toContain("/mcp-connect/");
+      }
+      await expect(oauth.authorize(makeInput(regB.client_id), callerIp)).rejects.toMatchObject({ status: 429 });
+      await expect(oauth.authorize(makeInput(regB.client_id), otherCallerIp)).resolves.toContain("/mcp-connect/");
+
+      // HTTPS metadata clients retained by source A enforce source A's registration-group cap even for other callers.
+      const metaOwner = "meta-owner-" + randomUUID();
+      await expect(metaOAuth.authorize(makeInput(metaClient1), metaOwner)).resolves.toContain("/mcp-connect/");
+      await expect(metaOAuth.authorize(makeInput(metaClient2), metaOwner)).resolves.toContain("/mcp-connect/");
+      for (let i = 0; i < 5; i++) {
+        await expect(metaOAuth.authorize(makeInput(metaClient1), "meta-caller-1-" + randomUUID())).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 3; i++) {
+        await expect(metaOAuth.authorize(makeInput(metaClient2), "meta-caller-2-" + randomUUID())).resolves.toContain("/mcp-connect/");
+      }
+      // Registration group for metaOwner now has 10 pending rows across metaClient1 and metaClient2.
+      await expect(metaOAuth.authorize(makeInput(metaClient2), "meta-caller-3-" + randomUUID())).rejects.toMatchObject({ status: 429 });
+    } finally {
+      for (const id of [regA.client_id, regB.client_id, metaClient1, metaClient2]) {
+        await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, id));
+        await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, id));
+      }
+    }
+  });
+
   it("throttles /mcp/oauth/register and /mcp/oauth/authorize bursts per IP without blocking other IPs", async () => {
     const app = express();
     app.set("trust proxy", true);
