@@ -1,5 +1,6 @@
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
+import { grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { notifyExternalAgentSettlement } from "./muse-terminal-settlement.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -54,7 +55,6 @@ function isFutureAssignmentTime(value:unknown):boolean {
  * invoke whole domain operations; they cannot assemble lifecycle primitives. */
 export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:Identity<S>) {
   const receiptSignals = createReceiptSignals();
-  const grokOfferSignals = createReceiptSignals();
   const store=STORES[provider];
   const bindingTable=sql.raw(store.binding),assignmentTable=sql.raw(store.assignment),operationTable=sql.raw(store.operation),mailboxTable=sql.raw(store.mailbox);
   const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>;isRunnerConnected?:()=>boolean}>();
@@ -389,7 +389,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           return binding.providerKind === "grok_bot" && !old;
         }));
         if (offered) {
-          grokOfferSignals.committed(runId);
+          grokIntakeOfferSignals(db).committed(runId);
           publishAssignmentProgress();
         }
       },
@@ -463,7 +463,6 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   }
   return {
     operation, operationStatus, port,
-    observeGrokOffer: grokOfferSignals.observe,
     submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>) =>
       operation(subject, assignmentId, requestId, "tool", report, undefined, true),
     revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},

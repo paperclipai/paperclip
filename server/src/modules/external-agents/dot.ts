@@ -3,6 +3,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-wor
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker } from "./native-broker.js";
+import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
 import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer } from "./grok-wake-offer.js";
@@ -218,9 +219,6 @@ export function dotRunnerBroker(db: Db, options?: { heartbeat?: DotHeartbeat }) 
   if (!service) { service = createBroker(db); instances.set(db, service); }
   return service;
 }
-
-const GROK_STARTUP_OFFER_WAIT_MS = 15_000;
-const GROK_STARTUP_OFFER_RECHECK_MS = 3_000;
 
 function createBroker(db: Db) {
   async function enabled(provider: "openai_dot" | "grok_bot" = "openai_dot") {
@@ -733,10 +731,8 @@ function createBroker(db: Db) {
       const replay = async (row: typeof agentWakeupRequests.$inferSelect | undefined, fallbackRunId: string | null = null) => {
         if (row && row.payload?.issueId !== issueId) throw fail("requestId was reused for another task.");
         const runId = row?.runId ?? fallbackRunId;
-        const observer = grok && !state.assignment && runId ? nativeBroker.observeGrokOffer(runId) : null;
-        const requestDeadline = requestStartedAt + GROK_STARTUP_OFFER_WAIT_MS;
-        const queueDeadline = performance.now() + 1_500;
-        let queueDelay = 100;
+        const observer = grok && !state.assignment && runId ? grokIntakeOfferSignals(db).observe(runId) : null;
+        const nextWait = createGrokIntakeOfferWait(issueId, requestStartedAt);
         let waited = false;
         const checkCurrentBinding = async () => {
           const current = await principalBinding(principal);
@@ -746,18 +742,10 @@ function createBroker(db: Db) {
           let run = await readRun(runId);
           let result = await readReceipt(row, runId, run);
           while (observer && !result.assignment && result.status === "requested") {
-            const queued = result.admissionStatus === "queued";
-            const startupAt = run?.status === "running" && (!run.issueId || run.issueId === issueId)
-              && (!run.phase || ["observed", "provider_running"].includes(run.phase)) ? run.startedAt : null;
-            const startupRemaining = startupAt ? startupAt.getTime() + GROK_STARTUP_OFFER_WAIT_MS - Date.now() : 0;
-            if (!queued && waited && startupRemaining > 0) await checkCurrentBinding();
-            const now = performance.now();
-            const progressDelay = queued ? Math.min(queueDelay, queueDeadline - now)
-              : Math.min(GROK_STARTUP_OFFER_RECHECK_MS, startupRemaining);
-            const delay = Math.min(progressDelay, requestDeadline - now);
-            if (delay <= 0) break;
-            if (queued) queueDelay *= 2;
-            await observer.wait(Math.ceil(delay));
+            if (waited && result.admissionStatus === "running") await checkCurrentBinding();
+            const waitMs = nextWait(result.admissionStatus, run);
+            if (!waitMs) break;
+            await observer.wait(waitMs);
             waited = true;
             run = await readRun(runId);
             result = await readReceipt(row, runId, run);

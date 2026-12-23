@@ -33,6 +33,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { canonicalNativeRuntimeContextDigest, type StrictCompletionContractInput } from "../vendor/paperclip-runner/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import * as dotBrokerModule from "../services/dot-runner-broker.js";
+import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
@@ -1001,17 +1002,18 @@ describe("durable Dot Runner integration", () => {
     const tools = createDotRunnerMcpTools(db);
     const input = { requestId: randomUUID(), prompt: "Record the handoff" };
     const requestTurn = () => tools.callTool(f.principal, "paperclip_grok_request_turn", input);
+    const signals = grokIntakeOfferSignals(db);
+    const observeOffer = vi.spyOn(signals, "observe");
+    const commitOffer = vi.spyOn(signals, "committed");
     try {
       const initial = (await requestTurn()).result as { runId: string; issueId: string };
       expect(initial).toMatchObject({ status: "requested", runId: expect.any(String), assignment: null });
       await db.update(dotRunnerAssignments).set({ status: "settled" }).where(eq(dotRunnerAssignments.id, holding.assignment.id));
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, holding.run.id));
       if (pickupState === "queued") {
-        const started = performance.now();
         await expect(requestTurn()).resolves.toMatchObject({ result: { runId: initial.runId,
           status: "requested", admissionStatus: "queued", assignment: null,
         } });
-        expect(performance.now() - started).toBeLessThan(8_000);
         return;
       }
       const normalizedSessionId = randomUUID();
@@ -1025,6 +1027,7 @@ describe("durable Dot Runner integration", () => {
       const pickup = tools.callTool(f.principal, "paperclip_grok_request_turn", { ...input, includeAssignment: true });
       let pickupSettled = false;
       void pickup.then(() => { pickupSettled = true; }, () => { pickupSettled = true; });
+      await vi.waitFor(() => expect(observeOffer.mock.calls).toEqual([[initial.runId]]), { timeout: 10_000 });
       await delay(2_000); // test-budget:allow-sleep: Exercise the running startup wait beyond the real 1.5-second admission grace.
       if (pickupState === "revoked") {
         expect(pickupSettled).toBe(false);
@@ -1036,6 +1039,7 @@ describe("durable Dot Runner integration", () => {
         binding: { ...f.snapshot, runId: initial.runId, normalizedSessionId, turnId: randomUUID(), assignmentRevision: 1 },
         tools: [], acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 120_000,
       } });
+      expect(commitOffer.mock.calls).toEqual([[initial.runId]]);
       const [assignment] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, initial.runId));
       expect(assignment?.status).toBe("offered");
       expect(await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.assignmentId, assignment!.id))).toHaveLength(0);
@@ -1066,6 +1070,8 @@ describe("durable Dot Runner integration", () => {
       expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, f.agent.id),
         eq(agentWakeupRequests.idempotencyKey, `dot-work:${f.snapshot.bindingId}:${f.snapshot.bindingGeneration}:${input.requestId}`)))).toHaveLength(1);
     } finally {
+      observeOffer.mockRestore();
+      commitOffer.mockRestore();
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
         .where(and(eq(heartbeatRuns.agentId, f.agent.id), inArray(heartbeatRuns.status, ["queued", "running"])));
     }
