@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { issueExecutionDecisions, issues, type Db } from "@paperclipai/db";
 import type { StalledReviewDecisionAction } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import {
@@ -7,6 +7,7 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
+import { buildStalledApprovalExecution } from "./issue-execution-policy.js";
 import { executionIssueCondition } from "./issue-visibility.js";
 import {
   executeIssuePostCommitActions,
@@ -73,18 +74,37 @@ export function stalledReviewDecisionService(db: Db) {
               tx,
             )
           : null;
+        const approval = input.action === "approve"
+          ? buildStalledApprovalExecution({ issue: lockedIssue, body: input.note?.trim() ?? "" })
+          : null;
         const status = input.action === "approve" ? "done" : "todo";
         const updated = await svc.update(
           lockedIssue.id,
           {
             status,
             actorUserId: input.actor.userId,
+            ...(approval ? { executionState: approval.executionState } : {}),
           },
           tx,
           postCommitActivityPublications,
           postCommitIssueActions,
         );
         if (!updated) throw notFound("Issue not found");
+
+        if (approval) {
+          await tx.insert(issueExecutionDecisions).values({
+            id: approval.decisionId,
+            companyId: updated.companyId,
+            issueId: updated.id,
+            stageId: approval.decision.stageId,
+            stageType: approval.decision.stageType,
+            actorAgentId: null,
+            actorUserId: input.actor.userId,
+            outcome: approval.decision.outcome,
+            body: approval.decision.body,
+            createdByRunId: input.actor.runId ?? null,
+          });
+        }
 
         if (comment) {
           await logActivity(txDb, {
