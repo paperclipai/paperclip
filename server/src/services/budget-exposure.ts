@@ -70,7 +70,7 @@ export function knownRunCostCents(usage: Record<string, unknown>): string | null
 /** SQL compatibility for active runs written before the exposure projection.
  * Numeric text is bounded and checked before casting legacy JSON fields. */
 function normalizedNumericCents(value: SQL, usd = false) {
-  const scale = usd ? 1_000_000_000 : 10_000_000;
+  const scale = usd ? sql.raw("1000000000") : sql.raw("10000000");
   return sql`case when length(${value}) <= 160 and ${value} ~ '^[+]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]{1,3})?$'
     then case when abs(coalesce(substring(${value} from '[eE]([+-]?[0-9]+)$'), '0')::int) <= 100
       then case when round((${value})::numeric * ${scale}) <= 999999999999999999999999::numeric

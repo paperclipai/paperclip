@@ -112,38 +112,43 @@ export async function explainGenericPlanTree(
     throw new Error(`Refusing to prepare plan-inspection utility statement: ${captured.query.slice(0, 80)}`);
   }
   const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-  if (options?.disableSeqScan) {
-    await planDb.$client.unsafe("SET enable_seqscan = off");
-  }
-  await planDb.$client.unsafe("SET plan_cache_mode = force_generic_plan");
+  const reserved = await planDb.$client.reserve();
   try {
-    await planDb.$client.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
-    const [meta] = await planDb.$client`
-      select parameter_types::text[] as parameter_types
-      from pg_prepared_statements
-      where name = ${stmtName}
-    `;
-    const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
-    const argsSql = captured.params
-      .map((val, idx) => {
-        const typ = paramTypes[idx] ?? "text";
-        if (val === null || val === undefined) return `NULL::${typ}`;
-        if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
-        if (Array.isArray(val)) {
-          return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
-        }
-        return `'${String(val).replace(/'/g, "''")}'::${typ}`;
-      })
-      .join(", ");
-    const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-    const [explained] = await planDb.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
-    return (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
-  } finally {
-    await planDb.$client.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
-    await planDb.$client.unsafe("RESET plan_cache_mode").catch(() => {});
     if (options?.disableSeqScan) {
-      await planDb.$client.unsafe("RESET enable_seqscan").catch(() => {});
+      await reserved.unsafe("SET enable_seqscan = off");
     }
+    await reserved.unsafe("SET plan_cache_mode = force_generic_plan");
+    try {
+      await reserved.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
+      const [meta] = await reserved`
+        select parameter_types::text[] as parameter_types
+        from pg_prepared_statements
+        where name = ${stmtName}
+      `;
+      const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
+      const argsSql = captured.params
+        .map((val, idx) => {
+          const typ = paramTypes[idx] ?? "text";
+          if (val === null || val === undefined) return `NULL::${typ}`;
+          if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
+          if (Array.isArray(val)) {
+            return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
+          }
+          return `'${String(val).replace(/'/g, "''")}'::${typ}`;
+        })
+        .join(", ");
+      const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
+      const [explained] = await reserved.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+      return (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
+    } finally {
+      await reserved.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+      await reserved.unsafe("RESET plan_cache_mode").catch(() => {});
+      if (options?.disableSeqScan) {
+        await reserved.unsafe("RESET enable_seqscan").catch(() => {});
+      }
+    }
+  } finally {
+    reserved.release();
   }
 }
 
