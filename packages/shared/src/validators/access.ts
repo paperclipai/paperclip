@@ -99,7 +99,7 @@ export const updateMemberPermissionsSchema = z.object({
       permissionKey: z.enum(PERMISSION_KEYS),
       scope: z.record(z.string(), z.unknown()).optional().nullable(),
     }),
-  ),
+  ).max(100),
 });
 
 export type UpdateMemberPermissions = z.infer<typeof updateMemberPermissionsSchema>;
