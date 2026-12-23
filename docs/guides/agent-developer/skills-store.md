@@ -64,8 +64,8 @@ its contents require. The level is **derived from the files**, not self-declared
 | `scripts_executables` | Any script (`.sh`, `.js`, `.py`, `.ts`, …) | Highest scrutiny |
 
 GitHub sources support scripts after the existing content audit passes. Importing
-never executes scripts, hooks, dependency installers, or builds. Raw URL and
-`skills.sh` imports retain their existing script restrictions. Unsafe content,
+never executes scripts, hooks, dependency installers, or builds. Raw URL imports
+retain their existing script restrictions. Unsafe content,
 secrets, invalid paths, and oversized files are still rejected.
 
 ## Where skills come from (source types)
@@ -287,12 +287,10 @@ Source APIs live beneath `/api/companies/:companyId/skill-sources`:
 Paste a source and Paperclip fetches and imports it. Accepted forms include:
 
 - A GitHub repo or subfolder URL (`https://github.com/owner/repo/tree/<ref>/skills/foo`)
-- A short `owner/repo` or `owner/repo/skill` reference
-- A `skills.sh` URL or an `npx skills add …` command (both resolve to the GitHub source)
+- A short `owner/repo` reference
 - A raw markdown URL pointing directly at a `SKILL.md`
 
-A repo can contain many skills; the importer discovers every `SKILL.md` under the path
-(optionally filtered to a single `--skill` slug).
+A repo can contain many skills; the importer discovers every `SKILL.md` under the path.
 
 - API: `POST /companies/:companyId/skills/import`
 
@@ -418,7 +416,7 @@ All endpoints are under the company-skills router.
 - `PATCH /companies/:companyId/skills/:skillId` — edit metadata / sharing scope
 - `DELETE /companies/:companyId/skills/:skillId` — remove from the library
 - `POST /companies/:companyId/skills/install-catalog` — install a catalog skill
-- `POST /companies/:companyId/skills/import` — import from GitHub / skills.sh / URL
+- `POST /companies/:companyId/skills/import` — import from GitHub / URL / local path
 - `POST /companies/:companyId/skills/scan-projects` — scan workspaces for skills
 - `POST /companies/:companyId/skills/:skillId/fork` — fork a skill
 - `POST /companies/:companyId/skills/:skillId/versions` · `GET …/versions` · `GET …/versions/:versionId`

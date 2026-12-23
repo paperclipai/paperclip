@@ -306,7 +306,6 @@ export type ImportPackageSkillResult = {
 type ParsedSkillImportSource = {
   resolvedSource: string;
   requestedSkillSlug: string | null;
-  originalSkillsShUrl: string | null;
   warnings: string[];
 };
 
@@ -1023,9 +1022,16 @@ async function resolveGitHubPinnedRef(parsed: ReturnType<typeof parseGitHubSourc
 }
 
 
-function extractCommandTokens(raw: string) {
-  const matches = raw.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
-  return matches.map((token) => token.replace(/^['"]|['"]$/g, ""));
+function isSkillsShHost(hostname: string) {
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === "skills.sh" || normalized.endsWith(".skills.sh");
+}
+
+function rejectSkillsShImport(): never {
+  throw unprocessable(
+    "Importing skills from skills.sh is not supported. Use a GitHub URL, HTTPS URL, or local path instead.",
+    { code: "skill_source_validation_failed" },
+  );
 }
 
 export function parseSkillImportSourceInput(rawInput: string): ParsedSkillImportSource {
@@ -1035,70 +1041,33 @@ export function parseSkillImportSourceInput(rawInput: string): ParsedSkillImport
   }
 
   const warnings: string[] = [];
-  let source = trimmed;
-  let requestedSkillSlug: string | null = null;
+  const requestedSkillSlug: string | null = null;
 
-  if (/^npx\s+skills\s+add\s+/i.test(trimmed)) {
-    const tokens = extractCommandTokens(trimmed);
-    const addIndex = tokens.findIndex(
-      (token, index) =>
-        token === "add"
-        && index > 0
-        && tokens[index - 1]?.toLowerCase() === "skills",
-    );
-    if (addIndex >= 0) {
-      source = tokens[addIndex + 1] ?? "";
-      for (let index = addIndex + 2; index < tokens.length; index += 1) {
-        const token = tokens[index]!;
-        if (token === "--skill") {
-          requestedSkillSlug = normalizeSkillSlug(tokens[index + 1] ?? null);
-          index += 1;
-          continue;
-        }
-        if (token.startsWith("--skill=")) {
-          requestedSkillSlug = normalizeSkillSlug(token.slice("--skill=".length));
-        }
-      }
-    }
+  if (/^npx\s+skills\s+add(?:\s|$)/i.test(trimmed)) {
+    rejectSkillsShImport();
   }
 
-  const normalizedSource = source.trim();
-  if (!normalizedSource) {
-    throw unprocessable("Skill source is required.");
+  const normalizedSource = trimmed;
+  if (/^https?:\/\//i.test(normalizedSource)) {
+    let parsedUrl: URL | null = null;
+    try {
+      parsedUrl = new URL(normalizedSource);
+    } catch {
+      parsedUrl = null;
+    }
+    if (parsedUrl && isSkillsShHost(parsedUrl.hostname)) {
+      rejectSkillsShImport();
+    }
   }
   const normalizedRemoteSource = /^https?:\/\//i.test(normalizedSource)
     ? normalizeRemoteSkillImportSource(normalizedSource)
     : null;
   const canonicalSource = normalizedRemoteSource ?? normalizedSource;
 
-  // Key-style imports (org/repo/skill) originate from the skills.sh registry
-  if (!/^https?:\/\//i.test(canonicalSource) && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(canonicalSource)) {
-    const [owner, repo, skillSlugRaw] = canonicalSource.split("/");
-    return {
-      resolvedSource: `https://github.com/${owner}/${repo}`,
-      requestedSkillSlug: normalizeSkillSlug(skillSlugRaw),
-      originalSkillsShUrl: `https://skills.sh/${owner}/${repo}/${skillSlugRaw}`,
-      warnings,
-    };
-  }
-
   if (!/^https?:\/\//i.test(canonicalSource) && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(canonicalSource)) {
     return {
       resolvedSource: `https://github.com/${canonicalSource}`,
       requestedSkillSlug,
-      originalSkillsShUrl: null,
-      warnings,
-    };
-  }
-
-  // Detect skills.sh URLs and resolve to GitHub: https://skills.sh/org/repo/skill → org/repo/skill key
-  const skillsShMatch = canonicalSource.match(/^https?:\/\/(?:www\.)?skills\.sh\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/([A-Za-z0-9_.-]+))?$/i);
-  if (skillsShMatch) {
-    const [, owner, repo, skillSlugRaw] = skillsShMatch;
-    return {
-      resolvedSource: `https://github.com/${owner}/${repo}`,
-      requestedSkillSlug: skillSlugRaw ? normalizeSkillSlug(skillSlugRaw) : requestedSkillSlug,
-      originalSkillsShUrl: canonicalSource,
       warnings,
     };
   }
@@ -1112,7 +1081,6 @@ export function parseSkillImportSourceInput(rawInput: string): ParsedSkillImport
   return {
     resolvedSource: canonicalSource,
     requestedSkillSlug,
-    originalSkillsShUrl: null,
     warnings,
   };
 }
@@ -6488,17 +6456,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           ? `Skill ${parsed.requestedSkillSlug} was not found in the provided source.`
           : "No skills were found in the provided source.",
       );
-    }
-    // Override sourceType/sourceLocator for skills imported via skills.sh
-    if (parsed.originalSkillsShUrl) {
-      for (const skill of filteredSkills) {
-        skill.sourceType = "skills_sh";
-        skill.sourceLocator = parsed.originalSkillsShUrl;
-        if (skill.metadata) {
-          (skill.metadata as Record<string, unknown>).sourceKind = "skills_sh";
-        }
-        skill.key = deriveCanonicalSkillKey(companyId, skill);
-      }
     }
     for (const skill of local ? filteredSkills : []) skill.key = await findKeyOfSameFolder(companyId, skill) ?? skill.key;
     const imported = await upsertImportedSkills(companyId, filteredSkills, db,
