@@ -1457,6 +1457,7 @@ async function awaitRunnerSuspensionBarrier(input: {
     `command_close_suspend_${randomUUID().replaceAll("-", "")}`;
   if (!existing) input.queueSuspend(commandId);
   let suspendAttempts = 1;
+  let lastPendingStateReadAt: number | null = null;
 
   for (;;) {
     input.pump();
@@ -1495,9 +1496,22 @@ async function awaitRunnerSuspensionBarrier(input: {
     // The Runner exits right after it reports a completed suspend, so its exit
     // is certain before this barrier reads the durable state.
     if (command?.status === "completed") commitExit();
+    if (
+      command?.status !== "completed" &&
+      lastPendingStateReadAt !== null &&
+      Date.now() - lastPendingStateReadAt < RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS
+    ) {
+      await new Promise<void>((resolveWait) =>
+        setTimeout(resolveWait, input.pollIntervalMs ?? 10),
+      );
+      continue;
+    }
     let lifecycle: unknown;
     try {
       const state = await readRunnerState();
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       if (state === undefined) {
         input.pump();
         if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
@@ -1506,14 +1520,20 @@ async function awaitRunnerSuspensionBarrier(input: {
       }
       lifecycle = state.lifecycle;
     } catch {
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       // A remote filesystem can lag the command-result delivery by a small
       // amount. Keep the single close deadline as the fail-closed bound.
     }
     input.pump();
-    if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
+    const latestCommand = input
+      .commands()
+      .find((candidate) => candidate.commandId === commandId);
+    if (latestCommand?.status === "completed") commitExit();
     if (Date.now() >= deadline()) return false;
     if (
-      command?.status === "completed" &&
+      latestCommand?.status === "completed" &&
       lifecycle === "suspended" &&
       Date.now() < deadline()
     ) {
@@ -1543,16 +1563,37 @@ function runnerSuspensionProofRefutation(state: Record<string, unknown>, expecte
   return state.lifecycle === "suspended" ? null : "lifecycle";
 }
 
-function runnerCloseGraceMs(options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs">): number {
+type RemoteRunnerCloseOptions = Pick<
+  CapabilityRunnerdCodexTransportOptions,
+  "adoptExistingRunner" | "prepareLaunch" | "readRunnerState" | "runnerProcessLauncher"
+>;
+
+function hasRemoteRunnerCloseOptions(options: RemoteRunnerCloseOptions): boolean {
+  return (
+    options.adoptExistingRunner !== undefined ||
+    options.prepareLaunch !== undefined ||
+    options.readRunnerState !== undefined ||
+    options.runnerProcessLauncher !== undefined
+  );
+}
+
+function runnerCloseGraceMs(
+  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs"> &
+    RemoteRunnerCloseOptions,
+): number {
   // Native Pi retirement allows thirty seconds for snapshot cleanup and five
-  // for its lifetime fence. Keep a drain round trip and suspension reserve too.
+  // for its lifetime fence. Remote and adopted runners cross plugin/sandbox
+  // RPCs for drain, suspend, and state proof, matching the 30 s recovery grace.
   // Explicit caller deadlines remain authoritative; all settlement proofs stay
   // mandatory even when the provider already completed its task.
-  return options.closeGraceMs ?? (options.provider === "acpx" && options.acpxAgent === "pi" ? 45_000 : 10_000);
+  if (options.closeGraceMs !== undefined) return options.closeGraceMs;
+  if (options.provider === "acpx" && options.acpxAgent === "pi") return 45_000;
+  return hasRemoteRunnerCloseOptions(options) ? 30_000 : 10_000;
 }
 
 const RUNNER_SUSPENSION_PROOF_READ_MS = 30_000;
 const RUNNER_SUSPENSION_PROOF_SETTLE_MS = 3_000;
+const RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS = 5_000;
 const RUNNER_CLOSE_EXIT_PROBE_SLICE_MS = 5_000;
 const RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS = 1_000;
 
@@ -6546,8 +6587,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         timings.stopMs = Date.now() - stopStartedAt;
         const drainStartedAt = Date.now();
         if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
+          const drainCapMs = hasRemoteRunnerCloseOptions(this.options) ? 15_000 : 5_000;
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
-            Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
+            Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,
           );
         }

@@ -6,7 +6,7 @@ import { expect, it, vi } from "vitest";
 import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
 import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-app-server-driver.js";
-import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
+import { createCapabilityRunnerdCodexTransport, runnerdRecoveryInternals } from "./runnerd-codex-transport.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 
 const pause = (ms: number) => new Promise<void>(resolveWait => setTimeout(resolveWait, ms));
@@ -349,3 +349,64 @@ it.each([
     await rm(stateDirectory, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("uses a remote close grace default when remote or adopted options are present", () => {
+  expect(runnerdRecoveryInternals.runnerCloseGraceMs({ provider: "codex" })).toBe(10_000);
+  expect(runnerdRecoveryInternals.runnerCloseGraceMs({ provider: "acpx", acpxAgent: "pi" })).toBe(45_000);
+  expect(runnerdRecoveryInternals.runnerCloseGraceMs({
+    provider: "codex",
+    adoptExistingRunner: { pid: null, processGroupId: null, startedAt: null, isAlive: async () => true },
+  })).toBe(30_000);
+  expect(runnerdRecoveryInternals.runnerCloseGraceMs({
+    provider: "codex",
+    readRunnerState: async () => ({}),
+    closeGraceMs: 6_000,
+  })).toBe(6_000);
+});
+
+it("does not miss completion or stall retries behind pre-completion slow remote state reads", async () => {
+  vi.useFakeTimers();
+  try {
+    const commands: Array<{ commandId: string; type: string; status: string }> = [];
+    let lifecycle = "ready";
+    const queueSuspend = vi.fn((commandId: string) => {
+      commands.push({ commandId, type: "runner.suspend", status: "pending" });
+    });
+    const readRunnerState = vi.fn(async () => {
+      await pause(2_500);
+      return { lifecycle };
+    });
+    let elapsed = 0;
+    const barrierPromise = runnerdRecoveryInternals.awaitRunnerSuspensionBarrier({
+      commands: () => commands,
+      queueSuspend,
+      readRunnerState,
+      runnerHasExited: async () => false,
+      pump: () => {
+        if (commands.length === 1 && commands[0]!.status === "pending" && elapsed >= 10) {
+          commands[0]!.status = "failed";
+        } else if (commands.length === 2 && commands[1]!.status === "pending" && elapsed >= 3_200) {
+          commands[1]!.status = "completed";
+          lifecycle = "suspended";
+        }
+      },
+      deadline: Date.now() + 3_500,
+      proofWindowMs: 10_000,
+      pollIntervalMs: 10,
+    });
+    // Attempt 1 fails at 10ms while readRunnerState #1 (2_500ms) is in flight.
+    // Retry #2 is queued at ~2_750ms and completes at 3_200ms. Without throttling
+    // pre-completion state reads, readRunnerState #2 starts at 2_750ms, eats past
+    // the 3_500ms close deadline, returns pre-suspend "ready", and forces a 3rd read.
+    for (let step = 0; step < 360; step += 1) {
+      elapsed += 10;
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(barrierPromise).resolves.toBe(true);
+    expect(queueSuspend).toHaveBeenCalledTimes(2);
+    expect(readRunnerState).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});

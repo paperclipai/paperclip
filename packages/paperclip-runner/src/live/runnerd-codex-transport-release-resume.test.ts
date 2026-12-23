@@ -530,3 +530,214 @@ it.skipIf(process.platform === "win32").each(["cached", "lost claim reply", "cac
       }
     }
   }, 30_000);
+
+it.skipIf(process.platform === "win32")(
+  "closes a claimed adopted released remote runner cleanly when drain and suspension exceed the local 10s close grace",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-remote-adopted-close-"));
+    const listener = createServer();
+    await new Promise<void>(resolveListen => listener.listen(0, "127.0.0.1", resolveListen));
+    const address = listener.address();
+    if (!address || typeof address === "string") throw new Error("Expected release/resume listener");
+    const port = address.port;
+    await new Promise<void>(resolveClose => listener.close(() => resolveClose()));
+    const binary = defaultCapabilityRunnerdBinary();
+    const runnerFile = join(root, "runner", "runner-state.json");
+    const identity = {
+      runnerInstanceId: "runner-remote-adopted-close",
+      environmentLeaseId: "lease-remote-adopted-close",
+      runId: "run-remote-adopted-close-source",
+      normalizedSessionId: "session-remote-adopted-close",
+      turnId: "turn-remote-adopted-close-source",
+      itemId: "item-remote-adopted-close-source",
+    };
+    let handle: RunnerProcessHandle | null = null;
+    const sockets = new Set<PrpWireConnection>();
+    let authority: DurablePrpControlPlane | null = null;
+    let claimantRunId: string = identity.runId;
+    let adopting = false;
+    let delayCloseCommands = false;
+    let delayedFrames = 0;
+    let closeCheckpointSettlement: "settled" | "unsettled" | null = null;
+    const fixture = createPrivateHostControlFixture();
+
+    const launch = vi.fn((spec: Parameters<typeof fixture.launch>[0]) => {
+      if (handle) throw new Error("unexpected relaunch");
+      handle = fixture.launch(spec);
+      return handle;
+    });
+    const registration = async (core: DurablePrpControlPlane) => {
+      authority = core;
+      let socket: PrpWireConnection | null = null;
+      return {
+        connection: {
+          mode: "listen" as const,
+          listenAddress: "0.0.0.0" as const,
+          listenPort: port,
+          listenPath: `/api/runner/v1/connect/${identity.runId}`,
+        },
+        activate: async () => {
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline) {
+            let candidate: PrpWireConnection;
+            try {
+              candidate = await nativeWire(port, `/api/runner/v1/connect/${identity.runId}`);
+            } catch {
+              await new Promise(resolveWait => setTimeout(resolveWait, 10));
+              continue;
+            }
+            const wrapped: PrpWireConnection = adopting
+              ? {
+                  sendJson: (value) => {
+                    const frame = value as { kind?: string };
+                    if (delayCloseCommands && frame.kind !== "command_result_ack" && frame.kind !== "ack" && delayedFrames < 2) {
+                      delayedFrames += 1;
+                      setTimeout(() => candidate.sendJson(value), 5_500);
+                      return;
+                    }
+                    candidate.sendJson(value);
+                  },
+                  close: () => candidate.close(),
+                  onJson: (receive) => candidate.onJson(receive),
+                  onClose: (close) => candidate.onClose(close),
+                }
+              : candidate;
+            sockets.add(wrapped);
+            socket = wrapped;
+            const attachment = core.attachWireConnection(wrapped);
+            await vi.waitFor(() => expect(attachment.isAuthenticated()).toBe(true), { timeout: 5_000 });
+            return;
+          }
+          throw new Error("Fixture source authentication timed out");
+        },
+        checkpoint: async (settlement: "settled" | "unsettled") => {
+          closeCheckpointSettlement = settlement;
+        },
+        release: async () => {
+          socket?.close();
+        },
+      };
+    };
+    const pair = {
+      release: vi.fn(async (source: typeof identity) => {
+        const state = await read(runnerFile);
+        const result = await fixture.request({
+          op: "park",
+          id: parkId(source),
+          identity: source,
+          lastControllerCommandSeq: state.lastControllerCommandSeq,
+          ackedSourceSeq: state.ackedSourceSeq,
+        });
+        if (result.status !== "parked") throw new Error("Fixture park receipt unavailable");
+      }),
+      resume: vi.fn(async (source: typeof identity, bootstrapTicket: string): Promise<RunnerReleaseResumeOutcome> => {
+        const result = await fixture.request({ op: "claim", id: `claim_${parkId(source)}`, parkId: parkId(source), bootstrapTicket });
+        return result.status === "claimed" ? "resumed" : "unavailable";
+      }),
+    };
+    const prepareLaunch = async (input: RunnerProviderLaunchRequirements) => ({
+      configurationId: `fixture-${input.identity.runId}`,
+      requirementsDigest: runnerLaunchRequirementsDigest(input),
+      provider: createRunnerProviderLaunch(input, {
+        options: { codexArgs: fakeCodexArgs(root) },
+        root,
+        cwd: root,
+        codexHome: root,
+        codexCommand: fakeCodex,
+        providerNodeCommand: process.execPath,
+        opencodeProxyPath: "",
+        acpxSidecarPath: "",
+      }),
+    });
+    let bundle = createCapabilityRunnerdCodexTransport({
+      runnerBinary: binary,
+      runnerArtifact: readRunnerdArtifactBinding(binary),
+      stateDirectory: root,
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(root),
+      prpIdentity: identity,
+      get authorityRunId() { return claimantRunId; },
+      lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      runnerProcessLauncher: launch,
+      controlPlaneRegistration: registration,
+      releaseResume: pair,
+      prepareLaunch,
+    });
+    try {
+      const opened = await bundle.transport.request("thread/start", { cwd: root, dynamicTools: [] });
+      const original = opened.thread as { id: string; sessionId: string; providerIdentity?: PersistedHarnessSession["providerIdentity"] };
+      const threadId = String(original.id);
+      const terminal = (async () => {
+        for await (const event of bundle.transport.notifications()) {
+          if (event.method === "turn/completed") return;
+        }
+      })();
+      await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Complete turn" }] });
+      await terminal;
+      await vi.waitFor(async () => expect(await bundle.transport.release!()).toEqual(identity), { timeout: 5_000 });
+      await vi.waitFor(() => expect(authority?.activeRunnerConnectionCount()).toBe(0));
+
+      claimantRunId = "claimant-remote-adopted-close";
+      await bundle.transport.detachControllerForRestart!();
+      adopting = true;
+      const readRunnerState = vi.fn(async () => {
+        await new Promise(resolveWait => setTimeout(resolveWait, 1_500));
+        return await read(runnerFile) as Record<string, unknown>;
+      });
+      bundle = createCapabilityRunnerdCodexTransport({
+        runnerBinary: binary,
+        runnerArtifact: readRunnerdArtifactBinding(binary),
+        stateDirectory: root,
+        codexCommand: fakeCodex,
+        codexArgs: fakeCodexArgs(root),
+        prpIdentity: identity,
+        get authorityRunId() { return claimantRunId; },
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+        controlPlaneRegistration: registration,
+        releaseResume: { ...pair, releasedSource: identity },
+        readRunnerState,
+        runnerProcessLauncher: () => { throw new Error("unexpected relaunch during adoption"); },
+        prepareLaunch,
+        adoptExistingRunner: {
+          pid: null,
+          processGroupId: null,
+          startedAt: null,
+          isAlive: () => handle!.isExitConfirmed?.() === false,
+          signal: () => { handle!.child.kill("SIGKILL"); return true; },
+        },
+        resumeProviderSession: { driverSessionId: threadId, providerSessionId: original.sessionId, ...(original.providerIdentity ? { providerIdentity: original.providerIdentity } : {}) },
+      });
+      const driver = new CodexAppServerDriver({
+        conversationMode: "direct",
+        taskEnvelope: createCodexTaskEnvelope({ objective: "Complete the fixture turn", contractRevision: "fixture", criteria: [] }),
+        transportFactory: () => bundle.transport,
+        workingDirectoryAuthority: "remote_runner",
+        environment: { PAPERCLIP_WORKSPACE_CWD: root },
+      });
+      const recovered = await driver.recoverSession({
+        driverKind: "codex_app_server",
+        driverSessionId: threadId,
+        providerSessionId: original.sessionId,
+        providerIdentity: original.providerIdentity,
+        runId: identity.runId,
+        normalizedSessionId: identity.normalizedSessionId,
+      });
+      expect(recovered.recovered, recovered.reason).toBe(true);
+      delayCloseCommands = true;
+      await recovered.session!.close({ reason: "recovered warm session requires current process configuration" });
+      await fixture.close();
+      expect(closeCheckpointSettlement).toBe("settled");
+      expect(handle!.isExitConfirmed?.()).toBe(true);
+      expect(await read(runnerFile)).toMatchObject({
+        lifecycle: "suspended",
+        runId: identity.runId,
+      });
+    } finally {
+      for (const socket of sockets) socket.close();
+      await fixture.close().catch(() => undefined);
+      await bundle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
