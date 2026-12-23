@@ -2138,7 +2138,8 @@ describe("TaskChatThread runtime transcript selection", () => {
     try {
       renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null,
         createdAt: new Date(Date.now() - QUEUED_START_GRACE_MS - 1).toISOString() } });
-      expect(connectionLink()?.textContent).toBe("Check Muse connection");
+      expect(container.textContent).toContain("Paperclip queued your message. No need to resend it.");
+      expect(connectionLink()?.textContent).toBe("View Muse connection");
       expect(reviewLink()).toBeNull();
 
       const execution: ExecutionProjection = { phase: "waiting_for_provider", label: "Waiting for Muse", cause: null,
@@ -2149,6 +2150,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(connectionLink()).toBeNull();
       expect(reviewLink()).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(container.textContent).not.toContain("Paperclip queued your message");
       expect(connectionLink()?.textContent).toBe("View Muse connection");
       expect(reviewLink()?.rel).toContain("noreferrer");
       expect(container.textContent).toContain("Muse has not accepted this assignment yet. Check Muse’s main chat for a request or safety notice.");

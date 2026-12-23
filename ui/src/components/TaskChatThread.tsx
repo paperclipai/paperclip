@@ -3006,6 +3006,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
+        {externalProvider === "muse" && queuedExternalChat && (
+          <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
+        )}
         {externalProvider === "muse" && delayedExternalPickup && (
           <span className="text-xs text-muted-foreground">
             Muse has not accepted this assignment yet. Check{" "}
@@ -3016,7 +3019,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           </span>
         )}
         <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {delayedExternalPickup ? `View ${providerLabel} connection` : `Check ${providerLabel} connection`}
+          {delayedExternalPickup || externalProvider === "muse" ? `View ${providerLabel} connection` : `Check ${providerLabel} connection`}
         </Link>
       </>
     : null;
