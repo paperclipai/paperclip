@@ -309,7 +309,12 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         "session/set_model",
         "session/prompt",
       ]);
-      expect(rpc[1].params._meta).toEqual({ antigravity: { systemPrompt: { append: "Follow Paperclip instructions." } } });
+      expect(rpc[1].params._meta).toEqual({
+        antigravity: {
+          systemPrompt: { append: "Follow Paperclip instructions." },
+          eagerMcpServers: ["paperclip"],
+        },
+      });
       expect(rpc[1].params.mcpServers).toEqual([{
         type: "http",
         name: "paperclip",
