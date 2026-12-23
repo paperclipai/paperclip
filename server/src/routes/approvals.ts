@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
-import { eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -417,12 +417,43 @@ export function approvalRoutes(
         : approvalInput.payload;
 
     const actor = getActorInfo(req);
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (approvalInput.type === "hire_agent" && typeof normalizedPayload?.agentId === "string" && normalizedPayload.agentId.trim().length > 0) {
+      const targetAgentId = normalizedPayload.agentId.trim();
+      if (!uuidRe.test(targetAgentId)) {
+        throw unprocessable("Target agent must belong to this company");
+      }
+      const [targetAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      if (!targetAgent) {
+        throw unprocessable("Target agent must belong to this company");
+      }
+    }
+    const requestedByAgentId =
+      actor.actorType === "agent"
+        ? actor.actorId
+        : (approvalInput.requestedByAgentId ?? null);
+    if (requestedByAgentId && actor.actorType !== "agent") {
+      if (!uuidRe.test(requestedByAgentId.trim())) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+      const [requestingAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, requestedByAgentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      if (!requestingAgent) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+    }
     const approval = await svc.create(companyId, {
       ...approvalInput,
       payload: normalizedPayload,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
-      requestedByAgentId:
-        approvalInput.requestedByAgentId ?? (actor.actorType === "agent" ? actor.actorId : null),
+      requestedByAgentId,
       status: "pending",
       decisionNote: null,
       decidedByUserId: null,

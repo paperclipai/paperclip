@@ -42,6 +42,7 @@ import {
   createSandboxCallbackBridgeToken,
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_MAX_BODY_BYTES,
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
+  parseCanonicalSandboxBridgePath,
   runSandboxBridgeControlCommand,
   SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT,
   SANDBOX_CALLBACK_BRIDGE_HTTP2_MODE,
@@ -2027,7 +2028,15 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
 }
 
 function buildBridgeForwardUrl(baseUrl: string, request: { path: string; query: string }): URL {
-  const url = new URL(request.path, baseUrl);
+  const canonicalPath = parseCanonicalSandboxBridgePath(request.path);
+  if (!canonicalPath) {
+    throw new Error(`Invalid bridge forward path: ${request.path}`);
+  }
+  const base = new URL(baseUrl);
+  const url = new URL(canonicalPath, base);
+  if (url.origin !== base.origin) {
+    throw new Error(`Bridge forward path escapes base origin: ${request.path}`);
+  }
   const query = request.query.trim();
   url.search = query.startsWith("?") ? query.slice(1) : query;
   return url;

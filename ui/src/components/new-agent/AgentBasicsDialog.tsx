@@ -175,7 +175,6 @@ export function AgentBasicsDialog({
   const kimiAvailable =
     (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("kimi")) &&
     wrapperSupports("kimi_local") &&
-    experimental.data?.enableNativeRunner === true &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "kimi" && profile.qualified);
   const antigravityQualified = PAPERCLIP_RUNNER_ACPX_PROFILES.some(
     (profile) => profile.value === "antigravity" && profile.qualified,
@@ -197,7 +196,7 @@ export function AgentBasicsDialog({
           isNewAgentAdapterAllowed(adapter.type, {
             cloud,
             harnessPolicy,
-            nativeRunnerEnabled: experimental.data?.enableNativeRunner === true,
+            nativeRunnerEnabled: true,
           }) &&
           (!cloud || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
           !["process", "http"].includes(adapter.type) &&
@@ -207,7 +206,7 @@ export function AgentBasicsDialog({
       ...(antigravityAvailable ? [{ ...nativeRunner!, type: "antigravity_runtime" }] : []),
       ...(kimiAvailable ? [{ ...nativeRunner!, type: "kimi_runtime" }] : []),
     ],
-    [adapters, antigravityAvailable, cloud, copilotAvailable, experimental.data?.enableNativeRunner, harnessPolicy, kimiAvailable, nativeRunner],
+    [adapters, antigravityAvailable, cloud, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
   );
   const baseChoiceTypes = useMemo(() => choices.map((adapter) => adapter.type), [choices]);
   const managedHarnesses = useManagedAiHarnessChoices({
@@ -871,9 +870,9 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {(onInvite || onHireFoundry) && (
+                  {(onInvite || (onHireFoundry && experimental.data?.enableAzureFoundry === true)) && (
                     <div className="flex flex-wrap items-center gap-4 pt-1">
-                      {onHireFoundry && (
+                      {onHireFoundry && experimental.data?.enableAzureFoundry === true && (
                         <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
                           Hire from Microsoft Foundry
                         </Button>

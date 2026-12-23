@@ -2482,3 +2482,13 @@ export type {
   OAuthBrokerRevokeTokenResult,
   OAuthBrokerErrorData,
 } from "./oauth-broker.js";
+
+export type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";

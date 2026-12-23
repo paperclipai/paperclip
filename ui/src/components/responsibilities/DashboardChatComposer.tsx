@@ -6,7 +6,7 @@ import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
-import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { TrialBlockedBannerSlot } from "@/components/TrialBlockedBannerSlot";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { useStartAgentChat } from "@/hooks/useAgentChatNavigation";
@@ -121,7 +121,8 @@ export function DashboardChatComposer({
   return (
     <div className="mx-auto w-full max-w-(--tc-shell-max-w)" data-dashboard-chat="">
       {cloudTrial.llmBlocked ? (
-        <CloudTrialBlockedBanner
+        <TrialBlockedBannerSlot
+          companyId={companyId}
           gateReason={cloudTrial.gateReason}
           heldIssues={cloudTrial.heldIssues}
           canMigrate={cloudTrial.status?.canMigrate !== false}

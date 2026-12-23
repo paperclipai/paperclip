@@ -20,6 +20,7 @@ import {
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import {
   buildManagedAiHarnessAdapterConfig,
@@ -1297,21 +1298,29 @@ function OnboardingWizardInner({
     open: effectiveOnboardingOpen && step >= 3,
     availableBaseHarnesses: availableManagedBaseHarnesses,
   });
+  const otherCompaniesExist = useMemo(
+    () => companies.some((company) => company.id !== createdCompanyId),
+    [companies, createdCompanyId],
+  );
   const {
     harness: autoAssignManagedHarness,
     hasUserAiConnection: hasExistingUserAiConnection,
+    hasExistingAgents: hasExistingCompanyAgents,
     isLoading: isManagedAutoAssignLoading,
   } = useOnboardingAutoAssignManagedHarness({
     companyId: createdCompanyId,
     open: effectiveOnboardingOpen && Boolean(createdCompanyId),
     availableBaseHarnesses: availableManagedBaseHarnesses,
+    excludeAgentId: setupAgentId,
+    otherCompaniesExist,
   });
   const [step4SkippedForManagedHarness, setStep4SkippedForManagedHarness] = useState(false);
   const [step3DiscoveringManagedHarness, setStep3DiscoveringManagedHarness] = useState(false);
   const isManagedHarnessAutoOnboarding =
     !isFreeInferenceOnboarding &&
     Boolean(autoAssignManagedHarness) &&
-    !hasExistingUserAiConnection;
+    !hasExistingUserAiConnection &&
+    !hasExistingCompanyAgents;
   const skipConnectStepToReview = isManagedHarnessAutoOnboarding || step4SkippedForManagedHarness;
   const activeManagedHarness = useMemo(
     () =>
@@ -3482,15 +3491,29 @@ function OnboardingWizardInner({
                           setStep3DiscoveringManagedHarness(true);
                           let resolvedHarness: ManagedAiHarnessOption | null = null;
                           let resolvedHasUserConnection = false;
+                          let resolvedHasExistingAgents = otherCompaniesExist;
                           try {
-                            const discovered = await queryClient.fetchQuery(
-                              aiConnectionsQueryOptions(targetCompanyId),
-                            );
+                            const [discovered, companyAgents] = await Promise.all([
+                              queryClient.fetchQuery(aiConnectionsQueryOptions(targetCompanyId)),
+                              resolvedHasExistingAgents
+                                ? Promise.resolve([])
+                                : queryClient.fetchQuery(companyAgentsQuery(targetCompanyId)),
+                            ]);
+                            resolvedHasExistingAgents =
+                              resolvedHasExistingAgents ||
+                              companyAgents.some(
+                                (agent) =>
+                                  agent.id !== setupAgentId &&
+                                  agent.status !== "terminated" &&
+                                  agent.pauseReason !== "setup",
+                              );
                             const allowed = new Set(availableManagedBaseHarnesses);
-                            resolvedHarness = findOnboardingAutoAssignManagedHarness(
-                              discovered.pluginProviders,
-                              allowed,
-                            );
+                            resolvedHarness = resolvedHasExistingAgents
+                              ? null
+                              : findOnboardingAutoAssignManagedHarness(
+                                  discovered.pluginProviders,
+                                  allowed,
+                                );
                             resolvedHasUserConnection = (discovered.connections ?? []).some(
                               (connection) =>
                                 connection.status === "connected" &&
@@ -3502,7 +3525,7 @@ function OnboardingWizardInner({
                             setStep3DiscoveringManagedHarness(false);
                           }
                           if (createdCompanyIdRef.current !== targetCompanyId) return;
-                          if (resolvedHarness && !resolvedHasUserConnection) {
+                          if (resolvedHarness && !resolvedHasUserConnection && !resolvedHasExistingAgents) {
                             await handleConnectManagedHarness(resolvedHarness, { skippedConnectStep: true });
                           } else {
                             setStep(4);

@@ -16,7 +16,7 @@ function managedConfigWith(overrides: Record<string, unknown> = {}) {
     features: {
       enableChatConnectors: false,
       enableIsolatedWorkspaces: false,
-      enableEnvironments: true,
+      enableRecords: true,
     },
     plugins: { autoInstall: [] },
     ...overrides,
@@ -165,8 +165,8 @@ describe("operator-driven visibleExperimentalSettings", () => {
     expect(explicitExperimental.managedKeys?.enableChatConnectors).toBeUndefined();
     expect(explicitExperimental.enableIsolatedWorkspaces).toBe(false);
     expect(explicitExperimental.managedKeys?.enableIsolatedWorkspaces).toMatchObject({ managed: true });
-    expect(explicitExperimental.enableEnvironments).toBe(true);
-    expect(explicitExperimental.managedKeys?.enableEnvironments).toMatchObject({ managed: true });
+    expect(explicitExperimental.enableRecords).toBe(true);
+    expect(explicitExperimental.managedKeys?.enableRecords).toMatchObject({ managed: true });
 
     const emptyOnStagingSvc = instanceSettingsService(db, {
       runtimeEnv: {
@@ -215,13 +215,13 @@ describe("operator-driven visibleExperimentalSettings", () => {
     expect(updated.experimental.managedKeys?.enableIsolatedWorkspaces).toMatchObject({ managed: true });
 
     // Stored row must keep the tenant's original enableIsolatedWorkspaces: true untouched
-    // and must not freeze unrelated managed keys like enableEnvironments.
+    // and must not freeze unrelated managed keys like enableRecords.
     expect(db.persistedExperimental).toHaveLength(1);
     expect(db.persistedExperimental[0]).toMatchObject({
       enableChatConnectors: true,
       enableIsolatedWorkspaces: true,
     });
-    expect(db.persistedExperimental[0]).not.toHaveProperty("enableEnvironments");
+    expect(db.persistedExperimental[0]).not.toHaveProperty("enableRecords");
     expect(db.persistedExperimental[0]).not.toHaveProperty("managedKeys");
 
     // A full-GET echo that includes the enforced managed value also preserves the stored value.
@@ -241,7 +241,7 @@ describe("operator-driven visibleExperimentalSettings", () => {
         [MANAGED_CONFIG_ENV_KEY]: managedConfigWith({
           features: {
             enableChatConnectors: false,
-            enableEnvironments: true,
+            enableRecords: true,
           },
           visibleExperimentalSettings: ["enableChatConnectors"],
         }),

@@ -4233,8 +4233,6 @@ export function issueRoutes(
     }) ?? noopTaskWatchdogService();
   const externalObjectsSvc = externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-    enabled: async () =>
-      (await instanceSettings.getExperimental()).enableExternalObjects === true,
   });
   const queuedCommentQueue = createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
@@ -8567,14 +8565,16 @@ export function issueRoutes(
       directGoalPromise,
     ]);
 
-    if (directGoal) {
+    if (directGoal && directGoal.companyId === issue.companyId) {
       return { project, goal: directGoal };
     }
 
     const projectGoalId = project?.goalId ?? project?.goalIds[0] ?? null;
     if (projectGoalId) {
       const projectGoal = await goalsSvc.getById(projectGoalId);
-      return { project, goal: projectGoal };
+      if (projectGoal && projectGoal.companyId === issue.companyId) {
+        return { project, goal: projectGoal };
+      }
     }
 
     if (!issue.projectId) {
@@ -10834,7 +10834,7 @@ export function issueRoutes(
       heartbeatChannelPath,
     ] = await Promise.all([
       resolveIssueProjectAndGoal(issue),
-      svc.getAncestors(issue.id),
+      svc.getAncestors(issue.id, { parentId: issue.parentId }),
       svc.getCommentCursor(issue.id),
       wakeCommentId ? svc.getComment(wakeCommentId) : null,
       svc.getRelationSummaries(issue.id),
@@ -13325,6 +13325,7 @@ export function issueRoutes(
           documentId: doc.id,
           title: doc.title,
           format: doc.format,
+          revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
           ...summarizeIssueReferenceActivityDetails({
@@ -13621,6 +13622,7 @@ export function issueRoutes(
           documentId: result.document.id,
           title: result.document.title,
           format: result.document.format,
+          revisionId: result.document.latestRevisionId,
           revisionNumber: result.document.latestRevisionNumber,
           restoredFromRevisionId: result.restoredFromRevisionId,
           restoredFromRevisionNumber: result.restoredFromRevisionNumber,
@@ -13966,6 +13968,7 @@ export function issueRoutes(
         documentId: doc.id,
         title: doc.title,
         format: doc.format,
+        revisionId: doc.latestRevisionId,
         revisionNumber: doc.latestRevisionNumber,
         workProductId: workProduct.id,
         artifactReviewDocument: true,
@@ -14922,18 +14925,12 @@ export function issueRoutes(
           ? null
           : await resolveRunIssueWorkspaceInheritanceSource(companyId, actor);
       // When this is genuinely the onboarding first task, the server owns the task
-      // description: invoke the first-task skill and save the proposal mode the
-      // enableFirstTaskPlanProposal toggle selects, read once here at creation
-      // time, and ignore any client-supplied description. Flipping the toggle
-      // later does not change an existing first task. Best-effort: a read failure
-      // must not fail issue creation.
+      // description: invoke the first-task skill and ignore any client-supplied
+      // description. Best-effort: a read failure must not fail issue creation.
       let onboardingFirstTaskDescription: string | null = null;
       if (isOnboardingFirstTask && !watchdogProductBugFollowUp) {
         try {
-          const experimental = await instanceSettings.getExperimental();
-          onboardingFirstTaskDescription = await buildOnboardingFirstTaskBrief({
-            usePlanProposal: experimental.enableFirstTaskPlanProposal === true,
-          });
+          onboardingFirstTaskDescription = await buildOnboardingFirstTaskBrief();
         } catch (err) {
           logger.warn(
             { err, companyId },
@@ -20303,12 +20300,6 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (req.body.kind === "request_decision_view") {
-        const experimental = await instanceSettings.getExperimental();
-        if (experimental.enableInteractiveDecisionViews !== true) {
-          throw notFound("Interactive decision views are not enabled");
-        }
-      }
       if (req.actor.type === "agent") {
         if (
           !(await assertAgentIssueMutationAllowed(req, res, issue, {

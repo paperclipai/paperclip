@@ -20,6 +20,7 @@ import { initializePrimaryAgent } from "./primary-agent.js";
 import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
+import { assertSingleAgentStarterBindingInTransaction } from "./ai-provider-exhaustion-signal.js";
 
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
   assertNoInitialAgentInteractionPermissions(input.permissions);
@@ -35,7 +36,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
       });
   data.adapterType = selection.adapterType;
   data.adapterConfig = selection.adapterConfig;
-  if ("defaultEnvironmentId" in selection && typeof selection.defaultEnvironmentId === "string") {
+  if ("defaultEnvironmentId" in selection && (typeof selection.defaultEnvironmentId === "string" || selection.defaultEnvironmentId === null)) {
     data.defaultEnvironmentId = selection.defaultEnvironmentId;
   }
   const { ensureManager, assertBuiltInAgentMetadataMutationAllowed } = agentRecordQueries(db);
@@ -64,10 +65,17 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   const profile = { adapterType, adapterConfig };
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
   const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });
-  if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral());
+  if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral(), providerApi.provider);
   const taskDriver = !providerApiDraft && !providerApi && adapterType === "paperclip_runner" && !["openai_dot", "grok_bot", "muse"].includes(String(adapterConfig.provider))
     ? await resolveAgentRunnerTaskDriverForCompany(db, companyId, data.defaultEnvironmentId) : undefined;
   const runtimeConfig = normalizeRuntimeConfigForNewAgent(data.runtimeConfig, taskDriver?.defaultMaxConcurrentRuns);
+  if (data.status !== "terminated") {
+    await assertSingleAgentStarterBindingInTransaction(db, {
+      companyId,
+      targetAgentId: options?.setupAgentId ?? data.id ?? null,
+      runtimeConfig,
+    });
+  }
   if (taskDriver?.warmTaskVersion === 1) {
     adapterConfig.lifecycleMode = "warm";
   }
@@ -154,6 +162,13 @@ export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireReco
     });
   }
   assertEphemeralAgentInstructions({ ...existing, ...patch, name: "" });
+  if (Object.prototype.hasOwnProperty.call(patch, "runtimeConfig")) {
+    await assertSingleAgentStarterBindingInTransaction(txDb, {
+      companyId: existing.companyId,
+      targetAgentId: existing.id,
+      runtimeConfig: patch.runtimeConfig,
+    });
+  }
   return patch;
 }
 

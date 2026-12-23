@@ -241,18 +241,6 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
 
-export const SUMMARY_SLOT_SCOPE_KINDS = [
-  "project",
-  "workspaces_overview",
-  "project_workspace",
-  "execution_workspace",
-] as const;
-export type SummarySlotScopeKind = (typeof SUMMARY_SLOT_SCOPE_KINDS)[number];
-export const SUMMARY_SLOT_KEYS = ["header"] as const;
-export type SummarySlotKey = (typeof SUMMARY_SLOT_KEYS)[number];
-export const SUMMARY_SLOT_STATUSES = ["idle", "generating", "failed"] as const;
-export type SummarySlotStatus = (typeof SUMMARY_SLOT_STATUSES)[number];
-
 export const ISSUE_COMMENT_AUTHOR_TYPES = ["user", "agent", "system"] as const;
 export type IssueCommentAuthorType = (typeof ISSUE_COMMENT_AUTHOR_TYPES)[number];
 
@@ -1563,6 +1551,13 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
   "ai.providers.provide",
+  /**
+   * Provide managed starter-trial inference status, ephemeral upstream
+   * credentials, exhaustion notifications, and migration callbacks. Core
+   * validates upstream URLs, enforces model allowlists and per-run proxy
+   * isolation, and restricts selection strictly to operator-trusted plugins.
+   */
+  "ai.trial.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1766,6 +1761,8 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "sidebarAccountMenuHeaderMeta",
   "chatSetupMethod",
   "onboardingStepBanner",
+  "trialBlockedBanner",
+  "trialGateOverlay",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",

@@ -9,6 +9,7 @@ export {
   DEFAULT_DEDICATED_CONNECTION_MAX,
   DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
   dedicatedDbConnectionStats,
+  hasDirectDedicatedConnection,
   type DedicatedDbConnectionStats,
   type DedicatedDbConnectionOptions,
   preparedStatementStats,
@@ -84,3 +85,4 @@ export {
   type ProcessDatabasePoolBudgetSource,
 } from "./pool-budget.js";
 export { databaseStatementCount, recordDatabaseStatement } from "./statement-count.js";
+export { drizzleOnPostgresClient } from "./drizzle-on-client.js";

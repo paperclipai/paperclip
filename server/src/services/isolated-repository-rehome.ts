@@ -7,7 +7,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { and, eq, ne, or, sql } from "drizzle-orm";
 import { executionWorkspaces, projectWorkspaces, workspaceRuntimeServices, heartbeatRuns, nativeRunFinalizations, environmentLeases,
-  withDedicatedDbConnection, type Db } from "@paperclipai/db";
+  type Db } from "@paperclipai/db";
 import { PROJECT_REPOSITORIES_DIR } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { IsolatedRepositorySourceBusy, isolatedRemoteSourcePath, verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
@@ -19,7 +19,7 @@ import { applyRestorePoint, captureRestorePoint, currentRestorePointSnapshot, im
   RestorePointRestoreFailure, RestorePointSkip, type RestorePointLimits, type RestorePointSnapshot } from "./git-restore-point.js";
 import { findRegenerableWorkspaceDirs, REGENERABLE_WORKSPACE_DIR_NAMES, WORKSPACE_COMPACTION_TRASH_DIR } from "./workspace-compaction.js";
 import { ensureManagedRepositoriesIgnored } from "./managed-repository-checkout.js";
-import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 import { canonicalRepositoryRoot, localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { loadGitRestorePoint } from "./git-restore-point-storage.js";
@@ -360,13 +360,17 @@ export function withWorkspaceMoveLocks<T>(db: Db, workspace: Workspace, work: (t
   return withIsolatedRepositorySourceLock(db, workspace.companyId, workspace.sourceIssueId!, () =>
     withWorkspaceSourceLocks(db, { companyId: workspace.companyId, projectIds: workspace.projectId ? [workspace.projectId] : [] }, async () => {
       for (const cwd of localWorkspaceSourcePaths(workspace)) await retainCurrentWorkspaceSource(cwd);
-      return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
-        const rows = await tx.execute<{ locked: boolean; idle_timeout_ms: string | number | null }>(sql`select
-          pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspace.id}`}, 0)) as locked,
-          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
-        if (!rows[0]?.locked) throw new Error("lifecycle_busy");
-        return withWorkspaceLockKeepalive(tx, Number(rows[0]?.idle_timeout_ms), () => work(tx));
-      }));
+      return withSingleAdvisoryLock(
+        db,
+        `execution_workspace_lifecycle:${workspace.id}`,
+        {
+          tryOnly: true,
+          onBusy: () => {
+            throw new Error("lifecycle_busy");
+          },
+        },
+        ({ lock }) => work(lock as unknown as Tx),
+      );
     }), true);
 }
 
@@ -699,18 +703,20 @@ export async function rehomeExpiredIsolatedRestoration(db: Db, snapshot: Workspa
       if (manifest.prerequisites.some(sha => !present.has(sha))) return snapshot;
     }
     await finishGitCacheTrash(snapshot);
-    return await withExecutionWorkspaceLifecycleLock(db, snapshot.id, async tx => {
-      const [row] = await tx.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, snapshot.id)).for("update");
-      if (!row || row.updatedAt.getTime() !== snapshot.updatedAt.getTime()) return row ?? snapshot;
-      const metadata: Record<string, unknown> = { ...row.metadata };
-      delete metadata.isolatedRemoteSource;
-      delete metadata.gitCacheExpiration;
-      metadata[GIT_CACHE_RESTORATION_KEY] = { ...recipe, sourceKind: "managed_project", sourcePath: base, worktreePath: target } satisfies GitCacheRestoration;
-      metadata[ISOLATED_REPOSITORY_REHOME_KEY] = { at: new Date().toISOString(), from: recipe.worktreePath, to: target, cleanedAt: null } satisfies IsolatedRepositoryRehomeRecord;
-      const [updated] = await tx.update(executionWorkspaces).set({ cwd: target, providerRef: row.providerRef ? target : null, metadata, updatedAt: new Date() })
-        .where(eq(executionWorkspaces.id, row.id)).returning();
-      return updated ?? row;
-    });
+    return await withExecutionWorkspaceLifecycleLock(db, snapshot.id, (lock) =>
+      lock.transaction(async (tx) => {
+        const [row] = await tx.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, snapshot.id)).for("update");
+        if (!row || row.updatedAt.getTime() !== snapshot.updatedAt.getTime()) return row ?? snapshot;
+        const metadata: Record<string, unknown> = { ...row.metadata };
+        delete metadata.isolatedRemoteSource;
+        delete metadata.gitCacheExpiration;
+        metadata[GIT_CACHE_RESTORATION_KEY] = { ...recipe, sourceKind: "managed_project", sourcePath: base, worktreePath: target } satisfies GitCacheRestoration;
+        metadata[ISOLATED_REPOSITORY_REHOME_KEY] = { at: new Date().toISOString(), from: recipe.worktreePath, to: target, cleanedAt: null } satisfies IsolatedRepositoryRehomeRecord;
+        const [updated] = await tx.update(executionWorkspaces).set({ cwd: target, providerRef: row.providerRef ? target : null, metadata, updatedAt: new Date() })
+          .where(eq(executionWorkspaces.id, row.id)).returning();
+        return updated ?? row;
+      }),
+    );
   } catch { return snapshot; }
 }
 

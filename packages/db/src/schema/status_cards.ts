@@ -1,11 +1,13 @@
 import { sql } from "drizzle-orm";
 import { boolean, index, integer, numeric, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
-import type { CompanySearchQuery, StatusCardRefreshPolicy } from "@paperclipai/shared";
+import type { CompanySearchQuery } from "@paperclipai/shared";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { documents } from "./documents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { issues } from "./issues.js";
+
+type LegacyStatusCardRefreshPolicy = Record<string, unknown>;
 
 type StatusCardFingerprint = Record<string, {
   status: string;
@@ -40,7 +42,7 @@ export const statusCards = pgTable(
     queryCompiledByAgentId: uuid("query_compiled_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     // Per-card summarizer override; null means the company's built-in Summarizer.
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
-    refreshPolicy: jsonb("refresh_policy").$type<StatusCardRefreshPolicy>().notNull(),
+    refreshPolicy: jsonb("refresh_policy").$type<LegacyStatusCardRefreshPolicy>().notNull(),
     state: text("state").$type<"compiling" | "active" | "error" | "paused_budget" | "paused_hours">().notNull().default("compiling"),
     pendingChangeCount: integer("pending_change_count").notNull().default(0),
     pendingChangeHash: text("pending_change_hash"),

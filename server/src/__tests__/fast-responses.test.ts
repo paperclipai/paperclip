@@ -190,7 +190,7 @@ async function fixture() {
   };
 }
 describe("fast response accepted turns", () => {
-  it.each(["openai_dot", "grok_bot"])("leaves personal chat replies to the paired %s agent", async provider => {
+  it.each(["openai_dot", "grok_bot", "muse"])("leaves personal chat replies to the paired %s agent", async provider => {
     const f = await fixture();
     await db.update(agents).set({
       adapterType: "paperclip_runner",
@@ -356,37 +356,6 @@ describe("fast response accepted turns", () => {
         .toHaveLength(recoveryFirst ? 0 : 1);
       expect(f.provider).toHaveBeenCalledOnce();
     } finally { finishProvider(); await pending.catch(() => undefined); }
-  });
-  it("does not enqueue or infer while the experimental setting is disabled", async () => {
-    const f = await fixture();
-    await instanceSettingsService(db).updateExperimental({ enableFastResponses: false });
-    expect(await f.enqueue()).toBeUndefined();
-    expect(await f.service.availability(f.companyId, "alice")).toMatchObject({ available: false });
-    expect(await f.service.test(f.companyId, "alice")).toMatchObject({ status: "unavailable", reason: "disabled" });
-    expect(f.provider).not.toHaveBeenCalled();
-  });
-
-  it("suppresses pending work when the experimental setting is switched off", async () => {
-    const f = await fixture();
-    const request = await f.enqueue();
-    await instanceSettingsService(db).updateExperimental({ enableFastResponses: false });
-    await f.service.process(request);
-    expect(f.provider).not.toHaveBeenCalled();
-    const [row] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id));
-    expect(row).toMatchObject({ status: "skipped", publicationStatus: "suppressed", commentId: null });
-  });
-
-  it("retains charges but suppresses a response when disabled during inference", async () => {
-    const f = await fixture();
-    const request = await f.enqueue();
-    f.provider.mockImplementationOnce(async () => {
-      await instanceSettingsService(db).updateExperimental({ enableFastResponses: false });
-      return structuredClone(outcome);
-    });
-    await f.service.process(request);
-    const [row] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id));
-    expect(row).toMatchObject({ status: "succeeded", publicationStatus: "suppressed", commentId: null });
-    expect(row.costEventId).toBeTruthy();
   });
 
   it.each([
@@ -1838,8 +1807,15 @@ describe("fast response accepted turns", () => {
         await db.select().from(costEvents).where(eq(costEvents.companyId, companyId)),
       ).toHaveLength(0);
 
-      // Hosted dormant when enableFastResponses is false: no requests enqueued
-      await instanceSettingsService(db).updateExperimental({ enableFastResponses: false });
+      // Without an active plugin provider on a hosted stack, availability is false and new turns skip enqueuing silently
+      const noPluginService = fastResponseService(db, {
+        provider,
+        env: hostedEnv,
+      });
+      expect(await noPluginService.availability(companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
       await db.transaction((tx) =>
         enqueueFastResponse(
           tx as unknown as typeof db,
@@ -1848,10 +1824,10 @@ describe("fast response accepted turns", () => {
             issueId,
             agentId,
             responsibleUserId: "alice",
-            sourceKey: `dormant:${randomUUID()}`,
+            sourceKey: `no-plugin:${randomUUID()}`,
             acceptedAt: new Date(),
           },
-          { env: hostedEnv, pluginWorkerManager: mockWorkerManager },
+          { env: hostedEnv },
         ),
       );
       expect(
