@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
   BatchCreateIssuesSchema,
@@ -31,6 +31,8 @@ import {
 } from "./experimental-api-paths.js";
 import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
+import type { DeploymentMode } from "@paperclipai/shared";
+import { unauthorized } from "../errors.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -38,6 +40,11 @@ import {
   gitHubRepositoryPageQuerySchema,
   toggleAllGitHubRepositoriesSchema,
   createAiConnectionSchema,
+  microsoftFoundryPreflightRequestSchema,
+  microsoftFoundryPreflightResultSchema,
+  microsoftFoundryConnectionSummarySchema,
+  microsoftFoundryDiscoveredModelSchema,
+  microsoftFoundryDiscoveredAgentSchema,
   updateDecisionModelSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
@@ -201,6 +208,7 @@ import {
   // Announcements
   announcementIdSchema,
   announcementSchema,
+  currentAnnouncementQuerySchema,
   dismissAnnouncementSchema,
   // Execution workspaces
   reconcileExecutionWorkspaceBranchSchema,
@@ -259,6 +267,7 @@ import {
   respondIssueThreadInteractionSchema,
   skipIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   withdrawIssueThreadInteractionSchema,
   // Auth / profile
   updateCurrentUserProfileSchema,
@@ -1427,6 +1436,7 @@ const RUNTIME_TOOLS_OPERATIONS = new Set([
   "POST /mcp/runtime-tools",
   "POST /runtime-tools/connections/search",
   "POST /runtime-tools/connections/request",
+  "POST /api/mcp/foundry-runs/{runId}",
 ]);
 
 /** A person's own agent reports setup progress with the checklist's bearer token, not a Paperclip sign-in (routes/agent-setup-progress.ts). */
@@ -1435,6 +1445,7 @@ const AGENT_SETUP_TOKEN_OPERATIONS = new Set([
   "POST /api/agent-setup-progress/{id}/items/{key}",
   "POST /api/agent-setup-progress/{id}/finish",
   "POST /api/agent-setup-progress/{id}/oauth-client",
+  "POST /api/agent-setup-progress/{id}/github-app",
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
@@ -1444,7 +1455,6 @@ const PUBLIC_OPERATIONS = new Set([
   "HEAD /api/liveness",
   "GET /api/ready",
   "HEAD /api/ready",
-  "GET /api/openapi.json",
   "GET /api/board-claim/{token}",
   "POST /api/cli-auth/challenges",
   "GET /api/cli-auth/challenges/{id}",
@@ -1516,6 +1526,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/agent-setup-progress",
   "GET /api/agent-setup-progress/{id}",
   "GET /api/agent-setup-progress/{id}/oauth-client",
+  "GET /api/agent-setup-progress/{id}/github-app",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -1539,6 +1550,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
+  "POST /api/companies/{companyId}/attention/prioritization/reset",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
@@ -1566,6 +1578,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/observability",
   "DELETE /api/companies/{companyId}/observability",
   "POST /api/companies/{companyId}/observability/test",
+  "GET /api/companies/{companyId}/telemetry/tool-timings",
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
@@ -1578,7 +1591,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/projects/{id}/git-authorization",
   "DELETE /api/issues/{id}/documents/{key}",
   "GET /api/companies/{companyId}/decisions",
-  "GET /api/cloud/stacks",
   "GET /api/companies/{companyId}/cloud-inference/status",
   "POST /api/companies/{companyId}/cloud-inference/migrate",
   "POST /api/companies/{companyId}/cloud-inference/telemetry",
@@ -2116,22 +2128,28 @@ registry.registerPath({
           )
           .optional(),
         serverInfo: healthServerInfoSchema.optional(),
+        processRole: z.enum(["all", "web", "worker"]).optional(),
+        bootId: z.string().optional(),
+        pid: z.number().int().optional(),
       }),
     ),
     // The database-unreachable body still carries version and commit so
     // deployment tooling can verify the running build during an outage;
-    // serverInfo rides only on full-details (board/agent) responses.
+    // serverInfo and process identity ride only on full-details (board/agent) responses.
     503: {
       description: "Service unavailable",
       content: {
         "application/json": {
           schema: z.object({
             status: z.literal("unhealthy"),
-            version: z.string(),
-            serverVersion: z.string(),
+            version: z.string().optional(),
+            serverVersion: z.string().optional(),
             commit: z.string().nullable(),
             error: z.literal("database_unreachable"),
             serverInfo: healthServerInfoSchema.optional(),
+            processRole: z.enum(["all", "web", "worker"]).optional(),
+            bootId: z.string().optional(),
+            pid: z.number().int().optional(),
           }),
         },
       },
@@ -2166,26 +2184,10 @@ registry.registerPath({
   path: "/api/openapi.json",
   tags: ["health"],
   summary: "Get the generated OpenAPI document",
-  responses: { 200: r.ok() },
+  responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
 // ─── Companies ───────────────────────────────────────────────────────────────
-
-registry.registerPath({
-  method: "get",
-  path: "/api/cloud/stacks",
-  tags: ["cloud"],
-  summary: "List the current Cloud tenant user's stacks",
-  responses: {
-    200: r.ok(),
-    403: r.forbidden,
-    404: r.notFound,
-    429: { description: "Paperclip Cloud is rate limiting portfolio reads (code cloud_portfolio_rate_limited). Retry-After, when present, gives whole seconds from 1 to 300. Not cached." },
-    502: r.serverError,
-    503: r.serverError,
-    500: r.serverError,
-  },
-});
 
 const cloudTrialInferenceStatusSchema = z.object({
   enabled: z.boolean(),
@@ -3869,6 +3871,67 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
+const AI_CONNECTION_MODE_DESCRIPTIONS: Record<string, string> = {
+  shared:
+    "Bind a single saved company AI connection. Requires connectionId, grantId, provider, and method from GET /api/companies/{companyId}/ai-connections.",
+  responsible_user:
+    "Use the responsible user's personal default AI connection for the given provider and method.",
+  delegated:
+    "Bind an explicit personal AI connection grant. Requires connectionId, grantId, provider, and method.",
+  router:
+    "Experimental AI connection-pool routing only (connectionId must be an enabled pool ID). Never use mode 'router' for a single saved connection.",
+};
+
+function annotateAiConnectionSchema(node: JsonSchema): JsonSchema {
+  if (Array.isArray(node.oneOf)) {
+    return {
+      ...node,
+      oneOf: (node.oneOf as JsonSchema[]).map(annotateAiConnectionSchema),
+    };
+  }
+  const properties = node.properties as Record<string, JsonSchema> | undefined;
+  const modeEnum = properties?.mode?.enum as unknown[] | undefined;
+  const mode = typeof modeEnum?.[0] === "string" ? modeEnum[0] : undefined;
+  const modeDescription = mode ? AI_CONNECTION_MODE_DESCRIPTIONS[mode] : undefined;
+  if (!modeDescription || !properties) return node;
+  return {
+    ...node,
+    description: modeDescription,
+    properties: {
+      ...properties,
+      mode: { ...properties.mode, description: modeDescription },
+    },
+  };
+}
+
+function withAiConnectionDescriptions(schema: z.ZodTypeAny): JsonSchema {
+  const jsonSchema = zodToOpenApiSchema(schema);
+  const properties = jsonSchema.properties as Record<string, JsonSchema> | undefined;
+  const runtimeConfig = properties?.runtimeConfig;
+  const runtimeProperties = runtimeConfig?.properties as Record<string, JsonSchema> | undefined;
+  const aiConnection = runtimeProperties?.aiConnection;
+  if (!properties || !runtimeConfig || !runtimeProperties || !aiConnection) {
+    return jsonSchema;
+  }
+  return {
+    ...jsonSchema,
+    properties: {
+      ...properties,
+      runtimeConfig: {
+        ...runtimeConfig,
+        properties: {
+          ...runtimeProperties,
+          aiConnection: {
+            ...annotateAiConnectionSchema(aiConnection),
+            description:
+              "AI connection binding for paperclip_runner agents. Discover saved connections via GET /api/companies/{companyId}/ai-connections. Use mode 'shared' (connectionId, grantId, provider, method) for a single saved company connection, or mode 'responsible_user' (provider, method) for the user's personal default. Never use mode 'router' for a single saved connection — 'router' is only for experimental AI connection pools.",
+          },
+        },
+      },
+    },
+  };
+}
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/agents",
@@ -3876,7 +3939,10 @@ registry.registerPath({
   summary: "Create an agent",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createAgentSchema),
+    body: {
+      content: { "application/json": { schema: withAiConnectionDescriptions(createAgentSchema) } },
+      required: true as const,
+    },
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
@@ -3886,9 +3952,14 @@ registry.registerPath({
   path: "/api/companies/{companyId}/agent-hires",
   tags: ["agents"],
   summary: "Hire an agent",
+  description:
+    "Hire an agent in the company (returns 201; check that lifecycleState reaches 'ready' and validate with POST /api/companies/{companyId}/adapters/paperclip_runner/test-environment). For paperclip_runner agents, discover saved AI connections via GET /api/companies/{companyId}/ai-connections and set runtimeConfig.aiConnection to mode 'shared' (connectionId, grantId, provider, method) for a single saved company connection or mode 'responsible_user' (provider, method) for the user's personal default. Never use mode 'router' for a single saved connection — 'router' is only for experimental AI connection pools. Discover models via GET /api/companies/{companyId}/adapters/paperclip_runner/models (or opencode_local for routed providers).",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createAgentHireSchema),
+    body: {
+      content: { "application/json": { schema: withAiConnectionDescriptions(createAgentHireSchema) } },
+      required: true as const,
+    },
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
@@ -4470,6 +4541,56 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/agents/{id}/prewarm",
+  tags: ["agents"],
+  summary: "Pre-warm an agent runtime snapshot and reusable plugin environment",
+  description:
+    "Asynchronously warms the caller's agent-scoped runtime snapshot and wakes or probes a retained reusable plugin environment lease before the first turn is submitted. Strictly read-only with respect to issues, runs, billing, and live AI credentials.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(
+      z
+        .object({
+          source: z.enum(["composer", "onboarding"]).optional(),
+          mode: z.enum(["memory_only", "full"]).optional(),
+          previousAgentId: z.string().uuid().optional(),
+          projectId: z.string().uuid().nullable().optional(),
+          mentionedSkillKeys: z
+            .array(z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/))
+            .max(20)
+            .optional(),
+        })
+        .strict(),
+    ),
+  },
+  responses: {
+    202: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/prewarm-stats",
+  tags: ["agents"],
+  summary: "Get process-local prewarm standby lease stats for a company",
+  description:
+    "Returns company-scoped standby lease counters, active count, hit rate, claimed and wasted standby seconds, and active standby guardrail configuration for the serving server process.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+  },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/agents/{id}/wakeup",
   tags: ["agents"],
   summary: "Wake up an agent",
@@ -4560,7 +4681,7 @@ registry.registerPath({
     params: z.object({ companyId: z.string(), type: z.string() }),
     query: z.object({
       provider: z
-        .enum(["codex", "acpx", "opencode", "claude_managed", "aws_agentcore", "openrouter"])
+        .enum(["codex", "acpx", "opencode", "claude_managed", "aws_agentcore", "openrouter", "boundless"])
         .optional(),
       environmentId: z.string().optional(),
       refresh: z.string().optional(),
@@ -4803,6 +4924,16 @@ registry.registerPath({
   description: "Requires Agent Chat to be enabled. Returns accessible conversations in the company, ordered by most recent activity. Each agent has one conversation per user.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap",
+  tags: ["issues"],
+  summary: "Get an agent chat's initial bootstrap by company issue prefix",
+  description: "User-only read-only bootstrap for a hard load of /:companyPrefix/chats/:agentRef. Resolves the company by URL issuePrefix, the agent (restricted view), the user's conversation issue (if any), and its chat-bootstrap payload in one round trip. Returns 404 when the prefix does not match an accessible company or the agent/conversation is unreadable. Private, no-store.",
+  request: { params: z.object({ companyPrefix: z.string(), agentRef: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -7004,7 +7135,7 @@ registry.registerPath({
       activitySince: z.string().datetime().optional(),
       activityUntil: z.string().datetime().optional(),
       queue: z.string().min(1).optional(),
-      sort: z.enum(["activity", "decide"]).optional(),
+      sort: z.enum(["activity", "decide", "priority"]).optional(),
       cursor: z.string().min(1).optional(),
       limit: z.coerce.number().int().min(1).max(100).optional(),
     }),
@@ -7043,6 +7174,21 @@ for (const [projection, responseSchema] of [
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/attention/prioritization/reset",
+  tags: ["inbox"],
+  summary: "Reset learned /decisions prioritization profile and cached scores",
+  description:
+    "Requires a board user with company access. Clears the requesting user's learned /decisions priority profile and deletes their cached personalized attention scores for this company.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
@@ -7833,9 +7979,11 @@ registry.registerPath({
   path: "/api/announcements/current",
   tags: ["announcements"],
   summary: "Get the current user's eligible announcement",
-  description: "Returns null for dismissed, disabled, unavailable, expired or incompatible content. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  description: "Returns null for dismissed, disabled, unavailable, expired, incompatible or ineligible content. Apps promotions require a company where the caller has created a real task. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  request: { query: currentAnnouncementQuerySchema },
   responses: {
     200: { ...r.ok(announcementSchema.nullable()), headers: announcementResponseHeaders },
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     500: r.serverError,
@@ -9344,6 +9492,24 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/issues/{id}/interactions/{interactionId}/decision",
+  tags: ["issues"],
+  summary: "Submit a structured decision from an interactive decision view interaction",
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    body: jsonBody(submitIssueThreadInteractionDecisionSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/issues/{id}/interactions/{interactionId}/withdraw",
   tags: ["issues"],
   summary: "Withdraw a pending issue thread interaction. For agents, withdraw is only for the agent's own obsolete card; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
@@ -10302,6 +10468,25 @@ registry.registerPath({
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ clientId: z.string(), clientSecret: z.string().nullable() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agent-setup-progress/{id}/github-app", tags: ["agent-setup-progress"],
+  summary: "Submit GitHub App credentials from the setup agent",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for github_app_connection setups. Encrypts and stores the numeric App ID, optional Installation ID, and PEM private key without exposing private keys in progress responses.",
+  request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupGitHubAppSchema } } } },
+  responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agent-setup-progress/{id}/github-app", tags: ["agent-setup-progress"],
+  summary: "Read submitted GitHub App credentials for a setup checklist",
+  description: "Users only, for the person who started the github_app_connection setup; anyone else gets 404. Returns the decrypted App ID, optional Installation ID, and PEM private key with Cache-Control: no-store.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ appId: z.string(), installationId: z.string().nullable(), privateKey: z.string() }).strict()),
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
   },
 });
@@ -12399,6 +12584,11 @@ registerCurrentRoute({
 for (const route of [
   ["get", "/api/routines/{id}/revisions", "List routine revisions"],
   [
+    "get",
+    "/api/routines/{id}/revisions/{revisionId}/diff",
+    "Get routine revision diff and lookups",
+  ],
+  [
     "post",
     "/api/routines/{id}/revisions/{revisionId}/restore",
     "Restore a routine revision",
@@ -12760,6 +12950,97 @@ registerCurrentRoute({
   "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:read",
   method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections",
+  tags: ["ai-connections"],
+  summary: "List Microsoft Foundry project connections visible to the responsible user",
+  responses: {
+    200: r.ok(z.object({
+      connections: z.array(microsoftFoundryConnectionSummarySchema.extend({ enabled: z.boolean() })),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/preflight",
+  tags: ["ai-connections"],
+  summary: "Validate a Microsoft Foundry project connection and discover deployed models and agents",
+  body: microsoftFoundryPreflightRequestSchema,
+  responses: {
+    200: r.ok(microsoftFoundryPreflightResultSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/models",
+  tags: ["ai-connections"],
+  summary: "Discover model deployments on a saved Microsoft Foundry project connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      projectEndpoint: z.string(),
+      openAiBaseUrl: z.string(),
+      models: z.array(microsoftFoundryDiscoveredModelSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/companies/{companyId}/microsoft-foundry/connections/{connectionId}/agents",
+  tags: ["ai-connections"],
+  summary: "Discover deployed Hosted Agents on a saved Microsoft Foundry project connection",
+  responses: {
+    200: r.ok(z.object({
+      connectionId: z.string().uuid(),
+      projectEndpoint: z.string(),
+      portalUrl: z.string(),
+      agents: z.array(microsoftFoundryDiscoveredAgentSchema),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/mcp/foundry-runs/{runId}",
+  tags: ["tool-gateway"],
+  summary: "Handle run-scoped Streamable HTTP MCP JSON-RPC calls from a hired Microsoft Foundry agent",
+  description:
+    "Authenticated exclusively with a run-scoped HMAC bearer token (`Authorization: Bearer <token>`) bound to `{runId}` and verified against the active `heartbeat_runs` row. Path contains only the run UUID, never secret material.",
+  body: z.record(z.string(), z.unknown()),
+  responses: {
+    200: r.ok(),
+    202: r.ok(),
+    401: r.unauthorized,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
   path: "/api/companies/{companyId}/ai-connections/login/{sessionId}",
   tags: ["ai-connections"],
   summary: "Get the connection saved by an owned completed login",
@@ -12823,6 +13104,21 @@ registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability", tags: ["agent-observability"],
   summary: "Read masked company agent export settings; connection managers only",
   responses: { 200: r.ok(observabilitySettingsEnvelopeSchema), 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
+  method: "get", path: "/api/companies/{companyId}/telemetry/tool-timings", tags: ["telemetry"],
+  summary: "Report native tool execution timing per operation from the company's run log",
+  description: "Board only. Aggregates `tool.execute` run performance spans recorded in the last `sinceHours` hours (default 24, at most 336). "
+    + "Operations use Paperclip's closed tool vocabulary; app and assigned MCP tools appear as `connector_tool` or `assigned_mcp_tool`. Sorted by total time.",
+  query: z.object({ sinceHours: z.coerce.number().positive().max(336).optional() }),
+  responses: { 200: r.ok(z.object({
+    companyId: z.string().uuid(), sinceHours: z.number(), since: z.string().datetime(), generatedAt: z.string().datetime(),
+    totals: z.object({ calls: z.number().int(), failed: z.number().int(), totalMs: z.number() }).strict(),
+    operations: z.array(z.object({
+      operation: z.string(), calls: z.number().int(), failed: z.number().int(), errorRate: z.number(),
+      p50Ms: z.number(), p95Ms: z.number(), avgMs: z.number(), minMs: z.number(), maxMs: z.number(), totalMs: z.number(),
+    }).strict()),
+  }).strict()), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability/status", tags: ["agent-observability"],
@@ -14394,6 +14690,7 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "delete", path: "/api/companies/{companyId}/agents/{agentId}/grok-binding", tags: ["agents"],
   summary: "Disconnect the Grok agent and fence its work sessions",
+  query: z.object({ expectedBindingId: z.uuid().optional() }),
   responses: { 204: { description: "Grok agent authority revoked; remote execution is unconfirmed" },
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
@@ -14692,9 +14989,18 @@ export function buildOpenApiDocument(): any {
 
 export const buildOpenApiSpec = buildOpenApiDocument;
 
-export function openApiRoutes() {
+export function openApiRoutes(
+  opts: { deploymentMode?: DeploymentMode } = {},
+) {
   const router = Router();
-  router.get("/openapi.json", (_req, res) => {
+  const deploymentMode = opts.deploymentMode ?? "local_trusted";
+  router.get("/openapi.json", (req, res) => {
+    if (
+      deploymentMode === "authenticated" &&
+      (!req.actor || req.actor.type === "none")
+    ) {
+      throw unauthorized();
+    }
     res.json(buildOpenApiDocument());
   });
   return router;

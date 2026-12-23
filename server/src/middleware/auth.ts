@@ -35,6 +35,7 @@ import { localOperatorCredential, type LocalOperatorCredential } from "./local-o
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
 import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
+import { seedActorAuthorizationContext } from "../services/authorization-read-scope.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 import { notifyChatCompanyAuthorityChange } from "../services/chat-run-milestone-notifications.js";
@@ -91,8 +92,12 @@ function invalidAgentTokenMessage(token: string) {
 }
 
 const agentAuthenticationFields = {
+  id: agents.id,
   companyId: agents.companyId,
+  role: agents.role,
   status: agents.status,
+  reportsTo: agents.reportsTo,
+  permissions: agents.permissions,
   lifecycleHolds: agents.lifecycleHolds,
 };
 
@@ -496,7 +501,17 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const agentRecord = await loadAgentAuthentication(db, claims.sub);
+      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
+      const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
+      const agentReadAt = Date.now();
+      const agentReadPromise = loadAgentAuthentication(db, claims.sub);
+      const runReadAt = Date.now();
+      const runReadPromise = runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
+        runId: claims.run_id,
+        companyId: claims.company_id,
+        agentId: claims.sub,
+      });
+      const [agentRecord, [identityRun]] = await Promise.all([agentReadPromise, runReadPromise]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -516,8 +531,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
-      if (normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id) {
+      if (normalizedRunIdHeader && runHeaderMismatch) {
         await auditAgentJwtRunHeaderMismatch(db, {
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -536,11 +550,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const [identityRun] = await loadAgentRunAuthentication(db, {
-        runId: claims.run_id,
-        companyId: claims.company_id,
-        agentId: claims.sub,
-      });
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
@@ -604,6 +613,35 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
+      if (
+        typeof agentRecord.id === "string"
+        && typeof agentRecord.role === "string"
+        && "permissions" in agentRecord
+      ) {
+        seedActorAuthorizationContext(req.actor, {
+          db,
+          agent: {
+            id: agentRecord.id,
+            companyId: agentRecord.companyId,
+            role: agentRecord.role,
+            status: agentRecord.status,
+            reportsTo: agentRecord.reportsTo ?? null,
+            permissions: agentRecord.permissions,
+            readAt: agentReadAt,
+          },
+          ...(!runHeaderMismatch && (!identityRun || "executionPolicy" in identityRun)
+            ? {
+                runPolicy: {
+                  runId: claims.run_id,
+                  companyId: claims.company_id,
+                  agentId: claims.sub,
+                  executionPolicy: identityRun?.executionPolicy ?? null,
+                  readAt: runReadAt,
+                },
+              }
+            : {}),
+        }, _res);
+      }
       next();
       return;
     }
@@ -1087,11 +1125,8 @@ async function repairCloudTenantCompanyName(
  * Claims the tenant company row for this stack.
  *
  * The prefix derives from the company name, exactly as it does for a
- * self-hosted company. Each attempt is a standalone INSERT, so a failed
- * attempt is its own implicit transaction and cannot poison a surrounding
- * one. `onConflictDoNothing` only absorbs the `companies.id` conflict — a
- * prefix that another company already holds still raises `23505`, so the loop
- * moves on to the next suffix.
+ * self-hosted company. Each prefix attempt gets its own transaction so
+ * concurrent requests cannot see a new company before its skills exist.
  */
 async function insertCloudTenantCompany(
   db: Db,
@@ -1100,19 +1135,20 @@ async function insertCloudTenantCompany(
   const base = deriveIssuePrefixBase(input.companyName);
   for (let attempt = 1; attempt <= MAX_ISSUE_PREFIX_ATTEMPTS; attempt += 1) {
     try {
-      await db
-        .insert(companies)
-        .values({
+      await db.transaction(async tx => {
+        const [created] = await tx.insert(companies).values({
           id: input.companyId,
           name: input.companyName,
           description: null,
           status: "active",
           issuePrefix: `${base}${issuePrefixSuffixForAttempt(attempt)}`,
           updatedAt: input.now,
-        })
-        .onConflictDoNothing({
-          target: companies.id,
-        });
+        }).onConflictDoNothing({ target: companies.id }).returning({ id: companies.id });
+        if (created?.id) {
+          const { initializeCompanySkills } = await import("../services/company-skills.js");
+          await initializeCompanySkills(tx, created.id);
+        }
+      });
       return;
     } catch (error) {
       if (!isIssuePrefixConflict(error)) throw error;

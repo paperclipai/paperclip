@@ -1,12 +1,20 @@
 import { and, asc, eq, gt, inArray, isNotNull, not, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { textAsUuid } from "../../database-id-filter.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import type { NativeRecoveryNoticeScope } from "../native-recovery-notice-notifications.js";
+import { preparedStatements } from "../prepared-statements.js";
 import { restoreOwnedNativeFailureBlock } from "../recovery-hold-blocked-status.js";
 import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-receipt.js";
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
+
+type PendingRecoveryNoticeShape = `${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
+
+function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
 
 const workspaceExportFailureCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
 
@@ -72,8 +80,8 @@ function completedExportRetryNotice(runId: string | typeof nativeRunFinalization
 
 function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
   return and(
-    eq(issueRecoveryActions.kind, "active_run_watchdog"),
-    inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    sql`${issueRecoveryActions.kind} = 'active_run_watchdog'`,
+    sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
     sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}::text`,
     or(and(not(inArray(issueRecoveryActions.cause, workspaceExportFailureCauses)),
       sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`),
@@ -83,27 +91,129 @@ function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
   );
 }
 
+function matchingNoticePredicateForJoin(runId: typeof nativeRunFinalizations.runId) {
+  return or(
+    and(
+      sql`${issueRecoveryActions.cause} not in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted')`,
+      sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`,
+    ),
+    sql`${issueRecoveryActions.cause} = 'native_workspace_finalization_owner_unverified'`,
+    recoveredWorkspaceFinalizationNotice(runId),
+    recoveredExportNotice(runId),
+    completedExportRetryNotice(runId),
+  );
+}
+
+// Drive from `issue_recovery_actions` using literal `status in ('active', 'escalated')`
+// so PostgreSQL scans the tiny unique partial index `issue_recovery_actions_active_source_uq`
+// instead of scanning every historical `committed` row in `native_run_finalizations`.
+const pendingNativeRecoveryNoticeStatements = preparedStatements((db: Db, shape: PendingRecoveryNoticeShape) => {
+  const [hasCompany, hasIssue, hasRun, hasAfter] = shape.split(":").map((flag) => flag === "1");
+  return db
+    .select({
+      id: nativeRunFinalizations.runId,
+      companyId: nativeRunFinalizations.companyId,
+      issueId: nativeRunFinalizations.issueId,
+    })
+    .from(issueRecoveryActions)
+    .innerJoin(nativeRunFinalizations, and(
+      eq(nativeRunFinalizations.companyId, issueRecoveryActions.companyId),
+      eq(nativeRunFinalizations.issueId, issueRecoveryActions.sourceIssueId),
+      eq(nativeRunFinalizations.runId, textAsUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)),
+    ))
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId),
+      eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+    ))
+    .innerJoin(issues, and(
+      eq(issues.id, nativeRunFinalizations.issueId),
+      eq(issues.companyId, nativeRunFinalizations.companyId),
+    ))
+    .innerJoin(nativeRunResults, and(
+      eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+      eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+      eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+      sql`${nativeRunResults.schemaStatus} = 'accepted'`,
+    ))
+    .where(and(
+      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+      sql`${issueRecoveryActions.kind} = 'active_run_watchdog'`,
+      hasCompany ? eq(issueRecoveryActions.companyId, sql.placeholder("companyId")) : undefined,
+      hasIssue ? eq(issueRecoveryActions.sourceIssueId, sql.placeholder("issueId")) : undefined,
+      hasRun ? eq(nativeRunFinalizations.runId, sql.placeholder("runId")) : undefined,
+      hasAfter ? gt(nativeRunFinalizations.runId, sql.placeholder("after")) : undefined,
+      sql`${nativeRunFinalizations.phase} = 'committed'`,
+      isNotNull(nativeRunFinalizations.resultId),
+      sql`${heartbeatRuns.runtimeMode} = 'native'`,
+      nativeRunnerOwnershipNotHeldCondition(),
+      matchingNoticePredicateForJoin(nativeRunFinalizations.runId),
+      not(pendingNativeStatusEffectsCondition(db)),
+      not(pendingNativeRunProjectionCondition(db)),
+    ))
+    .orderBy(asc(nativeRunFinalizations.runId))
+    .limit(100)
+    .prepare(`pending_native_recovery_notices_${shape.replaceAll(":", "_")}`);
+});
+
 export function pendingNativeRecoveryNotices(db: Db, scope?: NativeRecoveryNoticeScope, after?: string) {
-  return db.select({ id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
-    issueId: nativeRunFinalizations.issueId })
-    .from(nativeRunFinalizations)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
-      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId), eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId)))
-    .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
-    .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
-      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
-      eq(nativeRunResults.runId, nativeRunFinalizations.runId), eq(nativeRunResults.schemaStatus, "accepted")))
-    .where(and(eq(nativeRunFinalizations.phase, "committed"), isNotNull(nativeRunFinalizations.resultId),
-      eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
-      not(pendingNativeStatusEffectsCondition(db)), not(pendingNativeRunProjectionCondition(db)),
-      sql`exists (${db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-        eq(issueRecoveryActions.companyId, nativeRunFinalizations.companyId),
-        eq(issueRecoveryActions.sourceIssueId, nativeRunFinalizations.issueId), matchingNotice(nativeRunFinalizations.runId)))})`,
-      scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
-      scope?.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,
+  if (supportsPreparedStatements(db)) {
+    const shape: PendingRecoveryNoticeShape = `${scope ? 1 : 0}:${scope?.issueId ? 1 : 0}:${scope?.runId ? 1 : 0}:${after ? 1 : 0}`;
+    const params: Record<string, string> = {};
+    if (scope) {
+      params.companyId = scope.companyId;
+      if (scope.issueId) params.issueId = scope.issueId;
+      if (scope.runId) params.runId = scope.runId;
+    }
+    if (after) params.after = after;
+    return pendingNativeRecoveryNoticeStatements(db, shape).execute(params);
+  }
+  return db
+    .select({
+      id: nativeRunFinalizations.runId,
+      companyId: nativeRunFinalizations.companyId,
+      issueId: nativeRunFinalizations.issueId,
+    })
+    .from(issueRecoveryActions)
+    .innerJoin(nativeRunFinalizations, and(
+      eq(nativeRunFinalizations.companyId, issueRecoveryActions.companyId),
+      eq(nativeRunFinalizations.issueId, issueRecoveryActions.sourceIssueId),
+      eq(nativeRunFinalizations.runId, textAsUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)),
+    ))
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId),
+      eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+    ))
+    .innerJoin(issues, and(
+      eq(issues.id, nativeRunFinalizations.issueId),
+      eq(issues.companyId, nativeRunFinalizations.companyId),
+    ))
+    .innerJoin(nativeRunResults, and(
+      eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+      eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+      eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+      sql`${nativeRunResults.schemaStatus} = 'accepted'`,
+    ))
+    .where(and(
+      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+      sql`${issueRecoveryActions.kind} = 'active_run_watchdog'`,
+      scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
+      scope?.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
       scope?.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined,
       after ? gt(nativeRunFinalizations.runId, after) : undefined,
-    )).orderBy(asc(nativeRunFinalizations.runId)).limit(100);
+      sql`${nativeRunFinalizations.phase} = 'committed'`,
+      isNotNull(nativeRunFinalizations.resultId),
+      sql`${heartbeatRuns.runtimeMode} = 'native'`,
+      nativeRunnerOwnershipNotHeldCondition(),
+      matchingNoticePredicateForJoin(nativeRunFinalizations.runId),
+      not(pendingNativeStatusEffectsCondition(db)),
+      not(pendingNativeRunProjectionCondition(db)),
+    ))
+    .orderBy(asc(nativeRunFinalizations.runId))
+    .limit(100);
 }
 
 

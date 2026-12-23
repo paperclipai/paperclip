@@ -38,7 +38,10 @@ import {
   assertTaskWorkspaceExecutionAccess,
   assertTaskWorkspaceSourceProjectAccess,
 } from "./task-workspace-access.js";
-import { forbidden, conflict } from "../errors.js";
+import { forbidden, conflict, unprocessable } from "../errors.js";
+import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
+
+export { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
 
 export { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
 export type { WorkspaceWorkers } from "./project-workspace-provider.js";
@@ -58,6 +61,67 @@ function readPreparationPlacement(workspace: Workspace) {
   return placement;
 }
 type EnsureTaskWorkspace = (taskId: string, assertOwned: () => void) => Promise<void> | undefined;
+
+const OPEN_EXECUTION_WORKSPACE_STATUSES = new Set(["active", "idle", "in_review"]);
+const TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE = "task_workspace_binding_unavailable" as const;
+
+type PluginWorkspaceLifecycleState =
+  | "open"
+  | "retired"
+  | "removal_pending"
+  | "removed"
+  | "restoring"
+  | "closed";
+
+function classifyPluginWorkspaceLifecycle(
+  workspace: Pick<Workspace, "status" | "metadata">,
+): PluginWorkspaceLifecycleState {
+  if (workspace.metadata?.workspaceProviderRetired === true) return "retired";
+  if (workspace.metadata?.workspaceProviderRemoval) return "removal_pending";
+  if (workspace.metadata?.workspaceProviderRemoved === true) return "removed";
+  if (workspace.metadata?.workspaceProviderRestoration) return "restoring";
+  if (!OPEN_EXECUTION_WORKSPACE_STATUSES.has(workspace.status)) return "closed";
+  return "open";
+}
+
+/** Re-verify an apparently closed or removed plugin workspace under the lifecycle lock before failing permanently. */
+async function resolveOpenPluginWorkspaceBeforePlacement(
+  db: Db,
+  workspace: Workspace,
+  companyId: string,
+): Promise<Workspace> {
+  return withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(executionWorkspaces)
+      .where(
+        and(
+          eq(executionWorkspaces.id, workspace.id),
+          eq(executionWorkspaces.companyId, companyId),
+        ),
+      );
+    if (!current) {
+      throw unprocessable(
+        "Task execution workspace is unavailable; detach it before preparing",
+        { code: TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE },
+      );
+    }
+    const lifecycle = classifyPluginWorkspaceLifecycle(current);
+    if (lifecycle === "open") return current;
+    if (lifecycle === "retired") {
+      throw conflict("Workspace storage is retired or awaiting cleanup", {
+        code: TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE,
+      });
+    }
+    if (lifecycle === "removal_pending") {
+      throw conflict("Workspace storage is retired or awaiting cleanup");
+    }
+    throw unprocessable(
+      "Task execution workspace is archived or removed; reopen or detach it before preparing",
+      { code: TASK_WORKSPACE_BINDING_UNAVAILABLE_CODE },
+    );
+  });
+}
 
 export async function pluginWorkspaceSupportsMergeAncestry(db: Db, workers: WorkspaceWorkers | undefined, workspace: Workspace) {
   const pluginId = readWorkspaceProviderBinding(workspace.metadata)?.pluginId;
@@ -93,52 +157,85 @@ export async function preparePluginWorkspace(
     assertOwned?: () => void;
     acquireTaskLease?: (workspace: Pick<ExecutionWorkspace, "id" | "mode">) => Promise<{ leaseId: string; taskLease: TaskPlacement }>;
     onTaskPrepared?: (ensure: EnsureTaskWorkspace) => void;
+    mergeMetadata?: (prepared: Workspace) => Record<string, unknown>;
   },
 ) {
-  const [previous] = input.existingWorkspaceId
-    ? await db
-        .select()
-        .from(executionWorkspaces)
-        .where(
-          and(
-            eq(executionWorkspaces.id, input.existingWorkspaceId),
-            eq(executionWorkspaces.companyId, input.companyId),
-          ),
-        )
-    : [];
-  const [reservation] = input.fresh ? await db.select().from(executionWorkspaces).where(and(
-    eq(executionWorkspaces.companyId, input.companyId),
-    eq(executionWorkspaces.sourceIssueId, input.issueId!),
-    sql`${executionWorkspaces.metadata}#>>'{workspaceProviderFresh,attemptId}' = ${input.fresh.attemptId}`,
-  )).limit(1) : [];
+  const [[previous], [reservation], [prefetchedProject]] = await Promise.all([
+    input.existingWorkspaceId
+      ? db
+          .select()
+          .from(executionWorkspaces)
+          .where(
+            and(
+              eq(executionWorkspaces.id, input.existingWorkspaceId),
+              eq(executionWorkspaces.companyId, input.companyId),
+            ),
+          )
+      : Promise.resolve([]),
+    input.fresh
+      ? db
+          .select()
+          .from(executionWorkspaces)
+          .where(
+            and(
+              eq(executionWorkspaces.companyId, input.companyId),
+              eq(executionWorkspaces.sourceIssueId, input.issueId!),
+              sql`${executionWorkspaces.metadata}#>>'{workspaceProviderFresh,attemptId}' = ${input.fresh.attemptId}`,
+            ),
+          )
+          .limit(1)
+      : Promise.resolve([]),
+    input.projectId
+      ? db
+          .select()
+          .from(projects)
+          .where(
+            and(
+              eq(projects.id, input.projectId),
+              eq(projects.companyId, input.companyId),
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
   let existing = input.fresh ? reservation : previous;
-  if (input.verifyExisting && (!existing || existing.metadata?.workspaceProviderRemoved === true ||
-    existing.metadata?.workspaceProviderRestoration)) return null;
-  const prior = existing ?? previous;
   if (
-    existing?.metadata?.workspaceProviderRetired === true ||
-    existing?.metadata?.workspaceProviderRemoval
-  )
-    throw conflict("Workspace storage is retired or awaiting cleanup");
+    input.verifyExisting &&
+    (!existing || classifyPluginWorkspaceLifecycle(existing) !== "open")
+  ) {
+    return null;
+  }
+  let prior = existing ?? previous;
   if (!existing && (!input.projectId || !input.projectWorkspaceId)) return null;
+  // A fresh attempt starts from the project source, so storage the provider does not own does not decide it.
+  if (!input.fresh && prior && prior.providerType !== "plugin" && !readWorkspaceProviderBinding(prior.metadata) && !prior.metadata?.workspaceProviderOwner) return null;
+  if (
+    existing &&
+    (existing.providerType === "plugin" ||
+      existing.metadata?.workspaceProviderRetired === true ||
+      Boolean(existing.metadata?.workspaceProviderRemoval)) &&
+    classifyPluginWorkspaceLifecycle(existing) !== "open"
+  ) {
+    existing = await resolveOpenPluginWorkspaceBeforePlacement(db, existing, input.companyId);
+    if (!input.fresh) prior = existing;
+  }
   const saved = readWorkspaceProviderBinding(existing?.metadata);
   const priorBinding = readWorkspaceProviderBinding(prior?.metadata);
   const mode = input.fresh ? "isolated_workspace" : existing?.mode ?? input.mode,
     strategy = existing?.strategyType ?? input.strategy;
   const projectId = priorBinding?.projectId ?? input.projectId;
-  const [project] = projectId
-    ? await db
-        .select()
-        .from(projects)
-        .where(
-          and(
-            eq(projects.id, projectId),
-            eq(projects.companyId, input.companyId),
-          ),
-        )
-    : [];
-  // A fresh attempt starts from the project source, so storage the provider does not own does not decide it.
-  if (!input.fresh && prior && prior.providerType !== "plugin" && !priorBinding && !prior.metadata?.workspaceProviderOwner) return null;
+  const [project] = !projectId
+    ? []
+    : projectId === input.projectId
+      ? [prefetchedProject]
+      : await db
+          .select()
+          .from(projects)
+          .where(
+            and(
+              eq(projects.id, projectId),
+              eq(projects.companyId, input.companyId),
+            ),
+          );
   const owner = priorBinding?.pluginId ?? prior?.metadata?.workspaceProviderOwner ??
     (!existing && input.selectedProviderPluginId !== undefined ? input.selectedProviderPluginId :
       !existing && project ? (await effectiveProjectWorkspacePolicy(db, input.companyId, project.executionWorkspacePolicy, false))?.storageProviderPluginId : null);
@@ -168,7 +265,72 @@ export async function preparePluginWorkspace(
     throw conflict(
       "An existing local workspace cannot change storage providers",
     );
-  const selectedProvider = await requireWorkspaceProviderWorker(db, workers, input.companyId, pluginId, true);
+  const actor = {
+    type: "agent" as const,
+    source: "agent_jwt" as const,
+    companyId: input.companyId,
+    agentId: input.agentId,
+    runId: input.runId,
+    onBehalfOfUserId:
+      input.responsibleUserId === "local-board"
+        ? null
+        : input.responsibleUserId,
+  };
+  const authorize = async (workspaceId = existing?.id) => {
+    const [executionResult, projectResult, runResult] = await Promise.allSettled([
+      assertTaskWorkspaceExecutionAccess(db, actor, input.companyId, {
+        issueId: input.issueId!,
+        ...(workspaceId
+          ? { workspaceId }
+          : { projectWorkspaceId: input.projectWorkspaceId }),
+      }),
+      assertTaskWorkspaceSourceProjectAccess(
+        db,
+        actor,
+        input.companyId,
+        project.id,
+      ),
+      db
+        .select()
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.id, input.runId),
+            eq(heartbeatRuns.companyId, input.companyId),
+          ),
+        ),
+    ]);
+    if (executionResult.status === "rejected") throw executionResult.reason;
+    if (projectResult.status === "rejected") throw projectResult.reason;
+    if (runResult.status === "rejected") throw runResult.reason;
+    const [run] = runResult.value;
+    if (
+      !run ||
+      run.agentId !== input.agentId ||
+      ![run.issueId, run.nativeIssueId].includes(input.issueId!) ||
+      run.status !== "running"
+    )
+      throw forbidden("Workspace preparation no longer has an active run");
+  };
+  const [providerResult, authorizeResult, sourceRowsResult] = await Promise.allSettled([
+    requireWorkspaceProviderWorker(db, workers, input.companyId, pluginId, true),
+    authorize(),
+    db
+      .select()
+      .from(projectWorkspaces)
+      .where(
+        and(
+          eq(
+            projectWorkspaces.id,
+            saved?.projectWorkspaceId ?? input.projectWorkspaceId,
+          ),
+          eq(projectWorkspaces.projectId, project.id),
+          eq(projectWorkspaces.companyId, input.companyId),
+        ),
+      ),
+  ]);
+  if (providerResult.status === "rejected") throw providerResult.reason;
+  const selectedProvider = providerResult.value;
   if (input.environment) assertProjectStorageEnvironment(selectedProvider, input.environment);
   if (selectedProvider.manifestJson.capabilities.includes("projects.git-credentials")) {
     await ensureProjectGitAuthorization(db, { companyId: input.companyId, issueId: input.issueId,
@@ -186,61 +348,9 @@ export async function preparePluginWorkspace(
       "The storage plugin does not support this workspace mode or strategy",
     );
   }
-  const actor = {
-    type: "agent" as const,
-    source: "agent_jwt" as const,
-    companyId: input.companyId,
-    agentId: input.agentId,
-    runId: input.runId,
-    onBehalfOfUserId:
-      input.responsibleUserId === "local-board"
-        ? null
-        : input.responsibleUserId,
-  };
-  const authorize = async (workspaceId = existing?.id) => {
-    await assertTaskWorkspaceExecutionAccess(db, actor, input.companyId, {
-      issueId: input.issueId!,
-      ...(workspaceId
-        ? { workspaceId }
-        : { projectWorkspaceId: input.projectWorkspaceId }),
-    });
-    await assertTaskWorkspaceSourceProjectAccess(
-      db,
-      actor,
-      input.companyId,
-      project.id,
-    );
-    const [run] = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.id, input.runId),
-          eq(heartbeatRuns.companyId, input.companyId),
-        ),
-      );
-    if (
-      !run ||
-      run.agentId !== input.agentId ||
-      ![run.issueId, run.nativeIssueId].includes(input.issueId!) ||
-      run.status !== "running"
-    )
-      throw forbidden("Workspace preparation no longer has an active run");
-  };
-  await authorize();
-  const [source] = await db
-    .select()
-    .from(projectWorkspaces)
-    .where(
-      and(
-        eq(
-          projectWorkspaces.id,
-          saved?.projectWorkspaceId ?? input.projectWorkspaceId,
-        ),
-        eq(projectWorkspaces.projectId, project.id),
-        eq(projectWorkspaces.companyId, input.companyId),
-      ),
-    );
+  if (authorizeResult.status === "rejected") throw authorizeResult.reason;
+  if (sourceRowsResult.status === "rejected") throw sourceRowsResult.reason;
+  const [source] = sourceRowsResult.value;
   if (!source) throw conflict("Workspace repository source is unavailable");
   if (existing && !input.fresh && !input.verifyExisting && input.bindIssueWorkspace !== false
     && existing.projectId === project.id && existing.projectWorkspaceId === source.id) {
@@ -395,14 +505,12 @@ export async function preparePluginWorkspace(
       .where(eq(executionWorkspaces.id, workspace.id));
     if (
       !current ||
-      !["active", "idle", "in_review"].includes(current.status) ||
-      current.metadata?.workspaceProviderRetired === true ||
-      current.metadata?.workspaceProviderRemoval ||
+      classifyPluginWorkspaceLifecycle(current) !== "open" ||
       current.providerRef !== workspace.providerRef ||
       (current.metadata?.lifecycleGeneration ?? 0) !==
         (workspace.metadata?.lifecycleGeneration ?? 0)
     ) {
-      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: "plugin_workspace_lifecycle_changed" });
+      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE });
     }
     if (taskLease) await authorize(replacement ? workspace.id : undefined);
     const replacementScope = replacement && taskLease ? and(
@@ -438,6 +546,7 @@ export async function preparePluginWorkspace(
     const result = await callWorkspaceProvider(tx as unknown as Db, workers, {
       workspace,
       pluginId,
+      poolDb: db,
       runId: input.runId,
       agentId: input.agentId,
       taskLease,
@@ -474,17 +583,24 @@ export async function preparePluginWorkspace(
       return null;
     }
     (replacement?.assertOwned ?? input.assertOwned)?.();
-    await authorize();
-    const [currentProject] = await tx
-      .select()
-      .from(projects)
-      .where(eq(projects.id, project.id));
+    const [postAuthorizeResult, postProjectResult, postTaskResult] = await Promise.allSettled([
+      authorize(),
+      tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, project.id)),
+      tx
+        .select()
+        .from(issues)
+        .where(eq(issues.id, input.issueId!)),
+    ]);
+    if (postAuthorizeResult.status === "rejected") throw postAuthorizeResult.reason;
+    if (postProjectResult.status === "rejected") throw postProjectResult.reason;
+    const [currentProject] = postProjectResult.value;
     if (!currentProject || currentProject.archivedAt)
       throw conflict("Project was archived during workspace preparation");
-    const [task] = await tx
-      .select()
-      .from(issues)
-      .where(eq(issues.id, input.issueId!));
+    if (postTaskResult.status === "rejected") throw postTaskResult.reason;
+    const [task] = postTaskResult.value;
     if (!task || (bindIssueWorkspace && task.executionWorkspaceId !== workspace.id))
       throw conflict("Task workspace binding changed during preparation");
     if (replacementScope) {
@@ -495,6 +611,24 @@ export async function preparePluginWorkspace(
     }
     await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
     const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
+    const pluginMetadata: Record<string, unknown> = {
+      ...metadata,
+      workspaceProvider: result.binding,
+      workspaceProviderBaseSha: result.baseSha,
+      ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+      workspaceProviderSource: sourceInput,
+      workspaceProviderRemoved: false,
+      createdByRuntime: result.branchCreatedByRuntime,
+    };
+    const finalMetadata = input.mergeMetadata
+      ? input.mergeMetadata({
+          ...current,
+          providerRef: result.binding.workspaceRef,
+          branchName: result.branchName,
+          status: "active",
+          metadata: pluginMetadata,
+        })
+      : pluginMetadata;
     const [updated] = await tx
       .update(executionWorkspaces)
       .set({
@@ -503,15 +637,7 @@ export async function preparePluginWorkspace(
         status: "active",
         lastUsedAt: new Date(),
         updatedAt: new Date(),
-        metadata: {
-          ...metadata,
-          workspaceProvider: result.binding,
-          workspaceProviderBaseSha: result.baseSha,
-          ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
-          workspaceProviderSource: sourceInput,
-          workspaceProviderRemoved: false,
-          createdByRuntime: result.branchCreatedByRuntime,
-        },
+        metadata: finalMetadata,
       })
       .where(
         and(

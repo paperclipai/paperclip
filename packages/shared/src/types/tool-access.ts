@@ -217,6 +217,42 @@ export interface ToolConnection {
   grants?: ConnectionGrant[];
 }
 
+/**
+ * Narrow `config`/`transportConfig` projection returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export interface ToolConnectionPermissionsViewConfig {
+  sourceTemplateKey?: string;
+}
+
+/**
+ * Narrow projection of `ToolConnection` returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export type ToolConnectionPermissionsView = Pick<
+  ToolConnection,
+  | "id"
+  | "companyId"
+  | "applicationId"
+  | "name"
+  | "uid"
+  | "connectionKind"
+  | "connectionPurpose"
+  | "ownership"
+  | "transport"
+  | "authKind"
+  | "credentialSource"
+  | "credentialPolicy"
+  | "status"
+  | "enabled"
+  | "healthStatus"
+  | "createdByUserId"
+  | "installs"
+> & {
+  config?: ToolConnectionPermissionsViewConfig;
+  transportConfig: ToolConnectionPermissionsViewConfig;
+};
+
 export interface ConnectionGrant {
   id: string;
   companyId: string;
@@ -1317,10 +1353,14 @@ export interface ToolAppConnectionActionSummary {
 export type ToolOAuthClientRegistrationSource =
   "preconfigured" | "cimd" | "dcr" | "manual";
 
-/** Opaque managed-Cloud exchange; clients never treat the session as a URL. */
+/** Opaque managed-Cloud or plugin same-origin OAuth handoff; clients never treat the session as a URL. */
 export interface ToolOAuthHandoff {
-  kind: "paperclip_cloud";
+  kind: "paperclip_cloud" | "tenant_background";
   session: string;
+  /** Optional server-provided same-origin POST path for exchanging the handoff session. */
+  handoffPath?: string;
+  /** Optional server-provided same-origin path for reauthentication redirects. */
+  reauthPath?: string;
 }
 
 /**

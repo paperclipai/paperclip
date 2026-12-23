@@ -27,6 +27,7 @@ vi.mock("./cli-capabilities.js", async (importActual) => {
 import { readBundledClaudeCodeVersion } from "./cli-capabilities.js";
 import {
   buildClaudeAcpConfig,
+  createClaudeAcpCompactionLoopGuard,
   createClaudeAcpExecutor,
   createLocalClaudeAcpVersionCheck,
   nodeVersionMeetsClaudeAcpMinimum,
@@ -1389,7 +1390,7 @@ describe("claude_local ACP lane", () => {
     // Security regression for a workspace-restore write failure: the run log
     // is readable by any same-company actor, so the teardown must never write
     // the caught error's own message there — that message can carry the host
-    // workspace path. Force a real EACCES by making the workspace read-only,
+    // workspace path. Force a real EACCES by making the workspace unreadable,
     // and name it with a sentinel marker so any leak is easy to spot.
     const root = await makeTempRoot("paperclip-claude-acp-restore-failure-");
     const localCwd = path.join(root, "SENTINEL-HOST-PATH-marker", "worktree");
@@ -1401,9 +1402,8 @@ describe("claude_local ACP lane", () => {
     process.env.PAPERCLIP_INSTANCE_ID = "test";
 
     // The runtime writes a new file into the in-sandbox workspace during the
-    // turn, so the teardown's restore has something to copy back — and a new
-    // file is exactly what a read-only workspace directory rejects. The
-    // workspace turns read-only only after the turn's own writes (settings
+    // turn, so the teardown's restore has something to copy back. The
+    // workspace turns unreadable only after the turn's own writes (settings
     // seeded at startup, the sandbox-authored file) — the teardown restore
     // that runs after the turn is the write this test forces to fail.
     const runtime = new FakeRuntime({});
@@ -1415,7 +1415,7 @@ describe("claude_local ACP lane", () => {
         ...turn,
         result: (async () => {
           await fs.writeFile(path.join(remoteWorkspaceCwd, "from-sandbox.txt"), "synced", "utf8");
-          await fs.chmod(localCwd, 0o500);
+          await fs.chmod(localCwd, 0o000);
           return await turn.result;
         })(),
       };
@@ -1974,6 +1974,17 @@ describe("resolveClaudeAcpBillingIdentity", () => {
       ).toEqual({ provider: "openrouter", biller: "openrouter", billingType: "metered_api", preferRequestedModel: true });
     });
 
+    it("bills a Boundless connection to Boundless rather than OpenAI", () => {
+      expect(
+        resolveClaudeAcpBillingIdentity({
+          config: {
+            managedAiConnection: attribution({ provider: "openai", method: "api_key" }),
+            managedAiRouting: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us" },
+          },
+        }),
+      ).toEqual({ provider: "boundless", biller: "boundless", billingType: "metered_api", preferRequestedModel: true });
+    });
+
     it("bills a local-routing connection to its provider", () => {
       expect(
         resolveClaudeAcpBillingIdentity({
@@ -2052,5 +2063,20 @@ describe("resolveClaudeAcpBillingIdentity", () => {
       billingType: "metered_api",
       preferRequestedModel: true,
     });
+  });
+});
+
+describe("createClaudeAcpCompactionLoopGuard", () => {
+  it("trips on consecutive unproductive compactions and resets on progress or transient provider failures", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting failed: API Error: 529 Overloaded", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting completed.", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toMatchObject({
+      code: "context_window_exhausted",
+    });
+    expect(guard.isExhaustedFailureMessage?.("Prompt is too long")).toBe(true);
+    expect(guard.isExhaustedFailureMessage?.("Rate limit exceeded")).toBe(false);
   });
 });

@@ -8,6 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { healthRoutes } from "../routes/health.js";
 import * as devServerStatus from "../dev-server-status.js";
 import { serverVersion } from "../version.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
 
 const mockReadPersistedDevServerStatus = vi.hoisted(() => vi.fn());
 const testServerInfo = {
@@ -84,7 +85,16 @@ describe("GET /health", () => {
     const app = createApp();
     const res = await request(app).get("/health");
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ status: "ok", version: serverVersion, serverVersion: serverVersion, commit: testServerInfo.git.fullSha, serverInfo: testServerInfo });
+    expect(res.body).toEqual({
+      status: "ok",
+      version: serverVersion,
+      serverVersion: serverVersion,
+      commit: testServerInfo.git.fullSha,
+      serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
+    });
   }, 15_000);
 
   it("keeps the self-hosted health response byte-identical and omits cloud", async () => {
@@ -98,6 +108,9 @@ describe("GET /health", () => {
       serverVersion,
       commit: testServerInfo.git.fullSha,
       serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
     };
     expect(res.text).toBe(JSON.stringify(baseline));
     expect(Object.prototype.hasOwnProperty.call(res.body, "cloud")).toBe(false);
@@ -247,6 +260,9 @@ describe("GET /health", () => {
       commit: testServerInfo.git.fullSha,
       error: "database_unreachable",
       serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
     });
   });
 
@@ -646,6 +662,159 @@ describe("GET /health", () => {
       status: "ok",
       bootstrapStatus: "ready",
       bootstrapInviteActive: false,
+    });
+  });
+
+  it("omits version and serverVersion on 503 database outages for unauthenticated callers in authenticated mode", async () => {
+    const { healthRoutes } = await import("../routes/health.js");
+    const failingDb = {
+      execute: vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED")),
+    } as unknown as Db;
+
+    const anonApp = express();
+    anonApp.use((req, _res, next) => {
+      (req as any).actor = { type: "none", source: "none" };
+      next();
+    });
+    anonApp.use(
+      "/health",
+      healthRoutes(failingDb, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+      }),
+    );
+
+    const anonRes = await request(anonApp).get("/health").expect(503);
+    expect(anonRes.body).toEqual({
+      status: "unhealthy",
+      commit: testServerInfo.git.fullSha,
+      error: "database_unreachable",
+    });
+    expect(anonRes.body.version).toBeUndefined();
+    expect(anonRes.body.serverVersion).toBeUndefined();
+    expect(anonRes.body.serverInfo).toBeUndefined();
+    expect(anonRes.body.bootId).toBeUndefined();
+    expect(anonRes.body.processRole).toBeUndefined();
+    expect(anonRes.body.pid).toBeUndefined();
+
+    const boardApp = express();
+    boardApp.use((req, _res, next) => {
+      (req as any).actor = { type: "board", userId: "user-1", source: "session" };
+      next();
+    });
+    boardApp.use(
+      "/health",
+      healthRoutes(failingDb, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+      }),
+    );
+
+    const boardRes = await request(boardApp).get("/health").expect(503);
+    expect(boardRes.body).toEqual({
+      status: "unhealthy",
+      version: serverVersion,
+      serverVersion,
+      commit: testServerInfo.git.fullSha,
+      error: "database_unreachable",
+      serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
+    });
+  });
+
+  it("exposes bootId, processRole, and pid when exposeFullDetails is true and omits them when redacted", async () => {
+    const defaultApp = createApp(undefined, testServerInfo, undefined, {});
+    const defaultRes = await request(defaultApp).get("/health");
+    expect(defaultRes.status).toBe(200);
+    expect(defaultRes.body).toMatchObject({
+      bootId: currentControllerBootId(),
+      processRole: "all",
+      pid: process.pid,
+    });
+
+    const workerApp = createApp(createHealthyDb(), testServerInfo, undefined, {
+      PAPERCLIP_PROCESS_ROLE: "worker",
+    });
+    const workerRes = await request(workerApp).get("/health");
+    expect(workerRes.status).toBe(200);
+    expect(workerRes.body).toMatchObject({
+      bootId: currentControllerBootId(),
+      processRole: "worker",
+      pid: process.pid,
+    });
+
+    const invalidRoleApp = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_PROCESS_ROLE: "unknown-role",
+    });
+    const invalidRoleRes = await request(invalidRoleApp).get("/health");
+    expect(invalidRoleRes.status).toBe(200);
+    expect(invalidRoleRes.body.processRole).toBe("all");
+
+    const anonNoDbApp = express();
+    anonNoDbApp.use((req, _res, next) => {
+      (req as any).actor = { type: "none", source: "none" };
+      next();
+    });
+    anonNoDbApp.use(
+      "/health",
+      healthRoutes(undefined, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+        runtimeEnv: { PAPERCLIP_PROCESS_ROLE: "web" },
+      }),
+    );
+    const anonNoDbRes = await request(anonNoDbApp).get("/health");
+    expect(anonNoDbRes.status).toBe(200);
+    expect(anonNoDbRes.body.bootId).toBeUndefined();
+    expect(anonNoDbRes.body.processRole).toBeUndefined();
+    expect(anonNoDbRes.body.pid).toBeUndefined();
+  });
+
+  it("exposes features.interactiveDecisionViewsEnabled only when enabled on the instance", async () => {
+    const makeDb = (enableInteractiveDecisionViews: boolean): Db => {
+      const rows = [
+        {
+          id: "inst-1",
+          singletonKey: "default",
+          general: {},
+          experimental: { enableInteractiveDecisionViews },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ];
+      const queryResult = Object.assign(Promise.resolve(rows), {
+        limit: vi.fn().mockResolvedValue(rows),
+      });
+      const from = vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue(queryResult),
+        limit: vi.fn().mockResolvedValue(rows),
+      });
+      return {
+        execute: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+        select: vi.fn().mockReturnValue({ from }),
+      } as unknown as Db;
+    };
+
+    const disabledRes = await request(createApp(makeDb(false))).get("/health");
+    expect(disabledRes.status).toBe(200);
+    expect(disabledRes.body.features).toEqual({ companyDeletionEnabled: true });
+
+    const enabledRes = await request(createApp(makeDb(true))).get("/health");
+    expect(enabledRes.status).toBe(200);
+    expect(enabledRes.body.features).toEqual({
+      companyDeletionEnabled: true,
+      interactiveDecisionViewsEnabled: true,
     });
   });
 });

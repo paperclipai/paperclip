@@ -10,7 +10,9 @@ import {
   createApprovalSchema,
   createIssueInputSchema,
   issueThreadInteractionContinuationPolicySchema,
+  ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES,
   requestCheckboxConfirmationPayloadSchema,
+  requestDecisionViewPayloadSchema,
   requestConfirmationPayloadSchema,
   suggestTasksPayloadSchema,
   updateIssueSchema,
@@ -190,6 +192,18 @@ const createRequestCheckboxConfirmationToolSchema = z.object({
   payload: requestCheckboxConfirmationPayloadSchema,
 });
 
+const createRequestDecisionViewToolSchema = z.object({
+  issueId: issueIdSchema,
+  idempotencyKey: z.string().trim().max(255).nullable().optional(),
+  sourceCommentId: z.string().guid().nullable().optional(),
+  sourceRunId: z.string().guid().nullable().optional(),
+  title: z.string().trim().max(240).nullable().optional(),
+  summary: z.string().trim().max(1000).nullable().optional(),
+  resolverPolicy: z.enum(ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES).optional(),
+  continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
+  payload: requestDecisionViewPayloadSchema,
+});
+
 const approvalDecisionSchema = z.object({
   approvalId: approvalIdSchema,
   action: z.enum(["approve", "reject", "requestRevision", "resubmit"]),
@@ -267,8 +281,20 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
   };
 }
 
-export function createToolDefinitions(client: PaperclipApiClient): ToolDefinition[] {
-  return [
+export interface CreateToolDefinitionsOptions {
+  /**
+   * When true, exposes the experimental `paperclipRequestDecisionView` tool.
+   * Defaults to false so agents do not receive the tool unless the instance's
+   * `enableInteractiveDecisionViews` experimental flag is turned on.
+   */
+  enableInteractiveDecisionViews?: boolean;
+}
+
+export function createToolDefinitions(
+  client: PaperclipApiClient,
+  options: CreateToolDefinitionsOptions = {},
+): ToolDefinition[] {
+  const allTools: ToolDefinition[] = [
     makeTool(
       "connections_search",
       CONNECTIONS_SEARCH_TOOL_DESCRIPTION,
@@ -599,6 +625,18 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
         }),
     ),
     makeTool(
+      "paperclipRequestDecisionView",
+      "Create an interactive sandboxed decision view (request_decision_view) on an issue when the user needs to review/edit multiple items side-by-side (copy, replies, visual picks, diffs, budgets). Use pre-injected .pv-* classes + var(--pv-*) tokens, never duplicate Paperclip's header/footer/submit, keep default inline view <=560px, and call window.paperclip.setDraft({ value, summary, valid }). See references/decision-view-design-guide.md for patterns.",
+      createRequestDecisionViewToolSchema,
+      async ({ issueId, ...body }) =>
+        client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
+          body: {
+            kind: "request_decision_view",
+            ...body,
+          },
+        }),
+    ),
+    makeTool(
       "paperclipUpsertIssueDocument",
       "Create or update an issue document",
       upsertDocumentToolSchema,
@@ -688,4 +726,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
       },
     ),
   ];
+  return options.enableInteractiveDecisionViews === true
+    ? allTools
+    : allTools.filter((tool) => tool.name !== "paperclipRequestDecisionView");
 }

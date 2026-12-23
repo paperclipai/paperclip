@@ -2,7 +2,20 @@ import os from "node:os";
 import { Worker } from "node:worker_threads";
 import type { AgentAvatarRequest } from "./agent-avatars.js";
 
-type Job = { request: AgentAvatarRequest; resolve: (png: Buffer) => void; reject: (error: Error) => void };
+type Job = {
+  key?: string;
+  priority: AgentAvatarRenderPriority;
+  request: AgentAvatarRequest;
+  resolve: (png: Buffer) => void;
+  reject: (error: Error) => void;
+};
+
+export type AgentAvatarRenderPriority = "high" | "low";
+
+export interface AgentAvatarRenderOptions {
+  priority?: AgentAvatarRenderPriority;
+  key?: string;
+}
 
 export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 15 * 60_000;
 export const DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY = Math.min(4, Math.max(2, os.availableParallelism()));
@@ -67,11 +80,14 @@ export function createAgentAvatarPool(
     typeof concurrencyOrOptions === "number"
       ? { concurrency: concurrencyOrOptions }
       : concurrencyOrOptions;
-  const concurrency = options.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY));
+  const lowConcurrencyCap = Math.max(1, concurrency - 1);
   const maxQueue = options.maxQueue ?? 64;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS;
-  const queue: Job[] = [];
+  const highQueue: Job[] = [];
+  const lowQueue: Job[] = [];
   let active = 0;
+  let activeHigh = 0;
   const idle: Worker[] = [];
   const timers = new Map<Worker, ReturnType<typeof setTimeout>>();
   const workers = new Set<Worker>();
@@ -100,22 +116,32 @@ export function createAgentAvatarPool(
     }, Math.max(1, idleTimeoutMs));
     timer.unref(); timers.set(worker, timer);
   }
-  function prewarm(): boolean {
-    if (closed || concurrency <= 0 || workers.size > 0) return false;
-    let worker: Worker;
-    try { worker = spawn(); }
-    catch { return false; }
-    parkIdle(worker);
-    return true;
+  function prewarm(count = 1): boolean {
+    const targetCount = Math.min(concurrency, Math.max(0, Math.floor(count)));
+    if (closed || targetCount <= 0 || workers.size >= targetCount) return false;
+    let spawned = false;
+    while (workers.size < targetCount) {
+      let worker: Worker;
+      try { worker = spawn(); }
+      catch { break; }
+      parkIdle(worker);
+      spawned = true;
+    }
+    return spawned;
   }
   function drain() {
-    while (!closed && active < concurrency && queue.length) {
-      const job = queue.shift()!;
+    while (
+      !closed
+      && active < concurrency
+      && (highQueue.length > 0 || (activeHigh === 0 && active < lowConcurrencyCap && lowQueue.length > 0))
+    ) {
+      const job = highQueue.shift() ?? lowQueue.shift()!;
       let worker: Worker;
       try { worker = idle.pop() ?? spawn(); }
       catch (error) { job.reject(error instanceof Error ? error : new Error(String(error))); continue; }
       clearTimeout(timers.get(worker)); timers.delete(worker);
       worker.ref(); active++;
+      if (job.priority === "high") activeHigh++;
       let finished = false;
       const timeout = setTimeout(() => finish(new Error("Avatar rendering timed out")), 15_000);
       const onError = (error: Error) => finish(error);
@@ -126,6 +152,7 @@ export function createAgentAvatarPool(
       function finish(error?: Error, png?: Uint8Array) {
         if (finished) return;
         finished = true; clearTimeout(timeout); active--;
+        if (job.priority === "high") activeHigh--;
         worker.off("message", onMessage); worker.off("error", onError); worker.off("exit", onExit);
         if (error || closed) {
           workers.delete(worker); void worker.terminate();
@@ -142,23 +169,53 @@ export function createAgentAvatarPool(
   }
   async function close() {
     closed = true;
-    for (const job of queue.splice(0)) job.reject(new Error("Avatar pool closed"));
+    for (const job of highQueue.splice(0)) job.reject(new Error("Avatar pool closed"));
+    for (const job of lowQueue.splice(0)) job.reject(new Error("Avatar pool closed"));
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     idle.length = 0;
-    await Promise.all([...workers].map(worker => worker.terminate()));
+    const toTerminate = [...workers];
+    workers.clear();
+    await Promise.all(toTerminate.map(worker => worker.terminate()));
   }
   if (options?.prewarmOnCreate) {
     prewarm();
   }
   return {
-    render(request: AgentAvatarRequest): Promise<Buffer> {
-      if (closed || queue.length >= maxQueue) return Promise.reject(new Error("Avatar renderer is busy"));
-      return new Promise((resolve, reject) => { queue.push({ request, resolve, reject }); drain(); });
+    render(request: AgentAvatarRequest, renderOptions?: AgentAvatarRenderOptions): Promise<Buffer> {
+      const priority = renderOptions?.priority ?? "high";
+      if (closed) return Promise.reject(new Error("Avatar renderer is busy"));
+      const totalQueued = highQueue.length + lowQueue.length;
+      if (priority === "low") {
+        if (totalQueued >= maxQueue) return Promise.reject(new Error("Avatar renderer is busy"));
+      } else if (totalQueued >= maxQueue) {
+        if (lowQueue.length > 0) {
+          lowQueue.pop()!.reject(new Error("Avatar renderer is busy"));
+        } else {
+          return Promise.reject(new Error("Avatar renderer is busy"));
+        }
+      }
+      return new Promise((resolve, reject) => {
+        const job: Job = { key: renderOptions?.key, priority, request, resolve, reject };
+        if (priority === "low") lowQueue.push(job);
+        else highQueue.push(job);
+        drain();
+      });
+    },
+    promote(key: string): boolean {
+      if (closed) return false;
+      const index = lowQueue.findIndex((job) => job.key === key);
+      if (index < 0) return false;
+      const [job] = lowQueue.splice(index, 1);
+      job!.priority = "high";
+      highQueue.push(job!);
+      drain();
+      return true;
     },
     prewarm,
     close,
     dispose: close,
+    get concurrency() { return concurrency; },
     get workerCount() { return workers.size; },
     get idleCount() { return idle.length; },
   };

@@ -90,7 +90,7 @@ describe("TaskChatBubble media preview thumbnails", () => {
 
     expect(imgs[2]?.getAttribute("src")).toBe("https://cdn.example.test/shot.png");
 
-    // Clicking the thumbnail still opens the lightbox at full resolution (unresized)
+    // Clicking the thumbnail opens the lightbox at ?size=1600 fit preview and keeps Zoom-in full-res.
     const openButton = mediaGrid!.querySelector<HTMLButtonElement>('button[aria-label="Open Shot 1"]');
     expect(openButton).not.toBeNull();
     await act(async () => {
@@ -100,6 +100,12 @@ describe("TaskChatBubble media preview thumbnails", () => {
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog).not.toBeNull();
     const lightboxImg = dialog!.querySelector<HTMLImageElement>('img[alt="Shot 1"]');
+    expect(lightboxImg?.getAttribute("src")).toBe("/api/attachments/att-1/content?size=1600");
+    const zoomInBtn = dialog!.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]');
+    expect(zoomInBtn).not.toBeNull();
+    await act(async () => {
+      zoomInBtn!.click();
+    });
     expect(lightboxImg?.getAttribute("src")).toBe("/api/attachments/att-1/content");
   });
 });

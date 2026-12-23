@@ -93,7 +93,9 @@ export function grokBotRoutes(db: Db, resource: LiveOrigin) {
   });
   router.delete(path, async (req, res) => {
     const { companyId, agentId, operatorId } = await scope(req, true);
-    await broker.revoke(companyId, agentId, operatorId); res.status(204).end();
+    const expectedBindingId = z.uuid().optional().parse(req.query.expectedBindingId);
+    await broker.revoke(companyId, agentId, operatorId, undefined, expectedBindingId);
+    res.status(204).end();
   });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error: unknown) => void) => next(error instanceof McpOAuthError ? new HttpError(error.status, error.message) : error));
   return router;

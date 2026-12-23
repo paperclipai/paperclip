@@ -4,6 +4,8 @@ import { ghFetch } from "./github-fetch.js";
 import type { ProjectRepository, ProjectWorkspace } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { isConnectionGrantAudienceAllowed } from "./tool-gateway.js";
+import { RepositoryCatalogUnavailableError } from "./repository-catalog-unavailable-error.js";
+import { readGitHubRepositoryCatalogFailure } from "./tool-access/github-repository-catalog-failure.js";
 
 export function canBrowseProjectRepositoryGrant(input: {
   grant: { status: string; kind: string; subjectUserId: string | null };
@@ -63,9 +65,47 @@ export function normalizeProjectRepositoryUrl(value: string): { fullName: string
   return { fullName: path.slice(1), url: `https://github.com${path}` };
 }
 
+const PUBLIC_REPO_DISCOVERY_TTL_MS = 5 * 60_000;
+const PUBLIC_REPO_DISCOVERY_MAX_ENTRIES = 256;
+const REPOSITORY_VISIBILITY_UNAVAILABLE =
+  "Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.";
+
+type PublicRepoDiscoveryEntry = {
+  kind: "public" | "unavailable";
+  expiresAt: number;
+};
+
+const publicRepoDiscoveryCache = new Map<string, PublicRepoDiscoveryEntry>();
+const publicRepoDiscoveryInFlight = new Map<string, Promise<boolean>>();
+
+export function resetPublicRepositoryDiscoveryCacheForTest(): void {
+  publicRepoDiscoveryCache.clear();
+  publicRepoDiscoveryInFlight.clear();
+}
+
+function setPublicRepoDiscoveryCacheEntry(key: string, kind: PublicRepoDiscoveryEntry["kind"]): void {
+  const now = Date.now();
+  publicRepoDiscoveryCache.delete(key);
+  if (publicRepoDiscoveryCache.size >= PUBLIC_REPO_DISCOVERY_MAX_ENTRIES) {
+    for (const [entryKey, entry] of publicRepoDiscoveryCache) {
+      if (entry.expiresAt <= now) publicRepoDiscoveryCache.delete(entryKey);
+    }
+  }
+  while (publicRepoDiscoveryCache.size >= PUBLIC_REPO_DISCOVERY_MAX_ENTRIES) {
+    const oldestKey = publicRepoDiscoveryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    publicRepoDiscoveryCache.delete(oldestKey);
+  }
+  publicRepoDiscoveryCache.set(key, { kind, expiresAt: now + PUBLIC_REPO_DISCOVERY_TTL_MS });
+}
+
 /** Use the freshest active catalog visibility (the UI lock), then retained selections. Legacy URL-only
  * sources need anonymous discovery; unknown visibility must never start a private clone. */
-export async function loadProjectRepositoryVisibility(db: import("@paperclipai/db").Db, companyId: string) {
+export async function loadProjectRepositoryVisibility(
+  db: import("@paperclipai/db").Db,
+  companyId: string,
+  options?: { bypassDiscoveryCache?: boolean },
+) {
   const catalogs = await db.select({
     github: sql<NonNullable<typeof connectionGrants.$inferSelect.providerTenant>["github"]>`${connectionGrants.providerTenant}->'github'`,
   })
@@ -92,6 +132,7 @@ export async function loadProjectRepositoryVisibility(db: import("@paperclipai/d
       visibility.set(name, entry);
     }
   }
+  const bypassDiscoveryCache = options?.bypassDiscoveryCache === true;
   const discoveries = new Map<string, Promise<boolean>>();
   return async (workspace: Pick<ProjectWorkspace, "repoUrl" | "metadata">): Promise<boolean> => {
     const repo = normalizeProjectRepositoryUrl(workspace.repoUrl!);
@@ -104,7 +145,7 @@ export async function loadProjectRepositoryVisibility(db: import("@paperclipai/d
     if (entry && !entry.conflicting) return entry.legacy;
     let discovery = discoveries.get(name);
     if (!discovery) {
-      discovery = discoverPublicProjectRepository(repo.fullName);
+      discovery = discoverPublicProjectRepository(repo.fullName, { bypassCache: bypassDiscoveryCache });
       discoveries.set(name, discovery);
     }
     return discovery;
@@ -116,16 +157,68 @@ export async function projectRepositoryIsPrivate(
   companyId: string,
   workspace: Pick<ProjectWorkspace, "repoUrl" | "metadata">,
 ): Promise<boolean> {
-  return (await loadProjectRepositoryVisibility(db, companyId))(workspace);
+  return (await loadProjectRepositoryVisibility(db, companyId, { bypassDiscoveryCache: true }))(workspace);
 }
 
-async function discoverPublicProjectRepository(fullName: string): Promise<boolean> {
+async function fetchPublicProjectRepository(fullName: string, key: string): Promise<boolean> {
   const response = await ghFetch(`https://api.github.com/repos/${fullName}`, {
     headers: { Accept: "application/vnd.github+json" }, redirect: "error", signal: AbortSignal.timeout(10_000),
   });
   if (response.ok) {
     const result = await response.json() as { full_name?: string; private?: boolean };
-    if (result.full_name?.toLowerCase() === fullName.toLowerCase() && result.private === false) return false;
+    if (result.full_name?.toLowerCase() === key && result.private === false) {
+      setPublicRepoDiscoveryCacheEntry(key, "public");
+      return false;
+    }
+    setPublicRepoDiscoveryCacheEntry(key, "unavailable");
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
   }
-  throw unprocessable("Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.");
+  await response.body?.cancel().catch(() => {});
+  if (response.status === 404) {
+    setPublicRepoDiscoveryCacheEntry(key, "unavailable");
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
+  }
+  const catalogFailure = readGitHubRepositoryCatalogFailure(response);
+  if (catalogFailure) {
+    throw Object.assign(unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE), { cause: catalogFailure });
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_auth_required" });
+  }
+  if (response.status >= 400 && response.status < 500) {
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
+  }
+  throw Object.assign(unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE), {
+    cause: new RepositoryCatalogUnavailableError(),
+  });
+}
+
+async function discoverPublicProjectRepository(
+  fullName: string,
+  options?: { bypassCache?: boolean },
+): Promise<boolean> {
+  const key = fullName.toLowerCase();
+  if (!options?.bypassCache) {
+    const cached = publicRepoDiscoveryCache.get(key);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        // Refresh insertion order for LRU eviction.
+        publicRepoDiscoveryCache.delete(key);
+        publicRepoDiscoveryCache.set(key, cached);
+        if (cached.kind === "public") return false;
+        throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
+      }
+      publicRepoDiscoveryCache.delete(key);
+    }
+    const existing = publicRepoDiscoveryInFlight.get(key);
+    if (existing) return existing;
+    const request = fetchPublicProjectRepository(fullName, key).finally(() => {
+      if (publicRepoDiscoveryInFlight.get(key) === request) {
+        publicRepoDiscoveryInFlight.delete(key);
+      }
+    });
+    publicRepoDiscoveryInFlight.set(key, request);
+    return request;
+  }
+  return fetchPublicProjectRepository(fullName, key);
 }

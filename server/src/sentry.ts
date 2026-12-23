@@ -73,7 +73,6 @@
 import os from "node:os";
 import type { HeartbeatRunStatus } from "@paperclipai/shared";
 import { AdapterStopTimeoutError } from "./services/adapter-stop-timeout.js";
-import { CloudPortfolioError } from "./services/cloud-portfolio-error.js";
 import { SecretSensitiveRequestError } from "./middleware/secret-sensitive-request-error.js";
 import { storageFailureDiagnosticsFor } from "./storage/failure-diagnostics.js";
 import { oauthProviderFailureDiagnosticsFor } from "./services/tool-access/oauth/provider-failure-diagnostics.js";
@@ -148,14 +147,6 @@ export function captureException(error: unknown, reference?: SentryRunReference)
       sentryHandle.captureException(exception, {
         tags: { ...tags, error_code: "adapter_stop_unconfirmed" },
         contexts: { adapter_stop: { ...error.diagnostics } },
-        fingerprint: ["{{ default }}"],
-      });
-    } else if (error instanceof CloudPortfolioError) {
-      const exception = new Error(error.message);
-      exception.stack = error.stack;
-      sentryHandle.captureException(exception, {
-        tags: { ...tags, error_code: "cloud_portfolio_failure" },
-        contexts: { cloud_portfolio: { ...CloudPortfolioError.diagnosticsFor(error) } },
         fingerprint: ["{{ default }}"],
       });
     } else if (error instanceof SecretSensitiveRequestError) {
@@ -285,8 +276,13 @@ function captureRunFailureEvent(event: RunFailureEvent): string | null {
     // A withScope mutation can then persist into unrelated later captures.
     // Pass these fields on this event only; do not mutate the ambient scope.
     const diagnostics = event.diagnostics;
+    // An error that opts in with `groupsUncodedCause` names the failure when the
+    // deepest cause has no code at all; that cause stays in the exception chain.
+    const deepestException = diagnostics?.exceptions.at(-1);
+    const coveringCode = deepestException && deepestException.code === undefined
+      ? diagnostics?.exceptions.findLast(entry => entry.groupsUncodedCause)?.code : undefined;
     const rootCodeCandidate = diagnostics?.execution.originalFailureCode ??
-      diagnostics?.exceptions.at(-1)?.code;
+      deepestException?.code ?? coveringCode;
     const rootErrorCode = typeof rootCodeCandidate === "string" && /^[a-zA-Z][a-zA-Z0-9_]{1,99}$/.test(rootCodeCandidate)
       ? rootCodeCandidate : undefined;
     const runErrorCode = typeof event.runErrorCode === "string" && /^[a-zA-Z][a-zA-Z0-9_]{1,99}$/.test(event.runErrorCode)

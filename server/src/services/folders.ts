@@ -13,6 +13,7 @@ import type {
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 
 const MAX_FOLDER_DEPTH = 4;
+const MAX_ANCESTOR_WALK_DEPTH = 64;
 const RESERVED_ROOT_SLUGS = new Set(["bundled", "my", "projects"]);
 const RESERVED_CHILD_ROOT_SYSTEM_KEYS = new Set(["my", "projects"]);
 
@@ -180,44 +181,6 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return result;
   }
 
-  function bundledCategoriesNeedReconciliation(
-    views: Folder[],
-    usedFolderIds: Set<string>,
-    assignments: Array<{ folderId: string | null; categoryLabel: string }>,
-  ): boolean {
-    const bundledRoot = views.find((folder) => folder.kind === "skill" && folder.systemKey === "bundled") ?? null;
-    const bySystemKey = new Map<string, Folder>();
-    const parentIds = new Set<string>();
-    for (const folder of views) {
-      if (folder.systemKey && !bySystemKey.has(folder.systemKey)) {
-        bySystemKey.set(folder.systemKey, folder);
-      }
-      if (folder.parentId) parentIds.add(folder.parentId);
-    }
-    const retainedSystemKeys = new Set<string>();
-    for (const assignment of assignments) {
-      if (!bundledRoot) return true;
-      const name = normalizeName(assignment.categoryLabel);
-      const systemKey = `bundled:${normalizeFolderSlug(assignment.categoryLabel)}`;
-      retainedSystemKeys.add(systemKey);
-      const target = bySystemKey.get(systemKey);
-      if (!target || target.name !== name || assignment.folderId !== target.id) return true;
-    }
-    if (!bundledRoot) return false;
-    for (const folder of views) {
-      if (
-        folder.parentId === bundledRoot.id
-        && folder.systemKey?.startsWith("bundled:")
-        && !retainedSystemKeys.has(folder.systemKey)
-        && !usedFolderIds.has(folder.id)
-        && !parentIds.has(folder.id)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   async function listViews(companyId: string, kind: FolderKind): Promise<Folder[]> {
     const folderRows = await getRows(companyId, kind);
     const views = buildFolderViews(folderRows);
@@ -248,19 +211,50 @@ export function folderService(db: Db, mutationLockHeld = false) {
   }
 
   async function isBundledFolder(companyId: string, folderId: string) {
-    let current = await getFolder(companyId, folderId);
-    const visited = new Set<string>();
-    while (current) {
-      if (current.systemKey === "bundled") return true;
-      if (!current.parentId || visited.has(current.id)) return false;
-      visited.add(current.id);
-      current = await getFolder(companyId, current.parentId);
-    }
-    return false;
+    const [row] = await db.execute<{ isBundled: boolean }>(sql`
+      with recursive ancestors(id, parent_id, system_key, visited, depth) as (
+        select
+          f.id,
+          f.parent_id,
+          f.system_key,
+          array[f.id] as visited,
+          1 as depth
+        from ${folders} f
+        where f.company_id = ${companyId}
+          and f.id = ${folderId}
+        union all
+        select
+          p.id,
+          p.parent_id,
+          p.system_key,
+          a.visited || p.id,
+          a.depth + 1
+        from ancestors a
+        join ${folders} p
+          on p.id = a.parent_id
+          and p.company_id = ${companyId}
+        where a.parent_id is not null
+          and a.system_key is distinct from 'bundled'
+          and a.depth < ${MAX_ANCESTOR_WALK_DEPTH}
+          and not (p.id = any(a.visited))
+      )
+      select exists (
+        select 1
+        from ancestors
+        where system_key = 'bundled'
+      ) as "isBundled"
+    `);
+    return Boolean(row?.isBundled);
+  }
+
+  async function isFolderInBundledTree(companyId: string, folder: Folder) {
+    if (folder.systemKey === "bundled") return true;
+    if (!folder.parentId) return false;
+    return isBundledFolder(companyId, folder.parentId);
   }
 
   async function assertMutableFolder(companyId: string, folder: Folder) {
-    if (folder.systemKey || await isBundledFolder(companyId, folder.id)) {
+    if (folder.systemKey || await isFolderInBundledTree(companyId, folder)) {
       throw forbidden("System-managed folders cannot be changed");
     }
   }
@@ -269,7 +263,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
     if (!parentId) return null;
     const parent = await getFolder(companyId, parentId);
     if (!parent || parent.kind !== kind) throw notFound("Parent folder not found");
-    if (await isBundledFolder(companyId, parent.id)) throw forbidden("Bundled folders are read-only");
+    if (await isFolderInBundledTree(companyId, parent)) throw forbidden("Bundled folders are read-only");
     if (
       parent.kind === "skill"
       && parent.parentId === null
@@ -425,7 +419,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
   async function validateSkillFolder(companyId: string, folderId: string, options?: { allowBundled?: boolean }) {
     const folder = await getFolder(companyId, folderId);
     if (!folder || folder.kind !== "skill") throw notFound("Skill folder not found");
-    if (!options?.allowBundled && await isBundledFolder(companyId, folder.id)) {
+    if (!options?.allowBundled && await isFolderInBundledTree(companyId, folder)) {
       throw forbidden("Bundled folders are read-only");
     }
     return folder;
@@ -436,7 +430,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
       const target = await getFolder(companyId, input.folderId);
       if (!target) throw notFound("Folder not found");
       if (target.kind !== input.kind) throw unprocessable("Folder kind must match item kind");
-      if (await isBundledFolder(companyId, target.id)) throw forbidden("Bundled folders are read-only");
+      if (await isFolderInBundledTree(companyId, target)) throw forbidden("Bundled folders are read-only");
     }
     if (input.kind === "routine") {
       const row = await db
@@ -687,7 +681,6 @@ export function folderService(db: Db, mutationLockHeld = false) {
     list,
     listViews,
     descendantIdsFromViews,
-    bundledCategoriesNeedReconciliation,
     create,
     update,
     moveFolder,

@@ -1,28 +1,22 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useBrowserTimeZoneSync } from "@/hooks/useBrowserTimeZoneSync";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
-import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
+import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
 import { Sidebar } from "./Sidebar";
-import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
-import { CompanySettingsNav } from "./access/CompanySettingsNav";
-import { AppsMobileNav, AppsSidebar, appsRouteHasMobileNav, useAppsDeveloperTabs } from "./AppsSidebar";
-import { appsRouteHasRail } from "../pages/apps/apps-rail";
-import { AppDetailMobileNav, AppDetailSidebar } from "./AppConnectionSidebar";
-import { AgentContextualMobileNav, AgentContextualSidebar } from "./AgentContextualSidebar";
-import { SkillsContextualSidebar } from "./SkillsContextualSidebar";
+import { appsRouteHasMobileNav, appsRouteHasRail, hasAppsDeveloperTabs } from "../pages/apps/apps-rail";
 import { BreadcrumbBar } from "./BreadcrumbBar";
 import { PropertiesPanel } from "./PropertiesPanel";
-import { CommandPalette } from "./CommandPalette";
-import { KeyboardShortcutsCheatsheet } from "./KeyboardShortcutsCheatsheet";
+import { DeferredCommandPalette } from "./DeferredCommandPalette";
 import { ToastViewport } from "./ToastViewport";
 import { AnnouncementWell } from "./AnnouncementWell";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
@@ -35,6 +29,7 @@ import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
+import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
 import { SidebarConnectApps } from "./SidebarConnectApps";
@@ -72,8 +67,71 @@ import { NotFoundPage } from "../pages/NotFound";
 import { PluginSlotMount, resolveRouteSidebarSlot, usePluginSlots } from "../plugins/slots";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
+const DesignSandboxSidebar = lazy(() =>
+  import("./DesignSandboxSidebar").then((module) => ({ default: module.DesignSandboxSidebar })),
+);
+const KeyboardShortcutsCheatsheet = lazy(() =>
+  import("./KeyboardShortcutsCheatsheet").then((module) => ({ default: module.KeyboardShortcutsCheatsheet })),
+);
+const AppDetailSidebar = lazy(() =>
+  import("./AppConnectionSidebar").then((module) => ({ default: module.AppDetailSidebar })),
+);
+const AppDetailMobileNav = lazy(() =>
+  import("./AppConnectionSidebar").then((module) => ({ default: module.AppDetailMobileNav })),
+);
+const CompanySettingsSidebar = lazy(() =>
+  import("./CompanySettingsSidebar").then((module) => ({ default: module.CompanySettingsSidebar })),
+);
+const CompanySettingsNav = lazy(() =>
+  import("./access/CompanySettingsNav").then((module) => ({ default: module.CompanySettingsNav })),
+);
+const AppsSidebar = lazy(() =>
+  import("./AppsSidebar").then((module) => ({ default: module.AppsSidebar })),
+);
+const AppsMobileNav = lazy(() =>
+  import("./AppsSidebar").then((module) => ({ default: module.AppsMobileNav })),
+);
+const AgentContextualSidebar = lazy(() =>
+  import("./AgentContextualSidebar").then((module) => ({ default: module.AgentContextualSidebar })),
+);
+const AgentContextualMobileNav = lazy(() =>
+  import("./AgentContextualSidebar").then((module) => ({ default: module.AgentContextualMobileNav })),
+);
+const SkillsContextualSidebar = lazy(() =>
+  import("./SkillsContextualSidebar").then((module) => ({ default: module.SkillsContextualSidebar })),
+);
+
 function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefined): string | null {
   return getCompanyPathSegments(pathname, companyPrefix)[0]?.toLowerCase() ?? null;
+}
+
+function PrimarySidebarSlot({
+  showContextual,
+  secondarySidebar,
+  visibleClassName,
+  children,
+}: {
+  showContextual: boolean;
+  secondarySidebar: ReactNode;
+  visibleClassName: string;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      {showContextual ? (
+        <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
+      ) : null}
+      <div
+        className={showContextual ? "hidden" : visibleClassName}
+        inert={showContextual}
+        aria-hidden={showContextual || undefined}
+      >
+        <OverlayVisibilityProvider visible={!showContextual}>
+          {children}
+        </OverlayVisibilityProvider>
+      </div>
+    </>
+  );
 }
 
 const RESERVED_APP_SUBPATHS = new Set([
@@ -161,7 +219,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const useInsetTaskDetailHeader = useStreamlinedTaskDetailShell && !isAgentChatRoute;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
-  const appsDeveloperTabs = useAppsDeveloperTabs();
+  const showAppsDeveloperTabs = hasAppsDeveloperTabs();
   const appDetailApplicationId =
     isAppsRoute && companyPathSegments[1]?.toLowerCase() === "app" && companyPathSegments[2]
       ? companyPathSegments[2]
@@ -217,13 +275,21 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   // exceptions in Streamlined UI: their local navigation is a second rail
   // beside the persistent company nav.
   const sharedSecondarySidebar = isCompanySettingsRoute ? (
-    <CompanySettingsSidebar />
+    <Suspense fallback={null}>
+      <CompanySettingsSidebar />
+    </Suspense>
   ) : !streamlinedUiEnabled && shellRoute.builtInContextualSurface === "skills" ? (
-    <SkillsContextualSidebar />
+    <Suspense fallback={null}>
+      <SkillsContextualSidebar />
+    </Suspense>
   ) : appDetailApplicationId ? (
-    <AppDetailSidebar kind="application" applicationId={appDetailApplicationId} />
-  ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0) ? (
-    <AppsSidebar />
+    <Suspense fallback={null}>
+      <AppDetailSidebar kind="application" applicationId={appDetailApplicationId} />
+    </Suspense>
+  ) : appsRouteHasRail(companyPathSegments, showAppsDeveloperTabs) ? (
+    <Suspense fallback={null}>
+      <AppsSidebar />
+    </Suspense>
   ) : routeSidebarSlot ? (
     streamlinedUiEnabled ? (
       <ContextualSidebarFrame
@@ -247,22 +313,32 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     )
   ) : null;
   const secondarySidebar = isAgentChatRoute ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
-    <AgentContextualSidebar agentRef={agentId} />
+    <Suspense fallback={null}>
+      <AgentContextualSidebar agentRef={agentId} />
+    </Suspense>
   ) : sharedSecondarySidebar;
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
     <div className="border-b border-border px-4 pb-3">
-      <CompanySettingsNav />
+      <Suspense fallback={null}>
+        <CompanySettingsNav />
+      </Suspense>
     </div>
   ) : isAgentChatRoute ? (
     <AgentConversationsSidebar mobileSwitcher />
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
-    <AgentContextualMobileNav agentRef={agentId} />
+    <Suspense fallback={null}>
+      <AgentContextualMobileNav agentRef={agentId} />
+    </Suspense>
   ) : appDetailApplicationId ? (
-    <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
-  ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0)
-    && appsRouteHasMobileNav(location.pathname, appsDeveloperTabs.length > 0) ? (
-    <AppsMobileNav />
+    <Suspense fallback={null}>
+      <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
+    </Suspense>
+  ) : appsRouteHasRail(companyPathSegments, showAppsDeveloperTabs)
+    && appsRouteHasMobileNav(location.pathname, showAppsDeveloperTabs) ? (
+    <Suspense fallback={null}>
+      <AppsMobileNav />
+    </Suspense>
   ) : null;
   const mobileDrawerContextualLabel = isAgentChatRoute
     ? "Chats"
@@ -278,6 +354,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const defaultMobileDrawerPane: "workspace" | "contextual" =
     hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
   const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
+  const showMobileContextualSidebar = hasSecondarySidebar && mobileDrawerPane === "contextual";
   const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
     isAgentChatRoute
     || shellRoute.builtInContextualSurface === "agent"
@@ -569,13 +646,15 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             resizable
             storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : coordinatorWorkspaceEnabled ? DEVICE_STORAGE_KEYS.coordinatorSidebarWidth : undefined}
           >
-            {designSandbox ? <DesignSandboxSidebar /> : <>
-              <div className="flex flex-1 min-h-0">
-                {replacesPrimarySidebar ? (
-                  <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-                ) : (
+            {designSandbox ? <Suspense fallback={null}><DesignSandboxSidebar /></Suspense> : <>
+              <div className="flex flex-1 min-h-0 min-w-0">
+                <PrimarySidebarSlot
+                  showContextual={replacesPrimarySidebar}
+                  secondarySidebar={secondarySidebar}
+                  visibleClassName="flex flex-1 min-h-0 min-w-0"
+                >
                   <Sidebar>{sidebarSections}</Sidebar>
-                )}
+                </PrimarySidebarSlot>
               </div>
               {sidebarOpen ? (
                 <AnnouncementWell health={health} placement="sidebar" />
@@ -694,7 +773,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         <button
           type="button"
           data-slot="mobile-drawer-backdrop"
-          className="fixed inset-0 z-40 bg-black/50"
+          className={uiStyle("fixed inset-0 z-40 bg-black/50", "fixed inset-0 z-40 bg-scrim")}
           onClick={() => setSidebarOpen(false)}
           aria-label="Close sidebar"
         />
@@ -747,11 +826,13 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           ) : null}
           <div className="flex flex-1 min-h-0 overflow-hidden">
             <div className="w-60 shrink-0 overflow-hidden">
-              {hasSecondarySidebar && mobileDrawerPane === "contextual" ? (
-                <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-              ) : (
+              <PrimarySidebarSlot
+                showContextual={showMobileContextualSidebar}
+                secondarySidebar={secondarySidebar}
+                visibleClassName="h-full w-full min-h-0 min-w-0"
+              >
                 <Sidebar>{sidebarSections}</Sidebar>
-              )}
+              </PrimarySidebarSlot>
             </div>
           </div>
           <SidebarConnectApps paused={!sidebarOpen} />
@@ -760,10 +841,19 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           />
         </div>
       ) : null}
-      <CommandPalette />
+      <DeferredCommandPalette />
       <BoardDialogs />
       <CloudTrialGate />
-      <KeyboardShortcutsCheatsheet open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
+      <AiProviderConnectHostDialog />
+      {shortcutsOpen ? (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsCheatsheet
+            open={shortcutsOpen}
+            onOpenChange={setShortcutsOpen}
+            coordinatorDecisions={coordinatorWorkspaceEnabled}
+          />
+        </Suspense>
+      ) : null}
       <ToastViewport />
       {isMobile ? <AnnouncementWell health={health} placement="floating" /> : null}
       <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />

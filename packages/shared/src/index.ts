@@ -13,7 +13,6 @@ export {
 } from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export * from "./slack-app-manifest.js";
-export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
@@ -90,6 +89,7 @@ export { decisionEffectTargetIssueIds } from "./types/decision.js";
 
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,
@@ -227,6 +227,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -320,7 +322,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -365,6 +369,7 @@ export {
   resolveConnectionMethodServerUrl,
   setPluginAppDefinitions,
 } from "./app-definitions.js";
+export { policyGovernsAgent } from "./tool-policy-audience.js";
 export {
   connectionSourceSlug,
   isPluginAppSlug,
@@ -394,6 +399,7 @@ export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
 export * from "./buffer-connectors.js";
+export * from "./dreamdata-connectors.js";
 export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
@@ -661,6 +667,7 @@ export {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
   PLUGIN_CAPABILITIES,
+  WEBHOOK_BROKER_CHANNELS,
   PLUGIN_UI_SLOT_TYPES,
   PLUGIN_UI_SLOT_ENTITY_TYPES,
   PLUGIN_RESERVED_COMPANY_SETTINGS_ROUTE_SEGMENTS,
@@ -723,6 +730,15 @@ export {
   type IssueThreadInteractionContinuationPolicy,
   REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT,
   REQUEST_ITEM_VERDICTS_ITEM_LIMIT,
+  REQUEST_DECISION_VIEW_MAX_HTML_BYTES,
+  REQUEST_DECISION_VIEW_MAX_DATA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS,
+  REQUEST_DECISION_VIEW_MIN_HEIGHT,
+  REQUEST_DECISION_VIEW_MAX_HEIGHT,
   type BuiltInIssueOriginKind,
   type PluginIssueOriginKind,
   type IssueOriginKind,
@@ -834,6 +850,7 @@ export {
   type PluginStatus,
   type PluginCategory,
   type PluginCapability,
+  type WebhookBrokerChannel,
   type PluginUiSlotType,
   type PluginUiSlotEntityType,
   type PluginReservedCompanySettingsRouteSegment,
@@ -1360,6 +1377,8 @@ export type {
   RequestItemVerdictsPayload,
   RequestItemVerdictsResultItem,
   RequestItemVerdictsResult,
+  RequestDecisionViewPayload,
+  RequestDecisionViewResult,
   AcceptedPlanDecompositionStatus,
   AcceptedPlanDecompositionChild,
   AcceptedPlanDecomposition,
@@ -1372,6 +1391,7 @@ export type {
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestItemVerdictsInteraction,
+  RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
   ProposeResponsibilityBarInteraction,
@@ -1617,6 +1637,7 @@ export type {
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolActionRequest,
   ToolAccessDecision,
@@ -1771,6 +1792,8 @@ export type {
   McpConnectionCredentialRef,
   ToolApplication,
   ToolConnection,
+  ToolConnectionPermissionsView,
+  ToolConnectionPermissionsViewConfig,
   ToolCatalogEntry,
   ProviderToolIconEntry,
   ProviderToolIconsResponse,
@@ -1796,6 +1819,7 @@ export type {
   RoutineRevisionSnapshotV1,
   RoutineRevisionSnapshot,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineTrigger,
   RoutineWebhookDelivery,
   RoutineRun,
@@ -2014,20 +2038,10 @@ export {
 } from "./types/instance.js";
 
 export type {
-  SmokeLabServiceStatus,
-  SmokeRun,
   SmokeRunStatus,
-  SmokeRunStep,
   SmokeRunStepPath,
   SmokeRunStepStatus,
   SmokeRunTrigger,
-} from "./types/smoke-lab.js";
-
-export {
-  SMOKE_RUN_STATUSES,
-  SMOKE_RUN_STEP_PATHS,
-  SMOKE_RUN_STEP_STATUSES,
-  SMOKE_RUN_TRIGGERS,
 } from "./types/smoke-lab.js";
 
 export type { ServerGitInfo, ServerGitLocalChanges, ServerInfoSnapshot } from "./types/server-info.js";
@@ -2053,13 +2067,6 @@ export {
   managedSettingMetadataSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceSettingsSchema,
-  createSmokeRunSchema,
-  updateSmokeRunSchema,
-  recordSmokeRunStepSchema,
-  smokeRunStatusSchema,
-  smokeRunStepPathSchema,
-  smokeRunStepStatusSchema,
-  smokeRunTriggerSchema,
   trustPresetSchema,
   lowTrustBoundarySchema,
   lowTrustReviewPresetPolicySchema,
@@ -2068,9 +2075,6 @@ export {
   trustAuthorizationPolicySchema,
   type PatchInstanceExperimentalSettings,
   type PatchInstanceSettings,
-  type CreateSmokeRun,
-  type UpdateSmokeRun,
-  type RecordSmokeRunStep,
   type TrustPresetInput,
   type LowTrustBoundaryInput,
   type TrustAuthorizationPolicyInput,
@@ -2208,6 +2212,7 @@ export {
   type CompanySearchExtractQuery,
   type CompanySearchQuery,
   MAX_ISSUE_KV_LABELS,
+  MAX_ISSUE_SCHEMA_BLOCKS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -2287,6 +2292,8 @@ export {
   requestItemVerdictsPayloadSchema,
   requestItemVerdictsResultItemSchema,
   requestItemVerdictsResultSchema,
+  requestDecisionViewPayloadSchema,
+  requestDecisionViewResultSchema,
   createIssueThreadInteractionSchema,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
@@ -2297,6 +2304,7 @@ export {
   withdrawIssueThreadInteractionSchema,
   respondIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   linkIssueApprovalSchema,
   createIssueAttachmentMetadataSchema,
   createIssueWorkProductSchema,
@@ -2365,6 +2373,7 @@ export {
   type WithdrawIssueThreadInteraction,
   type RespondIssueThreadInteraction,
   type SubmitIssueThreadInteractionVerdicts,
+  type SubmitIssueThreadInteractionDecision,
   type LinkIssueApproval,
   type CreateIssueAttachmentMetadata,
   type CreateIssueWorkProduct,
@@ -3163,6 +3172,7 @@ export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
 export * from "./validators/agent-commentary.js";
 export * from "./github-skill-repository.js";
+export * from "./repository-identity.js";
 export * from "./public-mcp.js";
 export * from "./mcp-setup.js";
 
@@ -3287,3 +3297,4 @@ export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
+export * from "./microsoft-foundry.js";

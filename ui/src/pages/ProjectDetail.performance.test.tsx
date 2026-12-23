@@ -6,7 +6,6 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { ProjectDetail } from "./ProjectDetail";
 
@@ -21,6 +20,7 @@ const api = vi.hoisted(() => ({
   listAllIssues: vi.fn(),
   listIssues: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
+  listExecutionWorkspaceSummaries: vi.fn(),
   listAgents: vi.fn(),
   liveRuns: vi.fn(),
   experimentalSettings: vi.fn(),
@@ -51,6 +51,7 @@ vi.mock("@/api/issues", () => ({
 vi.mock("@/api/execution-workspaces", () => ({
   executionWorkspacesApi: {
     list: api.listExecutionWorkspaces,
+    listSummaries: api.listExecutionWorkspaceSummaries,
   },
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.listAgents } }));
@@ -220,6 +221,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     api.listAllIssues.mockResolvedValue([]);
     api.listIssues.mockResolvedValue([]);
     api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
     api.listAgents.mockImplementation(never);
     api.liveRuns.mockImplementation(never);
     api.budgetsOverview.mockImplementation(never);
@@ -341,6 +343,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(api.listExecutionWorkspaceSummaries).not.toHaveBeenCalled();
     expect(api.budgetsOverview).not.toHaveBeenCalled();
   });
 
@@ -362,36 +365,17 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
         title: "Agent isolated sandbox task",
       }),
     ]);
-    api.listExecutionWorkspaces.mockResolvedValue([
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
       {
         id: "exec-ws-1",
-        companyId: COMPANY_ID,
-        projectId: PROJECT_ID,
         projectWorkspaceId: null,
         mode: "cloud_sandbox",
-        strategyType: "cloud_sandbox",
         name: "sandbox-1",
         status: "active",
-        deliveryState: "unknown",
         cwd: "/workspace",
-        repoUrl: null,
-        baseRef: null,
         branchName: "feat/sandbox",
-        providerType: "cloud_sandbox",
-        providerRef: null,
-        sourceIssueId: "issue-agent-isolated",
-        derivedFromExecutionWorkspaceId: null,
         lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
-        openedAt: new Date("2026-04-02T00:00:00.000Z"),
-        closedAt: null,
-        cleanupEligibleAt: null,
-        cleanupReason: null,
-        config: null,
-        metadata: null,
-        runtimeServices: [],
-        createdAt: new Date("2026-04-02T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
-      } satisfies ExecutionWorkspace,
+      },
     ]);
 
     await act(async () => {
@@ -405,6 +389,8 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Workspaces");
     });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
   });
@@ -434,6 +420,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     );
     // Must not eagerly probe execution workspaces or unfiltered issues before project metadata resolves.
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(api.listExecutionWorkspaceSummaries).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
   });
 
@@ -444,36 +431,17 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(bareProject);
-    api.listExecutionWorkspaces.mockResolvedValue([
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
       {
         id: "exec-ws-config",
-        companyId: COMPANY_ID,
-        projectId: PROJECT_ID,
         projectWorkspaceId: null,
         mode: "isolated_workspace",
-        strategyType: "git_worktree",
         name: "worktree-1",
         status: "active",
-        deliveryState: "unknown",
         cwd: "/workspace/wt-1",
-        repoUrl: null,
-        baseRef: null,
         branchName: "feat/worktree",
-        providerType: "local_fs",
-        providerRef: null,
-        sourceIssueId: "issue-wt-1",
-        derivedFromExecutionWorkspaceId: null,
         lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
-        openedAt: new Date("2026-04-02T00:00:00.000Z"),
-        closedAt: null,
-        cleanupEligibleAt: null,
-        cleanupReason: null,
-        config: null,
-        metadata: null,
-        runtimeServices: [],
-        createdAt: new Date("2026-04-02T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
-      } satisfies ExecutionWorkspace,
+      },
     ]);
 
     await act(async () => {
@@ -487,6 +455,12 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Workspaces");
     });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
     expect(api.listAllIssues).not.toHaveBeenCalled();
   });
@@ -564,6 +538,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(secondaryProject);
     api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
     api.listAllIssues.mockResolvedValue([
       createIssue({
         id: "issue-secondary-ws",
@@ -606,36 +581,17 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(bareProject);
-    api.listExecutionWorkspaces.mockResolvedValue([
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
       {
         id: "exec-shared-null-ws",
-        companyId: COMPANY_ID,
-        projectId: PROJECT_ID,
         projectWorkspaceId: null,
         mode: "shared_workspace",
-        strategyType: "project_primary",
         name: "default-shared",
         status: "active",
-        deliveryState: "unknown",
         cwd: "/workspace",
-        repoUrl: null,
-        baseRef: null,
         branchName: null,
-        providerType: "local_fs",
-        providerRef: null,
-        sourceIssueId: "issue-shared-1",
-        derivedFromExecutionWorkspaceId: null,
         lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
-        openedAt: new Date("2026-04-02T00:00:00.000Z"),
-        closedAt: null,
-        cleanupEligibleAt: null,
-        cleanupReason: null,
-        config: null,
-        metadata: null,
-        runtimeServices: [],
-        createdAt: new Date("2026-04-02T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
-      } satisfies ExecutionWorkspace,
+      },
     ]);
 
     await act(async () => {
@@ -647,8 +603,9 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     await vi.waitFor(() => {
-      expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
     });
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(container.textContent).not.toContain("Workspaces");
     expect(api.listIssues).not.toHaveBeenCalled();
   });
@@ -707,7 +664,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
 
     // Case 1: matching workspace at the end of 250 entries.
     const matchLast = makeTrackedList(true);
-    api.listExecutionWorkspaces.mockResolvedValue(matchLast.items);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue(matchLast.items);
 
     await act(async () => {
       root.render(
@@ -739,7 +696,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     const noMatch = makeTrackedList(false);
     await act(async () => {
       client.setQueryData(
-        queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }),
+        [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"],
         noMatch.items,
       );
     });
@@ -760,6 +717,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       createIssue({ id: "issue-plain", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Plain project task" }),
     ]);
     api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
 
     await act(async () => {
       root.render(
@@ -772,32 +730,19 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Plain project task");
     });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
     expect(api.listIssues).not.toHaveBeenCalled();
     expect(container.textContent).not.toContain("Workspaces");
   });
 
-  it("finishes page.load with readySignal=content once the active tab content loads while background queries remain pending", async () => {
+  it("marks content gate ready once the active tab content loads while background queries remain pending", async () => {
     let now = 100;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const rafQueue: Array<FrameRequestCallback> = [];
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
     vi.stubGlobal("cancelAnimationFrame", () => {});
-
-    let frames: Array<() => void> = [];
-    const ended: PageLoadMeasurement[] = [];
-    const recorder = createPageLoadRecorder({
-      now: () => now,
-      requestFrame: (cb) => frames.push(cb),
-      cancelFrame: () => { frames = []; },
-      setTimer: () => 0,
-      clearTimer: () => {},
-      isDocumentHidden: () => false,
-      hasPendingPrimaryData: () => true,
-      readGates: readPageContentGates,
-    });
-    recorder.attachSink({ begin: () => {}, end: (m) => ended.push(m) });
-    recorder.begin({ routeTemplate: "/:companyPrefix/projects/:projectId/issues", loadType: "client", startTime: 0 });
 
     const project = makeProject();
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
@@ -823,17 +768,133 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       const due = rafQueue.splice(0);
       for (const cb of due) cb(now);
     }
-    for (let i = 0; i < 3; i++) {
-      const due = frames;
-      frames = [];
-      for (const cb of due) cb();
-    }
 
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({
-      outcome: "ready",
-      readySignal: "content",
-      routeTemplate: "/:companyPrefix/projects/:projectId/issues",
+    expect(readPageContentGates()).toMatchObject({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
+    });
+    expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
+  });
+
+  it("uses lightweight listSummaries on non-workspaces tabs and fetches full list only on the Workspaces tab", async () => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
+    route.pathname = "/ACME/projects/platform-core/configuration";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
+      {
+        id: "exec-ws-summary-1",
+        projectWorkspaceId: null,
+        mode: "isolated_workspace",
+        name: "worktree-summary",
+        status: "active",
+        cwd: "/workspace/wt-summary",
+        branchName: "feat/summary",
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
+    api.listExecutionWorkspaces.mockResolvedValue([
+      {
+        id: "exec-ws-summary-1",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        projectWorkspaceId: null,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "worktree-summary",
+        status: "active",
+        deliveryState: "unknown",
+        cwd: "/workspace/wt-summary",
+        repoUrl: null,
+        baseRef: null,
+        branchName: "feat/summary",
+        providerType: "local_fs",
+        providerRef: null,
+        sourceIssueId: null,
+        derivedFromExecutionWorkspaceId: null,
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+        openedAt: new Date("2026-04-02T00:00:00.000Z"),
+        closedAt: null,
+        cleanupEligibleAt: null,
+        cleanupReason: null,
+        config: null,
+        metadata: null,
+        runtimeServices: [],
+        createdAt: new Date("2026-04-02T00:00:00.000Z"),
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+      } satisfies ExecutionWorkspace,
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Workspaces");
+    });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+
+    const summaryKey = [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"];
+    const summaryQuery = client.getQueryCache().find({ queryKey: summaryKey });
+    expect(summaryQuery).toBeDefined();
+    expect(summaryQuery?.observers[0]?.options.staleTime).toBe(30_000);
+    expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
+
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-summary-1");
+    });
+    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
+    api.listExecutionWorkspaces.mockResolvedValue([]);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }) });
+    });
+
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(2);
+      expect(container.textContent).not.toContain("Workspaces");
+    });
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID) });
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(3);
     });
   });
 });

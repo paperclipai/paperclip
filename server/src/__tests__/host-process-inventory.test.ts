@@ -9,17 +9,20 @@ const GUARDED: Record<string, number> = {
   "packages/adapter-utils/src/acpx-engine/execute.ts": 3,
   "packages/adapter-utils/src/server-utils.ts": 2,
   "packages/adapters/hermes/src/server/test.ts": 4,
-  "server/src/services/managed-repository-checkout.ts": 8,
   "server/src/services/native-runtime/native-session-executor.ts": 4,
   "server/src/services/native-runtime/runner-bridge-tools.ts": 1,
-  "server/src/services/workspace-runtime.ts": 3,
+  "server/src/services/workspace-runtime.ts": 2,
 };
 const FIXED = [
   "packages/adapter-utils/src/acpx-engine/local-process-control.ts",
   "packages/adapter-utils/src/acpx-engine/stock-runtime-options.ts",
   "packages/adapter-utils/src/execution-target.ts",
   "packages/adapter-utils/src/git-workspace-sync.ts",
+  "packages/adapter-utils/src/repository-settings.ts",
   "packages/adapter-utils/src/sandbox-managed-runtime.ts",
+  "packages/adapter-utils/src/server-git-network.ts",
+  "packages/adapter-utils/src/server-git-replace.ts",
+  "packages/adapter-utils/src/server-git.ts",
   "packages/adapter-utils/src/ssh-runner-tunnel.ts",
   "packages/adapter-utils/src/ssh.ts",
   "packages/adapter-utils/src/workspace-git-stream.ts",
@@ -46,9 +49,7 @@ const FIXED = [
   "server/src/services/execution-workspaces.ts",
   "server/src/services/fresh-workspace-seed.ts",
   "server/src/services/git-restore-point.ts",
-  "server/src/services/git-workspace-restoration.ts",
   "server/src/services/heartbeat.ts",
-  "server/src/services/heartbeat/workspaces.ts",
   "server/src/services/hot-restart.ts",
   "server/src/services/isolated-remote-workspace-source.ts",
   "server/src/services/isolated-repository-rehome.ts",
@@ -61,8 +62,6 @@ const FIXED = [
   "server/src/services/native-runtime/off-loop-file-work.ts",
   "server/src/services/native-runtime/remote-runner-recovery-diagnostics.ts",
   "server/src/services/native-runtime/run-paperclip-script.ts",
-  "server/src/services/nested-clone-migration.ts",
-  "server/src/services/nested-repository-worktrees.ts",
   "server/src/services/persisted-workspace-source.ts",
   "server/src/services/photon/media.ts",
   "server/src/services/railway-ssh.ts",
@@ -74,8 +73,8 @@ const FIXED = [
   "server/src/services/repository-object-cache.ts",
   "server/src/services/runtime-exposure/tailscale-hostname.ts",
   "server/src/services/sandbox-cache-reclaim.ts",
+  "server/src/services/server-git.ts",
   "server/src/services/skill-source-git-snapshot.ts",
-  "server/src/services/smoke-lab.ts",
   "server/src/services/systemd-notify.ts",
   "server/src/services/workspace-compaction.ts",
   "server/src/services/workspace-instance-cleanup.ts",
@@ -114,6 +113,10 @@ describe("host process inventory", () => {
       expect(read(file), file).toMatch(/await (assertHostProcessAllowed|hostProcessesRestricted|hostCommandsRestricted|assertRepositorySourceAllowed)\(/);
       expect(countProcessStarts(file), `${file} process-start count changed; re-check the floor and update the expected count`).toBe(expectedStarts);
     }
+  });
+
+  it("keeps the check on the address of a repository before it is downloaded", () => {
+    expect(read("server/src/services/managed-repository-checkout.ts")).toMatch(/await assertRepositorySourceAllowed\(/);
   });
 
   it("limits the fixed-command exemption to model catalog lookups", () => {

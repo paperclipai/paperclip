@@ -1,3 +1,5 @@
+import { textAsUuid } from "../../database-id-filter.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -800,6 +802,41 @@ function runCancellationFenceSql(input: {
 }
 
 /** Run control binds cancellation, resource release, and saved-input resumption. */
+const releaseSourceRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      errorCode: heartbeatRuns.errorCode,
+      livenessState: heartbeatRuns.livenessState,
+      resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+        'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
+        'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
+      )`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, sql.placeholder("runId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+    ))
+    .prepare("heartbeat_run_control_release_source"),
+);
+
+const releaseCompletedRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      id: heartbeatRuns.id,
+      status: heartbeatRuns.status,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
+      contextTaskId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'taskId'`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, sql.placeholder("runId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+    ))
+    .prepare("heartbeat_run_control_release_completed"),
+);
+
 export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunControlDependencies) {
   const {
     getRun,
@@ -1421,7 +1458,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
-    const waits = await db.select({ wake: agentWakeupRequests })
+    const waits = await db.select({
+      id: agentWakeupRequests.id,
+      companyId: agentWakeupRequests.companyId,
+      agentId: agentWakeupRequests.agentId,
+      issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+    })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
@@ -1432,7 +1474,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         executionBlockerPredicate(),
-      ))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      ))), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
@@ -1440,8 +1482,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const seen = new Set<string>();
-    for (const { wake } of waits) {
-      const issueId = String(wake.payload?.issueId);
+    for (const wake of waits) {
+      const issueId = String(wake.issueId);
       if (seen.has(issueId)) continue;
       seen.add(issueId);
       // Advance the cursor even for invalid evidence so one damaged task cannot
@@ -1478,16 +1520,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     options: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] } = {},
   ) {
     try {
-      const [source] = await db.select({
-        errorCode: heartbeatRuns.errorCode,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: sql<Record<string, unknown>>`jsonb_build_object(
-          'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
-          'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
-        )`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      ));
+      const [source] = await releaseSourceRunStatement(db).execute({
+        runId: run.id,
+        companyId: run.companyId,
+      });
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
         runId: run.id,
@@ -1502,16 +1538,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else {
         await applyWakeQueuePostCommitEffects(postCommitEffects);
       }
-      const [completed] = await db.select({
-        id: heartbeatRuns.id,
-        status: heartbeatRuns.status,
-        startedAt: heartbeatRuns.startedAt,
-        nativeIssueId: heartbeatRuns.nativeIssueId,
-        contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
-        contextTaskId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'taskId'`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      ));
+      const [completed] = await releaseCompletedRunStatement(db).execute({
+        runId: run.id,
+        companyId: run.companyId,
+      });
       const issueId = readNonEmptyString(completed?.contextIssueId)
         ?? readNonEmptyString(completed?.contextTaskId) ?? completed?.nativeIssueId;
       if (completed?.status === "succeeded" && issueId) {
@@ -1547,7 +1577,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${runIssueId}`,
+          eq(issues.id, textAsUuid(runIssueId)),
         ),
       )
       .where(
@@ -1585,16 +1615,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${wakeIssueId}`,
+          eq(issues.id, textAsUuid(wakeIssueId)),
         ),
       )
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-          ]),
+          sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`,
           sql`${agentWakeupRequests.runId} is null`,
           sql`${effectiveProjectId} = ${projectId}`,
         ),
@@ -1617,10 +1644,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .where(
           and(
             eq(agentWakeupRequests.companyId, scope.companyId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
+            sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`,
             sql`${agentWakeupRequests.runId} is null`,
           ),
         )
@@ -1633,10 +1657,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           and(
             eq(agentWakeupRequests.companyId, scope.companyId),
             eq(agentWakeupRequests.agentId, scope.scopeId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
+            sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`,
             sql`${agentWakeupRequests.runId} is null`,
           ),
         )
@@ -1926,7 +1947,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       return run;
     }
-    const agent = await getAgent(run.agentId);
     let errorCode = options.errorCode ?? "cancelled";
     let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? {}, reason);
@@ -2010,17 +2030,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         errorCode = readNonEmptyString(parseObject(run.resultJson?.startupCancellation).errorCode) ?? errorCode;
       }
     }
-    const resultJson = { ...(agent
-      ? {
-          ...mergeRunStopMetadataForAgent(agent, "cancelled", {
-            resultJson: parseObject(run.resultJson),
-            errorCode,
-            errorMessage: reason,
-          }),
-          ...(options.resultJson ?? {}),
-        }
-      : options.resultJson), cancellation };
-
     try {
       // Durable cancellation state is now persisted in Postgres (authoritative
       // truth). When another process owns this live run, fire a best-effort
@@ -2069,8 +2078,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         );
       }
       const stopRequestedAt = Date.now();
-      const cancellation = await (async () => {
+      const cancellationOutcome = await (async () => {
         try {
+          const agent = await getAgent(run.agentId);
+          const resultJson = { ...(agent
+            ? {
+                ...mergeRunStopMetadataForAgent(agent, "cancelled", {
+                  resultJson: parseObject(run.resultJson),
+                  errorCode,
+                  errorMessage: reason,
+                }),
+                ...(options.resultJson ?? {}),
+              }
+            : options.resultJson), cancellation };
           if (control) {
             await db
               .update(heartbeatRuns)
@@ -2120,6 +2140,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 if (error instanceof Error && error.message === "native_cancellation_pending_recovery") {
                   throw conflict("Stop is recorded; the native session is still starting and will stop when it opens.",
                     { code: "native_stop_pending", runId: run.id });
+                }
+                // The run finished on its remote owner before that owner
+                // received this Stop. Answer as Stop on a finished run does.
+                if (error instanceof Error && error.message === "native_cancellation_run_settled") {
+                  const settled = await getRun(run.id);
+                  if (settled && isHeartbeatRunTerminalStatus(settled.status)) return { run: settled, updated: false };
                 }
                 throw error;
               }
@@ -2286,12 +2312,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }
         }
       })();
-      const cancelled = cancellation.run;
+      const cancelled = cancellationOutcome.run;
       if (cancelled?.status === "cancelled") {
         abortRunPreparation(run.id, reason);
       }
 
-      if (cancellation.updated && cancelled) {
+      if (cancellationOutcome.updated && cancelled) {
         if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),

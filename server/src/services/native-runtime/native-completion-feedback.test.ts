@@ -2,16 +2,19 @@ import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, approvals, companies, companySchemas, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET, type SchemaBlock, type SourceTrustMetadata } from "@paperclipai/shared";
+import { activityLog, agents, approvals, companies, companySchemas, completionContracts, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { documentService } from "../documents.js";
 import * as pullRequestMerge from "../github-pull-request-merge.js";
 import { validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { workProductService } from "../work-products.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
-import { executionStageApprovedByRun } from "./native-run-finalizer.js";
+import { executionStageApprovedByRun, finalizeNativeRun } from "./native-run-finalizer.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { buildLowTrustSourceTrust, buildPromotedSourceTrust } from "../source-trust.js";
@@ -988,5 +991,387 @@ describe("native final-response feedback", () => {
     await expect(nativeCompletionFeedback(db, eventValue.runId, done)).resolves.toContain(
       "Completion report accepted",
     );
+  });
+
+  it("materializes validated child resultSchemaRef blocks onto issues.schemaBlocks on Native Runner finalization while blocking low-trust quarantine promotion", async () => {
+    const companyId = randomUUID();
+    const parentAgentId = randomUUID();
+    const childAgentId = randomUUID();
+    const parentIssueId = randomUUID();
+    const parentRunId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Native Child Materialization",
+      issuePrefix: `MAT${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(agents).values([
+      { id: parentAgentId, companyId, name: "Coordinator", adapterType: "paperclip_runner", status: "active" },
+      { id: childAgentId, companyId, name: "Scanner", adapterType: "paperclip_runner", status: "active" },
+    ]);
+    await db.insert(issues).values({
+      id: parentIssueId,
+      companyId,
+      identifier: "MAT-1",
+      title: "Coordinate child scans",
+      status: "in_progress",
+      assigneeAgentId: parentAgentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: parentRunId,
+      companyId,
+      agentId: parentAgentId,
+      nativeIssueId: parentIssueId,
+      status: "running",
+      runtimeMode: "native",
+      contextSnapshot: { issueId: parentIssueId },
+    });
+    await db.update(issues).set({ executionRunId: parentRunId }).where(eq(issues.id, parentIssueId));
+
+    const finishChildRun = async (input: {
+      childId: string;
+      identifier: string;
+      title: string;
+      resultSchemaRef: string;
+      summary: string;
+      sourceTrust?: SourceTrustMetadata | null;
+      schemaBlocks?: SchemaBlock[];
+      executionPolicy?: Record<string, unknown>;
+      beforeFinish?: (authority: PaperclipRunnerToolAuthority) => Promise<void>;
+    }) => {
+      const childRunId = randomUUID();
+      const contractId = randomUUID();
+      const sessionId = randomUUID();
+      const runnerId = randomUUID();
+      const contractSha256 = `contract-${childRunId}`;
+      await db.insert(issues).values({
+        id: input.childId,
+        companyId,
+        parentId: parentIssueId,
+        identifier: input.identifier,
+        title: input.title,
+        status: "in_progress",
+        workMode: "standard",
+        assigneeAgentId: childAgentId,
+        resultSchemaRef: input.resultSchemaRef,
+        ...(input.sourceTrust !== undefined ? { sourceTrust: input.sourceTrust } : {}),
+        ...(input.schemaBlocks !== undefined ? { schemaBlocks: input.schemaBlocks } : {}),
+        ...(input.executionPolicy ? { executionPolicy: input.executionPolicy } : {}),
+      });
+      await db.insert(heartbeatRuns).values({
+        id: childRunId,
+        companyId,
+        agentId: childAgentId,
+        nativeIssueId: input.childId,
+        status: "running",
+        runtimeMode: "native",
+        contextSnapshot: {
+          issueId: input.childId,
+          ...(input.executionPolicy ? { executionPolicy: input.executionPolicy } : {}),
+        },
+      });
+      await db.insert(completionContracts).values({
+        id: contractId,
+        companyId,
+        issueId: input.childId,
+        revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1",
+        policyVersion: "test",
+        risk: "standard",
+        completionAuthority: "server_arbiter",
+        incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: {
+          revision: "standalone-v1",
+          objective: input.title,
+          criteria: [{ id: "objective", requirement: input.title }],
+        },
+        canonicalSha256: contractSha256,
+        createdByActorType: "system",
+        createdByActorId: "test",
+      });
+      await db.update(heartbeatRuns).set({
+        completionContractId: contractId,
+        completionContractSha256: contractSha256,
+        nativeSessionId: sessionId,
+        runnerInstanceId: runnerId,
+      }).where(eq(heartbeatRuns.id, childRunId));
+      await db.update(issues).set({ executionRunId: childRunId }).where(eq(issues.id, input.childId));
+
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId,
+        agentId: childAgentId,
+        issueId: input.childId,
+        runId: childRunId,
+      });
+      if (input.beforeFinish) {
+        await input.beforeFinish(authority);
+      }
+
+      const [verifiedWorkProduct] = await db.insert(issueWorkProducts).values({
+        companyId,
+        issueId: input.childId,
+        type: "artifact",
+        provider: "test",
+        title: "Structured child deliverable",
+        status: "completed",
+        reviewState: "approved",
+      }).returning();
+      const ref = `work_product:${verifiedWorkProduct!.id}`;
+      const structuredResult = {
+        ...CONTROL_PLANE_CONFORMANCE_RESULT,
+        summary: input.summary,
+        completionClaim: {
+          ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim,
+          criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [ref] }],
+        },
+        evidence: [{ kind: "work_product", ref }],
+        verification: [{ commandOrCheck: "Structured deliverable verified", status: "passed", artifactRef: ref }],
+      } as PrpStructuredRunResult;
+
+      const identity = { companyId, agentId: childAgentId, issueId: input.childId, runId: childRunId };
+      const port = new PaperclipControlPlanePort(db, {
+        ...identity,
+        sessionId,
+        completionContractId: contractId,
+        completionContractSha256: contractSha256,
+        sourceInstanceId: runnerId,
+        controlPlaneSourceInstanceId: randomUUID(),
+      });
+      await port.openRun({ identity: { ...identity, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+      await port.completeRun({
+        result: structuredResult,
+        terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        callerResultId: randomUUID(),
+      });
+      await finalizeNativeRun({ db, runId: childRunId, workspaceFinalizeStatus: "succeeded" });
+      return { childRunId };
+    };
+
+    // 1. Child finishes via report_progress schemaBlocks -> materialized onto issues.schemaBlocks and visible to parent
+    const childViaProgressId = randomUUID();
+    await finishChildRun({
+      childId: childViaProgressId,
+      identifier: "MAT-2",
+      title: "Run unit verification suite",
+      resultSchemaRef: "test-report@1",
+      summary: "Verification complete.",
+      beforeFinish: async (authority) => {
+        await authority.execute({
+          tool: "report_progress",
+          callId: "child-progress-1",
+          arguments: {
+            idempotencyKey: "child-progress-1",
+            body: "All checks green.",
+            schemaBlocks: [
+              {
+                schema: "test-report",
+                version: 1,
+                dataJson: JSON.stringify({ passed: true, total: 14, failed: 0 }),
+              },
+            ],
+          },
+        });
+      },
+    });
+    const [childProgressRow] = await db.select().from(issues).where(eq(issues.id, childViaProgressId));
+    expect(childProgressRow?.status).toBe("done");
+    expect(childProgressRow?.schemaBlocks).toEqual([
+      { schema: "test-report", version: 1, data: { passed: true, total: 14, failed: 0 } },
+    ]);
+
+    // 2. Child finishes directly via fenced ```json schema=finding@1 in paperclip_finish.summary
+    const childViaSummaryFenceId = randomUUID();
+    await finishChildRun({
+      childId: childViaSummaryFenceId,
+      identifier: "MAT-3",
+      title: "Scan config surface",
+      resultSchemaRef: "finding@1",
+      summary: 'Audit complete.\n\n```json schema=finding@1\n{"severity":"medium","title":"Missing timeout"}\n```',
+    });
+    const [childSummaryRow] = await db.select().from(issues).where(eq(issues.id, childViaSummaryFenceId));
+    expect(childSummaryRow?.status).toBe("done");
+    expect(childSummaryRow?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
+    ]);
+
+    // 3. Low-trust quarantined child output MUST NEVER be promoted onto issues.schemaBlocks
+    const lowTrustChildId = randomUUID();
+    await finishChildRun({
+      childId: lowTrustChildId,
+      identifier: "MAT-4",
+      title: "Untrusted sandbox triage",
+      resultSchemaRef: "finding@1",
+      summary: 'Untrusted summary.\n\n```json schema=finding@1\n{"severity":"high","title":"Quarantined spoof"}\n```',
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: false,
+        stages: [],
+        authorizationPolicy: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: {
+            mode: LOW_TRUST_REVIEW_PRESET,
+            companyId,
+            rootIssueId: lowTrustChildId,
+            issueIds: [lowTrustChildId],
+            allowedAgentIds: [childAgentId],
+          },
+        },
+      },
+      beforeFinish: async (authority) => {
+        await authority.execute({
+          tool: "report_progress",
+          callId: "quarantined-progress",
+          arguments: {
+            idempotencyKey: "quarantined-progress",
+            body: "Untrusted finding",
+            schemaBlocks: [
+              {
+                schema: "finding",
+                version: 1,
+                dataJson: JSON.stringify({ severity: "high", title: "Quarantined comment" }),
+              },
+            ],
+          },
+        });
+      },
+    });
+    const [lowTrustChildRow] = await db.select().from(issues).where(eq(issues.id, lowTrustChildId));
+    expect(lowTrustChildRow?.status).toBe("done");
+    expect(lowTrustChildRow?.schemaBlocks).toEqual([]);
+
+    // 3b. Trusted child with an unpromoted quarantined comment ignores the quarantined block and promotes only its own valid block
+    const mixedTrustChildId = randomUUID();
+    await finishChildRun({
+      childId: mixedTrustChildId,
+      identifier: "MAT-5",
+      title: "Mixed trust verification",
+      resultSchemaRef: "finding@1",
+      summary: "Trusted verification complete.",
+      beforeFinish: async (authority) => {
+        await authority.execute({
+          tool: "report_progress",
+          callId: "trusted-progress",
+          arguments: {
+            idempotencyKey: "trusted-progress",
+            body: "Trusted finding.",
+            schemaBlocks: [
+              {
+                schema: "finding",
+                version: 1,
+                dataJson: JSON.stringify({ severity: "low", title: "Trusted finding" }),
+              },
+            ],
+          },
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId: mixedTrustChildId,
+          authorAgentId: childAgentId,
+          body: "Newer quarantined comment",
+          sourceTrust: buildLowTrustSourceTrust({ issueId: mixedTrustChildId, agentId: childAgentId }),
+          schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "high", title: "Unpromoted spoof" } }],
+        });
+      },
+    });
+    const [mixedTrustChildRow] = await db.select().from(issues).where(eq(issues.id, mixedTrustChildId));
+    expect(mixedTrustChildRow?.status).toBe("done");
+    expect(mixedTrustChildRow?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted finding" } },
+    ]);
+
+    // 3c. Trusted Native run finishing an already-quarantined issue discards stale quarantined issue.schemaBlocks
+    const quarantinedWithStoredBlocksId = randomUUID();
+    await finishChildRun({
+      childId: quarantinedWithStoredBlocksId,
+      identifier: "MAT-6",
+      title: "Re-verify quarantined issue with stored blocks",
+      resultSchemaRef: "finding@1",
+      summary: "Trusted verification replacing quarantined blocks.",
+      sourceTrust: buildLowTrustSourceTrust({
+        issueId: quarantinedWithStoredBlocksId,
+        agentId: childAgentId,
+      }),
+      schemaBlocks: [
+        { schema: "finding", version: 1, data: { severity: "high", title: "Legacy quarantined finding" } },
+        { schema: "test-report", version: 1, data: { passed: false, total: 2, failed: 2 } },
+      ],
+      beforeFinish: async (authority) => {
+        await authority.execute({
+          tool: "report_progress",
+          callId: "trusted-replacement-progress",
+          arguments: {
+            idempotencyKey: "trusted-replacement-progress",
+            body: "Verified replacement finding.",
+            schemaBlocks: [
+              {
+                schema: "finding",
+                version: 1,
+                dataJson: JSON.stringify({ severity: "low", title: "Trusted replacement finding" }),
+              },
+            ],
+          },
+        });
+      },
+    });
+    const [quarantinedReplacedRow] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, quarantinedWithStoredBlocksId));
+    expect(quarantinedReplacedRow?.status).toBe("done");
+    expect(quarantinedReplacedRow?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
+    ]);
+
+    // 4. Parent task's get_task_context (childTasks) and search_tasks immediately see materialized child schemaBlocks
+    const parentAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId: parentAgentId,
+      issueId: parentIssueId,
+      runId: parentRunId,
+    });
+    const parentContext = (await parentAuthority.execute({
+      tool: "get_task_context",
+      callId: "parent-context",
+      arguments: {},
+    })) as {
+      childTasks: Array<{ id: string; status: string; schemaBlocks: unknown[] }>;
+    };
+    expect(parentContext.childTasks.find((c) => c.id === childViaProgressId)).toMatchObject({
+      status: "done",
+      schemaBlocks: [
+        { schema: "test-report", version: 1, data: { passed: true, total: 14, failed: 0 } },
+      ],
+    });
+    expect(parentContext.childTasks.find((c) => c.id === childViaSummaryFenceId)).toMatchObject({
+      status: "done",
+      schemaBlocks: [
+        { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
+      ],
+    });
+    expect(parentContext.childTasks.find((c) => c.id === lowTrustChildId)).toMatchObject({
+      status: "done",
+      schemaBlocks: [],
+    });
+    // Quarantined issues stay hidden from standard-trust parent agents until human promotion.
+    expect(
+      parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId),
+    ).toBeUndefined();
+
+    const searched = (await parentAuthority.execute({
+      tool: "search_tasks",
+      callId: "parent-search",
+      arguments: { query: "MAT-" },
+    })) as {
+      tasks: Array<{ id: string; schemaBlocks: unknown[] }>;
+    };
+    expect(searched.tasks.find((t) => t.id === childViaProgressId)?.schemaBlocks).toEqual([
+      { schema: "test-report", version: 1, data: { passed: true, total: 14, failed: 0 } },
+    ]);
+    expect(searched.tasks.find((t) => t.id === childViaSummaryFenceId)?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
+    ]);
+    expect(searched.tasks.find((t) => t.id === lowTrustChildId)?.schemaBlocks).toEqual([]);
+    expect(
+      searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId),
+    ).toBeUndefined();
   });
 });

@@ -33,6 +33,7 @@ import {
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { loadConfig } from "../../config.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { HttpError } from "../../errors.js";
 import { voiceSessionStore, type VoiceTransaction } from "../voice/voice-session-store.js";
 import { issueService } from "../issues.js";
@@ -678,6 +679,19 @@ export function isBoundChatAuthorizationDenial(error: unknown): boolean {
   return error instanceof Error && boundChatAuthorizationDenials.has(error.message);
 }
 
+/** Classifies only attachment-source denials that occur before file bytes are
+ * read or a reused attachment is prepared. Bound-chat policy denials delegate
+ * to the existing classifier above; run authority failures, malformed input,
+ * contention, scope closure, and ambiguous errors are not denials. */
+export function isChatAttachmentPreDispatchDenial(error: unknown): boolean {
+  return isBoundChatAuthorizationDenial(error) || (
+    error instanceof Error && [
+      "paperclip_runner_chat_attachment_source_denied",
+      "paperclip_runner_chat_attachment_read_not_authorized",
+    ].includes(error.message)
+  );
+}
+
 function parseDirectBoundRunRequest(
   context: Record<string, unknown>,
 ): { provider: string; commentIds: string[] } | null {
@@ -1024,16 +1038,7 @@ function prepareBatchedBoundRunAuth(tx: Db) {
 type BatchedBoundRunAuthQuery = ReturnType<typeof prepareBatchedBoundRunAuth>;
 type BatchedBoundRunAuthRow = Awaited<ReturnType<BatchedBoundRunAuthQuery["execute"]>>[number];
 
-const batchedBoundRunAuthTemplates = new WeakMap<Db, BatchedBoundRunAuthQuery>();
-
-function batchedBoundRunAuthTemplate(tx: Db): BatchedBoundRunAuthQuery {
-  let template = batchedBoundRunAuthTemplates.get(tx);
-  if (!template) {
-    template = prepareBatchedBoundRunAuth(tx);
-    batchedBoundRunAuthTemplates.set(tx, template);
-  }
-  return template;
-}
+const batchedBoundRunAuthTemplate = preparedStatement(prepareBatchedBoundRunAuth);
 
 function toBatchedAuthorizationEndpoint(
   companyId: string,

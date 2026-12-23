@@ -61,6 +61,24 @@ function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): voi
 }
 
 function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput): void {
+  if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+    try {
+      const properties = onboardingTelemetryEventToPostHogProperties(payload);
+      const event = new CustomEvent("paperclip:onboarding-telemetry", {
+        detail: {
+          event: payload.event,
+          ...(payload.companyId ? { companyId: payload.companyId } : {}),
+          properties,
+          ...(payload.occurredAt ? { occurredAt: payload.occurredAt } : {}),
+        },
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      if (event.defaultPrevented) return;
+    } catch {
+      // Best-effort bridge dispatch must never interrupt onboarding.
+    }
+  }
   if (typeof fetch !== "function") return;
   try {
     void fetch("/api/onboarding/telemetry", {

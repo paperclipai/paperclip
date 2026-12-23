@@ -210,7 +210,7 @@ function resolveCodexBillingType(env: Record<string, string>): "api" | "subscrip
 
 function resolveCodexBiller(env: Record<string, string>, billingType: "api" | "subscription"): string {
   const openAiCompatibleBiller = inferOpenAiCompatibleBiller(env, "openai");
-  if (openAiCompatibleBiller === "openrouter") return "openrouter";
+  if (openAiCompatibleBiller === "openrouter" || openAiCompatibleBiller === "boundless") return openAiCompatibleBiller;
   return billingType === "subscription" ? "chatgpt" : openAiCompatibleBiller ?? "openai";
 }
 

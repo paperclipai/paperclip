@@ -70,6 +70,15 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
             query.execute = async (...executeArgs: Parameters<typeof execute>) => {
               const rows = await execute(...executeArgs); reads.push(rows); return rows;
             };
+            const prepare = query.prepare.bind(query);
+            query.prepare = ((...prepareArgs: Parameters<typeof prepare>) => {
+              const prepared = prepare(...prepareArgs);
+              const preparedExecute = prepared.execute.bind(prepared);
+              prepared.execute = async (...executeArgs: Parameters<typeof preparedExecute>) => {
+                const rows = await preparedExecute(...executeArgs); reads.push(rows); return rows;
+              };
+              return prepared;
+            }) as typeof query.prepare;
           }
           return query;
         }) as typeof builder.from;

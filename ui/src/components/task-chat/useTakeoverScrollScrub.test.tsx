@@ -4,6 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
+const flags = vi.hoisted(() => ({ uiRefresh: false }));
+vi.mock("@/lib/ui-refresh", () => flags);
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function mockGeometry(el: HTMLElement, metrics: { clientHeight?: number; scrollHeight?: number; height?: number }) {
@@ -97,6 +100,7 @@ describe("useTakeoverScrollScrub", () => {
   let originalCancelRaf: typeof cancelAnimationFrame;
 
   beforeEach(() => {
+    flags.uiRefresh = false;
     container = document.createElement("div");
     document.body.appendChild(container);
     originalRaf = window.requestAnimationFrame;
@@ -114,6 +118,8 @@ describe("useTakeoverScrollScrub", () => {
       act(() => root!.unmount());
       root = null;
     }
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
     container.remove();
     window.requestAnimationFrame = originalRaf;
     window.cancelAnimationFrame = originalCancelRaf;
@@ -176,6 +182,156 @@ describe("useTakeoverScrollScrub", () => {
     expect(body.style.opacity).toBe("");
     expect(body.inert).toBe(false);
     expect(takeover.dataset.scrubbedCompact).toBe("false");
+  });
+
+  function mountTimedCard(props: HarnessProps = {}) {
+    flags.uiRefresh = true;
+    vi.useFakeTimers();
+    const { scroller, takeover, body, dock, thread } = mountWithGeometry(props);
+    takeover.style.setProperty("--motion-question-fold-delay", "60ms");
+    takeover.style.setProperty("--motion-question-fold", "400ms");
+    const animate = vi.fn(() => ({ cancel: vi.fn() }));
+    Object.assign(takeover, { animate });
+    Object.assign(body, { animate: () => ({ cancel: vi.fn() }) });
+    const header = props.mobile ? 66 : 46;
+    takeover.getBoundingClientRect = () => {
+      const height = takeover.dataset.scrubbedCompact === "true" ? header : 420;
+      return new DOMRect(0, 420 - height, 400, height);
+    };
+    let accessories = 0;
+    dock!.getBoundingClientRect = () => {
+      const top = takeover.getBoundingClientRect().top - accessories;
+      return new DOMRect(0, top, 400, 520 - top);
+    };
+    const transcript = document.createElement("div");
+    transcript.className = "paperclip-mobile-thread";
+    scroller!.append(transcript);
+    const row = document.createElement("div");
+    transcript.append(row, document.createElement("div"));
+    const limit = () => scroller!.scrollHeight - scroller!.clientHeight;
+    row.getBoundingClientRect = () => new DOMRect(0, limit() - scroller!.scrollTop - 40 - 48 - accessories, 400, 48);
+    const scroll = (distance: number) => act(() => {
+      scroller!.scrollTop = limit() - distance;
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    scroll(0);
+    const setAccessories = (height: number) => { accessories = height; };
+    return { body, scroll, animate, anchor: 420 - header + 40 + 48, setAccessories, row, thread: thread! };
+  }
+
+  it.each([false, true])("folds after 78px and a 60ms hold, opening as the last row enters (mobile=%s)", (mobile) => {
+    const { body, scroll, anchor, animate } = mountTimedCard({ mobile });
+    scroll(77);
+    act(() => vi.advanceTimersByTime(100));
+    expect(body.inert).toBe(false);
+    scroll(78);
+    act(() => vi.advanceTimersByTime(59));
+    scroll(110);
+    expect(body.inert).toBe(false);
+    act(() => vi.advanceTimersByTime(1));
+    expect(body.inert).toBe(true);
+    expect(animate).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ duration: 400 }));
+    scroll(600);
+    scroll(anchor + 1);
+    expect(body.inert).toBe(true);
+    scroll(anchor);
+    expect(body.inert).toBe(false);
+    expect(body.style.maxHeight).toBe("");
+    expect(animate).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([48, 88, 136])("waits for the row to clear the whole dock with %ipx of accessories", (height) => {
+    const { body, scroll, anchor, setAccessories } = mountTimedCard();
+    setAccessories(height);
+    scroll(700);
+    act(() => vi.advanceTimersByTime(60));
+    scroll(anchor + 1);
+    expect(body.inert).toBe(true);
+    scroll(anchor);
+    expect(body.inert).toBe(false);
+  });
+
+  it("waits for the row to clear the replacement header when switching folded cards", () => {
+    const { body, scroll, anchor } = mountTimedCard();
+    scroll(700);
+    act(() => vi.advanceTimersByTime(60));
+    expect(body.inert).toBe(true);
+    act(() => root!.render(<ScrubHarness takeoverKey="replacement" />));
+    scroll(anchor + 1);
+    expect(body.inert).toBe(true);
+    scroll(anchor);
+    expect(body.inert).toBe(false);
+  });
+
+  it("uses the final queued chat message, even when it shares a tail with a long turn", () => {
+    const { body, scroll, anchor, row } = mountTimedCard();
+    const queue = document.createElement("div");
+    queue.dataset.testid = "task-chat-queued-messages-list";
+    const last = document.createElement("div");
+    queue.append(document.createElement("div"), last);
+    last.getBoundingClientRect = row.getBoundingClientRect;
+    row.append(queue);
+    row.getBoundingClientRect = () => new DOMRect(0, 0, 400, 800);
+    scroll(700);
+    act(() => vi.advanceTimersByTime(60));
+    scroll(anchor + 1);
+    expect(body.inert).toBe(true);
+    scroll(anchor);
+    expect(body.inert).toBe(false);
+  });
+
+  it("adjusts the resting space as accessories arrive and leave while folded", () => {
+    let resize!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    const { scroll, thread, setAccessories, body } = mountTimedCard();
+    const spacer = () => thread.style.getPropertyValue("--task-takeover-resting-dock-height");
+    resize();
+    expect(spacer()).toBe("520px");
+    scroll(700);
+    act(() => vi.advanceTimersByTime(60));
+    setAccessories(136);
+    resize();
+    expect(spacer()).toBe("656px");
+    setAccessories(0);
+    resize();
+    expect(spacer()).toBe("520px");
+    scroll(0);
+    setAccessories(136);
+    resize();
+    const scroller = thread.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]')!;
+    setAccessories(0);
+    mockGeometry(scroller, { scrollHeight: 1664 });
+    scroll(0);
+    act(() => vi.advanceTimersByTime(80));
+    expect(body.inert).toBe(false);
+  });
+
+  it("cancels a pending fold on reversal and measures fresh upward travel", () => {
+    const { body, scroll } = mountTimedCard();
+    scroll(90);
+    scroll(60);
+    scroll(137);
+    act(() => vi.advanceTimersByTime(100));
+    expect(body.inert).toBe(false);
+    scroll(138);
+    act(() => vi.advanceTimersByTime(60));
+    expect(body.inert).toBe(true);
+    scroll(0);
+    expect(body.inert).toBe(false);
+  });
+
+  it("uses the same anchors without delay or tween for reduced motion", () => {
+    const { body, scroll, anchor, animate } = mountTimedCard({ reducedMotion: true });
+    scroll(78);
+    expect(body.inert).toBe(true);
+    scroll(600);
+    scroll(anchor);
+    expect(body.inert).toBe(false);
+    expect(animate).not.toHaveBeenCalled();
   });
 
   it("lets tall scrollable desktop takeover cards scroll internally before forwarding wheel to the thread", () => {
@@ -335,6 +491,7 @@ describe("useTakeoverScrollScrub", () => {
   });
 
   it("respects manual collapse and cleans up thread attributes when deactivated", () => {
+    container.classList.add("paperclip-app-shell");
     function ToggleHarness() {
       const [active, setActive] = useState(true);
       return (
@@ -353,11 +510,13 @@ describe("useTakeoverScrollScrub", () => {
     });
     const thread = container.querySelector<HTMLElement>('[data-testid="task-chat-thread"]')!;
     expect(thread.dataset.takeoverScrollScrub).toBe("true");
+    expect(container.hasAttribute("data-layout-scrub")).toBe(true);
 
     act(() => {
       container.querySelector<HTMLButtonElement>('[data-testid="toggle-active"]')!.click();
     });
     expect(thread.dataset.takeoverScrollScrub).toBeUndefined();
+    expect(container.hasAttribute("data-layout-scrub")).toBe(false);
   });
 
   it("is a safe no-op when rendered outside a task-chat-thread scroller", () => {

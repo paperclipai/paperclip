@@ -20,6 +20,21 @@ describe("kimi local skill sync", () => {
     cleanupDirs.clear();
   });
 
+  it("lists a missing assignment without trying to link its empty source", async () => {
+    const home = await makeTempDir("paperclip-missing-skill-");
+    cleanupDirs.add(home);
+    const snapshot = await syncKimiSkills({
+      agentId: "agent", companyId: "company", adapterType: "kimi_local",
+      config: {
+        env: { KIMI_CODE_HOME: home },
+        paperclipRuntimeSkills: [{ key: "docs", runtimeName: "docs", sourceStatus: "missing", source: "", versionId: "v1" }],
+        paperclipSkillSync: { desiredSkills: ["docs"] },
+      },
+    }, ["docs"]);
+    expect(snapshot.entries).toMatchObject([{ key: "docs", versionId: "v1", desired: true, state: "missing" }]);
+    expect(await fs.readdir(path.join(home, "skills"))).toEqual([]);
+  });
+
   it("defaults and installs the operational Paperclip skill in the Kimi skills home", async () => {
     const kimiCodeHome = await makeTempDir("paperclip-kimi-skill-sync-");
     cleanupDirs.add(kimiCodeHome);

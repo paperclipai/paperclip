@@ -5,6 +5,7 @@ import {
   issueRequirementLinks,
   issues,
   recordColumns,
+  recordDatabases,
   recordRequirements,
   records,
   requirements,
@@ -256,21 +257,29 @@ export async function listRecordRequirements(
   recordId: string,
   actor?: RecordServiceActor,
 ): Promise<RecordRequirementDto[]> {
-  return db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
-    const [rec] = await tx
-      .select()
-      .from(records)
-      .where(and(eq(records.companyId, companyId), eq(records.id, recordId)))
-      .limit(1);
-    if (!rec) throw notFound("Record not found");
+  const [recordWithDb] = await db
+    .select({
+      databaseId: records.databaseId,
+      database: recordDatabases,
+    })
+    .from(records)
+    .leftJoin(
+      recordDatabases,
+      and(
+        eq(recordDatabases.id, records.databaseId),
+        eq(recordDatabases.companyId, companyId),
+      ),
+    )
+    .where(and(eq(records.companyId, companyId), eq(records.id, recordId)))
+    .limit(1);
+  if (!recordWithDb) throw notFound("Record not found");
+  if (!recordWithDb.database) {
+    throw notFound(`Record database "${recordWithDb.databaseId}" not found`);
+  }
 
-    const database = await resolveDatabaseOrThrow(tx, companyId, rec.databaseId, {
-      includeArchived: true,
-    });
-    await assertDatabasePermission(tx, database, actor, "read");
-
-    const rows = await tx
+  const [, rows] = await Promise.all([
+    assertDatabasePermission(db, recordWithDb.database, actor, "read"),
+    db
       .select({
         rr: recordRequirements,
         req: requirements,
@@ -284,8 +293,15 @@ export async function listRecordRequirements(
           isNull(requirements.archivedAt),
         ),
       )
-      .orderBy(asc(recordRequirements.position), asc(recordRequirements.createdAt));
+      .orderBy(asc(recordRequirements.position), asc(recordRequirements.createdAt)),
+  ]);
 
+  if (rows.length === 0) {
+    return [];
+  }
+
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DbOrTx;
     return hydrateRecordRequirementDtosInTx({
       tx,
       companyId,

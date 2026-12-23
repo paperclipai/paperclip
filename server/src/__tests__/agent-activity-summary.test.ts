@@ -10,10 +10,16 @@ import {
   companySkills,
   companySkillSources,
   createDb,
+  documents,
+  issueComments,
+  issueDocuments,
   issues,
   projectMemberships,
   projectSkillSources,
   projects,
+  responsibilities,
+  responsibilityAreas,
+  responsibilityDashboardVersions,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -46,6 +52,12 @@ describeEmbeddedPostgres("agent activity summary", () => {
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(responsibilityDashboardVersions);
+    await db.delete(responsibilities);
+    await db.delete(responsibilityAreas);
+    await db.delete(issueDocuments);
+    await db.delete(documents);
+    await db.delete(issueComments);
     await db.delete(projectSkillSources);
     await db.delete(companySkills);
     await db.delete(companySkillSources);
@@ -170,6 +182,16 @@ describeEmbeddedPostgres("agent activity summary", () => {
       })
       .returning();
 
+    const [publicSkillSource] = await db
+      .insert(companySkillSources)
+      .values({
+        companyId: company.id,
+        repositoryUrl: "https://example.test/public",
+        fullName: "example/public",
+        trackingRef: "main",
+        accessScope: "company",
+      })
+      .returning();
     const [restrictedSkillSource] = await db
       .insert(companySkillSources)
       .values({
@@ -199,6 +221,117 @@ describeEmbeddedPostgres("agent activity summary", () => {
         markdown: "# Restricted",
         sourceType: "github",
         accessSourceId: restrictedSkillSource!.id,
+      })
+      .returning();
+
+    const [ownComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: company.id,
+        issueId: ownPersonalConversation!.id,
+        authorAgentId: agent.id,
+        body: "Own conversation comment",
+      })
+      .returning();
+    const [otherComment] = await db
+      .insert(issueComments)
+      .values({
+        companyId: company.id,
+        issueId: otherPersonalConversation!.id,
+        authorAgentId: agent.id,
+        body: "Other conversation comment",
+      })
+      .returning();
+
+    const [ownDoc] = await db
+      .insert(documents)
+      .values({
+        companyId: company.id,
+        title: "Own Doc",
+        latestBody: "# Own",
+      })
+      .returning();
+    const [ownIssueDoc] = await db
+      .insert(issueDocuments)
+      .values({
+        companyId: company.id,
+        issueId: ownPersonalConversation!.id,
+        documentId: ownDoc!.id,
+        key: "plan",
+      })
+      .returning();
+    const [otherDoc] = await db
+      .insert(documents)
+      .values({
+        companyId: company.id,
+        title: "Other Doc",
+        latestBody: "# Other",
+      })
+      .returning();
+    const [otherIssueDoc] = await db
+      .insert(issueDocuments)
+      .values({
+        companyId: company.id,
+        issueId: otherPersonalConversation!.id,
+        documentId: otherDoc!.id,
+        key: "plan",
+      })
+      .returning();
+
+    const [ownArea] = await db
+      .insert(responsibilityAreas)
+      .values({
+        companyId: company.id,
+        ownerUserId: viewerUserId,
+        title: "Viewer Area",
+      })
+      .returning();
+    const [otherArea] = await db
+      .insert(responsibilityAreas)
+      .values({
+        companyId: company.id,
+        ownerUserId: otherUserId,
+        title: "Other Area",
+      })
+      .returning();
+    const [ownResp] = await db
+      .insert(responsibilities)
+      .values({
+        companyId: company.id,
+        ownerUserId: viewerUserId,
+        areaId: ownArea!.id,
+        title: "Viewer Responsibility",
+      })
+      .returning();
+    const [otherResp] = await db
+      .insert(responsibilities)
+      .values({
+        companyId: company.id,
+        ownerUserId: otherUserId,
+        areaId: otherArea!.id,
+        title: "Other Responsibility",
+      })
+      .returning();
+    const [ownDashVersion] = await db
+      .insert(responsibilityDashboardVersions)
+      .values({
+        companyId: company.id,
+        ownerUserId: viewerUserId,
+        cause: "person",
+        summary: "Viewer update",
+        snapshot: {},
+        snapshotHash: "hash-own",
+      })
+      .returning();
+    const [otherDashVersion] = await db
+      .insert(responsibilityDashboardVersions)
+      .values({
+        companyId: company.id,
+        ownerUserId: otherUserId,
+        cause: "person",
+        summary: "Other update",
+        snapshot: {},
+        snapshotHash: "hash-other",
       })
       .returning();
 
@@ -318,6 +451,160 @@ describeEmbeddedPostgres("agent activity summary", () => {
         entityId: otherAgent!.id,
         createdAt: inWindow,
       },
+      // 11. Own personal conversation comment -> COUNTED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "issue.comment_added",
+        entityType: "issue_comment",
+        entityId: ownComment!.id,
+        createdAt: inWindow,
+      },
+      // 12. Other user's personal conversation comment -> EXCLUDED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "issue.comment_added",
+        entityType: "issue_comment",
+        entityId: otherComment!.id,
+        createdAt: inWindow,
+      },
+      // 13. Own personal conversation document -> COUNTED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "issue.document_updated",
+        entityType: "issue_document",
+        entityId: ownIssueDoc!.id,
+        createdAt: inWindow,
+      },
+      // 14. Other user's personal conversation document -> EXCLUDED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "issue.document_updated",
+        entityType: "issue_document",
+        entityId: otherIssueDoc!.id,
+        createdAt: inWindow,
+      },
+      // 15. Viewer's responsibility -> COUNTED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "responsibility.updated",
+        entityType: "responsibility",
+        entityId: ownResp!.id,
+        createdAt: inWindow,
+      },
+      // 16. Other user's responsibility -> EXCLUDED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "responsibility.updated",
+        entityType: "responsibility",
+        entityId: otherResp!.id,
+        createdAt: inWindow,
+      },
+      // 17. Viewer's responsibility area -> COUNTED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "responsibility_area.updated",
+        entityType: "responsibility_area",
+        entityId: ownArea!.id,
+        createdAt: inWindow,
+      },
+      // 18. Other user's responsibility area -> EXCLUDED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "responsibility_area.updated",
+        entityType: "responsibility_area",
+        entityId: otherArea!.id,
+        createdAt: inWindow,
+      },
+      // 19. Viewer's responsibility dashboard version -> COUNTED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "responsibility_dashboard.updated",
+        entityType: "responsibility_dashboard_version",
+        entityId: ownDashVersion!.id,
+        createdAt: inWindow,
+      },
+      // 20. Other user's responsibility dashboard version -> EXCLUDED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "responsibility_dashboard.updated",
+        entityType: "responsibility_dashboard_version",
+        entityId: otherDashVersion!.id,
+        createdAt: inWindow,
+      },
+      // 21. Public company skill source -> COUNTED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "company.skill_source_synced",
+        entityType: "company_skill_source",
+        entityId: publicSkillSource!.id,
+        createdAt: inWindow,
+      },
+      // 22. Restricted project skill source -> EXCLUDED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "company.skill_source_synced",
+        entityType: "company_skill_source",
+        entityId: restrictedSkillSource!.id,
+        createdAt: inWindow,
+      },
+      // 23. Public project -> COUNTED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "project.updated",
+        entityType: "project",
+        entityId: publicProject!.id,
+        createdAt: inWindow,
+      },
+      // 24. Restricted project -> EXCLUDED
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        agentId: agent.id,
+        action: "project.updated",
+        entityType: "project",
+        entityId: restrictedProject!.id,
+        createdAt: inWindow,
+      },
     ]);
 
     const viewerActor: Express.Request["actor"] = {
@@ -348,8 +635,8 @@ describeEmbeddedPostgres("agent activity summary", () => {
       return [count, listed.filter((row) => row.createdAt.getTime() >= since.getTime())] as const;
     });
 
-    expect(summary).toEqual({ count: 3, capped: false });
-    expect(listedInWindow).toHaveLength(3);
+    expect(summary).toEqual({ count: 10, capped: false });
+    expect(listedInWindow).toHaveLength(10);
   });
 
   it("returns exact count up to cap and capped=true only when more than cap events match", async () => {

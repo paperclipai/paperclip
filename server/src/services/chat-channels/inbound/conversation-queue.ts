@@ -20,20 +20,23 @@ import {
 import {
   and,
   eq,
+  getTableColumns,
   inArray,
   lte,
   notInArray,
   or,
   sql,
 } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 
 import {
-  externalThreadIdentityCondition,
+  canonicalTeamsThreadId,
 } from "../../chat-control-chronology.js";
 
 import type { Db } from "@paperclipai/db";
 
 import {
+  chatActions,
   chatDeliveries,
   chatEndpointLeases,
   chatEndpoints,
@@ -60,8 +63,8 @@ import type {
   Message,
   Thread,
 } from "chat";
-import { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, openConversationDeliveryIds, lifecycleRuntimeFence } from "./delivery-ledger.js";
-import { columnPlaceholder, preparedStatement } from "../../prepared-statements.js";
+import { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, openGlobalDeliveryIds, lifecycleRuntimeFence } from "./delivery-ledger.js";
+import { columnPlaceholder, preparedStatement, preparedStatements } from "../../prepared-statements.js";
 import type { createChatMessageLifecycle } from "./lifecycle.js";
 import type { LiveInboundMessage } from "../runtime-types.js";
 type DeliveryRow = typeof chatDeliveries.$inferSelect;
@@ -148,6 +151,111 @@ const deliveryStateByIdStatement = preparedStatement((db) =>
     .prepare("chat_delivery_state_by_id"),
 );
 
+const earliestOpenConversationDeliveryStatement = preparedStatements<
+  "exact" | "teams",
+  ReturnType<ReturnType<Db["select"]>["from"]> extends never ? never : any
+>((db, shape) => {
+  const externalThreadId = sql<string>`${chatDeliveries.normalizedEvent}->'conversation'->>'externalThreadId'`;
+  const threadCondition =
+    shape === "teams"
+      ? and(
+          eq(sql<string>`split_part(${externalThreadId}, ':', 1)`, "teams"),
+          eq(
+            sql<string>`split_part(${externalThreadId}, ':', 2)`,
+            sql.placeholder("encodedConversationId"),
+          ),
+        )
+      : eq(externalThreadId, sql.placeholder("threadId"));
+  const deliveryColumns = getTableColumns(chatDeliveries);
+  const openDeliveries = db
+    .select(deliveryColumns)
+    .from(chatDeliveries)
+    .where(
+      and(
+        eq(chatDeliveries.endpointId, sql.placeholder("endpointId")),
+        inArray(chatDeliveries.state, ["received", "retry", "processing"]),
+        notInArray(chatDeliveries.eventKind, [
+          "reaction_added",
+          "reaction_removed",
+        ]),
+        threadCondition,
+      ),
+    );
+  const wokenDeliveries = db
+    .select(deliveryColumns)
+    .from(chatActions)
+    .innerJoin(
+      chatDeliveries,
+      and(
+        eq(chatDeliveries.id, chatActions.deliveryId),
+        eq(chatDeliveries.companyId, chatActions.companyId),
+        eq(chatDeliveries.endpointId, chatActions.endpointId),
+      ),
+    )
+    .where(
+      and(
+        eq(chatActions.endpointId, sql.placeholder("endpointId")),
+        eq(chatActions.kind, "inbound_wakeup"),
+        inArray(chatActions.status, ["issued", "processing"]),
+        eq(chatDeliveries.state, "processed"),
+        notInArray(chatDeliveries.eventKind, [
+          "reaction_added",
+          "reaction_removed",
+        ]),
+        threadCondition,
+      ),
+    );
+  const candidates = unionAll(openDeliveries, wokenDeliveries).as(
+    "chat_deliveries",
+  );
+  return db
+    .select()
+    .from(candidates)
+    .orderBy(...conversationDeliveryOrder())
+    .limit(1)
+    .prepare(`chat_earliest_open_conversation_delivery_${shape}`);
+});
+
+const earliestOpenLifecycleTargetStatement = preparedStatement((db) =>
+  db
+    .select()
+    .from(chatDeliveries)
+    .where(
+      and(
+        eq(chatDeliveries.endpointId, sql.placeholder("endpointId")),
+        eq(chatDeliveries.providerEventId, sql.placeholder("providerEventId")),
+        inArray(chatDeliveries.state, ["received", "retry", "processing"]),
+      ),
+    )
+    .limit(1)
+    .prepare("chat_earliest_open_lifecycle_target"),
+);
+
+const processedDeliveryHasReadyWakeupStatement = preparedStatement((db) =>
+  db
+    .select({ id: chatDeliveries.id })
+    .from(chatDeliveries)
+    .where(
+      and(
+        eq(chatDeliveries.id, sql.placeholder("deliveryId")),
+        sql`exists (
+          select 1 from ${chatActions}
+          where ${chatActions.deliveryId} = ${chatDeliveries.id}
+            and ${chatActions.endpointId} = ${chatDeliveries.endpointId}
+            and ${chatActions.companyId} = ${chatDeliveries.companyId}
+            and ${chatActions.kind} = 'inbound_wakeup'
+            and ${chatActions.status} in ('issued', 'processing')
+            and (
+              (${chatActions.status} = 'issued' and (${chatActions.result}->>'retryAt' is null or (${chatActions.result}->>'retryAt')::timestamptz <= now()))
+              or (${chatActions.status} = 'processing' and ${chatActions.updatedAt} <= ${columnPlaceholder("staleBefore", chatActions.updatedAt)})
+            )
+        )`,
+      ),
+    )
+    .limit(1)
+    .prepare("chat_processed_delivery_has_ready_wakeup"),
+);
+
 const nextInboundDeliveryAtStatement = preparedStatement((db) =>
   db
     .select({
@@ -177,6 +285,7 @@ const nextInboundDeliveryAtStatement = preparedStatement((db) =>
     .from(chatDeliveries)
     .where(
       and(
+        inArray(chatDeliveries.id, openGlobalDeliveryIds()),
         sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
         or(
           sql`${chatDeliveries.normalizedEvent}->'lifecycle' is not null`,
@@ -222,24 +331,17 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
     endpointId: string,
     threadId: string,
   ): Promise<DeliveryRow | null> {
-    const externalThreadId = sql<string>`${chatDeliveries.normalizedEvent}->'conversation'->>'externalThreadId'`;
-    const candidate = await db
-      .select()
-      .from(chatDeliveries)
-      .where(
-        and(
-          eq(chatDeliveries.endpointId, endpointId),
-          inArray(chatDeliveries.id, openConversationDeliveryIds(endpointId)),
-          notInArray(chatDeliveries.eventKind, [
-            "reaction_added",
-            "reaction_removed",
-          ]),
-          externalThreadIdentityCondition(externalThreadId, threadId),
-        ),
-      )
-      .orderBy(...conversationDeliveryOrder())
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const canonicalTeamsId = canonicalTeamsThreadId(threadId);
+    const candidate = (await (canonicalTeamsId
+      ? earliestOpenConversationDeliveryStatement(db, "teams").execute({
+          endpointId,
+          encodedConversationId: canonicalTeamsId.slice("teams:".length),
+        })
+      : earliestOpenConversationDeliveryStatement(db, "exact").execute({
+          endpointId,
+          threadId,
+        })
+    ).then((rows: DeliveryRow[]) => rows[0] ?? null)) as DeliveryRow | null;
     if (!candidate) return null;
 
     // A lifecycle callback can reach Paperclip before its create callback. If
@@ -248,17 +350,11 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
     // provider timestamp would otherwise put the edit/delete at the head.
     const targetProviderEventId = normalizedLifecycleTargetEventId(candidate);
     if (!targetProviderEventId) return candidate;
-    return db
-      .select()
-      .from(chatDeliveries)
-      .where(
-        and(
-          eq(chatDeliveries.endpointId, endpointId),
-          eq(chatDeliveries.providerEventId, targetProviderEventId),
-          inArray(chatDeliveries.state, ["received", "retry", "processing"]),
-        ),
-      )
-      .limit(1)
+    return earliestOpenLifecycleTargetStatement(db)
+      .execute({
+        endpointId,
+        providerEventId: targetProviderEventId,
+      })
       .then((rows) => rows[0] ?? candidate);
   }
 
@@ -797,16 +893,10 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
 
     const next = await earliestOpenConversationDelivery(endpointId, threadId);
     if (next?.state === "processed") {
-      const [ready] = await db
-        .select({ id: chatDeliveries.id })
-        .from(chatDeliveries)
-        .where(
-          and(
-            eq(chatDeliveries.id, next.id),
-            pendingInboundWakeupCondition(true),
-          ),
-        )
-        .limit(1);
+      const [ready] = await processedDeliveryHasReadyWakeupStatement(db).execute({
+        deliveryId: next.id,
+        staleBefore: new Date(Date.now() - DELIVERY_PROCESSING_STALE_MS),
+      });
       return Boolean(ready);
     }
     return Boolean(next && deliveryReady(next, new Date()));

@@ -226,6 +226,24 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
+    if matches!(method, "item/started" | "item/updated" | "item/completed")
+        && item["type"] == "subAgentActivity"
+    {
+        if params["threadId"] != root {
+            return Err("invalid_spawn_lineage");
+        }
+        let agent_thread_id = item["agentThreadId"]
+            .as_str()
+            .ok_or("invalid_spawn_lineage")?;
+        if agent_thread_id.is_empty() || agent_thread_id.len() > 240 || agent_thread_id == root {
+            return Err("invalid_spawn_lineage");
+        }
+        if item.get("displayOnly").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        remember_descendant_thread(ids, agent_thread_id)?;
+        return Ok(());
+    }
     if method != "item/completed"
         || item["type"] != "collabAgentToolCall"
         || item["tool"] != "spawnAgent"
@@ -905,6 +923,15 @@ enum AmbiguousTurnMessage {
     ReconciledNeedsStart { provider_turn_id: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBootstrapTiming {
+    pub spawn_ms: u64,
+    pub initialize_ms: u64,
+    pub thread_open_ms: u64,
+    pub thread_read_ms: u64,
+    pub total_ms: u64,
+}
+
 pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
@@ -941,6 +968,7 @@ pub struct CodexProvider {
     settled_provider_turn_ids: SettledProviderTurnIds,
     descendant_thread_ids: BTreeSet<String>,
     notification_identity_diagnostics: usize,
+    unauthorized_tool_diagnostics: usize,
     rejected_accepted_turn: Option<RejectedAcceptedTurn>,
     quarantined: bool,
     trace: Option<ProviderTraceSink>,
@@ -962,6 +990,7 @@ pub struct CodexProvider {
     /// The latest stdout receive returned nothing because its own timeout
     /// passed, not because stdout closed or the reader disconnected.
     last_receive_timed_out: bool,
+    bootstrap_timing: Option<CodexBootstrapTiming>,
 }
 
 #[derive(Debug)]
@@ -1269,6 +1298,7 @@ impl CodexProvider {
         if config.provider == "codex" {
             validate_codex_launch_arg_bytes(&launch_args)?;
         }
+        let bootstrap_started_at = std::time::Instant::now();
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
                 let profile = cursor_cloud_launch_profile.ok_or_else(|| {
@@ -1337,6 +1367,7 @@ impl CodexProvider {
                 return Err(error);
             }
         };
+        let spawn_ms = bootstrap_started_at.elapsed().as_millis() as u64;
         if let Err(error) = observe(ProviderStartupObservation::Spawned {
             process_id: process.id(),
             process_group_id: process.process_group_id(),
@@ -1388,6 +1419,7 @@ impl CodexProvider {
             settled_provider_turn_ids: SettledProviderTurnIds::default(),
             descendant_thread_ids: BTreeSet::new(),
             notification_identity_diagnostics: 0,
+            unauthorized_tool_diagnostics: 0,
             rejected_accepted_turn: None,
             quarantined: false,
             trace: ProviderTraceSink::from_environment(),
@@ -1410,9 +1442,11 @@ impl CodexProvider {
             exit_drain: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
+            bootstrap_timing: None,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
+            let initialize_started_at = std::time::Instant::now();
             let initialized = provider.request(
                 "initialize",
                 json!({
@@ -1428,6 +1462,7 @@ impl CodexProvider {
                 }),
             )?;
             provider.send_frame(&json!({"method": "initialized"}))?;
+            let initialize_ms = initialize_started_at.elapsed().as_millis() as u64;
 
             let mut params = json!({
                 "cwd": config.cwd,
@@ -1489,7 +1524,9 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
+            let thread_open_started_at = std::time::Instant::now();
             let opened = provider.request(method, params)?;
+            let thread_open_ms = thread_open_started_at.elapsed().as_millis() as u64;
             provider.thread_id = opened
                 .pointer("/thread/id")
                 .or_else(|| opened.get("threadId"))
@@ -1517,13 +1554,23 @@ impl CodexProvider {
                 .filter(|value| !value.is_empty() && value.len() <= 240)
                 .map(str::to_owned);
 
+            let mut thread_read_ms = 0u64;
             if resume_thread_id.is_some() {
                 stage = ProviderStartupStage::ThreadRead;
+                let thread_read_started_at = std::time::Instant::now();
                 let snapshot = provider.read_thread()?;
+                thread_read_ms = thread_read_started_at.elapsed().as_millis() as u64;
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
             }
+            provider.bootstrap_timing = Some(CodexBootstrapTiming {
+                spawn_ms,
+                initialize_ms,
+                thread_open_ms,
+                thread_read_ms,
+                total_ms: bootstrap_started_at.elapsed().as_millis() as u64,
+            });
             Ok(())
         })();
         if let Err(error) = initialized_result {
@@ -1565,6 +1612,10 @@ impl CodexProvider {
 
     pub fn observed_model(&self) -> Option<&str> {
         self.observed_model.as_deref()
+    }
+
+    pub(crate) fn take_bootstrap_timing(&mut self) -> Option<CodexBootstrapTiming> {
+        self.bootstrap_timing.take()
     }
 
     pub(crate) fn take_provider_trace_frame_id(&mut self) -> Option<u64> {
@@ -1661,6 +1712,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.expected_shutdown = false;
+        self.unauthorized_tool_diagnostics = 0;
         self.completion_contract = completion_contract;
         Ok(true)
     }
@@ -2372,6 +2424,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.completed_tool_call_ids.clear();
+        self.unauthorized_tool_diagnostics = 0;
         // Retain the prior settled identity while the next turn runs. Besides
         // recognizing delayed prior-turn requests, this fails closed if a
         // provider ambiguously reuses the same turn id for fresh work.
@@ -2828,6 +2881,41 @@ impl CodexProvider {
         }))
     }
 
+    fn reject_unauthorized_tool_request(
+        &mut self,
+        rpc_id: Value,
+        operation_id: &str,
+    ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
+        // A model may request a stale or unadvertised dynamic tool name (for
+        // example, a tool name remembered from earlier in a resumed thread's
+        // conversation history or omitted from the current run's authorized
+        // tool set). Reject the RPC with a structured tool error without
+        // executing anything or crashing runnerd so the model can recover.
+        let bounded_tool = bounded_method(operation_id);
+        let display_tool = if bounded_tool.is_empty() {
+            "unknown"
+        } else {
+            bounded_tool.as_str()
+        };
+        let message = format!("Paperclip did not authorize tool {display_tool} for this run");
+        self.send_courtesy_response(&json!({
+            "id": rpc_id,
+            "result": codex_tool_failure(&message),
+        }))?;
+        if self.unauthorized_tool_diagnostics >= 32 {
+            return Ok(None);
+        }
+        self.unauthorized_tool_diagnostics += 1;
+        Ok(Some(CodexProviderEvent::Notification {
+            method: "warning".to_owned(),
+            params: json!({
+                "message": format!("rejected unauthorized tool {display_tool}"),
+                "providerMethod": "item/tool/call",
+                "operationId": display_tool,
+            }),
+        }))
+    }
+
     fn reject_post_terminal_request(
         &mut self,
         rpc_id: Value,
@@ -2923,7 +3011,10 @@ impl CodexProvider {
         }
         message.get("id").is_none()
             && normalized_codex_terminal_event_type(method, params).is_none()
-            && params.pointer("/item/type").and_then(Value::as_str) != Some("collabAgentToolCall")
+            && !matches!(
+                params.pointer("/item/type").and_then(Value::as_str),
+                Some("collabAgentToolCall" | "subAgentActivity")
+            )
             && matches!(
                 classify_notification_thread(
                     method,
@@ -3233,14 +3324,7 @@ impl CodexProvider {
                     "Codex tool name",
                 )?;
                 if !self.authorized_tool_ids.contains(&operation_id) {
-                    self.send_courtesy_response(&json!({
-                        "id": rpc_id,
-                        "result": codex_tool_failure("Paperclip did not authorize this tool for the run"),
-                    }))?;
-                    return Err(LocalRunnerError::invalid(format!(
-                        "Codex requested unauthorized tool {}",
-                        bounded_method(&operation_id)
-                    )));
+                    return self.reject_unauthorized_tool_request(rpc_id, &operation_id);
                 }
                 let input = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let input_bytes = serde_json::to_vec(&input)
@@ -3535,29 +3619,18 @@ impl CodexProvider {
             if identity == NotificationThread::Descendant {
                 let id =
                     notification_thread_id(&params).expect("classified descendant has an identity");
-                let newly_known = match remember_descendant_thread(
-                    &mut self.descendant_thread_ids,
-                    id,
-                ) {
-                    Ok(newly_known) => newly_known,
-                    Err(code) => {
-                        return Ok(Some(CodexProviderEvent::ResourceLimit {
-                            diagnostic: json!({
-                                "code": code, "recoverable": false, "classification": "resource_capacity",
-                                "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
-                                "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
-                                "expectedThreadId": self.thread_id, "receivedThreadId": id,
-                            }),
-                        }))
-                    }
-                };
-                // Retain each discovered child's effect inventory independently of
-                // the informational diagnostic budget, then bound repeated progress.
-                if !newly_known && self.notification_identity_diagnostics >= 32 {
-                    return Ok(None);
+                if let Err(code) = remember_descendant_thread(&mut self.descendant_thread_ids, id) {
+                    return Ok(Some(CodexProviderEvent::ResourceLimit {
+                        diagnostic: json!({
+                            "code": code, "recoverable": false, "classification": "resource_capacity",
+                            "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
+                            "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
+                            "expectedThreadId": self.thread_id, "receivedThreadId": id,
+                        }),
+                    }));
                 }
-                self.notification_identity_diagnostics += 1;
-                // Descendant terminals are progress only. They never settle root authority.
+                // Descendant notifications carry child tools, progress, and results only.
+                // They never settle root authority and must not consume the identity diagnostic budget.
                 return Ok(Some(CodexProviderEvent::DescendantNotification {
                     method: method.to_owned(),
                     params,
@@ -4281,12 +4354,32 @@ impl CodexProvider {
 fn verified_opencode_launch(
     profile: &OpenCodeLaunchProfile,
 ) -> Result<VerifiedProcessLaunch, LocalRunnerError> {
-    let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let proxy = verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let executable = verify_launch_artifact(&profile.executable, "OpenCode provider executable")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let (command, proxy, executable) = std::thread::scope(|scope| {
+        let proxy_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let executable_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.executable, "OpenCode provider executable")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
+            .map_err(|error| LocalRunnerError::invalid(error.to_string()));
+        let proxy = proxy_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode proxy script verification panicked",
+            ))
+        });
+        let executable = executable_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode provider executable verification panicked",
+            ))
+        });
+        (command, proxy, executable)
+    });
+    let command = command?;
+    let proxy = proxy?;
+    let executable = executable?;
     let proxy = if is_node_interpreter(&profile.command.path) {
         VerifiedProcessArgument::CommonJsArtifact(proxy)
     } else {
@@ -5851,6 +5944,172 @@ done
 
     #[cfg(unix)]
     #[test]
+    fn unauthorized_dynamic_tool_call_returns_tool_error_and_keeps_session_alive() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+        provider
+            .authorized_tool_ids
+            .insert("get_task_context".to_owned());
+        let sent_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let observed = std::sync::Arc::clone(&sent_frames);
+        provider.sent_frame_observer = Some(Box::new(move |frame| {
+            observed.lock().unwrap().push(frame.clone());
+        }));
+
+        let unauthorized = json!({
+            "id": "tool-req-unauth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-unauth-1",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        let authorized = json!({
+            "id": "tool-req-auth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-auth-1",
+                "tool": "get_task_context",
+                "arguments": {}
+            }
+        });
+        for message in [&unauthorized, &authorized] {
+            provider.pending_message_bytes += json_size(message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message.clone(),
+                    trace_frame_id: None,
+                });
+        }
+
+        let first = provider
+            .poll()
+            .expect("unauthorized dynamic tool call must not crash CodexProvider");
+        match first {
+            Some(CodexProviderEvent::Notification { method, params }) => {
+                assert_eq!(method, "warning");
+                assert_eq!(params["providerMethod"], "item/tool/call");
+                assert_eq!(params["operationId"], "app_mcp_example__stale_tool_0001");
+                assert!(params["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unauthorized tool")));
+            }
+            other => panic!("expected warning notification, got {other:?}"),
+        }
+        assert!(provider.pending_tool_requests.is_empty());
+        assert_eq!(provider.active_provider_turn_id(), Some("turn-1"));
+
+        let frames = sent_frames.lock().unwrap().clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["id"], "tool-req-unauth-1");
+        assert_eq!(frames[0].pointer("/result/success"), Some(&json!(false)));
+        assert!(frames[0]
+            .pointer("/result/contentItems/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("did not authorize")));
+
+        // Subsequent authorized tool call in the same turn still dispatches normally.
+        let second = provider
+            .poll()
+            .expect("session stays alive for subsequent authorized tool call");
+        match second {
+            Some(CodexProviderEvent::ToolCall {
+                call_id,
+                operation_id,
+                ..
+            }) => {
+                assert_eq!(call_id, "call-auth-1");
+                assert_eq!(operation_id, "get_task_context");
+            }
+            other => panic!("expected authorized ToolCall, got {other:?}"),
+        }
+        provider.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unauthorized_dynamic_tool_call_diagnostics_are_bounded_per_turn() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+        let sent_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let observed = std::sync::Arc::clone(&sent_frames);
+        provider.sent_frame_observer = Some(Box::new(move |frame| {
+            observed.lock().unwrap().push(frame.clone());
+        }));
+
+        for index in 0..35 {
+            let message = json!({
+                "id": format!("tool-req-unauth-{index}"),
+                "method": "item/tool/call",
+                "params": {
+                    "threadId": "reader-tail-thread",
+                    "turnId": "turn-1",
+                    "callId": format!("call-unauth-{index}"),
+                    "tool": "app_mcp_example__stale_tool_0001",
+                    "arguments": {}
+                }
+            });
+            provider.pending_message_bytes += json_size(&message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message,
+                    trace_frame_id: None,
+                });
+        }
+
+        let mut warning_count = 0;
+        for _ in 0..35 {
+            match provider
+                .poll()
+                .expect("repeated unauthorized tool calls must not crash provider")
+            {
+                Some(CodexProviderEvent::Notification { method, .. }) if method == "warning" => {
+                    warning_count += 1;
+                }
+                None => {}
+                other => panic!("unexpected event for unauthorized tool call: {other:?}"),
+            }
+        }
+        assert_eq!(warning_count, 32);
+        assert_eq!(sent_frames.lock().unwrap().len(), 35);
+        assert!(provider.pending_tool_requests.is_empty());
+
+        // Starting a replacement turn resets the per-turn diagnostic budget.
+        provider.accept_replacement_turn("turn-2".to_owned(), [7; 16]);
+        let next_turn_unauth = json!({
+            "id": "tool-req-unauth-next",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-2",
+                "callId": "call-unauth-next",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        provider.pending_message_bytes += json_size(&next_turn_unauth, "fixture").unwrap();
+        provider
+            .pending_messages
+            .push_back(BufferedProviderMessage {
+                value: next_turn_unauth,
+                trace_frame_id: None,
+            });
+        assert!(matches!(
+            provider.poll().expect("new turn unauthorized call stays alive"),
+            Some(CodexProviderEvent::Notification { method, .. }) if method == "warning"
+        ));
+        provider.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fenced_receipt_output_keeps_prefix_when_stdout_never_closes() {
         let mut provider = completion_tail_provider();
         let (sender, receiver) = mpsc::channel();
@@ -7373,6 +7632,99 @@ mod notification_identity_tests {
             Err("provider_descendant_capacity_exhausted")
         );
         assert_eq!(full.len(), MAX_DESCENDANT_THREAD_IDS);
+    }
+
+    #[test]
+    fn sub_agent_activity_registers_descendant_thread_on_start_and_complete() {
+        let started = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": "gpt-5.6-sol",
+                "reasoningEffort": "high",
+                "id": "call_alpha",
+                "kind": "started",
+                "agentThreadId": "child-alpha",
+                "agentPath": "/root/read_alpha"
+            }
+        });
+        let mut ids = BTreeSet::new();
+        remember_spawned_descendants(&mut ids, "root", "item/started", &started).unwrap();
+        assert!(ids.contains("child-alpha"));
+        assert_eq!(
+            classify_notification_thread(
+                "turn/started",
+                "root",
+                &ids,
+                &json!({"threadId": "child-alpha", "turn": {"id": "child-turn"}})
+            )
+            .unwrap(),
+            NotificationThread::Descendant
+        );
+
+        let completed = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": null,
+                "reasoningEffort": null,
+                "id": "subagent-completed-1",
+                "kind": "completed",
+                "agentThreadId": "child-beta",
+                "agentPath": "/root/read_beta"
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/completed", &completed).unwrap();
+        assert!(ids.contains("child-beta"));
+
+        // Display-only delegations (e.g., OpenCode proxy) stay out of descendant thread
+        // tracking so finished sessions remain eligible for host parking.
+        let display_only = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "prt_task_1",
+                "kind": "running",
+                "agentThreadId": "prt_task_1",
+                "displayOnly": true
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/updated", &display_only).unwrap();
+        assert!(!ids.contains("prt_task_1"));
+
+        // Foreign root or invalid agentThreadId fails closed
+        let mut bad_root = started.clone();
+        bad_root["threadId"] = json!("foreign");
+        assert!(remember_spawned_descendants(
+            &mut BTreeSet::new(),
+            "root",
+            "item/started",
+            &bad_root
+        )
+        .is_err());
+
+        for bad_id in [json!(""), json!("root"), json!(42), json!(null)] {
+            let mut bad = started.clone();
+            bad["item"]["agentThreadId"] = bad_id;
+            assert!(remember_spawned_descendants(
+                &mut BTreeSet::new(),
+                "root",
+                "item/started",
+                &bad
+            )
+            .is_err());
+        }
+
+        let mut full: BTreeSet<String> = (0..MAX_DESCENDANT_THREAD_IDS)
+            .map(|n| format!("child-{n}"))
+            .collect();
+        assert_eq!(
+            remember_spawned_descendants(&mut full, "root", "item/started", &started),
+            Err("provider_descendant_capacity_exhausted")
+        );
     }
 
     #[test]

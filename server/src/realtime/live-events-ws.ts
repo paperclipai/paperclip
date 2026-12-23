@@ -3,6 +3,12 @@ import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { localOperatorCredential } from "../middleware/local-operator-credential.js";
+import { agentApiKeyAuthenticationQuery } from "../middleware/auth.js";
+import {
+  reloadStartupOriginConfigFile,
+  trustedWebSocketUpgradeOrigin,
+  type TrustProxyPolicy,
+} from "../middleware/board-mutation-guard.js";
 import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-credential";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -13,6 +19,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentApiKeys,
+  agents,
   companyMemberships,
   heartbeatRuns,
   instanceUserRoles,
@@ -85,10 +92,40 @@ const liveEventsActiveApiKeyStatement = preparedStatement((db: Db) =>
   db
     .select({ id: agentApiKeys.id })
     .from(agentApiKeys)
-    .where(and(eq(agentApiKeys.id, sql.placeholder("apiKeyId")), isNull(agentApiKeys.revokedAt)))
+    .innerJoin(
+      agents,
+      and(eq(agents.id, agentApiKeys.agentId), eq(agents.companyId, agentApiKeys.companyId)),
+    )
+    .where(
+      and(
+        eq(agentApiKeys.id, sql.placeholder("apiKeyId")),
+        isNull(agentApiKeys.revokedAt),
+        sql`(${agentApiKeys.expiresAt} is null or ${agentApiKeys.expiresAt} > now())`,
+        sql`coalesce(btrim(${agentApiKeys.responsibleUserId}), '') <> ''`,
+        sql`${agents.status} not in ('terminated', 'pending_approval')`,
+        sql`not (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) @> '["setup"]'::jsonb)`,
+      ),
+    )
     .limit(1)
     .prepare("live_events_ws_active_api_key"),
 );
+
+function isAgentRecordAuthenticable(
+  agentRecord:
+    | {
+        companyId: string;
+        status: string;
+        lifecycleHolds?: string[] | null;
+      }
+    | null
+    | undefined,
+  companyId: string,
+): boolean {
+  if (!agentRecord || agentRecord.companyId !== companyId) return false;
+  if (agentRecord.status === "terminated" || agentRecord.status === "pending_approval") return false;
+  if (Array.isArray(agentRecord.lifecycleHolds) && agentRecord.lifecycleHolds.includes("setup")) return false;
+  return true;
+}
 
 const liveEventsActiveMembershipStatement = preparedStatement((db: Db) =>
   db
@@ -234,6 +271,8 @@ export async function authorizeUpgrade(
   companyId: string,
   opts: {
     deploymentMode: DeploymentMode;
+    allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
@@ -280,9 +319,24 @@ export async function authorizeUpgrade(
       return null;
     }
 
+    const originCheckOpts = {
+      allowedHostnames: opts.allowedHostnames,
+      trustProxy: opts.trustProxy,
+    };
+    if (
+      req.headers.origin !== undefined
+      && !trustedWebSocketUpgradeOrigin(req, originCheckOpts)
+    ) {
+      return null;
+    }
+
     const session = await opts.resolveSessionFromHeaders(headersFromIncomingMessage(req));
     const userId = session?.user?.id;
     if (!userId) return null;
+
+    if (!trustedWebSocketUpgradeOrigin(req, originCheckOpts)) {
+      return null;
+    }
 
     const [roleRow, memberships] = await Promise.all([
       db
@@ -314,13 +368,18 @@ export async function authorizeUpgrade(
   }
 
   const tokenHash = hashToken(token);
-  const key = await db
-    .select()
-    .from(agentApiKeys)
-    .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
+  const key = await agentApiKeyAuthenticationQuery(db, tokenHash)
     .then((rows) => rows[0] ?? null);
 
-  if (!key || key.companyId !== companyId || key.scopeConfig) {
+  const responsibleUserId = typeof key?.responsibleUserId === "string" ? key.responsibleUserId.trim() : "";
+  if (
+    !key
+    || key.companyId !== companyId
+    || key.scopeConfig
+    || !responsibleUserId
+    || (key.expiresAt && key.expiresAt.getTime() <= Date.now())
+    || !isAgentRecordAuthenticable(key.agentRecord, companyId)
+  ) {
     return null;
   }
 
@@ -334,7 +393,7 @@ export async function authorizeUpgrade(
     actorType: "agent",
     actorId: key.agentId,
     apiKeyId: key.id,
-    actor: { type: "agent", agentId: key.agentId, companyId, source: "agent_key", onBehalfOfUserId: key.responsibleUserId },
+    actor: { type: "agent", agentId: key.agentId, companyId, source: "agent_key", onBehalfOfUserId: responsibleUserId },
   };
 }
 
@@ -343,6 +402,8 @@ export function setupLiveEventsWebSocketServer(
   db: Db,
   opts: {
     deploymentMode: DeploymentMode;
+    allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
     subscribeInvalidation?: (companyId: string, resync: () => void) => () => void;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     /**
@@ -354,6 +415,7 @@ export function setupLiveEventsWebSocketServer(
   },
 ) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  reloadStartupOriginConfigFile();
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
   const cleanupByClient = new Map<WsSocket, () => void>();
@@ -389,6 +451,7 @@ export function setupLiveEventsWebSocketServer(
         if (!viewerId || details.userId !== viewerId) return null;
         return { ...event, payload: {
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+          ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
       if (context!.actor.source === "local_implicit") {
@@ -417,11 +480,38 @@ export function setupLiveEventsWebSocketServer(
         || event.type === "heartbeat.run.tool_progress";
       const principalActive = await sharedDeliveryRead(reads, "principal", async () => {
         if (context!.apiKeyId) {
-          const active = usePrepared
-            ? await liveEventsActiveApiKeyStatement(db).execute({ apiKeyId: context!.apiKeyId })
-            : await db.select({ id: agentApiKeys.id }).from(agentApiKeys)
-              .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt))).limit(1);
-          return active.length > 0;
+          if (usePrepared) {
+            const active = await liveEventsActiveApiKeyStatement(db).execute({ apiKeyId: context!.apiKeyId });
+            return active.length > 0;
+          }
+          const [activeKey] = await db
+            .select({
+              id: agentApiKeys.id,
+              agentId: agentApiKeys.agentId,
+              companyId: agentApiKeys.companyId,
+              responsibleUserId: agentApiKeys.responsibleUserId,
+              expiresAt: agentApiKeys.expiresAt,
+            })
+            .from(agentApiKeys)
+            .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt)))
+            .limit(1);
+          if (
+            !activeKey
+            || !activeKey.responsibleUserId?.trim()
+            || (activeKey.expiresAt && activeKey.expiresAt.getTime() <= Date.now())
+          ) {
+            return false;
+          }
+          const [activeAgent] = await db
+            .select({
+              companyId: agents.companyId,
+              status: agents.status,
+              lifecycleHolds: agents.lifecycleHolds,
+            })
+            .from(agents)
+            .where(eq(agents.id, activeKey.agentId))
+            .limit(1);
+          return isAgentRecordAuthenticable(activeAgent, activeKey.companyId);
         }
         const membership = await readCachedActiveMembership(
           db,
@@ -441,8 +531,19 @@ export function setupLiveEventsWebSocketServer(
       });
       if (!principalActive) return null;
       const payload = event.payload;
+      const detailsRecord =
+        payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
+          ? (payload.details as Record<string, unknown>)
+          : null;
+      const recordSourceIssueId =
+        event.type === "activity.logged" &&
+        payload.entityType === "record" &&
+        typeof detailsRecord?.sourceIssueId === "string"
+          ? detailsRecord.sourceIssueId
+          : null;
       const issueId = typeof payload.issueId === "string" ? payload.issueId
-        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
+        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId
+        : recordSourceIssueId;
       const runId = typeof payload.runId === "string" ? payload.runId
         : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
       let verifiedCompanyScopeRead = false;
@@ -543,7 +644,10 @@ export function setupLiveEventsWebSocketServer(
         ...(payload.entityType === "issue"
           ? { taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details) }
           : {}),
-        ...(issueId ? await readActivityIdentity(event) : {}),
+        // Expose only the authorized sourceIssueId for record events so signed-in
+        // task chat threads invalidate live without sending restricted record details.
+        ...(recordSourceIssueId ? { sourceIssueId: recordSourceIssueId } : {}),
+        ...(issueId && payload.entityType !== "record" ? await readActivityIdentity(event) : {}),
         ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads),
       } };
       if (event.type === "agent.status") return { ...event, payload: { agentId: payload.agentId, status: payload.status } };
@@ -551,6 +655,17 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };
       // Only the id: reading the checklist itself goes through the board-only API.
       if (event.type === "agent_setup_progress.updated") return { ...event, payload: { progressId: payload.progressId } };
+      // Safe, content-free provider budget notification; clients refetch their
+      // authorized AI connections/catalog state instead of trusting WS payloads.
+      if (event.type === "ai_provider.budget_exhausted") {
+        return {
+          ...event,
+          payload: {
+            ...(typeof payload.pluginKey === "string" ? { pluginKey: payload.pluginKey } : {}),
+            ...(typeof payload.agentId === "string" ? { agentId: payload.agentId } : {}),
+          },
+        };
+      }
       // Safe, content-free gate status notification (no private issue titles/ids);
       // the browser refetches `/api/companies/:companyId/cloud-inference/status`.
       if (event.type === "cloud_trial.status.updated") {
@@ -570,7 +685,7 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
+    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, authorize: async (event, reads) => {
       const visible = await visibleEvent(event, reads);
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;
@@ -654,6 +769,8 @@ export function setupLiveEventsWebSocketServer(
     // socket close must not make its accepted database writes disappear.
     void trackIdleWork(authorizeUpgrade(db, req, companyId, {
       deploymentMode: opts.deploymentMode,
+      allowedHostnames: opts.allowedHostnames,
+      trustProxy: opts.trustProxy,
       resolveSessionFromHeaders: opts.resolveSessionFromHeaders,
       resolveCloudActor: opts.resolveCloudActor,
     })

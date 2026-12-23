@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { useAwsRoleSetupStep } from "./useAwsRoleSetupStep";
 import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
@@ -96,6 +97,7 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
 import { RadioCardGroup } from "@/components/ui/radio-card";
 import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
@@ -130,6 +132,7 @@ import {
   vercelConnectSourceHref,
 } from "@/pages/apps/app-connect-policy";
 import { parseGoogleSheetIds } from "@/pages/apps/google-sheets";
+import { GitHubAppAgentSetup } from "./GitHubAppAgentSetup";
 import { withoutUnavailableActions } from "@/pages/apps/app-detail/action-permissions";
 import { connectionNameForGrantKind } from "@/pages/apps/connection-identity";
 import {
@@ -651,10 +654,8 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const requestedDefinition = getConnectableAppDefinition(source ?? "");
   const lookup = Boolean(existingId && (!source || isRemoteMcpConnectorId(source) || isMemoryConnectorId(source) || requestedDefinition?.experimentalFeatureKey));
   const existing = useQuery({ queryKey: ["tools", "connection", existingId], queryFn: () => toolsApi.getConnection(existingId!), enabled: lookup });
-  const applications = useQuery({ queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!), enabled: Boolean(existingId && selectedCompanyId) });
-  const connections = useQuery({ queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!), enabled: Boolean(existingId && selectedCompanyId) });
+  const applications = useQuery({ ...toolApplicationsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
+  const connections = useQuery({ ...toolConnectionsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
   const retained = existing.data ?? connections.data?.connections.find(item => item.id === existingId);
   const application = applications.data?.applications.find(item => item.id === (retained?.applicationId ?? props.configuredConnection?.applicationId));
   const persistedDefinition = application?.applicationKey != null
@@ -1015,7 +1016,12 @@ function StandardConnectionSetupFlow({
         if (!destination || destination.closed || !start.handoff) {
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
-        savePendingCloudHandoff(start.handoff.session, destination.sessionStorage);
+        const pendingHandoff = start.handoff.kind !== "paperclip_cloud"
+          || start.handoff.handoffPath !== undefined
+          || start.handoff.reauthPath !== undefined
+          ? start.handoff
+          : start.handoff.session;
+        savePendingCloudHandoff(pendingHandoff, destination.sessionStorage);
         clearManualOAuthContext();
         setOAuthPhase("starting");
       } else {
@@ -1320,6 +1326,17 @@ function StandardConnectionSetupFlow({
     ? appDefinitionForDeployment(bundledRequestedDefinition, { cloudHosted: Boolean(cloudInstance) })
     : null;
   const fallbackNonManagedMethod = getManagedConnectorFallbackMethod(entry);
+  const fallbackNonManagedMethods = useMemo(() => {
+    if (!entry) return [];
+    const nonManaged = availableToolConnectionMethods(entry).filter(
+      (candidate) => candidate.oauthStrategy !== "paperclip_cloud_connector",
+    );
+    if (!fallbackNonManagedMethod) return nonManaged;
+    return [
+      fallbackNonManagedMethod,
+      ...nonManaged.filter((candidate) => candidate.key !== fallbackNonManagedMethod.key),
+    ];
+  }, [entry, fallbackNonManagedMethod]);
   const activeMethodKey = connectionMethodKey || requestedMethodKey;
   const activeMethod = activeMethodKey
     ? fullRequestedDefinition?.methods.find((candidate) => candidate.key === activeMethodKey)
@@ -1355,6 +1372,7 @@ function StandardConnectionSetupFlow({
   });
   const connectorEnrollmentView = useQueryView(connectorEnrollmentQuery);
   const [connectorEnrollmentError, setConnectorEnrollmentError] = useState<string | null>(null);
+  const [connectorEnrollmentAdvancedOpen, setConnectorEnrollmentAdvancedOpen] = useState(false);
   const closeEnrollmentPopup = useCallback(() => {
     oauthPopupRef.current?.close();
     oauthPopupRef.current = null;
@@ -1426,14 +1444,12 @@ function StandardConnectionSetupFlow({
     },
   });
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && (!!directOAuthSource || !!resumeConnectionId || !!reconnectConnectionId),
     refetchOnMount: "always",
   });
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!),
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && (!!directOAuthSource || !!resumeConnectionId || !!reconnectConnectionId),
     refetchOnMount: "always",
   });
@@ -1579,13 +1595,14 @@ function StandardConnectionSetupFlow({
     && (!entry || (selectedSetupMethod !== null && oauthConnectionMatchesMethod(resumeConnection, selectedSetupMethod)))
     ? resumeConnection
     : existingOAuthConnection;
-  const existingOAuthGrantKind: ConnectionGrantKind | null = existingOAuthConnection
-    ? existingOAuthConnection.credentialPolicy === "per_user"
-      ? "user"
-      : existingOAuthConnection.credentialPolicy === "per_agent"
-        ? "agent"
-      : "organization"
-    : null;
+  const existingOAuthGrantKind: ConnectionGrantKind | null =
+    selectedSetupMethod?.auth === "oauth" && existingOAuthConnection
+      ? existingOAuthConnection.credentialPolicy === "per_user"
+        ? "user"
+        : existingOAuthConnection.credentialPolicy === "per_agent"
+          ? "agent"
+        : "organization"
+      : null;
   const fixedGrantKind = reconnectGrantKind ?? existingOAuthGrantKind ?? (requiredAiOwnership === "shared" ? "organization" : null);
 
   useEffect(() => {
@@ -1764,7 +1781,7 @@ function StandardConnectionSetupFlow({
   const applyAccessInstalls = async (connectionId: string) => {
     // The task completion endpoint adds the requester atomically with resolution.
     if (connectionIntentId) return;
-    const dedicatedIdentity = (fixedGrantKind ?? grantKind) === "agent";
+    const dedicatedIdentity = effectiveGrantKind === "agent";
     const installState = !dedicatedIdentity && installChoice === "all"
       ? { onAll: true, agentIds: new Set<string>() }
       : { onAll: false, agentIds: installAgentIds };
@@ -1772,7 +1789,11 @@ function StandardConnectionSetupFlow({
     await toolsApi.putConnectionInstalls(connectionId, desired);
   };
 
-  const effectiveGrantKind = fixedGrantKind ?? grantKind;
+  const effectiveGrantKind =
+    fixedGrantKind ??
+    (selectedSetupMethod?.grantKinds && !selectedSetupMethod.grantKinds.includes(grantKind)
+      ? defaultGrantKindFor(selectedSetupMethod, Boolean(requestedAgentId))
+      : grantKind);
   const effectiveSubjectAgentId = effectiveGrantKind === "agent" ? ([...installAgentIds][0] ?? null) : null;
   // A dedicated agent identity is never "all agents": keep the picker on so
   // the connect request can name its one agent.
@@ -1802,7 +1823,7 @@ function StandardConnectionSetupFlow({
       const connectEntry = entryOverride ?? entry;
       let result: ConnectToolAppResult;
       if (connectEntry) {
-        const requestedGrantKind = fixedGrantKind ?? grantKind;
+        const requestedGrantKind = effectiveGrantKind;
         const selectedMethod = availableToolConnectionMethod(
           connectEntry,
           connectionMethodKey || null,
@@ -3063,17 +3084,59 @@ function StandardConnectionSetupFlow({
     },
     accessLevel: configValues.accessLevel === "full" || configValues.accessLevel === "read_only" ? configValues.accessLevel : undefined,
   });
-  const credentialStep = awsRoleStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) ?? (aiMethod && selectedCompanyId ? <><AiConnectionCredentialStep
+  const githubAppStep =
+    step === "key" &&
+    entry?.slug === "github" &&
+    activeMethod?.key === "github-app" &&
+    !managedConnectorUnavailable &&
+    !showConnectorEnrollmentStep ? (
+      <GitHubAppAgentSetup
+        companyId={selectedCompanyId}
+        appId={typeof configValues.appId === "string" ? configValues.appId : ""}
+        installationId={typeof configValues.installationId === "string" ? configValues.installationId : ""}
+        privateKey={credentials["credentials.privateKey"] ?? ""}
+        onAppIdChange={(value) => setConfigValues((prev) => ({ ...prev, appId: value }))}
+        onInstallationIdChange={(value) => setConfigValues((prev) => ({ ...prev, installationId: value }))}
+        onPrivateKeyChange={(value) => setCredentials((prev) => ({ ...prev, "credentials.privateKey": value }))}
+        error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
+        submitting={connectMutation.isPending}
+        canSubmit={
+          /^[1-9][0-9]{0,19}$/.test(typeof configValues.appId === "string" ? configValues.appId.trim() : "") &&
+          (!configValues.installationId ||
+            (typeof configValues.installationId === "string" &&
+              (configValues.installationId.trim() === "" || /^[1-9][0-9]{0,19}$/.test(configValues.installationId.trim())))) &&
+          Boolean((credentials["credentials.privateKey"] ?? "").trim()) &&
+          !dedicatedAgentMissing
+        }
+        defaults={connectionDefaults}
+        onBack={() => {
+          const defaultMethod = entry.methods.find((candidate) => candidate.oauthStrategy === "paperclip_cloud_connector");
+          if (defaultMethod) {
+            changeConnectionMethod(defaultMethod);
+          } else {
+            backToGallery();
+          }
+        }}
+        onSubmit={() => connectApp()}
+      />
+    ) : undefined;
+  const customCredentialStep = awsRoleStep ?? githubAppStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) : undefined);
+  const openAiPageIntro = host === "page" && step === "key" && aiMethod?.provider === "openai"
+    && Boolean(selectedCompanyId) && customCredentialStep == null
+    && !managedConnectorUnavailable && !showConnectorEnrollmentStep;
+  const cancelSetup = onCancel ?? (() => navigate("/apps"));
+  const credentialStep = customCredentialStep ?? (entry && aiMethod && selectedCompanyId ? <AiConnectionCredentialStep
     connectPage
+    renderPageIntro={openAiPageIntro ? (showCancel) => <>{renderHeader(showCancel)}{settingsStep}</> : undefined}
     defaults={reconnectConnection ? undefined : connectionDefaults}
     companyId={selectedCompanyId} provider={aiMethod.provider} fixedMethod={Boolean(aiConnection && aiConnection.mode !== "responsible_user")} initialMethod={reconnectConnection?.connectionPurpose === "ai" ? (reconnectConnection.config?.ai as { method: "subscription" | "api_key" }).method : aiMethod.method}
     connectionId={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.id : undefined}
     name={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.name : galleryName || `My ${entry.name} ${aiMethod.method === "subscription" ? "subscription" : "API"}`}
     ownership={(reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.credentialPolicy === "shared" : effectiveGrantKind === "organization") ? "shared" : "personal"}
     agentIds={[...installAgentIds]} allAgents={installChoice === "all"}
-    onCancel={() => onCancel ? onCancel() : navigate("/apps")}
+    onCancel={cancelSetup}
     onComplete={result => { onComplete?.({ connectionId: result.connectionId }); if (!onComplete) navigate(`/apps/${result.connectionId}/permissions`); }}
-  /></> : undefined) : undefined);
+  /> : undefined);
   // One screen per connector (PAP-659): a selected app has a single step, so
   // its stepper collapses to nothing rather than showing one lonely dot.
   const stepLabels = reconnectConnection?.connectionPurpose === "ai" ? ["Reconnect account"] : credentialStep !== undefined
@@ -3097,37 +3160,38 @@ function StandardConnectionSetupFlow({
       ? stepLabels.length
       : STEP_INDEX[step];
 
+  function renderHeader(showCancel: boolean) {
+    if (step === "success" || (byoOnly && step === "gallery")) return null;
+    return <StepHeader
+      subtitle={
+        step === "gallery"
+          ? vercelConnectMode
+            ? "Choose a reviewed app to connect through Vercel."
+            : "Pick the app you want your agents to use."
+          : stepLabels.length <= 1
+            ? undefined
+            : `Step ${stepIndex + 1} of ${stepLabels.length}`
+      }
+      step={step}
+      activeIndex={stepIndex}
+      labels={stepLabels}
+      appIdentity={
+        zapierSource
+          ? { name: "Zapier", logoUrl: zapierEntry?.branding.logoUrl ?? null, darkLogoUrl: zapierEntry?.branding.darkLogoUrl ?? null }
+          : entry && step !== "gallery"
+            ? { name: aiMethod?.provider === "github" ? "GitHub Copilot" : entry.name, logoUrl: entry.branding.logoUrl, darkLogoUrl: entry.branding.darkLogoUrl ?? null }
+          : undefined
+      }
+      unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
+      onCancel={showCancel ? cancelSetup : undefined}
+    />;
+  }
+
+  const settingsStep = step === "key" && connectionSettings && <div className="mx-auto mb-6 max-w-xl">{connectionSettings}</div>;
+
   return (
     <div className="max-w-5xl">
-      {step !== "success" && (
-        !(byoOnly && step === "gallery") && (
-          <StepHeader
-            subtitle={
-              step === "gallery"
-                ? vercelConnectMode
-                  ? "Choose a reviewed app to connect through Vercel."
-                  : "Pick the app you want your agents to use."
-                : stepLabels.length <= 1
-                  ? undefined
-                  : `Step ${stepIndex + 1} of ${stepLabels.length}`
-            }
-            step={step}
-            activeIndex={stepIndex}
-            labels={stepLabels}
-            appIdentity={
-              zapierSource
-                ? { name: "Zapier", logoUrl: zapierEntry?.branding.logoUrl ?? null, darkLogoUrl: zapierEntry?.branding.darkLogoUrl ?? null }
-                : entry && step !== "gallery"
-                  ? { name: aiMethod?.provider === "github" ? "GitHub Copilot" : entry.name, logoUrl: entry.branding.logoUrl, darkLogoUrl: entry.branding.darkLogoUrl ?? null }
-                : undefined
-            }
-            unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
-            onCancel={onCancel ?? (() => navigate("/apps"))}
-          />
-        )
-      )}
-
-      {step === "key" && connectionSettings && <div className="mx-auto mb-6 max-w-xl">{connectionSettings}</div>}
+      {!openAiPageIntro && <>{renderHeader(true)}{settingsStep}</>}
 
       {step === "gallery" && (
         <GalleryStep
@@ -3172,13 +3236,13 @@ function StandardConnectionSetupFlow({
               ? `${entry.name} sign-in through Paperclip Cloud isn’t set up on this instance. Ask your instance administrator to finish the Paperclip Cloud settings.`
               : `This instance is connected to Paperclip, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
           </p>
-          {fallbackNonManagedMethod ? (
-            <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => changeConnectionMethod(fallbackNonManagedMethod)}>
-              {connectionMethodAcceptsCustomerOAuthClient(fallbackNonManagedMethod)
-                ? `Use your own ${entry.name} OAuth app`
-                : fallbackNonManagedMethod.label ?? `Use a ${entry.name} API key`}
-            </Button>
-          ) : null}
+          <FallbackConnectionMethods
+            appName={entry.name}
+            methods={fallbackNonManagedMethods}
+            open={connectorEnrollmentAdvancedOpen}
+            onOpenChange={setConnectorEnrollmentAdvancedOpen}
+            onSelectMethod={changeConnectionMethod}
+          />
           <div className="mt-6 flex items-center justify-between gap-3">
             <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
             <Button
@@ -3211,13 +3275,13 @@ function StandardConnectionSetupFlow({
               </div>
             </div>
 
-            {fallbackNonManagedMethod ? (
-              <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => changeConnectionMethod(fallbackNonManagedMethod)}>
-                {connectionMethodAcceptsCustomerOAuthClient(fallbackNonManagedMethod)
-                  ? `Use your own ${entry.name} OAuth app`
-                  : fallbackNonManagedMethod.label ?? `Use a ${entry.name} API key`}
-              </Button>
-            ) : null}
+            <FallbackConnectionMethods
+              appName={entry.name}
+              methods={fallbackNonManagedMethods}
+              open={connectorEnrollmentAdvancedOpen}
+              onOpenChange={setConnectorEnrollmentAdvancedOpen}
+              onSelectMethod={changeConnectionMethod}
+            />
 
             {connectorEnrollmentView.kind === "error" || connectorEnrollmentError ? (
               <InlineBanner tone="danger" className="mt-4">
@@ -4708,7 +4772,8 @@ function MethodConfigField({
           value={typeof value === "string" ? value : ""}
           onChange={(event) => onChange(event.target.value)}
           placeholder={field.placeholder}
-          className="mt-2 min-h-24"
+          aria-label={field.label}
+          className={cn("mt-2 min-h-24", field.secret && "font-mono text-xs")}
         />
       ) : field.type === "select" ? (
         <select
@@ -5258,8 +5323,8 @@ export function ConnectionSetupCompletionScreen({
 }) {
   return (
     <div className="mx-auto max-w-md py-10 text-center">
-      <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 border-emerald-500 bg-emerald-500/10">
-        <Check className="h-9 w-9 text-emerald-600 dark:text-emerald-400" />
+      <div className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 ${uiStyle("border-emerald-500 bg-emerald-500/10", "border-success/30 bg-success-surface")}`}>
+        <Check className={uiStyle("h-9 w-9 text-emerald-600 dark:text-emerald-400", "h-9 w-9 text-success")} />
       </div>
       <div className="mt-6 flex items-center justify-center gap-2">
         <AppLogo name={appName} logoUrl={logoUrl} darkLogoUrl={darkLogoUrl} size={28} />
@@ -5292,5 +5357,56 @@ export function ConnectionSetupCompletionScreen({
         </Button>
       </div>
     </div>
+  );
+}
+
+function FallbackConnectionMethods({
+  appName,
+  methods,
+  open,
+  onOpenChange,
+  onSelectMethod,
+}: {
+  appName: string;
+  methods: readonly AppDefinition["methods"][number][];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelectMethod: (method: AppDefinition["methods"][number]) => void;
+}) {
+  if (methods.length === 0) return null;
+  return (
+    <Collapsible open={open} onOpenChange={onOpenChange} className="mt-4">
+      <CollapsibleTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="-ml-2 h-auto px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <ChevronRight className={`mr-1 h-3.5 w-3.5 transition-transform ${open ? "rotate-90" : ""}`} />
+          Advanced
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-2.5 grid gap-2">
+        {methods.map((candidate) => (
+          <Button
+            key={candidate.key}
+            type="button"
+            variant="outline"
+            className="h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal px-3.5 py-2.5 text-left"
+            onClick={() => onSelectMethod(candidate)}
+          >
+            <span className="text-sm font-medium text-foreground">
+              {connectionMethodAcceptsCustomerOAuthClient(candidate)
+                ? `Use your own ${appName} OAuth app`
+                : candidate.label ?? `Use a ${appName} API key`}
+            </span>
+            {candidate.whenToUse ? (
+              <span className="text-xs font-normal text-muted-foreground">{candidate.whenToUse}</span>
+            ) : null}
+          </Button>
+        ))}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

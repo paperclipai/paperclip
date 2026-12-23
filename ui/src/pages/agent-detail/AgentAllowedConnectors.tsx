@@ -6,6 +6,7 @@ import { AgentPanel } from "@/components/agent-detail/AgentPanels";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery } from "@/lib/tools-queries";
 import { AppLogo } from "../apps/AppLogo";
 
 const SHOWN_LOGOS = 3;
@@ -13,18 +14,17 @@ const SHOWN_LOGOS = 3;
 export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string; companyId: string }) {
   const effective = useQuery({
     queryKey: [...queryKeys.tools.effectiveProfilesForAgent(companyId, agentId), "connections"],
-    queryFn: () => toolsApi.getEffectiveProfileConnectionsForAgent(companyId, agentId),
+    queryFn: ({ signal }) => toolsApi.getEffectiveProfileConnectionsForAgent(companyId, agentId, { signal }),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
   const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
+    queryKey: [...queryKeys.tools.connections(companyId), "permissions"],
+    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { view: "permissions", signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
-  const applications = useQuery({
-    queryKey: queryKeys.tools.applications(companyId),
-    queryFn: () => toolsApi.listApplications(companyId),
-  });
+  const applications = useQuery(toolApplicationsQuery(companyId));
 
   const apps = useMemo(() => {
     const connectionApp = new Map((connections.data?.connections ?? []).map((connection) => [connection.id, connection.applicationId]));

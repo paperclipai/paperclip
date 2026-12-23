@@ -53,6 +53,30 @@ describe("heartbeatsApi.list", () => {
 
     expect(mockApi.get).toHaveBeenCalledWith("/companies/company-1/heartbeat-runs?agentId=agent-1&limit=25");
   });
+
+  it("forwards positive offset and AbortSignal when provided", async () => {
+    const controller = new AbortController();
+    await heartbeatsApi.list("company-1", undefined, 50, {
+      summary: true,
+      offset: 50,
+      signal: controller.signal,
+    });
+
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/heartbeat-runs?limit=50&offset=50&summary=true",
+      { signal: controller.signal },
+    );
+
+    mockApi.get.mockReset();
+    await heartbeatsApi.list("company-1", undefined, 50, {
+      summary: true,
+      offset: 0,
+    });
+
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/heartbeat-runs?limit=50&summary=true",
+    );
+  });
 });
 
 describe("heartbeatsApi.liveRunsForCompany", () => {

@@ -26,7 +26,6 @@ import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
 import { DocumentCard } from "@/components/artifacts/RichArtifactCards";
 import * as CompanyContext from "@/context/CompanyContext";
 import * as MarkdownPlainText from "@/lib/markdown-plain-text";
-import { buildPostHogInitOptions } from "./product-analytics";
 import {
   ANALYTICS_MASK_CLASS,
   ANALYTICS_MASK_TEXT_SELECTOR,
@@ -42,19 +41,12 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 const UI_SRC = join(import.meta.dirname, "../..");
 
-const options = buildPostHogInitOptions(
-  { token: "t", apiHost: "/_ph", uiHost: null, environment: "production", stackId: "s", replayEnabled: true },
-  "acme.paperclip.app",
-);
-
 function recordedText(node: Text): string {
   const parent = node.parentElement;
-  const masked = parent?.closest(options.session_recording.maskTextSelector) != null;
-  // Like rrweb: text inside the selector goes through `maskTextFn`.
-  return masked ? options.session_recording.maskTextFn(node.data, parent) : node.data;
+  const masked = parent?.closest(ANALYTICS_MASK_TEXT_SELECTOR) != null;
+  return masked ? maskReplayText(node.data, parent) : node.data;
 }
 
-// Through the options PostHog gets, so these cases also cover that wiring.
 const recordedTextOf = (html: string, text: string) => recordedTextOfWith(html, text, recordedText);
 
 function renderTaskPreview(description: string): string {
@@ -83,12 +75,23 @@ const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/artifacts/RichArtifactCards.tsx", content: "<ReactMarkdown" },
   { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
   { file: "components/FileViewerSheet.tsx", content: "{lines.map(" },
+  { file: "components/CommandPalette.tsx", content: "{issue.title}</span>" },
+  { file: "components/CloudTrialExhaustedModal.tsx", content: "{issue.title}</span>" },
+  { file: "components/ExecutionWorkspaceCloseDialog.tsx", content: "{issue.title}</span>" },
+  { file: "components/coordinator/CoordinatorAttentionTasks.tsx", content: "{task.title}</span>" },
+  { file: "components/coordination/ResponsibilityCoordinationView.tsx", content: "{task.title}</span>" },
+  { file: "pages/ApprovalDetail.tsx", content: "{issue.title}</span>" },
+  { file: "pages/AgentDetail.tsx", content: "ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>" },
+  { file: "pages/UserProfile.tsx", content: "{issue.title}</span>" },
+  { file: "pages/OrgChart.tsx", content: "{task.title}</span>" },
+  { file: "pages/audit/AgentCommentary.tsx", content: "{entry.task.title}</span>" },
 ];
 
 const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   // The server strips hyphens and underscores from this text and cuts it at
   // 280 characters, so the board cannot find a credential in it.
   { file: "components/artifacts/ArtifactCard.tsx", content: "{preview}" },
+  { file: "pages/audit/AgentCommentary.tsx", content: "{entry.preview.trim()}" },
   { file: "components/LinkPreview.tsx", content: "{preview.title}" },
   { file: "components/LinkPreview.tsx", content: "{target.canonicalUrl}" },
   { file: "components/ExternalObjectPill.tsx", content: "{valueLabel}" },
@@ -143,7 +146,6 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "features/connections/ConnectionInstructions.tsx", content: "{connection.name}</Link>" },
   { file: "components/decision-models/DecisionHistory.tsx", content: "{row.connectionName ??" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<span className={ANALYTICS_MASK_CLASS}>{connectionName}</span>" },
-  { file: "components/ai-connections/AiConnectionField.tsx", content: "For you: ${pendingAccount" },
   { file: "components/ai-connections/AiConnectionField.tsx", content: "{compatiblePools.map(" },
   { file: "components/ai-connections/AiConnectionPoolConnector.tsx", content: "{account?.name ?? \"Connection unavailable\"}" },
   { file: "components/ai-connections/AiConnectionPoolConnector.tsx", content: "{account.name}</span>" },
@@ -194,6 +196,9 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/DecisionResolver.tsx", content: "{decision.title}" },
   { file: "components/TaskDecisionRecord.tsx", content: "{decision.inputValues![input.id]}" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<SuggestTasksCard" },
+  { file: "components/SuggestedTaskDetailDialog.tsx", content: "{subtitleParts.join(\" · \")}" },
+  { file: "components/SuggestedTaskDetailDialog.tsx", content: "Responsible: {assigneeLabel}" },
+  { file: "components/SuggestedTaskDetailDialog.tsx", content: "Billing: {task.billingCode}" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<ConnectionIntentInteractionBody" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<CompactDecisionAsk><PromptText>{compactTitle}" },
   { file: "components/IssueRecoveryActionCard.tsx", content: "{headline}" },
@@ -263,34 +268,47 @@ function openElementsAt(source: string, index: number): string[] {
 }
 
 const CONNECTION_SURFACE_DIRS = ["pages/apps", "features/connections", "components/ai-connections"];
+const DECISION_VIEW_SURFACE_DIRS = ["components/decision-view"];
+const RECORD_SURFACE_DIRS = ["components/records"];
+const RECORD_SURFACE_FILES = ["pages/RecordDatabases.tsx", "pages/RecordDatabaseDetail.tsx"];
 const PORTAL_TAG = /<(DialogContent|AlertDialogContent|SelectContent|SelectTrigger|PopoverContent|DropdownMenuContent|SheetContent|TooltipContent)\b/g;
 
-function connectionSurfaceFiles(dir: string): string[] {
+function surfaceFilesInDir(dir: string): string[] {
   return readdirSync(join(UI_SRC, dir)).flatMap((name) => {
     const path = join(dir, name);
-    if (statSync(join(UI_SRC, path)).isDirectory()) return connectionSurfaceFiles(path);
+    if (statSync(join(UI_SRC, path)).isDirectory()) return surfaceFilesInDir(path);
     return /\.tsx$/.test(name) && !/\.(test|stories)\.tsx$/.test(name) ? [path] : [];
   });
 }
 
-const CONNECTION_PORTALS = CONNECTION_SURFACE_DIRS.flatMap(connectionSurfaceFiles).flatMap((file) => {
-  const source = readFileSync(join(UI_SRC, file), "utf8");
-  return [...source.matchAll(PORTAL_TAG)].map((match) => ({
-    file,
-    line: source.slice(0, match.index).split("\n").length,
-    tag: source.slice(match.index, tagEnd(source, match.index! + 1) + 1),
-  }));
-});
+function collectPortals(files: readonly string[]) {
+  return files.flatMap((file) => {
+    const source = readFileSync(join(UI_SRC, file), "utf8");
+    return [...source.matchAll(PORTAL_TAG)].map((match) => ({
+      file,
+      line: source.slice(0, match.index).split("\n").length,
+      tag: source.slice(match.index, tagEnd(source, match.index! + 1) + 1),
+    }));
+  });
+}
+
+const CONNECTION_PORTALS = collectPortals(CONNECTION_SURFACE_DIRS.flatMap(surfaceFilesInDir));
+const DECISION_VIEW_PORTALS = collectPortals(DECISION_VIEW_SURFACE_DIRS.flatMap(surfaceFilesInDir));
+const RECORD_PORTALS = collectPortals([
+  ...RECORD_SURFACE_DIRS.flatMap(surfaceFilesInDir),
+  ...RECORD_SURFACE_FILES,
+]);
 
 describe("session replay text masking", () => {
   afterEach(() => {
     document.body.innerHTML = "";
   });
 
-  it("records unmarked chrome text as it is", () => {
-    const html = `<nav><a>Tasks</a><a>Inbox</a></nav><h1>Q3 launch plan</h1><button>New task</button>`;
+  it("records unmarked chrome text as it is while masking work-content task titles by default", () => {
+    const html = `<nav><a>Tasks</a><a>Inbox</a></nav><h1>All tasks</h1><h2 class="${ANALYTICS_WORK_CONTENT_CLASS}">Re: Globex Q3 launch plan</h2><button>New task</button>`;
     expect(recordedTextOf(html, "Tasks")).toBe("Tasks");
-    expect(recordedTextOf(html, "Q3 launch plan")).toBe("Q3 launch plan");
+    expect(recordedTextOf(html, "All tasks")).toBe("All tasks");
+    expect(recordedTextOf(html, "Re: Globex Q3 launch plan")).toBe("*** ****** ** ****** ****");
     expect(recordedTextOf(html, "New task")).toBe("New task");
   });
 
@@ -450,13 +468,6 @@ describe("session replay text masking", () => {
     }
   });
 
-  it("sends the marker selector and the work content mask function to session replay", () => {
-    expect(options.session_recording.maskTextSelector).toBe(ANALYTICS_MASK_TEXT_SELECTOR);
-    expect(options.session_recording.maskTextFn).toBe(maskReplayText);
-    expect(options.session_recording.maskAllInputs).toBe(true);
-    expect(options.session_recording.blockClass).toBe(ANALYTICS_NO_CAPTURE_CLASS);
-  });
-
   it("masks a voice transcript", () => {
     const html = renderToStaticMarkup(
       <VoiceTranscript agentName="Ada" entries={[{ id: "1", source: "user", text: "Read my latest Gmail", final: true, interrupted: false } as never]} />,
@@ -565,6 +576,7 @@ describe("session replay text masking", () => {
 
   it.each([
     { file: "components/FileViewerSheet.tsx", content: "<WorkspaceFileMarkdownBody" },
+    { file: "components/records/RecordDocumentSection.tsx", content: "<MarkdownBody" },
   ])("renders Markdown work content with the work marker at $content in $file", ({ file, content }) => {
     // An inner MarkdownBody without replayContent="work" carries the strict
     // mask, which wins over a work marker on its wrapper.
@@ -590,6 +602,19 @@ describe("session replay text masking", () => {
 
   it.each(CONNECTION_PORTALS)("masks the portal at $file:$line", ({ tag }) => {
     expect(tag).toMatch(/ANALYTICS_MASK_CLASS|ANALYTICS_NO_CAPTURE_CLASS/);
+  });
+
+  it("finds the portaled content of decision-view and record surfaces", () => {
+    expect(DECISION_VIEW_PORTALS.length).toBeGreaterThanOrEqual(2);
+    expect(RECORD_PORTALS.length).toBeGreaterThanOrEqual(15);
+  });
+
+  it.each(DECISION_VIEW_PORTALS)("masks the decision-view portal at $file:$line", ({ tag }) => {
+    expect(tag).toMatch(/ANALYTICS_MASK_CLASS|ANALYTICS_NO_CAPTURE_CLASS/);
+  });
+
+  it.each(RECORD_PORTALS)("masks the record portal at $file:$line", ({ tag }) => {
+    expect(tag).toMatch(/ANALYTICS_WORK_CONTENT_CLASS|ANALYTICS_MASK_CLASS|ANALYTICS_NO_CAPTURE_CLASS/);
   });
 
   it("masks the subscription account label in AccountQuotaPanels", () => {
@@ -688,10 +713,5 @@ describe("session replay text masking", () => {
       window.matchMedia = prevMatchMedia;
       Reflect.deleteProperty(navigator, "clipboard");
     }
-  });
-
-  it("never lets autocapture record element text or attribute values", () => {
-    expect(options.mask_all_text).toBe(true);
-    expect(options.mask_all_element_attributes).toBe(true);
   });
 });
