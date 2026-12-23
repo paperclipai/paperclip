@@ -102,6 +102,7 @@ describe("InstanceExperimentalSettings", () => {
     expect(container.querySelector('[role="alert"]')).toBe(warning);
     expect(container.querySelector('#experimental-legacy-ui')).toBe(first);
     expect(container.querySelectorAll("h1")).toHaveLength(1);
+    expect(container.querySelector("#experimental-enableStreamlinedUi")).toBeNull();
     expect(Array.from(container.querySelectorAll("h2"), (heading) => heading.textContent))
       .not.toContain("Experimental features");
   });
