@@ -299,6 +299,63 @@ describe("agent routes adapter validation", () => {
     expect(res.body.adapterType).toBe("external_test");
   });
 
+  it.each(["create", "hire", "update"] as const)("keeps OpenCode model validation on %s", async (action) => {
+    const existing = { ...(await mockAgentService.getById()), adapterType: "opencode_local" };
+    mockAgentService.getById.mockResolvedValue(existing);
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => {
+      const api = request(baseUrl);
+      const adapterConfig = { model: "missing-provider", tools: { read: true } };
+      if (action === "update") return api.patch(`/api/agents/${existing.id}`).send({ adapterConfig });
+      const path = action === "hire" ? "agent-hires" : "agents";
+      return api.post(`/api/companies/company-1/${path}`).send({
+        name: "OpenCode", adapterType: "opencode_local", adapterConfig,
+      });
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body).toEqual({
+      error: "Invalid opencode_local adapterConfig: OpenCode requires `adapterConfig.model` in provider/model format.",
+    });
+    expect(mockAgentService.create).not.toHaveBeenCalled();
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+    expect(mockApprovalService.create).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  describe.each(["create", "update"] as const)("Pi agent %s", (action) => {
+    it.each([
+      { form: "an object", tools: { read: true } },
+      { form: "a number", tools: 1 },
+      { form: "a boolean", tools: true },
+      { form: "null", tools: null },
+      { form: "an array containing a non-string", tools: ["read", true] },
+    ])("rejects tools set to $form without persisting the config", async ({ tools }) => {
+      const existing = {
+        ...(await mockAgentService.getById()),
+        adapterType: "pi_local",
+        adapterConfig: { tools: ["read"] },
+      };
+      mockAgentService.getById.mockResolvedValue(existing);
+      const app = await createApp();
+      const res = await requestApp(app, (baseUrl) => {
+        const api = request(baseUrl);
+        const adapterConfig = { tools };
+        return action === "create"
+          ? api.post("/api/companies/company-1/agents").send({ name: "Pi", adapterType: "pi_local", adapterConfig })
+          : api.patch(`/api/agents/${existing.id}`).send({ adapterConfig });
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body).toEqual({
+        error: 'Invalid pi_local adapterConfig: Invalid `adapterConfig.tools`: expected a comma-separated string or an array of strings.',
+      });
+      expect(mockAgentService.create).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+  });
+
   it("does not inject CODEX_HOME or OPENAI_API_KEY when creating a keyless codex_local agent", async () => {
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) =>

@@ -171,6 +171,22 @@ describe("pi remote execution", () => {
       expectArgs("read,subagent_run");
     });
 
+    it.each([
+      { form: "an object", tools: { read: true } },
+      { form: "a number", tools: 1 },
+      { form: "a boolean", tools: true },
+      { form: "null", tools: null },
+      { form: "an array containing a non-string", tools: ["read", true] },
+    ])("rejects tools set to $form before starting Pi", async ({ tools }) => {
+      const onLog = vi.fn(async () => {});
+      await expect(runWithConfig({ tools }, onLog)).rejects.toThrow(
+        'Invalid `adapterConfig.tools`: expected a comma-separated string or an array of strings.',
+      );
+      expect(runChildProcess).not.toHaveBeenCalled();
+      expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
+      expect(onLog).not.toHaveBeenCalled();
+    });
+
     it("rejects an invalid tool name before starting Pi", async () => {
       const onLog = vi.fn(async () => {});
       await expect(runWithConfig({ tools: ["read", "bad name"] }, onLog)).rejects.toThrow(

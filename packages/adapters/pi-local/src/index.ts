@@ -30,7 +30,7 @@ Core fields:
 - promptTemplate (string, optional): user prompt template passed via -p flag
 - model (string, required): Pi model id in provider/model format (for example xai/grok-4)
 - thinking (string, optional): thinking level (off, minimal, low, medium, high, xhigh)
-- tools (string[] or comma-separated string, optional): Pi tool allowlist, including names registered by extensions; defaults to read,bash,edit,write,grep,find,ls when omitted or blank
+- tools (string[] or comma-separated string, optional): Pi tool allowlist, including names registered by extensions; defaults to read,bash,edit,write,grep,find,ls when omitted or blank. Other types and non-string array entries are rejected.
 - command (string, optional): defaults to "pi"
 - env (object, optional): KEY=VALUE environment variables
 
