@@ -181,6 +181,13 @@ export function CloudTrialGate() {
     setModalOpen(false);
   };
 
+  const handleMigrationStart = () => {
+    // Lock the overlay open BEFORE POST /migrate fires so the server's
+    // WebSocket `cloud_trial.status.updated` event cannot unmount the
+    // dialog before the confirmation screen renders.
+    setHoldingMigrationSuccess(true);
+  };
+
   const handleMigrated = () => {
     setHoldingMigrationSuccess(true);
   };
@@ -197,12 +204,7 @@ export function CloudTrialGate() {
             handleClose();
           }
         }}
-        onMigrationStart={() => {
-          // Lock the modal open BEFORE POST /migrate fires so the server's
-          // WebSocket `cloud_trial.status.updated` event cannot unmount the
-          // dialog before the confirmation screen renders.
-          setHoldingMigrationSuccess(true);
-        }}
+        onMigrationStart={handleMigrationStart}
         onMigrated={handleMigrated}
       />
     </Suspense>
@@ -224,6 +226,7 @@ export function CloudTrialGate() {
     reason: gateReason ?? getCloudTrialGateReason(modalStatus),
     canMigrate: modalStatus.canMigrate !== false,
     onClose: handleClose,
+    onMigrationStart: handleMigrationStart,
     onMigrated: handleMigrated,
   };
 

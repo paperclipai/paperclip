@@ -96,6 +96,16 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       });
       return plugin !== null;
     },
+    async isIssuingPluginAuthorized(db, companyId, pluginKey, method) {
+      const plugin = await resolveAuthorizedTrialInferencePlugin(db, {
+        companyId,
+        pluginKey,
+        method,
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+      });
+      return plugin !== null;
+    },
     async getPluginStatus(db, companyId, refreshUsage = false) {
       const client = await resolveTrialInferencePluginClient(db, {
         companyId,
@@ -126,7 +136,13 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
         now,
       });
       if (!client) return null;
-      return client.resolveCredentials(params);
+      const creds = await client.resolveCredentials(params);
+      if (!creds) return null;
+      return {
+        ...creds,
+        pluginId: client.pluginId,
+        pluginKey: client.pluginKey,
+      };
     },
     async markPluginExhausted(db, params) {
       if (!db) return false;
@@ -207,6 +223,9 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       ? FREE_INFERENCE_ONBOARDING_VARIANT
       : DEFAULT_ONBOARDING_VARIANT;
 
+    if (pluginStatus) {
+      proxy.recordPluginFastResponseModelFromStatus(companyId, pluginStatus);
+    }
     if (pluginStatus && !pluginStatus.exhausted && options.refreshUsage) {
       proxy.clearPluginExhausted(companyId);
     }
@@ -345,12 +364,17 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
     prepareCloudTrialRuntime: proxy.prepareCloudTrialRuntime,
     isCloudTrialFastResponseEligible: proxy.isCloudTrialFastResponseEligible,
     prepareCloudTrialFastResponse: proxy.prepareCloudTrialFastResponse,
+    resolveFastResponseModel: proxy.resolveFastResponseModel,
     getFastResponseModel: proxy.getFastResponseModel,
     proxyOpenRouterRequest: proxy.proxyOpenRouterRequest,
     resolveOnboardingConfig: async (
       db: Db,
       options: { forceRefresh?: boolean; companyId?: string } = {},
-    ) => {
+    ): Promise<{
+      onboardingVariant: string;
+      trialInferenceEnabled: boolean;
+      trialModel?: string;
+    }> => {
       if (options.companyId) {
         const client = await resolveTrialInferencePluginClient(db, {
           companyId: options.companyId,
@@ -366,12 +390,16 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
               companyId: options.companyId,
               refreshUsage: Boolean(options.forceRefresh),
             });
+            proxy.recordPluginFastResponseModelFromStatus(options.companyId, status);
             const trialInferenceEnabled = Boolean(status?.enabled);
             return {
               onboardingVariant: trialInferenceEnabled
                 ? FREE_INFERENCE_ONBOARDING_VARIANT
                 : DEFAULT_ONBOARDING_VARIANT,
               trialInferenceEnabled,
+              ...(status?.model?.trim()
+                ? { trialModel: resolveCloudTrialModel(status.model) }
+                : {}),
             };
           } catch (err) {
             logger.warn(

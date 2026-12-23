@@ -32,7 +32,7 @@
     "packages/plugins/sdk/src/ui/hooks.ts": "686d02cf4b35f1cddb79a83a4c4d81fd52f0100e",
     "packages/plugins/sdk/src/ui/index.ts": "e4573966f583d6fdc2708d3c44bf1971d547f834",
     "packages/plugins/sdk/src/ui/runtime.ts": "998428e9701eba3b762d3417236d32c2d0d5763d",
-    "packages/plugins/sdk/src/ui/types.ts": "c6aa6370ec33bac612c95d3a98eda5f5ebed01e8",
+    "packages/plugins/sdk/src/ui/types.ts": "17f96c7ceda4a04350e420a00a7274cc7048f65a",
     "packages/plugins/sdk/src/worker-rpc-host.ts": "465545930830ee952cde600f37bee4b69d660d54",
     "packages/plugins/sdk/src/workspace-operation-error.ts": "6bee7252ff52d755e0207c72219c1964bbc63796",
     "packages/plugins/sdk/src/workspace-provider.ts": "38e945b807f22150710c11b136af0a28aab2cb7c",

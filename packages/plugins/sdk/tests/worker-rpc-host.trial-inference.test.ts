@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { definePlugin } from "../src/define-plugin.js";
 import {
   createRequest,
+  isJsonRpcErrorResponse,
   isJsonRpcResponse,
   parseMessage,
   PLUGIN_RPC_ERROR_CODES,
@@ -201,13 +202,14 @@ describe("worker-rpc-host trial inference handlers", () => {
         companyId: "company-1",
         purpose: "runtime",
       });
-      expect("error" in res).toBe(true);
-      if ("error" in res) {
-        expect(res.error.code).toBe(PLUGIN_RPC_ERROR_CODES.WORKER_ERROR);
-        expect(res.error.message).toBe("Trial inference credential resolution failed");
-        expect(res.error.message).not.toContain("sk-or-v1-super-secret-value");
-        expect(res.error.data).toBeUndefined();
+      expect(isJsonRpcErrorResponse(res)).toBe(true);
+      if (!isJsonRpcErrorResponse(res)) {
+        throw new Error("Expected JSON-RPC error response");
       }
+      expect(res.error.code).toBe(PLUGIN_RPC_ERROR_CODES.WORKER_ERROR);
+      expect(res.error.message).toBe("Trial inference credential resolution failed");
+      expect(res.error.message).not.toContain("sk-or-v1-super-secret-value");
+      expect(res.error.data).toBeUndefined();
     } finally {
       harness.stop();
     }
@@ -227,7 +229,11 @@ describe("worker-rpc-host trial inference handlers", () => {
       expect(init.supportedMethods).not.toContain("notifyTrialAgentsMigrated");
 
       const res = await harness.call("getTrialInferenceStatus", { companyId: "company-1" });
-      expect("error" in res && res.error.code).toBe(PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED);
+      expect(isJsonRpcErrorResponse(res)).toBe(true);
+      if (!isJsonRpcErrorResponse(res)) {
+        throw new Error("Expected JSON-RPC error response");
+      }
+      expect(res.error.code).toBe(PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED);
     } finally {
       harness.stop();
     }

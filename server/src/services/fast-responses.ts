@@ -730,13 +730,18 @@ export function fastResponseService(
       { checkHeldIssues: true, allowRemoteFetch: true },
     );
     if (cloudTrialEligible) {
+      const cloudTrialFastResponseModel = await cloudTrialController.resolveFastResponseModel(
+        db,
+        companyId,
+        { allowRemoteFetch: true },
+      );
       return {
         companyId,
         enabled: true,
         connectionId: null,
         grantId: null,
         provider: "openrouter",
-        model: cloudTrialController.getFastResponseModel(),
+        model: cloudTrialFastResponseModel,
         allowSponsored: false,
         usingCloudTrialDefault: true,
       };
@@ -910,10 +915,6 @@ export function fastResponseService(
             throw forbidden("sponsorship_disabled");
           }
           const cloudTrialController = await getCloudTrialController();
-          cloudTrialModel = cloudTrialController.getFastResponseModel();
-          if (request.model && request.model !== cloudTrialModel) {
-            throw forbidden("configuration_changed");
-          }
           const eligible = await cloudTrialController.isCloudTrialFastResponseEligible(
             tx,
             request.companyId,
@@ -921,6 +922,14 @@ export function fastResponseService(
           );
           if (!eligible) {
             throw unprocessable("disabled");
+          }
+          cloudTrialModel = await cloudTrialController.resolveFastResponseModel(
+            tx,
+            request.companyId,
+            { allowRemoteFetch: !lockConfiguration },
+          );
+          if (request.model && request.model !== cloudTrialModel) {
+            throw forbidden("configuration_changed");
           }
         } else {
           if (

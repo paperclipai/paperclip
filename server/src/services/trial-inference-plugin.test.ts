@@ -51,10 +51,12 @@ type FakeCompanySettingRow = {
 function createFakeDb(options: {
   pluginRows?: FakePluginRow[];
   companySettingRows?: FakeCompanySettingRow[];
+  agentRows?: Array<{ id: string; runtimeConfig: unknown }>;
   onSelect?: () => void;
 }) {
   const pluginRows = options.pluginRows ?? [];
   const companySettingRows = options.companySettingRows ?? [];
+  const agentRows = options.agentRows ?? [];
 
   return {
     select: vi.fn(() => ({
@@ -78,7 +80,7 @@ function createFakeDb(options: {
         }
         if (table === agents) {
           return {
-            where: async () => [],
+            where: async () => agentRows,
           };
         }
         return {
@@ -732,6 +734,277 @@ describe("trial-inference-plugin", () => {
       expect(runtime.env.OPENROUTER_API_KEY).toBe("");
       expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
       expect(runtime.secretValues).toContain("sk-or-v1-legacy-local-key");
+    });
+
+    it("fails closed mid-run when the issuing plugin is disabled for the company", async () => {
+      let upstreamHits = 0;
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (_req, res) => {
+        upstreamHits += 1;
+        res.status(200).json({
+          id: `chatcmpl-${upstreamHits}`,
+          choices: [{ message: { role: "assistant", content: "ok" } }],
+        });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      const companySettingRows: FakeCompanySettingRow[] = [];
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        companySettingRows,
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+            "markTrialInferenceExhausted",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              remainingBudgetUsd: 0.9,
+              limitUsd: 1.0,
+              usageUsd: 0.1,
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-cached-plugin-key",
+              model: "openrouter/openai/gpt-6-luna",
+              expiresAt: null, // No expiry — must still revoke on disablement!
+            };
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-midrun",
+        agentId: "agent-1",
+        runId: "run-midrun",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const first = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(first.status).toBe(200);
+      expect(upstreamHits).toBe(1);
+
+      // Disable the plugin for the company mid-run.
+      companySettingRows.push({
+        pluginId: "plugin-managed",
+        companyId: "comp-midrun",
+        enabled: false,
+      });
+
+      // Subsequent request with the same cached token MUST fail closed (never hit upstream).
+      const second = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(second.status).toBe(403);
+      expect(((await second.json()) as { error: { code: string } }).error.code).toBe("cloud_trial_disabled");
+      expect(upstreamHits).toBe(1);
+    });
+
+    it("keeps fast-response model selection, preparation, and admission checks aligned when plugin selects a non-default model", async () => {
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (_req, res) => {
+        res.status(200).json({ id: "fast-ok", choices: [] });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [
+          { id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } },
+        ],
+      });
+
+      const pluginChosenFastModel = "google/gemini-2.5-flash-lite";
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              fastResponseModel: `openrouter/${pluginChosenFastModel}`,
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-fast-response-secret",
+              model: `openrouter/${pluginChosenFastModel}`,
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      // 1. Settings/initial resolve reads the plugin's non-default fast-response model.
+      expect(
+        await controller.isCloudTrialFastResponseEligible(db, "comp-fast", {
+          allowRemoteFetch: true,
+        }),
+      ).toBe(true);
+      const selectedModel = await controller.resolveFastResponseModel(db, "comp-fast", {
+        allowRemoteFetch: true,
+      });
+      expect(selectedModel).toBe(pluginChosenFastModel);
+
+      // 2. Preparation resolves credentials using the plugin's model.
+      const prepared = await controller.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-fast",
+        agentId: "agent-trial-1",
+        requestId: "req-1",
+      });
+      expect(prepared.model).toBe(pluginChosenFastModel);
+
+      // 3. Final admission check (allowRemoteFetch: false inside tx) agrees with prepared.model!
+      const admissionModel = await controller.resolveFastResponseModel(db, "comp-fast", {
+        allowRemoteFetch: false,
+      });
+      expect(admissionModel).toBe(prepared.model);
+      expect(controller.getFastResponseModel("comp-fast")).toBe(prepared.model);
+
+      // 4. Even when getStatus omits fastResponseModel and credentials returns another model,
+      //    prepareCloudTrialFastResponse updates the cached model so admission matches.
+      const altModel = "anthropic/claude-3-5-haiku";
+      const altWorkerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return { enabled: true, exhausted: false, model: "openrouter/openai/gpt-6-luna" };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-fast-response-secret-2",
+              model: `openrouter/${altModel}`,
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          return null;
+        },
+      });
+      const altController = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager: altWorkerManager,
+      });
+      const altPrepared = await altController.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-fast-2",
+        agentId: "agent-trial-1",
+        requestId: "req-2",
+      });
+      expect(altPrepared.model).toBe(altModel);
+      expect(
+        await altController.resolveFastResponseModel(db, "comp-fast-2", {
+          allowRemoteFetch: false,
+        }),
+      ).toBe(altModel);
+    });
+
+    it("resolves onboarding config from the active plugin when companyId is provided", async () => {
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": ["getTrialInferenceStatus"],
+        },
+        onCall: async (_pluginId, method, params) => {
+          if (method === "getTrialInferenceStatus") {
+            expect(params).toMatchObject({ companyId: "comp-seed" });
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+            };
+          }
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: managedEnv(),
+        workerManager,
+      });
+
+      const resolved = await controller.resolveOnboardingConfig(db, { companyId: "comp-seed" });
+      expect(resolved).toEqual({
+        onboardingVariant: "free_inference_1",
+        trialInferenceEnabled: true,
+        trialModel: "openrouter/openai/gpt-6-luna",
+      });
     });
   });
 });

@@ -437,6 +437,70 @@ describe("CloudTrialGate trialGateOverlay plugin slot", () => {
     expect(document.body.querySelector('[data-testid="plugin-trial-gate-overlay-trial-gate-overlay"]')).toBeNull();
   });
 
+  it("keeps the plugin overlay mounted across a racing status refresh when onMigrationStart fires first", async () => {
+    gateMocks.usePluginSlots.mockReturnValue({
+      slots: [OVERLAY_PLUGIN_SLOT],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    activeContainer = document.createElement("div");
+    document.body.appendChild(activeContainer);
+    activeRoot = createRoot(activeContainer);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={client}>
+          <CloudTrialGate />
+        </QueryClientProvider>,
+      );
+    });
+
+    const initialProps = gateMocks.capturedOverlayProps.at(-1)!.overlayProps!;
+    expect(typeof initialProps.onMigrationStart).toBe("function");
+
+    // 1. Plugin invokes onMigrationStart BEFORE the migrate request completes.
+    await act(async () => {
+      initialProps.onMigrationStart?.();
+    });
+
+    // 2. A racing WebSocket status update flips the company to migrated/unblocked
+    //    before onMigrated() runs.
+    gateMocks.cloudTrialStatus = {
+      status: {
+        ...baseStatus,
+        status: "migrated",
+        gateReason: null,
+        llmBlocked: false,
+        trialAgentIds: [],
+        trialAgents: [],
+      },
+      gateReason: null,
+      heldIssueIds: [],
+      llmBlocked: false,
+    };
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={client}>
+          <CloudTrialGate />
+        </QueryClientProvider>,
+      );
+    });
+
+    // 3. The plugin overlay MUST stay mounted for its confirmation screen.
+    const overlay = document.body.querySelector('[data-testid="plugin-trial-gate-overlay-trial-gate-overlay"]');
+    expect(overlay).not.toBeNull();
+    expect(overlay?.getAttribute("data-open")).toBe("true");
+
+    // 4. Only once the user closes the confirmation screen does the overlay unmount.
+    const heldProps = gateMocks.capturedOverlayProps.at(-1)!.overlayProps!;
+    await act(async () => {
+      heldProps.onClose();
+    });
+    expect(document.body.querySelector('[data-testid="plugin-trial-gate-overlay-trial-gate-overlay"]')).toBeNull();
+  });
+
   it("defers the legacy CloudTrialExhaustedModal while trialGateOverlay discovery is loading", async () => {
     gateMocks.usePluginSlots.mockReturnValue({
       slots: [],

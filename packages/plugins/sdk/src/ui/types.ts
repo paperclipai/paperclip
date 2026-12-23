@@ -458,6 +458,12 @@ export interface PluginTrialGateOverlayProps {
   reason: "exhausted" | "work_requires_model" | string | null;
   canMigrate: boolean;
   onClose: () => void;
+  /**
+   * Optional callback invoked before a migration request starts so the host
+   * holds the overlay open across racing status updates until the user closes
+   * the confirmation screen.
+   */
+  onMigrationStart?: () => void;
   onMigrated: () => void;
 }
 
