@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import * as identity from "./cloud-runtime-identity.js";
-import { createCloudWarmStandby } from "./cloud-warm-standby.js";
+import {
+  beginCloudBootstrapBackgroundHold,
+  createCloudWarmStandby,
+  isCloudBootstrapBackgroundHeld,
+} from "./cloud-warm-standby.js";
 
 const env = {
   PAPERCLIP_CLOUD_WARM_STANDBY: "1",
@@ -15,7 +19,10 @@ function database(rows: unknown[] = []) {
   return { db: { select } as unknown as Db, select, limit };
 }
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe("Cloud warm standby", () => {
   it.each([
@@ -62,5 +69,26 @@ describe("Cloud warm standby", () => {
     const { db, select } = database();
     expect((await createCloudWarmStandby(db, env))()).toBe(false);
     expect(select).not.toHaveBeenCalled();
+  });
+
+  it("ref-counts bootstrap background holds, releases idempotently, and auto-expires on safety timeout", () => {
+    vi.useFakeTimers();
+    expect(isCloudBootstrapBackgroundHeld()).toBe(false);
+    const releaseFirst = beginCloudBootstrapBackgroundHold(5_000);
+    const releaseSecond = beginCloudBootstrapBackgroundHold(10_000);
+    expect(isCloudBootstrapBackgroundHeld()).toBe(true);
+
+    releaseFirst();
+    releaseFirst();
+    expect(isCloudBootstrapBackgroundHeld()).toBe(true);
+
+    vi.advanceTimersByTime(9_999);
+    expect(isCloudBootstrapBackgroundHeld()).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isCloudBootstrapBackgroundHeld()).toBe(false);
+
+    // Extra release after timeout expiry must not underflow.
+    releaseSecond();
+    expect(isCloudBootstrapBackgroundHeld()).toBe(false);
   });
 });

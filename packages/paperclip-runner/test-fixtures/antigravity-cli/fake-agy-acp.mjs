@@ -247,7 +247,7 @@ async function handle(message) {
   if (method === "initialize") {
     return write({ jsonrpc: "2.0", id, result: { protocolVersion: 1,
       agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true }, _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } },
-      agentInfo: { name: "Antigravity ACP Server", version: scenario === "wrong-version" ? "1.5.16" : "1.5.15" },
+      agentInfo: { name: "Antigravity ACP Server", version: scenario === "wrong-version" ? "1.5.20" : "1.5.19" },
       authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }] } });
   }
   if (method === "session/new") {
@@ -271,8 +271,8 @@ async function handle(message) {
     write({ jsonrpc: "2.0", id, result: {} });
     const match = /^(.*)-(low|medium|high)$/.exec(params.modelId);
     state.model = match[1]; state.level = scenario === "wrong-model" ? "high" : match[2];
-    update(state.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions() });
     if (scenario === "mode-flip") update(state.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "default" });
+    update(state.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions() });
     if (scenario === "mode-flip-idle") setTimeout(() => update(state.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "default" }), 100);
     return;
   }

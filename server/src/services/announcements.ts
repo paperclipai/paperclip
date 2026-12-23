@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { announcementDismissals, announcementPublications, type Db } from "@paperclipai/db";
+import { and, eq, isNull, ne, type SQL } from "drizzle-orm";
+import { announcementDismissals, announcementPublications, issues, type Db } from "@paperclipai/db";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
@@ -7,6 +7,22 @@ export function announcementService(db: Db) {
   return {
     async registerPublication(announcementId: string) {
       await db.insert(announcementPublications).values({ announcementId }).onConflictDoNothing();
+    },
+    async hasCreatedManualTask(companyId: string, userId: string, readCondition: SQL<boolean>) {
+      const row = await db.query.issues.findFirst({
+        columns: { id: true },
+        where: and(
+          eq(issues.companyId, companyId),
+          eq(issues.createdByUserId, userId),
+          isNull(issues.createdByAgentId),
+          eq(issues.originKind, "manual"),
+          isNull(issues.conversationAgentId),
+          isNull(issues.harnessKind),
+          ne(issues.scope, "chat"),
+          readCondition,
+        ),
+      });
+      return Boolean(row);
     },
     async isDismissed(userId: string, announcementId: string) {
       const row = await db.query.announcementDismissals.findFirst({

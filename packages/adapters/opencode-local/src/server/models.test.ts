@@ -315,4 +315,58 @@ describe("openCode models", () => {
     await assertion;
     expect(spy).toHaveBeenCalledTimes(3);
   });
+
+  it("mirrors GEMINI_API_KEY into GOOGLE_GENERATIVE_AI_API_KEY during model discovery", async () => {
+    const spy = vi.spyOn(serverUtils, "runChildProcess").mockResolvedValueOnce({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: "google/gemini-2.5-flash\n",
+      stderr: "",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+
+    await expect(
+      discoverOpenCodeModels({
+        env: { GEMINI_API_KEY: "gemini-discovery-key" },
+      }),
+    ).resolves.toEqual([
+      { id: "google/gemini-2.5-flash", label: "google/gemini-2.5-flash" },
+    ]);
+    expect(spy.mock.calls[0]?.[3]?.env).toMatchObject({
+      GEMINI_API_KEY: "gemini-discovery-key",
+      GOOGLE_GENERATIVE_AI_API_KEY: "gemini-discovery-key",
+    });
+  });
+
+  it("does not repopulate an explicitly blanked GOOGLE_GENERATIVE_AI_API_KEY from ambient GEMINI_API_KEY", async () => {
+    vi.stubEnv("GEMINI_API_KEY", "ambient-host-gemini-key");
+    vi.stubEnv("GOOGLE_GENERATIVE_AI_API_KEY", "ambient-host-google-key");
+    const spy = vi.spyOn(serverUtils, "runChildProcess").mockResolvedValue({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: "google/gemini-2.5-flash\n",
+      stderr: "",
+      pid: 1,
+      startedAt: new Date().toISOString(),
+    });
+    try {
+      await discoverOpenCodeModels({
+        env: { GOOGLE_GENERATIVE_AI_API_KEY: "" },
+      });
+      expect(spy.mock.calls[0]?.[3]?.env?.GOOGLE_GENERATIVE_AI_API_KEY).toBe("");
+
+      await discoverOpenCodeModels({
+        env: { GEMINI_API_KEY: "explicit-run-gemini-key" },
+      });
+      expect(spy.mock.calls[1]?.[3]?.env).toMatchObject({
+        GEMINI_API_KEY: "explicit-run-gemini-key",
+        GOOGLE_GENERATIVE_AI_API_KEY: "explicit-run-gemini-key",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogState } from "@/context/DialogContext";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useLocation } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { MODAL_SELECTOR, useModalOpen, useOnboardingInProgress } from "./AnnouncementWell";
@@ -58,14 +59,22 @@ export function GitHubStarPrompt() {
   const [seen, setSeen] = useState(readSeen);
   const [open, setOpen] = useState(false);
   const [milestone, setMilestone] = useState<{ companyId: string; eligible: boolean } | null>(null);
-  const onboardingInProgress = useOnboardingInProgress(selectedCompanyId);
   const health = useQuery({ queryKey: queryKeys.health, queryFn: () => healthApi.get(), enabled: false });
+  const chatChromeReady = useChatInitialLoadSettled();
   const selfHosted = health.isSuccess && !health.data.cloud;
-  const eligible = selfHosted && !seen && !loading && Boolean(selectedCompanyId) && !onboardingOpen && !onboardingInProgress;
+  const onboardingCheckCompanyId = chatChromeReady && selfHosted && !seen && !loading && !onboardingOpen ? selectedCompanyId : null;
+  const onboardingInProgress = useOnboardingInProgress(onboardingCheckCompanyId);
+  const eligible = Boolean(onboardingCheckCompanyId) && !onboardingInProgress;
   const done = useQuery({
     queryKey: queryKeys.issues.starPromptDone(selectedCompanyId ?? "__none__"),
-    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { status: "done", limit: STAR_PROMPT_COMPLETED_TASKS }, { signal }),
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        selectedCompanyId!,
+        { status: "done", projection: "index", limit: STAR_PROMPT_COMPLETED_TASKS },
+        { signal },
+      ),
     enabled: eligible,
+    refetchOnWindowFocus: false,
     staleTime: 60_000,
   });
   useEffect(() => {

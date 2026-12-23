@@ -96,10 +96,6 @@ vi.mock("@/api/access", () => ({
   },
 }));
 
-vi.mock("@/api/cloud", () => ({
-  cloudApi: { listStacks: vi.fn().mockResolvedValue({ stacks: [] }) },
-}));
-
 vi.mock("@/api/dashboard", () => ({
   dashboardApi: { summary: (...args: unknown[]) => mockDashboardSummary(...args) },
 }));
@@ -195,14 +191,6 @@ vi.mock("@/plugins/slots", () => ({
 
 vi.mock("@/components/ActiveAgentsPanel", () => ({
   ActiveAgentsPanel: () => null,
-}));
-
-vi.mock("@/components/SmokeLabDashboardCard", () => ({
-  SmokeLabDashboardCard: () => null,
-}));
-
-vi.mock("@/components/ProductAnalyticsSetting", () => ({
-  ProductAnalyticsSetting: () => null,
 }));
 
 vi.mock("@/components/primary-agent/PrimaryAgentPresentation", () => ({

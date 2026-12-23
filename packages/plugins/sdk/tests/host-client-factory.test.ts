@@ -4,9 +4,28 @@ import type { HostServices } from "../src/host-client-factory.js";
 import {
   CapabilityDeniedError,
   createHostClientHandlers,
+  getRequiredCapability,
   InvocationScopeDeniedError,
 } from "../src/host-client-factory.js";
 import { PLUGIN_RPC_ERROR_CODES } from "../src/protocol.js";
+
+it("enforces the declared capability before any host service can run", async () => {
+  const pluginId = "paperclip.test";
+  const handlers = createHostClientHandlers({ pluginId, capabilities: [], services: {} as HostServices });
+  const ungated = [];
+  for (const method of Object.keys(handlers) as (keyof typeof handlers)[]) {
+    const capability = getRequiredCapability(method);
+    if (capability === null) {
+      ungated.push(method);
+      continue;
+    }
+    // No payload or service should be needed to refuse an unauthorized call.
+    await expect(handlers[method]({} as never), method).rejects.toThrow(
+      new CapabilityDeniedError(pluginId, method, capability),
+    );
+  }
+  expect(ungated.sort()).toEqual(["config.get", "entities.list", "entities.upsert", "localFolders.declarations", "log"]);
+});
 
 describe("createHostClientHandlers invocation company scope", () => {
   it("rejects worker-selected config and secret company ids without a host invocation scope", async () => {
@@ -341,6 +360,18 @@ describe("createHostClientHandlers capability gating for LOOA-641 methods", () =
       }, context),
     ).resolves.toEqual({ interaction: { id: "i" }, applied: true });
     expect(respondInteraction).toHaveBeenCalledOnce();
+  });
+
+  it("gates startup stage reports on environment.drivers.register", async () => {
+    const reportStartupStage = vi.fn(async () => undefined);
+    const services = { environmentTasks: { reportStartupStage } } as unknown as HostServices;
+    const params = { taskId: "task-a", stage: "starting_environment" as const };
+    const denied = createHostClientHandlers({ pluginId: "paperclip.test", capabilities: ["issues.read"], services });
+    await expect(denied["environmentTasks.reportStartupStage"](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
+    expect(reportStartupStage).not.toHaveBeenCalled();
+    const allowed = createHostClientHandlers({ pluginId: "paperclip.test", capabilities: ["environment.drivers.register"], services });
+    await expect(allowed["environmentTasks.reportStartupStage"](params, context)).resolves.toBeUndefined();
+    expect(reportStartupStage).toHaveBeenCalledExactlyOnceWith(params);
   });
 
   it("denies approvals.decide without approvals.respond", async () => {

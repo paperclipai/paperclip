@@ -1,10 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { materializeAsset } from "./runtime-context.js";
 import { taskBridgeApiRequest } from "./paperclip-runner-tool-authority.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
@@ -176,7 +176,7 @@ if sys.argv[1] != "completion":
     expect(await readFile(join(directory, "output.txt"), "utf8")).toBe("hello");
     const read = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/cat", args: [secret] }, authorize);
     expect(read).toMatchObject({ exitCode: 1 }); expect(String((read as any).output)).not.toContain("PRIVATE");
-    const write = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/sh", args: ["-c", 'printf stolen > "$1"', "sh", secret] }, authorize);
+    const write = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/sh", args: ["-c", 'printf stolen > "$1" || exit 1', "sh", secret] }, authorize);
     expect(await readFile(secret, "utf8")).toBe("PRIVATE");
     expect(write).toMatchObject({ stopped: null, exitCode: expect.any(Number) }); expect((write as { exitCode: number }).exitCode).not.toBe(0);
   });
@@ -200,8 +200,28 @@ if sys.argv[1] != "completion":
     await expect(readAssignedSkill(twins, { skill: "qa-saved-skill" })).rejects.toThrow("not_assigned");
     expect(await readAssignedSkill(twins, { skill: "qa-saved-skill--aa" })).toMatchObject({ skill: "paperclipai/paperclip/qa-saved-skill" });
     await expect(readAssignedSkill(context, { skill: "assigned", path: "../private" })).rejects.toThrow();
-    await expect(readAssignedSkill(context, { skill: "assigned", path: "not-pinned.txt" })).rejects.toThrow("not_pinned");
-    await expect(readAssignedSkill({ ...context, skills: [{ ...context.skills[0], bundle: { ...bundle, manifestDigest: createHash("sha256").update("different").digest("hex") } }] }, { skill: "assigned" })).rejects.toThrow("manifest_digest");
+    const restore = vi.fn(async (skill: typeof context.skills[number]) => skill);
+    await expect(readAssignedSkill(context, { skill: "assigned", path: "not-pinned.txt" }, restore)).rejects.toThrow("not_pinned");
+    expect(restore).not.toHaveBeenCalled();
+    await expect(readAssignedSkill({ ...context, skills: [{ ...context.skills[0], bundle: { ...bundle, manifestDigest: createHash("sha256").update("different").digest("hex") } }] }, { skill: "assigned" }, restore)).rejects.toThrow("manifest_digest");
+    expect(restore).toHaveBeenCalledTimes(1);
+  });
+
+  it("repairs a pinned file with invalid UTF-8 before decoding it", async () => {
+    const content = Buffer.from("# Original skill");
+    const bundle = await materializeAsset([{ path: "SKILL.md", content, mode: 0o444 }], "skill");
+    const directory = await root();
+    const rootPath = join(directory, "bundles", bundle.digest);
+    const manifest = join("manifests", `${bundle.digest}.json`);
+    await mkdir(rootPath, { recursive: true });
+    await mkdir(join(directory, "manifests"));
+    await copyFile(join(bundle.rootPath, "..", "..", manifest), join(directory, manifest));
+    await writeFile(join(rootPath, "SKILL.md"), Buffer.alloc(content.length, 0xff));
+    const context = { skills: [{ key: "assigned", runtimeName: "assigned", versionId: "v1", bundle: { ...bundle, rootPath } }] } as Parameters<typeof readAssignedSkill>[0];
+    const restore = vi.fn(async () => ({ ...context.skills[0], bundle }));
+    await expect(readAssignedSkill(context, { skill: "assigned" }, restore)).resolves.toMatchObject({ text: content.toString() });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith(context.skills[0], "SKILL.md");
   });
 
   it("settles missing-file reads without disclosing host paths or leaving an unknown effect", async () => {

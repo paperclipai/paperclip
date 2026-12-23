@@ -230,7 +230,7 @@ export function SystemNoticeUxLab() {
       >
         <div className="space-y-4 rounded-2xl border border-border/70 bg-background/70 p-4">
           <MockUserBubble
-            authorName="Riley Board"
+            authorName="Riley Chen"
             body="Why does this issue keep waking back up without a clear next step?"
             alignEnd
           />
@@ -243,7 +243,7 @@ export function SystemNoticeUxLab() {
             label="System alert"
             source={{ label: "Paperclip", href: "/PAP/agents" }}
             timestamp="2026-05-04T16:48:00.000Z"
-            body="Paperclip could not resolve this issue's missing disposition automatically. The source assignment is unchanged and a board decision is required."
+            body="Paperclip could not resolve this issue's missing disposition automatically. The source assignment is unchanged and a user decision is required."
             metadata={[
               {
                 title: "Recovery owner",
@@ -278,7 +278,7 @@ export function SystemNoticeUxLab() {
             ]}
           />
           <MockUserBubble
-            authorName="Riley Board"
+            authorName="Riley Chen"
             body="Thanks — assigning the recovery owner now."
             alignEnd
           />

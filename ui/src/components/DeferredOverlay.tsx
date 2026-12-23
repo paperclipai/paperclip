@@ -1,4 +1,4 @@
-import { Component, Suspense, useState, type ReactNode } from "react";
+import { Component, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
 import { captureBrowserException } from "../lib/sentry";
 import { PaperclipLoading } from "./AnimatedPaperclipIcon";
 import { Button } from "./ui/button";
@@ -26,7 +26,9 @@ function OverlayNotice({ title, onClose, failed = false }: Pick<DeferredOverlayP
 class OverlayErrorBoundary extends Component<DeferredOverlayProps, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
-  componentDidCatch(error: Error) { captureBrowserException(error); }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    captureBrowserException(error, { boundary: "overlay", componentStack: info.componentStack });
+  }
   render() {
     if (!this.state.failed) return this.props.children;
     return this.props.requested ? <OverlayNotice title={this.props.title} onClose={this.props.onClose} failed /> : null;

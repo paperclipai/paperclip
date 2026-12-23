@@ -157,7 +157,125 @@ export const UNKNOWN_ENUM_FALLBACKS = {
       "required": true
     }
   },
+  "skill.agent_synced": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    }
+  },
+  "skill.catalog_installed": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "catalog_kind": {
+      "fallback": "other",
+      "required": true
+    }
+  },
+  "skill.catalog_viewed": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "catalog_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "view_kind": {
+      "fallback": "other",
+      "required": true
+    }
+  },
+  "skill.created": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "source_type": {
+      "fallback": "unknown",
+      "required": true
+    }
+  },
+  "skill.deleted": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "source_type": {
+      "fallback": "unknown",
+      "required": true
+    }
+  },
+  "skill.forked": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "source_type": {
+      "fallback": "unknown",
+      "required": true
+    }
+  },
   "skill.imported": {
+    "source_type": {
+      "fallback": "unknown",
+      "required": true
+    }
+  },
+  "skill.searched": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "surface": {
+      "fallback": "other",
+      "required": true
+    }
+  },
+  "skill.source_action": {
+    "action": {
+      "fallback": "other",
+      "required": true
+    },
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    }
+  },
+  "skill.studio_action": {
+    "action": {
+      "fallback": "other",
+      "required": true
+    },
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "source_type": {
+      "fallback": "unknown",
+      "required": false
+    }
+  },
+  "skill.updated": {
+    "actor_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "change_kind": {
+      "fallback": "other",
+      "required": true
+    },
+    "source_type": {
+      "fallback": "unknown",
+      "required": true
+    }
+  },
+  "skill.used": {
+    "action": {
+      "fallback": "other",
+      "required": true
+    },
     "source_type": {
       "fallback": "unknown",
       "required": true
