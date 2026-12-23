@@ -1022,7 +1022,6 @@ describe("durable Dot Runner integration", () => {
         issueId: initial.issueId, phase: "running", controllerGeneration: 1, leaseExpiresAt: new Date(Date.now() + 60_000) });
       const port = f.broker.port({ binding: { companyId: f.company.id, agentId: f.agent.id, runId: initial.runId },
         provider: { kind: "grok_bot", binding: f.snapshot } });
-      // Publish after the queued admission grace has ended, while Runner startup remains active.
       const pickup = tools.callTool(f.principal, "paperclip_grok_request_turn", { ...input, includeAssignment: true });
       let pickupSettled = false;
       void pickup.then(() => { pickupSettled = true; }, () => { pickupSettled = true; });

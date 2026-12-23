@@ -757,8 +757,6 @@ function createBroker(db: Db) {
             const delay = Math.min(progressDelay, requestDeadline - now);
             if (delay <= 0) break;
             if (queued) queueDelay *= 2;
-            // The notification follows commit on this server. A bounded read
-            // also sees offers or terminal state written by another server.
             await observer.wait(Math.ceil(delay));
             waited = true;
             run = await readRun(runId);
