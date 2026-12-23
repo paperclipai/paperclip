@@ -9272,7 +9272,9 @@ describe("stopped native conversation physical cleanup", () => {
         if (mode === "changed_state") await writeFile(runnerPath, "{}");
         const kill = mode === "changed_pid" ? vi.spyOn(process, "kill").mockReturnValue(true) : null;
         try {
-          expect(proof!.revalidate()).toBe(!["changed_state", "changed_pid"].includes(mode));
+          // The continuation proof type does not expose revalidate; the
+          // cancellation proof (and the continuation lineage prover) do.
+          expect((proof as { revalidate: () => boolean }).revalidate()).toBe(!["changed_state", "changed_pid"].includes(mode));
           if (purpose === "continuation") expect(proof!.retire()).toBe(["stopped", "replacement", "normalized_session_receipt", "live_lease", "controller_lease", "unknown_host", "lease_changed", "missing_lease"].includes(mode));
         } finally { kill?.mockRestore(); }
         expect(await readFile(join(root, `runner/${provider}-provider-state.json`), "utf8")).toBe(JSON.stringify(providerState));
