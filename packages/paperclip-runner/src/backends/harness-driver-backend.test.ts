@@ -574,6 +574,39 @@ describe("HarnessDriverBackend", () => {
     expect(receivedSignal).toBe(controller.signal);
   });
 
+  it.each(["result", "missing", "turn", "terminal"] as const)("rejects conflicting settled replay evidence (%s)", async (change) => {
+    const saved = {
+      backendKind: "runner" as const,
+      driverKind: "fake", sessionId: "driver-1", providerSessionId: "provider-1",
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      activeTurnId: null, semanticResult: result,
+      terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed",
+        runTerminalState: "succeeded", reportedWorkDisposition: "done" } as const,
+      terminalTurns: [{ turnId: "turn-1", fingerprint: "terminal-1" }],
+    };
+    class ReplayedSession extends FakeHarnessSession {
+      readonly replaysSettledResult = true;
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return {
+          ...await super.snapshot(), activeTurnId: null,
+          semanticResult: change === "missing" ? null : {
+            turnId: change === "turn" ? "turn-2" : "turn-1", fingerprint: "result",
+            result: change === "result" ? { ...result, summary: "Another reply" } : result,
+          },
+          terminalTurns: [{ turnId: "turn-1", fingerprint: change === "terminal" ? "terminal-2" : "terminal-1" }],
+        };
+      }
+    }
+    const backend = new HarnessDriverBackend({
+      ...driver, async recoverSession() { return { recovered: true, session: new ReplayedSession() }; },
+    });
+    const { session } = await backend.recoverSession(saved, { signal: new AbortController().signal });
+    await expect(session!.recoverySnapshot!(saved)).rejects.toMatchObject({
+      code: "native_event_replay_conflict", recovery: "operator_required",
+    });
+    await session!.close({ reason: "replay rejected" });
+  });
+
   it("does not resurrect a settled turn across repeated backend recovery", async () => {
     const terminal: PrpTerminalState = {
       schema: "paperclip.prp.terminal.v1",
@@ -638,6 +671,9 @@ describe("HarnessDriverBackend", () => {
     expect(firstRecovery.recovered).toBe(true);
     const firstSession = firstRecovery.session!;
     const firstRecoveredSnapshot = await firstSession.snapshot();
+    await expect(firstSession.recoverySnapshot!(settledSnapshot)).resolves.toEqual({
+      checkpoint: firstRecoveredSnapshot, settledResultTurnId: null,
+    });
     expect(firstRecoveredSnapshot).toMatchObject({
       activeTurnId: null,
       semanticResult: result,

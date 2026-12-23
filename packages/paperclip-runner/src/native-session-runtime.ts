@@ -3069,7 +3069,8 @@ export async function executeNativeSession(
       await persistCheckpoint(snapshot, signal);
       return snapshot;
     };
-    const recoveredSnapshot = await session.snapshot();
+    const liveRecovery = recovered && persistedSession ? await session.recoverySnapshot?.(persistedSession) : undefined;
+    const recoveredSnapshot = liveRecovery?.checkpoint ?? await session.snapshot();
     const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
@@ -3282,7 +3283,8 @@ export async function executeNativeSession(
             terminal: completionSnapshot.terminal,
             turnId:
               completionSnapshot.activeTurnId ??
-              completedSemanticResultTurnId(completionSnapshot),
+              completedSemanticResultTurnId(completionSnapshot) ??
+              (completionSnapshot === liveRecovery?.checkpoint ? liveRecovery.settledResultTurnId : null),
           }
         : null;
     if (!completed) {
@@ -3701,24 +3703,6 @@ export async function executeNativeSession(
           throw new Error(
             "native_finalization_missing: session returned no semantic result",
           );
-        }
-        if (
-          recovered &&
-          input.provider.kind === "muse" &&
-          settledCompletion.turnId === null &&
-          completionSnapshot?.semanticResult &&
-          completionSnapshot.terminal &&
-          completionSnapshot.terminalTurns?.length === 1
-        ) {
-          const observed = await session.result();
-          signal.throwIfAborted();
-          if (
-            observed?.turnId === completionSnapshot.terminalTurns[0]!.turnId &&
-            canonicalJson(observed.result) === canonicalJson(settledCompletion.result) &&
-            canonicalJson(observed.terminal) === canonicalJson(settledCompletion.terminal)
-          ) {
-            settledCompletion = { ...settledCompletion, turnId: observed.turnId };
-          }
         }
         let terminal: PrpTerminalState;
         if (consumed.governedResult !== null) {
