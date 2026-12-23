@@ -7529,4 +7529,245 @@ rl.on("line", (line) => {
       .expect(403);
     expect(resources.body.error.data.reasonCode).toBe("gateway_token_action_denied");
   });
+
+  it.each([
+    {
+      label: "succeeded",
+      status: "succeeded" as const,
+      errorCode: null,
+      errorMessage: null,
+      expectedHttpStatus: null,
+      expectedReasonCode: null,
+      expectedAuditAction: "tool_gateway.call_completed",
+      expectUnknownDelivery: false,
+    },
+    {
+      label: "failed",
+      status: "failed" as const,
+      errorCode: "slack_operation_rejected",
+      errorMessage: "Channel is not enabled for writes",
+      expectedHttpStatus: 502,
+      expectedReasonCode: "slack_operation_rejected",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: false,
+    },
+    {
+      label: "failed with uncertain transport error",
+      status: "failed" as const,
+      errorCode: "slack_transport_uncertain",
+      errorMessage: "Slack request did not complete; delivery may be uncertain",
+      expectedHttpStatus: 502,
+      expectedReasonCode: "slack_transport_uncertain",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: true,
+    },
+    {
+      label: "failed with uncertain http error",
+      status: "failed" as const,
+      errorCode: "slack_http_error",
+      errorMessage: "Slack request failed",
+      expectedHttpStatus: 502,
+      expectedReasonCode: "slack_http_error",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: true,
+    },
+    {
+      label: "timed_out",
+      status: "timed_out" as const,
+      errorCode: "tool_execution_timeout",
+      errorMessage: "Tool execution timed out",
+      expectedHttpStatus: 504,
+      expectedReasonCode: "tool_execution_timeout",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: true,
+    },
+    {
+      label: "rate_limited",
+      status: "rate_limited" as const,
+      errorCode: "slack_rate_limited",
+      errorMessage: "Slack rate limit reached. Retry after the indicated delay.",
+      expectedHttpStatus: 429,
+      expectedReasonCode: "slack_rate_limited",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: false,
+    },
+    {
+      label: "denied",
+      status: "denied" as const,
+      errorCode: "policy_denied",
+      errorMessage: "Denied by tool access policy",
+      expectedHttpStatus: 403,
+      expectedReasonCode: "policy_denied",
+      expectedAuditAction: "tool_gateway.call_denied",
+      expectUnknownDelivery: false,
+    },
+    {
+      label: "cancelled",
+      status: "cancelled" as const,
+      errorCode: "tool_execution_cancelled",
+      errorMessage: "Tool invocation was cancelled",
+      expectedHttpStatus: 409,
+      expectedReasonCode: "tool_execution_cancelled",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: false,
+    },
+    {
+      label: "executing",
+      status: "executing" as const,
+      errorCode: null,
+      errorMessage: null,
+      expectedHttpStatus: 409,
+      expectedReasonCode: "tool_invocation_in_progress",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: true,
+    },
+    {
+      label: "awaiting_approval",
+      status: "awaiting_approval" as const,
+      errorCode: "approval_required",
+      errorMessage: "Tool action requires approval",
+      expectedHttpStatus: 409,
+      expectedReasonCode: "approval_required",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: false,
+    },
+  ])("preserves stored status when replaying a keyed $label invocation", async (scenario) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: body?.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      },
+    }));
+    try {
+      const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        url: remote.url,
+        toolName: "kv_set",
+        riskLevel: "write",
+      });
+      const toolName = expectedConnectedToolName({
+        applicationKey: application.applicationKey,
+        connectionId: connection.id,
+        toolName: catalogEntry.toolName,
+      });
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: company.id,
+        profileKey: `replay-status-${randomUUID()}`,
+        name: "Replay status profile",
+        defaultAction: "deny",
+      }).returning();
+      await db.insert(toolProfileEntries).values({
+        companyId: company.id,
+        profileId: profile!.id,
+        selectorType: "connection",
+        effect: "include",
+        connectionId: connection.id,
+      });
+      await db.insert(toolProfileBindings).values({
+        companyId: company.id,
+        profileId: profile!.id,
+        targetType: "agent",
+        targetId: agent.id,
+      });
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({
+        companyId: company.id,
+        agentId: agent.id,
+        runId: run.id,
+        issueId: issue.id,
+      });
+      const idempotencyKey = `replay-key-${randomUUID()}`;
+      const call = () => gateway.executeTool({
+        sessionToken: session.token,
+        tool: toolName,
+        parameters: { key: "k1", value: "v1" },
+        idempotencyKey,
+      });
+
+      await call();
+      const toolCallsAfterFirst = remote.requests.filter((req) => req.body?.method === "tools/call");
+      expect(toolCallsAfterFirst).toHaveLength(1);
+      const [initialInvocation] = await db
+        .select()
+        .from(toolInvocations)
+        .where(and(eq(toolInvocations.companyId, company.id), eq(toolInvocations.idempotencyKey, idempotencyKey)));
+      expect(initialInvocation).toBeTruthy();
+
+      const storedResult = {
+        type: "object" as const,
+        sizeBytes: 24,
+        sha256: "abc",
+        summary: "stored success",
+      };
+      await db.update(toolInvocations).set({
+        status: scenario.status,
+        errorCode: scenario.errorCode,
+        errorMessage: scenario.errorMessage,
+        resultSummary: scenario.status === "succeeded" ? storedResult : null,
+        completedAt: scenario.status === "executing" || scenario.status === "awaiting_approval" ? null : new Date(),
+        updatedAt: new Date(),
+      }).where(eq(toolInvocations.id, initialInvocation!.id));
+
+      await db.delete(activityLog).where(eq(activityLog.companyId, company.id));
+
+      if (scenario.expectedHttpStatus === null) {
+        const replayed = await call();
+        expect(replayed).toMatchObject({
+          invocationId: initialInvocation!.id,
+          status: "replayed",
+          result: storedResult,
+        });
+      } else {
+        await call().then(
+          () => {
+            throw new Error(`Expected replay of ${scenario.label} invocation to reject`);
+          },
+          (error) => {
+            expectGatewayError(error, scenario.expectedHttpStatus!, scenario.expectedReasonCode!);
+            const gatewayError = error as ToolGatewayHttpError;
+            expect(gatewayError.details).toMatchObject({
+              invocationId: initialInvocation!.id,
+              replayed: true,
+              priorStatus: scenario.status,
+            });
+            if (scenario.errorMessage) {
+              expect(gatewayError.message).toContain(scenario.errorMessage);
+            }
+            if (scenario.expectUnknownDelivery) {
+              expect(gatewayError.message).toMatch(/unknown|uncertain/i);
+              expect(gatewayError.details).toMatchObject({ deliveryOutcome: "unknown" });
+            }
+          },
+        );
+      }
+
+      expect(remote.requests.filter((req) => req.body?.method === "tools/call")).toHaveLength(1);
+      const replayEvents = await db
+        .select()
+        .from(activityLog)
+        .where(eq(activityLog.companyId, company.id));
+      expect(
+        replayEvents.some(
+          (event) =>
+            event.action === scenario.expectedAuditAction &&
+            event.details?.invocationId === initialInvocation!.id &&
+            event.details?.replayed === true,
+        ),
+      ).toBe(true);
+      if (scenario.expectedAuditAction !== "tool_gateway.call_completed") {
+        expect(
+          replayEvents.some(
+            (event) =>
+              event.action === "tool_gateway.call_completed" &&
+              event.details?.invocationId === initialInvocation!.id,
+          ),
+        ).toBe(false);
+      }
+    } finally {
+      await remote.close();
+    }
+  });
 });

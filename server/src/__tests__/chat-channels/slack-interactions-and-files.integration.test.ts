@@ -515,7 +515,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     });
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({ status: 429, details: { state: "failed", actionId: expect.any(String) } });
     const [limitedAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${limited.idempotencyKey}`)));
-    await executeConnectorTool(db, binding, "slack_post_message", limited);
+    await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({ status: 429, reasonCode: "slack_rate_limited", details: { replayed: true } });
     expect(postFetch.mock.calls.filter(call => String(call[0]).endsWith("/chat.postMessage"))).toHaveLength(1);
     await db.update(chatActions).set({ result: { ...limitedAction.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, limitedAction.id));
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).resolves.toMatchObject({ status: "completed" });
@@ -531,7 +531,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({ details: { state: "uncertain" } });
     const [uncertainAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${uncertain.idempotencyKey}`)));
     const countBefore = postFetch.mock.calls.length;
-    await executeConnectorTool(db, binding, "slack_post_message", uncertain);
+    await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({
+      reasonCode: "slack_transport_uncertain",
+      details: { replayed: true, deliveryOutcome: "unknown" },
+    });
     expect(postFetch.mock.calls).toHaveLength(countBefore);
     const receiptSettled = vi.fn();
     const unsubscribeReceipt = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatPublications, receiptSettled);
@@ -5613,6 +5616,189 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     expect(quotedDeliveries).toHaveLength(1);
     expect(quotedDeliveries[0]?.state).toBe("filtered");
     expect(quotedDeliveries[0]?.redactedError).toBe("Message did not @mention the bot");
+
+    await retirePublicationFixture(service, endpoint.id);
+  });
+
+  it("never logs tool_gateway.call_completed when replaying a failed Slack write or non-delivered chat action", async () => {
+    const { resolveConnectorAssignments, executeConnectorTool } = await import("../../services/connector-runtime.js");
+    await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, service } = await configuredSlackEndpoint(fixture, { allowUnlinkedPeople: false });
+    const [principal] = await db.insert(chatExternalPrincipals).values({
+      companyId: fixture.companyId,
+      provider: "slack",
+      providerAccountId: "T-PAPERCLIP",
+      externalId: "UREPLAY",
+    }).returning();
+    await db.insert(chatIdentityLinks).values({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      principalId: principal.id,
+      paperclipUserId: "owner-user",
+      status: "linked",
+      confirmedAt: new Date(),
+    });
+    const thread = makeThread({ channelId: "slack:CREPLAY", id: "slack:CREPLAY:8100.1", name: "replay" });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: thread.thread,
+      message: makeMessage({ id: "8100.1", text: "@maya post an update", mentioned: true, userId: "UREPLAY" }),
+      trigger: "mention",
+    });
+    const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
+    expect(conversation).toBeDefined();
+    const [inbound] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "inbound_wakeup")));
+    const run1Id = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: run1Id,
+      companyId: fixture.companyId,
+      agentId: fixture.assignedAgentId,
+      status: "running",
+      invocationSource: "assignment",
+      responsibleUserId: "owner-user",
+      contextSnapshot: { issueId: conversation.issueId },
+    });
+    const origin = await initializeRunIdentity(db, {
+      companyId: fixture.companyId,
+      runId: run1Id,
+      issueId: conversation.issueId,
+      responsibleUserId: "owner-user",
+      messageIds: [String(inbound.payload.commentId)],
+      cause: "instruction",
+    });
+    const binding1 = { companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId: run1Id, issueId: conversation.issueId };
+    expect((await resolveConnectorAssignments(db, binding1)).map(a => a.key)).toEqual(["slack"]);
+
+    const originalFetch = globalThis.fetch;
+    let postCallCount = 0;
+    const slackFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = String(input).split("/").at(-1);
+      const args = Object.fromEntries(new URLSearchParams(String(init?.body ?? "")));
+      if (method === "users.info") return Response.json({ ok: true, user: { id: "UREPLAY", team_id: "T-PAPERCLIP" } });
+      if (method === "conversations.info") {
+        return Response.json({
+          ok: true,
+          channel: { id: args.channel, is_member: args.channel === "CREPLAY", is_private: false },
+        });
+      }
+      if (method === "conversations.members") return Response.json({ ok: true, members: ["UREPLAY"] });
+      if (method === "chat.postMessage") {
+        postCallCount += 1;
+        return Response.json({ ok: true, channel: args.channel, ts: `8200.${postCallCount}` });
+      }
+      throw new Error(`Unexpected Slack method ${method}`);
+    });
+    globalThis.fetch = slackFetch as typeof fetch;
+    onTestFinished(() => { globalThis.fetch = originalFetch; });
+
+    const rejectedKey = randomUUID();
+    const rejectedArgs = { channel: "CDISALLOWED", text: "Should fail", idempotencyKey: rejectedKey };
+    await db.delete(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+    await expect(executeConnectorTool(db, binding1, "slack_post_message", rejectedArgs)).rejects.toMatchObject({
+      reasonCode: "slack_operation_rejected",
+    });
+    await expect(executeConnectorTool(db, binding1, "slack_post_message", rejectedArgs)).rejects.toMatchObject({
+      reasonCode: "slack_operation_rejected",
+      details: { replayed: true, priorStatus: "failed" },
+    });
+    expect(postCallCount).toBe(0);
+    const replayLogs = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+    expect(replayLogs.filter(e => e.action === "tool_gateway.call_completed")).toHaveLength(0);
+    expect(replayLogs.filter(e => e.action === "tool_gateway.call_failed" && e.details?.replayed === true)).toHaveLength(1);
+
+    const run2Id = randomUUID();
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run1Id));
+    await db.insert(heartbeatRuns).values({
+      id: run2Id,
+      companyId: fixture.companyId,
+      agentId: fixture.assignedAgentId,
+      status: "running",
+      invocationSource: "assignment",
+      responsibleUserId: "owner-user",
+      contextSnapshot: { issueId: conversation.issueId },
+    });
+    await initializeRunIdentity(db, {
+      companyId: fixture.companyId,
+      runId: run2Id,
+      issueId: conversation.issueId,
+      responsibleUserId: "owner-user",
+      parentContextId: origin.id,
+      cause: "recovery",
+    });
+    const binding2 = { companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId: run2Id, issueId: conversation.issueId };
+    const gateway = createToolGatewayService(db);
+    const session2 = await gateway.createSession({ ...binding2, endpointId: undefined });
+    const toolName = `slack-bot.${endpoint.id}:slack_post_message`;
+
+    for (const scenario of [
+      { status: "failed" as const, result: { code: "channel_not_found" }, expectedReasonCode: "channel_not_found", expectedState: "failed" },
+      { status: "failed" as const, result: { code: "slack_rate_limited", retryAt: new Date(Date.now() + 60_000).toISOString() }, expectedReasonCode: "slack_rate_limited", expectedState: "failed" },
+      { status: "uncertain" as const, result: { code: "slack_transport_uncertain" }, expectedReasonCode: "slack_transport_uncertain", expectedState: "uncertain" },
+      { status: "processing" as const, result: null, expectedReasonCode: "slack_write_in_progress", expectedState: "processing" },
+    ]) {
+      const key = randomUUID();
+      const args = { channel: "CREPLAY", text: `Existing ${scenario.status}`, idempotencyKey: key };
+      const hash = createHash("sha256").update(JSON.stringify({ name: "slack_post_message", args })).digest("hex");
+      await db.insert(chatActions).values({
+        companyId: fixture.companyId,
+        endpointId: endpoint.id,
+        conversationId: conversation.id,
+        principalId: principal.id,
+        kind: "slack_tool_write",
+        providerActionId: `slack-tool:${conversation.issueId}:${key}`,
+        status: scenario.status,
+        payload: { name: "slack_post_message", args, hash, binding: binding1, userId: "owner-user", revision: "rev-1" },
+        result: scenario.result,
+      });
+      await db.delete(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+      const invocationKey = `distinct-invocation-${randomUUID()}`;
+      await expect(gateway.executeTool({
+        sessionToken: session2.token,
+        tool: toolName,
+        parameters: args,
+        idempotencyKey: invocationKey,
+      })).rejects.toMatchObject({
+        reasonCode: scenario.expectedReasonCode,
+        details: { state: scenario.expectedState },
+      });
+      expect(postCallCount).toBe(0);
+      const [inv] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, fixture.companyId), eq(toolInvocations.idempotencyKey, invocationKey)));
+      expect(inv?.status).not.toBe("succeeded");
+      const logs = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+      expect(logs.filter(e => e.action === "tool_gateway.call_completed")).toHaveLength(0);
+      expect(logs.filter(e => e.action === "tool_gateway.call_failed")).toHaveLength(1);
+    }
+
+    const deliveredKey = randomUUID();
+    const deliveredArgs = { channel: "CREPLAY", text: "Already delivered", idempotencyKey: deliveredKey };
+    const deliveredHash = createHash("sha256").update(JSON.stringify({ name: "slack_post_message", args: deliveredArgs })).digest("hex");
+    await db.insert(chatActions).values({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      conversationId: conversation.id,
+      principalId: principal.id,
+      kind: "slack_tool_write",
+      providerActionId: `slack-tool:${conversation.issueId}:${deliveredKey}`,
+      status: "processed",
+      payload: { name: "slack_post_message", args: deliveredArgs, hash: deliveredHash, binding: binding1, userId: "owner-user", revision: "rev-1" },
+      result: { channel: "CREPLAY", ts: "8200.99" },
+    });
+    await db.delete(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+    const deliveredResult = await gateway.executeTool({
+      sessionToken: session2.token,
+      tool: toolName,
+      parameters: deliveredArgs,
+      idempotencyKey: `distinct-delivered-${randomUUID()}`,
+    });
+    expect(deliveredResult).toMatchObject({
+      status: "completed",
+      result: { data: { state: "delivered", channel: "CREPLAY", ts: "8200.99" } },
+    });
+    expect(postCallCount).toBe(0);
+    const deliveredLogs = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+    expect(deliveredLogs.filter(e => e.action === "tool_gateway.call_completed")).toHaveLength(1);
 
     await retirePublicationFixture(service, endpoint.id);
   });

@@ -13,7 +13,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { SLACK_TOOLS } from "@paperclipai/shared";
-import { conflict, forbidden, HttpError, unprocessable } from "../../errors.js";
+import { conflict, forbidden, HttpError, tooManyRequests, unprocessable } from "../../errors.js";
 import { getStorageService } from "../../storage/index.js";
 import {
   resolveSlackTaskAuthority,
@@ -31,6 +31,17 @@ import {
   type SlackObject,
 } from "./slack-client.js";
 import { logActivity } from "../activity-log.js";
+
+export const SLACK_UNCERTAIN_ERROR_CODES = new Set([
+  "slack_transport_uncertain",
+  "slack_delivery_uncertain",
+  "slack_http_error",
+  "slack_internal_error",
+  "slack_fatal_error",
+  "slack_unknown_error",
+  "slack_request_timeout",
+  "slack_service_unavailable",
+]);
 
 const richText = (text: unknown) => [
   {
@@ -148,13 +159,47 @@ export async function executeSlackWrite(
     );
   if (action.status === "processed")
     return { actionId: action.id, state: "delivered", ...action.result };
-  if (action.status !== "received")
-    return {
-      actionId: action.id,
-      state: action.status,
-      instruction:
-        "Do not retry with another key. Inspect delivery before reconciling an uncertain result.",
-    };
+  if (action.status !== "received") {
+    const storedResult = object(action.result);
+    const storedCode =
+      typeof storedResult.code === "string" ? storedResult.code : undefined;
+    if (action.status === "failed") {
+      if (storedCode === "slack_rate_limited") {
+        throw tooManyRequests(
+          "Slack rate limit reached. Retry after the indicated delay.",
+          {
+            code: "slack_rate_limited",
+            actionId: action.id,
+            state: "failed",
+            ...(typeof storedResult.retryAt === "string"
+              ? { retryAt: storedResult.retryAt }
+              : {}),
+          },
+        );
+      }
+      throw unprocessable("Previous Slack write failed and was not delivered.", {
+        code: storedCode ?? "slack_operation_rejected",
+        actionId: action.id,
+        state: "failed",
+      });
+    }
+    throw conflict(
+      action.status === "processing"
+        ? "Slack write is already in progress. Delivery outcome is unknown; do not retry with another key."
+        : "Previous Slack write has an unknown delivery outcome. Do not retry with another key; inspect delivery before reconciling.",
+      {
+        code:
+          action.status === "processing"
+            ? "slack_write_in_progress"
+            : (storedCode ?? "slack_delivery_uncertain"),
+        actionId: action.id,
+        state: action.status,
+        deliveryOutcome: "unknown",
+        instruction:
+          "Do not retry with another key. Inspect delivery before reconciling an uncertain result.",
+      },
+    );
+  }
   const [claimed] = await db.transaction(async (tx) => {
     await notifyChatPublicationWork(tx);
     return tx
@@ -165,7 +210,19 @@ export async function executeSlackWrite(
       )
       .returning();
   });
-  if (!claimed) return { actionId: action.id, state: "processing" };
+  if (!claimed) {
+    throw conflict(
+      "Slack write is already in progress. Delivery outcome is unknown; do not retry with another key.",
+      {
+        code: "slack_write_in_progress",
+        actionId: action.id,
+        state: "processing",
+        deliveryOutcome: "unknown",
+        instruction:
+          "Do not retry with another key. Inspect delivery before reconciling an uncertain result.",
+      },
+    );
+  }
   try {
     authority = await resolveSlackTaskAuthority(db, binding);
     if (authority.workMode !== "standard")
@@ -472,15 +529,7 @@ export async function executeSlackWrite(
       (error.status === 403 ||
         error.status === 429 ||
         (typeof details.code === "string" &&
-          ![
-            "slack_transport_uncertain",
-            "slack_http_error",
-            "slack_internal_error",
-            "slack_fatal_error",
-            "slack_unknown_error",
-            "slack_request_timeout",
-            "slack_service_unavailable",
-          ].includes(details.code)));
+          !SLACK_UNCERTAIN_ERROR_CODES.has(details.code)));
     await db.transaction(async (tx) => {
       await notifyChatPublicationWork(tx);
       return tx

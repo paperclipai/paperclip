@@ -73,6 +73,7 @@ import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "./cognee
 import { HttpError } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
 import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
+import { SLACK_UNCERTAIN_ERROR_CODES } from "./connectors/slack-writes.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi } from "@paperclipai/shared";
@@ -4150,6 +4151,81 @@ export function createToolGatewayService(
   function policyErrorStatus(decision: ToolAccessDecision) {
     if (decision.decision === "rate_limited") return 429;
     return 403;
+  }
+
+  function replayedInvocationFailure(
+    invocation: typeof toolInvocations.$inferSelect,
+    toolName: string,
+  ) {
+    const status = invocation.status;
+    const storedCode = invocation.errorCode ?? undefined;
+    const storedMessage = invocation.errorMessage ?? undefined;
+    const uncertainDelivery =
+      status === "timed_out" ||
+      status === "pending" ||
+      status === "authorized" ||
+      status === "executing" ||
+      (storedCode !== undefined && SLACK_UNCERTAIN_ERROR_CODES.has(storedCode));
+    const deliveryInstruction =
+      "Do not retry with another key. Inspect delivery before reconciling an uncertain result.";
+    const withUnknownDeliveryNotice = (base: string) =>
+      uncertainDelivery && !/\b(uncertain|unknown)\b/i.test(base)
+        ? `${base.replace(/\.$/, "")}. Delivery outcome is unknown; inspect delivery before retrying with a new key.`
+        : base;
+    let httpStatus = 502;
+    let reasonCode = storedCode ?? "tool_execution_failed";
+    let message = storedMessage ?? "Tool execution failed";
+    let auditAction: "tool_gateway.call_failed" | "tool_gateway.call_denied" =
+      "tool_gateway.call_failed";
+    if (status === "timed_out") {
+      httpStatus = 504;
+      reasonCode = storedCode ?? "tool_execution_timed_out";
+      message = withUnknownDeliveryNotice(storedMessage ?? "Tool execution timed out");
+    } else if (status === "rate_limited") {
+      httpStatus = 429;
+      reasonCode = storedCode ?? "rate_limited";
+      message = storedMessage ?? "Tool call was rate limited";
+    } else if (status === "denied") {
+      httpStatus = 403;
+      reasonCode = storedCode ?? "tool_access_denied";
+      message = storedMessage ?? "Tool call was denied";
+      auditAction = "tool_gateway.call_denied";
+    } else if (status === "cancelled") {
+      httpStatus = 409;
+      reasonCode = storedCode ?? "tool_execution_cancelled";
+      message = storedMessage ?? "Tool call was cancelled";
+    } else if (status === "awaiting_approval") {
+      httpStatus = 409;
+      reasonCode = storedCode ?? "approval_required";
+      message = storedMessage ?? "Tool action is awaiting approval";
+    } else if (
+      status === "pending" ||
+      status === "authorized" ||
+      status === "executing"
+    ) {
+      httpStatus = 409;
+      reasonCode = "tool_invocation_in_progress";
+      message =
+        "Tool invocation is already in progress. Delivery outcome is unknown; wait for it to finish or inspect delivery before retrying.";
+    } else {
+      message = withUnknownDeliveryNotice(message);
+    }
+    return {
+      httpStatus,
+      reasonCode,
+      message,
+      auditAction,
+      deliveryOutcome: uncertainDelivery ? ("unknown" as const) : undefined,
+      details: {
+        invocationId: invocation.id,
+        tool: toolName,
+        replayed: true,
+        priorStatus: status,
+        ...(uncertainDelivery
+          ? { deliveryOutcome: "unknown" as const, instruction: deliveryInstruction }
+          : {}),
+      },
+    };
   }
 
   function findStaticTool(toolName: string): ToolGatewayDescriptor {
@@ -16441,6 +16517,41 @@ export function createToolGatewayService(
         if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          if (recorded.invocation.status !== "succeeded") {
+            const failure = replayedInvocationFailure(recorded.invocation, tool.name);
+            await writeAudit({
+              session,
+              companyId: session.companyId,
+              agentId: session.agentId,
+              runId: session.runId,
+              issueId: session.issueId,
+              action: failure.auditAction,
+              details: {
+                invocationId,
+                decision:
+                  failure.auditAction === "tool_gateway.call_denied"
+                    ? "deny"
+                    : (recorded.invocation.policyDecision ?? "allow"),
+                reasonCode: failure.reasonCode,
+                priorStatus: recorded.invocation.status,
+                tool: tool.name,
+                virtualToolName,
+                targetToolName: virtualToolName ? tool.name : undefined,
+                ...toolAuditMetadata(tool),
+                replayed: true,
+                error: failure.message,
+                ...(failure.deliveryOutcome
+                  ? { deliveryOutcome: failure.deliveryOutcome }
+                  : {}),
+              },
+            });
+            throw new ToolGatewayHttpError(
+              failure.httpStatus,
+              failure.message,
+              failure.reasonCode,
+              failure.details,
+            );
+          }
           await writeAudit({
             session,
             companyId: session.companyId,
