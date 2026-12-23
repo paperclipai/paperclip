@@ -1,12 +1,8 @@
-// token-extraction: allowlisted — intentional one-off decoration (DECISION-SHEET.md B1
-// user ruling). The bg-[...gradient...] / shadow-[...] literals in this demo/UX-lab page
-// are deliberate one-off decoration, reverted from --gradient-extract-*/--shadow-extract-*
-// tokens; the file is on the check-token-gates allowlist in ui/src/index.css.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { IssueChatThread } from "../components/IssueChatThread";
+import { IssueChatThread } from "@/components/IssueChatThread";
 import {
   issueChatUxAgentMap,
   issueChatUxFeedbackVotes,
@@ -20,8 +16,8 @@ import {
   issueChatUxReviewEvents,
   issueChatUxSubmittingComments,
   issueChatUxTranscriptsByRunId,
-} from "../fixtures/issueChatUxFixtures";
-import { cn } from "../lib/utils";
+} from "@/fixtures/issueChatUxFixtures";
+import { cn } from "@/lib/utils";
 import { Bot, Brain, FlaskConical, Loader2, MessagesSquare, Route, Sparkles, WandSparkles } from "lucide-react";
 
 const noop = async () => {};
@@ -145,7 +141,7 @@ export function IssueChatUxLab() {
 
   return (
     <div className="space-y-6">
-      <div className="overflow-hidden rounded-(--rad-32) border border-border/70 bg-[linear-gradient(135deg,rgba(8,145,178,0.10),transparent_28%),linear-gradient(180deg,rgba(245,158,11,0.10),transparent_44%),var(--background)] shadow-[0_30px_80px_rgba(15,23,42,0.10)]">
+      <div className="overflow-hidden rounded-[32px] border border-border/70 bg-[linear-gradient(135deg,rgba(8,145,178,0.10),transparent_28%),linear-gradient(180deg,rgba(245,158,11,0.10),transparent_44%),var(--background)] shadow-[0_30px_80px_rgba(15,23,42,0.10)]">
         <div className="grid gap-6 lg:grid-cols-(--gtc-39)">
           <div className="p-6 sm:p-7">
             <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/25 bg-cyan-500/[0.08] px-3 py-1 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-cyan-700 dark:text-cyan-300">
