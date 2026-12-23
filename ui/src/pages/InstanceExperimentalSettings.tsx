@@ -541,6 +541,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Azure Foundry"
+          description="Connect Azure Microsoft Foundry projects for model inference, hire custom Foundry agents into your org chart, and run agents on Azure Foundry Hosted Agents or BYO AKS."
+          footnote="Off by default. Turning this off hides Microsoft Foundry from Onboarding, New Agent setup, Connectors, and Environments."
+          checked={experimentalQuery.data?.enableAzureFoundry === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableAzureFoundry: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableAzureFoundry"
+          managed={managedKeys.enableAzureFoundry}
+          ariaLabel="Toggle Azure Foundry experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Dreamdata connector"
           description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
           footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
@@ -575,19 +587,6 @@ export function InstanceExperimentalSettings() {
           managed={managedKeys.enableGoogleWorkspaceSelfManagedConnector}
           ariaLabel="Toggle Google Workspace Paperclip Closed Beta connector setting"
         />
-
-
-        <ExperimentalToggleCard
-          title="Grok Bot"
-          description="Connect an existing Grok Bot as an agent. Verify routine delivery and an authenticated reply before assigning work."
-          footnote="Requires Paperclip Runner and authenticated public HTTPS. Usage is not reported. Turning this off blocks Grok calls and new dispatch."
-          checked={experimentalQuery.data?.enableGrokBot === true}
-          onCheckedChange={checked => toggleMutation.mutate({ enableGrokBot: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableGrokBot" managed={managedKeys.enableGrokBot}
-          ariaLabel="Toggle Grok Bot experimental setting"
-        />
-
 
         <ExperimentalToggleCard
           title="Memory connectors"

@@ -79,7 +79,7 @@ export interface InstanceExperimentalSettings {
   enablePublicMcp: boolean;
   /** Enable the standalone Dot choice and dedicated agent MCP connection independently of the general Runner rollout. */
   enableOpenAiDot: boolean;
-  /** Enable experimental Grok Bot agents; requires MCP and the managed/native Runner. */
+  /** Allow Grok Bot agents on this instance. Requires Paperclip Runner. */
   enableGrokBot: boolean;
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
@@ -95,6 +95,8 @@ export interface InstanceExperimentalSettings {
   enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
+  /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
+  enableAzureFoundry: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;

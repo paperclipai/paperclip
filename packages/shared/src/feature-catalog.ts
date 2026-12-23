@@ -145,7 +145,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   },
   enableGrokBot: {
     title: "Grok Bot",
-    description: "Connect an existing Grok Bot as an experimental Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",
+    description: "Connect an existing Grok Bot as a Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -204,6 +204,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: true,
+  },
+  enableAzureFoundry: {
+    title: "Azure Foundry",
+    description:
+      "Show Microsoft Foundry project connections in Onboarding and Connectors, allow hiring custom Foundry agents, and enable Azure Foundry Hosted Agents and BYO AKS sandbox environments.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
   },
   enableMcpAggregators: {
     title: "MCP aggregators (compatibility)",

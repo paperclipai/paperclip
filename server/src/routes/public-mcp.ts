@@ -94,7 +94,15 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
   router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/device_authorization", async (req, res) => {
     try {
-      const mint = verifyMcpDeviceMintContext(req, oauth.config.resource, req.body);
+      const brokerInstanceId = agentConnection && typeof oauth.resolveBrokerInstanceId === "function"
+        ? await oauth.resolveBrokerInstanceId()
+        : undefined;
+      const mint = verifyMcpDeviceMintContext(
+        req,
+        oauth.config.resource,
+        req.body,
+        brokerInstanceId !== undefined ? { instanceId: brokerInstanceId } : undefined,
+      );
       res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown", mint));
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {

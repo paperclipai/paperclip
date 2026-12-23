@@ -138,6 +138,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_provider_session_closed: "platform_error",
   native_adopted_runner_authentication_timeout: "platform_error",
   native_predecessor_retirement_unproven: "platform_error",
+  native_log_source_coverage_unproven: "platform_error",
   native_failed_before_provider_turn: "platform_error",
   native_startup_cleanup_pending: "platform_error",
   native_pre_dispatch_failure: "platform_error",

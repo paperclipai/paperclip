@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { agents, companies, companyMemberships, authUsers, mcpOauthGrants, mcpOauthTokens, museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museMailboxItems as mailbox, externalAgentHolds as holds, type Db } from "@paperclipai/db";
 import { MUSE_ACCESS_TTL_MS, MUSE_REFRESH_INACTIVITY_MS, MUSE_RESOURCE_PATH, MUSE_CLEANUP_TTL_MS, type AgentConnectionSubject, type MuseCredentials } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -36,19 +37,31 @@ export function museCleanupBoundaryIds(db:MuseIdentityDatabase,s:AgentConnection
 export function museStopControlBoundaryIds(db:MuseIdentityDatabase,b:typeof bindings.$inferSelect,now=new Date()) {
   return scopedMuseStopBoundaryIds(db,b,false,now);
 }
+const museAgentMembership = alias(companyMemberships, "muse_agent_membership");
 export async function assertMuseCurrentAuthority(db: MuseIdentityDatabase, b: typeof bindings.$inferSelect, allowSetup = false, allowPaused = false) {
-  const [agent] = await db.select().from(agents).where(and(eq(agents.id,b.agentId),eq(agents.companyId,b.companyId)));
-  const [company] = await db.select().from(companies).where(eq(companies.id,b.companyId));
-  const [user] = await db.select({id:authUsers.id}).from(authUsers).where(eq(authUsers.id,b.operatorId));
-  const [member] = await db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId,b.companyId),eq(companyMemberships.principalType,"user"),eq(companyMemberships.principalId,b.operatorId),eq(companyMemberships.status,"active")));
-  const [agentMember] = await db.select({id:companyMemberships.id}).from(companyMemberships).where(and(eq(companyMemberships.companyId,b.companyId),eq(companyMemberships.principalType,"agent"),eq(companyMemberships.principalId,b.agentId),eq(companyMemberships.status,"active")));
+  // One statement observes a consistent membership snapshot, including on
+  // the five-second public signal path. Both joins use the company/principal key.
+  const [row] = await db.select({
+    status: agents.status, lifecycleState: agents.lifecycleState, adapterType: agents.adapterType,
+    noLifecycleHolds: sql<boolean>`${agents.lifecycleHolds} = '[]'::jsonb`,
+    adapterConfig: agents.adapterConfig, membershipRole: companyMemberships.membershipRole,
+  }).from(agents)
+    .innerJoin(companies, and(eq(companies.id, agents.companyId), eq(companies.status, "active")))
+    .innerJoin(authUsers, eq(authUsers.id, b.operatorId))
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, agents.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, b.operatorId),
+      eq(companyMemberships.status, "active")))
+    .innerJoin(museAgentMembership, and(eq(museAgentMembership.companyId, agents.companyId),
+      eq(museAgentMembership.principalType, "agent"), eq(museAgentMembership.principalId, b.agentId),
+      eq(museAgentMembership.status, "active")))
+    .where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId)));
   if (b.qualificationExpiresAt && b.qualificationExpiresAt<=new Date())throw forbidden("Muse qualification deadline elapsed; native effects are fenced.");
-  if (!user || !agentMember || !member || member.membershipRole==="viewer" || !agent || company?.status!=="active"
-    || agent.adapterType!=="paperclip_runner" || agent.adapterConfig.provider!=="muse" || agent.adapterConfig.museBindingId!==b.id
-    || ["terminated","pending_approval"].includes(agent.status)
-    || (!allowPaused && (allowSetup ? !canConfigureAgentConnection(agent) : agent.status==="paused"))
+  if (!row || row.membershipRole==="viewer"
+    || row.adapterType!=="paperclip_runner" || row.adapterConfig.provider!=="muse" || row.adapterConfig.museBindingId!==b.id
+    || ["terminated","pending_approval"].includes(row.status)
+    || (!allowPaused && (allowSetup ? !canConfigureAgentConnection(row) : row.status==="paused"))
     || (!allowSetup && b.status!=="ready")) throw forbidden("Muse connection authority is unavailable.");
-  return agent;
+  return { status: row.status, lifecycleState: row.lifecycleState, noLifecycleHolds: row.noLifecycleHolds };
 }
 
 function expectedMuseResource(value?:string) {

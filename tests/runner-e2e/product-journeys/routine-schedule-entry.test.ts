@@ -37,12 +37,20 @@ async function fixture(fault: "body" | "document-author" | "revision-run" | "cre
   const reads: string[] = [];
   const visited: string[] = [];
   let instructions = "", pastes = 0, triggerCreated = false, responseResolver: ((value: unknown) => void) | undefined;
+  let fallback = true;
   const routine = () => ({ id: "routine", companyId: "company", title: `Journey QA scheduled routine ${campaignId}`,
     projectId: fault === "creation-project" ? "foreign-project" : project.id, assigneeAgentId: agent.id,
     createdByUserId: "user", createdByAgentId: null,
     description: fault === "creation-description" ? instructions.replaceAll("`", "\\`") : instructions,
     concurrencyPolicy: "always_enqueue", triggers: triggerCreated ? [trigger] : [] });
   const locator = (name = ""): any => ({ first() { return this; }, getByRole: (_role: string, options: { name?: string } = {}) => locator(options.name),
+    getByTestId: (id: string) => ({
+      waitFor: async ({ state }: { state: string }) => {
+        expect(id).toBe("lazy-markdown-editor-fallback");
+        expect(state).toBe("detached");
+        fallback = false;
+      },
+    }),
     getByPlaceholder: () => locator(), focus: async () => {}, locator: () => ({
       fill: async (value: string) => { instructions = value; }, focus: async () => {},
       // The real MDX browser discriminator covers serialization. Keep this unit
@@ -52,9 +60,13 @@ async function fixture(fault: "body" | "document-author" | "revision-run" | "cre
         pastes += 1; instructions = text;
       },
     }),
-    fill: async (value: string) => { if (name === "Instructions") instructions = value; },
+    fill: async (value: string) => { if (name === "Instructions") instructions = value.replaceAll("`", "\\`"); },
     evaluate: async (_action: unknown, text?: string) => {
-      if (text === undefined) return false;
+      if (text === undefined) {
+        const wasTextarea = fallback;
+        fallback = false;
+        return wasTextarea;
+      }
       pastes += 1; instructions = text;
     }, click: async () => {
       if (name === "Resume") { trigger.enabled = true; responseResolver?.({ status: () => 200, json: async () => ({ ...trigger }) }); }

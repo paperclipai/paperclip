@@ -7,7 +7,12 @@ import type { Db } from "@paperclipai/db";
 import { instanceSettingsService } from "../instance-settings.js";
 import type { PublicMcpConfig } from "./oauth.js";
 import type { PublicMcpEvents } from "./events.js";
-import { readIdleMcpWakeProof, type IdleMcpWakeProof, type IdleMcpInspectionBudget } from "./idle-wake-proof.js";
+import {
+  readIdleMcpWakeProof,
+  type IdleMcpBrokerIdentitySnapshot,
+  type IdleMcpWakeProof,
+  type IdleMcpInspectionBudget,
+} from "./idle-wake-proof.js";
 import { readIdleMcpSubscriptionProof, type IdleMcpSubscriptionProof } from "./idle-subscription-proof.js";
 import { readIdleMcpEventSchedule, type IdleMcpEventScheduleProof } from "./idle-event-schedule.js";
 import { readIdleMcpTransferSchedule } from "./idle-transfer-schedule.js";
@@ -15,8 +20,8 @@ import { readIdleMcpAuthorizationHandoffs } from "./idle-authorization-handoffs.
 import type { IdleDeadlineSnapshot } from "../idle-deadline-types.js";
 import { logger } from "../../middleware/logger.js";
 
-const owners = new WeakMap<object, { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?:string }>();
-export function registerIdleMcpOwners(owner: object, services: { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?:string }) {
+const owners = new WeakMap<object, { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?: string | (() => string | undefined) }>();
+export function registerIdleMcpOwners(owner: object, services: { config: PublicMcpConfig | null; personal: PublicMcpEvents | null; dot: PublicMcpEvents | null; clientMirrorInstanceId?: string | (() => string | undefined) }) {
   owners.set(owner, services);
   return () => { if (owners.get(owner) === services) owners.delete(owner); };
 }
@@ -42,13 +47,18 @@ function reportFrontDoorHold(frontDoor: IdleDeadlineSnapshot) {
 }
 export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: object, context: {
   stackId: string; ownerId: string; capabilityGeneration: string; challenge: string; now: number; budget: IdleMcpInspectionBudget;
+  brokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
 }) : Promise<IdleMcpSleepProof> {
   const services = owners.get(owner);
   await context.budget.beforeRead();
   const feature = await instanceSettingsService(tx as Db).getExperimentalReadOnly();
-  const frontDoor = await readIdleMcpClientMirror(tx,{budget:context.budget,enabled:true,origin:services?.config?.origin,instanceId:services?.clientMirrorInstanceId,managedStackId:getCloudRuntimeIdentity()?.stackId,authorizationOrigin:services?.config?.authorizationOrigin,dotEnabled:feature.enableOpenAiDot,unsupportedProfiles:feature.enableGrokBot&&feature.enableNativeRunner});
+  const clientMirrorInstanceId = typeof services?.clientMirrorInstanceId === "function"
+    ? services.clientMirrorInstanceId()
+    : services?.clientMirrorInstanceId;
+  const frontDoor = await readIdleMcpClientMirror(tx,{budget:context.budget,enabled:true,origin:services?.config?.origin,instanceId:clientMirrorInstanceId,managedStackId:getCloudRuntimeIdentity()?.stackId,authorizationOrigin:services?.config?.authorizationOrigin,dotEnabled:feature.enableOpenAiDot,unsupportedProfiles:feature.enableGrokBot&&feature.enableNativeRunner});
   reportFrontDoorHold(frontDoor);
   const ingress = await readIdleMcpWakeProof(tx, { ...context,
+    brokerOwner: owner,
     clientMirror:frontDoor.receipt,
     personalResource: services?.config?.resource ?? "", dotResource: services?.config ? services.config.origin + "/mcp/runner" : "",
     discovery: services?.config ? { origin: services.config.origin, authorizationOrigin: services.config.authorizationOrigin ?? services.config.origin,

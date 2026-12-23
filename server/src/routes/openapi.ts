@@ -1718,6 +1718,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/plugins/install",
   "POST /api/instance/database-backups",
   "GET /api/instance/server-metrics",
+  "GET /api/diagnostics/perf/runtime",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
@@ -3871,6 +3872,67 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
+const AI_CONNECTION_MODE_DESCRIPTIONS: Record<string, string> = {
+  shared:
+    "Bind a single saved company AI connection. Requires connectionId, grantId, provider, and method from GET /api/companies/{companyId}/ai-connections.",
+  responsible_user:
+    "Use the responsible user's personal default AI connection for the given provider and method.",
+  delegated:
+    "Bind an explicit personal AI connection grant. Requires connectionId, grantId, provider, and method.",
+  router:
+    "Experimental AI connection-pool routing only (connectionId must be an enabled pool ID). Never use mode 'router' for a single saved connection.",
+};
+
+function annotateAiConnectionSchema(node: JsonSchema): JsonSchema {
+  if (Array.isArray(node.oneOf)) {
+    return {
+      ...node,
+      oneOf: (node.oneOf as JsonSchema[]).map(annotateAiConnectionSchema),
+    };
+  }
+  const properties = node.properties as Record<string, JsonSchema> | undefined;
+  const modeEnum = properties?.mode?.enum as unknown[] | undefined;
+  const mode = typeof modeEnum?.[0] === "string" ? modeEnum[0] : undefined;
+  const modeDescription = mode ? AI_CONNECTION_MODE_DESCRIPTIONS[mode] : undefined;
+  if (!modeDescription || !properties) return node;
+  return {
+    ...node,
+    description: modeDescription,
+    properties: {
+      ...properties,
+      mode: { ...properties.mode, description: modeDescription },
+    },
+  };
+}
+
+function withAiConnectionDescriptions(schema: z.ZodTypeAny): JsonSchema {
+  const jsonSchema = zodToOpenApiSchema(schema);
+  const properties = jsonSchema.properties as Record<string, JsonSchema> | undefined;
+  const runtimeConfig = properties?.runtimeConfig;
+  const runtimeProperties = runtimeConfig?.properties as Record<string, JsonSchema> | undefined;
+  const aiConnection = runtimeProperties?.aiConnection;
+  if (!properties || !runtimeConfig || !runtimeProperties || !aiConnection) {
+    return jsonSchema;
+  }
+  return {
+    ...jsonSchema,
+    properties: {
+      ...properties,
+      runtimeConfig: {
+        ...runtimeConfig,
+        properties: {
+          ...runtimeProperties,
+          aiConnection: {
+            ...annotateAiConnectionSchema(aiConnection),
+            description:
+              "AI connection binding for paperclip_runner agents. Discover saved connections via GET /api/companies/{companyId}/ai-connections. Use mode 'shared' (connectionId, grantId, provider, method) for a single saved company connection, or mode 'responsible_user' (provider, method) for the user's personal default. Never use mode 'router' for a single saved connection — 'router' is only for experimental AI connection pools.",
+          },
+        },
+      },
+    },
+  };
+}
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/agents",
@@ -3878,7 +3940,10 @@ registry.registerPath({
   summary: "Create an agent",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createAgentSchema),
+    body: {
+      content: { "application/json": { schema: withAiConnectionDescriptions(createAgentSchema) } },
+      required: true as const,
+    },
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
@@ -3888,9 +3953,14 @@ registry.registerPath({
   path: "/api/companies/{companyId}/agent-hires",
   tags: ["agents"],
   summary: "Hire an agent",
+  description:
+    "Hire an agent in the company (returns 201; check that lifecycleState reaches 'ready' and validate with POST /api/companies/{companyId}/adapters/paperclip_runner/test-environment). For paperclip_runner agents, discover saved AI connections via GET /api/companies/{companyId}/ai-connections and set runtimeConfig.aiConnection to mode 'shared' (connectionId, grantId, provider, method) for a single saved company connection or mode 'responsible_user' (provider, method) for the user's personal default. Never use mode 'router' for a single saved connection — 'router' is only for experimental AI connection pools. Discover models via GET /api/companies/{companyId}/adapters/paperclip_runner/models (or opencode_local for routed providers).",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createAgentHireSchema),
+    body: {
+      content: { "application/json": { schema: withAiConnectionDescriptions(createAgentHireSchema) } },
+      required: true as const,
+    },
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
@@ -4486,6 +4556,7 @@ registry.registerPath({
           mode: z.enum(["memory_only", "full"]).optional(),
           previousAgentId: z.string().uuid().optional(),
           projectId: z.string().uuid().nullable().optional(),
+          issueId: z.string().uuid().nullable().optional(),
           mentionedSkillKeys: z
             .array(z.string().trim().min(1).max(160).regex(/^[^\x00-\x1f\x7f]+$/))
             .max(20)
@@ -11146,6 +11217,15 @@ registry.registerPath({
   summary: "Get this server process's load metrics",
   description: "Instance admins only: agent credentials and company members receive 403. Returns numbers for the one server process that answers: CPU, event-loop utilization and delay, statements per second, run event lateness and agent API pre-handler p99, missed lease renewals and dedicated database connection use, over about the last minute (windowMs). It returns 404 unless the operator set PAPERCLIP_SERVER_METRICS=true.",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/diagnostics/perf/runtime",
+  tags: ["instance"],
+  summary: "Get Node runtime and PostgreSQL catalog performance diagnostics",
+  description: "Instance admins only: unauthenticated callers, company members, and agent credentials receive 401/403. Returns a 5-second cached snapshot of Node process metrics (event-loop delay and utilization, CPU, memory, GC pauses, script worker pool counters, DB statement rate) plus read-only PostgreSQL system-catalog deltas (transaction/tuple rates, cache hit ratio, connection states, top user-table scan deltas, and UUID-scrubbed lock/idle-in-transaction contention summaries) with no SQL literals or PII.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── LLM text endpoints ───────────────────────────────────────────────────────

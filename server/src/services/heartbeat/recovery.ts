@@ -1006,6 +1006,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({
         runId: nativeRunFinalizations.runId,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        recoveryState: nativeRunFinalizations.recoveryState,
       })
       .from(nativeRunFinalizations)
       .innerJoin(
@@ -1025,10 +1026,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     for (const scheduled of scheduledNativeRetries) {
       if (scheduled.nextAttemptAt) {
-        scheduleNativeSessionResumeDispatch(
-          scheduled.runId,
-          scheduled.nextAttemptAt,
-        );
+        if (scheduled.recoveryState === "bootstrap_incomplete") {
+          scheduleNativeSessionResumeDispatch(
+            scheduled.runId,
+            scheduled.nextAttemptAt,
+            "restart",
+          );
+        } else {
+          scheduleNativeSessionResumeDispatch(
+            scheduled.runId,
+            scheduled.nextAttemptAt,
+          );
+        }
       }
     }
     const preparationRenewals = new Map<string, NativeExecutionLeaseRenewal>();

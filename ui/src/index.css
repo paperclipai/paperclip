@@ -424,6 +424,15 @@
   --sz-record-drawer-viewport-margin: 48px;
   --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
   --sz-record-popover-max-h: 80dvh;
+  /* Record media preview dialog sizing: subtract DialogContent's mobile top
+     offset (`max(1rem, env(safe-area-inset-top))`) and bottom safe area so
+     footer actions and native video controls stay inside the viewport on
+     notched devices and installed PWAs (`viewport-fit=cover`). */
+  --record-media-dialog-max-h: calc(
+    100dvh - max(1rem, env(safe-area-inset-top)) - max(1rem, env(safe-area-inset-bottom))
+  );
+  --record-media-dialog-video-h: min(840px, var(--record-media-dialog-max-h));
+  --record-media-dialog-image-max-h: max(12rem, calc(var(--record-media-dialog-max-h) - 13rem));
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height
@@ -580,8 +589,9 @@
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
-  --tc-interaction-card-max-h: 50dvh;
+  --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
+  --tc-tool-action-preview-max-h: 48dvh;
   --tc-takeover-pad-expanded: var(--sz-18px);
   --tc-takeover-pad-y-compact: calc(var(--spacing) * 2.5);
   --tc-takeover-pad-x-compact: calc(var(--spacing) * 3.5);
@@ -1366,6 +1376,13 @@ html[data-fixed-task-viewport] #root {
 
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
+    var(--tc-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
   );
@@ -1577,6 +1594,23 @@ html[data-fixed-task-viewport] #root {
    the properties-pane border instead of stopping one scrollbar-width early. */
 #main-content:has([data-task-chat-shell]) {
   scrollbar-gutter: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #main-content[data-task-transition="open"] {
+    animation: task-detail-enter var(--motion-duration-slow) var(--motion-ease-out-expo);
+  }
+  #main-content[data-task-transition="return"] {
+    animation: task-list-return var(--motion-duration-base) var(--motion-ease-standard);
+  }
+}
+@keyframes task-detail-enter {
+  from { opacity: 0; translate: 0 calc(4 * var(--spacing)); }
+  to { opacity: 1; translate: none; }
+}
+@keyframes task-list-return {
+  from { opacity: 0; translate: calc(-2 * var(--spacing)) 0; }
+  to { opacity: 1; translate: none; }
 }
 
 /* Paper task-detail properties rhythm: values share the 12px label scale and
@@ -4122,8 +4156,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-34: 320px minmax(0,1fr); /* Extracted from ui/src/pages/InstanceAccess.tsx (grid-cols-[320px_minmax(0,1fr)]). */
   --gtc-35: minmax(10rem,14rem) 1fr; /* Extracted from ui/src/pages/InstanceExperimentalSettings.tsx (grid-cols-[minmax(10rem,14rem)_1fr]). */
   --gtc-36: minmax(0,1.15fr) minmax(360px,0.85fr); /* Extracted from ui/src/pages/InviteLanding.tsx (grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]). */
-  --gtc-37: minmax(0,1.15fr) minmax(320px,0.85fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.15fr)_minmax(320px,0.85fr)]). */
-  --gtc-38: minmax(0,0.92fr) minmax(0,1.08fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]). */
   --gtc-39: minmax(0,1.2fr) 320px; /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.2fr)_320px]). */
   --gtc-40: minmax(0,1fr) 320px; /* Extracted from ui/src/pages/IssueChatLongThreadPerf.tsx (grid-cols-[minmax(0,1fr)_320px]). */
   --gtc-52: minmax(0,1.4fr) minmax(220px,0.8fr); /* Extracted from ui/src/pages/PluginSettings.tsx (grid-cols-[minmax(0,1.4fr)_minmax(220px,0.8fr)]). */
@@ -4229,7 +4261,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    * allow ui/src/components/ProjectWorkspaceSummaryCard.tsx — min-[420px]: is a Tailwind arbitrary BREAKPOINT variant (responsive container-query-style prefix), not a value applied to a property; the variant position cannot reference a CSS custom property, so it cannot be tokenized without changing Tailwind's own variant syntax
    * allow ui/src/components/FileTree.tsx — max-[480px]: arbitrary breakpoint variant (x2), same reasoning as min-[420px] above
    * allow ui/src/pages/RunTranscriptUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/InviteUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
    * allow ui/src/pages/IssueChatUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
    * allow ui/src/pages/SystemNoticeUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
 

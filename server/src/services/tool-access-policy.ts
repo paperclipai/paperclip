@@ -46,6 +46,7 @@ import type {
 } from "@paperclipai/shared";
 import { toolPolicyConditionsSchema } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
+import { isUniqueViolation } from "../db-errors.js";
 import {
   effectiveToolProfileBindings,
   isConnectionAccessProfile,
@@ -70,6 +71,7 @@ import {
   readCachedToolApplicationsByIds,
   readCachedToolConnectionPoliciesByIds,
   readCachedToolConnectionPolicyById,
+  readCachedToolProfileEntriesByProfileIds,
 } from "./tool-access-read-cache.js";
 
 class RejectedInvocationAdmission extends Error {
@@ -1586,6 +1588,8 @@ export type DecidedToolAccessContext = {
   readonly loaded: unknown;
 };
 
+const TOOL_POLICY_COMPANY_NAME_UNIQUE = "tool_policies_company_name_uq";
+
 export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
   ensureToolAccessReadCacheHooks(db);
   async function decidedOrLoadedContext(input: ToolAccessDecisionInput, decided?: DecidedToolAccessContext) {
@@ -2368,13 +2372,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const allByProfile = cachedAllByProfile !== undefined
           ? cachedAllByProfile
           : await cachedRead(cache, cacheState, allEntriesKey, async () => {
-              const rows = await db
-                .select()
-                .from(toolProfileEntries)
-                .where(and(
-                  eq(toolProfileEntries.companyId, ctx.companyId),
-                  inArray(toolProfileEntries.profileId, batchActiveProfileIds),
-                ));
+              const rows = await readCachedToolProfileEntriesByProfileIds(
+                db,
+                ctx.companyId,
+                batchActiveProfileIds,
+              );
               return indexProfileEntriesByProfile(rows);
             });
         entryState = await cachedRead(cache, cacheState, entriesKey, async () => {
@@ -2415,13 +2417,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           };
         });
       } else {
-        const entries = await db
-          .select()
-          .from(toolProfileEntries)
-          .where(and(
-            eq(toolProfileEntries.companyId, ctx.companyId),
-            inArray(toolProfileEntries.profileId, activeProfileIds),
-          ));
+        const entries = await readCachedToolProfileEntriesByProfileIds(
+          db,
+          ctx.companyId,
+          activeProfileIds,
+        );
         let entryConnectionIds: Set<string> | null = null;
         let hasTimeWindowConditions = false;
         for (let i = 0; i < entries.length; i += 1) {
@@ -3982,13 +3982,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const allEntriesKey = `all-profile-entries:${input.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
       if (cacheState?.resolved.has(allEntriesKey) || cache.has(allEntriesKey)) return;
       await cachedRead(cache, cacheState, allEntriesKey, async () => {
-        const rows = await db
-          .select()
-          .from(toolProfileEntries)
-          .where(and(
-            eq(toolProfileEntries.companyId, input.companyId),
-            inArray(toolProfileEntries.profileId, batchActiveProfileIds),
-          ));
+        const rows = await readCachedToolProfileEntriesByProfileIds(
+          db,
+          input.companyId,
+          batchActiveProfileIds,
+        );
         return indexProfileEntriesByProfile(rows);
       });
     };
@@ -4019,7 +4017,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     listTrustRules,
     revokeTrustRule,
     ensureNoDuplicatePolicyNameError: (error: unknown) => {
-      if (error instanceof Error && /duplicate key value/.test(error.message)) {
+      if (isUniqueViolation(error, TOOL_POLICY_COMPANY_NAME_UNIQUE)) {
         throw conflict("A tool policy with that name already exists");
       }
       throw error;
