@@ -48,6 +48,7 @@ it("preserves non-empty access gating metadata from the Boundless catalog", asyn
           serving: true,
           supports: ["text", "reasoning", "tool-use"],
           access: "apply",
+          contextTokens: 1048576,
         },
         {
           id: "deepseek/deepseek-v4.1-flash-1017",
@@ -66,7 +67,7 @@ it("preserves non-empty access gating metadata from the Boundless catalog", asyn
     }),
   });
   vi.stubGlobal("fetch", fetchMock);
-  const { listBoundlessModels } = await import("./boundless-models.js");
+  const { listBoundlessModels, getCachedBoundlessModelContextTokens } = await import("./boundless-models.js");
   expect(await listBoundlessModels()).toEqual([
     {
       id: "boundless/deepseek-v4.1-flash-1214-abliterated",
@@ -82,6 +83,9 @@ it("preserves non-empty access gating metadata from the Boundless catalog", asyn
       label: "GLM-5.3 Flash",
     },
   ]);
+  expect(getCachedBoundlessModelContextTokens("boundless/deepseek-v4.1-flash-1214-abliterated")).toBe(1048576);
+  expect(getCachedBoundlessModelContextTokens("paperclip/boundless/deepseek-v4.1-flash-1214-abliterated")).toBe(1048576);
+  expect(getCachedBoundlessModelContextTokens("deepseek/deepseek-v4.1-flash-1017")).toBeUndefined();
 });
 
 it("marks network, timeout, rate-limit, and server failures as unavailable catalog errors without reporting contract bugs as outages", async () => {

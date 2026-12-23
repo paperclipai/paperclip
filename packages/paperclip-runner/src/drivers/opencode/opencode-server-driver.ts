@@ -23,7 +23,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
 import { type UpstreamServed } from "./upstream-served.js";
-import { openCodeProviderFailure } from "./provider-failure.js";
+import { isOpenCodeContextOverflowError, openCodeProviderFailure } from "./provider-failure.js";
 import {
   createOpenCodeTurnLivenessController,
   parseOpenCodeSessionStatus,
@@ -2521,6 +2521,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         this.#activeTurnId = null;
         return;
       }
+      const contextWindowExhausted = isOpenCodeContextOverflowError(providerError);
       // OpenCode's provider errors (`APIError`) carry the message under `data`.
       const providerMessage = redact(
         text(providerError.message, text(providerErrorData.message, "OpenCode session failed.")),
@@ -2532,8 +2533,8 @@ class OpenCodeHarnessSession implements HarnessSession {
           schema: "paperclip.provider.notice.v1",
           noticeId: `${turnId}:session-error`,
           severity: "error",
-          category: "session_error",
-          scope: "turn",
+          category: contextWindowExhausted ? "context_window_exhausted" : "session_error",
+          scope: contextWindowExhausted ? "session" : "turn",
           recoverable: false,
           userActionable: true,
           summary: providerMessage,
@@ -2547,6 +2548,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#emit(
         "turn.failed",
         { status: "failed", error: { ...bounded(providerError),
+          ...(contextWindowExhausted ? { code: "context_window_exhausted" } : {}),
           providerFailure: openCodeProviderFailure(providerError, this.#model.split("/")[0]!,
             Object.fromEntries(this.#runtime.sensitiveValues.map((value, index) => [`TOKEN_${index}`, value]))) ?? undefined } },
         { turnId },
@@ -3443,6 +3445,18 @@ async function startRuntime(input: {
     }
     if (instructionRoot) externalDirectories[`${instructionRoot}/**`] = "allow";
 
+    const parsedContextWindow = Number(input.options.environment?.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW);
+    const validContextWindow =
+      Number.isInteger(parsedContextWindow) && parsedContextWindow >= 1024 && parsedContextWindow <= 100_000_000
+        ? parsedContextWindow
+        : undefined;
+    const modelLimit =
+      validContextWindow !== undefined
+        ? { context: validContextWindow, output: 0 }
+        : modelProvider === "paperclip"
+          ? { context: 128_000, output: 0 }
+          : undefined;
+
     const config = {
       $schema: "https://opencode.ai/config.json",
       model: input.options.model,
@@ -3472,6 +3486,7 @@ async function startRuntime(input: {
           models: {
             [providerModelId]: {
               name: providerModelId,
+              ...(modelLimit ? { limit: modelLimit } : {}),
               ...(modelProvider === "openrouter"
                 ? { variants: {
                     "paperclip-default": {},
@@ -3521,7 +3536,6 @@ async function startRuntime(input: {
         OPENCODE_DISABLE_EMBEDDED_WEB_UI: "true",
         OPENCODE_DISABLE_LSP_DOWNLOAD: "true",
         OPENCODE_DISABLE_AUTOUPDATE: "true",
-        OPENCODE_DISABLE_PRUNE: "true",
         OPENCODE_DISABLE_SHARE: "true",
         OPENCODE_DISABLE_TERMINAL_TITLE: "true",
         OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "true",
