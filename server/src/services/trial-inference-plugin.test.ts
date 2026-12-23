@@ -211,6 +211,16 @@ describe("trial-inference-plugin", () => {
       const onSelect = vi.fn();
       const db = createFakeDb({ onSelect });
 
+      // Positive control: prove onSelect observes a real DB read through the same
+      // fake DB when a PluginWorkerManager is present.
+      await resolveAuthorizedTrialInferencePlugin(db, {
+        companyId: "company-1",
+        workerManager: createFakeWorkerManager({}),
+        env: managedEnv(),
+      });
+      expect(onSelect).toHaveBeenCalled();
+      onSelect.mockClear();
+
       const resolved = await resolveAuthorizedTrialInferencePlugin(db, {
         companyId: "company-1",
         workerManager: null,
