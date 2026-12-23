@@ -1,6 +1,15 @@
-import { useMemo, useState } from "react";
-import { Bot, Check, Search, ShieldAlert, User } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { useEffect, useMemo, useState } from "react";
+import { ShieldAlert, UserPlus } from "lucide-react";
+import {
+  renderAccessIdentity,
+  type AccessSelectOption,
+} from "@/components/AccessSelectIdentity";
+import { AgentAvatar } from "@/components/AgentAvatar";
+import { Identity } from "@/components/Identity";
+import {
+  SearchableSelect,
+  type SearchableSelectGroup,
+} from "@/components/SearchableSelect";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -9,10 +18,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { RadioCardGroup } from "@/components/ui/radio-card";
-import { cn } from "@/lib/utils";
+import { NativeSelect } from "@/components/ui/select";
 import type { AddablePrincipal, AddTeamMemberInput, TeamMemberRole } from "./types";
 
 export interface AddTeamMemberDialogProps {
@@ -20,6 +26,7 @@ export interface AddTeamMemberDialogProps {
   onOpenChange: (open: boolean) => void;
   teamName: string;
   candidates: AddablePrincipal[];
+  initialSelection?: string;
   onAddMember: (input: AddTeamMemberInput) => void;
   isSubmitting?: boolean;
 }
@@ -29,39 +36,78 @@ export function AddTeamMemberDialog({
   onOpenChange,
   teamName,
   candidates,
+  initialSelection = "",
   onAddMember,
   isSubmitting = false,
 }: AddTeamMemberDialogProps) {
-  const [search, setSearch] = useState("");
-  const [kindFilter, setKindFilter] = useState<"all" | "user" | "agent">("all");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [selection, setSelection] = useState(initialSelection);
   const [role, setRole] = useState<TeamMemberRole>("member");
 
-  const filteredCandidates = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return candidates.filter((candidate) => {
-      if (kindFilter !== "all" && candidate.principalType !== kindFilter) return false;
-      if (!query) return true;
-      return (
-        candidate.displayName.toLowerCase().includes(query) ||
-        candidate.subtitle.toLowerCase().includes(query)
-      );
-    });
-  }, [candidates, kindFilter, search]);
+  useEffect(() => {
+    if (!open) return;
+    setSelection(initialSelection);
+    setRole("member");
+  }, [open, initialSelection]);
+
+  const groups = useMemo<SearchableSelectGroup<string, AccessSelectOption>[]>(() => {
+    const people = candidates
+      .filter((candidate) => candidate.principalType === "user")
+      .map((candidate) => ({
+        key: `user:${candidate.principalId}`,
+        value: `user:${candidate.principalId}`,
+        label: candidate.displayName,
+        searchText: candidate.email ?? "",
+        identity: (
+          <Identity
+            name={candidate.displayName}
+            avatarUrl={candidate.avatarUrl}
+            initials={candidate.avatarInitials}
+            size="sm"
+          />
+        ),
+      }));
+
+    const agents = candidates
+      .filter((candidate) => candidate.principalType === "agent")
+      .map((candidate) => ({
+        key: `agent:${candidate.principalId}`,
+        value: `agent:${candidate.principalId}`,
+        label: candidate.displayName,
+        searchText: candidate.existingTeamNames.join(" "),
+        identity: (
+          <>
+            <AgentAvatar
+              agent={{
+                id: candidate.principalId,
+                name: candidate.displayName,
+                appearance: candidate.appearance,
+              }}
+              size={24}
+            />
+            <span className="truncate">{candidate.displayName}</span>
+          </>
+        ),
+      }));
+
+    return [
+      ...(people.length > 0 ? [{ id: "people", label: "People", options: people }] : []),
+      ...(agents.length > 0 ? [{ id: "agents", label: "Agents", options: agents }] : []),
+    ];
+  }, [candidates]);
 
   const selectedCandidate = useMemo(
     () =>
       candidates.find(
-        (c) => `${c.principalType}:${c.principalId}` === selectedKey,
+        (candidate) => `${candidate.principalType}:${candidate.principalId}` === selection,
       ) ?? null,
-    [candidates, selectedKey],
+    [candidates, selection],
   );
 
-  const isSingleTeamConflict = (candidate: AddablePrincipal): boolean =>
-    candidate.singleTeamOnly && candidate.existingTeamNames.length > 0;
+  const hasSingleTeamConflict = Boolean(
+    selectedCandidate?.singleTeamOnly && selectedCandidate.existingTeamNames.length > 0,
+  );
 
-  const canSubmit =
-    selectedCandidate !== null && !isSingleTeamConflict(selectedCandidate) && !isSubmitting;
+  const canSubmit = selectedCandidate !== null && !hasSingleTeamConflict && !isSubmitting;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,181 +121,72 @@ export function AddTeamMemberDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent
+        className="sm:max-w-md"
+        onOpenAutoFocus={(e) => e.preventDefault()}
+      >
         <DialogHeader>
-          <DialogTitle>Add member to {teamName}</DialogTitle>
-          <DialogDescription>
-            Choose a person or agent to grant membership in this team. Low-trust agents can only belong to one team at a time.
+          <DialogTitle>Add to {teamName}</DialogTitle>
+          <DialogDescription className="sr-only">
+            Add a person or agent to {teamName}.
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {/* Search + principal type filter */}
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search people or agents..."
-                aria-label="Search people or agents"
-                className="pl-9"
-              />
-            </div>
-
-            <div className="flex items-center gap-1 rounded-md border border-border bg-muted/50 p-0.5">
-              {(
-                [
-                  { id: "all", label: "All" },
-                  { id: "user", label: "Humans" },
-                  { id: "agent", label: "Agents" },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setKindFilter(tab.id)}
-                  aria-pressed={kindFilter === tab.id}
-                  className={cn(
-                    "rounded px-2.5 py-1 text-xs font-medium transition-colors",
-                    kindFilter === tab.id
-                      ? "bg-background text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Candidate list */}
-          <div className="max-h-64 overflow-y-auto rounded-lg border border-border divide-y divide-border">
-            {filteredCandidates.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-                No matching people or agents available to add.
-              </div>
-            ) : (
-              filteredCandidates.map((candidate) => {
-                const key = `${candidate.principalType}:${candidate.principalId}`;
-                const conflicted = isSingleTeamConflict(candidate);
-                const selected = selectedKey === key;
-
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    disabled={conflicted}
-                    onClick={() => setSelectedKey(key)}
-                    aria-pressed={selected}
-                    className={cn(
-                      "flex w-full items-start justify-between gap-3 px-3.5 py-2.5 text-left transition-colors",
-                      conflicted
-                        ? "cursor-not-allowed bg-muted/40 opacity-75"
-                        : selected
-                          ? "bg-selected"
-                          : "hover:bg-muted/60",
-                    )}
-                  >
-                    <div className="flex min-w-0 items-start gap-2.5">
-                      <span
-                        className={cn(
-                          "mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-border text-xs font-semibold",
-                          candidate.principalType === "agent"
-                            ? "bg-info-surface text-info"
-                            : "bg-muted text-foreground",
-                        )}
-                      >
-                        {candidate.principalType === "agent" ? (
-                          <Bot className="size-3.5" />
-                        ) : (
-                          candidate.avatarInitials
-                        )}
-                      </span>
-
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {candidate.displayName}
-                          </span>
-                          <Badge variant="outline" className="gap-1 text-[11px] text-muted-foreground">
-                            {candidate.principalType === "agent" ? (
-                              <Bot className="size-2.5" />
-                            ) : (
-                              <User className="size-2.5" />
-                            )}
-                            {candidate.principalType === "agent" ? "Agent" : "Human"}
-                          </Badge>
-                          {candidate.trustLevel === "low_trust_review" && (
-                            <Badge className="gap-1 border-warning/30 bg-warning-surface text-warning">
-                              <ShieldAlert className="size-3" />
-                              Low-Trust · Single-Team
-                            </Badge>
-                          )}
-                        </div>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {candidate.subtitle}
-                        </p>
-
-                        {conflicted && (
-                          <p className="flex items-start gap-1.5 rounded border border-warning/30 bg-warning-surface px-2 py-1 text-[11px] text-warning">
-                            <ShieldAlert className="mt-0.5 size-3 shrink-0" />
-                            <span>
-                              Already assigned to{" "}
-                              <strong className="font-semibold">
-                                {candidate.existingTeamNames.join(", ")}
-                              </strong>
-                              . Low-trust agents enforce a single-team-only rule—remove it from its current team first.
-                            </span>
-                          </p>
-                        )}
-                      </div>
-                    </div>
-
-                    {selected && !conflicted && (
-                      <Check className="mt-1 size-4 shrink-0 text-foreground" />
-                    )}
-                  </button>
-                );
-              })
-            )}
-          </div>
-
-          {/* Role selector */}
-          <div className="space-y-2">
-            <Label>Team role</Label>
-            <RadioCardGroup
-              ariaLabel="Team role"
-              value={role}
-              onValueChange={(v) => setRole(v as TeamMemberRole)}
-              className="grid gap-2 sm:grid-cols-2"
-              options={[
-                {
-                  value: "member",
-                  title: "Member",
-                  description: "Access team-private resources, connectors, and records.",
-                },
-                {
-                  value: "lead",
-                  title: "Lead",
-                  description: "Manage team members, settings, and receive break-glass alerts.",
-                },
-              ]}
+          <div className="flex items-center gap-1.5">
+            <SearchableSelect
+              value={selection}
+              groups={groups}
+              renderValue={(option) =>
+                option ? renderAccessIdentity(option) : "Add a person or agent"
+              }
+              renderOption={renderAccessIdentity}
+              onValueChange={setSelection}
+              placeholder="Add a person or agent"
+              triggerAriaLabel="Add a person or agent"
+              searchPlaceholder="Search people and agents"
+              emptyMessage="No more members to add"
+              disablePortal
+              className="min-w-0 flex-1"
             />
+            <NativeSelect
+              aria-label="Team role"
+              value={role}
+              onChange={(e) => setRole(e.target.value as TeamMemberRole)}
+              className="h-9 w-auto shrink-0 py-1 text-base whitespace-nowrap md:text-xs"
+            >
+              <option value="member">Member</option>
+              <option value="lead">Lead</option>
+            </NativeSelect>
           </div>
 
-          {/* Shared form footer: subdued Cancel on left, primary action on right */}
-          <div className="flex items-center justify-between border-t border-border pt-4">
+          {hasSingleTeamConflict && selectedCandidate && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-foreground"
+            >
+              <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+              <span>
+                <span className="font-medium">{selectedCandidate.displayName}</span> is already in{" "}
+                <span className="font-medium">{selectedCandidate.existingTeamNames.join(", ")}</span>.
+                Low-trust agents can only belong to one team — remove it there first.
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-2">
             <Button
               type="button"
               variant="ghost"
+              className="-ml-3"
               onClick={() => onOpenChange(false)}
               disabled={isSubmitting}
             >
               Cancel
             </Button>
-            <Button type="submit" variant="cta" disabled={!canSubmit}>
-              {isSubmitting ? "Adding..." : "Add to team"}
+            <Button type="submit" disabled={!canSubmit}>
+              <UserPlus className="size-3.5" aria-hidden="true" />
+              {isSubmitting ? "Adding…" : "Add"}
             </Button>
           </div>
         </form>

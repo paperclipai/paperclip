@@ -1,13 +1,15 @@
 export { isTeamsDevUiEnabled } from "./featureFlag";
-export { TeamBadge, TEAM_COLOR_OPTIONS, TEAM_ICON_OPTIONS, resolveTeamIcon } from "./TeamBadge";
-export { TeamsSettingsPage, type TeamsSettingsPageProps, type TeamsFilterKind } from "./TeamsSettingsPage";
+export { TeamBadge } from "./TeamBadge";
+export { TeamsSettingsPage, type TeamsSettingsPageProps } from "./TeamsSettingsPage";
 export { TeamDetailPanel, type TeamDetailPanelProps } from "./TeamDetailPanel";
 export { CreateEditTeamDialog, type CreateEditTeamDialogProps } from "./CreateEditTeamDialog";
 export { AddTeamMemberDialog, type AddTeamMemberDialogProps } from "./AddTeamMemberDialog";
 export {
   ResourceAccessAudiencePicker,
+  ResourceShareDialog,
   ResourceAccessAudienceSlotAdapter,
   type ResourceAccessAudiencePickerProps,
+  type ResourceShareDialogProps,
 } from "./ResourceAccessAudiencePicker";
 export {
   TeamBreakGlassDialog,

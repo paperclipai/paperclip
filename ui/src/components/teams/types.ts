@@ -1,12 +1,16 @@
+import type { AgentAppearance } from "@paperclipai/shared";
+
 export type TeamDefaultVisibility = "team_private" | "company_open";
 
 export type TeamMemberRole = "lead" | "member";
 
 export type TeamMemberPrincipalType = "user" | "agent";
 
+export type ResourceEntityType = "user" | "agent" | "team";
+
 export type TeamMemberTrustLevel = "standard" | "low_trust_review";
 
-export type TeamResourcePermission = "read" | "write" | "admin";
+export type ResourceAccessLevel = "view" | "edit" | "manage";
 
 export type TeamResourceKind =
   | "project"
@@ -19,16 +23,6 @@ export type TeamResourceKind =
   | "channel"
   | "task";
 
-export type TeamIconName =
-  | "users"
-  | "shield-alert"
-  | "briefcase"
-  | "lock"
-  | "server"
-  | "sparkles"
-  | "building"
-  | "folder-lock";
-
 export interface TeamPlanEnforcement {
   status: "active" | "read_only_downgraded";
   reason?: string;
@@ -36,30 +30,16 @@ export interface TeamPlanEnforcement {
   upgradeUrl?: string;
 }
 
-export interface TeamResourceCounts {
-  projects: number;
-  connectors: number;
-  secrets: number;
-  recordDatabases: number;
-  routines: number;
-  environments: number;
-  budgets: number;
-}
-
 export interface TeamSummary {
   id: string;
   companyId: string;
   name: string;
   slug: string;
-  description: string | null;
-  color: string | null;
-  icon: TeamIconName | null;
   defaultVisibility: TeamDefaultVisibility;
   isLowTrustPod: boolean;
   humanCount: number;
   agentCount: number;
   lowTrustAgentCount: number;
-  resourceCounts: TeamResourceCounts;
   archivedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -71,8 +51,10 @@ export interface TeamMember {
   principalType: TeamMemberPrincipalType;
   principalId: string;
   displayName: string;
-  subtitle: string;
-  avatarInitials: string;
+  email?: string | null;
+  avatarUrl?: string | null;
+  avatarInitials?: string;
+  appearance?: AgentAppearance | null;
   role: TeamMemberRole;
   trustLevel: TeamMemberTrustLevel;
   singleTeamOnly: boolean;
@@ -83,10 +65,7 @@ export interface TeamSharedResource {
   id: string;
   kind: TeamResourceKind;
   name: string;
-  subtitle: string;
-  permission: TeamResourcePermission;
-  ownership: "owner" | "shared";
-  scopeNote?: string;
+  accessLevel: ResourceAccessLevel;
 }
 
 export interface TeamDetail extends TeamSummary {
@@ -100,21 +79,43 @@ export interface AddablePrincipal {
   principalType: TeamMemberPrincipalType;
   principalId: string;
   displayName: string;
-  subtitle: string;
-  avatarInitials: string;
+  email?: string | null;
+  avatarUrl?: string | null;
+  avatarInitials?: string;
+  appearance?: AgentAppearance | null;
   trustLevel: TeamMemberTrustLevel;
   singleTeamOnly: boolean;
   existingTeamNames: string[];
 }
 
-export interface ResourceAccessTeamShare {
-  teamId: string;
-  permission: TeamResourcePermission;
+export interface ResourceAccessEntity {
+  id: string;
+  entityType: ResourceEntityType;
+  entityId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
+  memberCount?: number;
+  isLowTrustPod?: boolean;
+  isOwner?: boolean;
+  accessLevel: ResourceAccessLevel;
 }
 
-export interface ResourceAccessAudienceValue {
-  ownerTeamId: string | null;
-  sharedTeams: ResourceAccessTeamShare[];
+export interface ResourceAccessCandidate {
+  entityType: ResourceEntityType;
+  entityId: string;
+  displayName: string;
+  searchText?: string;
+  avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
+  memberCount?: number;
+  isSharedAgent?: boolean;
+  isLowTrustPod?: boolean;
+}
+
+export interface ResourceAccessValue {
+  visibility: "private" | "company_open";
+  entities: ResourceAccessEntity[];
 }
 
 export interface TeamBreakGlassContext {
@@ -129,19 +130,11 @@ export interface TeamBreakGlassContext {
 
 export interface CreateTeamInput {
   name: string;
-  slug: string;
-  description?: string | null;
-  color?: string | null;
-  icon?: TeamIconName | null;
   defaultVisibility: TeamDefaultVisibility;
 }
 
 export interface UpdateTeamInput {
   name?: string;
-  slug?: string;
-  description?: string | null;
-  color?: string | null;
-  icon?: TeamIconName | null;
   defaultVisibility?: TeamDefaultVisibility;
 }
 

@@ -19,20 +19,25 @@ function encodeCompanyTeamsBase(companyId: string): string {
 export const teamsApi = {
   list: (
     companyId: string,
-    opts?: { includeArchived?: boolean } & RequestOptions,
+    opts?: { includeArchived?: boolean; breakGlass?: boolean } & RequestOptions,
   ): Promise<TeamsListResponse> => {
-    const query = opts?.includeArchived ? "?includeArchived=true" : "";
-    return api.get<TeamsListResponse>(`${encodeCompanyTeamsBase(companyId)}${query}`, opts);
+    const params = new URLSearchParams();
+    if (opts?.includeArchived) params.set("includeArchived", "true");
+    if (opts?.breakGlass) params.set("breakGlass", "true");
+    const qs = params.toString();
+    return api.get<TeamsListResponse>(
+      `${encodeCompanyTeamsBase(companyId)}${qs ? `?${qs}` : ""}`,
+      opts,
+    );
   },
 
   get: (
     companyId: string,
     teamId: string,
-    opts?: { breakGlass?: boolean; breakGlassReason?: string } & RequestOptions,
+    opts?: { breakGlass?: boolean } & RequestOptions,
   ): Promise<TeamDetail> => {
     const params = new URLSearchParams();
     if (opts?.breakGlass) params.set("breakGlass", "true");
-    if (opts?.breakGlassReason) params.set("breakGlassReason", opts.breakGlassReason);
     const qs = params.toString();
     return api.get<TeamDetail>(
       `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}${qs ? `?${qs}` : ""}`,
@@ -45,7 +50,14 @@ export const teamsApi = {
     input: CreateTeamInput,
     options?: RequestOptions,
   ): Promise<TeamSummary> =>
-    api.post<TeamSummary>(encodeCompanyTeamsBase(companyId), input, options),
+    api.post<TeamSummary>(
+      encodeCompanyTeamsBase(companyId),
+      {
+        name: input.name,
+        defaultResourceVisibility: input.defaultVisibility,
+      },
+      options,
+    ),
 
   update: (
     companyId: string,
@@ -55,7 +67,12 @@ export const teamsApi = {
   ): Promise<TeamSummary> =>
     api.patch<TeamSummary>(
       `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}`,
-      input,
+      {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.defaultVisibility !== undefined
+          ? { defaultResourceVisibility: input.defaultVisibility }
+          : {}),
+      },
       options,
     ),
 
@@ -64,21 +81,22 @@ export const teamsApi = {
     teamId: string,
     options?: RequestOptions,
   ): Promise<TeamSummary> =>
-    api.post<TeamSummary>(
-      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/archive`,
-      {},
+    api.delete<TeamSummary>(
+      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}`,
       options,
     ),
 
   listMembers: (
     companyId: string,
     teamId: string,
-    options?: RequestOptions,
-  ): Promise<TeamMember[]> =>
-    api.get<TeamMember[]>(
-      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/members`,
-      options,
-    ),
+    opts?: { breakGlass?: boolean } & RequestOptions,
+  ): Promise<TeamMember[]> => {
+    const query = opts?.breakGlass ? "?breakGlass=true" : "";
+    return api.get<TeamMember[]>(
+      `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/members${query}`,
+      opts,
+    );
+  },
 
   addMember: (
     companyId: string,
@@ -88,7 +106,11 @@ export const teamsApi = {
   ): Promise<TeamMember> =>
     api.post<TeamMember>(
       `${encodeCompanyTeamsBase(companyId)}/${encodeURIComponent(teamId)}/members`,
-      input,
+      {
+        subjectType: input.principalType,
+        subjectId: input.principalId,
+        role: input.role,
+      },
       options,
     ),
 

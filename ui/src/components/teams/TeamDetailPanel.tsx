@@ -1,8 +1,6 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Archive,
-  Bot,
   CalendarClock,
   Cpu,
   Database,
@@ -12,31 +10,35 @@ import {
   Hash,
   KeyRound,
   Lock,
-  Pencil,
   Plug,
   ShieldAlert,
   Trash2,
-  User,
   UserPlus,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import {
+  renderAccessIdentity,
+  type AccessSelectOption,
+} from "@/components/AccessSelectIdentity";
+import { AgentAvatar } from "@/components/AgentAvatar";
+import { deriveInitials, Identity } from "@/components/Identity";
+import {
+  SearchableSelect,
+  type SearchableSelectGroup,
+} from "@/components/SearchableSelect";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioCardGroup } from "@/components/ui/radio-card";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { NativeSelect } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { TeamBadge } from "./TeamBadge";
 import { TeamBreakGlassBanner } from "./TeamBreakGlassDialog";
 import type {
+  AddablePrincipal,
+  AddTeamMemberInput,
+  ResourceAccessLevel,
   TeamBreakGlassContext,
   TeamDefaultVisibility,
   TeamDetail,
@@ -49,13 +51,13 @@ import type {
 
 export interface TeamDetailPanelProps {
   team: TeamDetail;
+  addableCandidates?: AddablePrincipal[];
   canManageMembers?: boolean;
   canEditSettings?: boolean;
   planEnforcement?: TeamPlanEnforcement;
   breakGlassContext?: TeamBreakGlassContext | null;
   defaultTab?: "members" | "resources" | "settings";
-  onAddMember?: () => void;
-  onEditTeam?: () => void;
+  onAddMember?: (input: AddTeamMemberInput) => void;
   onChangeMemberRole?: (memberId: string, role: TeamMemberRole) => void;
   onRemoveMember?: (memberId: string) => void;
   onSaveSettings?: (input: UpdateTeamInput) => void;
@@ -68,12 +70,18 @@ const RESOURCE_META: Record<TeamResourceKind, { label: string; Icon: typeof Fold
   project: { label: "Project", Icon: FolderKanban },
   connector: { label: "Connector", Icon: Plug },
   secret: { label: "Secret", Icon: KeyRound },
-  record_database: { label: "Record database", Icon: Database },
+  record_database: { label: "Database", Icon: Database },
   routine: { label: "Routine", Icon: CalendarClock },
   environment: { label: "Environment", Icon: Cpu },
   budget: { label: "Budget", Icon: DollarSign },
   channel: { label: "Channel", Icon: Hash },
   task: { label: "Task", Icon: FolderKanban },
+};
+
+const ACCESS_LEVEL_LABELS: Record<ResourceAccessLevel, string> = {
+  view: "Can view",
+  edit: "Can edit",
+  manage: "Can manage",
 };
 
 function formatUsd(cents: number): string {
@@ -86,13 +94,13 @@ function formatUsd(cents: number): string {
 
 export function TeamDetailPanel({
   team,
+  addableCandidates = [],
   canManageMembers = true,
   canEditSettings = true,
   planEnforcement = { status: "active" },
   breakGlassContext = null,
   defaultTab = "members",
   onAddMember,
-  onEditTeam,
   onChangeMemberRole,
   onRemoveMember,
   onSaveSettings,
@@ -101,10 +109,9 @@ export function TeamDetailPanel({
   className,
 }: TeamDetailPanelProps) {
   const [members, setMembers] = useState<TeamMember[]>(team.members);
-  const [memberFilter, setMemberFilter] = useState<"all" | "user" | "agent">("all");
+  const [selection, setSelection] = useState("");
+  const [inviteRole, setInviteRole] = useState<TeamMemberRole>("member");
   const [name, setName] = useState(team.name);
-  const [slug, setSlug] = useState(team.slug);
-  const [description, setDescription] = useState(team.description ?? "");
   const [defaultVisibility, setDefaultVisibility] = useState<TeamDefaultVisibility>(
     team.defaultVisibility,
   );
@@ -114,12 +121,101 @@ export function TeamDetailPanel({
   const membersReadOnly = !canManageMembers || isReadOnlyDowngraded;
   const settingsReadOnly = !canEditSettings || isReadOnlyDowngraded;
 
-  const visibleMembers = members.filter((m) =>
-    memberFilter === "all" ? true : m.principalType === memberFilter,
+  const activeMemberKeys = useMemo(
+    () => new Set(members.map((m) => `${m.principalType}:${m.principalId}`)),
+    [members],
   );
-  const humanMembers = members.filter((m) => m.principalType === "user");
-  const agentMembers = members.filter((m) => m.principalType === "agent");
-  const lowTrustAgents = agentMembers.filter((m) => m.trustLevel === "low_trust_review");
+
+  const pickerGroups = useMemo<SearchableSelectGroup<string, AccessSelectOption>[]>(() => {
+    const people = addableCandidates
+      .filter(
+        (candidate) =>
+          candidate.principalType === "user" &&
+          !activeMemberKeys.has(`user:${candidate.principalId}`),
+      )
+      .map((candidate) => ({
+        key: `user:${candidate.principalId}`,
+        value: `user:${candidate.principalId}`,
+        label: candidate.displayName,
+        searchText: candidate.email ?? "",
+        identity: (
+          <Identity
+            name={candidate.displayName}
+            avatarUrl={candidate.avatarUrl}
+            initials={candidate.avatarInitials}
+            size="sm"
+          />
+        ),
+      }));
+
+    const agents = addableCandidates
+      .filter(
+        (candidate) =>
+          candidate.principalType === "agent" &&
+          !activeMemberKeys.has(`agent:${candidate.principalId}`),
+      )
+      .map((candidate) => ({
+        key: `agent:${candidate.principalId}`,
+        value: `agent:${candidate.principalId}`,
+        label: candidate.displayName,
+        identity: (
+          <>
+            <AgentAvatar
+              agent={{
+                id: candidate.principalId,
+                name: candidate.displayName,
+                appearance: candidate.appearance,
+              }}
+              size={24}
+            />
+            <span className="truncate">{candidate.displayName}</span>
+          </>
+        ),
+      }));
+
+    return [
+      ...(people.length > 0 ? [{ id: "people", label: "People", options: people }] : []),
+      ...(agents.length > 0 ? [{ id: "agents", label: "Agents", options: agents }] : []),
+    ];
+  }, [activeMemberKeys, addableCandidates]);
+
+  const selectedCandidate = useMemo(
+    () =>
+      addableCandidates.find(
+        (candidate) => `${candidate.principalType}:${candidate.principalId}` === selection,
+      ) ?? null,
+    [addableCandidates, selection],
+  );
+
+  const hasSingleTeamConflict = Boolean(
+    selectedCandidate?.singleTeamOnly && selectedCandidate.existingTeamNames.length > 0,
+  );
+
+  const handleAddInline = () => {
+    if (membersReadOnly || !selectedCandidate || hasSingleTeamConflict) return;
+    const nextMember: TeamMember = {
+      id: `tm-local-${selectedCandidate.principalType}-${selectedCandidate.principalId}`,
+      teamId: team.id,
+      principalType: selectedCandidate.principalType,
+      principalId: selectedCandidate.principalId,
+      displayName: selectedCandidate.displayName,
+      email: selectedCandidate.email,
+      avatarUrl: selectedCandidate.avatarUrl,
+      avatarInitials: selectedCandidate.avatarInitials,
+      appearance: selectedCandidate.appearance,
+      role: inviteRole,
+      trustLevel: selectedCandidate.trustLevel,
+      singleTeamOnly: selectedCandidate.singleTeamOnly,
+      joinedAt: new Date().toISOString(),
+    };
+    setMembers((prev) => [...prev, nextMember]);
+    onAddMember?.({
+      principalType: selectedCandidate.principalType,
+      principalId: selectedCandidate.principalId,
+      role: inviteRole,
+    });
+    setSelection("");
+  };
 
   const handleRoleChange = (memberId: string, role: TeamMemberRole) => {
     setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, role } : m)));
@@ -133,123 +229,75 @@ export function TeamDetailPanel({
 
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
-    if (settingsReadOnly) return;
+    if (settingsReadOnly || !name.trim()) return;
     onSaveSettings?.({
       name: name.trim(),
-      slug: slug.trim(),
-      description: description.trim() || null,
       defaultVisibility,
     });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2500);
   };
 
+  const humanCount = members.filter((m) => m.principalType === "user").length;
+  const agentCount = members.filter((m) => m.principalType === "agent").length;
   const budgetPercent =
     team.monthlyBudgetCents && team.monthlyBudgetCents > 0
       ? Math.min(100, Math.round(((team.spentMonthlyCents ?? 0) / team.monthlyBudgetCents) * 100))
       : null;
 
   return (
-    <div className={cn("mx-auto flex w-full max-w-4xl flex-col gap-5", className)}>
-      {/* Active break-glass banner */}
+    <div className={cn("mx-auto flex w-full max-w-3xl flex-col gap-5", className)}>
       {breakGlassContext && (
         <TeamBreakGlassBanner context={breakGlassContext} onExit={onExitBreakGlass} />
       )}
 
-      {/* Read-only downgraded notice */}
       {isReadOnlyDowngraded && (
-        <div className="flex items-start gap-2.5 rounded-lg border border-warning/30 bg-warning-surface px-4 py-3 text-xs">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
-          <p className="text-foreground">
-            <span className="font-medium">Read-only enforcement:</span> Existing team isolation remains active, but adding members or editing team settings requires upgrading your workspace plan.
-          </p>
+        <div className="flex items-center gap-2 rounded-md border border-warning/30 bg-warning-surface px-3.5 py-2.5 text-xs text-foreground">
+          <AlertTriangle className="size-3.5 shrink-0 text-warning" aria-hidden="true" />
+          <span>Teams are read-only on your current plan. Existing access rules stay enforced.</span>
         </div>
       )}
 
-      {/* Team header */}
-      <div className="flex flex-col gap-4 rounded-lg border border-border bg-card p-5 sm:flex-row sm:items-start sm:justify-between">
-        <div className="flex items-start gap-3.5">
-          <TeamBadge icon={team.icon} color={team.color} size="lg" />
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-lg font-semibold text-foreground">{team.name}</h2>
-              <span className="font-mono text-xs text-muted-foreground">{team.slug}</span>
-              {team.defaultVisibility === "team_private" ? (
-                <Badge variant="outline" className="gap-1 text-muted-foreground">
-                  <Lock className="size-3" />
-                  Team-private
-                </Badge>
+      {/* Clean header */}
+      <div className="flex items-center gap-3">
+        <TeamBadge size="md" />
+        <div className="min-w-0">
+          <h1 className="truncate text-lg font-semibold text-foreground">{name}</h1>
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1">
+              {defaultVisibility === "team_private" ? (
+                <>
+                  <Lock className="size-3" aria-hidden="true" />
+                  Private
+                </>
               ) : (
-                <Badge variant="outline" className="gap-1 text-muted-foreground">
-                  <Globe className="size-3" />
-                  Company-open
-                </Badge>
+                <>
+                  <Globe className="size-3" aria-hidden="true" />
+                  Open to company
+                </>
               )}
-              {team.isLowTrustPod && (
-                <Badge className="gap-1 border-warning/30 bg-warning-surface text-warning">
-                  <ShieldAlert className="size-3" />
-                  Low-trust quarantine pod
-                </Badge>
-              )}
-            </div>
-            {team.description && (
-              <p className="max-w-2xl text-sm text-muted-foreground">{team.description}</p>
-            )}
-            <div className="flex flex-wrap items-center gap-3 pt-0.5 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1">
-                <User className="size-3.5" />
-                {humanMembers.length} {humanMembers.length === 1 ? "human" : "humans"}
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <Bot className="size-3.5" />
-                {agentMembers.length} {agentMembers.length === 1 ? "agent" : "agents"}
-              </span>
-              {lowTrustAgents.length > 0 && (
-                <span className="inline-flex items-center gap-1 text-warning">
-                  <ShieldAlert className="size-3.5" />
-                  {lowTrustAgents.length} single-team low-trust
-                </span>
-              )}
-            </div>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {humanCount} {humanCount === 1 ? "person" : "people"}
+              {agentCount > 0 ? ` · ${agentCount} ${agentCount === 1 ? "agent" : "agents"}` : ""}
+            </span>
           </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={settingsReadOnly}
-            onClick={onEditTeam}
-          >
-            <Pencil className="size-3.5" />
-            Edit
-          </Button>
-          <Button
-            variant="cta"
-            size="sm"
-            disabled={membersReadOnly}
-            onClick={onAddMember}
-          >
-            <UserPlus className="size-3.5" />
-            Add member
-          </Button>
         </div>
       </div>
 
-      {/* Tabs: Members, Shared Resources, Settings */}
+      {/* Tabs */}
       <Tabs defaultValue={defaultTab} className="w-full gap-4">
         <TabsList variant="line" className="w-full justify-start border-b border-border pb-0">
           <TabsTrigger value="members" className="flex-none px-3">
             Members
-            <Badge variant="secondary" className="ml-1">
-              {members.length}
-            </Badge>
+            <span className="ml-1.5 text-xs text-muted-foreground">{members.length}</span>
           </TabsTrigger>
           <TabsTrigger value="resources" className="flex-none px-3">
-            Shared resources
-            <Badge variant="secondary" className="ml-1">
+            Resources
+            <span className="ml-1.5 text-xs text-muted-foreground">
               {team.sharedResources.length}
-            </Badge>
+            </span>
           </TabsTrigger>
           <TabsTrigger value="settings" className="flex-none px-3">
             Settings
@@ -258,273 +306,247 @@ export function TeamDetailPanel({
 
         {/* MEMBERS TAB */}
         <TabsContent value="members" className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1" role="group" aria-label="Filter members">
-              {(
-                [
-                  { id: "all", label: `All (${members.length})` },
-                  { id: "user", label: `Humans (${humanMembers.length})` },
-                  { id: "agent", label: `Agents (${agentMembers.length})` },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
+          {!membersReadOnly && addableCandidates.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5">
+                <SearchableSelect
+                  value={selection}
+                  groups={pickerGroups}
+                  renderValue={(option) =>
+                    option ? renderAccessIdentity(option) : "Add a person or agent"
+                  }
+                  renderOption={renderAccessIdentity}
+                  onValueChange={setSelection}
+                  placeholder="Add a person or agent"
+                  triggerAriaLabel="Add a person or agent"
+                  searchPlaceholder="Search people and agents"
+                  emptyMessage="No more members to add"
+                  disablePortal
+                  className="min-w-0 flex-1"
+                />
+                <NativeSelect
+                  aria-label="Member role"
+                  value={inviteRole}
+                  onChange={(e) => setInviteRole(e.target.value as TeamMemberRole)}
+                  className="h-9 w-auto shrink-0 py-1 text-base whitespace-nowrap md:text-xs"
+                >
+                  <option value="member">Member</option>
+                  <option value="lead">Lead</option>
+                </NativeSelect>
+                <Button
                   type="button"
-                  onClick={() => setMemberFilter(item.id)}
-                  aria-pressed={memberFilter === item.id}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                    memberFilter === item.id
-                      ? "bg-selected text-foreground"
-                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                  )}
+                  size="sm"
+                  disabled={!selection || hasSingleTeamConflict}
+                  onClick={handleAddInline}
                 >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-
-            {lowTrustAgents.length > 0 && (
-              <p className="text-xs text-muted-foreground">
-                Low-trust agents are locked to one team and cannot read resources outside it.
-              </p>
-            )}
-          </div>
-
-          <div className="overflow-hidden rounded-lg border border-border bg-card">
-            <div className="divide-y divide-border">
-              {visibleMembers.map((member) => (
-                <div
-                  key={member.id}
-                  className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span
-                      className={cn(
-                        "inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-border text-xs font-semibold",
-                        member.principalType === "agent"
-                          ? "bg-info-surface text-info"
-                          : "bg-muted text-foreground",
-                      )}
-                    >
-                      {member.principalType === "agent" ? (
-                        <Bot className="size-4" />
-                      ) : (
-                        member.avatarInitials
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-sm font-medium text-foreground">
-                          {member.displayName}
-                        </span>
-                        <Badge variant="outline" className="text-[11px] text-muted-foreground">
-                          {member.principalType === "agent" ? "Agent" : "Human"}
-                        </Badge>
-                        {member.trustLevel === "low_trust_review" && (
-                          <Badge className="gap-1 border-warning/30 bg-warning-surface text-warning">
-                            <ShieldAlert className="size-3" />
-                            Low-Trust · Single-Team
-                          </Badge>
-                        )}
-                      </div>
-                      <p className="truncate text-xs text-muted-foreground">{member.subtitle}</p>
-                    </div>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-2 pl-11 sm:pl-0">
-                    <Select
-                      value={member.role}
-                      onValueChange={(value) => handleRoleChange(member.id, value as TeamMemberRole)}
-                      disabled={membersReadOnly}
-                    >
-                      <SelectTrigger className="h-8 w-28 text-xs" aria-label={`Role for ${member.displayName}`}>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="lead">Lead</SelectItem>
-                        <SelectItem value="member">Member</SelectItem>
-                      </SelectContent>
-                    </Select>
-
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      disabled={membersReadOnly}
-                      onClick={() => handleRemove(member.id)}
-                      aria-label={`Remove ${member.displayName} from team`}
-                      className="text-muted-foreground hover:text-destructive"
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </TabsContent>
-
-        {/* SHARED RESOURCES TAB */}
-        <TabsContent value="resources" className="space-y-4">
-          {team.monthlyBudgetCents != null && team.monthlyBudgetCents > 0 && (
-            <div className="rounded-lg border border-border bg-card p-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <DollarSign className="size-4 text-muted-foreground" />
-                  <span className="text-sm font-medium text-foreground">Team monthly budget</span>
-                </div>
-                <span className="font-mono text-xs text-foreground">
-                  {formatUsd(team.spentMonthlyCents ?? 0)} / {formatUsd(team.monthlyBudgetCents)}
-                </span>
+                  <UserPlus className="size-3.5" aria-hidden="true" />
+                  Add
+                </Button>
               </div>
-              {budgetPercent !== null && (
-                <div className="mt-2.5 space-y-1">
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                    <div
-                      className={cn(
-                        "h-full rounded-full transition-all",
-                        budgetPercent >= 90 ? "bg-destructive" : "bg-foreground",
-                      )}
-                      style={{ width: `${budgetPercent}%` }}
-                    />
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    {budgetPercent}% of monthly team spend limit used
-                  </p>
+
+              {hasSingleTeamConflict && selectedCandidate && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-foreground"
+                >
+                  <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+                  <span>
+                    <span className="font-medium">{selectedCandidate.displayName}</span> is already
+                    in <span className="font-medium">{selectedCandidate.existingTeamNames.join(", ")}</span>.
+                    Low-trust agents can only belong to one team — remove it there first.
+                  </span>
                 </div>
               )}
             </div>
           )}
 
-          <div className="overflow-hidden rounded-lg border border-border bg-card">
-            <div className="divide-y divide-border">
-              {team.sharedResources.map((resource) => {
-                const meta = RESOURCE_META[resource.kind];
-                const Icon = meta.Icon;
-                return (
-                  <div
-                    key={resource.id}
-                    className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <div className="flex min-w-0 items-start gap-3">
-                      <span className="mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-muted text-muted-foreground">
-                        <Icon className="size-4" />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {resource.name}
-                          </span>
-                          <Badge variant="outline" className="text-[11px] text-muted-foreground">
-                            {meta.label}
-                          </Badge>
-                        </div>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {resource.subtitle}
-                          {resource.scopeNote ? ` · ${resource.scopeNote}` : ""}
-                        </p>
-                      </div>
-                    </div>
+          <div className="divide-y divide-border/60">
+            {members.map((member) => {
+              const subtitle =
+                member.principalType === "agent"
+                  ? member.trustLevel === "low_trust_review"
+                    ? "Agent · Low-trust"
+                    : "Agent"
+                  : "Person";
 
-                    <div className="flex shrink-0 items-center gap-2 pl-11 sm:pl-0">
-                      <Badge variant={resource.ownership === "owner" ? "secondary" : "outline"}>
-                        {resource.ownership === "owner" ? "Owner team" : "Shared"}
-                      </Badge>
-                      <Badge variant="outline" className="capitalize">
-                        {resource.permission}
-                      </Badge>
+              return (
+                <div
+                  key={member.id}
+                  className="flex items-center justify-between gap-2 py-2.5"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    {member.principalType === "agent" ? (
+                      <AgentAvatar
+                        agent={{
+                          id: member.principalId,
+                          name: member.displayName,
+                          appearance: member.appearance,
+                        }}
+                        size={24}
+                      />
+                    ) : (
+                      <Avatar size="sm" aria-hidden="true">
+                        {member.avatarUrl ? <AvatarImage src={member.avatarUrl} alt="" /> : null}
+                        <AvatarFallback>
+                          {member.avatarInitials ?? deriveInitials(member.displayName)}
+                        </AvatarFallback>
+                      </Avatar>
+                    )}
+
+                    <div className="min-w-0">
+                      <div className="truncate text-sm text-foreground">{member.displayName}</div>
+                      <div className="text-xs text-muted-foreground">{subtitle}</div>
                     </div>
                   </div>
-                );
-              })}
+
+                  {!membersReadOnly ? (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <NativeSelect
+                        aria-label={`Role for ${member.displayName}`}
+                        value={member.role}
+                        onChange={(e) =>
+                          handleRoleChange(member.id, e.target.value as TeamMemberRole)
+                        }
+                        className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
+                      >
+                        <option value="member">Member</option>
+                        <option value="lead">Lead</option>
+                      </NativeSelect>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Remove ${member.displayName}`}
+                        onClick={() => handleRemove(member.id)}
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ) : (
+                    <span className="shrink-0 text-xs capitalize text-muted-foreground">
+                      {member.role}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </TabsContent>
+
+        {/* RESOURCES TAB */}
+        <TabsContent value="resources" className="space-y-4">
+          {team.monthlyBudgetCents != null && team.monthlyBudgetCents > 0 && (
+            <div className="space-y-2 rounded-md border border-border bg-muted/30 px-3.5 py-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground">Monthly budget</span>
+                <span className="font-mono text-muted-foreground">
+                  {formatUsd(team.spentMonthlyCents ?? 0)} / {formatUsd(team.monthlyBudgetCents)}
+                </span>
+              </div>
+              {budgetPercent !== null && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-all",
+                      budgetPercent >= 90 ? "bg-destructive" : "bg-foreground",
+                    )}
+                    style={{ width: `${budgetPercent}%` }}
+                  />
+                </div>
+              )}
             </div>
+          )}
+
+          <div className="divide-y divide-border/60">
+            {team.sharedResources.map((resource) => {
+              const meta = RESOURCE_META[resource.kind];
+              const Icon = meta.Icon;
+              return (
+                <div
+                  key={resource.id}
+                  className="flex items-center justify-between gap-3 py-2.5"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-muted text-muted-foreground"
+                    >
+                      <Icon className="size-3.5" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="truncate text-sm text-foreground">{resource.name}</div>
+                      <div className="text-xs text-muted-foreground">{meta.label}</div>
+                    </div>
+                  </div>
+
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {ACCESS_LEVEL_LABELS[resource.accessLevel]}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </TabsContent>
 
         {/* SETTINGS TAB */}
-        <TabsContent value="settings" className="space-y-5">
-          <form
-            onSubmit={handleSaveSettings}
-            className="space-y-4 rounded-lg border border-border bg-card p-5"
-          >
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="team-settings-name">Team name</Label>
-                <Input
-                  id="team-settings-name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  disabled={settingsReadOnly}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="team-settings-slug">Slug</Label>
-                <Input
-                  id="team-settings-slug"
-                  value={slug}
-                  onChange={(e) => setSlug(e.target.value)}
-                  disabled={settingsReadOnly}
-                  className="font-mono"
-                />
-              </div>
-            </div>
-
+        <TabsContent value="settings" className="space-y-6">
+          <form onSubmit={handleSaveSettings} className="max-w-md space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="team-settings-description">Description</Label>
-              <Textarea
-                id="team-settings-description"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
+              <Label htmlFor="team-settings-name">Name</Label>
+              <Input
+                id="team-settings-name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
                 disabled={settingsReadOnly}
-                rows={3}
+                required
               />
             </div>
 
-            <div className="space-y-2">
-              <Label>Default visibility for new team resources</Label>
+            <div className="space-y-1.5">
+              <Label>Privacy</Label>
               <RadioCardGroup
-                ariaLabel="Default visibility"
+                ariaLabel="Privacy"
                 value={defaultVisibility}
                 onValueChange={(v) => setDefaultVisibility(v as TeamDefaultVisibility)}
                 disabled={settingsReadOnly}
-                className="grid gap-2.5 sm:grid-cols-2"
+                className="grid gap-2"
                 options={[
                   {
                     value: "team_private",
-                    title: "Team-private",
-                    description:
-                      "Only team members can see team-owned projects, tasks, secrets, and records. Admins require audited break-glass.",
+                    title: "Private",
+                    description: "Only team members",
                     icon: <Lock className="size-4" />,
                   },
                   {
                     value: "company_open",
-                    title: "Company-open",
-                    description:
-                      "Visible across the company by default while still grouping ownership, connectors, and budgets under this team.",
+                    title: "Open to company",
+                    description: "Everyone in the company",
                     icon: <Globe className="size-4" />,
                   },
                 ]}
               />
             </div>
 
-            <div className="flex items-center justify-between border-t border-border pt-4">
+            <div className="flex items-center justify-between pt-2">
               <span className="text-xs text-success">
-                {savedNotice ? "Team settings saved." : ""}
+                {savedNotice ? "Saved" : ""}
               </span>
-              <Button type="submit" variant="cta" size="sm" disabled={settingsReadOnly}>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={settingsReadOnly || !name.trim()}
+              >
                 Save changes
               </Button>
             </div>
           </form>
 
-          {/* Archive danger zone */}
-          <div className="flex flex-col gap-3 rounded-lg border border-destructive/30 bg-danger-surface p-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-0.5">
-              <p className="text-sm font-medium text-foreground">Archive team</p>
-              <p className="text-xs text-muted-foreground">
-                Archiving hides this team from active pickers while preserving audit history and existing resource ownership records.
-              </p>
+          <div className="flex max-w-md items-center justify-between gap-4 border-t border-border pt-5">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-foreground">Archive team</div>
+              <div className="text-xs text-muted-foreground">
+                Hide from pickers and keep audit history.
+              </div>
             </div>
             <Button
               type="button"
@@ -534,8 +556,7 @@ export function TeamDetailPanel({
               onClick={onArchiveTeam}
               className="shrink-0"
             >
-              <Archive className="size-3.5" />
-              Archive team
+              Archive
             </Button>
           </div>
         </TabsContent>
