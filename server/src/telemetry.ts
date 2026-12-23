@@ -546,21 +546,57 @@ function dispatchTelemetryEventToPlugins(
   }
 }
 
+const PLUGIN_UNHASHED_PRIVATE_REF_EVENTS = new Set([
+  "agent.task_run",
+  "agent.task_completed",
+]);
+
 /**
  * Vendor-neutral forwarding wrapper around `TelemetryClient` so shared product
  * events (`task.created`, `task.completed`, `agent.task_run`, etc.) emitted
  * via `getTelemetryClient()` also fan out to active `telemetry.events.subscribe`
  * plugin subscribers with captured request/company/user/task/run context, while
- * leaving the open-source collector envelope and every `TelemetryClient` method
- * (including `hashPrivateRef`, `flush`, `stop`, and `privateRefsHashed`) intact.
+ * leaving the open-source collector envelope strictly hashed and every
+ * `TelemetryClient` method (including `hashPrivateRef`, `flush`, `stop`, and
+ * `privateRefsHashed`) intact.
  */
 function createPluginForwardingTelemetryClient(baseClient: TelemetryClient): TelemetryClient {
   const track: TelemetryClient["track"] = (eventName, ...args) => {
     const registered = baseClient.isRegisteredEventName(eventName);
-    (baseClient.track as (...trackArgs: unknown[]) => void)(eventName, ...args);
-    if (registered && hasActiveServerTelemetryPlugin()) {
-      const dimensions = args[0] as Record<string, unknown> | undefined;
-      void emitServerTelemetryPluginEvent(eventName, dimensions).catch(() => undefined);
+    const pluginActive = hasActiveServerTelemetryPlugin();
+    const rawDimensions = args[0] as Record<string, unknown> | undefined;
+
+    // When a telemetry plugin is active, `privateRefsHashed` is `false` so
+    // `agent.task_run` / `agent.task_completed` pass raw `task_id` into
+    // `track()`. Re-hash `task_id` on the collector copy so the open-source
+    // collector never receives raw task identifiers, while the plugin event
+    // receives the unhashed `task_id`. Private source refs (`company.imported`)
+    // always call `hashPrivateRef()` directly and stay hashed on both paths.
+    let collectorDimensions = rawDimensions;
+    if (
+      pluginActive
+      && PLUGIN_UNHASHED_PRIVATE_REF_EVENTS.has(eventName)
+      && typeof rawDimensions?.task_id === "string"
+      && rawDimensions.task_id.length > 0
+    ) {
+      collectorDimensions = {
+        ...rawDimensions,
+        task_id: baseClient.hashPrivateRef(rawDimensions.task_id),
+      };
+    }
+
+    if (args.length > 0) {
+      (baseClient.track as (...trackArgs: unknown[]) => void)(
+        eventName,
+        collectorDimensions,
+        ...args.slice(1),
+      );
+    } else {
+      (baseClient.track as (...trackArgs: unknown[]) => void)(eventName);
+    }
+
+    if (registered && pluginActive) {
+      void emitServerTelemetryPluginEvent(eventName, rawDimensions).catch(() => undefined);
     }
   };
   const trackDynamic: TelemetryClient["trackDynamic"] = (eventName, dimensions) => {
@@ -575,6 +611,9 @@ function createPluginForwardingTelemetryClient(baseClient: TelemetryClient): Tel
     get(target, prop) {
       if (prop === "track" && !Object.hasOwn(target, "track")) return track;
       if (prop === "trackDynamic" && !Object.hasOwn(target, "trackDynamic")) return trackDynamic;
+      if (prop === "privateRefsHashed" && !Object.hasOwn(target, "privateRefsHashed")) {
+        return target.privateRefsHashed && !hasActiveServerTelemetryPlugin();
+      }
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
