@@ -536,6 +536,7 @@ export class RuntimePerfTelemetry {
   private lastActivityAtMs = 0;
   private lastObservedStatementCount: number;
   private excludedStatementDelta = 0;
+  private inFlightExcludedRequests = 0;
   private periodicCursor: SampleCursor;
   private diagnosticsCursor: SampleCursor;
 
@@ -662,6 +663,15 @@ export class RuntimePerfTelemetry {
     if (count > 0 && Number.isFinite(count)) {
       this.excludedStatementDelta += Math.trunc(count);
     }
+  }
+
+  beginExcludedRequest(): void {
+    this.inFlightExcludedRequests += 1;
+  }
+
+  endExcludedRequest(excludedStatements: number): void {
+    this.inFlightExcludedRequests = Math.max(0, this.inFlightExcludedRequests - 1);
+    this.recordExcludedStatements(excludedStatements);
   }
 
   private sampleEventLoopDelayP99Ms(histogram: IntervalHistogram | null): number {
@@ -861,6 +871,7 @@ export class RuntimePerfTelemetry {
     }
 
     const promise = (async () => {
+      const selfStatementsBefore = this.probes.statementCount();
       try {
         const snapshot = await this.collectSnapshotForCursor(
           this.diagnosticsCursor,
@@ -872,8 +883,7 @@ export class RuntimePerfTelemetry {
         };
         return snapshot;
       } finally {
-        this.lastObservedStatementCount = this.probes.statementCount();
-        this.excludedStatementDelta = 0;
+        this.recordExcludedStatements(Math.max(0, this.probes.statementCount() - selfStatementsBefore));
         this.inFlightDiagnostics = null;
       }
     })();
@@ -891,14 +901,15 @@ export class RuntimePerfTelemetry {
     if (!this.isOtlpEndpointConfigured()) return false;
 
     const nowWallMs = this.probes.wallNow();
-    const currentStatements = this.probes.statementCount();
-    const rawStatementDelta = Math.max(0, currentStatements - this.lastObservedStatementCount);
-    const netExternalStatements = Math.max(0, rawStatementDelta - this.excludedStatementDelta);
-    this.excludedStatementDelta = 0;
-    this.lastObservedStatementCount = currentStatements;
-
-    if (netExternalStatements > 0) {
-      this.lastActivityAtMs = nowWallMs;
+    if (this.inFlightExcludedRequests === 0) {
+      const currentStatements = this.probes.statementCount();
+      const rawStatementDelta = Math.max(0, currentStatements - this.lastObservedStatementCount);
+      const netExternalStatements = Math.max(0, rawStatementDelta - this.excludedStatementDelta);
+      this.excludedStatementDelta = 0;
+      this.lastObservedStatementCount = currentStatements;
+      if (netExternalStatements > 0) {
+        this.lastActivityAtMs = nowWallMs;
+      }
     }
 
     if (
@@ -912,18 +923,25 @@ export class RuntimePerfTelemetry {
 
     this.tickInFlight = true;
     try {
-      const snapshot = await this.probes.trackIdleWork(() =>
-        this.collectSnapshotForCursor(this.periodicCursor, this.periodicEventLoopDelay),
-      );
-      if (this.stopped || this.probes.isIdleTaskDrainActive()) return false;
-      this.emitSpans(snapshot);
-      return true;
+      return await this.probes.trackIdleWork(async () => {
+        if (this.stopped || this.probes.isIdleTaskDrainActive()) return false;
+        const selfStatementsBefore = this.probes.statementCount();
+        try {
+          const snapshot = await this.collectSnapshotForCursor(
+            this.periodicCursor,
+            this.periodicEventLoopDelay,
+          );
+          if (this.stopped || this.probes.isIdleTaskDrainActive()) return false;
+          this.emitSpans(snapshot);
+          return true;
+        } finally {
+          this.recordExcludedStatements(Math.max(0, this.probes.statementCount() - selfStatementsBefore));
+        }
+      });
     } catch (err) {
       logger.warn({ err }, "runtime perf telemetry periodic tick failed");
       return false;
     } finally {
-      this.lastObservedStatementCount = this.probes.statementCount();
-      this.excludedStatementDelta = 0;
       this.tickInFlight = false;
     }
   }
@@ -1032,14 +1050,20 @@ export function runtimePerfActivityMiddleware(telemetry: RuntimePerfTelemetry): 
     const normalizedPath = req.path.replace(/\/$/, "");
     const isProbe = PROBE_PATHS.has(normalizedPath);
     const statementsBefore = databaseStatementCount();
+    if (isProbe) telemetry.beginExcludedRequest();
     let recorded = false;
     const finalize = () => {
       if (recorded) return;
       recorded = true;
+      const delta = Math.max(0, databaseStatementCount() - statementsBefore);
+      if (isProbe) {
+        telemetry.endExcludedRequest(delta);
+        return;
+      }
       const authenticated = Boolean(req.actor && req.actor.type !== "none");
       const rejected = res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 404;
-      if (isProbe || !authenticated || rejected) {
-        telemetry.recordExcludedStatements(Math.max(0, databaseStatementCount() - statementsBefore));
+      if (!authenticated || rejected) {
+        telemetry.recordExcludedStatements(delta);
         return;
       }
       telemetry.recordActivity();

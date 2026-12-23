@@ -471,9 +471,13 @@ describe("runtime-perf-telemetry unit", () => {
     });
 
     try {
-      // Health probe runs SELECT 1 and excludes it: tick stays idle (0 queries, 0 spans).
+      // Health probe in flight running SELECT 1: tick stays idle even before probe finishes.
+      telemetry.beginExcludedRequest();
       statements += 1;
-      telemetry.recordExcludedStatements(1);
+      expect(await telemetry.runPeriodicTick()).toBe(false);
+      expect(queryCalls).toBe(0);
+      expect(spans).toHaveLength(0);
+      telemetry.endExcludedRequest(1);
       expect(await telemetry.runPeriodicTick()).toBe(false);
       expect(queryCalls).toBe(0);
       expect(spans).toHaveLength(0);
@@ -658,6 +662,10 @@ describe("runtime-perf-telemetry unit", () => {
         activityCalls += 1;
       },
       recordExcludedStatements: (n: number) => {
+        excludedTotal += n;
+      },
+      beginExcludedRequest: () => {},
+      endExcludedRequest: (n: number) => {
         excludedTotal += n;
       },
     } as unknown as RuntimePerfTelemetry;
