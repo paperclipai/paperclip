@@ -7318,7 +7318,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
 
-    const requestedIssueId = parsedBody.data.issueId ?? null;
+    let requestedIssueId = parsedBody.data.issueId ?? null;
     if (requestedIssueId) {
       const readCondition = await issueReadSqlCondition(db, req.actor);
       const [issue] = await db
@@ -7330,6 +7330,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(404).json({ error: "Issue not found" });
         return;
       }
+      requestedIssueId = issue.id;
     }
 
     if (!isAgentPrewarmEligibleStatus(agent.status)) {

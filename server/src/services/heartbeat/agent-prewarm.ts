@@ -71,13 +71,21 @@ export type AgentPrewarmSource = "composer" | "onboarding";
 export type AgentPrewarmMode = "memory_only" | "full";
 export type AgentPrewarmStatus = "started" | "debounced" | "skipped";
 
+function formatPrewarmBaseScope(
+  projectId: string | null,
+  mentionedSkillKeys: readonly string[],
+  issueId: string | null = null,
+): string {
+  return `${projectId ?? ""}\0${mentionedSkillKeys.join("\u001f")}\0${issueId?.trim().toLowerCase() || ""}`;
+}
+
 export function formatPrewarmScopeSignature(
   projectId: string | null,
   mentionedSkillKeys: readonly string[],
   mode: AgentPrewarmMode = "full",
   issueId: string | null = null,
 ): string {
-  return `${projectId ?? ""}\0${mentionedSkillKeys.join("\u001f")}\0${issueId ?? ""}\0${mode}`;
+  return `${formatPrewarmBaseScope(projectId, mentionedSkillKeys, issueId)}\0${mode}`;
 }
 
 export interface AgentPrewarmRequest {
@@ -383,7 +391,7 @@ export class AgentPrewarmCoordinator {
         ts: input.nowMs,
         scopeSignature: input.scopeSignature,
         mode: input.mode,
-        baseScope: `${input.projectId ?? ""}\0${input.mentionedSkillKeys.join("\u001f")}\0${input.issueId ?? ""}`,
+        baseScope: formatPrewarmBaseScope(input.projectId, input.mentionedSkillKeys, input.issueId),
       },
     );
     this.recordStart(userKey, input.nowMs);
@@ -418,7 +426,7 @@ export class AgentPrewarmCoordinator {
       controller,
       scopeSignature: input.scopeSignature,
       mode: input.mode,
-      baseScope: `${input.projectId ?? ""}\0${input.mentionedSkillKeys.join("\u001f")}\0${input.issueId ?? ""}`,
+      baseScope: formatPrewarmBaseScope(input.projectId, input.mentionedSkillKeys, input.issueId),
       pendingRestart: null,
     };
 
@@ -479,9 +487,9 @@ export class AgentPrewarmCoordinator {
     const source: AgentPrewarmSource = input.source ?? "composer";
     const mode: AgentPrewarmMode = input.mode ?? "full";
     const projectId = input.projectId ?? null;
-    const issueId = input.issueId ?? null;
+    const issueId = input.issueId?.trim().toLowerCase() || null;
     const mentionedSkillKeys = normalizeMentionedSkillKeys(input.mentionedSkillKeys);
-    const baseScope = `${projectId ?? ""}\0${mentionedSkillKeys.join("\u001f")}\0${issueId ?? ""}`;
+    const baseScope = formatPrewarmBaseScope(projectId, mentionedSkillKeys, issueId);
     const scopeSignature = formatPrewarmScopeSignature(projectId, mentionedSkillKeys, mode, issueId);
 
     this.pruneExpired(userKey, nowMs);

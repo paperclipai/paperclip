@@ -479,7 +479,7 @@ describePg("prewarmPluginEnvironment standby selection vs explicit issueId resum
         userId,
         source: "composer",
         projectId: null,
-        issueId: oldIssueId,
+        issueId: oldIssueId.toUpperCase(),
         timeoutMs: 5_000,
         signal: new AbortController().signal,
         standbyLeaseRegistry: defaultPrewarmStandbyLeaseRegistry,

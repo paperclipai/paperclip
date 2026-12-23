@@ -53,7 +53,7 @@ export async function prewarmPluginEnvironment(input: PrewarmPluginEnvironmentIn
   const { db, workerManager, environmentsSvc, selectedEnvironmentForConfig, agent, timeoutMs } = input;
   const envId = selectedEnvironmentForConfig.id;
   const envConfig = selectedEnvironmentForConfig.config as unknown as PluginEnvironmentConfig;
-  const targetIssueId = input.issueId?.trim() || null;
+  const targetIssueId = input.issueId?.trim().toLowerCase() || null;
   const candidateLeases = targetIssueId
     ? await environmentsSvc.listLeases(envId, {
         companyId: agent.companyId,
@@ -66,7 +66,7 @@ export async function prewarmPluginEnvironment(input: PrewarmPluginEnvironmentIn
     (targetIssueId
       ? candidateLeases.find(
           (lease) =>
-            lease.issueId === targetIssueId &&
+            lease.issueId?.toLowerCase() === targetIssueId &&
             lease.status === "retained" &&
             lease.leasePolicy === "reuse_by_environment" &&
             lease.metadata?.agentId === agent.id &&

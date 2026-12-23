@@ -162,13 +162,25 @@ export function useAgentPrewarm({
     }
 
     const previous = lastPrewarmedRef.current;
-    const sameTargetAndScope =
+    const sameAgentProjectSkills =
       previous !== null &&
       previous.agentId === trimmedAgentId &&
       previous.companyId === normalizedCompanyId &&
       previous.projectId === normalizedProjectId &&
-      previous.issueId === normalizedIssueId &&
       previous.skillsSignature === skillsSignature;
+    const firstSendGainedIssueId =
+      sameAgentProjectSkills &&
+      previous.issueId === undefined &&
+      normalizedIssueId !== undefined &&
+      (previous.mode === normalizedMode || (previous.mode === "full" && normalizedMode === "memory_only"));
+    if (firstSendGainedIssueId) {
+      lastPrewarmedRef.current = {
+        ...previous,
+        issueId: normalizedIssueId,
+      };
+      return;
+    }
+    const sameTargetAndScope = sameAgentProjectSkills && previous.issueId === normalizedIssueId;
     if (
       sameTargetAndScope &&
       (previous.mode === normalizedMode || (previous.mode === "full" && normalizedMode === "memory_only"))
