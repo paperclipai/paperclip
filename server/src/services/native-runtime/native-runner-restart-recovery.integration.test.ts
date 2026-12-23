@@ -55,6 +55,7 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
+import { admitPreProviderRemoteBootstrapRetry } from "./native-bootstrap-retry.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeExecutionWithCheckpoint, findNativeSessionResumeRun, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -5214,7 +5215,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       await rm(scoped, { recursive: true, force: true });
       const identity = {
         runnerInstanceId: fixture.native.runnerInstanceId,
-        environmentLeaseId: fixture.runId,
+        environmentLeaseId: execution.binding.executionWorkspaceId,
         runId: fixture.runId,
         normalizedSessionId: fixture.native.normalizedSessionId,
         turnId: `turn-${fixture.runId}`,
@@ -5368,7 +5369,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
                     stdout: Buffer.from(JSON.stringify({
                       schema: "paperclip.runner.durable.state.v1",
                       runnerInstanceId: fixture.native.runnerInstanceId,
-                      environmentLeaseId: fixture.runId,
+                      environmentLeaseId: execution.binding.executionWorkspaceId,
                       runId: fixture.runId,
                       normalizedSessionId: fixture.native.normalizedSessionId,
                       turnId: `turn-${fixture.runId}`,
@@ -5432,7 +5433,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
                     stdout: Buffer.from(JSON.stringify({
                       schema: "paperclip.runner.durable.state.v1",
                       runnerInstanceId: fixture.native.runnerInstanceId,
-                      environmentLeaseId: fixture.runId,
+                      environmentLeaseId: execution.binding.executionWorkspaceId,
                       runId: fixture.runId,
                       normalizedSessionId: fixture.native.normalizedSessionId,
                       turnId: `turn-${fixture.runId}`,
@@ -5468,6 +5469,27 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
           bootstrapRetryLeaseOwner: claim!.leaseOwner,
         })).rejects.toThrow("runner_state_identity_mismatch: authority_indeterminate");
         expect(existsSync(resolve(scoped, "control-plane"))).toBe(false);
+      } finally {
+        await rm(scoped, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects mismatched local identity environmentLeaseId in admitPreProviderRemoteBootstrapRetry", async () => {
+      const { fixture, execution, scoped, claim } = await seedTicketedRemoteBootstrapRetry(
+        "MISMATCHED-LEASE",
+        { connectedPreTurn: true },
+      );
+      expect(claim).not.toBeNull();
+      const controlPlanePath = resolve(scoped, "control-plane", "control-plane-state.json");
+      const rawState = JSON.parse(await readFile(controlPlanePath, "utf8")) as { identity: Record<string, unknown> };
+      rawState.identity.environmentLeaseId = "forged-other-lease-id";
+      try {
+        await expect(admitPreProviderRemoteBootstrapRetry({
+          db: fixture.db,
+          execution,
+          leaseOwner: claim!.leaseOwner,
+          localStateContents: JSON.stringify(rawState),
+        })).resolves.toBeNull();
       } finally {
         await rm(scoped, { recursive: true, force: true });
       }

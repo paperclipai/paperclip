@@ -116,6 +116,7 @@ export async function admitPreProviderRemoteBootstrapRetry(input: NativeBootstra
   db: Db;
   leaseOwner: string;
   localStateContents: string;
+  expectedEnvironmentLeaseId?: string | null;
 }): Promise<{ kind: "unauthenticated" | "pre_turn"; runnerInstanceId: string } | null> {
   if (Buffer.byteLength(input.localStateContents, "utf8") > 8 * 1024 * 1024) return null;
   let parsedState: unknown;
@@ -126,12 +127,9 @@ export async function admitPreProviderRemoteBootstrapRetry(input: NativeBootstra
   }
   const localState = recordValue(parsedState);
   const localIdentity = recordValue(localState.identity);
-  const environmentLeaseId = typeof localIdentity.environmentLeaseId === "string"
-    && localIdentity.environmentLeaseId.trim().length > 0
-    ? localIdentity.environmentLeaseId
-    : null;
-  if (!environmentLeaseId) return null;
   const { binding } = input.execution;
+  const environmentLeaseId = input.expectedEnvironmentLeaseId ?? binding.executionWorkspaceId;
+  if (typeof environmentLeaseId !== "string" || environmentLeaseId.trim().length === 0) return null;
   return input.db.transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
     const verified = await loadVerifiedBootstrapRetryRow(tx as unknown as Db, {
@@ -172,11 +170,34 @@ export async function hasScheduledRemoteBootstrapRetryProofInDb(input: NativeBoo
   db: Db;
   leaseOwner: string;
 }): Promise<boolean> {
-  return (await loadVerifiedBootstrapRetryRow(input.db, {
-    ...input,
-    requireSameRunClaim: true,
-    lockRows: false,
-  })) !== null;
+  const { binding } = input.execution;
+  return input.db.transaction(async tx => {
+    await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
+    const verified = await loadVerifiedBootstrapRetryRow(tx as unknown as Db, {
+      ...input,
+      requireSameRunClaim: true,
+      lockRows: true,
+    });
+    if (!verified) return false;
+    const checkpointRows = await tx.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints).where(and(
+      eq(nativeRunnerCheckpoints.companyId, binding.companyId),
+      eq(nativeRunnerCheckpoints.issueId, binding.issueId),
+      eq(nativeRunnerCheckpoints.runId, binding.runId),
+    )).limit(1);
+    if (checkpointRows.length > 0) {
+      const { run } = verified;
+      const neverAuthenticated = await nativeRunnerNeverAuthenticated(tx as unknown as Db, binding, {
+        runId: binding.runId,
+        normalizedSessionId: run.nativeSessionId!,
+        runnerInstanceId: run.runnerInstanceId!,
+      });
+      if (!neverAuthenticated) {
+        const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(tx as unknown as Db, binding, run.nativeSessionId!);
+        if (!evidence || evidence.runnerInstanceId !== run.runnerInstanceId) return false;
+      }
+    }
+    return true;
+  });
 }
 
 /**

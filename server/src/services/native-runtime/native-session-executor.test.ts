@@ -25757,6 +25757,8 @@ describe("runnerd provider runtime wiring", () => {
       dbHasProviderEvent?: boolean;
       dbHasSessionCheckpoint?: boolean;
       sandboxProviderState?: Record<string, unknown>;
+      sandboxProviderStateMissing?: boolean;
+      sandboxProbeForceUnavailable?: boolean;
       seedPriorMigrationStopProof?: boolean;
       sandboxRunnerLifecycle?: string;
       sandboxRunnerInstanceId?: string;
@@ -25925,17 +25927,28 @@ describe("runnerd provider runtime wiring", () => {
             : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
         }
         if (script.includes("provider-state") && script.includes("runner-state")) {
-          if (!options.sandboxProviderState) {
+          if (!options.sandboxProviderState || options.sandboxProbeForceUnavailable) {
             return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
           }
           return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(sandboxRunnerState)).toString("base64") };
         }
         if (script.includes("provider-state")) {
+          if (options.sandboxProviderStateMissing) {
+            return { exitCode: 1, timedOut: false, stderr: "missing provider-state", stdout: "" };
+          }
+          const defaultUnopenedProviderState = {
+            schema: "paperclip.runner.codex-provider-state.v1",
+            lifecycle: "prepared",
+            threadId: null,
+            providerSessionId: null,
+            activeProviderTurnId: null,
+            ambiguousTurnStartPending: false,
+          };
           return {
             exitCode: 0,
             timedOut: false,
             stderr: "",
-            stdout: Buffer.from(JSON.stringify(options.sandboxProviderState ?? {})).toString("base64"),
+            stdout: Buffer.from(JSON.stringify(options.sandboxProviderState ?? defaultUnopenedProviderState)).toString("base64"),
           };
         }
         if (script.includes("base64")) {
@@ -26061,6 +26074,26 @@ describe("runnerd provider runtime wiring", () => {
       { label: "turn.started in outbox", options: { sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }] } },
       { label: "turn.started in outbox even when prior migration stop proof was recorded", options: { seedPriorMigrationStopProof: true, sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }] } },
       { label: "turn.start in processedCommands even when prior migration stop proof was recorded", options: { seedPriorMigrationStopProof: true, sandboxProcessedCommands: { c1: { commandId: "c1", commandType: "turn.start", status: "completed" } } } },
+      { label: "provider-state.json missing or unreadable on scheduled retry", options: { sandboxProviderStateMissing: true } },
+      {
+        label: "session.open completed and provider-state has opened thread when probe fails",
+        options: {
+          seedPriorMigrationStopProof: true,
+          sandboxProbeForceUnavailable: true,
+          sandboxProcessedCommands: {
+            c1: { commandId: "c1", commandType: "run.prepare", status: "completed" },
+            c2: { commandId: "c2", commandType: "session.open", status: "completed" },
+          },
+          sandboxOutbox: [{ eventType: "session.started", sourceSeq: 1 }],
+          sandboxProviderState: {
+            schema: "paperclip.runner.codex-provider-state.v1",
+            lifecycle: "session_open",
+            threadId: "opened-thread-1",
+            providerSessionId: "sess-1",
+            activeProviderTurnId: null,
+          },
+        },
+      },
       { label: "pendingTerminalDelivery set", options: { sandboxPendingTerminalDelivery: { eventId: "evt" } } },
       { label: "compactedCommandCount non-zero", options: { sandboxCompactedCommandCount: 1 } },
       { label: "live stale runner cannot be stopped", options: { sandboxRunnerAliveAndUnstoppable: true } },

@@ -8157,12 +8157,18 @@ async function migrateRunnerdStateRoot(input: {
         })) {
           return;
         }
+        const taskLeaseTarget = input.runnerExecutionTarget;
         const preProviderBootstrap = await admitPreProviderRemoteBootstrapRetry({
           db: input.db,
           execution: input.execution,
           leaseOwner: input.bootstrapRetryLeaseOwner,
           preparedExecutionAdmission: input.preparedExecutionAdmission,
           localStateContents,
+          expectedEnvironmentLeaseId: (
+            taskLeaseTarget?.kind === "remote" && taskLeaseTarget.transport === "sandbox" && taskLeaseTarget.runnerTask
+              ? taskLeaseTarget.leaseId
+              : undefined
+          ) ?? input.execution.binding.executionWorkspaceId,
         });
         if (preProviderBootstrap) {
           const target = input.runnerExecutionTarget;
@@ -23325,6 +23331,20 @@ async function createRunnerdBackendWithinSessionClaim(
         && !recordRemoteBootstrapRestartProof(runId, await stopStaleRemoteRunnerBeforeBootstrap({
           execution: input.execution, runnerExecutionTarget: input.runnerExecutionTarget, identity: runnerState, onLog: input.onLog,
         }), String(runnerState.runnerInstanceId))) return null;
+      try {
+        const providerState = await readRemoteRunnerProviderState({
+          runner: remoteCommandRunner,
+          stateDirectory: remoteStateDirectory,
+          execution: input.execution,
+        });
+        if (!remoteProviderStateNeverOpened(input.execution, providerState)) {
+          takeRemoteBootstrapRestartProof(runId);
+          return null;
+        }
+      } catch {
+        takeRemoteBootstrapRestartProof(runId);
+        return null;
+      }
     }
     return provenOwnBootstrapRestart(runId, runnerState.runnerInstanceId)
       ? { runId, runnerInstanceId: runnerState.runnerInstanceId }
