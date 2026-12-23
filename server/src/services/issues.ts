@@ -9542,7 +9542,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       if (!boundIssue || boundIssue.id !== input.issueId) return null;
 
       const now = new Date();
-      await notifyStatusCardIssueChange(tx, input.companyId);
       const adopted = await tx
         .update(issues)
         .set({
