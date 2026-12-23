@@ -40,6 +40,7 @@ export interface InstanceGeneralSettings {
 }
 
 export interface InstanceExperimentalSettings {
+  /** @deprecated Compatibility key only. Environments are always enabled. */
   enableEnvironments: boolean;
   /** @deprecated Compatibility key only. Paperclip Runner is always enabled. */
   enableNativeRunner: boolean;

@@ -471,7 +471,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     }
     return next;
   }, [disabledTypes, experimentalSettings?.enableOpenAiDot]);
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   // Managed-sandbox-only policy: every agent runs in the platform-managed
   // environment, so the form hides each host filesystem path and each
   // execution-engine choice. Declared here because the field gates below and
@@ -497,17 +496,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     queryFn: () => instanceSettingsApi.get(),
   });
   const instanceSettings = instanceSettingsQuery.data;
-  const isDotCreateSelected = isCreate && (
-    props.values.adapterType === "openai_dot" ||
-    (props.values.adapterType === "paperclip_runner" && props.values.adapterSchemaValues?.provider === "openai_dot")
-  );
 
-  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
-    // Load environments when the picker is enabled OR when execution is forced
-    // onto Kubernetes (so we can resolve and default to the managed K8s env even
-    // when the experimental environments picker is otherwise hidden).
-    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes" || isDotCreateSelected,
-  }));
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId));
   const environments = environmentsQuery.data ?? [];
 
   // Setting-driven: resolve whether the instance forces Kubernetes execution and
@@ -1196,11 +1186,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // `runnableEnvironments` excludes the always-available Local environment, so a
   // single entry already means the user has more than one environment configured
   // (Local + that environment) and the override selector is meaningful.
-  const showEnvironmentOverrideControl = environmentsEnabled && (
+  const showEnvironmentOverrideControl =
     forcedKubernetes ||
     currentDefaultEnvironmentId.length > 0 ||
-    runnableEnvironments.length >= 1
-  );
+    runnableEnvironments.length >= 1;
   const inheritedEnvironmentLabel = instanceDefaultEnvironment
     ? environmentDisplayLabel(instanceDefaultEnvironment)
     : managedSandboxOnly

@@ -39,7 +39,9 @@ export const patchInstanceGeneralSettingsSchema = z
   .strict();
 
 export const instanceExperimentalSettingsSchema = z.object({
-  enableEnvironments: z.boolean().default(false),
+  // Deprecated compatibility key. Environments graduated from Experimental
+  // and are always enabled; older stored rows, managed configs, and clients may still send it.
+  enableEnvironments: z.boolean().default(true),
   // Deprecated compatibility key. Paperclip Runner graduated from Experimental
   // and is always enabled; older stored rows, managed configs, and clients may still send it.
   enableNativeRunner: z.boolean().default(true),
