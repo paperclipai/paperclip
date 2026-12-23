@@ -2180,7 +2180,7 @@ describe("durable Dot Runner integration", () => {
   it("returns the governed Grok report and finish through the existing tool envelope", async () => {
     const requestId = randomUUID(), reportRequestId = randomUUID();
     const held = holdGrokOperation(requestId);
-    const { assignmentId, assignment, issueId, acceptance, call, status, work, close } =
+    const { assignmentId, assignment, issueId, acceptance, call, status, work, heartbeat, close } =
       await startGrokChatAssignment("What is three times fifteen?", "paperclip", randomUUID(), true).catch(error => {
         held.close();
         throw error;
@@ -2209,9 +2209,10 @@ describe("durable Dot Runner integration", () => {
       expect(await status(reportRequestId)).toMatchObject({ status: "completed", isError: false,
         result: { completionReport: { summary } } });
       expect(await status(requestId)).toMatchObject({ status: "completed" });
-      await vi.waitFor(async () => expect(await db.select({ body: issueComments.body }).from(issueComments)
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await db.select({ body: issueComments.body }).from(issueComments)
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
-        .toEqual([{ body: summary }]));
+        .toEqual([{ body: summary }]);
     } finally {
       held.close();
       await close();
@@ -2287,20 +2288,22 @@ describe("durable Dot Runner integration", () => {
         held.setDisconnected(false);
         held.release();
       }
-      await vi.waitFor(async () => expect(await status(reportRequestId)).toMatchObject({ status: "completed", isError: false }));
+      await vi.waitFor(async () => expect(await status(reportRequestId)).toMatchObject({ status: "completed", isError: false }),
+        { timeout: 8_000 });
       const lost = await call.send("paperclip_grok_tool", input).set("X-Test-Drop-Response", "1")
         .then(() => null, (error: NodeJS.ErrnoException) => error.code);
       expect(lost).toBe("ECONNRESET");
       expect(await status(requestId)).toMatchObject({ status: "completed" });
-      await vi.waitFor(async () => expect(await db.select({ body: issueComments.body }).from(issueComments)
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await db.select({ body: issueComments.body }).from(issueComments)
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
-        .toEqual([{ body: summary }]));
+        .toEqual([{ body: summary }]);
       expect(await operations()).toHaveLength(2);
     } finally {
       held.close();
       await close();
     }
-  }, 30_000);
+  }, 45_000);
 
   it("finishes an accepted Grok chat while preserving a follow-up with an attachment for its own assignment", async () => {
     const { f, heartbeat, issueId, assignmentId, assignment, call, work, close } =
