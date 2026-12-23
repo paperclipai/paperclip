@@ -571,6 +571,18 @@ export async function verifyRetryWorkspace(
 
 export async function recordVerifiedRetryWorkspace(db: Db, run: { companyId: string; id: string }, issueId: string,
   readiness: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>) {
-  await persistActivity(db, { companyId: run.companyId, actorType: "system", actorId: "task-recovery",
-    action: "issue.retry_workspace_reused", entityType: "issue", entityId: issueId, runId: run.id, details: readiness });
+  await db.transaction(async tx => {
+    await tx.update(agentWakeupRequests).set({
+      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
+    }).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.id, readiness.retryIntentId),
+      eq(agentWakeupRequests.reason, "task_retry"),
+      eq(agentWakeupRequests.status, "coalesced"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' in ('evaluate', 'fresh_isolated_workspace')`,
+    ));
+    await persistActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "task-recovery",
+      action: "issue.retry_workspace_reused", entityType: "issue", entityId: issueId, runId: run.id, details: readiness });
+  });
 }
