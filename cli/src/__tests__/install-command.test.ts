@@ -172,7 +172,7 @@ describe("managed install commands", () => {
     expect(runCommand.mock.calls.filter(([command, args]) => command === "curl" && args.includes("--output"))).toHaveLength(1);
     expect(runCommand.mock.calls.filter(([command, args]) => command === "corepack" && args[1] === "install")).toHaveLength(1);
     expect(runCommand.mock.calls.filter(([command, args]) => command === "corepack" && args.includes("pack"))).toHaveLength(2);
-    expect(runCommand.mock.calls.filter(([command, args]) => command === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs"))).toHaveLength(1);
+    expect(runCommand.mock.calls.filter(([command, args]) => command === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs"))).toHaveLength(2);
     expect(runCommand.mock.calls.filter(([command, args]) => command === "npm" && args[0] === "pack")).toHaveLength(2);
     const installCall = runCommand.mock.calls.find(([command, args]) => command === "npm" && args[0] === "install");
     expect(installCall?.[1].filter((arg) => arg.endsWith(".tgz"))).toHaveLength(4);
@@ -188,14 +188,96 @@ describe("managed install commands", () => {
       file === "corepack" ||
       (file === "npm" && args[0] === "pack") ||
       (file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs")));
-    expect(buildCalls).toHaveLength(9);
+    expect(buildCalls).toHaveLength(10);
     for (const call of buildCalls) {
       const env = call[2]?.env;
       expect(env, `${call[0]} ${call[1].join(" ")} must run with an explicit env`).toBeDefined();
       expect(env, `${call[0]} ${call[1].join(" ")} must not inherit NODE_ENV`).not.toHaveProperty("NODE_ENV");
+      expect(env?.PAPERCLIP_BUILD_COMMIT).toBe(sha);
     }
     const uiPackCall = buildCalls.find(([file, , options]) => file === "corepack" && options?.env?.PAPERCLIP_RELEASE_REUSE_UI_DIST === "1");
     expect(uiPackCall).toBeDefined();
+  });
+
+  it("stages the CLI's bundled dependencies before packing outside the pnpm workspace", async () => {
+    const runCommand = createGitCheckoutRunCommand("f".repeat(40));
+    await installGitPayload("example/paperclip", "f".repeat(40), runCommand, resolveInstallStorePaths());
+    const prepareCall = runCommand.mock.calls.find(([file, args]) =>
+      file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs") && args[1]?.endsWith(`${path.sep}cli`));
+    expect(prepareCall).toBeDefined();
+    const packCall = runCommand.mock.calls.find(([file, args]) => file === "npm" && args[0] === "pack" && args[1] === prepareCall?.[1][2]);
+    expect(packCall?.[1]).toContain("--ignore-scripts");
+    expect(packCall?.[2]?.cwd).not.toBe(prepareCall?.[1][1]);
+    expect(runCommand.mock.calls.indexOf(prepareCall!)).toBeLessThan(runCommand.mock.calls.indexOf(packCall!));
+  });
+
+  it("pins workspace references to each dependency's own version before bundled staging", async () => {
+    const checkoutRunner = createGitCheckoutRunCommand("f".repeat(40));
+    const runCommand = vi.fn(async (file: string, args: string[], options?: Parameters<CommandRunner>[2]) => {
+      if (file === "tar") {
+        const result = await checkoutRunner(file, args, options);
+        const checkout = args[args.indexOf("-C") + 1];
+        const sharedPath = path.join(checkout, "packages/shared/package.json");
+        fs.writeFileSync(sharedPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(sharedPath, "utf8")), version: "1.0.0" }));
+        const dbPath = path.join(checkout, "packages/db/package.json");
+        fs.writeFileSync(dbPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(dbPath, "utf8")), dependencies: { "@paperclipai/shared": "workspace:^" }, optionalDependencies: { "@paperclipai/shared": "workspace:~" }, peerDependencies: { "@paperclipai/shared": "workspace:*" } }));
+        return result;
+      }
+      if (file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs") && args[1]?.endsWith(`${path.sep}db`)) {
+        const manifest = JSON.parse(fs.readFileSync(path.join(args[1], "package.json"), "utf8"));
+        expect(manifest.dependencies["@paperclipai/shared"]).toBe("^1.0.0");
+        expect(manifest.optionalDependencies["@paperclipai/shared"]).toBe("~1.0.0");
+        expect(manifest.peerDependencies["@paperclipai/shared"]).toBe("1.0.0");
+      }
+      return checkoutRunner(file, args, options);
+    });
+    await installGitPayload("example/paperclip", "f".repeat(40), runCommand, resolveInstallStorePaths());
+  });
+
+  it.each([false, true])("runs bundled package prepack before staging its declared files (failure: %s)", async (failPrepack) => {
+    const sha = "e".repeat(40);
+    const checkoutRunner = createGitCheckoutRunCommand(sha);
+    let preparedUi = false;
+    const runCommand = vi.fn(async (file: string, args: string[], options?: Parameters<CommandRunner>[2]) => {
+      if (file === "tar") {
+        const result = await checkoutRunner(file, args, options);
+        const checkout = args[args.indexOf("-C") + 1];
+        const packagePath = path.join(checkout, "server", "package.json");
+        const manifest = JSON.parse(fs.readFileSync(packagePath, "utf8"));
+        manifest.bundleDependencies = ["express"];
+        manifest.scripts = { prepack: "pnpm run prepare:ui-dist && pnpm run build" };
+        manifest.files = ["ui-dist", "skills"];
+        fs.writeFileSync(packagePath, JSON.stringify(manifest));
+        fs.mkdirSync(path.join(checkout, "skills", "paperclip"), { recursive: true });
+        fs.writeFileSync(path.join(checkout, "skills", "paperclip", "SKILL.md"), "runtime skills");
+        return result;
+      }
+      if (file === "corepack" && args.includes("prepack")) {
+        expect(args).toEqual(["pnpm", "--dir", "server", "run", "prepack"]);
+        expect(options?.env?.PAPERCLIP_RELEASE_REUSE_UI_DIST).toBe("1");
+        preparedUi = true;
+        if (failPrepack) throw new Error("UI build failed");
+      }
+      if (file === process.execPath && args[0]?.endsWith("prepare-bundled-package.mjs") && args[1]?.endsWith("server")) {
+        if (!preparedUi) throw new Error("ENOENT: server/ui-dist was not prepared");
+        expect(fs.readFileSync(path.join(args[1], "skills", "paperclip", "SKILL.md"), "utf8")).toBe("runtime skills");
+      }
+      if (file === "npm" && args[0] === "pack" && args[1]?.endsWith("workspace-package-2")) {
+        expect(args).toContain("--ignore-scripts");
+        fs.writeFileSync(path.join(args[args.indexOf("--pack-destination") + 1], "paperclipai-server-0.3.1.tgz"), "package");
+        return { stdout: "", stderr: "" };
+      }
+      return checkoutRunner(file, args, options);
+    });
+    const paths = resolveInstallStorePaths();
+    const installation = installGitPayload("example/paperclip", sha, runCommand, paths);
+    if (failPrepack) {
+      await expect(installation).rejects.toThrow("UI build failed");
+      expect(fs.existsSync(payloadPathFor(paths, "git", sha.slice(0, 12)))).toBe(false);
+    } else {
+      await expect(installation).resolves.toMatchObject({ version: "0.3.1", reused: false });
+    }
+    expect(preparedUi).toBe(true);
   });
 
   it("resolves the complete server workspace dependency closure in dependency order", () => {
@@ -222,6 +304,18 @@ describe("managed install commands", () => {
   it("includes child-process stderr in command failures", async () => {
     await expect(runCommandWithDiagnostics(process.execPath, ["-e", "process.stderr.write('unsupported workspace dependency\\n'); process.exit(1)"]))
       .rejects.toThrow("unsupported workspace dependency");
+  });
+
+  it.each([0o002, 0o077])("masks writable child executables without changing the caller's umask (%s)", async (umask) => {
+    const previousUmask = process.umask(umask);
+    try {
+      const command = runCommandWithDiagnostics(process.execPath, ["-e", "process.stdout.write(String(process.umask()))"]);
+      expect(process.umask()).toBe(umask);
+      expect((await command).stdout).toBe(String(umask | 0o022));
+      expect(process.umask()).toBe(umask);
+    } finally {
+      process.umask(previousUmask);
+    }
   });
 
   it("installs through the shim, reports provenance, and uninstalls without deleting user data", async () => {

@@ -197,6 +197,18 @@ or follow the link to inspect the commit on GitHub.
 Opening the menu refreshes `/api/health` so the label reflects recent deploys.
 The label is hidden on other hosts and when commit metadata is unavailable.
 
+## Install From a Git Ref
+
+Use the managed git installer to build and install a branch, tag, or commit:
+
+```sh
+npx paperclipai install --repo <owner>/<repo> --ref <ref> --yes
+```
+
+This requires the development prerequisites, including Corepack and the native
+build toolchain. `--yes` explicitly consents to executing the selected repository's
+dependency and build scripts. Use a full commit SHA to pin the installation.
+
 ## One-Command Local Run
 
 For a first-time local install, you can bootstrap and run in one command:
