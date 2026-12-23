@@ -24,7 +24,6 @@ import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -694,7 +693,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-  await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
 
@@ -805,7 +803,6 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
   const { companyId, issue, run, prior, holds, now } = input;
   if (!holds.length) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
-  await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   const ownsBlock = issue.status === "blocked" && holds.some(hold => holdOwnsBlockedStatus(hold, issue, run));
   const delivery = String(prior.evidence.continuationDelivery);

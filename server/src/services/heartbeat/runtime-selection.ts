@@ -1,3 +1,4 @@
+import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
@@ -393,6 +394,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   let nativeExecution: NativeExecutionInput | null = null;
   // Delivered continuation messages per built task prompt, reported by the builder.
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
+  const grokChatNoteStartByPrompt = new Map<string, number>();
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -413,8 +415,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       assertPaperclipRunnerBinaryConfiguration();
     }
     const nativeExecutionWorkspaceId =
-      persistedNativeExecutionInput?.provider.kind === "cursor_cloud"
-        // Older Cursor runs keep their admitted binding identity. Their task
+      persistedNativeExecutionInput?.provider.kind === "cursor_cloud" ||
+      persistedNativeExecutionInput?.provider.kind === "azure_foundry"
+        // Older API-placed runs keep their admitted binding identity. Their task
         // files and Computer are not part of the recovered API controller.
         ? persistedNativeExecutionInput.binding.executionWorkspaceId
         : persistedExecutionWorkspace?.id ?? run.id;
@@ -1047,6 +1050,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
             buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
+              ...(nativeProvider.provider === "grok_bot" && !nativeReviewRequest && hasGrokChatOfferMarkdown(context)
+                ? { onTaskContextStart: (prompt: string, offset: number) => { grokChatNoteStartByPrompt.set(prompt, offset); } }
+                : {}),
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,
@@ -1063,7 +1069,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 ["codex", "opencode", "acpx"].includes(nativeProvider.provider)
                   ? worktreeGuidance(persistedExecutionWorkspace)
                   : null,
-                !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
+                !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api", "azure_foundry_agent_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
@@ -1298,7 +1304,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 ...nativeRuntimeResolution.profile,
                 ...lockedProfile,
                 ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
-                ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
+                ...(nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
                 nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
                   ? NATIVE_PREPARATION_FENCING_VERSION
                   : lockedProfile.nativePreparationFencingVersion,
@@ -1316,6 +1322,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                   : {}),
                 nativeExecutionInput:
                   lockedProfile.nativeExecutionInput ?? nativeExecution,
+                ...(!lockedProfile.nativeExecutionInput && grokChatNoteStartByPrompt.size > 0 ? {
+                  nativeGrokChatNoteStart: grokChatNoteStartByPrompt.get(nativeExecution!.task.prompt),
+                } : {}),
                 nativeDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
                   ? lockedProfile.nativeDeliveredContinuationMessages ?? null
                   : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.delivered ?? {},
@@ -1413,8 +1422,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     if (ownershipHeld) onNativeOwnershipHeld();
     if (!nativeSelected) return { selected: false };
     stopControllerLease();
-    if (nativeExecution?.provider.kind !== "cursor_cloud" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
-    nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
+    if (nativeExecution?.provider.kind !== "cursor_cloud" && nativeExecution?.provider.kind !== "azure_foundry" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
+    nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
       : await measureRunPhase("runtime_selection.workspace_sync", () => prepareNativeWorkspaceSync({
       db,
       runId: run.id,
@@ -1430,6 +1439,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       // Grok's task attachment grants use Paperclip storage independently of the Runner sandbox.
       controllerOnly: !persistedExecutionWorkspace && (
         nativeExecution?.provider.kind === "grok_bot"
+        || nativeExecution?.provider.kind === "muse"
         || (nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
           && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true)
       ),

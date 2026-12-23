@@ -1,6 +1,5 @@
 import { ensureProjectGitAuthorization } from "./project-git-authorization-request.js";
 import { isDeepStrictEqual } from "node:util";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
 import { releaseProviderRecoveryTransfers } from "./provider-fresh-workspace.js";
 import { disambiguatePluginWorkspaceBranchName, replaceCollidingPluginWorkspaceReservation, retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
@@ -471,7 +470,6 @@ export async function preparePluginWorkspace(
           },
         })
         .returning();
-      await notifyStatusCardIssueChange(tx, task.companyId);
       if (bindIssueWorkspace) {
         await tx
           .update(issues)

@@ -5,12 +5,32 @@ import {
   type AiProviderRouting,
 } from "@paperclipai/shared";
 
+const DEFAULT_OPENCODE_CUSTOM_CONTEXT_WINDOW = 128_000;
+
+function openCodeCustomModelLimit(
+  contextWindow?: number,
+  outputLimit?: number,
+): { context: number; output: number } {
+  if (typeof contextWindow === "number" && Number.isInteger(contextWindow) && contextWindow >= 1024 && contextWindow <= 100_000_000) {
+    const output =
+      typeof outputLimit === "number"
+      && Number.isInteger(outputLimit)
+      && outputLimit >= 256
+      && outputLimit <= contextWindow
+        ? outputLimit
+        : 0;
+    return { context: contextWindow, output };
+  }
+  return { context: DEFAULT_OPENCODE_CUSTOM_CONTEXT_WINDOW, output: 0 };
+}
+
 /** Projects one authoritative connection into an isolated harness environment. */
 export function managedProviderRouting(
   route: AiProviderRouting,
   harness: string,
   credential: string,
   model: string,
+  options?: { contextWindow?: number; outputLimit?: number },
 ) {
   const env: Record<string, string> = {};
   const config: Record<string, unknown> = {};
@@ -78,14 +98,41 @@ export function managedProviderRouting(
     config.model = aiRoutingModel(route, harness, model);
   } else if (harness === "opencode_local") {
     const provider = route.kind === "openrouter" ? "openrouter" : "paperclip";
+    const validContextWindow =
+      typeof options?.contextWindow === "number"
+      && Number.isInteger(options.contextWindow)
+      && options.contextWindow >= 1024
+      && options.contextWindow <= 100_000_000
+        ? options.contextWindow
+        : undefined;
+    const validOutputLimit =
+      validContextWindow !== undefined
+      && typeof options?.outputLimit === "number"
+      && Number.isInteger(options.outputLimit)
+      && options.outputLimit >= 256
+      && options.outputLimit <= validContextWindow
+        ? options.outputLimit
+        : undefined;
     if (route.kind === "openrouter") env.OPENROUTER_API_KEY = credential;
     else {
       env.PAPERCLIP_AI_PROVIDER_KEY = credential;
       env.PAPERCLIP_AI_PROVIDER_URL = baseUrl;
     }
+    if (validContextWindow !== undefined) {
+      env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW = String(validContextWindow);
+      if (validOutputLimit !== undefined) {
+        env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT = String(validOutputLimit);
+      }
+    }
     const id = model.startsWith(`${provider}/`)
       ? model.slice(provider.length + 1)
       : model;
+    const modelLimit =
+      validContextWindow !== undefined
+        ? openCodeCustomModelLimit(validContextWindow, validOutputLimit)
+        : provider === "paperclip"
+          ? openCodeCustomModelLimit()
+          : undefined;
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
       provider: {
         [provider]: {
@@ -93,7 +140,7 @@ export function managedProviderRouting(
             ? { npm: "@ai-sdk/openai-compatible", name: "Paperclip connection" }
             : {}),
           options: { baseURL: baseUrl, apiKey: credential, ...(openrouter ? { headers: OPENROUTER_ATTRIBUTION_HEADERS } : {}) },
-          models: id ? { [id]: { name: id } } : {},
+          models: id ? { [id]: { name: id, ...(modelLimit ? { limit: modelLimit } : {}) } } : {},
         },
       },
       enabled_providers: [provider],

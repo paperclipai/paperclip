@@ -631,6 +631,13 @@ export function collectCatalogTeamSkillPreparations(
       continue;
     }
 
+    if (requirement.type === "skills_sh") {
+      const reason = `skills.sh skill source "${requirement.ref}" is not supported. Use a GitHub URL, HTTPS URL, or local path instead.`;
+      preparations.push(preparation(requirement, "blocked", reason));
+      errors.push(reason);
+      continue;
+    }
+
     if (!sourcePolicy.allowExternalSources) {
       const reason = `External skill source "${requirement.ref}" requires explicit source policy approval.`;
       preparations.push(preparation(requirement, "blocked", reason));
@@ -638,14 +645,14 @@ export function collectCatalogTeamSkillPreparations(
       continue;
     }
 
-    if (team.kind === "bundled" && (requirement.type === "github" || requirement.type === "skills_sh") && !isPinnedSourceRef(requirement.sourceRef)) {
+    if (team.kind === "bundled" && requirement.type === "github" && !isPinnedSourceRef(requirement.sourceRef)) {
       const reason = `Bundled catalog team external skill source "${requirement.ref}" must be pinned to a commit.`;
       preparations.push(preparation(requirement, "blocked", reason));
       errors.push(reason);
       continue;
     }
 
-    if (team.kind === "optional" && (requirement.type === "github" || requirement.type === "skills_sh") && !isPinnedSourceRef(requirement.sourceRef)) {
+    if (team.kind === "optional" && requirement.type === "github" && !isPinnedSourceRef(requirement.sourceRef)) {
       const reason = `Optional catalog team external skill source "${requirement.ref}" is not pinned to a commit.`;
       if (!sourcePolicy.allowUnpinnedOptionalSources) {
         preparations.push(preparation(requirement, "blocked", reason));

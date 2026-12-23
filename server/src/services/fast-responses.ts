@@ -107,7 +107,6 @@ async function getCloudTrialController() {
   const { getDefaultCloudTrialInferenceController } = await import("./cloud-trial-inference.js");
   return getDefaultCloudTrialInferenceController();
 }
-import { instanceSettingsService } from "./instance-settings.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./recovery/pause-hold-guard.js";
 import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -162,7 +161,7 @@ export type FastResponseExternalAuthorization = (
 ) => Promise<FastResponsePromptInput>;
 
 const providesOwnChatReplies = sql<boolean>`coalesce(
-  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' in ('openai_dot', 'grok_bot'),
+  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' in ('openai_dot', 'grok_bot', 'muse'),
   false
 )`;
 
@@ -356,14 +355,12 @@ export async function enqueueFastResponse(
     const pluginWorkerManager =
       options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(tx);
     const run = async (dbTx: Db) => {
-      const experimentalEnabled = (await instanceSettingsService(dbTx).getExperimental()).enableFastResponses;
-      const cloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
-      const hasPluginProvider =
-        experimentalEnabled && pluginWorkerManager
-          ? await aiProviderPluginService(dbTx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
-              source.companyId,
-            )
-          : false;
+      const cloudSponsored = isCloudManagedInstance(env);
+      const hasPluginProvider = pluginWorkerManager
+        ? await aiProviderPluginService(dbTx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
+            source.companyId,
+          )
+        : false;
       if (cloudSponsored) {
         if (!hasPluginProvider && keyStore.isInCooldown()) return;
         if (source.sponsored && (source.responsibleUserId || !source.endpointId)) return;
@@ -379,7 +376,7 @@ export async function enqueueFastResponse(
         if (config) {
           if (!config.connectionId) {
             if (!config.enabled) return;
-            if (experimentalEnabled && hasPluginProvider) {
+            if (hasPluginProvider) {
               if (
                 source.sponsored &&
                 (!config.allowSponsored || source.responsibleUserId || !source.endpointId)
@@ -395,7 +392,7 @@ export async function enqueueFastResponse(
             ) {
               return;
             }
-          } else if (!experimentalEnabled || !config.enabled) {
+          } else if (!config.enabled) {
             return;
           }
         } else if (hasPluginProvider) {
@@ -479,31 +476,9 @@ export async function fastResponseSourceCurrent(
   request: Request,
   env: CloudInstanceEnv = process.env,
 ) {
-  const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
-  const cloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
+  const cloudSponsored = isCloudManagedInstance(env);
   if (cloudSponsored) {
     if (request.connectionId || request.grantId) return false;
-  } else if (!experimentalEnabled) {
-    if (isCloudSponsoredProvider(request.provider) || isPluginFastResponseProvider(request.provider)) return false;
-    const [config] = await tx
-      .select({
-        companyId: companyFastResponses.companyId,
-        enabled: companyFastResponses.enabled,
-        connectionId: companyFastResponses.connectionId,
-      })
-      .from(companyFastResponses)
-      .where(eq(companyFastResponses.companyId, request.companyId));
-    const blocksCloudTrial = Boolean(config && (!config.enabled || config.connectionId));
-    if (
-      blocksCloudTrial ||
-      request.sponsored ||
-      !(await (await getCloudTrialController()).isCloudTrialFastResponseEligible(
-        tx,
-        request.companyId,
-      ))
-    ) {
-      return false;
-    }
   }
   if (!request.issueId || request.expiresAt.getTime() <= Date.now())
     return false;
@@ -658,37 +633,18 @@ export function fastResponseService(
     );
   }
   async function settings(companyId: string): Promise<FastResponseSettings> {
-    const experimentalEnabled = (await instanceSettingsService(db).getExperimental()).enableFastResponses;
     let savedPluginDefaultAllowSponsored: boolean | null = null;
     if (isCloudManagedInstance(env)) {
-      if (experimentalEnabled) {
-        return {
-          companyId,
-          enabled: true,
-          connectionId: null,
-          grantId: null,
-          provider: "openrouter",
-          model: cloudFastResponseKeyStore.getCachedModel(),
-          allowSponsored: true,
-          managedByCloud: true,
-        };
-      }
-      const [legacyRow] = await db
-        .select({ companyId: companyFastResponses.companyId })
-        .from(companyFastResponses)
-        .where(eq(companyFastResponses.companyId, companyId));
-      if (legacyRow) {
-        return {
-          companyId,
-          enabled: false,
-          connectionId: null,
-          grantId: null,
-          provider: null,
-          model: null,
-          allowSponsored: true,
-          managedByCloud: true,
-        };
-      }
+      return {
+        companyId,
+        enabled: true,
+        connectionId: null,
+        grantId: null,
+        provider: "openrouter",
+        model: cloudFastResponseKeyStore.getCachedModel(),
+        allowSponsored: true,
+        managedByCloud: true,
+      };
     } else {
       const [row] = await db
         .select()
@@ -696,7 +652,7 @@ export function fastResponseService(
         .where(eq(companyFastResponses.companyId, companyId));
       if (row) {
         if (!row.connectionId) {
-          if (experimentalEnabled && (await hasPluginFastResponseProvider(db, companyId))) {
+          if (await hasPluginFastResponseProvider(db, companyId)) {
             return {
               ...row,
               provider: row.provider as AiProvider | null,
@@ -710,7 +666,7 @@ export function fastResponseService(
         } else {
           return { ...row, provider: row.provider as AiProvider };
         }
-      } else if (experimentalEnabled && (await hasPluginFastResponseProvider(db, companyId))) {
+      } else if (await hasPluginFastResponseProvider(db, companyId)) {
         return {
           companyId,
           enabled: true,
@@ -730,13 +686,18 @@ export function fastResponseService(
       { checkHeldIssues: true, allowRemoteFetch: true },
     );
     if (cloudTrialEligible) {
+      const cloudTrialFastResponseModel = await cloudTrialController.resolveFastResponseModel(
+        db,
+        companyId,
+        { allowRemoteFetch: true },
+      );
       return {
         companyId,
         enabled: true,
         connectionId: null,
         grantId: null,
         provider: "openrouter",
-        model: cloudTrialController.getFastResponseModel(),
+        model: cloudTrialFastResponseModel,
         allowSponsored: false,
         usingCloudTrialDefault: true,
       };
@@ -770,12 +731,10 @@ export function fastResponseService(
           .select()
           .from(companyFastResponses)
           .where(eq(companyFastResponses.companyId, companyId));
-        const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
         const pluginDefaultAvailable =
           !data.connectionId &&
           !data.grantId &&
           !data.model &&
-          experimentalEnabled &&
           (await hasPluginFastResponseProvider(tx, companyId));
         if (data.enabled && !data.connectionId && !pluginDefaultAvailable) {
           throw unprocessable("Choose a connection and model before enabling fast responses");
@@ -842,10 +801,13 @@ export function fastResponseService(
     > &
       Partial<Pick<Request, "connectionId" | "grantId" | "model" | "provider">>,
     lockConfiguration = false,
-    resolveOptions: { skipPluginRuntime?: boolean } = {},
+    resolveOptions: {
+      skipPluginRuntime?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
   ) {
-    const experimentalEnabled = (await instanceSettingsService(tx).getExperimental()).enableFastResponses;
-    const usingCloudSponsored = isCloudManagedInstance(env) && experimentalEnabled;
+    const usingCloudSponsored = isCloudManagedInstance(env);
     let config: typeof companyFastResponses.$inferSelect | undefined;
     let usingPluginRuntime = false;
     let usingCloudTrial = false;
@@ -865,9 +827,6 @@ export function fastResponseService(
         throw forbidden("configuration_changed");
       }
     } else {
-      if (!experimentalEnabled && (isCloudSponsoredProvider(request.provider) || isPluginFastResponseProvider(request.provider))) {
-        throw unprocessable("disabled");
-      }
       if (request.provider === CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER) {
         throw unprocessable("disabled");
       }
@@ -882,7 +841,6 @@ export function fastResponseService(
       const isPluginDefaultConfig = Boolean(config && !config.connectionId);
       if (
         (!config || (isPluginDefaultConfig && config.enabled)) &&
-        experimentalEnabled &&
         allowPluginRuntime &&
         (await hasPluginFastResponseProvider(tx, request.companyId, requestedPluginKey ?? undefined))
       ) {
@@ -910,21 +868,39 @@ export function fastResponseService(
             throw forbidden("sponsorship_disabled");
           }
           const cloudTrialController = await getCloudTrialController();
-          cloudTrialModel = cloudTrialController.getFastResponseModel();
-          if (request.model && request.model !== cloudTrialModel) {
-            throw forbidden("configuration_changed");
-          }
+          const trialDeadlineAt =
+            resolveOptions.timeoutMs !== undefined
+              ? Date.now() + resolveOptions.timeoutMs
+              : undefined;
+          const remainingResolveTrialBudgetMs = () =>
+            trialDeadlineAt !== undefined ? Math.max(0, trialDeadlineAt - Date.now()) : undefined;
           const eligible = await cloudTrialController.isCloudTrialFastResponseEligible(
             tx,
             request.companyId,
-            { checkHeldIssues: true, allowRemoteFetch: !lockConfiguration },
+            {
+              checkHeldIssues: true,
+              allowRemoteFetch: !lockConfiguration,
+              ...(trialDeadlineAt !== undefined ? { timeoutMs: remainingResolveTrialBudgetMs() } : {}),
+              ...(resolveOptions.signal ? { signal: resolveOptions.signal } : {}),
+            },
           );
           if (!eligible) {
             throw unprocessable("disabled");
           }
+          cloudTrialModel = await cloudTrialController.resolveFastResponseModel(
+            tx,
+            request.companyId,
+            {
+              allowRemoteFetch: !lockConfiguration,
+              ...(trialDeadlineAt !== undefined ? { timeoutMs: remainingResolveTrialBudgetMs() } : {}),
+              ...(resolveOptions.signal ? { signal: resolveOptions.signal } : {}),
+            },
+          );
+          if (request.model && request.model !== cloudTrialModel) {
+            throw forbidden("configuration_changed");
+          }
         } else {
           if (
-            !experimentalEnabled ||
             !config!.enabled ||
             !config!.connectionId ||
             !config!.grantId ||
@@ -1290,8 +1266,12 @@ export function fastResponseService(
     let pluginFetch: typeof fetch | undefined;
     let secretId: string | undefined,
       secret: typeof companySecrets.$inferSelect | undefined;
+    const remainingTrialBudgetMs = () => Math.max(0, request.expiresAt.getTime() - Date.now());
     try {
-      selected = await resolve(db, request);
+      selected = await resolve(db, request, false, {
+        timeoutMs: remainingTrialBudgetMs(),
+        signal,
+      });
       const [agent] = request.agentId
         ? await db
             .select({ name: agents.name })
@@ -1430,6 +1410,8 @@ export function fastResponseService(
           try {
             const candidate = await resolve(db, request, false, {
               skipPluginRuntime: true,
+              timeoutMs: remainingTrialBudgetMs(),
+              signal,
             });
             if (candidate.mode === "cloud_trial") {
               trialSelected = candidate;
@@ -1448,6 +1430,8 @@ export function fastResponseService(
               companyId: request.companyId,
               agentId: request.agentId,
               requestId: request.id,
+              timeoutMs: remainingTrialBudgetMs(),
+              signal,
             },
           );
           credential = cloudTrial.credential;
@@ -1460,6 +1444,8 @@ export function fastResponseService(
             companyId: request.companyId,
             agentId: request.agentId,
             requestId: request.id,
+            timeoutMs: remainingTrialBudgetMs(),
+            signal,
           },
         );
         credential = cloudTrial.credential;

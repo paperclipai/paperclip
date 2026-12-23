@@ -7,6 +7,7 @@ import {
   Check,
   ChevronRight,
   Columns3,
+  Download,
   Eye,
   EyeOff,
   FileText,
@@ -62,6 +63,7 @@ export interface RecordViewSettingsPopoverProps {
   onUpdateSettings: (patch: Partial<RecordViewSettings>) => void;
   onOpenFilters: () => void;
   onOpenSorts: () => void;
+  onOpenExport?: () => void;
   onOpenShare?: () => void;
   onToggleDetailsPanel?: () => void;
   onDeleteView?: () => void;
@@ -87,6 +89,7 @@ export function RecordViewSettingsPopover({
   onUpdateSettings,
   onOpenFilters,
   onOpenSorts,
+  onOpenExport,
   onOpenShare,
   onToggleDetailsPanel,
   onDeleteView,
@@ -356,9 +359,25 @@ export function RecordViewSettingsPopover({
               {copiedLink ? <Check className="size-3.5 text-foreground" /> : null}
             </button>
 
-            {onOpenShare || onToggleDetailsPanel ? (
+            {onOpenExport || onOpenShare || onToggleDetailsPanel ? (
               <>
                 <div className="my-1 border-t border-border" />
+                {onOpenExport ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onOpenExport();
+                    }}
+                    className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Download className="size-3.5 text-muted-foreground" />
+                      <span>Export</span>
+                    </span>
+                    <ChevronRight className="size-3.5 text-muted-foreground" />
+                  </button>
+                ) : null}
                 {onOpenShare ? (
                   <button
                     type="button"

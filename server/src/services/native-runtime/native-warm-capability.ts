@@ -28,6 +28,7 @@ const PER_TURN_ONLY_BACKENDS: ReadonlySet<PaperclipRunnerProviderProfile["backen
   "grok_bot_mcp",
   "muse_external",
   "cursor_cloud_api",
+  "azure_foundry_agent_api",
 ]);
 
 const DECLARED_PROVIDER_BACKENDS: ReadonlyMap<string, PaperclipRunnerProviderProfile["backend"]> = new Map([
@@ -35,6 +36,7 @@ const DECLARED_PROVIDER_BACKENDS: ReadonlyMap<string, PaperclipRunnerProviderPro
   ["grok_bot", "grok_bot_mcp"],
   ["muse", "muse_external"],
   ["cursor_cloud", "cursor_cloud_api"],
+  ["azure_foundry", "azure_foundry_agent_api"],
 ]);
 
 function resolveDeclaredWarmProviderSelection(adapterConfig: unknown): WarmProviderSelection | null {

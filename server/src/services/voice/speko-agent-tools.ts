@@ -221,6 +221,7 @@ export async function syncSpekoVoiceTools(
     .from(toolProfileEntries)
     .where(
       and(
+        eq(toolProfileEntries.companyId, endpoint.companyId),
         eq(toolProfileEntries.profileId, profile!.id),
         eq(toolProfileEntries.connectionId, connection.id),
       ),
@@ -292,7 +293,7 @@ export async function spekoAssignedResources(db: Db, binding: { companyId: strin
     .innerJoin(toolConnections, and(eq(toolConnections.id, chatEndpoints.connectionId), eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true), eq(toolConnections.status, "active")))
     .innerJoin(toolProfiles, and(eq(toolProfiles.companyId, binding.companyId), eq(toolProfiles.profileKey, sql`'speko-voice:' || ${chatEndpoints.id}::text`), eq(toolProfiles.status, "active")))
     .innerJoin(toolProfileBindings, and(eq(toolProfileBindings.companyId, binding.companyId), eq(toolProfileBindings.profileId, toolProfiles.id), eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, binding.agentId)))
-    .innerJoin(toolProfileEntries, and(eq(toolProfileEntries.profileId, toolProfiles.id), eq(toolProfileEntries.connectionId, chatEndpoints.connectionId), eq(toolProfileEntries.effect, "include")))
+    .innerJoin(toolProfileEntries, and(eq(toolProfileEntries.companyId, binding.companyId), eq(toolProfileEntries.profileId, toolProfiles.id), eq(toolProfileEntries.connectionId, chatEndpoints.connectionId), eq(toolProfileEntries.effect, "include")))
     .where(and(eq(chatEndpoints.companyId, binding.companyId), eq(chatEndpoints.assignedAgentId, binding.agentId), eq(chatEndpoints.provider, "speko"), eq(chatEndpoints.status, "active")))
     .then(rows => rows.map(row => ({ ...row, label: "Speko voice" })));
 }

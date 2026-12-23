@@ -2,6 +2,9 @@ import { z } from "zod";
 import {
   RECORD_COLUMN_KINDS,
   RECORD_DATABASE_ACCESS_MODES,
+  RECORD_DATABASE_EXPORT_CONTENT_MODES,
+  RECORD_DATABASE_EXPORT_FORMATS,
+  RECORD_DATABASE_EXPORT_VIEW_SCOPES,
   RECORD_DATABASE_MAX_PATH_SEGMENTS,
   RECORD_DATABASE_RESERVED_ROOT_SEGMENTS,
   RECORD_FILES_ACCEPT_KINDS,
@@ -650,6 +653,23 @@ export const batchHydrateCompanyRecordsSchema = z
   })
   .strict();
 
+export const recordDatabaseExportFormatSchema = z.enum(RECORD_DATABASE_EXPORT_FORMATS);
+export const recordDatabaseExportContentModeSchema = z.enum(RECORD_DATABASE_EXPORT_CONTENT_MODES);
+export const recordDatabaseExportViewScopeSchema = z.enum(RECORD_DATABASE_EXPORT_VIEW_SCOPES);
+
+export const exportRecordDatabaseSchema = z
+  .object({
+    format: recordDatabaseExportFormatSchema.default("markdown_csv"),
+    includeContent: recordDatabaseExportContentModeSchema.default("everything"),
+    viewScope: recordDatabaseExportViewScopeSchema.default("all"),
+    includeArchived: z.boolean().default(false),
+    search: z.string().trim().max(500).optional(),
+    filters: z.array(recordFilterClauseSchema).max(50).optional(),
+    sorts: z.array(recordSortClauseSchema).max(20).optional(),
+    visibleColumnIds: z.array(z.string().guid()).max(200).nullable().optional(),
+  })
+  .strict();
+
 export type ListRecordDatabasesQueryInput = z.infer<typeof listRecordDatabasesQuerySchema>;
 export type GetRecordDatabaseQueryInput = z.infer<typeof getRecordDatabaseQuerySchema>;
 export type CreateRecordDatabaseInput = z.infer<typeof createRecordDatabaseSchema>;
@@ -674,3 +694,4 @@ export type RestoreRecordDocumentRevisionInput = z.infer<typeof restoreRecordDoc
 export type PromoteCompanyRecordInput = z.infer<typeof promoteCompanyRecordSchema>;
 export type ListRecordHistoryQueryInput = z.infer<typeof listRecordHistoryQuerySchema>;
 export type BatchHydrateCompanyRecordsInput = z.infer<typeof batchHydrateCompanyRecordsSchema>;
+export type ExportRecordDatabaseInput = z.infer<typeof exportRecordDatabaseSchema>;

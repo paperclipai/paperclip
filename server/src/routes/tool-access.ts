@@ -18,7 +18,6 @@ import { and, eq, or } from "drizzle-orm";
 import {
   APP_STORE_DEFINITIONS,
   isConnectorFeatureEnabled,
-  isMemoryConnectorId,
   GITHUB_CONNECTOR_PROFILES,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isAgentStatusAssignableToWork,
@@ -1150,8 +1149,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
             : "Vercel Connect setup is disabled on this Paperclip instance.",
         },
       },
-      apps: [...APP_STORE_DEFINITIONS.filter((app) => (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug))
-        && isConnectorFeatureEnabled(app, settings)).map((app) =>
+      apps: [...APP_STORE_DEFINITIONS.filter((app) => isConnectorFeatureEnabled(app, settings)).map((app) =>
         omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(
           app,
           brokerAvailability.profiles,

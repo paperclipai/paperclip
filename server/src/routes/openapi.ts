@@ -99,13 +99,6 @@ import {
   createAgentKeySchema,
   builtInAgentEmptyMutationSchema,
   builtInAgentProvisionSchema,
-  generateSummarySlotSchema,
-  writeSummarySlotSchema,
-  createStatusCardSchema,
-  patchStatusCardSchema,
-  refreshStatusCardSchema,
-  writeStatusCardQuerySchema,
-  writeStatusCardSummarySchema,
   wakeAgentSchema,
   resetAgentSessionSchema,
   agentSkillSyncSchema,
@@ -1718,6 +1711,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/plugins/install",
   "POST /api/instance/database-backups",
   "GET /api/instance/server-metrics",
+  "GET /api/diagnostics/perf/runtime",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
@@ -3685,182 +3679,6 @@ for (const route of [
     },
   });
 }
-
-const summarySlotParams = z.object({
-  companyId: z.string(),
-  scopeKind: z.string(),
-  slotKey: z.string(),
-});
-
-registry.registerPath({
-  method: "get",
-  path: "/api/companies/{companyId}/summary-slots/{scopeKind}/{slotKey}",
-  tags: ["summaries"],
-  summary: "Get a summary slot with its latest document and generation state",
-  request: { params: summarySlotParams },
-  responses: {
-    200: r.ok(),
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    422: r.unprocessable,
-  },
-});
-
-registry.registerPath({
-  method: "get",
-  path: "/api/companies/{companyId}/summary-slots/{scopeKind}/{slotKey}/revisions",
-  tags: ["summaries"],
-  summary: "List dated revisions for a summary slot",
-  request: { params: summarySlotParams },
-  responses: {
-    200: r.ok(),
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    422: r.unprocessable,
-  },
-});
-
-registry.registerPath({
-  method: "post",
-  path: "/api/companies/{companyId}/summary-slots/{scopeKind}/{slotKey}/generate",
-  tags: ["summaries"],
-  summary: "Manually generate (or refresh) a summary slot",
-  request: {
-    params: summarySlotParams,
-    body: jsonBody(generateSummarySlotSchema),
-  },
-  responses: {
-    200: r.ok(),
-    202: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    409: r.conflict,
-    422: r.unprocessable,
-  },
-});
-
-registry.registerPath({
-  method: "put",
-  path: "/api/companies/{companyId}/summary-slots/{scopeKind}/{slotKey}",
-  tags: ["summaries"],
-  summary: "Write a summary revision (Summarizer built-in agent only)",
-  request: {
-    params: summarySlotParams,
-    body: jsonBody(writeSummarySlotSchema),
-  },
-  responses: {
-    200: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    409: r.conflict,
-    422: r.unprocessable,
-  },
-});
-
-registry.registerPath({
-  method: "get",
-  path: "/api/companies/{companyId}/status-cards",
-  tags: ["status-cards"],
-  summary: "List status cards",
-  request: { params: z.object({ companyId: z.string() }) },
-  responses: {
-    200: r.ok(),
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-  },
-});
-
-registry.registerPath({
-  method: "post",
-  path: "/api/companies/{companyId}/status-cards",
-  tags: ["status-cards"],
-  summary: "Create a status card",
-  description: "Creates a saved status card on the company's Status page: a live summary of the tasks the interestPrompt describes. "
-    + "agentId names the agent that writes its summary; without it the built-in Summarizer is used when configured. "
-    + "The response is returned before any summary exists: the card's summarizer compiles its query and writes the first summary in its own run. "
-    + "Do not wait or poll for it; reply now with the returned href as a Markdown link, which opens the card at /<prefix>/status/<cardId>.",
-  request: {
-    params: z.object({ companyId: z.string() }),
-    body: jsonBody(createStatusCardSchema),
-  },
-  responses: {
-    201: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-  },
-});
-
-for (const route of [
-  ["get", "/api/status-cards/{id}", "Get a status card"],
-  ["delete", "/api/status-cards/{id}", "Delete a status card"],
-  ["post", "/api/status-cards/{id}/recompile", "Recompile a status card query"],
-  [
-    "get",
-    "/api/status-cards/{id}/dry-run",
-    "Execute stored status card queries without an LLM",
-  ],
-  ["get", "/api/status-cards/{id}/updates", "List status card updates"],
-  [
-    "get",
-    "/api/status-cards/{id}/summary-revisions",
-    "List status card summary revisions",
-  ],
-] as const) {
-  registerCurrentRoute({
-    method: route[0],
-    path: route[1],
-    tags: ["status-cards"],
-    summary: route[2],
-  });
-}
-
-registerCurrentRoute({
-  method: "patch",
-  path: "/api/status-cards/{id}",
-  tags: ["status-cards"],
-  summary: "Update, archive, or restore a status card",
-  description: "Archiving (archived: true) hides the card from the active list but keeps the card, its summary and its update history; it is not deleted. "
-    + "A person views and restores archived cards on the company's Status page (Show archived, then Restore); give them the returned href as a Markdown link. "
-    + "Restoring (archived: false) starts a fresh full summary for a card with a compiled query, so restored content is regenerated before it is current.",
-  body: patchStatusCardSchema,
-});
-
-registerCurrentRoute({
-  method: "post",
-  path: "/api/status-cards/{id}/refresh",
-  tags: ["status-cards"],
-  summary: "Refresh a status card",
-  description: "Queues a refresh; it does not return a new summary. The card's summarizer agent writes the update in its own generation run, after which the card's lastGeneratedAt and summary change. "
-    + "Do not sleep or poll for it: reply now that the refresh is queued, with the returned card.href as a Markdown link where the person sees the update. "
-    + "alreadyGenerating means an earlier refresh is still running. enqueued false without alreadyGenerating means this request started no run: "
-    + "if card.lastGeneratedAt is newer than before your request, a concurrent refresh already finished; otherwise the card's refresh policy deferred it, and card.state says why (such as paused_budget or paused_hours).",
-  body: refreshStatusCardSchema,
-});
-
-registerCurrentRoute({
-  method: "put",
-  path: "/api/status-cards/{id}/query",
-  tags: ["status-cards"],
-  summary: "Write a compiled status card query",
-  body: writeStatusCardQuerySchema,
-});
-
-registerCurrentRoute({
-  method: "put",
-  path: "/api/status-cards/{id}/summary",
-  tags: ["status-cards"],
-  summary: "Write a generated status card summary",
-  body: writeStatusCardSummarySchema,
-});
 
 registry.registerPath({
   method: "get",
@@ -8101,11 +7919,11 @@ registry.registerPath({
 // ─── Instance settings ────────────────────────────────────────────────────────
 
 // Agents cannot read or write experimental settings; the person turns a feature on in the UI.
-const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Decisions via enableDecisions) are turned on or off by an instance admin in "
+const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Status Cards via enableStatusCards) are turned on or off by an instance admin in "
   + "Experimental settings at /<prefix>/company/settings/instance/experimental. Agent credentials cannot read or change these settings, "
   + "so do not claim a change: link that page as [Experimental settings](/<prefix>/company/settings/instance/experimental), name the feature's setting, and reply.";
 // When the hosting operator hides the Experimental page, it redirects away, so name the operator instead.
-const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Decisions via enableDecisions) are controlled by the hosting operator on this instance, "
+const EXPERIMENTAL_SETTINGS_OPERATOR_GUIDANCE = "Instance experimental features (for example Status Cards via enableStatusCards) are controlled by the hosting operator on this instance, "
   + "so no Paperclip page offers that change. Agent credentials cannot read or change these settings, "
   + "so do not claim a change or search for another route: reply that the hosting operator controls it.";
 
@@ -11216,6 +11034,15 @@ registry.registerPath({
   summary: "Get this server process's load metrics",
   description: "Instance admins only: agent credentials and company members receive 403. Returns numbers for the one server process that answers: CPU, event-loop utilization and delay, statements per second, run event lateness and agent API pre-handler p99, missed lease renewals and dedicated database connection use, over about the last minute (windowMs). It returns 404 unless the operator set PAPERCLIP_SERVER_METRICS=true.",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/diagnostics/perf/runtime",
+  tags: ["instance"],
+  summary: "Get Node runtime and PostgreSQL catalog performance diagnostics",
+  description: "Instance admins only: unauthenticated callers, company members, and agent credentials receive 401/403. Returns a 5-second cached snapshot of Node process metrics (event-loop delay and utilization, CPU, memory, GC pauses, script worker pool counters, DB statement rate) plus read-only PostgreSQL system-catalog deltas (transaction/tuple rates, cache hit ratio, connection states, top user-table scan deltas, and UUID-scrubbed lock/idle-in-transaction contention summaries) with no SQL literals or PII.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── LLM text endpoints ───────────────────────────────────────────────────────

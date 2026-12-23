@@ -131,7 +131,7 @@ export function resolveNativeRuntimeMode(input: {
   } else if (runnerProfile.provider === "openai_dot") {
     if (input.dotEnabled !== true) throw ineligible("paperclip_runner_dot_disabled", "Enable OpenAI Dot in experimental settings before assigning new work.");
   } else if (runnerProfile.provider === "grok_bot" && (input.grokEnabled !== true || !input.enabled)) {
-    throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot and Paperclip Runner before assigning new work.");
+    throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot before assigning new work.");
   } else if (runnerProfile.provider !== "codex" && runnerProfile.provider !== "opencode" && runnerProfile.provider !== "azure_foundry"
     && !(runnerProfile.provider === "acpx"
       && (["claude", "copilot", "pi", "grok", "antigravity"].includes(runnerProfile.acpxAgent ?? "")))
@@ -152,6 +152,9 @@ export function resolveNativeRuntimeMode(input: {
   }
   if (runnerProfile.provider === "cursor_cloud" && (input.target?.kind ?? "local") !== "local") {
     throw ineligible("paperclip_runner_cursor_cloud_local_controller_required", "Cursor Cloud currently requires a local Paperclip controller. Cursor hosts its execution environment.");
+  }
+  if (runnerProfile.provider === "azure_foundry" && (input.target?.kind ?? "local") !== "local") {
+    throw ineligible("paperclip_runner_azure_foundry_local_controller_required", "Microsoft Foundry agents use a local Paperclip controller. Microsoft Foundry hosts the remote agent execution environment.");
   }
   if (!input.issue) {
     throw ineligible(
