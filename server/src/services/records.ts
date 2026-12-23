@@ -16,6 +16,7 @@ import type {
   CreateRecordColumnInput,
   CreateRecordDatabaseInput,
   CreateRecordViewInput,
+  ExportRecordDatabaseInput,
   GetRecordDatabaseQueryInput,
   IssueLinkedRecordSummary,
   LinkRecordIssueInput,
@@ -97,6 +98,8 @@ import {
 } from "./records/records-hydrate.js";
 import { batchHydrateRecords } from "./records/records-batch-hydrate.js";
 import { listRecords, queryRecords } from "./records/records-query.js";
+import { exportRecordDatabase, type ExportRecordDatabaseResult } from "./records/records-export.js";
+import type { StorageService } from "../storage/types.js";
 import { modifyRecordRelationsInTx } from "./records/records-relations.js";
 import {
   assertCanUploadToRecord,
@@ -970,5 +973,25 @@ export function recordsService(db: Db) {
         permissionRowsByDbId: permByDbId,
       });
     },
+
+    exportDatabase: async (
+      companyId: string,
+      dbRef: string,
+      input: ExportRecordDatabaseInput,
+      opts?: {
+        actor?: RecordServiceActor;
+        storage?: StorageService;
+        signal?: AbortSignal;
+      },
+    ): Promise<ExportRecordDatabaseResult> =>
+      exportRecordDatabase({
+        db,
+        storage: opts?.storage,
+        companyId,
+        dbRef,
+        input,
+        actor: opts?.actor,
+        signal: opts?.signal,
+      }),
   };
 }

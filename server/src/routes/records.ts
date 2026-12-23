@@ -55,6 +55,7 @@ import {
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { registerRecordExportRoutes } from "./records-export.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
 import { registerRecordTrustRoutes } from "./records-trust.js";
 import {
@@ -315,6 +316,13 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       archived: Boolean(updated.archivedAt),
     });
     res.json(updated);
+  });
+
+  registerRecordExportRoutes({
+    router,
+    service,
+    storage,
+    resolveRecordActor,
   });
 
   // -------------------------------------------------------------------------

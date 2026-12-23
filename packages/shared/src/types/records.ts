@@ -813,3 +813,36 @@ export interface BatchHydrateCompanyRecordsResponse {
   redactedDatabaseIds: string[];
   missingDatabaseIds: string[];
 }
+
+export const RECORD_DATABASE_EXPORT_FORMATS = [
+  "markdown_csv",
+  "csv",
+  "json",
+] as const;
+export type RecordDatabaseExportFormat =
+  (typeof RECORD_DATABASE_EXPORT_FORMATS)[number];
+
+export const RECORD_DATABASE_EXPORT_CONTENT_MODES = [
+  "everything",
+  "no_files",
+] as const;
+export type RecordDatabaseExportContentMode =
+  (typeof RECORD_DATABASE_EXPORT_CONTENT_MODES)[number];
+
+export const RECORD_DATABASE_EXPORT_VIEW_SCOPES = [
+  "current_view",
+  "all",
+] as const;
+export type RecordDatabaseExportViewScope =
+  (typeof RECORD_DATABASE_EXPORT_VIEW_SCOPES)[number];
+
+export interface ExportRecordDatabaseDto {
+  format?: RecordDatabaseExportFormat;
+  includeContent?: RecordDatabaseExportContentMode;
+  viewScope?: RecordDatabaseExportViewScope;
+  includeArchived?: boolean;
+  search?: string;
+  filters?: RecordFilterClause[];
+  sorts?: RecordSortClause[];
+  visibleColumnIds?: string[] | null;
+}
