@@ -9,6 +9,7 @@ const REDUCED_MOTION_RESTORE_PX = 12;
 const UNPIN_SCROLL_DELTA_PX = -4;
 const UNPIN_DISTANCE_PX = 44;
 const BOTTOM_RESET_PX = 12;
+const BOTTOM_EPSILON_PX = 2;
 const TOUCH_DRAG_SLOP_PX = 4;
 const BOUNDARY_MOMENTUM_COOLDOWN_MS = 400;
 
@@ -102,22 +103,25 @@ function findAbsorbingScroller(
       : start instanceof Node
         ? start.parentElement
         : null;
+  let hitDescendantBoundary = false;
   while (node) {
     if (isVerticallyScrollable(node)) {
       const atTop = node.scrollTop <= 0;
       const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
       const canScrollInDirection = (deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom);
       if (node !== boundary) {
-        return canScrollInDirection ? "descendant-scroll" : "descendant-boundary";
-      }
-      if (canScrollInDirection) {
+        if (canScrollInDirection) {
+          return "descendant-scroll";
+        }
+        hitDescendantBoundary = true;
+      } else if (canScrollInDirection) {
         return "boundary";
       }
     }
     if (node === boundary) break;
     node = node.parentElement;
   }
-  return null;
+  return hitDescendantBoundary ? "descendant-boundary" : null;
 }
 
 export interface UseTakeoverScrollScrubOptions {
@@ -402,7 +406,7 @@ export function useTakeoverScrollScrub({
         }
         const spacer = expandedCardHeightRef.current + otherHeight;
         if (spacer > 0 && spacer !== restingDockHeightRef.current) {
-          const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
+          const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= BOTTOM_EPSILON_PX;
           restingDockHeightRef.current = spacer;
           thread.style.setProperty("--task-takeover-resting-dock-height", `${spacer}px`);
           if (pinned) scroller.scrollTop = scroller.scrollHeight;
@@ -429,7 +433,7 @@ export function useTakeoverScrollScrub({
       measureCardRange(takeoverEl, headerRef.current, bodyRef.current, spacingTokensRef.current);
       const dockH = Math.round(dockHeight);
       if (dockH > 0 && dockH !== restingDockHeightRef.current) {
-        const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
+        const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= BOTTOM_EPSILON_PX;
         restingDockHeightRef.current = dockH;
         thread.style.setProperty("--task-takeover-resting-dock-height", `${dockH}px`);
         thread.style.setProperty("--task-composer-dock-height", `${dockH}px`);
@@ -450,7 +454,8 @@ export function useTakeoverScrollScrub({
       const s = optsRef.current;
       if (!s.active || s.manualCollapsed) return;
 
-      const dist = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+      const rawDist = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+      const dist = rawDist <= BOTTOM_EPSILON_PX ? 0 : rawDist;
       if (dist <= BOTTOM_RESET_PX) {
         pinnedExpandedRef.current = false;
       } else if (delta < UNPIN_SCROLL_DELTA_PX && dist > UNPIN_DISTANCE_PX && pinnedExpandedRef.current) {
@@ -566,6 +571,14 @@ export function useTakeoverScrollScrub({
       touchTarget = null;
     };
 
+    const bodyEl = bodyRef.current;
+    const onBodyFocusIn = () => {
+      if (progressRef.current > 0.001 && !optsRef.current.manualCollapsed) {
+        pinnedExpandedRef.current = true;
+        applyProgress(0);
+      }
+    };
+
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureResting);
     resizeObserver?.observe(dock);
     resizeObserver?.observe(scroller);
@@ -576,6 +589,7 @@ export function useTakeoverScrollScrub({
     takeoverEl.addEventListener("touchmove", onTouchMove, { passive: false });
     takeoverEl.addEventListener("touchend", onTouchEnd, { passive: true });
     takeoverEl.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    bodyEl?.addEventListener("focusin", onBodyFocusIn);
 
     syncFromScroll(0);
 
@@ -587,6 +601,7 @@ export function useTakeoverScrollScrub({
       takeoverEl.removeEventListener("touchmove", onTouchMove);
       takeoverEl.removeEventListener("touchend", onTouchEnd);
       takeoverEl.removeEventListener("touchcancel", onTouchEnd);
+      bodyEl?.removeEventListener("focusin", onBodyFocusIn);
       releaseLayout?.();
       delete thread.dataset.takeoverScrollScrub;
       if (uiRefresh) takeoverEl.style.removeProperty("--tc-takeover-room");
