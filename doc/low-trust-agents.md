@@ -11,12 +11,13 @@ the `low_trust_review` trust preset.
 
 - **Inbound isolation.** API access is restricted to the resolved trust boundary,
   the agent's own direct chat, or a task explicitly assigned by an
-  authenticated human. Managed runs must use the `sandbox` driver and
+  authenticated human. Managed runs require a supported `sandbox` environment
+  or a `plugin` environment with the `paperclip_runner` adapter, plus
   `isolated_workspace` execution.
 - **Outbound quarantine.** Tasks created by a low-trust agent, and comments,
   documents, and work products it adds to shared work, are marked as
-  quarantined. Standard-trust agents see hidden or redacted output until a human
-  promotes it.
+  quarantined. Standard-trust agents see hidden or redacted output until it is
+  promoted.
 
 Low-trust containment is not a firewall around external services. Low-trust
 agents still use their configured external tools, and those external actions are
@@ -38,10 +39,11 @@ closed before the run starts.
 ## Reviewing low-trust output
 
 Board users can inspect quarantined tasks and raw artifacts and promote them
-through `POST /api/issues/:id/low-trust/promotions`. Promotion is a human trust
-decision. A low-trust agent cannot promote its own output, and promoting a task
-does not automatically promote its unreviewed comments, documents, or work
-products.
+through `POST /api/issues/:id/low-trust/promotions`. A quarantined task requires
+a board user to promote it. A low-trust agent cannot promote its own output.
+Standard-trust agents with write access can promote quarantined comments,
+documents, and work products on an already-visible task. Promoting a task does
+not automatically promote its unreviewed comments, documents, or work products.
 
 ## Related documentation
 
@@ -49,6 +51,6 @@ products.
   runtime requirements, and human-directed work
 - [Low-Trust Agents guide](../docs/guides/board-operator/low-trust-agents.md):
   threat model, quarantine behavior, and operator procedures
-- [Untrusted PR Review](UNTRUSTED-PR-REVIEW.md): manual Docker review workflow
+- [Untrusted PR Review](UNTRUSTED-PR-VIEW.md): manual Docker review workflow
 - [Low-Trust Review Contract](plans/2026-06-03-low-trust-review-contract.md):
   original threat model and allowed/denied API matrix
