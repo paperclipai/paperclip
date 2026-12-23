@@ -27,51 +27,15 @@ describeEmbeddedPostgres("checkout adoption lock order", () => {
     await database?.cleanup();
   });
 
-  const newService = () => {
-    const wrappedDb = new Proxy(db, {
-      get(target, prop, receiver) {
-        if (prop === "transaction") {
-          return (cb: (tx: unknown) => Promise<unknown>, config?: unknown) =>
-            target.transaction(async (tx) => {
-              const wrappedTx = new Proxy(tx, {
-                get(txTarget, txProp, txReceiver) {
-                  if (txProp === "update") {
-                    return (...args: unknown[]) => {
-                      const builder = (txTarget.update as unknown as (...a: unknown[]) => Record<string, unknown>)(...args);
-                      if (!pauseGate.armed) return builder;
-                      const origSet = builder.set as (...a: unknown[]) => Record<string, unknown>;
-                      builder.set = (...setArgs: unknown[]) => {
-                        const setBuilder = origSet.apply(builder, setArgs);
-                        const origWhere = setBuilder.where as (...a: unknown[]) => Record<string, unknown>;
-                        setBuilder.where = (...whereArgs: unknown[]) => {
-                          const whereBuilder = origWhere.apply(setBuilder, whereArgs);
-                          const origReturning = whereBuilder.returning as (...a: unknown[]) => Promise<unknown>;
-                          whereBuilder.returning = async (...retArgs: unknown[]) => {
-                            if (pauseGate.armed) {
-                              pauseGate.armed = false;
-                              pauseGate.reached();
-                              await pauseGate.release;
-                            }
-                            return origReturning.apply(whereBuilder, retArgs);
-                          };
-                          return whereBuilder;
-                        };
-                        return setBuilder;
-                      };
-                      return builder;
-                    };
-                  }
-                  return Reflect.get(txTarget, txProp, txReceiver);
-                },
-              });
-              return cb(wrappedTx);
-            }, config as never);
-        }
-        return Reflect.get(target, prop, receiver);
+  const newService = () =>
+    issueService(db, {
+      onBeforeAdoptUnownedCheckoutUpdate: async () => {
+        if (!pauseGate.armed) return;
+        pauseGate.armed = false;
+        pauseGate.reached();
+        await pauseGate.release;
       },
     });
-    return issueService(wrappedDb);
-  };
 
   const lockWaiters = async () => (await db.execute<{ count: number }>(sql`select count(*)::int as count
     from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`))[0]?.count ?? 0;

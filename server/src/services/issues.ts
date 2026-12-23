@@ -8356,7 +8356,12 @@ const issueParentIdStatement = preparedStatement((db: Db) =>
     .prepare("issue_parent_id_by_id"),
 );
 
-export function issueService(db: Db) {
+export interface IssueServiceOptions {
+  /** Optional lifecycle hook invoked after checkout adoption locks are acquired and before updating the issue row. */
+  onBeforeAdoptUnownedCheckoutUpdate?: () => Promise<void> | void;
+}
+
+export function issueService(db: Db, options?: IssueServiceOptions) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
 
@@ -9365,6 +9370,8 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
+
+      await options?.onBeforeAdoptUnownedCheckoutUpdate?.();
 
       const now = new Date();
       const adopted = await tx
