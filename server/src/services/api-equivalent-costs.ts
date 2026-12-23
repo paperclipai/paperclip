@@ -7,7 +7,7 @@ import { priceAtListPrice } from "./model-list-prices.js";
 type Row = {
   group_key: string | null;
   model: string;
-  source: "reported" | "table" | "ledger" | "covered";
+  source: "reported" | "table" | "ledger";
   cost_cents: string | number;
   reported_cents: string | number;
   input_tokens: string | number;
@@ -25,7 +25,6 @@ export function emptyApiEquivalent(): ApiEquivalent {
 
 function add(target: ApiEquivalent, row: Row) {
   const num = (value: string | number) => Number(value) || 0;
-  if (row.source === "covered") return;
   if (row.source === "ledger") {
     target.cents += num(row.cost_cents);
     return;
@@ -98,7 +97,6 @@ async function apiEquivalentGrouped(db: Db, companyId: string, range: CostDateRa
       select ${grouping.key} as group_key, e.model, e.billing_type, e.cost_status, e.cost_cents, e.heartbeat_run_id,
         e.idempotency_key = ('heartbeat:' || e.heartbeat_run_id::text || ':final') as final_receipt,
         e.idempotency_key like ('heartbeat:' || e.heartbeat_run_id::text || ':model:%') as model_receipt,
-        e.idempotency_key like ('heartbeat:' || e.heartbeat_run_id::text || ':late:%') as late_receipt,
         case when e.receipt_hash is null and e.provider = 'openai' and e.model not like 'openai/_%'
           then greatest(0, e.input_tokens - e.cached_input_tokens) else e.input_tokens end as input_tokens,
         e.cached_input_tokens, e.output_tokens
@@ -126,7 +124,6 @@ async function apiEquivalentGrouped(db: Db, companyId: string, range: CostDateRa
             case when cost_status = 'unpriced' then 'table' else 'ledger' end
           when final_receipt and run_amount > 0 then 'reported'
           when model_receipt and part_amount > 0 then 'reported'
-          when late_receipt and run_amount > 0 then 'covered'
           else 'table'
         end as source,
         case when final_receipt then run_amount when model_receipt then part_amount end as reported_amount

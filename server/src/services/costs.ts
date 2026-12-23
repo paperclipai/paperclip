@@ -206,7 +206,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       companyId: string,
       issueId: string,
       options: { excludeRoot?: boolean } = {},
-    ) => {
+    ) => withAccountingReadSnapshot(db, companyId, async (db) => {
       // Callers must resolve and authorize a visible root issue before invoking this.
       // The route does that so zero counts are not mistaken for a missing root.
       const childIssues = alias(issues, "child");
@@ -349,7 +349,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         runtimeMs: Number(runRow?.runtimeMs ?? 0),
         apiEquivalent,
       };
-    },
+    }),
 
     byUser: (companyId: string, range?: CostDateRange): Promise<CostByUserReport> => withAccountingReadSnapshot(db, companyId, async tx => {
       // Keep membership, identity and spend in one non-blocking read snapshot.
@@ -640,7 +640,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       });
     },
 
-    byProject: async (companyId: string, range?: CostDateRange) => {
+    byProject: async (companyId: string, range?: CostDateRange) => withAccountingReadSnapshot(db, companyId, async (db) => {
       const issueIdAsText = sql<string>`${issues.id}::text`;
       const runProjectLinks = db
         .select({
@@ -696,6 +696,6 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .orderBy(desc(costCentsExpr)),
       apiEquivalentByProject(db, companyId, range)]);
       return rows.map(row => ({ ...row, apiEquivalent: apiEquivalents.get(row.projectId) ?? emptyApiEquivalent() }));
-    },
+    }),
   };
 }

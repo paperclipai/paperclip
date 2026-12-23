@@ -136,14 +136,14 @@ describeEmbeddedPostgres("API-equivalent cost", () => {
     expect((await apiEquivalentByAgent(db, companyId)).get(agentId)).toMatchObject({ reportedCents: 200, listPriceCents: 2000 });
   });
 
-  it("does not add late usage deltas that the run's reported total already covers", async () => {
+  it("prices late subscription usage, which the run's reported total never includes", async () => {
     const { companyId, agentId } = await seed();
     const heartbeatRunId = await run(companyId, agentId, { costUsd: 4 });
     await db.insert(costEvents).values([
       event(companyId, agentId, { heartbeatRunId, inputTokens: MTOK }),
       event(companyId, agentId, { heartbeatRunId, idempotencyKey: `heartbeat:${heartbeatRunId}:late:receipt-1`, outputTokens: MTOK }),
     ]);
-    expect((await apiEquivalentByAgent(db, companyId)).get(agentId)).toMatchObject({ cents: 400, reportedCents: 400, listPriceCents: 0 });
+    expect((await apiEquivalentByAgent(db, companyId)).get(agentId)).toMatchObject({ cents: 2400, reportedCents: 400, listPriceCents: 2000 });
   });
 
   it("falls back to the next price field when one is out of range", async () => {
@@ -199,6 +199,21 @@ describeEmbeddedPostgres("API-equivalent cost", () => {
     const rows = await costService(db).byProject(companyId);
     expect(rows.find(row => row.projectId === projectId)?.apiEquivalent).toMatchObject({ cents: 300, reportedCents: 300 });
     expect(rows.find(row => row.projectId === null)?.apiEquivalent).toMatchObject({ cents: 2000, listPriceCents: 2000 });
+  });
+
+  it("reads each report's rows and API-equivalent figure in one snapshot", async () => {
+    const { companyId, agentId } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Task", status: "todo", priority: "medium",
+      issueNumber: 1, identifier: "T-1" });
+    // Reads made on the outer handle, outside withAccountingReadSnapshot, fail.
+    const outsideSnapshot = () => { throw new Error("read outside the accounting snapshot"); };
+    const snapshotOnly = new Proxy(db, { get: (target, key, receiver) =>
+      ["select", "execute"].includes(key as string) ? outsideSnapshot : Reflect.get(target, key, receiver) });
+    const costs = costService(snapshotOnly);
+    await expect(costs.byAgent(companyId)).resolves.toBeDefined();
+    await expect(costs.byProject(companyId)).resolves.toBeDefined();
+    await expect(costs.issueTreeSummary(companyId, issueId)).resolves.toBeDefined();
   });
 
   it("adds the figure to a task's cost summary, including its sub-tasks", async () => {
