@@ -102,6 +102,16 @@ describe("parseOpenCodeJsonl", () => {
     expect(isOpenCodeUnknownSessionError("", "unknown session id")).toBe(true);
     expect(isOpenCodeUnknownSessionError("all good", "")).toBe(false);
   });
+
+  it("ignores tool output but keeps error events when checking for a lost session", () => {
+    const toolOutput = JSON.stringify({
+      type: "tool_use",
+      part: { type: "tool", tool: "read", state: { status: "completed", output: "Session not found: s_123" } },
+    });
+    const errorEvent = JSON.stringify({ type: "error", error: { name: "NotFoundError", data: { message: "gone" } } });
+    expect(isOpenCodeUnknownSessionError(toolOutput, "")).toBe(false);
+    expect(isOpenCodeUnknownSessionError(`${toolOutput}\n${errorEvent}`, "")).toBe(true);
+  });
 });
 
 describe("OpenCode price availability", () => {
