@@ -101,7 +101,12 @@ For a mailbox wake, set `includeAssignment` to true when the tool supports it.
 The authenticated response then includes the same authorized `assignment` as
 `paperclip_grok_read`, saving one tool call. The webhook carries only references.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
-separately with `paperclip_grok_accept`.
+separately with `paperclip_grok_accept`. When the Runner is connected,
+Paperclip can wait up to twelve seconds for the acceptance receipt. If the
+call returns pending, check the original request ID with
+`paperclip_grok_operation_status` before starting work. Never send a second
+accept request with a new ID.
+
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
 Paperclip keeps new comments and asynchronous operation receipts durable without
@@ -115,11 +120,18 @@ admission and a new assignment wake.
 If a tool returns pending, poll `paperclip_grok_operation_status` with the same
 assignment and request IDs for its durable outcome. Do not repeat it under a new
 ID or perform dependent work first. An unknown outcome requires reconciliation.
-Use the context supplied with the assignment. Drain `paperclip_grok_inbox` at
-safe boundaries and before reporting completion. Use `get_task_history` when
-you need more context for the current task or the inbox contains unread
-`follow_up` feedback for this assignment. Incorporate that feedback before
-finishing.
+For a short self-contained reply, check `paperclip_grok_inbox` once just before
+reporting. For longer work, also check after substantial steps where feedback
+can change your next action. Resume from the last processed `nextCursor` for
+the current binding and generation, or zero initially. Continue paging only
+when the page contains 50 items and the cursor advances. Stop work for any
+fenced assignment. Use `get_task_history` when you need more context or find
+unread `follow_up` feedback for the current assignment. Incorporate that
+feedback before finishing.
+
+Follow the current assignment's instructions if an older routine gives
+different inbox or completion steps. **Copy routine instructions** in Runtime
+can refresh the Bot's existing routine with the same connection and webhook.
 
 In a Grok conversation, use the task UUID from authorized results to read
 another task's posted comments. When the assignment offers `search_api` and
@@ -139,7 +151,9 @@ Prefer one call to `paperclip_grok_finish` to report and finish. Provide
 `reportRequestId`, a distinct `requestId` for the finish, and a `report` with
 `name` set to `paperclip_finish` or `paperclip_block` and the tool's
 `arguments`. Omit `result`. Runner must accept the report before Paperclip
-submits the finish.
+submits the finish. Paperclip can wait up to twelve seconds for the report
+receipt when the Runner is connected. An accepted report within that window
+lets the same call submit the finish.
 
 If the call returns `phase: "report"` and `status: "pending"`, check the report
 request ID with `paperclip_grok_operation_status`. When the report is accepted,

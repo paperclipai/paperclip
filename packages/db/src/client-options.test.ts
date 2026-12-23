@@ -1,6 +1,8 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  accountingDb,
+  closeAccountingDb,
   closeHealthDb,
   closeLivenessDb,
   closeRegisteredClients,
@@ -240,10 +242,14 @@ describe("createDb container pool wiring", () => {
       const runEvents = runEventsDb(db);
       expect(runEvents.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.runEvents);
       expect(runEvents.$client.options.connection?.application_name).toBe("paperclip-run-events");
+      const accounting = accountingDb(db);
+      expect(accounting.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.accounting);
+      expect(accounting.$client.options.connection?.application_name).toBe("paperclip-accounting");
     } finally {
       await closeLivenessDb(db, 1);
       await closeHealthDb(db, 1);
       await closeRunEventsDb(db, 1);
+      await closeAccountingDb(db, 1);
       await db.$client.end();
     }
   });
@@ -271,6 +277,35 @@ describe("createDb container pool wiring", () => {
 
       await openOwner.$client.end({ timeout: 1 });
       expect(runEventsDb(openOwner)).toBe(pool);
+      await expect(pool.$client`select 1`).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
+    } finally {
+      await closeRegisteredClients(url, { scope: "database" });
+    }
+  });
+
+  it("isolates accountingDb lifecycle, guards post-close creation, and preserves non-owner clients", async () => {
+    const url = "postgres://fixture:fixture@127.0.0.1:1/accounting_pool_lifetime";
+    try {
+      const closedOwner = createDb(url);
+      await closeAccountingDb(closedOwner, 1);
+      expect(() => accountingDb(closedOwner)).toThrow("accounting_pool_closed");
+
+      const openOwner = createDb(url);
+      const pool = accountingDb(openOwner);
+      expect(pool).not.toBe(openOwner);
+      expect(accountingDb(openOwner)).toBe(pool);
+      expect(accountingDb(pool)).toBe(pool);
+      expect(pool.$client.options.max).toBe(PRIVATE_POOL_MAX_CONNECTIONS.accounting);
+      expect(pool.$client.options.connection?.application_name).toBe("paperclip-accounting");
+
+      const wrapper = drizzle(openOwner.$client) as unknown as Db;
+      expect(accountingDb(wrapper)).toBe(wrapper);
+      const testDouble = {} as Db;
+      await closeAccountingDb(testDouble, 1);
+      expect(accountingDb(testDouble)).toBe(testDouble);
+
+      await openOwner.$client.end({ timeout: 1 });
+      expect(accountingDb(openOwner)).toBe(pool);
       await expect(pool.$client`select 1`).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
     } finally {
       await closeRegisteredClients(url, { scope: "database" });

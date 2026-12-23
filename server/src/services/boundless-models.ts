@@ -46,7 +46,8 @@ function isHarnessCatalogModel(model: {
   name?: unknown;
   serving?: unknown;
   supports?: unknown;
-}): model is { id: string; name?: unknown } {
+  access?: unknown;
+}): model is { id: string; name?: unknown; access?: unknown } {
   if (typeof model.id !== "string" || !model.id.includes("/")) return false;
   if (model.serving === false) return false;
   // Boundless System One models (such as Laya) omit tool-use and cannot act as a harness model.
@@ -59,7 +60,7 @@ function startCatalogFetch(): Promise<AdapterModel[]> {
   const request = (async () => {
     const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
     let body: {
-      data?: Array<{ id?: unknown; name?: unknown; serving?: unknown; supports?: unknown }>;
+      data?: Array<{ id?: unknown; name?: unknown; serving?: unknown; supports?: unknown; access?: unknown }>;
     };
     try {
       const response = await fetch(CATALOG_URL, { redirect: "error", signal });
@@ -81,11 +82,15 @@ function startCatalogFetch(): Promise<AdapterModel[]> {
     if (!Array.isArray(body.data)) {
       throw new Error("Boundless returned an invalid model catalog.");
     }
-    const models = body.data.flatMap((model) =>
-      isHarnessCatalogModel(model)
-        ? [{ id: model.id, label: typeof model.name === "string" && model.name.trim() ? model.name : model.id }]
-        : [],
-    );
+    const models = body.data.flatMap((model) => {
+      if (!isHarnessCatalogModel(model)) return [];
+      const access = typeof model.access === "string" && model.access.trim() ? model.access.trim() : undefined;
+      return [{
+        id: model.id,
+        label: typeof model.name === "string" && model.name.trim() ? model.name : model.id,
+        ...(access ? { access } : {}),
+      }];
+    });
     const now = Date.now();
     cached = {
       freshUntil: now + CATALOG_FRESH_TTL_MS,

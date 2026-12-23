@@ -14,6 +14,152 @@ import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { trackRunIntake } from "./run-intake-stall-watch.js";
+import { executeUnsafeSql, getUnsafeSqlClient, preparedStatement } from "./prepared-statements.js";
+
+function serializeJsonbParam(payload: Record<string, unknown> | null | undefined): string | null {
+  if (!payload) return null;
+  const mapped = heartbeatRunEvents.payload.mapToDriverValue(payload);
+  return typeof mapped === "string" ? mapped : JSON.stringify(mapped);
+}
+
+const BOUND_RUN_ISSUE_ID_RAW_SQL = `coalesce("native_issue_id"::text, "issue_id"::text,
+  case when jsonb_typeof("context_snapshot"->'issueId') = 'string'
+    then nullif(btrim("context_snapshot"->>'issueId'), '') end,
+  case when jsonb_typeof("context_snapshot"->'taskId') = 'string'
+    then nullif(btrim("context_snapshot"->>'taskId'), '') end)`;
+
+const nativeLockProbeSqlCache = new Map<number, string>();
+
+function getNativeLockProbeSql(probes: boolean, needRuntimeMode: boolean, needIssueId: boolean, needXid: boolean): string {
+  const key = (probes ? 1 : 0) | (needRuntimeMode ? 2 : 0) | (needIssueId ? 4 : 0) | (needXid ? 8 : 0);
+  let text = nativeLockProbeSqlCache.get(key);
+  if (!text) {
+    const cols = `"company_id", "agent_id", ("native_source_cursors" ->> $1)::bigint as "source_cursor"${
+      needRuntimeMode ? `, "runtime_mode"` : ""}${
+      needIssueId ? `, ${BOUND_RUN_ISSUE_ID_RAW_SQL} as "issue_id"` : ""}${
+      needXid ? `, pg_current_xact_id()::text as "xid"` : ""}`;
+    text = probes
+      ? `with "snapshot_run" as (select "next_event_seq" from "heartbeat_runs" where "id" = $2),
+          "locked_run" as (select ${cols}, "next_event_seq" from "heartbeat_runs" where "id" = $2 for no key update)
+        select "locked_run".*, "locked_run"."next_event_seq" = (select "next_event_seq" from "snapshot_run") as "probe_current",
+          exists (select 1 from heartbeat_run_events where run_id = $2 and (source_event_id = $3
+            or (source_instance_id = $1 and source_seq = $4::bigint))) as "replay_found"
+        from "locked_run"`
+      : `select ${cols} from "heartbeat_runs" where "id" = $2 for no key update`;
+    nativeLockProbeSqlCache.set(key, text);
+  }
+  return text;
+}
+
+const SELECT_REPLAYED_NATIVE_EVENT_SQL = `select * from heartbeat_run_events
+  where run_id = $1::uuid and (source_event_id = $2::text
+    or (source_instance_id = $3::text and source_seq = $4::bigint))
+  limit 1`;
+
+const APPEND_NATIVE_EVENT_INSERT_CTE = `appended as (
+    insert into heartbeat_run_events
+      (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+        source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
+    select $2::uuid, $1::uuid, $3::uuid, seq,
+      $8::text, $9::text, $10::text, $11::text, $12::text, $13::jsonb,
+      $4::text, $5::text, $6::bigint, $14::text, $15::integer
+    from allocated
+    returning *
+  )`;
+
+const APPEND_NATIVE_EVENT_IN_ORDER_SAME_CURSOR_SQL = `
+  with existing as (
+    select * from heartbeat_run_events
+    where run_id = $1::uuid and (source_event_id = $5::text
+      or (source_instance_id = $4::text and source_seq = $6::bigint))
+    limit 1
+  ), allocated as (
+    update heartbeat_runs
+    set next_event_seq = next_event_seq + 1,
+        updated_at = $7::timestamptz
+    where id = $1::uuid and not exists (select 1 from existing)
+    returning next_event_seq - 1 as seq
+  ), ${APPEND_NATIVE_EVENT_INSERT_CTE}
+  select true as appended, event.* from appended event
+  union all
+  select false as appended, event.* from existing event`;
+
+const APPEND_NATIVE_EVENT_IN_ORDER_ADVANCE_CURSOR_SQL = `
+  with existing as (
+    select * from heartbeat_run_events
+    where run_id = $1::uuid and (source_event_id = $5::text
+      or (source_instance_id = $4::text and source_seq = $6::bigint))
+    limit 1
+  ), allocated as (
+    update heartbeat_runs
+    set next_event_seq = next_event_seq + 1,
+        updated_at = $7::timestamptz,
+        native_source_cursors = jsonb_set(
+          coalesce(native_source_cursors, '{}'::jsonb), array[$4::text], to_jsonb($16::bigint))
+    where id = $1::uuid and not exists (select 1 from existing)
+    returning next_event_seq - 1 as seq
+  ), ${APPEND_NATIVE_EVENT_INSERT_CTE}
+  select true as appended, event.* from appended event
+  union all
+  select false as appended, event.* from existing event`;
+
+const APPEND_NATIVE_EVENT_RECOUNT_CURSOR_SQL = `
+  with existing as (
+    select * from heartbeat_run_events
+    where run_id = $1::uuid and (source_event_id = $5::text
+      or (source_instance_id = $4::text and source_seq = $6::bigint))
+    limit 1
+  ), retained as (
+    select count(*) as retained_count, max(source_seq) as retained_max
+    from heartbeat_run_events
+    where run_id = $1::uuid and source_instance_id = $4::text and source_seq >= 1
+  ), allocated as (
+    update heartbeat_runs
+    set next_event_seq = next_event_seq + 1,
+        updated_at = $7::timestamptz,
+        native_source_cursors = case
+          when retained.retained_count + $16::integer
+            = greatest(coalesce(retained.retained_max, 0), $17::bigint)
+          then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb), array[$4::text],
+            to_jsonb(retained.retained_count + $16::integer))
+          else coalesce(native_source_cursors, '{}'::jsonb) - $4::text end
+    from retained
+    where id = $1::uuid and not exists (select 1 from existing)
+    returning next_event_seq - 1 as seq
+  ), ${APPEND_NATIVE_EVENT_INSERT_CTE}
+  select true as appended, event.*, retained.* from appended event cross join retained
+  union all
+  select false as appended, event.*, retained.* from existing event cross join retained`;
+
+const LOCK_BATCH_RUN_SQL = `select "company_id", "agent_id", ("native_source_cursors" ->> $2::text)::bigint as "source_cursor"
+  from "heartbeat_runs" where "id" = $1::uuid for no key update`;
+
+const CHECK_BATCH_REPLAYED_SQL = `select exists (
+  select 1 from heartbeat_run_events where run_id = $1::uuid and (
+    source_event_id = any(array(select jsonb_array_elements_text($2::jsonb)))
+    or (source_instance_id = $3::text and source_seq > $4::bigint))) as replayed`;
+
+const INSERT_BATCH_NATIVE_EVENTS_SQL = `
+  with allocated as (
+    update heartbeat_runs
+    set next_event_seq = next_event_seq + $5::integer,
+        updated_at = $6::timestamptz,
+        native_source_cursors = jsonb_set(coalesce(native_source_cursors, '{}'::jsonb),
+          array[$4::text], to_jsonb($7::bigint))
+    where id = $1::uuid
+    returning next_event_seq - $5::integer as first_seq
+  )
+  insert into heartbeat_run_events
+    (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+      source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
+  select $2::uuid, $1::uuid, $3::uuid, allocated.first_seq + event.ordinal - 1,
+    event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
+    event.value ->> 'message', (event.value ->> 'payload')::jsonb,
+    $4::text, event.value ->> 'sourceEventId', (event.value ->> 'sourceSeq')::bigint,
+    event.value ->> 'sourcePayloadSha256', (event.value ->> 'protocolSchemaVersion')::integer
+  from allocated cross join jsonb_array_elements($8::jsonb) with ordinality as event(value, ordinal)
+  order by event.ordinal
+  returning *`;
 
 export const RETRY_EXHAUSTION_MESSAGE_PREFIX = "Bounded retry exhausted";
 
@@ -282,9 +428,13 @@ async function appendRunEventBatch(
       return receipts;
     };
     if (wakes.some(wake => Object.values(wake).some(Boolean))) return finish(await appendOneByOne());
-    const [run] = await tx.execute<{ company_id: string; agent_id: string; source_cursor: string | number | null }>(
-      sql`select "company_id", "agent_id", ("native_source_cursors" ->> ${source.sourceInstanceId})::bigint as "source_cursor"
-        from "heartbeat_runs" where "id" = ${first.runId} for no key update`);
+    const unsafeClient = getUnsafeSqlClient(tx);
+    const [run] = unsafeClient
+      ? await executeUnsafeSql<{ company_id: string; agent_id: string; source_cursor: string | number | null }>(
+          unsafeClient, LOCK_BATCH_RUN_SQL, [first.runId, source.sourceInstanceId])
+      : await tx.execute<{ company_id: string; agent_id: string; source_cursor: string | number | null }>(
+          sql`select "company_id", "agent_id", ("native_source_cursors" ->> ${source.sourceInstanceId})::bigint as "source_cursor"
+            from "heartbeat_runs" where "id" = ${first.runId} for no key update`);
     if (!run || run.company_id !== first.companyId || run.agent_id !== first.agentId) {
       throw new Error("heartbeat_run_event_binding_mismatch");
     }
@@ -292,10 +442,13 @@ async function appendRunEventBatch(
     const continuesCursor = cursor !== null && inputs.every((input, index) => input.nativeSource!.sourceSeq === cursor + index + 1);
     if (!continuesCursor) return finish(await appendOneByOne());
     const eventIds = JSON.stringify(inputs.map(input => input.nativeSource!.sourceEventId));
-    const [replayed] = await tx.execute<{ replayed: boolean }>(sql`select exists (
-      select 1 from heartbeat_run_events where run_id = ${first.runId} and (
-        source_event_id = any(array(select jsonb_array_elements_text(${eventIds}::jsonb)))
-        or (source_instance_id = ${source.sourceInstanceId} and source_seq > ${cursor}::bigint))) as replayed`);
+    const [replayed] = unsafeClient
+      ? await executeUnsafeSql<{ replayed: boolean }>(
+          unsafeClient, CHECK_BATCH_REPLAYED_SQL, [first.runId, eventIds, source.sourceInstanceId, String(cursor)])
+      : await tx.execute<{ replayed: boolean }>(sql`select exists (
+          select 1 from heartbeat_run_events where run_id = ${first.runId} and (
+            source_event_id = any(array(select jsonb_array_elements_text(${eventIds}::jsonb)))
+            or (source_instance_id = ${source.sourceInstanceId} and source_seq > ${cursor}::bigint))) as replayed`);
     if (replayed?.replayed) return finish(await appendOneByOne());
     const rows = JSON.stringify(inputs.map(input => ({
       eventType: input.eventType, stream: input.stream ?? null, level: input.level ?? null, color: input.color ?? null,
@@ -306,28 +459,33 @@ async function appendRunEventBatch(
       protocolSchemaVersion: input.nativeSource!.protocolSchemaVersion,
     })));
     const lastSeq = cursor + inputs.length;
-    const inserted = await tx.execute<Record<string, unknown>>(sql`
-      with allocated as (
-        update heartbeat_runs
-        set next_event_seq = next_event_seq + ${inputs.length}::integer,
-            updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)},
-            native_source_cursors = jsonb_set(coalesce(native_source_cursors, '{}'::jsonb),
-              array[${source.sourceInstanceId}::text], to_jsonb(${lastSeq}::bigint))
-        where id = ${first.runId}
-        returning next_event_seq - ${inputs.length}::integer as first_seq
-      )
-      insert into heartbeat_run_events
-        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
-          source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
-      select ${first.companyId}::uuid, ${first.runId}::uuid, ${first.agentId}::uuid, allocated.first_seq + event.ordinal - 1,
-        event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
-        event.value ->> 'message', (event.value ->> 'payload')::jsonb,
-        ${source.sourceInstanceId}::text, event.value ->> 'sourceEventId', (event.value ->> 'sourceSeq')::bigint,
-        event.value ->> 'sourcePayloadSha256', (event.value ->> 'protocolSchemaVersion')::integer
-      from allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
-      order by event.ordinal
-      returning *
-    `);
+    const inserted = unsafeClient
+      ? await executeUnsafeSql<Record<string, unknown>>(
+          unsafeClient,
+          INSERT_BATCH_NATIVE_EVENTS_SQL,
+          [first.runId, first.companyId, first.agentId, source.sourceInstanceId, inputs.length, new Date().toISOString(), String(lastSeq), rows])
+      : await tx.execute<Record<string, unknown>>(sql`
+          with allocated as (
+            update heartbeat_runs
+            set next_event_seq = next_event_seq + ${inputs.length}::integer,
+                updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)},
+                native_source_cursors = jsonb_set(coalesce(native_source_cursors, '{}'::jsonb),
+                  array[${source.sourceInstanceId}::text], to_jsonb(${lastSeq}::bigint))
+            where id = ${first.runId}
+            returning next_event_seq - ${inputs.length}::integer as first_seq
+          )
+          insert into heartbeat_run_events
+            (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+              source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
+          select ${first.companyId}::uuid, ${first.runId}::uuid, ${first.agentId}::uuid, allocated.first_seq + event.ordinal - 1,
+            event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
+            event.value ->> 'message', (event.value ->> 'payload')::jsonb,
+            ${source.sourceInstanceId}::text, event.value ->> 'sourceEventId', (event.value ->> 'sourceSeq')::bigint,
+            event.value ->> 'sourcePayloadSha256', (event.value ->> 'protocolSchemaVersion')::integer
+          from allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
+          order by event.ordinal
+          returning *
+        `);
     if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_not_persisted");
     const bySourceSeq = new Map(inserted.map(raw => [Number(raw.source_seq), decodeRunEventRow(raw)]));
     return finish(inputs.map(input => ({
@@ -496,21 +654,42 @@ async function appendNativeSourceEvent(
   // checkpoints, that are written for the same run while events stream.
   // Only progress needs the task binding. Other native/recovery events
   // must not read a potentially large context snapshot to append a log.
-  const replayed = sql`run_id = ${input.runId} and (source_event_id = ${source.sourceEventId}
-    or (source_instance_id = ${source.sourceInstanceId} and source_seq = ${source.sourceSeq}))`;
+  const unsafeClient = getUnsafeSqlClient(tx);
   const probes = wakes.reassessment || wakes.progress || wakes.response || wakes.retention;
-  const columns = sql`"company_id", "agent_id", ("native_source_cursors" ->> ${source.sourceInstanceId})::bigint as "source_cursor"${
-    wakes.progress || wakes.response || wakes.reassessment ? sql`, "runtime_mode"` : sql.empty()}${
-    wakes.progress ? sql`, ${boundRunIssueIdSql()} as "issue_id"` : sql.empty()}${
-    Object.values(wakes).some(Boolean) ? sql`, pg_current_xact_id()::text as "xid"` : sql.empty()}`;
-  const [run] = await tx.execute<{ company_id: string; agent_id: string; source_cursor: string | number | null;
-    runtime_mode?: string | null; issue_id?: string | null; xid?: string; probe_current?: boolean; replay_found?: boolean }>(probes
-    ? sql`with "snapshot_run" as (select "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId}),
-        "locked_run" as (select ${columns}, "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId} for no key update)
-      select "locked_run".*, "locked_run"."next_event_seq" = (select "next_event_seq" from "snapshot_run") as "probe_current",
-        exists (select 1 from heartbeat_run_events where ${replayed}) as "replay_found"
-      from "locked_run"`
-    : sql`select ${columns} from "heartbeat_runs" where "id" = ${input.runId} for no key update`);
+  const needRuntimeMode = wakes.progress || wakes.response || wakes.reassessment;
+  const needXid = wakes.recovery || wakes.reassessment || wakes.progress || wakes.response || wakes.retention;
+  type LockedRunRow = {
+    company_id: string;
+    agent_id: string;
+    source_cursor: string | number | null;
+    runtime_mode?: string | null;
+    issue_id?: string | null;
+    xid?: string;
+    probe_current?: boolean;
+    replay_found?: boolean;
+  };
+  let run: LockedRunRow | undefined;
+  if (unsafeClient) {
+    const lockSql = getNativeLockProbeSql(probes, needRuntimeMode, wakes.progress, needXid);
+    const lockParams = probes
+      ? [source.sourceInstanceId, input.runId, source.sourceEventId, String(source.sourceSeq)]
+      : [source.sourceInstanceId, input.runId];
+    [run] = await executeUnsafeSql<LockedRunRow>(unsafeClient, lockSql, lockParams);
+  } else {
+    const replayed = sql`run_id = ${input.runId} and (source_event_id = ${source.sourceEventId}
+      or (source_instance_id = ${source.sourceInstanceId} and source_seq = ${source.sourceSeq}))`;
+    const columns = sql`"company_id", "agent_id", ("native_source_cursors" ->> ${source.sourceInstanceId})::bigint as "source_cursor"${
+      needRuntimeMode ? sql`, "runtime_mode"` : sql.empty()}${
+      wakes.progress ? sql`, ${boundRunIssueIdSql()} as "issue_id"` : sql.empty()}${
+      needXid ? sql`, pg_current_xact_id()::text as "xid"` : sql.empty()}`;
+    [run] = await tx.execute<LockedRunRow>(probes
+      ? sql`with "snapshot_run" as (select "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId}),
+          "locked_run" as (select ${columns}, "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId} for no key update)
+        select "locked_run".*, "locked_run"."next_event_seq" = (select "next_event_seq" from "snapshot_run") as "probe_current",
+          exists (select 1 from heartbeat_run_events where ${replayed}) as "replay_found"
+        from "locked_run"`
+      : sql`select ${columns} from "heartbeat_runs" where "id" = ${input.runId} for no key update`);
+  }
   if (!run || run.company_id !== input.companyId || run.agent_id !== input.agentId) {
     throw new Error("heartbeat_run_event_binding_mismatch");
   }
@@ -532,8 +711,13 @@ async function appendNativeSourceEvent(
   if (reassessment || progress || response || wakes.retention) {
     // A wake is registered before the write it announces, and a replayed
     // event registers none. So these events look for their replay first.
-    const [existing] = knownNew ? []
-      : await tx.execute<Record<string, unknown>>(sql`select * from heartbeat_run_events where ${replayed} limit 1`);
+    const [existing] = knownNew
+      ? []
+      : unsafeClient
+        ? await executeUnsafeSql<Record<string, unknown>>(
+            unsafeClient, SELECT_REPLAYED_NATIVE_EVENT_SQL, [input.runId, source.sourceEventId, source.sourceInstanceId, String(source.sourceSeq)])
+        : await tx.execute<Record<string, unknown>>(sql`select * from heartbeat_run_events where run_id = ${input.runId} and (source_event_id = ${source.sourceEventId}
+            or (source_instance_id = ${source.sourceInstanceId} and source_seq = ${source.sourceSeq})) limit 1`);
     if (existing) {
       const row = decodeRunEventRow(existing);
       if (row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
@@ -549,53 +733,90 @@ async function appendNativeSourceEvent(
   // `existing` and `retained` read the snapshot from before this statement's
   // own insert. A replayed event reserves no sequence and inserts nothing.
   const counted = source.sourceSeq >= 1 ? 1 : 0;
-  const cursorKey = sql`array[${source.sourceInstanceId}::text]`;
-  // An in-order event keeps the cursor without reading other events. Any
-  // other event recounts the source: it stores the cursor when the source has
-  // no gap and removes it otherwise, so the event that fills a gap recounts.
-  const cursorUpdate = inOrderCursor !== null
-    ? (inOrderCursor === storedCursor ? sql.empty() : sql`, native_source_cursors = jsonb_set(
-        coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey}, to_jsonb(${inOrderCursor}::bigint))`)
-    : sql`, native_source_cursors = case
-        when retained.retained_count + ${counted}::integer
-          = greatest(coalesce(retained.retained_max, 0), ${counted ? source.sourceSeq : 0}::bigint)
-        then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey},
-          to_jsonb(retained.retained_count + ${counted}::integer))
-        else coalesce(native_source_cursors, '{}'::jsonb) - ${source.sourceInstanceId}::text end`;
-  const [result] = await tx.execute<Record<string, unknown>>(sql`
-    with existing as (
-      select * from heartbeat_run_events where ${replayed} limit 1
-    )${inOrderCursor !== null ? sql.empty() : sql`, retained as (
-      select count(*) as retained_count, max(source_seq) as retained_max
-      from heartbeat_run_events
-      where run_id = ${input.runId} and source_instance_id = ${source.sourceInstanceId} and source_seq >= 1
-    )`}, allocated as (
-      update heartbeat_runs
-      set next_event_seq = next_event_seq + 1,
-          updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}${cursorUpdate}
-      ${inOrderCursor !== null ? sql.empty() : sql`from retained`}
-      where id = ${input.runId} and not exists (select 1 from existing)
-      returning next_event_seq - 1 as seq
-    ), appended as (
-      insert into heartbeat_run_events
-        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
-          source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
-      select ${input.companyId}::uuid, ${input.runId}::uuid, ${input.agentId}::uuid, seq,
-        ${input.eventType}::text, ${input.stream ?? null}::text, ${input.level ?? null}::text,
-        ${input.color ?? null}::text, ${input.message ?? null}::text,
-        ${sql.param(input.payload ?? null, heartbeatRunEvents.payload)}::jsonb,
-        ${source.sourceInstanceId}::text, ${source.sourceEventId}::text, ${source.sourceSeq}::bigint,
-        ${sourceHash}::text, ${source.protocolSchemaVersion}::integer
-      from allocated
-      returning *
-    )${inOrderCursor !== null ? sql`
-    select true as appended, event.* from appended event
-    union all
-    select false as appended, event.* from existing event` : sql`
-    select true as appended, event.*, retained.* from appended event cross join retained
-    union all
-    select false as appended, event.*, retained.* from existing event cross join retained`}
-  `);
+  let result: Record<string, unknown> | undefined;
+  if (unsafeClient) {
+    const baseParams: unknown[] = [
+      input.runId,
+      input.companyId,
+      input.agentId,
+      source.sourceInstanceId,
+      source.sourceEventId,
+      String(source.sourceSeq),
+      new Date().toISOString(),
+      input.eventType,
+      input.stream ?? null,
+      input.level ?? null,
+      input.color ?? null,
+      input.message ?? null,
+      serializeJsonbParam(input.payload),
+      sourceHash,
+      source.protocolSchemaVersion,
+    ];
+    if (inOrderCursor !== null) {
+      if (inOrderCursor === storedCursor) {
+        [result] = await executeUnsafeSql<Record<string, unknown>>(
+          unsafeClient, APPEND_NATIVE_EVENT_IN_ORDER_SAME_CURSOR_SQL, baseParams);
+      } else {
+        baseParams.push(String(inOrderCursor));
+        [result] = await executeUnsafeSql<Record<string, unknown>>(
+          unsafeClient, APPEND_NATIVE_EVENT_IN_ORDER_ADVANCE_CURSOR_SQL, baseParams);
+      }
+    } else {
+      baseParams.push(counted, String(counted ? source.sourceSeq : 0));
+      [result] = await executeUnsafeSql<Record<string, unknown>>(
+        unsafeClient, APPEND_NATIVE_EVENT_RECOUNT_CURSOR_SQL, baseParams);
+    }
+  } else {
+    const replayed = sql`run_id = ${input.runId} and (source_event_id = ${source.sourceEventId}
+      or (source_instance_id = ${source.sourceInstanceId} and source_seq = ${source.sourceSeq}))`;
+    const cursorKey = sql`array[${source.sourceInstanceId}::text]`;
+    // An in-order event keeps the cursor without reading other events. Any
+    // other event recounts the source: it stores the cursor when the source has
+    // no gap and removes it otherwise, so the event that fills a gap recounts.
+    const cursorUpdate = inOrderCursor !== null
+      ? (inOrderCursor === storedCursor ? sql.empty() : sql`, native_source_cursors = jsonb_set(
+          coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey}, to_jsonb(${inOrderCursor}::bigint))`)
+      : sql`, native_source_cursors = case
+          when retained.retained_count + ${counted}::integer
+            = greatest(coalesce(retained.retained_max, 0), ${counted ? source.sourceSeq : 0}::bigint)
+          then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey},
+            to_jsonb(retained.retained_count + ${counted}::integer))
+          else coalesce(native_source_cursors, '{}'::jsonb) - ${source.sourceInstanceId}::text end`;
+    [result] = await tx.execute<Record<string, unknown>>(sql`
+      with existing as (
+        select * from heartbeat_run_events where ${replayed} limit 1
+      )${inOrderCursor !== null ? sql.empty() : sql`, retained as (
+        select count(*) as retained_count, max(source_seq) as retained_max
+        from heartbeat_run_events
+        where run_id = ${input.runId} and source_instance_id = ${source.sourceInstanceId} and source_seq >= 1
+      )`}, allocated as (
+        update heartbeat_runs
+        set next_event_seq = next_event_seq + 1,
+            updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}${cursorUpdate}
+        ${inOrderCursor !== null ? sql.empty() : sql`from retained`}
+        where id = ${input.runId} and not exists (select 1 from existing)
+        returning next_event_seq - 1 as seq
+      ), appended as (
+        insert into heartbeat_run_events
+          (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload,
+            source_instance_id, source_event_id, source_seq, source_payload_sha256, protocol_schema_version)
+        select ${input.companyId}::uuid, ${input.runId}::uuid, ${input.agentId}::uuid, seq,
+          ${input.eventType}::text, ${input.stream ?? null}::text, ${input.level ?? null}::text,
+          ${input.color ?? null}::text, ${input.message ?? null}::text,
+          ${sql.param(input.payload ?? null, heartbeatRunEvents.payload)}::jsonb,
+          ${source.sourceInstanceId}::text, ${source.sourceEventId}::text, ${source.sourceSeq}::bigint,
+          ${sourceHash}::text, ${source.protocolSchemaVersion}::integer
+        from allocated
+        returning *
+      )${inOrderCursor !== null ? sql`
+      select true as appended, event.* from appended event
+      union all
+      select false as appended, event.* from existing event` : sql`
+      select true as appended, event.*, retained.* from appended event cross join retained
+      union all
+      select false as appended, event.*, retained.* from existing event cross join retained`}
+    `);
+  }
   if (!result) throw new Error("heartbeat_run_event_not_persisted");
   const row = decodeRunEventRow(result);
   const appended = result.appended === true;
@@ -694,21 +915,57 @@ async function appendLockedEvent(
   return { row, disposition: "committed" as const, highestContiguousSourceSeq: 0 };
 }
 
-const sourceEvents = (runId: string, sourceInstanceId: string) => and(
-  eq(heartbeatRunEvents.runId, runId),
-  eq(heartbeatRunEvents.sourceInstanceId, sourceInstanceId),
-  sql`${heartbeatRunEvents.sourceSeq} >= 1`,
-);
-
-/** How many events of one source a run retains, and the highest source sequence among them. */
-async function retainedSourceRange(db: Db, runId: string, sourceInstanceId: string) {
-  const [range] = await db
+const retainedSourceRangeStatement = preparedStatement((db: Db) =>
+  db
     .select({
       count: sql<number>`count(*)`.mapWith(Number),
       max: sql<number | null>`max(${heartbeatRunEvents.sourceSeq})`.mapWith(Number),
     })
     .from(heartbeatRunEvents)
-    .where(sourceEvents(runId, sourceInstanceId));
+    .where(and(
+      eq(heartbeatRunEvents.runId, sql.placeholder("runId")),
+      eq(heartbeatRunEvents.sourceInstanceId, sql.placeholder("sourceInstanceId")),
+      sql`${heartbeatRunEvents.sourceSeq} >= 1`,
+    ))
+    .prepare("heartbeat_run_events_retained_source_range"),
+);
+
+const firstSourceEventStatement = preparedStatement((db: Db) =>
+  db
+    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.runId, sql.placeholder("runId")),
+      eq(heartbeatRunEvents.sourceInstanceId, sql.placeholder("sourceInstanceId")),
+      eq(heartbeatRunEvents.sourceSeq, 1),
+    ))
+    .limit(1)
+    .prepare("heartbeat_run_events_first_source_seq"),
+);
+
+const lastContiguousSourceEventStatement = preparedStatement((db: Db) =>
+  db
+    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.runId, sql.placeholder("runId")),
+      eq(heartbeatRunEvents.sourceInstanceId, sql.placeholder("sourceInstanceId")),
+      sql`${heartbeatRunEvents.sourceSeq} >= 1`,
+      sql`not exists (
+        select 1 from heartbeat_run_events next_event
+        where next_event.run_id = heartbeat_run_events.run_id
+          and next_event.source_instance_id = heartbeat_run_events.source_instance_id
+          and next_event.source_seq = heartbeat_run_events.source_seq + 1
+      )`,
+    ))
+    .orderBy(asc(heartbeatRunEvents.sourceSeq))
+    .limit(1)
+    .prepare("heartbeat_run_events_last_contiguous_source_seq"),
+);
+
+/** How many events of one source a run retains, and the highest source sequence among them. */
+async function retainedSourceRange(db: Db, runId: string, sourceInstanceId: string) {
+  const [range] = await retainedSourceRangeStatement(db).execute({ runId, sourceInstanceId });
   return { count: range?.count ?? 0, max: range?.max ?? 0 };
 }
 
@@ -724,23 +981,8 @@ async function contiguousCursor(
 ): Promise<number> {
   if (!range.count) return 0;
   if (range.max === range.count) return range.count;
-  const scope = sourceEvents(runId, sourceInstanceId);
-  const [first] = await db
-    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
-    .from(heartbeatRunEvents)
-    .where(and(scope, eq(heartbeatRunEvents.sourceSeq, 1)))
-    .limit(1);
+  const [first] = await firstSourceEventStatement(db).execute({ runId, sourceInstanceId });
   if (!first) return 0;
-  const [last] = await db
-    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
-    .from(heartbeatRunEvents)
-    .where(and(scope, sql`not exists (
-      select 1 from heartbeat_run_events next_event
-      where next_event.run_id = heartbeat_run_events.run_id
-        and next_event.source_instance_id = heartbeat_run_events.source_instance_id
-        and next_event.source_seq = heartbeat_run_events.source_seq + 1
-    )`))
-    .orderBy(asc(heartbeatRunEvents.sourceSeq))
-    .limit(1);
+  const [last] = await lastContiguousSourceEventStatement(db).execute({ runId, sourceInstanceId });
   return last?.sourceSeq ?? 0;
 }
