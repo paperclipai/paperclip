@@ -16,8 +16,7 @@ import { logger } from "../../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
-import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
+import { isPaperclipCloudConnectorStrategy, LEGACY_OAUTH_BROKER_ID, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import * as remoteHttpFetch from "../../remote-http-fetch.js";
 import { managedConnectorConsentSubject, managedConnectorProfile } from "../oauth/client-settings.js";
 import { oauthConfig } from "../oauth/metadata.js";
@@ -294,7 +293,20 @@ export async function dropQueuedGoogleRevocation(db: Db, companyId: string, id: 
     .where(and(eq(googlePendingRevocations.id, id), eq(googlePendingRevocations.companyId, companyId)));
 }
 
-export async function queueCompanyGoogleRevocations(tx: Db, companyId: string, reason: GoogleRevocationReason, now = new Date()) {
+export interface RemovedInstanceRevocationScope {
+  /** When set, restrict cleanup to this company (used for company-scoped third-party broker plugins). */
+  companyId?: string;
+  /** When set, restrict revocation and content cleanup to grants owned by these broker IDs. */
+  brokerIds?: readonly string[];
+}
+
+export async function queueCompanyGoogleRevocations(
+  tx: Db,
+  companyId: string,
+  reason: GoogleRevocationReason,
+  now = new Date(),
+  options: { brokerIds?: readonly string[] } = {},
+) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.googlePendingRevocation);
   const connections = await tx.select().from(toolConnections)
     .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.authKind, "oauth")));
@@ -308,6 +320,17 @@ export async function queueCompanyGoogleRevocations(tx: Db, companyId: string, r
     const grants = await tx.select().from(connectionGrants)
       .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connection.id)));
     for (const grant of grants) {
+      const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+      const brokerId = target.mode === "managed"
+        ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
+        : undefined;
+      if (
+        reason === "instance_removed"
+        && options.brokerIds
+        && (!brokerId || !options.brokerIds.includes(brokerId))
+      ) {
+        continue;
+      }
       const tokenRef = selectGoogleGrantRevocationSecretRef(grant, target.mode);
       if (!tokenRef) continue;
       const secretId = tokenRef.secretId;
@@ -319,10 +342,6 @@ export async function queueCompanyGoogleRevocations(tx: Db, companyId: string, r
       const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
       if (seen.has(`${secretId}:${version}`)) continue;
       seen.add(`${secretId}:${version}`);
-      const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
-      const brokerId = target.mode === "managed"
-        ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
-        : undefined;
       const id = await insertFromSecret(tx, {
         companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
         secretId, version, reason, ...(brokerId ? { brokerId } : {}), nextAttemptAt: now, now,
@@ -586,19 +605,55 @@ export function createGooglePendingRevocation(db: Db, deps: {
   return { drain, nextDeadline };
 }
 
-export async function revokeGoogleAccessForRemovedInstance(db: Db, removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>) {
+export async function revokeGoogleAccessForRemovedInstance(
+  db: Db,
+  removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>,
+  scope: RemovedInstanceRevocationScope = {},
+) {
   const queued = await db.transaction(async (tx) => {
+    const connectionWhere = scope.companyId
+      ? and(eq(toolConnections.authKind, "oauth"), eq(toolConnections.companyId, scope.companyId))
+      : eq(toolConnections.authKind, "oauth");
     const owners = await tx.selectDistinct({ companyId: toolConnections.companyId }).from(toolConnections)
-      .where(eq(toolConnections.authKind, "oauth"));
+      .where(connectionWhere);
     const all: Array<{ companyId: string; secretId: string; version: number }> = [];
     for (const { companyId } of owners) {
-      for (const entry of await queueCompanyGoogleRevocations(tx as unknown as Db, companyId, "instance_removed")) all.push({ companyId, ...entry });
+      for (const entry of await queueCompanyGoogleRevocations(
+        tx as unknown as Db,
+        companyId,
+        "instance_removed",
+        new Date(),
+        { brokerIds: scope.brokerIds },
+      )) {
+        all.push({ companyId, ...entry });
+      }
     }
     const connections = await tx.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
       .from(toolConnections)
-      .where(eq(toolConnections.authKind, "oauth"));
+      .where(connectionWhere);
     for (const connection of connections) {
       if (!isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)) continue;
+      if (scope.brokerIds) {
+        const grants = await tx.select({
+          status: connectionGrants.status,
+          providerTenant: connectionGrants.providerTenant,
+        }).from(connectionGrants)
+          .where(and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)));
+        const grantBrokerId = (grant: { providerTenant?: { oauth?: { brokerId?: unknown } | null } | null }) => {
+          const raw = grant.providerTenant?.oauth?.brokerId;
+          return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
+        };
+        const hasActiveOtherBrokerGrant = grants.some(
+          (grant) => grant.status === "active" && !scope.brokerIds!.includes(grantBrokerId(grant)),
+        );
+        const hasMatchingBrokerGrant = grants.some(
+          (grant) => scope.brokerIds!.includes(grantBrokerId(grant)),
+        );
+        const allowGrantlessManagedCleanup = grants.length === 0 && scope.brokerIds.includes(LEGACY_OAUTH_BROKER_ID);
+        if (hasActiveOtherBrokerGrant || (!hasMatchingBrokerGrant && !allowGrantlessManagedCleanup)) {
+          continue;
+        }
+      }
       await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "instance_removed");
     }
     return all;

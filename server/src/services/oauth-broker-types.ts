@@ -27,6 +27,8 @@ export type {
   SealedMcpOAuthRelayCallback,
 };
 
+export const LEGACY_OAUTH_BROKER_ID = "legacy";
+
 export const GMAIL_CONNECTOR_SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/gmail.compose",
