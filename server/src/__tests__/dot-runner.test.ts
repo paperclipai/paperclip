@@ -2272,7 +2272,7 @@ describe("durable Dot Runner integration", () => {
       await call("paperclip_grok_tool", { assignmentId, requestId: rejectedId, name: "paperclip_finish",
         arguments: { ...template, summary: answer },
       });
-      await vi.waitFor(async () => expect(await status(rejectedId)).toMatchObject({ status: "completed", isError: true }));
+      await vi.waitFor(async () => expect(await status(rejectedId)).toMatchObject({ status: "rejected" }));
       expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, assignment.runId))).toEqual([]);
       expect(await db.select().from(issueComments).where(and(
         eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id),

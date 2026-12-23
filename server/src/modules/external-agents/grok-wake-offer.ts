@@ -1,6 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
+import { parseObject } from "../../adapters/utils.js";
 import { GROK_CHAT_OFFER_MARKDOWN_KEY } from "../../lib/task-markdown-context.js";
-import { buildNativeModelEnvelope, NATIVE_MODEL_ENVELOPE_SCHEMA, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import {
+  buildNativeModelEnvelope,
+  NATIVE_EXECUTION_INPUT_SCHEMA_V6,
+  NATIVE_MODEL_ENVELOPE_SCHEMA,
+  parseNativeExecutionInput,
+} from "../../vendor/paperclip-runner/index.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
 
 type GrokWakeReceipt = {
@@ -18,9 +24,9 @@ const GROK_DIRECT_CHAT_TOOLS = new Set([
 ]);
 
 function splitGrokTools<T extends { operationId: string }>(tools: readonly T[], immediateIds: ReadonlySet<string>) {
-  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
-  const available = new Set(immediate.map(tool => tool.operationId));
+  const available = new Set(tools.map(tool => tool.operationId));
   if ([...GROK_DIRECT_CHAT_TOOLS].some(id => !available.has(id))) return undefined;
+  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
   const deferredToolIds = tools.filter(tool => !immediateIds.has(tool.operationId)).map(tool => tool.operationId);
   return { tools: immediate, deferredToolIds };
 }
@@ -48,16 +54,23 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
     || typeof noteStart !== "number" || !Number.isSafeInteger(noteStart) || noteStart < 0) return undefined;
 
   let execution: ReturnType<typeof parseNativeExecutionInput>;
-  let admitted: unknown;
+  let admitted: Record<string, unknown>;
   try {
     execution = parseNativeExecutionInput(runnerProfile?.nativeExecutionInput);
-    admitted = JSON.parse(projection.text);
+    admitted = parseObject(JSON.parse(projection.text));
   } catch {
     return undefined;
   }
-  if (execution.provider.kind !== "grok_bot" || ("completionSources" in execution && execution.completionSources)) return undefined;
+  if (execution.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V6
+    || execution.provider.kind !== "grok_bot" || execution.completionSources) return undefined;
   const model = buildNativeModelEnvelope(execution);
-  if (model.schema !== NATIVE_MODEL_ENVELOPE_SCHEMA || !isDeepStrictEqual(admitted, model)) return undefined;
+  const admittedTask = parseObject(admitted.task);
+  const admittedPrompt = admittedTask.prompt;
+  if (model.schema !== NATIVE_MODEL_ENVELOPE_SCHEMA || typeof admittedPrompt !== "string"
+    || !admittedPrompt.endsWith(model.task.prompt)
+    || !isDeepStrictEqual({ ...admitted, task: { ...admittedTask, prompt: model.task.prompt } }, model)) return undefined;
+  const runnerHandoff = admittedPrompt.slice(0, admittedPrompt.length - model.task.prompt.length);
+  if (runnerHandoff && !runnerHandoff.endsWith("\n\n")) return undefined;
 
   const taskPrompt = execution.task.prompt;
   const noteEnd = noteStart + fullNote.trim().length;
@@ -67,15 +80,15 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   const criterionIds = criteria.map(criterion => criterion.id);
   if (!criterionIds.length || !isDeepStrictEqual(projection.completionContract, { revision, criterionIds })) return undefined;
 
-  const contextTools = tools.filter(tool => COMPACT_CHAT_CONTEXT_TOOLS.has(tool.operationId));
-  if (new Set(contextTools.map(tool => tool.operationId)).size !== COMPACT_CHAT_CONTEXT_TOOLS.size
-    || !tools.some(tool => tool.operationId === "paperclip_finish")) return undefined;
+  const preview = splitGrokTools(tools, COMPACT_CHAT_CONTEXT_TOOLS);
+  if (!preview) return undefined;
+  const compactModel = buildNativeModelEnvelope({ ...execution, task: { ...execution.task, prompt } });
+  compactModel.task.prompt = runnerHandoff + compactModel.task.prompt;
 
   return {
     offerView: "compact_direct_chat" as const,
-    text: JSON.stringify(buildNativeModelEnvelope({ ...execution, task: { ...execution.task, prompt } })),
-    tools: contextTools,
-    deferredToolIds: tools.filter(tool => !COMPACT_CHAT_CONTEXT_TOOLS.has(tool.operationId)).map(tool => tool.operationId),
+    text: JSON.stringify(compactModel),
+    ...preview,
     completionInstructions: "If the acceptance receipt supplies feedback status and completionInstructions, follow them. Otherwise check feedback before finishing. " +
       grokAssignmentInboxInstructions(input.assignmentInboxAfter) +
       " For a self-contained text reply with no new follow_up, check each completion criterion. Only when every criterion is satisfied, set replyReport.arguments.summary to the exact reply, set replyReport.arguments.reportedWorkDisposition to completed, set its completionClaim.objectiveSatisfied to true, and give each criterion status satisfied. " +

@@ -76,6 +76,15 @@ describe("Grok direct chat tool preview", () => {
     });
   });
 
+  it("preserves a Runner handoff added before the entire canonical model prompt", () => {
+    const handoff = "A redacted prior session handoff.\n\n";
+    const offer = projectCompact({ projection: {
+      text: JSON.stringify({ ...model, task: { ...model.task, prompt: handoff + model.task.prompt } }),
+      completionContract: { revision: "2", criterionIds: ["A"] },
+    } });
+    expect(JSON.parse(offer!.text).task.prompt).toBe(handoff + JSON.parse(projectCompact()!.text).task.prompt);
+  });
+
   it("keeps the full offer when native input, admitted context, or tool authority differs", () => {
     const completionContract = { revision: "2", criterionIds: ["A"] };
     expect(projectCompact({ runnerProfile: { nativeGrokChatNoteStart: noteStart } })).toBeUndefined();
@@ -85,7 +94,6 @@ describe("Grok direct chat tool preview", () => {
     expect(projectCompact({ projection: { text: JSON.stringify(model), completionContract: { ...completionContract, criterionIds: ["other"] } } })).toBeUndefined();
     expect(projectCompact({ tools: coreTools.slice(1) })).toBeUndefined();
   });
-
 });
 
 describe("maybeIncludeGrokWakeOffer", () => {
