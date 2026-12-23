@@ -12,6 +12,7 @@ import {
 import type { ManagedGoogleRevocationOutcome } from "@paperclipai/shared";
 import { isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { badRequest } from "../../../errors.js";
+import { inUuidArray } from "../../../database-id-filter.js";
 import { logger } from "../../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../../activity-log.js";
@@ -660,9 +661,9 @@ export async function revokeGoogleAccessForRemovedInstanceDetailed(
           scope.companyId
             ? and(
                 eq(connectionGrants.companyId, scope.companyId),
-                inArray(connectionGrants.connectionId, connectionIds),
+                inUuidArray(connectionGrants.connectionId, connectionIds),
               )
-            : inArray(connectionGrants.connectionId, connectionIds),
+            : inUuidArray(connectionGrants.connectionId, connectionIds),
         );
       for (const row of grantRows) {
         const key = `${row.companyId}:${row.connectionId}`;

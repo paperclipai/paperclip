@@ -15,6 +15,7 @@ export interface QualificationConnectorPluginBundle {
   instanceId: string;
   environment: "test";
   jwksJson: string;
+  networkStatsPath: string;
 }
 
 /**
@@ -94,6 +95,7 @@ export async function writeQualificationConnectorPlugin(options: {
     { mode: 0o600 },
   );
 
+  const networkStatsPath = path.join(options.directory, "qualification-connector-network.json");
   const workerConfig = {
     origin: options.connector.origin.replace(/\/+$/, ""),
     instanceId,
@@ -102,6 +104,7 @@ export async function writeQualificationConnectorPlugin(options: {
     sealPrivateKey: options.connector.sealPrivateKey,
     eventSignPrivateKey: eventPrivateJwkD,
     eventKid,
+    networkStatsPath,
   };
 
   const workerSource = `import {
@@ -114,11 +117,45 @@ export async function writeQualificationConnectorPlugin(options: {
   randomUUID,
   sign,
 } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
+import { renameSync, writeFileSync } from "node:fs";
 import { definePlugin, runWorker } from ${JSON.stringify(sdkUrl)};
 
 const CONFIG = ${JSON.stringify(workerConfig)};
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
+
+let workerOutgoingHttpRequests = 0;
+const workerSockets = [];
+
+function persistWorkerNetworkStats() {
+  const payload = JSON.stringify({
+    outgoingHttpRequests: workerOutgoingHttpRequests,
+    nonDatabaseConnections: workerSockets.length,
+    nonDatabaseBytesWritten: workerSockets.reduce((sum, socket) => sum + (socket.bytesWritten || 0), 0),
+  });
+  const tmpPath = CONFIG.networkStatsPath + ".tmp";
+  writeFileSync(tmpPath, payload, { mode: 0o600 });
+  renameSync(tmpPath, CONFIG.networkStatsPath);
+}
+
+const observeWorkerRequest = () => {
+  workerOutgoingHttpRequests += 1;
+  persistWorkerNetworkStats();
+};
+channel("undici:request:create").subscribe(observeWorkerRequest);
+channel("http.client.request.start").subscribe(observeWorkerRequest);
+channel("net.client.socket").subscribe((message) => {
+  const socket = message && message.socket;
+  if (!socket) return;
+  socket.once("connect", () => {
+    workerSockets.push(socket);
+    persistWorkerNetworkStats();
+  });
+  socket.once("close", () => {
+    persistWorkerNetworkStats();
+  });
+});
 
 function parseRawOrPemKey(value, prefix) {
   const trimmed = String(value).trim();
@@ -250,6 +287,7 @@ async function postBroker(pathname, op, extraClaims, extraBody = {}) {
     body: JSON.stringify({ request, ...extraBody }),
   });
   const body = await response.json().catch(() => ({}));
+  persistWorkerNetworkStats();
   if (!response.ok) {
     throw new Error("Qualification broker HTTP " + response.status + ": " + String(body.error ?? "request_failed"));
   }
@@ -382,5 +420,6 @@ runWorker(plugin, import.meta.url);
     instanceId,
     environment,
     jwksJson: JSON.stringify({ keys: [eventPublicJwk] }),
+    networkStatsPath,
   };
 }

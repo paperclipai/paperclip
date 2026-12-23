@@ -510,9 +510,13 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         expect(delivery).toMatchObject({ company_id: company.id, status: "processed", attempts: 1, processed: true,
           normalized_payload: expect.objectContaining({ repository: "maintenance/example", number: 7, merged: true }) });
         expect(acknowledgements).toHaveLength(1);
-        const baseline = server.proxy.queries.length, requestCount = requests.length;
+        const baseline = server.proxy.queries.length, requestCount = requests.length, beforeQuiet = await server.snapshot();
+        expect(beforeQuiet.outgoingHttpRequests).toBeGreaterThanOrEqual(requestCount);
         for (let step = 0; step < 4; step++) { await server.advance(30_000); await server.settled(10); }
+        const afterQuiet = await server.snapshot();
         expect(server.proxy.queries.length).toBe(baseline); expect(requests).toHaveLength(requestCount);
+        expect(afterQuiet.outgoingHttpRequests).toBe(beforeQuiet.outgoingHttpRequests);
+        expect(afterQuiet.network.nonDatabaseBytesWritten).toBe(beforeQuiet.network.nonDatabaseBytesWritten);
         await writeFile(path.join(server.directory, "github-measurement.json"), JSON.stringify({ phase: "ordinary-connection-activation-sealed-event",
           companyId: company.id, connectionId: connection!.id, grantId: grant!.id, delivery, requests, acknowledgements,
           quietClockMs: 120_000, quietQueries: 0, frames: server.proxy.frames,

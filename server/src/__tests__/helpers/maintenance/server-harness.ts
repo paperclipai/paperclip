@@ -209,6 +209,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
           [WEBHOOK_BROKER_EVENT_JWKS_ENV_KEY]: qualificationPlugin!.jwksJson,
           [WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY]: qualificationPlugin!.instanceId,
           [WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY]: qualificationPlugin!.environment,
+          PAPERCLIP_MAINTENANCE_CONNECTOR_NETWORK_STATS: qualificationPlugin!.networkStatsPath,
         } : {}),
         ...(options.controlJwks ? { PAPERCLIP_CLOUD_STACK_ID: "maintenance-stack", PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS: options.controlJwks } : {}),
         ...(options.cloud ? {
