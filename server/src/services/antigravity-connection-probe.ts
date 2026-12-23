@@ -56,8 +56,11 @@ export function antigravityConnectionProbeFailure(companyId: string, error: unkn
     ? "ACPX_ADMISSION_INSTALLATION"
     : undefined;
   const installationReason = sidecarCode ? antigravityInstallationFailureReason(sidecarRejection?.message) : undefined;
+  const rawProviderPack = process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH !== undefined
+    ? process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH
+    : process.env.PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT;
   const providerPackConfigured = sidecarCode
-    ? Boolean(process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH?.trim() || process.env.PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT?.trim())
+    ? Boolean(rawProviderPack?.trim())
     : undefined;
   const detail = sidecarCode
     ? [
