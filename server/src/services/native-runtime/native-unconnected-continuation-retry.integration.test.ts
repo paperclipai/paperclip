@@ -3,9 +3,10 @@ import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import {
   agents,
   companies,
@@ -17,6 +18,7 @@ import {
   issues,
   nativeRunFinalizations,
   nativeRunResults,
+  nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
@@ -32,11 +34,14 @@ import { ensureNativeCompletionContract } from "./completion-contracts.js";
 import * as harnessStorage from "./native-harness-backup-storage.js";
 import * as nativeControllerRecovery from "./native-controller-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import {
   buildNativeHarnessBackupManifest,
   createRunnerdBackend,
   migrateRunnerdStateRootForExecution,
+  nativeProviderRecoveryEvidence,
+  nativeSessionFailureSourceCode,
   resolveNativeHarnessPersistenceProfile,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
@@ -557,6 +562,7 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
       runnerTask,
       migrate,
       ownerOnDisk,
+      remoteRunnerExec,
       identityFor,
       priorCheckpoint,
       priorBytes,
@@ -1189,5 +1195,222 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     await expect(f.migrate()).resolves.toMatchObject({ priorOwnerRetired: false });
     expect(harnessDownloadSpy).toHaveBeenCalledOnce();
     expect(await f.ownerOnDisk()).toBe(f.priorRunId);
+  });
+
+  it.each(["missing_disk", "stale_prior_disk", "stale_prior_disk_with_plugin_receipt"] as const)(
+    "restores own DB replacement-bootstrap checkpoint on warm retry when local root is %s and warm supervisor points to prior run",
+    async (mode) => {
+      const f = await setupContinuationRetry({
+        target: "remote_sandbox",
+        shape: "overlap_empty",
+        lifecycleMode: "warm",
+        withDiskEpoch: false,
+        withDbOwnCheckpoint: false,
+      });
+      await db.insert(environmentLeases).values({
+        companyId: f.companyId,
+        issueId: f.issueId,
+        heartbeatRunId: f.priorRunId,
+        environmentId: f.environmentId,
+        provider: "daytona",
+        providerLeaseId: `sandbox-${f.leaseId}`,
+        status: "active",
+        metadata: { remoteCwd: "/workspace" },
+      });
+
+      const curTmp = await mkdtemp(join(tmpdir(), "own-replacement-cp-"));
+      roots.push(curTmp);
+      const curCp = new DurablePrpControlPlane({
+        stateDirectory: join(curTmp, "control-plane"),
+        identity: f.identityFor(f.currentRunId),
+        expectedRunnerVersion: "0.3.0",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+      curCp.persistRunAttachTemplate(template);
+      curCp.queueCommand("run.prepare", template);
+      curCp.queueCommand("session.open", { reuse: "same_session" });
+      curCp.issueBootstrapTicket(60_000);
+      const curStateBytes = JSON.stringify(curCp.store.state);
+      await curCp.flushCheckpoint();
+      await curCp.stop();
+
+      const ownCheckpoint = captureLegacyDurablePrpCheckpoint(
+        curStateBytes,
+        f.identityFor(f.currentRunId),
+        { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+      );
+      await db.transaction((tx) =>
+        insertMigratedNativeRunnerCheckpoint(
+          tx,
+          { companyId: f.companyId, issueId: f.issueId, runId: f.currentRunId },
+          ownCheckpoint,
+        ),
+      );
+
+      const supervisorDir = join(resolvePaperclipInstanceRoot(), "runtime/paperclip-runner/sessions");
+      await mkdir(supervisorDir, { recursive: true, mode: 0o700 });
+      const supervisorPath = join(supervisorDir, `${basename(f.root)}.json`);
+      await writeFile(
+        supervisorPath,
+        JSON.stringify({
+          schema: "paperclip.native-session-supervisor.v1",
+          snapshot: {
+            identity: {
+              companyId: f.companyId,
+              agentId: f.agentId,
+              issueId: f.issueId,
+              runId: f.priorRunId,
+              sessionId: f.sessionId,
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+
+      await rm(f.root, { recursive: true, force: true });
+      if (mode !== "missing_disk") {
+        await mkdir(join(f.root, "control-plane"), { recursive: true, mode: 0o700 });
+        await writeFile(join(f.root, "control-plane/control-plane-state.json"), f.priorBytes, { mode: 0o600 });
+        if (mode === "stale_prior_disk_with_plugin_receipt") {
+          await writeFile(
+            join(f.root, "plugin-runner-state.json"),
+            JSON.stringify({
+              schema: "paperclip.runner.durable.state.v1",
+              ...f.identityFor(f.priorRunId),
+              lifecycle: "suspended",
+            }),
+            { mode: 0o600 },
+          );
+        }
+      }
+
+      try {
+        await expect(f.migrate()).resolves.toMatchObject({ priorOwnerRetired: true });
+        expect(f.remoteRunnerExec).not.toHaveBeenCalled();
+        expect(existsSync(join(f.root, "control-plane"))).toBe(false);
+        expect(existsSync(join(f.root, "plugin-runner-state.json"))).toBe(false);
+        expect(existsSync(join(f.root, "continuity-breaks"))).toBe(true);
+      } finally {
+        await rm(supervisorPath, { force: true });
+      }
+    },
+  );
+
+  it("classifies pre-session runnerd failure with carried predecessor sessionCheckpoint and unauthenticated own bootstrap checkpoint as bootstrap_retry", async () => {
+    const f = await setupContinuationRetry({
+      target: "remote_sandbox",
+      shape: "overlap_empty",
+      lifecycleMode: "warm",
+      withDiskEpoch: false,
+      withDbOwnCheckpoint: false,
+    });
+
+    await db
+      .update(heartbeatRuns)
+      .set({
+        runnerProfileJson: {
+          nativePreparationFencingVersion: NATIVE_PREPARATION_FENCING_VERSION,
+          nativeExecutionInput: f.currentExec,
+          sessionCheckpoint: {
+            backendKind: "runner",
+            driverKind: "codex_app_server",
+            sessionId: f.sessionId,
+            providerSessionId: "provider-thread",
+            cursor: null,
+            activeTurnId: null,
+            terminal: null,
+            terminalTurns: [],
+            semanticResult: null,
+            pendingRuntimeRequests: [],
+            goal: null,
+            identity: {
+              companyId: f.companyId,
+              agentId: f.agentId,
+              issueId: f.issueId,
+              runId: f.currentRunId,
+              sessionId: f.sessionId,
+            },
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, f.currentRunId));
+
+    const curTmp = await mkdtemp(join(tmpdir(), "unauth-recovery-cp-"));
+    roots.push(curTmp);
+    const curCp = new DurablePrpControlPlane({
+      stateDirectory: join(curTmp, "control-plane"),
+      identity: f.identityFor(f.currentRunId),
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    curCp.persistRunAttachTemplate(template);
+    curCp.queueCommand("run.prepare", template);
+    curCp.queueCommand("session.open", { reuse: "same_session" });
+    curCp.issueBootstrapTicket(60_000);
+    const unauthBytes = JSON.stringify(curCp.store.state);
+    await curCp.stop();
+
+    const unauthCheckpoint = captureLegacyDurablePrpCheckpoint(
+      unauthBytes,
+      f.identityFor(f.currentRunId),
+      { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+    );
+    await db.transaction((tx) =>
+      insertMigratedNativeRunnerCheckpoint(
+        tx,
+        { companyId: f.companyId, issueId: f.issueId, runId: f.currentRunId },
+        unauthCheckpoint,
+      ),
+    );
+
+    const sourceFailureCode = nativeSessionFailureSourceCode(
+      new Error("runner_ingress_unavailable: runnerd process failed: runner_harness_state_mismatch: resumed_unavailable"),
+    );
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db,
+        runId: f.currentRunId,
+        executionTargetKind: "remote",
+        sourceFailureCode,
+      }),
+    ).resolves.toEqual({
+      recoveryMode: "bootstrap_retry",
+      providerSessionEstablished: false,
+      providerEventsExist: false,
+      checkpointExists: true,
+    });
+
+    // Once a runner connection authenticated on this run, pre-event loss must
+    // still preserve exact_checkpoint_resume instead of falling back to bootstrap_retry.
+    const authedState = JSON.parse(unauthBytes) as Record<string, unknown>;
+    authedState.connectionCount = 1;
+    const authedCheckpoint = captureLegacyDurablePrpCheckpoint(
+      JSON.stringify(authedState),
+      f.identityFor(f.currentRunId),
+      { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+    );
+    await db.transaction(async (tx) => {
+      await tx.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.currentRunId));
+      await insertMigratedNativeRunnerCheckpoint(
+        tx,
+        { companyId: f.companyId, issueId: f.issueId, runId: f.currentRunId },
+        authedCheckpoint,
+      );
+    });
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db,
+        runId: f.currentRunId,
+        executionTargetKind: "remote",
+        sourceFailureCode,
+      }),
+    ).resolves.toEqual({
+      recoveryMode: "exact_checkpoint_resume",
+      providerSessionEstablished: true,
+      providerEventsExist: false,
+      checkpointExists: true,
+    });
   });
 });

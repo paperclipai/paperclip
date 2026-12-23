@@ -7674,6 +7674,7 @@ async function rollBackUnconnectedContinuationRotation(input: {
   let localTarget = true;
   let retiredPriorArchive = false;
   let retiredPriorPluginReceipt = false;
+  let retiredReplacementWithoutLocalArchive = false;
   let recovered: Awaited<ReturnType<typeof resolveNativeControllerRecovery>> | null = null;
   try {
     const unconnected = readUnconnectedSameRunContinuationControl(root, execution);
@@ -7731,6 +7732,12 @@ async function rollBackUnconnectedContinuationRotation(input: {
           normalizedSessionId: nativeSessionKey(execution),
         });
     if (!diskEpoch && !retiredPriorArchive && recovered?.kind !== "recoverable") return false;
+    if (!diskEpoch && !retiredPriorArchive && replacementBootstrap && recovered?.kind === "recoverable") {
+      const ownCheckpoint = await loadNativeRunnerCheckpoint(input.db, execution.binding);
+      if (ownCheckpoint && ownCheckpoint.predecessor === null) {
+        retiredReplacementWithoutLocalArchive = true;
+      }
+    }
 
     const admitted = await admitUnconnectedContinuationRetry({
       db: input.db,
@@ -7760,7 +7767,7 @@ async function rollBackUnconnectedContinuationRotation(input: {
         stagedControlPlane = resolve(stageRoot, "control-plane");
         copySafeDirectoryFiles(resolve(diskEpoch, "control-plane"), stagedControlPlane);
       }
-    } else if (recovered?.kind === "recoverable") {
+    } else if (recovered?.kind === "recoverable" && !retiredReplacementWithoutLocalArchive) {
       stageRoot = mkdtempSync(resolve(dirname(root), `.rollback-stage-${basename(root)}-`));
       recovered.checkpoint.restoreSessionDirectory(stageRoot);
       stagedControlPlane = resolve(stageRoot, "control-plane");
@@ -7789,7 +7796,12 @@ async function rollBackUnconnectedContinuationRotation(input: {
         // takes the idempotent archived-control-plane path instead of expecting
         // live runner-state.json to still be outside authority-epochs on sandbox.
         renameSync(stagedControlPlane, liveControlPlane);
-      } else if (retiredPriorArchive) {
+      } else if (retiredPriorArchive || retiredReplacementWithoutLocalArchive) {
+        if (retiredReplacementWithoutLocalArchive && recovered?.kind === "recoverable") {
+          const priorArchiveRoot = resolve(root, "continuity-breaks", `${archivedAt}-prior-${randomUUID()}`);
+          mkdirSync(priorArchiveRoot, { recursive: true, mode: 0o700 });
+          recovered.checkpoint.restoreSessionDirectory(priorArchiveRoot);
+        }
         moveNativeContinuityState(
           root,
           breakRoot,
@@ -9959,6 +9971,58 @@ async function restoreWarmRunnerdController(input: {
     return;
   }
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
+  if (!idleWarmNativeSessionOwnerRunId(input)) {
+    if (!identity && reference?.runId === input.execution.binding.runId) {
+      const referenceBytes = readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+        NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "native_runner_checkpoint_invalid").toString("utf8");
+      const checkpoint = await loadNativeRunnerCheckpoint(input.db, input.execution.binding);
+      if (!checkpoint) throw new Error("native_runner_checkpoint_missing");
+      const scratch = mkdtempSync(join(tmpdir(), "paperclip-current-warm-controller-"));
+      try {
+        checkpoint.restoreSessionDirectory(scratch);
+        const saved = readRunnerdDurableIdentity(scratch);
+        if (["runId", "runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "turnId", "itemId"]
+          .some(key => saved?.[key] !== reference[key])) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+        if (readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+          NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "native_runner_checkpoint_invalid").toString("utf8") !== referenceBytes) {
+          throw new Error("native_runner_checkpoint_projection_held:journal_changed");
+        }
+        checkpoint.restoreSessionDirectory(root);
+      } finally { rmSync(scratch, { recursive: true, force: true }); }
+      return;
+    }
+    const ownCheckpoint = await loadNativeRunnerCheckpoint(input.db, input.execution.binding);
+    if (ownCheckpoint) {
+      if (ownCheckpoint.recoveryEvidence.normalizedSessionId !== nativeSessionKey(input.execution)) {
+        throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+      }
+      if (ownCheckpoint.predecessor === null) {
+        const pluginReceiptPath = resolve(root, "plugin-runner-state.json");
+        const stalePluginReceipt = existsSync(pluginReceiptPath)
+          && readPluginRunnerReceiptRunId(root) !== input.execution.binding.runId;
+        if (existsSync(root) && (reference !== null || existsSync(resolve(root, "control-plane"))
+          || existsSync(resolve(root, "runner")) || stalePluginReceipt)) {
+          const archivedAt = Date.now();
+          noteNativeRunnerEvidence(archivedAt);
+          const breakRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
+          mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
+          moveNativeContinuityState(root, breakRoot, stalePluginReceipt ? ["plugin-runner-state.json"] : []);
+        }
+      } else if (identity && durableIdentityMatchesSession(identity, input.execution)
+        && identity.runId !== input.execution.binding.runId) {
+        const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24);
+        const epochDir = resolve(root, "authority-epochs", `epoch-${digest}-${randomUUID()}`);
+        mkdirSync(epochDir, { recursive: true, mode: 0o700 });
+        const liveControlPlane = resolve(root, "control-plane");
+        if (existsSync(liveControlPlane)) renameSync(liveControlPlane, resolve(epochDir, "control-plane"));
+        if (readPluginRunnerReceiptRunId(root) === identity.runId) {
+          renameSync(resolve(root, "plugin-runner-state.json"), resolve(epochDir, "plugin-runner-state.json"));
+        }
+      }
+      ownCheckpoint.restoreSessionDirectory(root);
+      return;
+    }
+  }
   if (!idleWarmNativeSessionOwnerRunId(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
     if (await restoreNativeControllerProjections(input.db, input.execution, root, {
       allowLocalUnsupportedFallback: reference !== null || retiredContinuityBreak,
@@ -12253,15 +12317,21 @@ export async function nativeProviderRecoveryEvidence(input: {
     && run.runnerInstanceId === input.bootstrap.identity.runnerInstanceId
     ? await loadNativeUnclaimedBootstrapCheckpoint(input.db, input.bootstrap.binding, input.bootstrap.identity)
     : null;
+  const checkpointLooksCarriedAdmissionOnly = checkpointExists && !providerEventsExist && !!run
+    && checkpointRecord.cursor == null && checkpointRecord.activeTurnId == null
+    && checkpointRecord.semanticResult == null && checkpointRecord.terminal == null
+    && (!Array.isArray(checkpointRecord.terminalTurns) || checkpointRecord.terminalTurns.length === 0)
+    && (checkpointRecord.pendingRuntimeRequests == null || (Array.isArray(checkpointRecord.pendingRuntimeRequests)
+      && checkpointRecord.pendingRuntimeRequests.length === 0));
   let controllerCheckpointMatches = true;
   let controllerCheckpointAbsent = false;
+  let controllerCheckpointNeverAuthenticated = false;
   if (input.executionTargetKind === "remote" && checkpointRecord.backendKind === "runner"
     && record(run?.runnerProfileJson).nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION) {
     controllerCheckpointMatches = false;
     if (run?.nativeIssueId && run.nativeSessionId && run.runnerInstanceId) {
-      const header = await loadNativeRunnerCheckpointHeader(input.db, {
-        companyId: run.companyId, issueId: run.nativeIssueId, runId: input.runId,
-      });
+      const binding = { companyId: run.companyId, issueId: run.nativeIssueId, runId: input.runId };
+      const header = await loadNativeRunnerCheckpointHeader(input.db, binding);
       controllerCheckpointAbsent = !header;
       if (header && Buffer.byteLength(header) <= NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES) {
         const identity = inspectDurablePrpCheckpointHeader(header);
@@ -12269,21 +12339,16 @@ export async function nativeProviderRecoveryEvidence(input: {
         const expected = { runId: input.runId, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId };
         const matches = (candidate: unknown) => Object.entries(expected).every(([key, value]) => record(candidate)[key] === value);
         controllerCheckpointMatches = matches(identity) || Boolean(staged && matches(staged.attachment.targetIdentity));
+        if (controllerCheckpointMatches && checkpointLooksCarriedAdmissionOnly) {
+          controllerCheckpointNeverAuthenticated = await nativeRunnerNeverAuthenticated(
+            input.db,
+            binding,
+            expected,
+            { allowContinuationRotation: true },
+          );
+        }
       }
     }
-  }
-  if (
-    checkpointExists &&
-    providerSessionEstablished &&
-    controllerCheckpointMatches &&
-    record(checkpointRecord.terminal).runTerminalState !== "failed"
-  ) {
-    return {
-      recoveryMode: "exact_checkpoint_resume",
-      providerSessionEstablished: true,
-      providerEventsExist,
-      checkpointExists,
-    };
   }
   const persistedPluginTaskError =
     run && "pluginTaskError" in run ? run.pluginTaskError : undefined;
@@ -12322,21 +12387,18 @@ export async function nativeProviderRecoveryEvidence(input: {
     && !checkpointExists && !providerEventsExist && !!run?.nativeIssueId && !!run.nativeSessionId && !!run.runnerInstanceId
     && await nativeRunnerNeverAuthenticated(input.db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id },
       { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId }));
-  // A closed runtime API listener means this server stopped serving (a
-  // graceful drain) before the attempt could reach its remote runner. A
-  // follow-up may still carry its settled predecessor's provider session,
-  // rebound at admission with no cursor, turn, result or request of its own.
-  // With no runner checkpoint and no provider event for this run, that
-  // carried session is not this run's provider work: retry its startup on the
-  // same run instead of holding the task for a manual Retry.
-  const carriedAdmissionCheckpointOnly = checkpointExists && !providerEventsExist
-    && input.sourceFailureCode === "local_runtime_api_listener_unavailable"
-    && controllerCheckpointAbsent && !!run
-    && checkpointRecord.cursor == null && checkpointRecord.activeTurnId == null
-    && checkpointRecord.semanticResult == null && checkpointRecord.terminal == null
-    && (!Array.isArray(checkpointRecord.terminalTurns) || checkpointRecord.terminalTurns.length === 0)
-    && (checkpointRecord.pendingRuntimeRequests == null || (Array.isArray(checkpointRecord.pendingRuntimeRequests)
-      && checkpointRecord.pendingRuntimeRequests.length === 0))
+  // A pre-session failure (such as a graceful drain's closed runtime API
+  // listener or runnerd exiting before PRP authentication) before any provider
+  // work may still carry its settled predecessor's provider session, rebound at
+  // admission with no cursor, turn, result or request of its own. When this run
+  // has no controller checkpoint or only an unauthenticated bootstrap/rotation
+  // checkpoint and no provider event, that carried session is not this run's
+  // provider work: retry its startup on the same run instead of claiming an
+  // exact checkpoint resume or holding the task for a manual Retry.
+  const carriedAdmissionCheckpointOnly = checkpointLooksCarriedAdmissionOnly
+    && (definitelyPreSession
+      || (input.sourceFailureCode === "runner_ingress_startup_failed" && controllerCheckpointNeverAuthenticated))
+    && (controllerCheckpointAbsent || controllerCheckpointNeverAuthenticated)
     && await carriesSettledPredecessorSession(input.db, run, checkpointRecord.providerSessionId);
   if (carriedAdmissionCheckpointOnly) {
     return {
@@ -12344,6 +12406,19 @@ export async function nativeProviderRecoveryEvidence(input: {
       providerSessionEstablished: false,
       providerEventsExist: false,
       checkpointExists: true,
+    };
+  }
+  if (
+    checkpointExists &&
+    providerSessionEstablished &&
+    controllerCheckpointMatches &&
+    record(checkpointRecord.terminal).runTerminalState !== "failed"
+  ) {
+    return {
+      recoveryMode: "exact_checkpoint_resume",
+      providerSessionEstablished: true,
+      providerEventsExist,
+      checkpointExists,
     };
   }
   if (!checkpointExists && !providerEventsExist && (definitelyPreSession
