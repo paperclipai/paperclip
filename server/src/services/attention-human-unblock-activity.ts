@@ -30,8 +30,11 @@ export async function loadHumanUnblockActivityAt(
   asks: readonly HumanUnblockAsk[],
 ): Promise<Map<string, Date>> {
   const activityAtByIssueId = new Map<string, Date>();
+  const batches: HumanUnblockAsk[][] = [];
   for (let start = 0; start < asks.length; start += HUMAN_UNBLOCK_ACTIVITY_BATCH_SIZE) {
-    const batch = asks.slice(start, start + HUMAN_UNBLOCK_ACTIVITY_BATCH_SIZE);
+    batches.push(asks.slice(start, start + HUMAN_UNBLOCK_ACTIVITY_BATCH_SIZE));
+  }
+  await Promise.all(batches.map(async (batch) => {
     const episodeStart = new Date(Math.min(...batch.map((ask) => ask.blockedTransitionAt.getTime())));
     const rows = await db
       .select({
@@ -66,6 +69,6 @@ export async function loadHumanUnblockActivityAt(
       }
       if (latestMs !== null) activityAtByIssueId.set(ask.issueId, new Date(latestMs));
     }
-  }
+  }));
   return activityAtByIssueId;
 }
