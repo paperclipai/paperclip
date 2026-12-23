@@ -44,7 +44,7 @@ for (const classic of [false, true]) {
       }
     });
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`, { waitUntil: "commit" });
     const notice = page.getByTestId("issue-assignee-paused-notice");
     const resume = page.getByRole("button", { name: "Resume agent", exact: true });
     const capture = async (name: string) => {
@@ -93,7 +93,7 @@ for (const classic of [false, true]) {
           unblockDescriptor: { owner: "board", action: "Decide whether to resume the paused assignee." },
         } : {}),
       } }));
-      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.reload({ waitUntil: "commit" });
       await observe(status, status === "blocked");
       if (status === "cancelled" || (status === "blocked" && states.length === 2)) {
         await capture(`${status}-task-paused-agent`);
