@@ -987,7 +987,35 @@ describeEmbeddedPostgres("repository-scoped task worktree preparation", () => {
     await expect(readGit(repoRoot, ["config", "--get", `branch.${workspace.branchName}.merge`])).rejects.toThrow();
   });
 
-  it("rolls back a new branch and worktree on a real upstream config failure and releases the repository for retry", async () => {
+  it("waits out another process's brief config lock during upstream setup instead of failing the task start", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const configLock = path.join(repoRoot, ".git", "config.lock");
+    const recorder = await operationRecorder();
+    const briefLock: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        if (!operation.command?.includes("--set-upstream-to=")) return recorder.recordOperation(operation);
+        await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
+        const release = setTimeout(() => { void fs.rm(configLock, { force: true }); }, 300);
+        try { return await recorder.recordOperation(operation); }
+        finally {
+          clearTimeout(release);
+          await fs.rm(configLock, { force: true });
+        }
+      },
+    };
+
+    const workspace = await realizeExecutionWorkspace({ ...input, recorder: briefLock });
+
+    expect(workspace).toMatchObject({ created: true, branchCreatedByRuntime: true });
+    await expectUpstream(repoRoot, branch);
+    const operations = await db.select().from(workspaceOperations);
+    expect(operations.filter(op => op.command?.includes("--set-upstream-to=")).map(op => op.status)).toEqual(["succeeded"]);
+  });
+
+  it("rolls back a new branch and worktree when a config lock outlasts every retry and releases the repository for retry", async () => {
     const { repoRoot } = await fixture();
     const input = request(repoRoot, "TASK-1");
     const branch = "tasks/TASK-1-concurrent-preparation";
