@@ -7634,4 +7634,92 @@ describe("host-tool callback orphaned by a server restart", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("records persistence failure instead of throwing when recovered semantic tool result exceeds command journal limit", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-recover-result-limit-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const first = new DurablePrpControlPlane({
+      ...options,
+      onSemanticToolInput: async () => new Promise(() => undefined),
+    });
+    let leaseToken: string;
+    try {
+      await first.start();
+      const client = (await authenticate(first, first.issueBootstrapTicket()))!;
+      leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent());
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      client.socket.destroy();
+    } finally {
+      await first.stop();
+      await first.drainPendingConnectionProcessing();
+      first.retireSemanticToolCallbacks();
+    }
+
+    const recovered = new DurablePrpControlPlane({
+      ...options,
+      recoverSemanticToolInput: async () => ({ result: { privateContent: "x".repeat(600_000) } }),
+    });
+    try {
+      await recovered.start();
+      const runner = (await authenticate(recovered, leaseToken, identity, expectedRunnerDigest, undefined, false, 1, 1))!;
+      await expect(recovered.recoverPendingSemanticInputs()).resolves.toBeUndefined();
+      expect(recovered.semanticToolSettlementDiagnostics()).toMatchObject({
+        persistenceFailed: true,
+        failures: [{ callId: "call-1", operationId: "get_task_context", stage: "persist_result", code: "command_payload_too_large" }],
+      });
+      expect(recovered.semanticToolResultsSettled()).toBe(false);
+      runner.socket.destroy();
+    } finally {
+      await recovered.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("treats runner-expired semantic tool calls (semantic_tool_result_expired) as settled, including late callbacks", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-expired-semantic-tool-"));
+    let finishLate!: (value: { result: unknown }) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: () => new Promise<{ result: unknown }>((resolveCall) => { finishLate = resolveCall; }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(false);
+
+      // Simulate runnerd expiring the closed-turn pending call on turn.start / run.attach.
+      const base = semanticInputEvent(2);
+      const basePayload = base.payload as Record<string, unknown>;
+      const expiredDiagnostic = {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_1",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      };
+      sendSecure(client, expiredDiagnostic);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      // Late callback finishes after runner already expired the call: must not wedge settlement.
+      finishLate({ result: { ok: true } });
+      await vi.waitFor(() => expect(core.semanticToolResultsSettled()).toBe(true), { timeout: 2_000 });
+      client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
