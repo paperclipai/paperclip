@@ -146,10 +146,13 @@ jobs:
         run: google-chrome --version
 
       - name: Launch Docker smoke harness
+        env:
+          INPUT_HOST_PORT: ${{ inputs.host_port }}
+          INPUT_PAPERCLIPAI_VERSION: ${{ inputs.paperclip_version }}
         run: |
-          HOST_PORT="${{ inputs.host_port }}" \
+          HOST_PORT="$INPUT_HOST_PORT" \
           DATA_DIR="$RUNNER_TEMP/release-smoke-data" \
-          PAPERCLIPAI_VERSION="${{ inputs.paperclip_version }}" \
+          PAPERCLIPAI_VERSION="$INPUT_PAPERCLIPAI_VERSION" \
           SMOKE_READY_TIMEOUT_SECONDS=420 \
           SMOKE_DETACH=true \
           SMOKE_METADATA_FILE="${{ runner.temp }}/release-smoke.env" \
