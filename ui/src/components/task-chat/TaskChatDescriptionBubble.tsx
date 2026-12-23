@@ -54,17 +54,6 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
-/**
- * The task description as the requester's first chat bubble (PAP-375):
- * human-created tasks get the blue user bubble, agent-created tasks the
- * agent-side card with the avatar header — same chrome as TaskChatBubble. The
- * body is the live issue.description. Human-authored blue bubbles are
- * non-editable and expose the same hover copy affordance as TaskChatBubble;
- * agent-authored descriptions retain the hover edit affordance. Long
- * descriptions fold at ~12 lines behind a Show more curtain;
- * an empty description renders a muted ghost row that opens the editor — never
- * an empty bubble.
- */
 export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubbleProps) {
   const coordinator = useCoordinatorPresentation();
   const [editing, setEditing] = useState(false);
