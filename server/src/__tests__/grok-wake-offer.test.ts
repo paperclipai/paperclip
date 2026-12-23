@@ -164,7 +164,7 @@ describe("Grok intake feedback instructions", () => {
   });
 
   it("returns just the available conversation tools and preserves the exact assignment context", async () => {
-    const tools = [...coreTools, ...["search_tasks", "search_api", "call_api", "write_document"]
+    const tools = [...coreTools, ...["search_tasks", "get_task", "search_api", "call_api", "write_document"]
       .map(operationId => ({ operationId, inputSchema: { type: "object" } }))];
     const current = { status: "offered", requestOrigin: "grok_conversation", tools, assignmentInboxAfter: 0,
       toolUsageInstructions: "Read only", instructions: "Keep this unchanged", text: "Find my task" };
@@ -172,12 +172,30 @@ describe("Grok intake feedback instructions", () => {
     const result = await maybeIncludeGrokIntakeOffer({ assignment }, "compact", read);
     expect(result).toMatchObject({
       offer: { ...current, tools: tools.slice(0, -1), deferredToolIds: ["write_document"],
-        toolUsageInstructions: expect.stringMatching(/paperclip_grok_read.*after acceptance[\s\S]*Read only/) },
+        toolUsageInstructions: expect.stringMatching(/paperclip_grok_read.*after acceptance[\s\S]*search_tasks[\s\S]*get_task[\s\S]*Read only/) },
       message: expect.stringContaining("paperclip_grok_inbox({after: 0})"),
     });
     const explicit = await maybeIncludeGrokIntakeOffer({ assignment }, "full", read);
     expect(explicit.offer).toEqual(current);
-    expect(current.tools).toHaveLength(9);
+    expect(current.tools).toHaveLength(10);
+  });
+
+  it("only offers a task read while it is in the current authorized catalog", async () => {
+    const search = { operationId: "search_tasks", inputSchema: { type: "object" } };
+    const getTask = { operationId: "get_task", inputSchema: { type: "object" } };
+    const deferred = { operationId: "write_document", inputSchema: { type: "object" } };
+    const offer = { status: "offered", requestOrigin: "grok_conversation", toolUsageInstructions: "Current" };
+    const read = vi.fn()
+      .mockResolvedValueOnce({ ...offer, tools: [...coreTools, search, getTask, deferred] })
+      .mockResolvedValueOnce({ ...offer, tools: [...coreTools, search, deferred] });
+    await expect(maybeIncludeGrokIntakeOffer({ assignment }, "compact", read)).resolves.toMatchObject({
+      offer: { tools: [...coreTools, search, getTask], deferredToolIds: ["write_document"] },
+    });
+    await expect(maybeIncludeGrokIntakeOffer({ assignment }, "compact", read)).resolves.toMatchObject({
+      offer: { tools: [...coreTools, search], deferredToolIds: ["write_document"],
+        toolUsageInstructions: expect.not.stringContaining("get_task") },
+    });
+    expect(read.mock.calls).toEqual([[assignment.id], [assignment.id]]);
   });
 
   it("keeps an offer containing only immediate tools", async () => {

@@ -79,6 +79,9 @@ an `includeAssignment` option, `paperclip_grok_request_turn` can return the
 current `offer` with schemas for task lookup, creation and completion. Use
 that offer directly. After acceptance, load the full catalog once with
 `paperclip_grok_read` if you need an operation in `deferredToolIds`.
+For an existing task, use its known UUID or find it with `search_tasks` by
+identifier or title. If the offer includes `get_task` and you need more detail,
+pass the matching result's `id` as `taskId`. The normal task permissions apply.
 
 Set `includeAssignment: true` on `paperclip_grok_request_turn` or
 `paperclip_grok_request_work` for the full current offer. Explicit `false`
