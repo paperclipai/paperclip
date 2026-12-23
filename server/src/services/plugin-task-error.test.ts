@@ -3,6 +3,7 @@ import { JSONRPC_ERROR_CODES, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@
 import {
   classifyPluginTaskRpcError,
   DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE,
+  PluginTaskHostError,
   pluginTaskOperationFailureMessage,
   readPluginRpcErrorCodeName,
 } from "./plugin-task-error.js";
@@ -58,7 +59,7 @@ describe("pluginTaskOperationFailureMessage", () => {
 });
 
 describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
-  it("extracts and classifies non-JsonRpcCallError worker, timeout, and transport errors", () => {
+  it("extracts and classifies typed host and worker unavailability errors", () => {
     const workerUnavailable = new PluginWorkerUnavailableError({
       pluginId: "plugin-1",
       workerStatus: "stopped",
@@ -73,6 +74,29 @@ describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
     const wrappedUnavailable = new Error("wrapped", { cause: workerUnavailable });
     expect(readPluginRpcErrorCodeName(wrappedUnavailable)).toBe("worker_unavailable");
 
+    const hostWorkerChanged = new PluginTaskHostError("worker_unavailable", "Plugin worker changed during task preparation");
+    expect(readPluginRpcErrorCodeName(hostWorkerChanged)).toBe("worker_unavailable");
+    expect(classifyPluginTaskRpcError(hostWorkerChanged, "worker_unavailable", null, null)).toEqual({
+      cause: "worker_unavailable",
+      retryable: true,
+    });
+
+    const hostTransportUnavailable = new PluginTaskHostError("transport_unavailable", "Plugin task transport unavailable");
+    expect(readPluginRpcErrorCodeName(hostTransportUnavailable)).toBe("worker_unavailable");
+    expect(classifyPluginTaskRpcError(hostTransportUnavailable, "worker_unavailable", null, null)).toEqual({
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+
+    const hostReplacementUnavailable = new PluginTaskHostError("replacement_unavailable", "Plugin replacement task unavailable");
+    expect(readPluginRpcErrorCodeName(hostReplacementUnavailable)).toBe("unknown");
+    expect(classifyPluginTaskRpcError(hostReplacementUnavailable, "unknown", null, null)).toEqual({
+      cause: "worker_exception",
+      retryable: true,
+    });
+  });
+
+  it("extracts and classifies external timeout, closed-context, and IPC send failures", () => {
     for (const timeoutError of [
       new Error("native_execution_startup_expired"),
       new Error("Task asset preparation timed out"),
@@ -89,7 +113,6 @@ describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
     for (const closedOrWorkerError of [
       new Error("native_execution_startup_completed"),
       new DOMException("The operation was aborted", "AbortError"),
-      new Error("Plugin worker changed during task preparation"),
       new Error("Plugin is held for idle sleep"),
       new Error("Plugin startup group is retiring"),
       new Error("Provider inspection concurrency limit reached"),
@@ -108,16 +131,20 @@ describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
       cause: "upstream_transport_error",
       retryable: true,
     });
-
-    const transportUnavailable = new Error("Plugin task transport unavailable");
-    expect(readPluginRpcErrorCodeName(transportUnavailable)).toBe("unknown");
-    expect(classifyPluginTaskRpcError(transportUnavailable, "unknown", null, null)).toEqual({
-      cause: "upstream_transport_error",
-      retryable: true,
-    });
   });
 
-  it("maps standard JSON-RPC codes on JsonRpcCallError instead of dropping rpcErrorCode", () => {
+  it("does not fabricate retryable classification for unrecognized non-RPC errors", () => {
+    for (const unknownHostError of [
+      new Error("native_session_lease_lost"),
+      new Error("Plugin Runner admission receipt is stale"),
+    ]) {
+      const code = readPluginRpcErrorCodeName(unknownHostError);
+      expect(code).toBeNull();
+      expect(classifyPluginTaskRpcError(unknownHostError, code, null, null)).toEqual({});
+    }
+  });
+
+  it("maps standard JSON-RPC codes on JsonRpcCallError deliberately", () => {
     const methodNotFound = new JsonRpcCallError({
       code: JSONRPC_ERROR_CODES.METHOD_NOT_FOUND,
       message: "Method not found",
@@ -127,6 +154,19 @@ describe("readPluginRpcErrorCodeName and classifyPluginTaskRpcError", () => {
       cause: "method_not_implemented",
       retryable: false,
     });
+
+    for (const invalidCode of [
+      JSONRPC_ERROR_CODES.PARSE_ERROR,
+      JSONRPC_ERROR_CODES.INVALID_REQUEST,
+      JSONRPC_ERROR_CODES.INVALID_PARAMS,
+    ]) {
+      const err = new JsonRpcCallError({ code: invalidCode, message: "bad jsonrpc request" });
+      expect(readPluginRpcErrorCodeName(err)).toBe("unknown");
+      expect(classifyPluginTaskRpcError(err, "unknown", null, null)).toEqual({
+        cause: "invalid_request",
+        retryable: false,
+      });
+    }
 
     const internalError = new JsonRpcCallError({
       code: JSONRPC_ERROR_CODES.INTERNAL_ERROR,

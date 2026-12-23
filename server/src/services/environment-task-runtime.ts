@@ -42,9 +42,11 @@ import { openPluginStartupWindow } from "./run-startup-stage.js";
 
 import {
   buildPluginTaskOperationError,
+  hasClassifiedPluginTaskFailure,
   PLUGIN_TASK_ERROR_CAUSES,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+  PluginTaskHostError,
   readPluginRpcErrorCodeName,
   readPluginTaskError,
   type PluginTaskErrorCause,
@@ -149,12 +151,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if (!(context instanceof NativeExecutionContext) || !run) {
       throw new Error("native_execution_context_unavailable");
     }
-    try {
+    const binding = context.execution.binding;
+    if (input.companyId !== binding.companyId || run.agentId !== binding.agentId || run.id !== binding.runId) {
       context.assertScope({ companyId: input.companyId, agentId: run.agentId, runId: run.id });
+    }
+    try {
+      context.assertOpen();
     } catch (error) {
-      if (error instanceof Error && error.message === "native_execution_context_scope_mismatch") {
-        throw error;
-      }
       throw buildPluginTaskOperationError(operation.kind, error);
     }
   }
@@ -367,17 +370,25 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     try { return await callPluginWorker(method, params, timeout); } finally { closeStartupWindow?.(); }
   };
   const callPluginWorker = async <M extends HostToWorkerMethodName>(method: M, params: HostToWorkerMethods[M][0], timeout?: number): Promise<HostToWorkerMethods[M][1]> => {
-    if (!context) {
-      const cleanup = metadata.runnerTaskStartupCleanup as { contextId?: unknown; requiresPreparationStop?: unknown } | undefined;
-      if (["stop", "status", "complete", "credentials"].includes(operation.kind) && typeof cleanup?.contextId === "string" && typeof cleanup.requiresPreparationStop === "boolean") {
-        return workers.call(plugin.id, method, params, timeout, undefined, undefined, cleanup.contextId);
+    const invoke = async (): Promise<HostToWorkerMethods[M][1]> => {
+      try {
+        if (!context) {
+          const cleanup = metadata.runnerTaskStartupCleanup as { contextId?: unknown; requiresPreparationStop?: unknown } | undefined;
+          if (["stop", "status", "complete", "credentials"].includes(operation.kind) && typeof cleanup?.contextId === "string" && typeof cleanup.requiresPreparationStop === "boolean") {
+            return await workers.call(plugin.id, method, params, timeout, undefined, undefined, cleanup.contextId);
+          }
+          return await (timeout === undefined ? workers.call(plugin.id, method, params) : workers.call(plugin.id, method, params, timeout));
+        }
+        const settled = context.trackWorker();
+        const result = await workers.call(plugin.id, method, params, Math.max(1, Math.min(timeout ?? 15_000, context.deadlineAtMs - Date.now())), undefined, settled, context.id);
+        context.assertOpen();
+        return result;
+      } catch (error) {
+        if (hasClassifiedPluginTaskFailure(error)) throw error;
+        throw new PluginTaskHostError("transport_unavailable", "Plugin worker call failed", { cause: error });
       }
-      return timeout === undefined ? workers.call(plugin.id, method, params) : workers.call(plugin.id, method, params, timeout);
-    }
-    const settled = context.trackWorker();
-    const result = await workers.call(plugin.id, method, params, Math.max(1, Math.min(timeout ?? 15_000, context.deadlineAtMs - Date.now())), undefined, settled, context.id);
-    context.assertOpen();
-    return result;
+    };
+    return invoke();
   };
   if (scopesProjects && lease.issueId && !issue) throw new Error("Plugin-provided Runner execution issue unavailable");
   if (metadata.workspaceProvider !== undefined && !workspaceBinding) throw new Error("Invalid managed workspace binding");
@@ -551,47 +562,54 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         const recoverableCreation = creationWorker?.supportedMethods.includes("environmentInspectLease") === true &&
           metadata.providerMetadata && typeof metadata.providerMetadata === "object" && !Array.isArray(metadata.providerMetadata);
         let abandoned = false;
-        const fresh = await createOwnedSandbox(db, {
-          companyId: input.companyId, environmentId: environment!.id, heartbeatRunId: lease.heartbeatRunId,
-          issueId: lease.issueId, executionWorkspaceId: lease.executionWorkspaceId, provider: lease.provider!,
-          pluginId: plugin.id, driverKey: metadata.driverKey, config: {}, requestKey: taskId,
-          metadata: { driver: "plugin", pluginId: plugin.id, pluginKey: plugin.pluginKey, driverKey: metadata.driverKey,
-            runnerTaskLease: true, agentId: run!.agentId,
-            ...(context ? { runnerTaskCreationContextId: context.id } : {}),
-            ...(recoverableCreation ? { creationOperationVersion: 1, providerMetadata: metadata.providerMetadata } : {}) },
-        }, async identity => {
-          const params = { driverKey: replacementDriverKey, companyId: input.companyId, environmentId: environment!.id,
-            executionWorkspaceId: lease.executionWorkspaceId ?? undefined,
-            issueId: lease.issueId, config: driverConfig, runId: identity.runId, creationOperationId: identity.id,
-            agentId: run!.agentId, adapterType: "paperclip_runner",
-            ...(typeof metadata.runnerTaskRequestedExpiresAt === "string" ? { requestedExpiresAt: metadata.runnerTaskRequestedExpiresAt } : {}) };
-          if (!context) return workers.call(plugin.id, "environmentAcquireLease", params, 30_000);
-          const settled = context.trackWorker();
-          let observedResource: Parameters<typeof queueSandboxCreationCleanup>[1] | undefined;
-          let dispatched = false;
+        const fresh = await (async () => {
           try {
-            return await context.wait(() => {
-              dispatched = true;
-              const observe = async (result: HostToWorkerMethods["environmentAcquireLease"][1]) => {
-                if (!result.providerLeaseId || result.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");
-                const resource = { id: identity.id, companyId: input.companyId, environmentId: environment!.id,
-                  providerLeaseId: result.providerLeaseId, providerMetadata: result.metadata };
-                await recordSandboxCreationResource(db, resource);
-                observedResource = resource;
-                if (abandoned || !context.active || context.signal.aborted || Date.now() >= context.deadlineAtMs) {
-                  await queueSandboxCreationCleanup(db, resource);
-                }
-              };
-              return recoverableCreation ? creationWorker!.call("environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe)
-                : workers.call(plugin.id, "environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe);
+            return await createOwnedSandbox(db, {
+              companyId: input.companyId, environmentId: environment!.id, heartbeatRunId: lease.heartbeatRunId,
+              issueId: lease.issueId, executionWorkspaceId: lease.executionWorkspaceId, provider: lease.provider!,
+              pluginId: plugin.id, driverKey: replacementDriverKey, config: {}, requestKey: taskId,
+              metadata: { driver: "plugin", pluginId: plugin.id, pluginKey: plugin.pluginKey, driverKey: replacementDriverKey,
+                runnerTaskLease: true, agentId: run!.agentId,
+                ...(context ? { runnerTaskCreationContextId: context.id } : {}),
+                ...(recoverableCreation ? { creationOperationVersion: 1, providerMetadata: metadata.providerMetadata } : {}) },
+            }, async identity => {
+              const params = { driverKey: replacementDriverKey, companyId: input.companyId, environmentId: environment!.id,
+                executionWorkspaceId: lease.executionWorkspaceId ?? undefined,
+                issueId: lease.issueId, config: driverConfig, runId: identity.runId, creationOperationId: identity.id,
+                agentId: run!.agentId, adapterType: "paperclip_runner",
+                ...(typeof metadata.runnerTaskRequestedExpiresAt === "string" ? { requestedExpiresAt: metadata.runnerTaskRequestedExpiresAt } : {}) };
+              if (!context) return workers.call(plugin.id, "environmentAcquireLease", params, 30_000);
+              const settled = context.trackWorker();
+              let observedResource: Parameters<typeof queueSandboxCreationCleanup>[1] | undefined;
+              let dispatched = false;
+              try {
+                return await context.wait(() => {
+                  dispatched = true;
+                  const observe = async (result: HostToWorkerMethods["environmentAcquireLease"][1]) => {
+                    if (!result.providerLeaseId || result.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");
+                    const resource = { id: identity.id, companyId: input.companyId, environmentId: environment!.id,
+                      providerLeaseId: result.providerLeaseId, providerMetadata: result.metadata };
+                    await recordSandboxCreationResource(db, resource);
+                    observedResource = resource;
+                    if (abandoned || !context.active || context.signal.aborted || Date.now() >= context.deadlineAtMs) {
+                      await queueSandboxCreationCleanup(db, resource);
+                    }
+                  };
+                  return recoverableCreation ? creationWorker!.call("environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe)
+                    : workers.call(plugin.id, "environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe);
+                });
+              } catch (error) {
+                if (!dispatched) settled();
+                abandoned = true;
+                if (observedResource) await queueSandboxCreationCleanup(db, observedResource);
+                throw error;
+              }
             });
           } catch (error) {
-            if (!dispatched) settled();
-            abandoned = true;
-            if (observedResource) await queueSandboxCreationCleanup(db, observedResource);
-            throw error;
+            if (hasClassifiedPluginTaskFailure(error)) throw error;
+            throw new PluginTaskHostError("replacement_unavailable", "Plugin replacement task unavailable", { cause: error });
           }
-        });
+        })();
         if (!fresh.providerLeaseId || fresh.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");
         const {runnerTaskIdentity:_identity,runnerTaskPriorIdentity:_prior,runnerTaskCredentialHandoff:_handoff,
           runnerTaskResumeFrom:_resume,runnerTaskPreviousLeaseId:_previous,remoteExecutionTermination:_stopped,
@@ -670,7 +688,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         ]);
         if (!identity) throw new Error("Missing transport binding");
         return { instanceSecrets: identity.instanceSecrets, configuration: configuration?.configJson ?? {} };
-      } catch { throw new Error("Plugin task transport unavailable"); }
+      } catch (err) { throw new PluginTaskHostError("transport_unavailable", "Plugin task transport unavailable", { cause: err }); }
     }) : undefined;
     const params = {
       driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
@@ -696,7 +714,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           (request, remaining) => {
             context?.assertOpen();
             if (!preparingProcess || workers.getWorker(plugin.id)?.processToken !== preparingProcess)
-              throw new Error("Plugin worker changed during task preparation");
+              throw new PluginTaskHostError("worker_unavailable", "Plugin worker changed during task preparation");
             return callWorker("environmentTask", { ...params, operation: request }, remaining);
           });
       }
