@@ -3450,9 +3450,17 @@ async function startRuntime(input: {
       Number.isInteger(parsedContextWindow) && parsedContextWindow >= 1024 && parsedContextWindow <= 100_000_000
         ? parsedContextWindow
         : undefined;
+    const parsedOutputLimit = Number(input.options.environment?.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT);
+    const validOutputLimit =
+      validContextWindow !== undefined
+      && Number.isInteger(parsedOutputLimit)
+      && parsedOutputLimit >= 256
+      && parsedOutputLimit <= validContextWindow
+        ? parsedOutputLimit
+        : 0;
     const modelLimit =
       validContextWindow !== undefined
-        ? { context: validContextWindow, output: 0 }
+        ? { context: validContextWindow, output: validOutputLimit }
         : modelProvider === "paperclip"
           ? { context: 128_000, output: 0 }
           : undefined;
