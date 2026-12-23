@@ -230,7 +230,6 @@ const WORK_CHECKS = [
   // action and all execution/cleanup checks while the board decides what to do.
   workCheck("issue_recovery_actions", `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled')
     AND (${passiveBoardRecovery('a')}) IS NOT TRUE ORDER BY a.id LIMIT 1`),
-  workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
   workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
     JOIN companies c ON c.id = rr.company_id
     WHERE c.status = 'active' AND rr.next_eval_at IS NOT NULL

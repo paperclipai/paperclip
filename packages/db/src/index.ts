@@ -9,6 +9,7 @@ export {
   DEFAULT_DEDICATED_CONNECTION_MAX,
   DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
   dedicatedDbConnectionStats,
+  hasDirectDedicatedConnection,
   type DedicatedDbConnectionStats,
   type DedicatedDbConnectionOptions,
   preparedStatementStats,

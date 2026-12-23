@@ -117,7 +117,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     // Personal assistant connections are always on; only agent connections keep experimental gates.
     if (!agentConnection) return true;
     const experimental = await (queryDb === db ? settings : instanceSettingsService(queryDb)).getExperimental();
-    return museAgentConnection ? experimental.enableMuse && experimental.enableNativeRunner : experimental.enableOpenAiDot || (experimental.enableGrokBot && experimental.enableNativeRunner);
+    return museAgentConnection ? experimental.enableMuse : experimental.enableOpenAiDot || experimental.enableGrokBot;
   };
   async function assertEnabled(queryDb: Db = db) {
     if (!await isEnabled(queryDb)) throw new PublicMcpDisabledError();

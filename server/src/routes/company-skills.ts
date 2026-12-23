@@ -1773,7 +1773,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const source = String(req.body.source ?? "");
       await assertCanMutateCompanySkills(req, companyId, "skills.import", () => skillImportPolicyResource(source));
       const parsed = parseSkillImportSourceInput(source);
-      const managedGitHub = !parsed.originalSkillsShUrl && /^https:\/\/github\.com\//.test(parsed.resolvedSource);
+      const managedGitHub = /^https:\/\/github\.com\//.test(parsed.resolvedSource);
       const result = managedGitHub
         ? await sourceOperation(req, companyId, context => sourceSvc.importFromUrl(companyId, source, context))
         : await svc.importFromSource(companyId, source);
