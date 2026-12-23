@@ -478,7 +478,7 @@
     "packages/shared/src/connector-availability.ts": "d6dec224b6486afffb97e5254d5e3a919267dd85",
     "packages/shared/src/connector-identity.test.ts": "d58357707faefa7c98bb906cdaeb4db39d31081a",
     "packages/shared/src/connector-identity.ts": "5ede83c9c5225dbe8af9cf3a49c74e477ef5b955",
-    "packages/shared/src/constants.ts": "d82f7b9a17cf1aa689a65fe40dacbd736496dd64",
+    "packages/shared/src/constants.ts": "75267a05c3ca371ce1c4e6943ce54aa32ba3a352",
     "packages/shared/src/coordination-cel-engine.ts": "ac3e56108fc9829f4169e8f386c07d16a1d4f552",
     "packages/shared/src/coordination-cel.ts": "757f7ab690e8ea85cdedec36a5450c3ed40dd380",
     "packages/shared/src/crash-point-registry.ts": "3cbf2d290bc111061376b43020848623e493737c",
