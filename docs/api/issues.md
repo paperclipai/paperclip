@@ -342,6 +342,16 @@ Refusals:
 - `403` or `404`: the caller cannot start work on this task. A private task that the caller cannot see answers `404`.
 - `409` with `details.code: "issue_monitor_check_deferred"`: the check did not start. `error` gives the reason in plain words, for example that nothing waits to be checked anymore or that the task changed. Refresh the task.
 
+## Resolve a Recovery Action
+
+```
+POST /api/issues/{issueId}/recovery-actions/resolve
+```
+
+When a run ends without a clear task state, Paperclip opens a disposition repair for the assigned agent. If that agent calls this endpoint to retry its own repair, the answer is `409` with `details.code: "disposition_repair_owner_must_set_state"`. `details.nextAction` repeats what the repair asks for, or is `null`.
+
+Resolving the repair does not complete it. Do not retry. Update the task instead: mark it done, block it on the task you wait for, hand it to whoever must act next, or record a typed wait.
+
 ## Comments
 
 ### List Comments
