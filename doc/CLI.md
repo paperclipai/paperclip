@@ -1148,6 +1148,10 @@ npx paperclipai plugin config:test <plugin-id> --company-id <company-id> --paylo
 npx paperclipai plugin jobs <plugin-id>
 npx paperclipai plugin job:runs <plugin-id> <job-id>
 npx paperclipai plugin job:trigger <plugin-id> <job-id> [--payload-json '{...}']
+npx paperclipai plugin job:schedule <plugin-id> <job-id> "<cron>"
+npx paperclipai plugin job:pause <plugin-id> <job-id>
+npx paperclipai plugin job:resume <plugin-id> <job-id>
+npx paperclipai plugin job:reset <plugin-id> <job-id>
 npx paperclipai plugin webhook <plugin-id> <endpoint-key> [--payload-json '{...}']
 npx paperclipai plugin dashboard <plugin-id>
 npx paperclipai plugin bridge:data <plugin-id> --payload-json '{...}'

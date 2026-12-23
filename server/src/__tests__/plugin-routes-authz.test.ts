@@ -1337,6 +1337,10 @@ describe("operator-hidden plugin management floor", () => {
           .put(`/api/plugins/${pluginId}/companies/${companyA}/local-folders/data`)
           .send({ path: "/tmp/folder" }),
       ],
+      [
+        "job schedule",
+        request(app).patch(`/api/plugins/${pluginId}/jobs/job-1`).send({ schedule: "*/10 * * * *" }),
+      ],
     ];
     for (const [name, attempt] of attempts) {
       const res = await attempt;

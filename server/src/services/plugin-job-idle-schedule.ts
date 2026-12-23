@@ -40,7 +40,7 @@ export function projectIdlePluginJobSchedule(rows: IdlePluginJobRow[], quietPlug
     }
     const declaration = declarations.get(job.jobKey);
     if (!declaration) return blocked();
-    if ((declaration.schedule ?? "") !== job.schedule) return blocked();
+    if ((job.scheduleOverride ?? declaration.schedule ?? "") !== job.schedule) return blocked();
     if (!job.schedule && job.nextRunAt === null) continue;
     const at = job.nextRunAt?.getTime() ?? NaN;
     if (validateCron(job.schedule) || !isFutureIdleDeadline(at, now)) return blocked();

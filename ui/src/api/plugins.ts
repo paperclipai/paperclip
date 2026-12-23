@@ -11,6 +11,7 @@
  */
 
 import type {
+  PluginJobRecord,
   PluginLauncherDeclaration,
   PluginLauncherRenderContextSnapshot,
   PluginUiSlotDeclaration,
@@ -387,6 +388,14 @@ export const pluginsApi = {
    */
   testConfig: (pluginId: string, companyId: string, configJson: Record<string, unknown>) =>
     api.post<{ valid: boolean; message?: string }>(`/plugins/${pluginId}/config/test`, { companyId, configJson }),
+
+  listJobs: (pluginId: string) => api.get<PluginJobRecord[]>(`/plugins/${pluginId}/jobs`),
+
+  updateJob: (
+    pluginId: string,
+    jobId: string,
+    input: { schedule?: string; paused?: boolean; reset?: true },
+  ) => api.patch<PluginJobRecord>(`/plugins/${pluginId}/jobs/${jobId}`, input),
 
   /**
    * List manifest-declared and stored company-scoped local folders for a plugin.

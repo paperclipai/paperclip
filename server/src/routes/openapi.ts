@@ -11097,6 +11097,28 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "patch",
+  path: "/api/plugins/{pluginId}/jobs/{jobId}",
+  tags: ["plugins"],
+  summary: "Override, pause, resume or reset a plugin job schedule (instance admin)",
+  request: {
+    params: z.object({ pluginId: z.string(), jobId: z.string() }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({
+            schedule: z.string().optional(),
+            paused: z.boolean().optional(),
+            reset: z.literal(true).optional(),
+          }),
+        },
+      },
+    },
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
   method: "post",
   path: "/api/plugins/{pluginId}/jobs/{jobId}/trigger",
   tags: ["plugins"],

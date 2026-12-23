@@ -17,6 +17,14 @@ export function hasBoardAccessPermissions(
   );
 }
 
+export function currentBoardAccessQueryOptions() {
+  return {
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    staleTime: 30_000,
+  };
+}
+
 export function boardAccessQueryOptions(
   userId: string | null,
   bootstrap: BoardBootstrap | undefined,

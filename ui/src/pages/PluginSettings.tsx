@@ -6,12 +6,15 @@ import type { PluginLocalFolderDeclaration } from "@paperclipai/shared";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useManagedSandboxOnly } from "@/hooks/useManagedSandboxOnly";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { currentBoardAccessQueryOptions } from "@/api/board-access-query";
 import { Link, Navigate, useParams } from "@/lib/router";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { pluginsApi, type PluginLocalFolderStatus } from "@/api/plugins";
 import { queryKeys } from "@/lib/queryKeys";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { PluginJobSchedules } from "@/components/PluginJobSchedules";
 import { ChoosePathButton } from "@/components/PathInstructionsModal";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
@@ -58,6 +61,11 @@ export function PluginSettings() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const { companyPrefix, pluginId } = useParams<{ companyPrefix?: string; pluginId: string }>();
   const { hideHostPaths } = useManagedSandboxOnly();
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const { data: boardAccess } = useQuery(currentBoardAccessQueryOptions());
+  const canManageJobs =
+    (boardAccess?.source === "local_implicit" || boardAccess?.isInstanceAdmin === true) &&
+    !hiddenSettings.has("instance.plugins");
   const [activeTab, setActiveTab] = useState<"configuration" | "status">("configuration");
 
   const pluginQuery = useQuery({
@@ -305,6 +313,7 @@ export function PluginSettings() {
         <TabsContent value="status" className="space-y-6">
           <div className="grid gap-6 xl:grid-cols-(--gtc-39)">
             <div className="space-y-6">
+              <PluginJobSchedules pluginId={pluginId!} canManage={canManageJobs} />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base flex items-center gap-1.5">

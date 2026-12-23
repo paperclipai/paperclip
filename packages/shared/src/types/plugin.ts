@@ -1055,6 +1055,9 @@ export interface PluginJobRecord {
   jobKey: string;
   /** Cron expression for the schedule. */
   schedule: string;
+  scheduleOverride?: string | null;
+  pausedByOperator?: boolean;
+  defaultSchedule?: string | null;
   /** Current job status. */
   status: "active" | "paused" | "failed";
   /** Last time the job was executed. */

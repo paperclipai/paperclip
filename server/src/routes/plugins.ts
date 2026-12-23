@@ -59,7 +59,9 @@ import {
   pluginLoader,
   REPO_ROOT,
 } from "../services/plugin-loader.js";
+import { z } from "zod";
 import { logActivity } from "../services/activity-log.js";
+import { validatePluginJobScheduleOverride } from "../services/plugin-job-schedule-override.js";
 import { publishGlobalLiveEvent } from "../services/live-events.js";
 import { issueService } from "../services/issues.js";
 import type { PluginJobScheduler } from "../services/plugin-job-scheduler.js";
@@ -100,6 +102,15 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { secretService } from "../services/secrets.js";
 import { badRequest, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
+
+const pluginJobOverrideSchema = z.object({
+  schedule: z.string().max(200).optional(),
+  paused: z.boolean().optional(),
+  reset: z.literal(true).optional(),
+}).strict().refine(
+  (value) => value.reset ? value.schedule === undefined && value.paused === undefined : value.schedule !== undefined || value.paused !== undefined,
+  { message: "Provide schedule and/or paused, or reset: true on its own" },
+);
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -2695,7 +2706,10 @@ export function pluginRoutes(
         plugin.id,
         rawStatus as "active" | "paused" | "failed" | undefined,
       );
-      res.json(jobs);
+      const declared = new Map(
+        (plugin.manifestJson?.jobs ?? []).map((declaration) => [declaration.jobKey, declaration.schedule ?? ""]),
+      );
+      res.json(jobs.map((job) => ({ ...job, defaultSchedule: declared.get(job.jobKey) ?? null })));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(500).json({ error: message });
@@ -2792,6 +2806,74 @@ export function pluginRoutes(
       const message = err instanceof Error ? err.message : String(err);
       res.status(400).json({ error: message });
     }
+  });
+
+  router.patch("/plugins/:pluginId/jobs/:jobId", async (req, res) => {
+    assertInstanceAdmin(req);
+    assertPluginManagementVisible();
+    if (!jobDeps) {
+      res.status(501).json({ error: "Job scheduling is not enabled" });
+      return;
+    }
+
+    const { pluginId, jobId } = req.params;
+    const plugin = await resolvePlugin(registry, pluginId);
+    if (!plugin) {
+      res.status(404).json({ error: "Plugin not found" });
+      return;
+    }
+
+    const job = await jobDeps.jobStore.getJobByIdForPlugin(plugin.id, jobId);
+    const declaration = job
+      ? (plugin.manifestJson?.jobs ?? []).find((entry) => entry.jobKey === job.jobKey)
+      : undefined;
+    if (!job || !declaration) {
+      res.status(404).json({ error: "Job not found" });
+      return;
+    }
+
+    const parsed = pluginJobOverrideSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid job override", details: parsed.error.flatten() });
+      return;
+    }
+    const body = parsed.data;
+
+    if (body.schedule !== undefined) {
+      const invalid = validatePluginJobScheduleOverride(body.schedule);
+      if (invalid) {
+        res.status(422).json({ error: invalid });
+        return;
+      }
+    }
+
+    const patch = body.reset
+      ? { scheduleOverride: null, paused: false }
+      : {
+          ...(body.schedule !== undefined ? { scheduleOverride: body.schedule.trim() } : {}),
+          ...(body.paused !== undefined ? { paused: body.paused } : {}),
+        };
+    const updated = await jobDeps.jobStore.applyOverride(job.id, patch);
+    if (!updated) {
+      res.status(404).json({ error: "Job not found" });
+      return;
+    }
+
+    await logPluginMutationActivity(req, "plugin.job_override_updated", plugin.id, {
+      pluginId: plugin.id,
+      pluginKey: plugin.pluginKey,
+      jobId: job.id,
+      jobKey: job.jobKey,
+      change: body.reset ? "reset" : body.paused !== undefined && body.schedule === undefined
+        ? (body.paused ? "paused" : "resumed")
+        : "schedule",
+      previousSchedule: job.schedule,
+      schedule: updated.schedule,
+      scheduleOverride: updated.scheduleOverride,
+      status: updated.status,
+    });
+
+    res.json({ ...updated, defaultSchedule: declaration.schedule ?? null });
   });
 
   // ===========================================================================
