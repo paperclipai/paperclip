@@ -40,6 +40,19 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
+async function waitForGateEntry(
+  entered: Promise<void>,
+  execPromise: Promise<unknown>,
+  label: string,
+): Promise<void> {
+  await Promise.race([
+    entered,
+    execPromise.then(() => {
+      throw new Error(`Execution completed before entering ${label} gate`);
+    }),
+  ]);
+}
+
 describe("native runner storage I/O stays outside FOR UPDATE transactions", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db: ReturnType<typeof createDb>;
@@ -361,12 +374,17 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
       arguments: args,
     });
 
-    await putEntered.promise;
-    // While storage.putFile is blocked, heartbeat_runs MUST NOT be locked.
-    await assertRunRowUnlocked();
-    putRelease.resolve();
+    let firstResult: { disposition: string; attachmentId: string };
+    try {
+      await waitForGateEntry(putEntered.promise, execPromise, "register_deliverable putFile");
+      // While storage.putFile is blocked, heartbeat_runs MUST NOT be locked.
+      await assertRunRowUnlocked();
+    } finally {
+      putRelease.resolve();
+      await execPromise.catch(() => undefined);
+    }
 
-    const firstResult = (await execPromise) as { disposition: string; attachmentId: string };
+    firstResult = (await execPromise) as { disposition: string; attachmentId: string };
     expect(firstResult.disposition).toBe("applied");
     expect(putCalls).toBe(1);
 
@@ -421,23 +439,28 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
       },
     });
 
-    await putEnteredFail.promise;
-    await db
-      .update(heartbeatRuns)
-      .set({ status: "failed" })
-      .where(eq(heartbeatRuns.id, runId));
-    putReleaseFail.resolve();
+    try {
+      try {
+        await waitForGateEntry(putEnteredFail.promise, failPromise, "register_deliverable fail putFile");
+        await db
+          .update(heartbeatRuns)
+          .set({ status: "failed" })
+          .where(eq(heartbeatRuns.id, runId));
+      } finally {
+        putReleaseFail.resolve();
+        await failPromise.catch(() => undefined);
+      }
 
-    await expect(failPromise).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
-    expect(uploadedKeyFail).toBeTruthy();
-    expect(deletedKeys).toContain(uploadedKeyFail);
-    expect((await baseStorage.headObject(companyId, uploadedKeyFail!)).exists).toBe(false);
-
-    // Restore run status for next test
-    await db
-      .update(heartbeatRuns)
-      .set({ status: "running" })
-      .where(eq(heartbeatRuns.id, runId));
+      await expect(failPromise).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
+      expect(uploadedKeyFail).toBeTruthy();
+      expect(deletedKeys).toContain(uploadedKeyFail);
+      expect((await baseStorage.headObject(companyId, uploadedKeyFail!)).exists).toBe(false);
+    } finally {
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "running" })
+        .where(eq(heartbeatRuns.id, runId));
+    }
 
     // 2. Concurrent receipt race cleanup (another call commits the receipt while putFile is in flight)
     const bodyRace = Buffer.from("race cleanup payload\n", "utf8");
@@ -481,41 +504,45 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
       arguments: raceArgs,
     });
 
-    await putEnteredRace.promise;
-    // Simulate a concurrent retry winning the receipt commit while our upload was in flight.
-    const [runRow] = await db
-      .select({ resultJson: heartbeatRuns.resultJson })
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId));
-    const prevJson = (runRow?.resultJson ?? {}) as Record<string, unknown>;
-    const prevReceipts = (prevJson.semanticToolReceipts ?? {}) as Record<string, unknown>;
-    const winnerResult = {
-      commandId: "deliverable-prepared:winner",
-      disposition: "applied",
-      attachmentId: "winner-attachment-id",
-      contentPath: "/api/attachments/winner-attachment-id/content",
-      downloadPath: "/api/attachments/winner-attachment-id/content?download=1",
-      stateRevision: 0,
-      entityRefs: ["winner-attachment-id"],
-      scheduledWakeIds: [],
-    };
-    await db
-      .update(heartbeatRuns)
-      .set({
-        resultJson: {
-          ...prevJson,
-          semanticToolReceipts: {
-            ...prevReceipts,
-            "deliv-race-cleanup": {
-              operationId: "register_deliverable",
-              input: raceArgs,
-              result: winnerResult,
+    try {
+      await waitForGateEntry(putEnteredRace.promise, racePromise, "register_deliverable race putFile");
+      // Simulate a concurrent retry winning the receipt commit while our upload was in flight.
+      const [runRow] = await db
+        .select({ resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId));
+      const prevJson = (runRow?.resultJson ?? {}) as Record<string, unknown>;
+      const prevReceipts = (prevJson.semanticToolReceipts ?? {}) as Record<string, unknown>;
+      const winnerResult = {
+        commandId: "deliverable-prepared:winner",
+        disposition: "applied",
+        attachmentId: "winner-attachment-id",
+        contentPath: "/api/attachments/winner-attachment-id/content",
+        downloadPath: "/api/attachments/winner-attachment-id/content?download=1",
+        stateRevision: 0,
+        entityRefs: ["winner-attachment-id"],
+        scheduledWakeIds: [],
+      };
+      await db
+        .update(heartbeatRuns)
+        .set({
+          resultJson: {
+            ...prevJson,
+            semanticToolReceipts: {
+              ...prevReceipts,
+              "deliv-race-cleanup": {
+                operationId: "register_deliverable",
+                input: raceArgs,
+                result: winnerResult,
+              },
             },
           },
-        },
-      })
-      .where(eq(heartbeatRuns.id, runId));
-    putReleaseRace.resolve();
+        })
+        .where(eq(heartbeatRuns.id, runId));
+    } finally {
+      putReleaseRace.resolve();
+      await racePromise.catch(() => undefined);
+    }
 
     const racedResult = (await racePromise) as { attachmentId: string };
     expect(racedResult.attachmentId).toBe("winner-attachment-id");
@@ -562,15 +589,20 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
       arguments: reuseArgs,
     });
 
-    // While storage.getObject is blocked, heartbeat_runs MUST NOT be locked.
-    await getEntered.promise;
-    await assertRunRowUnlocked();
-    getRelease.resolve();
+    try {
+      // While storage.getObject is blocked, heartbeat_runs MUST NOT be locked.
+      await waitForGateEntry(getEntered.promise, execPromise, "reuse_chat_attachment getObject");
+      await assertRunRowUnlocked();
+      getRelease.resolve();
 
-    // While storage.putFile is blocked, heartbeat_runs MUST NOT be locked.
-    await putEntered.promise;
-    await assertRunRowUnlocked();
-    putRelease.resolve();
+      // While storage.putFile is blocked, heartbeat_runs MUST NOT be locked.
+      await waitForGateEntry(putEntered.promise, execPromise, "reuse_chat_attachment putFile");
+      await assertRunRowUnlocked();
+    } finally {
+      getRelease.resolve();
+      putRelease.resolve();
+      await execPromise.catch(() => undefined);
+    }
 
     const firstResult = (await execPromise) as {
       disposition: string;
@@ -623,21 +655,27 @@ describe("native runner storage I/O stays outside FOR UPDATE transactions", () =
       },
     });
 
-    await putEnteredFail.promise;
-    await db
-      .update(issues)
-      .set({ workMode: "ask" })
-      .where(eq(issues.id, issueId));
-    putReleaseFail.resolve();
+    try {
+      try {
+        await waitForGateEntry(putEnteredFail.promise, failPromise, "reuse_chat_attachment fail putFile");
+        await db
+          .update(issues)
+          .set({ workMode: "ask" })
+          .where(eq(issues.id, issueId));
+      } finally {
+        putReleaseFail.resolve();
+        await failPromise.catch(() => undefined);
+      }
 
-    await expect(failPromise).rejects.toThrow("paperclip_runner_tool_mode_denied");
-    expect(uploadedKeyFail).toBeTruthy();
-    expect(deletedKeys).toContain(uploadedKeyFail);
-    expect((await baseStorage.headObject(companyId, uploadedKeyFail!)).exists).toBe(false);
-
-    await db
-      .update(issues)
-      .set({ workMode: "standard" })
-      .where(eq(issues.id, issueId));
+      await expect(failPromise).rejects.toThrow("paperclip_runner_tool_mode_denied");
+      expect(uploadedKeyFail).toBeTruthy();
+      expect(deletedKeys).toContain(uploadedKeyFail);
+      expect((await baseStorage.headObject(companyId, uploadedKeyFail!)).exists).toBe(false);
+    } finally {
+      await db
+        .update(issues)
+        .set({ workMode: "standard" })
+        .where(eq(issues.id, issueId));
+    }
   });
 });
