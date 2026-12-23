@@ -22,14 +22,22 @@ function IconConsumer({ toolName }: { toolName: string }) {
 }
 
 it("finds provider icons for legacy names and each live operation revision", () => {
-  const nativeToolName = "app_long_application_key_action_name_with_a_long_suffix_1234567890ab";
+  const nativeToolName = "app_mcp_app_galle_create_pull_request_1234567890ab";
+  const legacyNativeToolName = "app_long_application_key_action_name_with_a_long_suffix_1234567890ab";
+  const legacyDirectToolName = "app_p_gallery_gith_create_pull_request_1234567890ab_vaaaaaaaaaaaa";
   const icons = [{ src: "https://cdn.example.com/linear.png" }];
   const lookup = providerToolIconLookup([{ gatewayToolName: "mcp.linear-1234abcd:list-issues", nativeToolName, icons }]);
   expect(lookup(nativeToolName)).toEqual(icons);
+  expect(lookup("mcp_paperclip_" + nativeToolName)).toEqual(icons);
+  expect(lookup("mcp__paperclip__" + legacyNativeToolName)).toEqual(icons);
+  expect(lookup("mcp__paperclip__" + legacyDirectToolName)).toEqual(icons);
+  expect(lookup("mcp__paperclip__app_other_tool_1234567890ac")).toBeNull();
   for (const revision of ["a", "b"]) {
     const name = directAppToolName(nativeToolName, revision.repeat(64));
-    expect(name.length).toBeLessThanOrEqual(64);
+    expect(name.length).toBeLessThanOrEqual(50);
+    expect(("mcp_paperclip_" + name).length).toBeLessThanOrEqual(64);
     expect(lookup("mcp__paperclip__" + name)).toEqual(icons);
+    expect(lookup("mcp_paperclip_" + name)).toEqual(icons);
   }
 });
 

@@ -7,7 +7,8 @@ import {
 } from "../../provider-events.js";
 import { createAntigravityToolEventProjection } from "./antigravity-activity.js";
 import { antigravitySwarmEvent, antigravitySwarmLine } from "./antigravity-swarm-presentation.js";
-import { antigravityToolDetail } from "./antigravity-tool-identity.js";
+import { antigravityPaperclipToolName, antigravityToolDetail } from "./antigravity-tool-identity.js";
+import { ANTIGRAVITY_MCP_TOOL_LIST_BUDGET, startRunnerToolBridge } from "../runner-tool-bridge.js";
 
 const fixture = JSON.parse(readFileSync(new URL("../../../test-fixtures/antigravity-cli/swarm-thread.updates.json", import.meta.url), "utf8")) as {
   workspace: string;
@@ -224,5 +225,87 @@ describe("Antigravity tool identity", () => {
         status: "completed",
       } as AcpRuntimeEventShape),
     ).toBeNull();
+  });
+
+  it("serves and resolves <=50-char connected-app tools through the Antigravity bridge within Gemini's 64-char limit", async () => {
+    const appTools = [
+      {
+        name: "app_mcp_app_galle_create_pull_request_0123456789ab",
+        description: "Create a GitHub pull request.",
+        inputSchema: {
+          type: "object",
+          properties: { owner: { type: "string" }, repo: { type: "string" }, title: { type: "string" } },
+          required: ["owner", "repo", "title"],
+        },
+      },
+      {
+        name: "app_create_pull_request_0123456789ab_vfedcba987654",
+        description: "Create a GitHub pull request (direct revision).",
+        inputSchema: {
+          type: "object",
+          properties: { owner: { type: "string" }, repo: { type: "string" }, title: { type: "string" } },
+          required: ["owner", "repo", "title"],
+        },
+      },
+    ];
+    const called: Array<{ tool: string; arguments: unknown }> = [];
+    const bridge = await startRunnerToolBridge({
+      preserveToolNames: true,
+      schemaPatternDialect: "re2",
+      compactToolSchemas: true,
+      toolListBudget: ANTIGRAVITY_MCP_TOOL_LIST_BUDGET,
+      tools: appTools,
+      handler: async (call) => {
+        called.push({ tool: call.tool, arguments: call.arguments });
+        return { ok: true, tool: call.tool };
+      },
+    });
+    try {
+      const listResponse = await fetch(bridge.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bridge.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const listBody = (await listResponse.json()) as {
+        result: { tools: Array<{ name: string; inputSchema: Record<string, unknown> | null }> };
+      };
+      for (const expected of appTools) {
+        const listed = listBody.result.tools.find((tool) => tool.name === expected.name);
+        expect(listed).toBeDefined();
+        expect(listed!.name.length).toBeLessThanOrEqual(50);
+        expect(`mcp_paperclip_${listed!.name}`.length).toBeLessThanOrEqual(64);
+        expect(listed!.inputSchema).toMatchObject({ type: "object" });
+        expect(antigravityPaperclipToolName({ name: `mcp_paperclip_${listed!.name}` })).toBe(
+          `mcp__paperclip__${listed!.name}`,
+        );
+      }
+
+      const callResponse = await fetch(bridge.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bridge.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: appTools[0]!.name,
+            arguments: { owner: "acme", repo: "app", title: "Fix" },
+          },
+        }),
+      });
+      const callBody = (await callResponse.json()) as { result: { isError?: boolean } };
+      expect(callBody.result.isError).not.toBe(true);
+      expect(called).toEqual([
+        { tool: appTools[0]!.name, arguments: { owner: "acme", repo: "app", title: "Fix" } },
+      ]);
+    } finally {
+      await bridge.close();
+    }
   });
 });
