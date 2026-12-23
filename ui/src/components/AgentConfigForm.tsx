@@ -1,6 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, aiProviderForAdapterType } from "@paperclipai/shared";
-import { captureConnectionError, classifyClientConnectionError } from "@/lib/analytics/connection-error-analytics";
+import { captureClientOnlyConnectionError } from "@/lib/analytics/connection-error-analytics";
 import {
   normalizeSubmittedBrowserCode,
   validateSubmittedBrowserCode,
@@ -3305,7 +3305,7 @@ function DisplayedCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId,
         connectorKind: "ai_model",
         connectorKey: aiProviderForAdapterType(adapterType),
@@ -3313,7 +3313,7 @@ function DisplayedCodeLoginPanel({
         authMethod: "device_login",
         stage: "start",
         flow: aiConnection ? "connections" : "new_agent",
-        ...classifyClientConnectionError(error, "device_login_start_failed"),
+        fallbackCode: "device_login_start_failed",
       });
       setStartError(describeError(error).body);
     },
@@ -3592,7 +3592,7 @@ function DisplayedCodeLoginPanel({
       setLatchedPrompt(null);
     },
     onError: (error) => {
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId,
         connectorKind: "ai_model",
         connectorKey: aiProviderForAdapterType(adapterType),
@@ -3600,7 +3600,7 @@ function DisplayedCodeLoginPanel({
         authMethod: "device_login",
         stage: "start",
         flow: aiConnection ? "connections" : "new_agent",
-        ...classifyClientConnectionError(error, "device_login_retry_failed"),
+        fallbackCode: "device_login_retry_failed",
       });
       setStartError(describeError(error).body);
     },
@@ -3998,7 +3998,7 @@ function SubmittedBrowserCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId,
         connectorKind: "ai_model",
         connectorKey: "anthropic",
@@ -4006,7 +4006,7 @@ function SubmittedBrowserCodeLoginPanel({
         authMethod: "setup_token",
         stage: "start",
         flow: aiConnection ? "connections" : "new_agent",
-        ...classifyClientConnectionError(error, "setup_token_start_failed"),
+        fallbackCode: "setup_token_start_failed",
       });
       setStartError(describeError(error).body);
     },
@@ -4202,7 +4202,7 @@ function SubmittedBrowserCodeLoginPanel({
       agentsApi.submitClaudeSetupTokenBrowserCode(companyId, sessionId!, code),
     onError: (error) => {
       if (!cancellation.isActive()) return;
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId,
         connectorKind: "ai_model",
         connectorKey: "anthropic",
@@ -4210,7 +4210,7 @@ function SubmittedBrowserCodeLoginPanel({
         authMethod: "setup_token",
         stage: "callback",
         flow: aiConnection ? "connections" : "new_agent",
-        ...classifyClientConnectionError(error, "setup_token_code_failed"),
+        fallbackCode: "setup_token_code_failed",
       });
       setStartError(describeError(error).body);
     },
@@ -4226,7 +4226,7 @@ function SubmittedBrowserCodeLoginPanel({
       onStored?.(result.storedSessionId);
     },
     onError: (error) => {
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId,
         connectorKind: "ai_model",
         connectorKey: "anthropic",
@@ -4234,7 +4234,7 @@ function SubmittedBrowserCodeLoginPanel({
         authMethod: "setup_token",
         stage: "finalize",
         flow: aiConnection ? "connections" : "new_agent",
-        ...classifyClientConnectionError(error, "setup_token_complete_failed"),
+        fallbackCode: "setup_token_complete_failed",
       });
       setCompletionFailed(true);
     },
@@ -4498,7 +4498,7 @@ function SubmittedBrowserCodeLoginPanel({
       setSubmittedAttemptFailed(false);
     },
     onError: (error) => {
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId,
         connectorKind: "ai_model",
         connectorKey: "anthropic",
@@ -4506,7 +4506,7 @@ function SubmittedBrowserCodeLoginPanel({
         authMethod: "setup_token",
         stage: "start",
         flow: aiConnection ? "connections" : "new_agent",
-        ...classifyClientConnectionError(error, "setup_token_retry_failed"),
+        fallbackCode: "setup_token_retry_failed",
       });
       setStartError(describeError(error).body);
     },

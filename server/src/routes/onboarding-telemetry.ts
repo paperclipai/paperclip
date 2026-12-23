@@ -1,11 +1,7 @@
 import { Router } from "express";
 import {
-  CONNECTION_ERROR_EVENT,
-  connectionErrorTelemetryEventSchema,
-  connectionErrorTelemetryToPostHogProperties,
   onboardingTelemetryEventSchema,
   onboardingTelemetryEventToPostHogProperties,
-  type ConnectionErrorTelemetryEventInput,
   type OnboardingTelemetryEventInput,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
@@ -100,44 +96,6 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
         delivered = Boolean(
           await trackCloudPostHogEvent(
             body.event,
-            properties,
-            {
-              userId: actor.actorId,
-              companyId: body.companyId ?? null,
-            },
-            occurredAt ? { occurredAt } : undefined,
-          ),
-        );
-      }
-      res.setHeader(TELEMETRY_DELIVERED_HEADER, delivered ? "1" : "0");
-      res.status(204).end();
-    },
-  );
-
-  router.post(
-    "/telemetry/connection-error",
-    validate(connectionErrorTelemetryEventSchema),
-    async (req, res) => {
-      assertBoard(req);
-      const body = req.body as ConnectionErrorTelemetryEventInput;
-      if (body.companyId) {
-        assertCompanyAccess(req, body.companyId);
-      }
-      const actor = getActorInfo(req);
-      if (!allowActor(actor.actorId)) {
-        res.status(429).json({ error: "Too many connection error telemetry events" });
-        return;
-      }
-      let delivered = false;
-      if (isServerTelemetryActive()) {
-        const properties = connectionErrorTelemetryToPostHogProperties({
-          ...body,
-          source: "client",
-        });
-        const occurredAt = resolveSafeOccurredAt(body.occurredAt, now());
-        delivered = Boolean(
-          await trackCloudPostHogEvent(
-            CONNECTION_ERROR_EVENT,
             properties,
             {
               userId: actor.actorId,

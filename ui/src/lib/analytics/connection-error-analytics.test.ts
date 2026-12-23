@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
 import {
+  captureClientOnlyConnectionError,
   captureConnectionError,
   classifyClientConnectionError,
   resetConnectionErrorTelemetryForTest,
@@ -40,38 +41,67 @@ describe("connection-error-analytics", () => {
     });
   });
 
-  it("emits normalized connection.error payloads", () => {
+  it("emits normalized connection.error payloads and redacts private plugin slugs to custom", () => {
     const sent: unknown[] = [];
     setConnectionErrorTelemetrySenderForTest((payload) => sent.push(payload));
 
     captureConnectionError({
       companyId: "11111111-1111-4111-8111-111111111111",
-      connectorKind: "ai_model",
-      connectorKey: "Anthropic",
-      adapterType: "claude_local",
-      authMethod: "setup_token",
-      stage: "callback",
-      flow: "new_agent",
-      errorCode: "setup_token_failed",
-      httpStatus: 500,
+      connectorKind: "tool",
+      connectorKey: "plugin:acme.private-crm",
+      authMethod: "oauth",
+      stage: "start",
+      flow: "connections",
+      errorCode: "network_error",
     });
 
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({
       companyId: "11111111-1111-4111-8111-111111111111",
-      connectorKind: "ai_model",
-      connectorKey: "anthropic",
-      adapterType: "claude_local",
-      authMethod: "setup_token",
-      stage: "callback",
-      flow: "new_agent",
-      errorCode: "setup_token_failed",
-      httpStatus: 500,
+      connectorKind: "tool",
+      connectorKey: "custom",
+      authMethod: "oauth",
+      stage: "start",
+      flow: "connections",
+      errorCode: "network_error",
       source: "client",
     });
   });
 
-  it("also emits connection.error when onboarding connect_model step fails", () => {
+  it("suppresses client copies of server-recorded ApiError failures and emits network errors", () => {
+    const sent: unknown[] = [];
+    setConnectionErrorTelemetrySenderForTest((payload) => sent.push(payload));
+
+    captureClientOnlyConnectionError(new ApiError("Server failed", 500, null), {
+      companyId: "11111111-1111-4111-8111-111111111111",
+      connectorKind: "ai_model",
+      connectorKey: "anthropic",
+      adapterType: "claude_local",
+      authMethod: "setup_token",
+      stage: "start",
+      flow: "new_agent",
+    });
+    expect(sent).toHaveLength(0);
+
+    captureClientOnlyConnectionError(new TypeError("Failed to fetch"), {
+      companyId: "11111111-1111-4111-8111-111111111111",
+      connectorKind: "ai_model",
+      connectorKey: "anthropic",
+      adapterType: "claude_local",
+      authMethod: "setup_token",
+      stage: "start",
+      flow: "new_agent",
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      connectorKind: "ai_model",
+      connectorKey: "anthropic",
+      errorCode: "network_error",
+      source: "client",
+    });
+  });
+
+  it("emits connection.error for onboarding environment_test_failed without double-counting server-recorded failures", () => {
     const onboardingEvents: unknown[] = [];
     const connectionErrors: unknown[] = [];
     setOnboardingTelemetrySenderForTest((payload) => onboardingEvents.push(payload));
@@ -85,17 +115,27 @@ describe("connection-error-analytics", () => {
       adapterType: "claude_local",
       method: "subscription",
     });
-
     expect(onboardingEvents).toHaveLength(1);
+    expect(connectionErrors).toHaveLength(0);
+
+    captureOnboardingStepFailed({
+      companyId: "11111111-1111-4111-8111-111111111111",
+      step: "connect_model",
+      reason: "environment_test_failed",
+      provider: "anthropic",
+      adapterType: "claude_local",
+      method: "subscription",
+    });
+    expect(onboardingEvents).toHaveLength(2);
     expect(connectionErrors).toHaveLength(1);
     expect(connectionErrors[0]).toMatchObject({
       connectorKind: "ai_model",
       connectorKey: "anthropic",
       adapterType: "claude_local",
       authMethod: "setup_token",
-      stage: "callback",
+      stage: "verify",
       flow: "onboarding",
-      errorCode: "subscription_login_failed",
+      errorCode: "environment_test_failed",
       source: "client",
     });
   });

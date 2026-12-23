@@ -2,6 +2,7 @@ import {
   CONNECTION_ERROR_EVENT,
   connectionErrorTelemetryToPostHogProperties,
   normalizeConnectionErrorSlug,
+  sanitizeTelemetryConnectorKey,
   type ConnectionErrorAuthMethod,
   type ConnectionErrorFlow,
   type ConnectionErrorKind,
@@ -17,38 +18,15 @@ export type ConnectionErrorTelemetrySender = (
   payload: ConnectionErrorTelemetryEventInput,
 ) => void;
 
-function fallbackToBrowserAnalytics(payload: ConnectionErrorTelemetryEventInput): void {
+function defaultSendConnectionErrorTelemetry(
+  payload: ConnectionErrorTelemetryEventInput,
+): void {
   const props = connectionErrorTelemetryToPostHogProperties(payload);
   const stringProps: Record<string, string> = {};
   for (const [key, value] of Object.entries(props)) {
     stringProps[key] = String(value);
   }
   captureProductAnalyticsEvent(CONNECTION_ERROR_EVENT, stringProps);
-}
-
-function defaultSendConnectionErrorTelemetry(
-  payload: ConnectionErrorTelemetryEventInput,
-): void {
-  if (typeof fetch !== "function") return;
-  try {
-    void fetch("/api/telemetry/connection-error", {
-      method: "POST",
-      credentials: "include",
-      keepalive: true,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    })
-      .then((res) => {
-        if (res.ok && res.headers.get("X-Paperclip-Telemetry-Delivered") === "0") {
-          fallbackToBrowserAnalytics(payload);
-        }
-      })
-      .catch(() => {
-        // Best-effort analytics must never interrupt connection flows.
-      });
-  } catch {
-    // Best-effort analytics must never interrupt connection flows.
-  }
 }
 
 let sender: ConnectionErrorTelemetrySender = defaultSendConnectionErrorTelemetry;
@@ -145,7 +123,7 @@ export function captureConnectionError(input: {
     ...(normalizedCompanyId ? { companyId: normalizedCompanyId } : {}),
     occurredAt: new Date().toISOString(),
     connectorKind: input.connectorKind,
-    connectorKey: normalizeConnectionErrorSlug(input.connectorKey, "custom"),
+    connectorKey: sanitizeTelemetryConnectorKey(input.connectorKind, input.connectorKey),
     ...(adapterType ? { adapterType } : {}),
     authMethod: input.authMethod,
     stage: input.stage,
@@ -154,5 +132,36 @@ export function captureConnectionError(input: {
     ...(providerError ? { providerError } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
     source: "client",
+  });
+}
+
+/**
+ * Records a client-side connection error ONLY when the failure did not return
+ * an HTTP response from a server endpoint that already records `connection.error`
+ * (e.g. network / offline / transport errors), preventing double-counting.
+ */
+export function captureClientOnlyConnectionError(
+  error: unknown,
+  input: {
+    companyId?: string | null;
+    connectorKind: ConnectionErrorKind;
+    connectorKey: string;
+    adapterType?: string | null;
+    authMethod: ConnectionErrorAuthMethod;
+    stage: ConnectionErrorStage;
+    flow: ConnectionErrorFlow;
+    fallbackCode?: string;
+  },
+): void {
+  if (error instanceof ApiError) return;
+  captureConnectionError({
+    companyId: input.companyId,
+    connectorKind: input.connectorKind,
+    connectorKey: input.connectorKey,
+    adapterType: input.adapterType,
+    authMethod: input.authMethod,
+    stage: input.stage,
+    flow: input.flow,
+    ...classifyClientConnectionError(error, input.fallbackCode ?? "connection_failed"),
   });
 }

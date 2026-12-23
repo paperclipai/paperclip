@@ -224,30 +224,18 @@ export function captureOnboardingStepFailed(input: {
     ...(adapterType ? { adapterType } : {}),
     ...(input.method ? { method: input.method } : {}),
   });
-  if (
-    input.step === "connect_model" ||
-    input.reason === "subscription_login_failed" ||
-    input.reason === "api_key_save_failed" ||
-    input.reason === "api_key_rejected" ||
-    input.reason === "environment_test_failed"
-  ) {
+  if (input.reason === "environment_test_failed") {
     captureConnectionError({
       companyId,
       connectorKind: "ai_model",
       connectorKey: provider ?? aiProviderForAdapterType(adapterType),
       adapterType,
-      authMethod:
-        input.method === "api_key" || input.reason === "api_key_save_failed" || input.reason === "api_key_rejected"
-          ? "api_key"
-          : adapterType === "claude_local"
-            ? "setup_token"
-            : "device_login",
-      stage:
-        input.reason === "api_key_rejected" || input.reason === "environment_test_failed"
-          ? "verify"
-          : input.reason === "api_key_save_failed"
-            ? "save"
-            : "callback",
+      authMethod: input.method === "api_key"
+        ? "api_key"
+        : adapterType === "claude_local"
+          ? "setup_token"
+          : "device_login",
+      stage: "verify",
       flow: "onboarding",
       errorCode: input.reason,
     });

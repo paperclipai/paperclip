@@ -1299,9 +1299,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ? requiredConnectionUserAction(req, { type: "connection", id: result.connectionId, companyId }, result.auth.startUrl,
           "Open this saved setup and authenticate the account in your browser.") : {}) });
     } catch (error) {
-      const connectorKey = typeof req.body?.galleryKey === "string" && req.body.galleryKey.trim()
-        ? req.body.galleryKey.trim()
-        : "custom";
+      const rawGalleryKey = typeof req.body?.galleryKey === "string" ? req.body.galleryKey.trim() : "";
+      const connectorKey = connectorKeyForConnection({
+        config: rawGalleryKey ? { sourceTemplateKey: rawGalleryKey } : {},
+      });
       emitConnectionError({
         companyId,
         userId: connectionRequestUserId(req),

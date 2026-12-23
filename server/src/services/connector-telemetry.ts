@@ -8,6 +8,7 @@ import {
   getConnectableAppDefinition,
   isPluginAppSlug,
   normalizeConnectionErrorSlug,
+  sanitizeTelemetryConnectorKey,
   type ConnectionErrorAuthMethod,
   type ConnectionErrorFlow,
   type ConnectionErrorKind,
@@ -539,7 +540,7 @@ export function emitConnectionError(input: {
   serverDomain?: string;
 }): void {
   try {
-    const connectorKey = normalizeConnectionErrorSlug(input.connectorKey, "custom");
+    const connectorKey = sanitizeTelemetryConnectorKey(input.connectorKind, input.connectorKey);
     const adapterType = input.adapterType ? normalizeConnectionErrorSlug(input.adapterType, "") || undefined : undefined;
     const errorCode = normalizeConnectionErrorSlug(input.errorCode, "unknown");
     const providerError = input.providerError

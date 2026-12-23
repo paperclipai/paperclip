@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { getConnectableAppDefinition } from "./app-definitions.js";
+import { isPluginAppSlug } from "./plugin-apps.js";
 
 /**
  * Canonical PostHog event name for connection and provider auth failures
@@ -87,6 +89,65 @@ export const connectionErrorTelemetryEventSchema = z
 export type ConnectionErrorTelemetryEventInput = z.infer<
   typeof connectionErrorTelemetryEventSchema
 >;
+
+const ALLOWED_AI_MODEL_KEYS: ReadonlySet<string> = new Set([
+  "anthropic",
+  "openai",
+  "google",
+  "xai",
+  "github",
+  "openrouter",
+  "boundless",
+  "youcom",
+  "youcom-inference",
+  "bedrock",
+  "azure",
+  "vertex",
+  "unknown",
+]);
+
+const ALLOWED_CHAT_KEYS: ReadonlySet<string> = new Set([
+  "slack",
+  "discord",
+  "github",
+  "telegram",
+  "email",
+  "teams",
+  "microsoft_teams",
+  "imessage",
+  "photon",
+]);
+
+const ALLOWED_AGGREGATOR_KEYS: ReadonlySet<string> = new Set([
+  "composio",
+  "arcade",
+  "executor",
+]);
+
+/**
+ * Enforces the catalog-only identity rule so private plugin slugs and
+ * user-supplied names never leave the process.
+ */
+export function sanitizeTelemetryConnectorKey(
+  connectorKind: ConnectionErrorKind,
+  rawKey: unknown,
+): string {
+  if (typeof rawKey !== "string") return "custom";
+  const trimmed = rawKey.trim().toLowerCase();
+  if (!trimmed) return "custom";
+  if (isPluginAppSlug(trimmed)) return "custom";
+
+  switch (connectorKind) {
+    case "tool":
+      return getConnectableAppDefinition(trimmed) ? trimmed : "custom";
+    case "ai_model":
+      return ALLOWED_AI_MODEL_KEYS.has(trimmed) ? trimmed : "custom";
+    case "chat":
+      return ALLOWED_CHAT_KEYS.has(trimmed) ? trimmed : "custom";
+    case "aggregator":
+      return ALLOWED_AGGREGATOR_KEYS.has(trimmed) ? trimmed : "custom";
+  }
+}
 
 export function normalizeConnectionErrorSlug(
   value: unknown,

@@ -12,6 +12,7 @@ import { logActivity } from "../../../activity-log.js";
 import { instanceSettingsService } from "../../../instance-settings.js";
 import { secretService } from "../../../secrets.js";
 import { writeConnectionCredential } from "../../../connection-credentials.js";
+import { emitConnectionError } from "../../../connector-telemetry.js";
 import type { CredentialMutationLeaseGuard } from "../../../chat-credential-mutation-lease.js";
 
 export interface SlackSetupActor {
@@ -124,6 +125,16 @@ export function createSlackRegistrationStore(db: Db, options: SlackSetupOptions)
     await lease.assertOwned();
     await db.update(chatSlackRegistrations).set({ status, errorCode: code, updatedAt: new Date() })
       .where(and(eq(chatSlackRegistrations.endpointId, row.endpointId), eq(chatSlackRegistrations.requestId, row.requestId)));
+    emitConnectionError({
+      companyId: row.companyId,
+      userId: row.createdByUserId,
+      connectorKind: "chat",
+      connectorKey: "slack",
+      authMethod: "oauth",
+      stage: "callback",
+      flow: "oauth_callback",
+      errorCode: code,
+    });
   }
   async function saveAvatar(row: Registration, avatar: SlackAvatarState, actor: SlackSetupActor, lease: CredentialMutationLeaseGuard) {
     await endpoint(row.endpointId, actor);

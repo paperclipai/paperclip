@@ -6,6 +6,7 @@ import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content
 import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
 import { oauthConfig, normalizeOauthScopes } from "./metadata.js";
 import {
+  classifyServerConnectionError,
   connectorKeyForConnection,
   emitConnectionError,
   emitConnectionUpdated,
@@ -279,6 +280,17 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
           reconnectUrl: connectionReconnectUrl(connection),
         });
       }
+      const connectorKey = connectorKeyForConnection(connection);
+      emitConnectionError({
+        companyId: connection.companyId,
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: machineSignIn ? "client_credentials" : connection.authKind === "oauth" ? "oauth" : "unknown",
+        stage: "refresh",
+        flow: "credential_refresh",
+        ...classifyServerConnectionError(error, "oauth_refresh_failed"),
+        serverDomain: serverDomainForConnection(connection, connectorKey),
+      });
       throw error;
     }
     // Rotating providers invalidate the submitted refresh token immediately.

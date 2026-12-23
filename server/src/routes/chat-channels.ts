@@ -7,7 +7,6 @@ import { requiredConnectionUserAction, filterConnectionManagementRows, connectio
 import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
-import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
 import {
   Router,
   type Request as ExpressRequest,
@@ -269,19 +268,6 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       res.type("html").send(oauthCallbackInterstitialHtml()); return;
     }
     const callbackError = typeof req.query.error === "string" ? req.query.error : null;
-    if (callbackError) {
-      emitConnectionError({
-        companyId: pending.current.endpoint.companyId,
-        userId: actor.userId,
-        connectorKind: "chat",
-        connectorKey: "slack",
-        authMethod: "oauth",
-        stage: "callback",
-        flow: "oauth_callback",
-        errorCode: "oauth_callback_error",
-        providerError: normalizeOAuthProviderError(callbackError),
-      });
-    }
     let id: string;
     try {
       id = await service.slackRegistration.managerGrants.complete(state,
@@ -346,19 +332,6 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       return;
     }
     const callbackError = typeof req.query.error === "string" ? req.query.error : null;
-    if (callbackError) {
-      emitConnectionError({
-        companyId: pending.row.companyId,
-        userId: actor.userId,
-        connectorKind: "chat",
-        connectorKey: "slack",
-        authMethod: "oauth",
-        stage: "callback",
-        flow: "oauth_callback",
-        errorCode: "oauth_callback_error",
-        providerError: normalizeOAuthProviderError(callbackError),
-      });
-    }
     let endpoint: Awaited<ReturnType<typeof service.slackRegistration.complete>>;
     try {
       endpoint = await service.slackRegistration.complete(state,

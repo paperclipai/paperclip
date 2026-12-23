@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { captureConnectionError, classifyClientConnectionError } from "@/lib/analytics/connection-error-analytics";
+import { captureClientOnlyConnectionError } from "@/lib/analytics/connection-error-analytics";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { useAwsRoleSetupStep } from "./useAwsRoleSetupStep";
 import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
@@ -1670,14 +1670,14 @@ function StandardConnectionSetupFlow({
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
       workspaceSelectionRef.current = null;
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId: selectedCompanyId,
         connectorKind: "tool",
         connectorKey: entry?.slug ?? "custom",
         authMethod: "oauth",
         stage: "start",
         flow: "connections",
-        ...classifyClientConnectionError(error, "oauth_start_failed"),
+        fallbackCode: "oauth_start_failed",
       });
       if (!entry && linkUrl) {
         const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
@@ -1734,14 +1734,14 @@ function StandardConnectionSetupFlow({
     },
     onError: (error, variables) => {
       if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId: selectedCompanyId,
         connectorKind: "tool",
         connectorKey: entry?.slug ?? "custom",
         authMethod: "oauth",
         stage: "callback",
         flow: "connections",
-        ...classifyClientConnectionError(error, "oauth_code_failed"),
+        fallbackCode: "oauth_code_failed",
       });
       setManualOAuthError(describeError(error).body);
     },
@@ -1985,14 +1985,14 @@ function StandardConnectionSetupFlow({
     onError: (error) => {
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
-      captureConnectionError({
+      captureClientOnlyConnectionError(error, {
         companyId: selectedCompanyId,
         connectorKind: "tool",
         connectorKey: entry?.slug ?? "custom",
         authMethod: automaticOAuthEntry ? "oauth" : "unknown",
         stage: "save",
         flow: "connections",
-        ...classifyClientConnectionError(error, "tool_connect_failed"),
+        fallbackCode: "tool_connect_failed",
       });
       if (awsRoleSetup.acceptError(error)) return;
       if (isGoogleWorkspaceUnifiedSlug(entry?.slug)) workspaceSelectionRef.current = null;
