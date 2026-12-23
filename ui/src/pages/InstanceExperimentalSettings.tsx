@@ -553,18 +553,6 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Dreamdata connector"
-          description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
-          footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
-          checked={experimentalQuery.data?.enableDreamdataConnector === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableDreamdataConnector: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableDreamdataConnector"
-          managed={managedKeys.enableDreamdataConnector}
-          ariaLabel="Toggle Dreamdata connector experimental setting"
-        />
-
-        <ExperimentalToggleCard
           title="Google Workspace connector (Paperclip)"
           description="Show the built-in Google Workspace connector for Gmail, Drive, and Calendar while Google verification is pending."
           footnote="Off by default. While off, Google apps are offered through Composio and Arcade instead, and the built-in connector cannot be set up or run."
@@ -586,18 +574,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableGoogleWorkspaceSelfManagedConnector"
           managed={managedKeys.enableGoogleWorkspaceSelfManagedConnector}
           ariaLabel="Toggle Google Workspace Paperclip Closed Beta connector setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Memory connectors"
-          description="Connect Mem0, Zep, Supermemory, Cognee, and Honcho for long-term memory and context."
-          footnote="Turning this off hides setup for these connectors. Existing connections keep running."
-          checked={experimentalQuery.data?.enableMemoryConnectors === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableMemoryConnectors: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableMemoryConnectors"
-          managed={managedKeys.enableMemoryConnectors}
-          ariaLabel="Toggle memory connectors experimental setting"
         />
 
         <ExperimentalToggleCard

@@ -272,10 +272,12 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
       // GitHub review bots graduated from Experimental; ignore historical off values.
       enableGitHubReviewBots: true,
-      enableMemoryConnectors: parsed.data.enableMemoryConnectors ?? false,
+      // Memory connectors graduated from Experimental; ignore historical off values.
+      enableMemoryConnectors: true,
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
-      enableDreamdataConnector: parsed.data.enableDreamdataConnector ?? false,
+      // The Dreamdata connector graduated from Experimental; ignore historical off values.
+      enableDreamdataConnector: true,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
@@ -340,10 +342,10 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableGrokBot: false,
     enableChatConnectors: false,
     enableGitHubReviewBots: true,
-    enableMemoryConnectors: false,
+    enableMemoryConnectors: true,
     enablePaperclipNotebook: false,
     enableGoogleWorkspaceConnector: false,
-    enableDreamdataConnector: false,
+    enableDreamdataConnector: true,
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
     enableAzureFoundry: false,
@@ -414,7 +416,7 @@ export function applyManagedExperimentalOverlay(
   >) {
     // Existing Cloud stack configs may still carry retired flags. Accept the
     // document during rollout, but never let retired flags disable Apps, Agent Chat, MCP aggregators,
-    // Assistant connections (MCP), the AWS connector, or GitHub review bots.
+    // Assistant connections (MCP), the AWS connector, GitHub review bots, Dreamdata, or memory connectors.
     if (
       key === "enableApps"
       || key === "enableAgentChat"
@@ -422,6 +424,8 @@ export function applyManagedExperimentalOverlay(
       || key === "enablePublicMcp"
       || key === "enableAwsConnector"
       || key === "enableGitHubReviewBots"
+      || key === "enableDreamdataConnector"
+      || key === "enableMemoryConnectors"
     ) continue;
     next[key] = value;
     managedKeys[key] = { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY };
@@ -692,7 +696,13 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => {
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
-        if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
+        if (
+          key === "enablePublicMcp"
+          || key === "enableAwsConnector"
+          || key === "enableGitHubReviewBots"
+          || key === "enableDreamdataConnector"
+          || key === "enableMemoryConnectors"
+        ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {
           throw forbidden(`${key} is enabled by Paperclip Cloud and cannot be disabled on this instance`, {
             code: "settings_operator_managed",

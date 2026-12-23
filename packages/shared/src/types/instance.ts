@@ -84,12 +84,12 @@ export interface InstanceExperimentalSettings {
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
-  /** Show experimental memory connection setup. Existing connections remain usable. */
+  /** @deprecated Compatibility key only. Memory connectors are always enabled. */
   enableMemoryConnectors: boolean;
   enablePaperclipNotebook: boolean;
   /** Show and allow the built-in Google Workspace connector while its Google verification is pending. */
   enableGoogleWorkspaceConnector: boolean;
-  /** Show and allow the built-in Dreamdata MCP connector while Dreamdata OAuth allowlist approval is pending. */
+  /** @deprecated Compatibility key only. The Dreamdata connector is always enabled. */
   enableDreamdataConnector: boolean;
   /** Show and allow the self-managed Google Workspace Paperclip Closed Beta connector. */
   enableGoogleWorkspaceSelfManagedConnector: boolean;

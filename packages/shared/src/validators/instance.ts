@@ -66,10 +66,14 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableGitHubReviewBots: z.boolean().default(true),
   // Compatibility only: old stored and managed values must still parse.
   enableMcpAggregators: z.boolean().default(true),
-  enableMemoryConnectors: z.boolean().default(false),
+  // Deprecated compatibility key. Memory connectors graduated from Experimental
+  // and are always enabled; older stored rows and managed configs may still send it.
+  enableMemoryConnectors: z.boolean().default(true),
   enablePaperclipNotebook: z.boolean().default(false),
   enableGoogleWorkspaceConnector: z.boolean().default(false),
-  enableDreamdataConnector: z.boolean().default(false),
+  // Deprecated compatibility key. The Dreamdata connector graduated from Experimental
+  // and is always enabled; older stored rows and managed configs may still send it.
+  enableDreamdataConnector: z.boolean().default(true),
   enableGoogleWorkspaceSelfManagedConnector: z.boolean().default(true),
   enableAwsConnector: z.boolean().default(true),
   enableAzureFoundry: z.boolean().default(false),
