@@ -512,6 +512,9 @@ vi.mock("../services/index.js", () => ({
     agentMembershipsInserted: 0,
     humanGrantsInserted: 0,
   })),
+  refreshGitHubBotToolSchemas: vi.fn(async () => ({
+    updatedEntries: 0,
+  })),
   attentionService: vi.fn(() => ({
     list: vi.fn(async () => ({ items: [], nextCursor: null })),
   })),

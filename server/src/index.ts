@@ -182,6 +182,7 @@ import {
   createManagedEnvironmentRecovery,
   backfillPrincipalAccessCompatibility,
   backfillLegacyToolOAuthTokens,
+  refreshGitHubBotToolSchemas,
   recordExistingCredentialDestinations,
   tagConnectionOAuthTokenSecrets,
   bootstrapExecutionPolicyFromEnv,
@@ -898,6 +899,10 @@ async function startServerWithDatabaseTeardown(
   const toolOAuthBackfill = await backfillLegacyToolOAuthTokens(db as any);
   if (toolOAuthBackfill.sanitizedConnections > 0 || toolOAuthBackfill.migratedConnections > 0) {
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
+  }
+  const githubBotSchemaRefresh = await refreshGitHubBotToolSchemas(db as any);
+  if (githubBotSchemaRefresh.updatedEntries > 0) {
+    logger.info(githubBotSchemaRefresh, "Refreshed GitHub bot tool schemas");
   }
   const recordedDestinations = await recordExistingCredentialDestinations(db as any);
   logger.info(recordedDestinations, "Recorded the addresses saved connection credentials belong to");

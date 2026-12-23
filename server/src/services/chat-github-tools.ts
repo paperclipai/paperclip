@@ -86,7 +86,7 @@ export const GITHUB_BOT_TOOLS = [
       commitOid: {
         type: "string",
         description:
-          'Optional commit filter when listing artifacts: a 40-character commit SHA, "current", or "all".',
+          'Optional commit filter when listing artifacts: a 40- or 64-character commit SHA, "current", or "all".',
       },
       page: { type: "integer", minimum: 1, maximum: 100 },
     }),
@@ -114,7 +114,7 @@ export const GITHUB_BOT_TOOLS = [
           description:
             "UUID of a UTF-8 Markdown or HTML attachment uploaded to this Paperclip task. Mutually exclusive with body.",
         },
-        reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" },
+        reviewedCommit: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" },
         idempotencyKey: { ...text, maxLength: 160 },
       },
       ["name", "format", "reviewedCommit", "idempotencyKey"],
@@ -149,7 +149,7 @@ export const GITHUB_BOT_TOOLS = [
       "Start or resume this run's assessment of an exact PR head and mark its Paperclip Review check pending. Call only when the authorized request is to review/re-review the PR, before analysis. Do not call for ordinary discussion or a standalone permission check. Metadata/file reads never change the rating.",
     risk: "write",
     schema: objectSchema(
-      { reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" } },
+      { reviewedCommit: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" } },
       ["reviewedCommit"],
     ),
   },
@@ -175,7 +175,7 @@ export const GITHUB_BOT_TOOLS = [
     schema: objectSchema(
       {
         event: { enum: ["APPROVE", "REQUEST_CHANGES"] },
-        reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" },
+        reviewedCommit: { type: "string", pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" },
         body: { ...text, maxLength: 24000 },
         idempotencyKey: { ...text, maxLength: 160 },
       },
@@ -287,6 +287,37 @@ export async function syncGitHubBotTools(
       metadata: { githubChatEndpointId: endpoint.id },
     })
     .onConflictDoNothing();
+}
+
+export async function refreshGitHubBotToolSchemas(
+  db: Db,
+): Promise<{ updatedEntries: number }> {
+  const rows = GITHUB_BOT_TOOLS.map((tool) => {
+    const hash = createHash("sha256")
+      .update(JSON.stringify(tool))
+      .digest("hex");
+    return sql`(${`github_bot:${tool.name}`}, ${tool.title}, ${tool.description}, ${JSON.stringify(tool.schema)}::jsonb, ${hash})`;
+  });
+  const updated = await db.execute(sql`
+    UPDATE ${toolCatalogEntries} AS tce
+    SET
+      title = v.title,
+      description = v.description,
+      input_schema = v.input_schema,
+      version_hash = v.hash,
+      schema_hash = v.hash,
+      updated_at = now()
+    FROM (VALUES ${sql.join(rows, sql`, `)}) AS v(name, title, description, input_schema, hash)
+    WHERE tce.name = v.name
+      AND tce.connection_id IN (
+        SELECT ce.connection_id
+        FROM ${chatEndpoints} AS ce
+        WHERE ce.provider = 'github'
+      )
+      AND (tce.schema_hash IS NULL OR tce.schema_hash <> v.hash)
+    RETURNING tce.id
+  `);
+  return { updatedEntries: Array.isArray(updated) ? updated.length : 0 };
 }
 
 export async function githubBotToolsForSession(

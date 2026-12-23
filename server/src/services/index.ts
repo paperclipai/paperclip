@@ -100,6 +100,7 @@ export {
   type VercelConnectClient,
 } from "./vercel-connect.js";
 export { backfillLegacyToolOAuthTokens } from "./tool-oauth-legacy-backfill.js";
+export { refreshGitHubBotToolSchemas } from "./chat-github-tools.js";
 export { recordExistingCredentialDestinations } from "./connection-credential-destination-startup.js";
 export { tagConnectionOAuthTokenSecrets } from "./connection-oauth-secret-purpose.js";
 export { toolAccessPolicyService } from "./tool-access-policy.js";

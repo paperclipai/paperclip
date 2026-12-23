@@ -4,7 +4,7 @@ import { GITHUB_REVIEW_EVENTS } from "../types/chat-github.js";
 export const githubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/);
 export const githubCommitSchema = z
   .string()
-  .regex(/^[a-f0-9]{40}$/i)
+  .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i)
   .transform((value) => value.toLowerCase());
 const shortList = z.array(z.string().trim().min(1).max(256)).max(100);
 const prompts = z
