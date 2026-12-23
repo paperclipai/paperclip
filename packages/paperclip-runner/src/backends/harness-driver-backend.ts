@@ -201,6 +201,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
         recoveredTerminal,
         (await this.#driver.descriptor()).capabilities.steering,
         this.terminalDrainTimeoutMs,
+        options.normalizeReplayPayload,
       ),
     };
   }
@@ -219,6 +220,7 @@ function completedSemanticTurn(
   const terminalTurns = snapshot.terminalTurns ?? [];
   for (let index = terminalTurns.length - 1; index >= 0; index -= 1) {
     const terminal = terminalTurns[index]!;
+    if (snapshot.activeSemanticTurnId && snapshot.activeSemanticTurnId === snapshot.activeTurnId && terminal.turnId !== snapshot.activeTurnId) continue;
     try {
       const value: unknown = JSON.parse(terminal.fingerprint);
       const record = plainRecord(value);
@@ -460,6 +462,7 @@ class HarnessNativeSession implements NativeSession {
     terminal?: PrpTerminalState | null,
     steeringSupported = false,
     private readonly terminalDrainTimeoutMs?: number,
+    private readonly normalizeReplayPayload?: NativeSessionRecoveryOptions["normalizeReplayPayload"],
   ) {
     this.#steeringSupported = steeringSupported;
     this.#input = structuredClone(input);
@@ -907,6 +910,37 @@ class HarnessNativeSession implements NativeSession {
   async snapshot(options?: NativeSessionSnapshotOptions): Promise<PersistedNativeSession> {
     this.#assertProtocolIntegrity();
     const snapshot = await this.#harnessSnapshot(options?.sourceSeq);
+    return this.#projectSnapshot(snapshot);
+  }
+
+  recoverySnapshot(saved: PersistedNativeSession) {
+    return this.#withProtocolIntegrity(async () => this.#verifyRecovery(saved, await this.#harnessSnapshot()));
+  }
+
+  #verifyRecovery(saved: PersistedNativeSession, snapshot: PersistedHarnessSession) {
+    const checkpoint = this.#projectSnapshot(snapshot);
+    if (!this.#session.replaysSettledResult || !saved.semanticResult ||
+        saved.terminal?.turnTerminalState !== "completed" || saved.activeTurnId !== null ||
+        saved.terminalTurns?.length !== 1) {
+      return { checkpoint, settledResultTurnId: null };
+    }
+    const savedTurn = saved.terminalTurns[0]!;
+    const replayedTurn = checkpoint.terminalTurns?.[0];
+    const normalizedResult = (result: PrpEvent["payload"]) => canonicalJson(this.normalizeReplayPayload?.(result) ?? result);
+    if (!snapshot.semanticResult || !checkpoint.semanticResult) {
+      throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict", "Successful replay of a settled turn omitted its required result.");
+    }
+    if (!savedTurn.turnId || snapshot.semanticResult.turnId !== savedTurn.turnId ||
+        checkpoint.activeTurnId !== null || checkpoint.terminalTurns?.length !== 1 ||
+        replayedTurn?.turnId !== savedTurn.turnId || replayedTurn.fingerprint !== savedTurn.fingerprint ||
+        normalizedResult(checkpoint.semanticResult) !== normalizedResult(saved.semanticResult) ||
+        canonicalJson(checkpoint.terminal) !== canonicalJson(saved.terminal)) {
+      throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict", "Recovered completion differs from the saved terminal turn.");
+    }
+    return { checkpoint, settledResultTurnId: savedTurn.turnId };
+  }
+
+  #projectSnapshot(snapshot: PersistedHarnessSession): PersistedNativeSession {
     return {
       backendKind: "runner",
       driverKind: snapshot.driverKind,
@@ -935,6 +969,8 @@ class HarnessNativeSession implements NativeSession {
       semanticResult: this.#explicitlyCancelled
         ? null
         : (snapshot.semanticResult?.result ?? null),
+      ...(!this.#explicitlyCancelled && snapshot.activeTurnId && snapshot.semanticResult?.turnId === snapshot.activeTurnId
+        ? { activeSemanticTurnId: snapshot.activeTurnId } : {}),
       terminal: this.#terminal,
       // Harness snapshots use an explicit null to record a settled turn. Keep
       // the semantic-result fallback solely for legacy snapshots that omitted

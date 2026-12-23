@@ -29,6 +29,7 @@ import {
   shouldScheduleSkillAutosave,
 } from "../../lib/agent-skills-state";
 import { AgentSkillRow, type AgentSkillRowData } from "./AgentSkillRow";
+import { FoundrySkillsNotice } from "@/components/foundry/FoundrySkillsNotice";
 import { filterAgentSkills } from "./agent-skill-filter";
 import { buildAgentSkillSourceMeta } from "./agent-skill-source";
 import { AgentSkillReleasePicker, releaseShortLabel } from "./AgentSkillReleasePicker";
@@ -52,7 +53,7 @@ export function supportsOnDemandSkillDiscovery(
     typeof agent.adapterConfig?.provider === "string"
       ? agent.adapterConfig.provider.trim().toLowerCase()
       : null;
-  return provider !== "muse";
+  return provider !== "muse" && provider !== "azure_foundry";
 }
 
 /** Company skill key of the Paperclip core skill that carries beta releases. */
@@ -109,11 +110,16 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // payload on every `isPending` flip (that was an infinite 422 retry storm).
   const failedSkillDraftRef = useRef<string[] | null>(null);
 
+  const isAzureFoundryAgent =
+    agent.adapterType === "paperclip_runner" &&
+    typeof agent.adapterConfig?.provider === "string" &&
+    agent.adapterConfig.provider.trim().toLowerCase() === "azure_foundry";
+
   const skillSnapshotQuery = useQuery(
     agentOverviewSkillsSnapshotQueryOptions({
       companyId,
       agentId: agent.id,
-      enabled: Boolean(companyId),
+      enabled: Boolean(companyId) && !isAzureFoundryAgent,
     }),
   );
   const { data: skillSnapshot } = skillSnapshotQuery;
@@ -135,11 +141,13 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   );
 
   usePageContentReady(
-    resolveSkillsTabPageContentReady({
-      hasCompanyId: Boolean(companyId),
-      snapshotViewKind: skillSnapshotView.kind,
-      companySkillsViewKind: companySkillsView.kind,
-    }),
+    isAzureFoundryAgent
+      ? true
+      : resolveSkillsTabPageContentReady({
+          hasCompanyId: Boolean(companyId),
+          snapshotViewKind: skillSnapshotView.kind,
+          companySkillsViewKind: companySkillsView.kind,
+        }),
   );
 
   const serverSearchQuery = useQuery(
@@ -482,6 +490,24 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   const libraryEmpty = libraryRows.length === 0;
   const syncLimitExceeded =
     Boolean(syncSkills.error) && errorCodes(syncSkills.error).includes("agent_skill_limit_exceeded");
+
+  if (isAzureFoundryAgent) {
+    return (
+      <FoundrySkillsNotice
+        foundryAgentName={
+          typeof agent.adapterConfig?.foundryAgentName === "string" &&
+          agent.adapterConfig.foundryAgentName.trim()
+            ? agent.adapterConfig.foundryAgentName.trim()
+            : agent.name
+        }
+        foundryPortalUrl={
+          typeof agent.adapterConfig?.foundryPortalUrl === "string"
+            ? agent.adapterConfig.foundryPortalUrl
+            : null
+        }
+      />
+    );
+  }
 
   return (
     <div className="max-w-4xl space-y-4">

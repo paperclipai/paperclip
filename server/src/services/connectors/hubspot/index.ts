@@ -25,6 +25,7 @@ const DEFAULT_CONTACT_PROPERTIES = ["email", "firstname", "lastname", "company",
 const DEFAULT_COMPANY_PROPERTIES = ["name", "domain", "industry", "city", "phone"];
 const DEFAULT_DEAL_PROPERTIES = ["dealname", "dealstage", "pipeline", "amount", "closedate"];
 const DEFAULT_EMAIL_PROPERTIES = ["hs_timestamp", "hs_email_subject", "hs_email_status", "hs_email_direction", "hs_email_from_email", "hs_email_to_email", "hs_email_text"];
+const DEFAULT_TASK_PROPERTIES = ["hs_timestamp", "hs_task_subject", "hs_task_body", "hs_task_status", "hs_task_priority", "hs_task_type", "hubspot_owner_id"];
 
 const NOTE_ASSOCIATION_TYPES = {
   contact: 202,
@@ -36,6 +37,12 @@ const EMAIL_ASSOCIATION_TYPES = {
   contact: 198,
   company: 186,
   deal: 210,
+} as const;
+
+const TASK_ASSOCIATION_TYPES = {
+  contact: 204,
+  company: 192,
+  deal: 216,
 } as const;
 
 function asResults(value: Record<string, unknown>): unknown[] {
@@ -100,6 +107,20 @@ function unwrapList(value: unknown): Record<string, unknown> {
     throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid list record.");
   }
   return pick(candidate, listFields);
+}
+
+function unwrapTaskRecord(value: unknown): Record<string, unknown> {
+  const candidate = record(value);
+  if (typeof candidate.id !== "string" || candidate.id.trim().length === 0) {
+    throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid CRM task record.");
+  }
+  if (
+    candidate.properties !== undefined &&
+    (typeof candidate.properties !== "object" || candidate.properties === null || Array.isArray(candidate.properties))
+  ) {
+    throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid CRM task record.");
+  }
+  return pick(candidate, crmObjectFields);
 }
 
 export function hubspotClient(
@@ -281,6 +302,38 @@ export function hubspotClient(
           ...(associations.length > 0 ? { associations } : {}),
         });
         result = pick(created, crmObjectFields);
+        break;
+      }
+      case "hubspot_list_tasks": {
+        const props = Array.isArray(args.properties) && args.properties.length > 0
+          ? (args.properties as string[]).join(",")
+          : DEFAULT_TASK_PROPERTIES.join(",");
+        const value = record(await send("/crm/v3/objects/tasks", "GET", undefined, {
+          limit: args.limit ?? 20,
+          after: args.after,
+          properties: props,
+        }));
+        result = {
+          tasks: asResults(value).map(unwrapTaskRecord),
+          nextAfter: nextCursor(value),
+        };
+        break;
+      }
+      case "hubspot_create_task": {
+        const properties = buildProperties(args, []);
+        properties.hs_timestamp = typeof args.timestamp === "string" ? args.timestamp : new Date().toISOString();
+        properties.hs_task_subject = String(args.subject);
+        properties.hs_task_status = typeof args.status === "string" ? args.status : "NOT_STARTED";
+        properties.hs_task_type = typeof args.type === "string" ? args.type : "TODO";
+        if (typeof args.body === "string") properties.hs_task_body = args.body;
+        if (typeof args.priority === "string") properties.hs_task_priority = args.priority;
+        if (typeof args.ownerId === "string") properties.hubspot_owner_id = args.ownerId;
+        const associations = buildAssociations(args, TASK_ASSOCIATION_TYPES);
+        const created = await send("/crm/v3/objects/tasks", "POST", {
+          properties,
+          ...(associations.length > 0 ? { associations } : {}),
+        });
+        result = unwrapTaskRecord(created);
         break;
       }
       case "hubspot_search_lists": {

@@ -599,7 +599,14 @@ async function prepareHeartbeatWorkspaceLocked(
       if (controllerOnly) {
         // This is private controller storage, never a provider filesystem.
         // External providers receive workspace.access=none and cwd=null.
-        const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", providerApiPlacement ? "cursor-cloud-controllers" : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse" ? "muse-controllers" : "dot-controllers", agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
+        const controllerDir = providerApiPlacement?.provider === "azure_foundry"
+          ? "azure-foundry-controllers"
+          : providerApiPlacement
+            ? "cursor-cloud-controllers"
+            : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse"
+              ? "muse-controllers"
+              : "dot-controllers";
+        const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", controllerDir, agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
         await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
         return { cwd, source: "agent_home" as const, projectId: null, workspaceId: null, repoUrl: null, repoRef: null,
           workspaceHints: [], warnings: [], baseCwdFallback: false, materializationFailures: [], additionalWorkspaces: [], referencedProjectFailures: [] };
@@ -855,7 +862,7 @@ async function prepareHeartbeatWorkspaceLocked(
     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,
-    runnerTaskProjectIds: [...new Set([projectId, ...resolvedWorkspace.runnerTaskProjectIds ?? [],
+    runnerTaskProjectIds: controllerOnly ? [] : [...new Set([projectId, ...resolvedWorkspace.runnerTaskProjectIds ?? [],
       ...(additionalWorkspaces ?? []).map(workspace => workspace.projectId)]
       .filter((id): id is string => Boolean(id)))],
     recoverPluginTask: !priorVerificationLease && !portablePreparationLeaseId &&
@@ -865,6 +872,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId: issueId ?? null,
     heartbeatRunId: run.id,
     agentId: agent.id,
+    actingUserId: responsibleUserId ?? null,
     persistedExecutionWorkspace,
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),
@@ -915,7 +923,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
     existingWorkspaceId: providerFresh
       ? providerFresh.previousWorkspaceId
-      : detachedWorkspaceId
+      : detachedWorkspaceId || retiredRemoteWorkspace
         ? null
         : reusableExistingExecutionWorkspace?.id ?? issueRef?.executionWorkspaceId ?? null,
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),
@@ -2048,6 +2056,7 @@ async function prepareHeartbeatWorkspaceLocked(
       environment: selectedEnvironment,
       lease: activeEnvironmentLease.lease,
       sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
+      ...(acquiredEnvironment.preResolvedSandboxConfig ? { preResolvedSandboxConfig: acquiredEnvironment.preResolvedSandboxConfig } : {}),
       adapterType: agent.adapterType,
       companyId: agent.companyId,
       issueId: issueId ?? null,

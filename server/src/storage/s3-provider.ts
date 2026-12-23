@@ -73,11 +73,25 @@ async function toReadableStream(body: unknown): Promise<Readable> {
   throw unprocessable("Unsupported S3 body stream type");
 }
 
-function observeBodyFailures(stream: Readable, response: unknown) {
+function observeBodyFailures(stream: Readable, response: unknown, signal?: AbortSignal) {
   stream.on("error", function recordBodyFailure(error) {
-    recordS3BodyFailure(error, response);
+    recordS3BodyFailure(error, response, signal);
     if (stream.listenerCount("error") === 1) throw error;
   });
+  if (signal) {
+    const recordSignalTimeout = () => {
+      if (signal.reason instanceof DOMException && signal.reason.name === "TimeoutError") {
+        recordS3BodyFailure(signal.reason, response, signal);
+      }
+    };
+    if (signal.aborted) recordSignalTimeout();
+    else {
+      signal.addEventListener("abort", recordSignalTimeout, { once: true });
+      const cleanup = () => signal.removeEventListener("abort", recordSignalTimeout);
+      stream.once("end", cleanup);
+      stream.once("close", cleanup);
+    }
+  }
   return stream;
 }
 
@@ -400,7 +414,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           { abortSignal: input.signal },
         ), input.signal), input.signal);
 
-        const first = observeBodyFailures(await toReadableStream(output.Body), output);
+        const first = observeBodyFailures(await toReadableStream(output.Body), output, input.signal);
         const etag = output.ETag;
         const start = input.range?.start ?? 0;
         const end = input.range?.end ?? (typeof output.ContentLength === "number" ? output.ContentLength - 1 : undefined);
@@ -409,10 +423,10 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             Bucket: bucket, Key: key, IfMatch: etag,
             Range: `bytes=${start + offset}-${end ?? ""}`,
           }), { abortSignal: resumeSignal }), resumeSignal);
-          return observeBodyFailures(await toReadableStream(resumed.Body), resumed);
+          return observeBodyFailures(await toReadableStream(resumed.Body), resumed, resumeSignal);
         };
         const stream = etag && end !== undefined
-          ? resumableBody(first, reopen, end - start + 1, input.signal)
+          ? observeBodyFailures(resumableBody(first, reopen, end - start + 1, input.signal), output, input.signal)
           : first;
         if (input.signal) addAbortSignal(input.signal, stream);
         return {

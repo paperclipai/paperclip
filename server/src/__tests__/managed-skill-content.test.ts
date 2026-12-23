@@ -1,12 +1,12 @@
 import { createServer } from "node:http";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { skillInstallationMaintenance } from "../services/skill-installation-maintenance.js";
-import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { eq } from "drizzle-orm";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
-import { materializeAsset, materializeSelectedSkills, publishSkillVersion, prepareRuntimeContextSource, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import { describeSkillVersion, materializeAsset, materializeSelectedSkills, publishSkillVersion, prepareRuntimeContextSource, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -207,10 +207,53 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     }
   }, 180_000);
 
-  it("forks live linked-local content even when an older saved version exists", async () => {
+  it("verifies a new archive once and checks a reused receipt before publishing it again", async () => {
     const companyId = await company();
-    const directory = path.join(root, `linked-${randomUUID()}`);
-    await fs.mkdir(directory);
+    const service = companySkillService(db);
+    const storage = storageModule.getStorageService();
+    const original = storage.getObject.bind(storage);
+    const read = vi.spyOn(storage, "getObject");
+    try {
+      const skill = await service.createLocalSkill(companyId, { name: "Archive", markdown: "# Fresh" });
+      const archiveReads = () => read.mock.calls.filter(([, key]) => key.endsWith("/files.tar.gz"));
+      expect(archiveReads()).toHaveLength(1);
+      const archiveKey = archiveReads()[0]![1];
+      read.mockImplementation(async (...args) => {
+        if (args[1] === archiveKey) throw new Error("Missing archive");
+        return original(...args);
+      });
+      await expect(service.createLocalSkill(companyId, { name: "Duplicate", markdown: "# Fresh" }))
+        .rejects.toThrow("Missing archive");
+      expect(await service.getByKey(companyId, `company/${companyId}/duplicate`)).toBeNull();
+      expect(await service.getById(companyId, skill.id)).toMatchObject({ currentVersionId: skill.currentVersionId });
+    } finally { read.mockRestore(); }
+  });
+
+  it("checks the base and commits activity atomically for explicit imported versions", async () => {
+    const companyId = await company();
+    const service = companySkillService(db);
+    const [skill] = await db.insert(companySkills).values({ companyId, key: "import", slug: "import",
+      name: "Import", markdown: "# Import", sourceType: "github" }).returning();
+    const options = { fileInventory: [
+      { path: "SKILL.md", kind: "skill" as const, content: "# Import" },
+    ] };
+    const first = await service.createVersion(companyId, skill!.id, {}, null, options);
+    await expect(service.createVersion(companyId, skill!.id, { expectedVersionId: randomUUID() }, null, options))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(service.createVersion(companyId, skill!.id, {}, null, { ...options,
+      publication: { afterPublish: async () => { throw new Error("failed audit"); } },
+    })).rejects.toThrow("failed audit");
+    expect((await service.getById(companyId, skill!.id))?.currentVersionId).toBe(first.id);
+    const second = await service.createVersion(companyId, skill!.id, { expectedVersionId: first.id, label: "Second" },
+      { type: "user", userId: "author" }, options);
+    expect(second).toMatchObject({ revisionNumber: 2, label: "Second", authorUserId: "author" });
+    expect(second.id).not.toBe(first.id);
+  });
+
+  it("forks the committed linked-local content before and after refresh", async () => {
+    const companyId = await company();
+    const directory = path.join(home, "instances/default/skills", companyId, "linked");
+    await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, "SKILL.md"), "# Linked\n");
     await fs.writeFile(path.join(directory, "support.txt"), "old saved content");
     const [linked] = await db.insert(companySkills).values({ companyId, key: "linked", slug: "linked", name: "Linked",
@@ -220,7 +263,11 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const saved = await service.createVersion(companyId, linked!.id);
     await fs.writeFile(path.join(directory, "support.txt"), "current local content");
     await fs.writeFile(path.join(directory, "added.txt"), "new local file");
-    const forked = await service.createLocalSkill(companyId, { name: "Live fork", forkedFromSkillId: linked!.id });
+    const before = await service.createLocalSkill(companyId, { name: "Previous fork", forkedFromSkillId: linked!.id });
+    expect(await service.readFile(companyId, before.id, "support.txt")).toMatchObject({ content: "old saved content" });
+    await expect(service.readFile(companyId, before.id, "added.txt")).rejects.toMatchObject({ status: 404 });
+    await service.refreshLocalSkills(companyId);
+    const forked = await service.createLocalSkill(companyId, { name: "Updated fork", forkedFromSkillId: linked!.id });
     expect(await service.readFile(companyId, forked.id, "support.txt")).toMatchObject({ content: "current local content" });
     expect(await service.readFile(companyId, forked.id, "added.txt")).toMatchObject({ content: "new local file" });
     expect((await service.getVersion(companyId, linked!.id, saved.id))?.fileInventory)
@@ -229,8 +276,8 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
 
   it("carries committed version preconditions through a multi-file linked-local restore", async () => {
     const companyId = await company();
-    const directory = path.join(root, `restore-${randomUUID()}`);
-    await fs.mkdir(directory);
+    const directory = path.join(home, "instances/default/skills", companyId, "restore");
+    await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, "SKILL.md"), "# Original\n");
     await fs.writeFile(path.join(directory, "support.txt"), "original support");
     const [linked] = await db.insert(companySkills).values({ companyId, key: "linked", slug: "linked", name: "Linked",
@@ -266,17 +313,17 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       { executable: true, expectedVersionId: skill.currentVersionId });
     const binary = await a.updateFile(companyId, skill.id, "data.bin", "AP8H", null,
       { encoding: "base64", expectedVersionId: saved.versionId });
-    await fs.rm(home, { recursive: true, force: true });
+    await removeRuntimeAssetTree(home);
     process.env.PAPERCLIP_HOME = path.join(root, "server-b");
     const b = companySkillService(db);
     expect((await b.list(companyId)).some(item => item.id === skill.id)).toBe(true);
     expect(await b.readFile(companyId, skill.id, "data.bin")).toMatchObject({ content: "AP8H", encoding: "base64", versionId: binary.versionId });
     const updated = await b.updateFile(companyId, skill.id, "SKILL.md", "# Saved on B\n", null, { expectedVersionId: binary.versionId });
-    const [runtime] = await b.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true });
+    const [runtime] = await b.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
     expect(runtime).toMatchObject({ versionId: updated.versionId, sourceStatus: "available" });
     expect((await fs.stat(path.join(runtime!.source, "scripts/run.sh"))).mode & 0o111).not.toBe(0);
     expect(await fs.readFile(path.join(runtime!.source, "data.bin"))).toEqual(Buffer.from([0, 255, 7]));
-    await fs.rm(process.env.PAPERCLIP_HOME, { recursive: true, force: true });
+    await removeRuntimeAssetTree(process.env.PAPERCLIP_HOME);
     process.env.PAPERCLIP_HOME = path.join(root, "server-c");
     expect(await companySkillService(db).readFile(companyId, skill.id, "SKILL.md"))
       .toMatchObject({ content: "# Saved on B\n", versionId: updated.versionId });
@@ -339,7 +386,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const skill = await service.createLocalSkill(companyId, { name: "Offline", markdown: "# Offline" });
     const { versionId } = await service.updateFile(companyId, skill.id, "references/guide.md", "Guide");
     const version = await skillPackageStore(db).version(companyId, skill.id, versionId!);
-    const publish = () => publishSkillVersion(db, version!, skill.markdown);
+    const publish = () => publishSkillVersion(db, version!);
     const cold = path.join(root, randomUUID()), restarted = path.join(root, randomUUID());
     const reads = vi.spyOn(storageModule.getStorageService(), "getObject");
     const previous = process.env.PAPERCLIP_HOME;
@@ -394,12 +441,13 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent!.id, status: "running" }).returning();
     let persisted = false;
     const entries = await service.withRuntimeSkillEntries(companyId, {
-      onlyKeys: new Set([skill.key]), snapshotLatest: true,
+      onlyKeys: new Set([skill.key]),
       selectVersions: async selected => {
         expect(selected).toEqual([expect.objectContaining({ skillId: skill.id, versionId: skill.currentVersionId })]);
         expect(selected[0]).not.toHaveProperty("source");
-        await expect(fs.stat(path.join(process.env.PAPERCLIP_HOME!, "instances/default/skills", companyId,
-          "__versions__", skill.id, skill.currentVersionId!))).rejects.toMatchObject({ code: "ENOENT" });
+        const version = await skillPackageStore(db).version(companyId, skill.id, skill.currentVersionId!);
+        const bundle = await describeSkillVersion(db, version!);
+        await expect(fs.stat(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
         await db.update(heartbeatRuns).set({ contextSnapshot: { skillVersions: { [skill.key]: skill.currentVersionId }, skillSelectionSnapshot: true } })
           .where(eq(heartbeatRuns.id, run!.id));
         persisted = true;
@@ -431,7 +479,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const [agent] = await db.insert(agents).values({ companyId, name: "Runner" }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent!.id, status: "running",
       contextSnapshot: { skillVersions: { [skill.key]: skill.currentVersionId }, skillSelectionSnapshot: true } }).returning();
-    const entries = await service.withRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true,
+    const entries = await service.withRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]),
       versionSelections: new Map([[skill.key, skill.currentVersionId!]]) }, async entries => entries);
     const selected = await materializeSelectedSkills(writePaperclipSkillSyncPreference({}, [{ key: skill.key, versionId: skill.currentVersionId }]), entries, false);
     const context = { ...nativeRuntimeContextFixture(), skills: selected };
@@ -445,7 +493,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, companyId, async () => { acquired(); await barrier; });
     await ready;
     const settledWithin = async <T>(work: Promise<T>, ms: number) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -459,6 +507,19 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       const reconnect = await settledWithin(prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: true }), 2_000);
       expect(reconnect, "A live Runner reconnect must not wait on the skill cache").not.toBeNull();
       expect(reconnect!.value.described).toBe(context);
+      const authorized = new Map();
+      const remote = await reconnect!.value.forStaging(authorized);
+      expect(remote.skills[0]!.bundle).toEqual(selected[0]!.bundle);
+      expect(authorized.get(0).reference).toMatchObject({ index: 0, versionId: skill.currentVersionId, digest: selected[0]!.bundle.digest });
+      expect(authorized.get(0).reference).not.toHaveProperty("archiveKey");
+      await expect(fs.stat(path.join(process.env.PAPERCLIP_HOME!, "instances/default/runtime-context-assets/bundles",
+        selected[0]!.bundle.digest))).rejects.toMatchObject({ code: "ENOENT" });
+      const unrelated = await company();
+      await expect(rehydratePinnedSkillAssets(db, { ...binding, companyId: unrelated }, context, undefined, new Map()))
+        .rejects.toThrow("no matching admitted run");
+      await expect(rehydratePinnedSkillAssets(db, binding,
+        { ...context, skills: [{ ...selected[0]!, key: "not-selected" }] }, undefined, new Map()))
+        .rejects.toThrow("admitted version selection");
       staging = reconnect!.value.forStaging();
       fresh = prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false });
       // The verified catalog bytes can restore the pinned bundle without
@@ -608,11 +669,8 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const conversion = skillInstallationMaintenance(db, storage).installations({ id: skill.id, apply: true });
     try {
       await uploading;
-      // This uses the real nonblocking PostgreSQL owner, not a timing assertion.
-      await withSkillVersionCacheLock(db, companyId, async () => {
-        await db.update(heartbeatRuns).set({ status: "running", contextSnapshot: { skillVersions: { [skill.key]: version.id } } })
-          .where(eq(heartbeatRuns.id, run.id));
-      }, true);
+      await db.update(heartbeatRuns).set({ status: "running", contextSnapshot: { skillVersions: { [skill.key]: version.id } } })
+        .where(eq(heartbeatRuns.id, run.id));
     } finally { release(); await conversion; upload.mockRestore(); }
     expect((await conversion).results).toEqual([expect.objectContaining({ status: "converted" })]);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])

@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompactIssue, IssueSummary } from "@paperclipai/shared";
 import type { LiveRunForIssue } from "@/api/heartbeats";
 import { queryKeys } from "@/lib/queryKeys";
-import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { ActiveAgentsPanel } from "@/components/ActiveAgentsPanel";
 import { Dashboard } from "./Dashboard";
@@ -67,7 +66,6 @@ vi.mock("@/hooks/useSharedPolling", () => ({
   usePublishSharedQueryData: () => {},
 }));
 vi.mock("@/plugins/slots", () => ({ PluginSlotOutlet: () => null }));
-vi.mock("@/components/SmokeLabDashboardCard", () => ({ SmokeLabDashboardCard: () => null }));
 vi.mock("@/components/ActivityCharts", () => ({
   ChartCard: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   RunActivityChart: () => null,
@@ -231,27 +229,12 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
     });
   });
 
-  it("starts live-runs in Wave 1 alongside dashboardApi.summary and finishes page.load with readySignal=content", async () => {
+  it("starts live-runs in Wave 1 alongside dashboardApi.summary and marks content gates ready", async () => {
     let now = 100;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const rafQueue: Array<FrameRequestCallback> = [];
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
     vi.stubGlobal("cancelAnimationFrame", () => {});
-
-    let frames: Array<() => void> = [];
-    const ended: PageLoadMeasurement[] = [];
-    const recorder = createPageLoadRecorder({
-      now: () => now,
-      requestFrame: (cb) => frames.push(cb),
-      cancelFrame: () => { frames = []; },
-      setTimer: () => 0,
-      clearTimer: () => {},
-      isDocumentHidden: () => false,
-      hasPendingPrimaryData: () => true,
-      readGates: readPageContentGates,
-    });
-    recorder.attachSink({ begin: () => {}, end: (m) => ended.push(m) });
-    recorder.begin({ routeTemplate: "/:companyPrefix/dashboard", loadType: "hard", startTime: 0 });
 
     let resolveDashboard!: (summary: ReturnType<typeof makeDashboardSummary>) => void;
     api.dashboardSummary.mockImplementation(
@@ -282,7 +265,6 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       );
     });
 
-    // While dashboardApi.summary is still pending (skeleton rendered), live-runs ALREADY started in Wave 1!
     expect(container.querySelector("[data-page-skeleton='dashboard']")).not.toBeNull();
     expect(api.dashboardSummary).toHaveBeenCalledTimes(1);
     expect(api.liveRuns).toHaveBeenCalledTimes(1);
@@ -296,7 +278,6 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       expect(container.textContent).toContain("Parallel warmed task");
     });
 
-    // No duplicate live-runs fetch after skeleton unmounts and ActiveAgentsPanel mounts.
     expect(api.liveRuns).toHaveBeenCalledTimes(1);
     expect(api.getIssue).not.toHaveBeenCalled();
 
@@ -305,51 +286,25 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       const due = rafQueue.splice(0);
       for (const cb of due) cb(now);
     }
-    for (let i = 0; i < 3; i++) {
-      const due = frames;
-      frames = [];
-      for (const cb of due) cb();
-    }
 
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({
-      outcome: "ready",
-      readySignal: "content",
-      routeTemplate: "/:companyPrefix/dashboard",
-    });
+    const gates = readPageContentGates();
+    expect(gates.blockingCount).toBe(0);
+    expect(gates.contentCount).toBeGreaterThan(0);
+    expect(gates.pendingContentCount).toBe(0);
+    expect(gates.lastContentReadyAt).not.toBeNull();
   });
 
-  it("holds page.load content readiness until live-runs and visible agent task summaries settle while leaving background queries out", async () => {
+  it("holds content readiness until live-runs and visible agent task summaries settle while leaving background queries out", async () => {
     let now = 100;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const rafQueue: Array<FrameRequestCallback> = [];
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
     vi.stubGlobal("cancelAnimationFrame", () => {});
 
-    let frames: Array<() => void> = [];
-    const ended: PageLoadMeasurement[] = [];
-    const recorder = createPageLoadRecorder({
-      now: () => now,
-      requestFrame: (cb) => frames.push(cb),
-      cancelFrame: () => { frames = []; },
-      setTimer: () => 0,
-      clearTimer: () => {},
-      isDocumentHidden: () => false,
-      hasPendingPrimaryData: () => true,
-      readGates: readPageContentGates,
-    });
-    recorder.attachSink({ begin: () => {}, end: (m) => ended.push(m) });
-    recorder.begin({ routeTemplate: "/:companyPrefix/dashboard", loadType: "hard", startTime: 0 });
-
-    const flushPaintAndRecorderFrames = () => {
+    const flushPaintFrames = () => {
       while (rafQueue.length > 0) {
         const due = rafQueue.splice(0);
         for (const cb of due) cb(now);
-      }
-      for (let i = 0; i < 3; i++) {
-        const due = frames;
-        frames = [];
-        for (const cb of due) cb();
       }
     };
 
@@ -369,16 +324,13 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       );
     });
 
-    // Step 1: dashboard summary finishes while live-runs is still pending -> NOT ready yet.
     await act(async () => {
       resolveDashboard(makeDashboardSummary());
     });
     now = 220;
-    flushPaintAndRecorderFrames();
-    expect(ended).toHaveLength(0);
+    flushPaintFrames();
     expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
 
-    // Step 2: live-runs finishes with a run whose task summary is still pending -> STILL NOT ready yet.
     await act(async () => {
       resolveLiveRuns([makeRun("run-1", ISSUE_1, 0)]);
     });
@@ -386,11 +338,9 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       expect(api.issueSummaries).toHaveBeenCalledTimes(1);
     });
     now = 310;
-    flushPaintAndRecorderFrames();
-    expect(ended).toHaveLength(0);
+    flushPaintFrames();
     expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
 
-    // Step 3: visible agent task summary settles (while attention, activity, projects, listIndex stay pending) -> READY!
     await act(async () => {
       resolveSummaries([
         {
@@ -408,14 +358,13 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       expect(container.textContent).toContain("Settled agent task");
     });
     now = 420;
-    flushPaintAndRecorderFrames();
+    flushPaintFrames();
 
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({
-      outcome: "ready",
-      readySignal: "content",
-      routeTemplate: "/:companyPrefix/dashboard",
-    });
+    const gates = readPageContentGates();
+    expect(gates.blockingCount).toBe(0);
+    expect(gates.contentCount).toBeGreaterThan(0);
+    expect(gates.pendingContentCount).toBe(0);
+    expect(gates.lastContentReadyAt).not.toBeNull();
   });
 
   it("renders 'Task unavailable' and drops stale cached rows when a completed summaries response omits a revoked or hidden task", async () => {

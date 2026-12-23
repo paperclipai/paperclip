@@ -780,4 +780,17 @@ describe("GET /health", () => {
     expect(anonNoDbRes.body.processRole).toBeUndefined();
     expect(anonNoDbRes.body.pid).toBeUndefined();
   });
+
+  it("always exposes features.interactiveDecisionViewsEnabled as true on full-detail health", async () => {
+    const db = {
+      execute: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+    } as unknown as Db;
+
+    const res = await request(createApp(db)).get("/health");
+    expect(res.status).toBe(200);
+    expect(res.body.features).toEqual({
+      companyDeletionEnabled: true,
+      interactiveDecisionViewsEnabled: true,
+    });
+  });
 });

@@ -7,8 +7,10 @@ import { access, mkdir, readdir, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { beforeAll } from "vitest";
+import { ATTENTION_RETENTION_PASS_INTERVAL_MS } from "../services/attention-retention.js";
 import { CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE } from "../services/cloud-runtime-identity.js";
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
+import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { startMaintenanceServer, withMaintenanceProvider } from "./helpers/maintenance/server-harness.js";
 import {
   describeMaintenanceDatabase,
@@ -153,7 +155,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       const issue = await server.api<{ id: string }>("POST", `/companies/${companyId}/issues`, { title: "Independent attention owner", status: "todo" });
       const card = await server.api<{ id: string }>("POST", `/issues/${issue.id}/interactions`, { kind: "request_confirmation", title: "Attention after goal failure",
         resolverPolicy: "human_only", continuationPolicy: "none", payload: { version: 1, prompt: "Choose a color?" } });
-      await server.advance(1_000); await settleClock(server);
+      await server.advance(ATTENTION_RETENTION_PASS_INTERVAL_MS); await settleClock(server);
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${card.id}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
       await writeFile(path.join(server.directory, "startup-failure-measurement.json"), JSON.stringify({ phase: "actual-goal-startup-failure-isolation",
@@ -195,7 +197,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       const health = await server.api<{ status: string; startupRecovery: { phase: string } }>("GET", "/health");
       expect(health).toMatchObject({ status: "ok", startupRecovery: { phase: "ready" } });
       await reserved`select pg_advisory_unlock(913703)`; reserved.release(); reserved = undefined;
-      await server.settled();
+      await server.settled(500, 0, { retentionPassMs: ATTENTION_RETENTION_PASS_INTERVAL_MS });
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${interactionId}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
       await writeFile(path.join(server.directory, "readiness-measurement.json"), JSON.stringify({ phase: "real-housekeeping-held-after-readiness",
@@ -703,9 +705,8 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
     const companyId = randomUUID(), agentId = randomUUID();
     const pair = generateKeyPairSync("ed25519");
     const publicJwk = { ...pair.publicKey.export({ format: "jwk" }), kid: "maintenance-routine-key", use: "sig", alg: "EdDSA" };
-    const storageRequests: string[] = [];
-    const storage = createServer((req, res) => { storageRequests.push(req.url!); res.statusCode = 500; res.end("Unexpected S3 request in routine fixture"); });
-    await withMaintenanceProvider(storage, async origin => {
+    const storage = createMaintenanceS3Boundary();
+    await withMaintenanceProvider(storage.server, async origin => {
       const fixture = createDb(databaseUrl, { maxConnections: 1 });
       let runtime: Awaited<ReturnType<typeof startMaintenanceServer>> | undefined;
       try {
@@ -716,6 +717,13 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         const server = runtime = await startMaintenanceServer(databaseUrl, { clock: true, suppressed: true,
         cloud: { jwks: JSON.stringify({ keys: [publicJwk] }), s3Origin: origin, standby: false } });
         await server.settled();
+        const startupStorage = storage.snapshot();
+        expect(startupStorage.errors).toEqual([]);
+        expect(startupStorage.requests.length).toBeGreaterThan(0);
+        for (const req of startupStorage.requests) {
+          expect(req.status).toBeLessThan(300);
+          expect(req.path.startsWith(`/maintenance-test/${companyId}/skill-packages/`)).toBe(true);
+        }
         const routine = await server.api<{ id: string }>("POST", `/companies/${companyId}/routines`, {
           title: "Ordinary projected routine", assigneeAgentId: agentId, concurrencyPolicy: "always_enqueue",
         });
@@ -761,10 +769,12 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         expect(cancelHold!.status).toBe("released");
         const [executions] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where company_id=${companyId}`;
         expect(executions!.count).toBe(0);
-        expect(storageRequests).toEqual([]);
+        const postSettleStorage = storage.snapshot();
+        expect(postSettleStorage.errors).toEqual([]);
+        expect(postSettleStorage.requests.slice(startupStorage.requests.length)).toEqual([]);
         await writeFile(path.join(server.directory, "routine-measurement.json"), JSON.stringify({
           phase: "ordinary-routine-service-completion-during-drain", completionBoundary: "actual issueService.update with runtime-owned DB; excludes redundant route projection hook", companyId, routineId: routine.id, runId: run.id,
-          before, drained, projected, restoredRun, cancelled, restored, cancelHold, executions: executions!.count, storageRequests,
+          before, drained, projected, restoredRun, cancelled, restored, cancelHold, executions: executions!.count, storageRequests: postSettleStorage.requests,
           suppression: "PAPERCLIP_IN_WORKTREE; actual production policy", frames: server.proxy.frames,
         }, null, 2));
       } finally {

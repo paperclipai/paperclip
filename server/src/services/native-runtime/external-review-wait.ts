@@ -9,7 +9,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { AttentionReviewLivenessTracer } from "../attention-read-timing.js";
-import { readInheritedGitHubReviewWaits } from "../chat-channels/github/review-wait.js";
+import { readInheritedGitHubReviewWaits, type InheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { authorizeChatConversationsForBoundRuns } from "./chat-attachment-reuse.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "./external-chat-question-response.js";
 
@@ -193,17 +193,66 @@ export async function listExternalReviewWaits(
     return rows;
   });
   if (candidates.length === 0) return [];
+  const inheritedWaits = new Array<InheritedGitHubReviewWait>(candidates.length).fill(null);
+  const identityEntries = candidates.flatMap((candidate, index) =>
+    candidate.activeIdentityContextId ? [{ index, candidate }] : [],
+  );
+  const hasDeferredGitHub = candidates.some((candidate) => candidate.contextDeferred);
+  const inheritedWaitsPromise = identityEntries.length > 0
+    ? runSubPhase("external_waits.github_inherited", async (setAttrs) => {
+        const waits = await readInheritedGitHubReviewWaits(
+          db,
+          identityEntries.map(({ candidate }) => ({
+            id: candidate.runId, companyId, agentId: candidate.agentId, responsibleUserId: candidate.responsibleUserId,
+            activeIdentityContextId: candidate.activeIdentityContextId, nativeIssueId: candidate.issueId,
+            issueId: candidate.issueId, contextSnapshot: candidate.contextSnapshot,
+          })),
+          { lookupReviewFor: (_run, position) => identityEntries[position]!.candidate.contextDeferred },
+        );
+        let count = 0;
+        for (let i = 0; i < identityEntries.length; i += 1) {
+          const wait = waits[i] ?? null;
+          inheritedWaits[identityEntries[i]!.index] = wait;
+          if (wait) count += 1;
+        }
+        setAttrs({ "attention.read.review_liveness.row_count": count });
+      })
+    : Promise.resolve();
+
+  if (!hasDeferredGitHub) {
+    // None of the candidates have a `chat_github_reviews` row, so
+    // `readInheritedGitHubReviewWaits` can only return `null` or `{ kind: "revoked" }`
+    // (never an inherited published context). Run provenance verification and
+    // chat conversation authorization in parallel to cut a full serial DB RTT.
+    const authorizable = candidates.map(({
+      runId,
+      agentId,
+      contextDeferred: _deferred,
+      contextSnapshot,
+      responsibleUserId: _user,
+      activeIdentityContextId: _context,
+      ...wait
+    }) => ({
+      wait,
+      binding: { companyId, issueId: wait.issueId, runId, agentId },
+      contextSnapshot,
+    }));
+    const [, authorized] = await Promise.all([
+      inheritedWaitsPromise,
+      runSubPhase("external_waits.chat_authorization", async (setAttrs) => {
+        const results = await authorizeChatConversationsForBoundRuns(db, companyId, authorizable);
+        setAttrs({ "attention.read.review_liveness.row_count": results.filter(Boolean).length });
+        return results;
+      }),
+    ]);
+    return authorizable
+      .filter((_candidate, index) => inheritedWaits[index]?.kind !== "revoked" && authorized[index] !== null)
+      .map(({ wait }) => wait);
+  }
+
   // One recursive provenance read and one combined review/publication read for
   // every wait of the page. Each wait gets the same inherited result as before.
-  const inheritedWaits = await runSubPhase("external_waits.github_inherited", async (setAttrs) => {
-    const waits = await readInheritedGitHubReviewWaits(db, candidates.map(candidate => ({
-      id: candidate.runId, companyId, agentId: candidate.agentId, responsibleUserId: candidate.responsibleUserId,
-      activeIdentityContextId: candidate.activeIdentityContextId, nativeIssueId: candidate.issueId,
-      issueId: candidate.issueId, contextSnapshot: candidate.contextSnapshot,
-    })));
-    setAttrs({ "attention.read.review_liveness.row_count": waits.filter(Boolean).length });
-    return waits;
-  });
+  await inheritedWaitsPromise;
 
   // Load deferred run contexts only for the rare candidate that had a GitHub
   // review row on the task but did not resolve to a published or revoked

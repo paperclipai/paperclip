@@ -1,10 +1,14 @@
-import { and, eq, gte, lte, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, companies, costEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, approvals, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { notFound } from "../errors.js";
 import { budgetService } from "./budgets.js";
+import {
+  ensureCostSpendReadCacheHooks,
+  readCachedCompanyMonthlySpend,
+} from "./cost-spend-read-cache.js";
 import { executionIssueCondition } from "./issue-visibility.js";
-import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { retryIdempotentDatabaseWave } from "../database-retry.js";
 
 const DASHBOARD_RUN_ACTIVITY_DAYS = 14;
 
@@ -24,97 +28,111 @@ function getRecentUtcDateKeys(now: Date, days: number): string[] {
   });
 }
 
+function unwrapSettled<T>(entry: PromiseSettledResult<T>): T {
+  if (entry.status === "rejected") throw entry.reason;
+  return entry.value;
+}
+
 export function dashboardService(db: Db) {
+  ensureCostSpendReadCacheHooks(db);
   const budgets = budgetService(db);
   return {
     summary: async (companyId: string) => {
-      // This lookup only reads the company row. Rebuild it after a transient
-      // disconnect; do not replay the later summary or budget workflows.
-      const company = await retryIdempotentDatabaseOperation(() => db
-        .select()
-        .from(companies)
-        .where(eq(companies.id, companyId))
-        .then((rows) => rows[0] ?? null));
-
-      if (!company) throw notFound("Company not found");
-
       const now = new Date();
       const monthStart = getUtcMonthStart(now);
       const runActivityDays = getRecentUtcDateKeys(now, DASHBOARD_RUN_ACTIVITY_DAYS);
       const runActivityStart = new Date(`${runActivityDays[0]}T00:00:00.000Z`);
 
       const [
-        agentRows,
-        taskRows,
-        pendingApprovals,
-        [{ monthSpend }],
-        runActivityRows,
-        budgetCounts,
-      ] = await Promise.all([
-        retryIdempotentDatabaseOperation(() => db
-          .select({ status: agents.status, count: sql<number>`count(*)` })
-          .from(agents)
-          .where(eq(agents.companyId, companyId))
-          .groupBy(agents.status)),
-        retryIdempotentDatabaseOperation(() => db
-          .select({ status: issues.status, count: sql<number>`count(*)` })
-          .from(issues)
-          .where(and(eq(issues.companyId, companyId), executionIssueCondition()))
-          .groupBy(issues.status)),
-        retryIdempotentDatabaseOperation(() => db
-          .select({ count: sql<number>`count(*)` })
-          .from(approvals)
-          .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")))
-          .then((rows) => Number(rows[0]?.count ?? 0))),
-        retryIdempotentDatabaseOperation(() => db
-          .select({
-            monthSpend: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-          })
-          .from(costEvents)
-          .where(
-            and(
-              eq(costEvents.companyId, companyId),
-              gte(costEvents.occurredAt, monthStart),
-              lte(costEvents.occurredAt, now),
-            ),
-          )),
-        retryIdempotentDatabaseOperation(() => db.execute(sql`
-          WITH RECURSIVE
-            window_runs AS MATERIALIZED (
-              SELECT id, created_at, status, error_code, retry_of_run_id
-              FROM ${heartbeatRuns}
-              WHERE company_id = ${companyId}
-                AND created_at >= ${runActivityStart.toISOString()}::timestamptz
-            ),
-            recovered_runs(id) AS (
-              SELECT retry_of_run_id
-              FROM window_runs
-              WHERE status = 'succeeded'
-                AND retry_of_run_id IS NOT NULL
-              UNION
-              SELECT wr.retry_of_run_id
-              FROM recovered_runs rr
-              JOIN window_runs wr ON wr.id = rr.id
-              WHERE wr.retry_of_run_id IS NOT NULL
-            )
-          SELECT
-            to_char(run.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
-            run.status AS status,
-            run.error_code AS error_code,
-            (rr.id IS NOT NULL) AS recovered,
-            count(*)::double precision AS count
-          FROM window_runs AS run
-          LEFT JOIN recovered_runs AS rr ON rr.id = run.id
-          GROUP BY 1, 2, 3, 4
-        `)) as unknown as Promise<Iterable<{
-          date: string;
-          status: string;
-          error_code: string | null;
-          recovered: boolean | string;
-          count: number | string;
-        }>>,
-        budgets.dashboardCounts(companyId),
-      ]);
+        companySettled,
+        agentSettled,
+        taskSettled,
+        pendingApprovalsSettled,
+        monthSpendSettled,
+        runActivitySettled,
+        budgetCountsSettled,
+      ] = await retryIdempotentDatabaseWave(
+        [
+          async () => {
+            const rows = await db
+              .select({ budgetMonthlyCents: companies.budgetMonthlyCents })
+              .from(companies)
+              .where(eq(companies.id, companyId));
+            return rows[0] ?? null;
+          },
+          () => db
+            .select({ status: agents.status, count: sql<number>`count(*)` })
+            .from(agents)
+            .where(eq(agents.companyId, companyId))
+            .groupBy(agents.status),
+          () => db
+            .select({ status: issues.status, count: sql<number>`count(*)` })
+            .from(issues)
+            .where(and(eq(issues.companyId, companyId), executionIssueCondition()))
+            .groupBy(issues.status),
+          async () => {
+            const rows = await db
+              .select({ count: sql<number>`count(*)` })
+              .from(approvals)
+              .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")));
+            return Number(rows[0]?.count ?? 0);
+          },
+          () => readCachedCompanyMonthlySpend(db, companyId, monthStart, now),
+          () => db.execute(sql`
+            WITH RECURSIVE
+              window_runs AS MATERIALIZED (
+                SELECT id, created_at, status, error_code, retry_of_run_id
+                FROM ${heartbeatRuns}
+                WHERE company_id = ${companyId}
+                  AND created_at >= ${runActivityStart.toISOString()}::timestamptz
+              ),
+              retry_edges AS MATERIALIZED (
+                SELECT id, status, retry_of_run_id
+                FROM window_runs
+                WHERE retry_of_run_id IS NOT NULL
+              ),
+              recovered_runs(id) AS (
+                SELECT retry_of_run_id
+                FROM retry_edges
+                WHERE status = 'succeeded'
+                UNION
+                SELECT re.retry_of_run_id
+                FROM recovered_runs rr
+                JOIN retry_edges re ON re.id = rr.id
+              )
+            SELECT
+              to_char(run.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
+              run.status AS status,
+              run.error_code AS error_code,
+              (rr.id IS NOT NULL) AS recovered,
+              count(*)::double precision AS count
+            FROM window_runs AS run
+            LEFT JOIN recovered_runs AS rr ON rr.id = run.id
+            GROUP BY 1, 2, 3, 4
+          `) as unknown as Promise<Iterable<{
+            date: string;
+            status: string;
+            error_code: string | null;
+            recovered: boolean | string;
+            count: number | string;
+          }>>,
+          () => budgets.dashboardCounts(companyId),
+        ],
+        {
+          nonRetriedIndices: [6],
+          stopWhenNullIndex: 0,
+        },
+      );
+
+      const company = unwrapSettled(companySettled);
+      if (!company) throw notFound("Company not found");
+
+      const agentRows = unwrapSettled(agentSettled);
+      const taskRows = unwrapSettled(taskSettled);
+      const pendingApprovals = unwrapSettled(pendingApprovalsSettled);
+      const monthSpend = unwrapSettled(monthSpendSettled);
+      const runActivityRows = unwrapSettled(runActivitySettled);
+      const budgetCounts = unwrapSettled(budgetCountsSettled);
 
       const agentCounts: Record<string, number> = {
         active: 0,

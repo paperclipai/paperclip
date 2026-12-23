@@ -259,15 +259,33 @@ connections, including provider-native tools. Company permissions, approval
 gates, and workspace isolation still apply. Explicit restrictive modes remain
 restrictive; omitted settings use full auto.
 
-Assigned app tools can use `paperclip_search_assigned_tools` and
-`paperclip_call_assigned_tool` instead of direct tool definitions. Search with
-`{"query":"github"}` and call an exact returned tool name. Omitted, empty or
-whitespace-only `schemaTool` values perform normal discovery, including when
-`schemaOffset` is zero. To read a large schema, set `schemaTool` to the exact
-`inputSchemaRef` from discovery and follow `nextSchemaOffset`. A positive
-`schemaOffset` requires a nonblank reference. Unknown or revoked references
-return guidance to search again; discovery still checks current grants and work
-modes against the session's pinned catalog.
+New app-enabled runs advertise `paperclip_search_assigned_tools` and
+`paperclip_call_assigned_tool` alongside the direct actions that fit. Search
+with `{"query":"github"}`. Pass the same query and the returned `nextCursor`
+as `cursor` for the next page. Use `schemaTool` with the returned
+`inputSchemaRef` and an empty query for a large schema. Follow
+`nextSchemaOffset` as `schemaOffset`. Call with `name`, `ref` and `arguments`.
+Search and dispatch check current access. Search again if an operation
+changes. A new grant with mandatory instructions can require a continuation.
+The live contract uses a distinct checkpoint fingerprint. Legacy runs keep
+their original names and offsets. See the [Runner guide](../packages/paperclip-runner/README.md).
+
+For a live call that returns `run_tool_unavailable`, search again. Use the
+exact `name` and `ref` from one fresh result only if the action is still
+permitted. For an execution denial with a verified reference, the tool
+access audit records
+`referencedCatalogEntryId` and `denialCause` on the denied call. The public
+error omits both fields. Schema reads and read-only checks do not execute
+actions or create denied-call records.
+
+While a plugin describes its workspace, Core can fetch and authorize one
+batch of assigned app actions. This work runs during `tool_authority`.
+After the plugin reports its capabilities, `tool_selection` fits direct
+actions into the remaining count and byte limits in one pass. If the
+Runner rejects the initial catalog for capacity before a turn starts,
+Core can retry once with search and call after it confirms that the first
+attempt has stopped. The retry uses the replacement task's workspace tools.
+App permissions stay the same.
 
 Test questions, saved plan revisions, approval before task handoff, status
 lookups, and `/new` preserving chat history. Hiring additionally requires the

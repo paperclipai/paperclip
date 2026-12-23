@@ -172,13 +172,6 @@ export const queryKeys = {
         filters.to ?? "",
       ] as const,
   },
-  smokeLab: {
-    services: (companyId: string) =>
-      ["smoke-lab", companyId, "services"] as const,
-    runs: (companyId: string) => ["smoke-lab", companyId, "runs"] as const,
-    run: (companyId: string, runId: string) =>
-      ["smoke-lab", companyId, "runs", runId] as const,
-  },
   mcpSkills: {
     list: (companyId: string) => ["mcp-skills", companyId] as const,
     content: (companyId: string, skillId: string, manifestDigest: string) => ["mcp-skills", companyId, skillId, "content", manifestDigest] as const,
@@ -543,6 +536,9 @@ export const queryKeys = {
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,
     revisions: (id: string) => ["routines", "revisions", id] as const,
+    revisionDiff: (id: string, revisionId: string, baseRevisionId?: string | null) =>
+      ["routines", "revision-diff", id, revisionId, baseRevisionId ?? "__prev__"] as const,
+    revisionDiffPrefix: (id: string) => ["routines", "revision-diff", id] as const,
     activity: (companyId: string, id: string) =>
       ["routines", "activity", companyId, id] as const,
     documentAnnotations: (
@@ -734,7 +730,6 @@ export const queryKeys = {
     experimentalSettings: ["instance", "experimental-settings"] as const,
   },
   health: ["health"] as const,
-  stagingCommit: ["staging-commit"] as const,
   cloud: {
     stacks: ["cloud", "stacks"] as const,
   },

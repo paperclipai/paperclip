@@ -462,7 +462,7 @@ describe("NativeExecutionInputV1", () => {
       agentServerVersion: "0.73.0",
       agentProfileVersion: 1,
       agentRuntimePackage: "@anthropic-ai/claude-agent-sdk",
-      agentRuntimeVersion: "0.3.328",
+      agentRuntimeVersion: "0.3.354",
     };
     const saved = {
       ...input,

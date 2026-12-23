@@ -90,3 +90,45 @@ test("mutable titles do not change task identity, but wrong routes and identifie
   await page.setContent(`<nav aria-label="breadcrumb"><span aria-current="page"><span>RUN-1 renamed task</span><span data-slot="task-title-identifier">RUN-2</span></span></nav><span data-slot="task-title-identifier">RUN-1</span>${shell(false)}`);
   await expect(waitForTaskIdentity(page, "/RUN/issues/RUN-1", "RUN-1", 150)).rejects.toThrow();
 });
+
+test("the current task is identifiable before and after its heading enters the bar", async ({ page }) => {
+  const route = "/RUN/issues/RUN-1";
+  const id = '<span data-slot="task-title-identifier">RUN-1</span>';
+  const identity = `<h2>Saved task</h2>${id}`;
+  await page.route("https://fixture.invalid/**", route => route.fulfill({ contentType: "text/html", body: "" }));
+  await page.goto(`https://fixture.invalid${route}`);
+  for (const collapsed of [false, true]) {
+    await page.setContent(`
+      <nav aria-label="breadcrumb" data-task-header><div aria-current="page" ${collapsed ? "" : "hidden"}>${identity}</div></nav>
+      <main data-testid="task-chat-thread"><div aria-busy="false">
+        <div data-testid="issue-detail-header" ${collapsed ? "hidden" : ""}>
+          <div data-slot="task-detail-metadata">${identity}</div>
+        </div>
+        <p>Saved message</p>
+      </div></main>
+    `);
+    await waitForTaskIdentity(page, route, "RUN-1", 500);
+    await waitForTaskChatRendered(page, "Saved task", 500);
+  }
+});
+
+test("captures a returned chat when fonts settle after ten seconds", async ({ page }, testInfo) => {
+  test.setTimeout(25_000);
+  const origin = "https://fixture.invalid";
+  await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body: `
+    <main id="main-content">Saved reply</main>
+    <style>
+      @font-face { font-family: Chat; src: url('/chat.woff2'); }
+      main { font-family: Chat, sans-serif; }
+    </style>
+  ` }));
+  await page.route(`${origin}/chat.woff2`, async route => {
+    await new Promise(resolve => setTimeout(resolve, 11_000));
+    await route.fulfill({ path: new URL("../../ui/public/fonts/InterVariable.woff2", import.meta.url).pathname });
+  });
+  await page.goto(`${origin}/RUN/chats/agent`, { waitUntil: "domcontentloaded" });
+  const file = testInfo.outputPath("returned.png");
+  await captureProductScreenshot(page, origin, file, Date.now() + 20_000);
+  expect(await page.evaluate(() => document.fonts.check("16px Chat"))).toBe(true);
+  expect((await readFile(file)).subarray(1, 4).toString()).toBe("PNG");
+});

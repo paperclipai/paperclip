@@ -476,6 +476,9 @@ interface IssuesListProps {
    * Used by the Tasks view presets (PAP-670).
    */
   initialStatuses?: string[];
+  participantAgentId?: string | null;
+  onParticipantAgentIdChange?: (agentId: string | null) => void;
+  onAssigneesChange?: (assignees: string[]) => void;
   routineTasksOnly?: boolean;
   onRoutineTasksOnlyChange?: (checked: boolean) => void;
   /** URL sorting overrides the saved collection preference when supplied. */
@@ -739,6 +742,9 @@ function StreamlinedIssuesList({
   initialAssignees,
   initialWorkspaces,
   initialStatuses,
+  participantAgentId,
+  onParticipantAgentIdChange,
+  onAssigneesChange,
   routineTasksOnly,
   onRoutineTasksOnlyChange,
   sort,
@@ -810,9 +816,7 @@ function StreamlinedIssuesList({
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
-  const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
 
   // Scope the storage key per company so folding/view state is independent across companies.
   const scopedKey = selectedCompanyId ? `${viewStateKey}:${selectedCompanyId}` : viewStateKey;
@@ -844,9 +848,13 @@ function StreamlinedIssuesList({
   const viewState = useMemo(() => ({
     ...savedViewState,
     ...sort,
+    ...(participantAgentId === undefined ? {} : { participantAgentId }),
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
     ...updatedFilter,
-  }), [savedViewState, sort, routineTasksOnly, updatedFilter]);
+  }), [savedViewState, sort, participantAgentId, routineTasksOnly, updatedFilter]);
+  useEffect(() => {
+    onAssigneesChange?.(viewState.assignees);
+  }, [onAssigneesChange, viewState.assignees]);
   const updatedBefore = issueUpdatedServerBefore(viewState);
   useEffect(() => {
     onUpdatedBeforeChange?.(updatedBefore);
@@ -906,6 +914,7 @@ function StreamlinedIssuesList({
   ]);
 
   const updateView = useCallback((patch: Partial<IssueViewState>) => {
+    if (patch.participantAgentId !== undefined) onParticipantAgentIdChange?.(patch.participantAgentId);
     if (patch.routineTasksOnly !== undefined) onRoutineTasksOnlyChange?.(patch.routineTasksOnly);
     if (patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined) {
       onUpdatedFilterChange?.({
@@ -934,6 +943,7 @@ function StreamlinedIssuesList({
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
     visibleIssueColumns,
+    onParticipantAgentIdChange,
     onRoutineTasksOnlyChange,
     onSortChange,
     onUpdatedFilterChange,
@@ -944,11 +954,6 @@ function StreamlinedIssuesList({
     viewState.updatedFrom,
     viewState.updatedTo,
   ]);
-
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || viewState.externalObjectStatuses.length === 0) return;
-    updateView({ externalObjectStatuses: [] });
-  }, [experimentalSettingsLoaded, externalObjectsEnabled, updateView, viewState.externalObjectStatuses.length]);
 
   // Prune stale IDs from collapsedParents whenever the issue list changes.
   // Deleted or reassigned issues leave orphan IDs in localStorage; this keeps
@@ -1687,7 +1692,7 @@ function StreamlinedIssuesList({
           // same way pointer hover/click does through the issue link. Mirrors
           // the inbox Enter handler.
           void prefetchIssueDetailForNavigation(queryClient, pathId, { issue, history: true });
-          navigate(createIssueDetailPath(pathId), { state: { ...detailState, transcriptKeyboardOpen: true } });
+          navigate(createIssueDetailPath(pathId), { state: detailState });
           break;
         }
         default:
@@ -2075,7 +2080,7 @@ function StreamlinedIssuesList({
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
             labels={labels}
             currentUserId={currentUserId}
-            enableExternalObjectFilters={externalObjectsEnabled}
+            enableExternalObjectFilters={true}
             enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}
             iconOnly
             presentation={rowPresentation === "task" ? "streamlined" : "legacy"}

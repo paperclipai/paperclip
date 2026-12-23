@@ -148,11 +148,23 @@ describe("instanceSettingsService managed overlay", () => {
             && key !== "enableMcpAggregators"
             && key !== "enablePublicMcp"
             && key !== "enableAwsConnector"
-            && key !== "enableGitHubReviewBots")
+            && key !== "enableGitHubReviewBots"
+            && key !== "enableDreamdataConnector"
+            && key !== "enableMemoryConnectors"
+            && key !== "enableExternalObjects"
+            && key !== "enableFastResponses"
+            && key !== "enableInteractiveDecisionViews")
           .map((key) => [key, { managed: true, managedBy: "paperclip-cloud" }])),
       );
       for (const key of Object.keys(features).filter((key) =>
-        key !== "enablePublicMcp" && key !== "enableAwsConnector" && key !== "enableGitHubReviewBots")) {
+        key !== "enablePublicMcp"
+        && key !== "enableAwsConnector"
+        && key !== "enableGitHubReviewBots"
+        && key !== "enableDreamdataConnector"
+        && key !== "enableMemoryConnectors"
+        && key !== "enableExternalObjects"
+        && key !== "enableFastResponses"
+        && key !== "enableInteractiveDecisionViews")) {
         await expect(service.updateExperimental({ [key]: false })).rejects.toMatchObject({
           status: 403,
           details: { code: "settings_operator_managed" },
@@ -299,6 +311,36 @@ describe("instanceSettingsService managed overlay", () => {
     expect(await service.updateExperimental({ enableAwsConnector: false })).toMatchObject({ experimental: { enableAwsConnector: true } });
   });
 
+  it.each([{}, { enableDreamdataConnector: false, enableMemoryConnectors: false }])(
+    "keeps Dreamdata and memory connectors on with legacy stored and managed values: %j",
+    async (stored) => {
+      const { db } = stubDb(settingsRow(stored));
+      const service = instanceSettingsService(db, { runtimeEnv: managedEnv(JSON.stringify({
+        v: 1, mode: "cloud", catalogVersion: "legacy",
+        features: { enableDreamdataConnector: false, enableMemoryConnectors: false },
+        plugins: { autoInstall: [] },
+      })) });
+      const experimental = await service.getExperimental();
+      expect(experimental.enableDreamdataConnector).toBe(true);
+      expect(experimental.enableMemoryConnectors).toBe(true);
+      expect(experimental.managedKeys).not.toHaveProperty("enableDreamdataConnector");
+      expect(experimental.managedKeys).not.toHaveProperty("enableMemoryConnectors");
+      expect(await service.updateExperimental({ enableDreamdataConnector: false, enableMemoryConnectors: false }))
+        .toMatchObject({ experimental: { enableDreamdataConnector: true, enableMemoryConnectors: true } });
+    },
+  );
+
+  it("accepts an old client's write of the retired Dreamdata and memory connector keys while Cloud lists them as on", async () => {
+    const { db } = stubDb(settingsRow({}));
+    const service = instanceSettingsService(db, { runtimeEnv: managedEnv(JSON.stringify({
+      v: 1, mode: "cloud", catalogVersion: "test",
+      features: { enableDreamdataConnector: true, enableMemoryConnectors: true },
+      plugins: { autoInstall: [] },
+    })) });
+    expect(await service.updateExperimental({ enableDreamdataConnector: false, enableMemoryConnectors: false }))
+      .toMatchObject({ experimental: { enableDreamdataConnector: true, enableMemoryConnectors: true } });
+  });
+
   it("persists chat connector opt-in and reads it back after service reconstruction", async () => {
     const row = settingsRow({});
     const { db, persistedSets } = stubDb(row);
@@ -369,7 +411,7 @@ describe("instanceSettingsService managed overlay", () => {
     const { db, persistedSets } = stubDb(settingsRow({ enableApps: true }));
     const svc = instanceSettingsService(db, { runtimeEnv: managedEnv() });
 
-    const updated = await svc.updateExperimental({ enableDecisions: true });
+    const updated = await svc.updateExperimental({ enableGoalsSidebarLink: true });
 
     expect(persistedSets).toHaveLength(1);
     const persisted = persistedSets[0]!.experimental as Record<string, unknown>;
@@ -378,7 +420,7 @@ describe("instanceSettingsService managed overlay", () => {
     expect(persisted.enableApps).toBe(true);
     // The overlay-added value is not written.
     expect(persisted.enableStatusCards).toBe(false);
-    expect(persisted.enableDecisions).toBe(true);
+    expect(persisted.enableGoalsSidebarLink).toBe(true);
     expect(persisted).not.toHaveProperty("managedKeys");
 
     // The response still reflects the overlay.

@@ -763,7 +763,6 @@ export function Inbox() {
     enabled: !!selectedCompanyId,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
   const { data: executionWorkspaces = [] } = useQuery({
     queryKey: selectedCompanyId
       ? queryKeys.executionWorkspaces.summaryList(selectedCompanyId)
@@ -1628,15 +1627,6 @@ export function Inbox() {
       issueFilters: { ...previous.issueFilters, ...patch },
     }));
   }, [updateFilterPreferences]);
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || issueFilters.externalObjectStatuses.length === 0) return;
-    updateIssueFilters({ externalObjectStatuses: [] });
-  }, [
-    experimentalSettingsLoaded,
-    externalObjectsEnabled,
-    issueFilters.externalObjectStatuses.length,
-    updateIssueFilters,
-  ]);
   const updateAllCategoryFilter = useCallback((value: InboxCategoryFilter) => {
     updateFilterPreferences((previous) => ({ ...previous, allCategoryFilter: value }));
   }, [updateFilterPreferences]);
@@ -2206,7 +2196,7 @@ export function Inbox() {
             const detailState = armIssueDetailInboxQuickArchive(withIssueDetailHeaderSeed(issueLinkState, issue));
             rememberIssueDetailLocationState(pathId, detailState);
             void prefetchIssueDetailForNavigation(queryClient, pathId, { issue, history: true });
-            act.navigate(createIssueDetailPath(pathId), { state: { ...detailState, transcriptKeyboardOpen: true } });
+            act.navigate(createIssueDetailPath(pathId), { state: detailState });
           } else if (item) {
             if (item.kind === "issue") {
               const pathId = item.issue.identifier ?? item.issue.id;
@@ -2215,7 +2205,7 @@ export function Inbox() {
               );
               rememberIssueDetailLocationState(pathId, detailState);
               void prefetchIssueDetailForNavigation(queryClient, pathId, { issue: item.issue, history: true });
-              act.navigate(createIssueDetailPath(pathId), { state: { ...detailState, transcriptKeyboardOpen: true } });
+              act.navigate(createIssueDetailPath(pathId), { state: detailState });
             } else if (item.kind === "approval") {
               act.navigate(`/approvals/${item.approval.id}`);
             } else if (item.kind === "failed_run") {
@@ -2389,7 +2379,7 @@ export function Inbox() {
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly
@@ -2487,7 +2477,7 @@ export function Inbox() {
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly

@@ -47,6 +47,7 @@ import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { budgetWindow, computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
+import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { listPendingBudgetCancellationScopes } from "./heartbeat/budget-cancellation.js";
 import { withBudgetSpan } from "./budget-tracing.js";
@@ -247,15 +248,15 @@ function normalizeScopeName(scopeType: BudgetScopeType, name: string) {
   return name.trim().length > 0 ? name : scopeType;
 }
 
-const companyScopeFields = {
+export const companyScopeFields = {
   companyId: companies.id, name: companies.name, status: companies.status,
   pauseReason: companies.pauseReason, pausedAt: companies.pausedAt,
 };
-const agentScopeFields = {
+export const agentScopeFields = {
   companyId: agents.companyId, name: agents.name, status: agents.status,
   pauseReason: agents.pauseReason, lifecycleHolds: agents.lifecycleHolds,
 };
-const projectScopeFields = {
+export const projectScopeFields = {
   companyId: projects.companyId, name: projects.name,
   pauseReason: projects.pauseReason, pausedAt: projects.pausedAt,
 };
@@ -357,6 +358,12 @@ export function budgetPoliciesForRun(companyId: string, agentId: string | null, 
   );
 }
 
+export type RetainedBudgetScopeRows = {
+  company?: Parameters<typeof companyScopeRecord>[0];
+  agent?: Parameters<typeof agentScopeRecord>[0] & { id: string; lifecycleState?: string };
+  project?: Parameters<typeof projectScopeRecord>[0] & { id: string };
+};
+
 /** `runId` names the run being admitted, so its own pending accounting never holds it. */
 type AdmissionContext = { issueId?: string | null; projectId?: string | null; runId?: string | null;
   /** The caller continues work that was already admitted: a validated
@@ -364,17 +371,17 @@ type AdmissionContext = { issueId?: string | null; projectId?: string | null; ru
    * original reservation, so other runs' holds filling the budget never
    * refuse it. Hard stops and pauses still apply. */
   admittedRecovery?: boolean;
-  /** Company and agent rows the caller read in this request, so admission does not re-read them. */
-  retainedScopeRows?: {
-    company?: Parameters<typeof companyScopeRecord>[0];
-    agent?: Parameters<typeof agentScopeRecord>[0] & { id: string };
-  } };
+  /** Company, agent, and project rows the caller read under lock in this transaction, so admission does not re-read them. */
+  retainedScopeRows?: RetainedBudgetScopeRows };
 
 function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: BudgetScopeType; scopeId: string },
   retained: AdmissionContext["retainedScopeRows"]): Promise<ScopeRecord> | ScopeRecord {
   if (scope.scopeType === "company" && retained?.company?.companyId === scope.scopeId) return companyScopeRecord(retained.company);
   if (scope.scopeType === "agent" && retained?.agent?.id === scope.scopeId && retained.agent.companyId === companyId) {
     return agentScopeRecord(retained.agent);
+  }
+  if (scope.scopeType === "project" && retained?.project?.id === scope.scopeId && retained.project.companyId === companyId) {
+    return projectScopeRecord(retained.project);
   }
   return resolveScopeRecord(db, scope.scopeType, scope.scopeId);
 }
@@ -430,9 +437,44 @@ export async function policyBlocks(db: Db, policy: PolicyRow) {
  * Read only: the caller can hold issue/run ownership, so this must never take
  * the company lock, reconcile holds, or deliver effects. A later concurrent
  * charge targets already-admitted work through the normal durable Stop path. */
+/** Load active hard-stop billed_cents budget policies for a held reservation's
+ * company, agent, and project in one query so callers holding the run lock can
+ * pipeline it alongside scope validation. */
+export function loadActiveHardStopBudgetPoliciesForReservation(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string; reservationId: string },
+) {
+  return db.select().from(budgetPolicies).where(and(
+    eq(budgetPolicies.companyId, input.companyId),
+    eq(budgetPolicies.isActive, true),
+    eq(budgetPolicies.hardStopEnabled, true),
+    eq(budgetPolicies.metric, "billed_cents"),
+    sql`${budgetPolicies.amount} > 0`,
+    or(
+      and(eq(budgetPolicies.scopeType, "company"), eq(budgetPolicies.scopeId, input.companyId)),
+      and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, input.agentId)),
+      and(
+        eq(budgetPolicies.scopeType, "project"),
+        sql`${budgetPolicies.scopeId} = (
+          select ${budgetReservations.projectId}
+          from ${budgetReservations}
+          where ${budgetReservations.id} = ${input.reservationId}
+            and ${budgetReservations.companyId} = ${input.companyId}
+            and ${budgetReservations.runId} = ${input.runId}
+            and ${budgetReservations.agentId} = ${input.agentId}
+            and ${budgetReservations.state} = 'held'
+          limit 1
+        )`,
+      ),
+    ),
+  ));
+}
+
 export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
   companyId: string; agentId: string; runId: string; projectId: string | null; reservationId: string;
   reservationAmountCents?: typeof budgetReservations.$inferSelect["amountCents"];
+  /** Pre-fetched active hard-stop policies from the same transaction snapshot. */
+  preloadedPolicies?: PolicyRow[];
   /** See AdmissionContext.admittedRecovery. */
   admittedRecovery?: boolean;
 }): Promise<string | null> {
@@ -444,7 +486,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
     let reservationAmountCents = input.reservationAmountCents;
     let policies: PolicyRow[];
     if (reservationAmountCents !== undefined) {
-      policies = await policiesQuery();
+      policies = input.preloadedPolicies ?? await policiesQuery();
     } else {
       const [[reservation], loadedPolicies] = await Promise.all([
         db.select({ amountCents: budgetReservations.amountCents }).from(budgetReservations).where(and(
@@ -453,7 +495,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
           sql`${budgetReservations.projectId} is not distinct from ${input.projectId}::uuid`,
           eq(budgetReservations.state, "held"),
         )),
-        policiesQuery(),
+        input.preloadedPolicies ? Promise.resolve(input.preloadedPolicies) : policiesQuery(),
       ]);
       if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
       reservationAmountCents = reservation.amountCents;
@@ -1013,23 +1055,33 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
   async function evaluateAdmissionInTransaction(companyId: string, agentId: string | null,
     context?: AdmissionContext) {
     const { scopes, records, policies } = await readAdmissionScopes(db, companyId, agentId, context);
-    const observations = await computeObservedSpends(db, policies, now, 128, { excludeRunId: context?.runId ?? null });
-    const reservationIndexes = policies.map((policy, i) => policy.isActive && policy.hardStopEnabled && policy.metric === "billed_cents" && policy.amount > 0 ? i : -1).filter(i => i >= 0);
+    const enforcedPolicies = policies.filter(
+      (policy) => policy.isActive && policy.hardStopEnabled && policy.amount > 0,
+    );
+    const enforcedObservations = enforcedPolicies.length > 0
+      ? await computeObservedSpends(db, enforcedPolicies, now, 128, { excludeRunId: context?.runId ?? null })
+      : [];
+    const reservationIndexes = enforcedPolicies
+      .map((policy, i) => (policy.metric === "billed_cents" ? i : -1))
+      .filter((i) => i >= 0);
     const admission = (block: Awaited<ReturnType<typeof reconcileScope>>) => ({ block,
-      policies: reservationIndexes.map(i => policies[i]), observations: reservationIndexes.map(i => observations[i]) });
+      policies: reservationIndexes.map(i => enforcedPolicies[i]), observations: reservationIndexes.map(i => enforcedObservations[i]) });
     for (const [index, { scopeType, scopeId }] of scopes.entries()) {
       const scope = records[index];
       const cause: InvocationBlockCause = scopeType === "company" && scope.paused ? "company_paused" : "budget_exhausted";
-      const scoped = policies.map((policy, i) => ({ policy, observed: observations[i] }))
-        .filter(({ policy }) => policy.scopeType === scopeType && policy.scopeId === scopeId);
-      const pause = scopePauseBlock(scopeType, scopeId, scope, scoped.length > 0);
+      const hasAnyScopePolicy = policies.some(
+        (policy) => policy.scopeType === scopeType && policy.scopeId === scopeId,
+      );
+      const pause = scopePauseBlock(scopeType, scopeId, scope, hasAnyScopePolicy);
       if (pause) return admission(pause);
       // Admission is independent of cleanup (SPEC 11.6, invariant 3): only a
       // reached hard stop or an explicit pause refuses work. Unfinished
       // accounting adds its bounded estimate to exposure, never a gate, and a
       // budget-owned scope hold with no reached hard stop is stale: the budget
       // worker releases it, admission does not wait for that.
-      for (const { policy, observed } of scoped) {
+      for (const [enforcedIndex, policy] of enforcedPolicies.entries()) {
+        if (policy.scopeType !== scopeType || policy.scopeId !== scopeId) continue;
+        const observed = enforcedObservations[enforcedIndex];
         const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : "Project";
         if (hardStopReached(policy, observed)) return admission({ scopeType, scopeId, scopeName: scope.name, cause,
           reason: unpricedUsageBlocks(policy, observed) ? `${title} cannot start work because recorded usage has no reliable price.`
@@ -2748,6 +2800,7 @@ export async function reconcileDueBudgetPolicies(db: Db, options: { startup?: bo
 }
 
 export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
+  ensureCostSpendReadCacheHooks(db);
   const mutate = <T>(companyId: string, work: (service: ReturnType<typeof budgetServiceInTransaction>) => Promise<T>,
     scope?: { scopeType: string; scopeId: string }) => withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
       const now = new Date();

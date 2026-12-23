@@ -8,10 +8,12 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
+import { listFailedRunsWithNewerRun } from "../services/attention-source-eligibility.js";
 import {
   createAttentionServiceHarness,
   describeAttentionEmbeddedPostgres,
 } from "./helpers/attention-service-harness.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 
 describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lookup", () => {
   const h = createAttentionServiceHarness();
@@ -218,5 +220,220 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     expect(mixedRows.map((row) => row.id).sort()).toEqual(
       [boundRunId, nativeRunId, legacyOpenRunId, legacyTaskRunId, legacyEmptyShadowRunId, unkeyedRunId].sort(),
     );
+  });
+
+  it("detoasts result_json at most once per exhausted run and preserves usage-limit parity", async () => {
+    const { companyId, workerId } = await seedCompany("RJT");
+    const normalIssueId = await insertIssue({ companyId, identifier: "RJT-1", title: "Normal failure", status: "in_progress" });
+    const limitIssueId = await insertIssue({ companyId, identifier: "RJT-2", title: "Rate limit failure", status: "in_progress" });
+    const at = new Date("2026-07-10T12:00:00.000Z");
+
+    const incompressibleBlob = Array.from({ length: 16_000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0")).join("");
+    const normalRunId = randomUUID();
+    const limitRunId = randomUUID();
+
+    await db.transaction(async (tx) => {
+      await tx.insert(heartbeatRuns).values([
+        {
+          id: normalRunId,
+          companyId,
+          agentId: workerId,
+          scopeKind: "issue",
+          issueId: normalIssueId,
+          status: "failed",
+          errorCode: "adapter_failed",
+          resultJson: { transcript: incompressibleBlob },
+          createdAt: at,
+          updatedAt: at,
+          finishedAt: at,
+        },
+        {
+          id: limitRunId,
+          companyId,
+          agentId: workerId,
+          scopeKind: "issue",
+          issueId: limitIssueId,
+          status: "failed",
+          errorCode: "adapter_failed",
+          contextSnapshot: { aiConnection: { subscriptionId: "sub-rjt" } },
+          resultJson: {
+            transcript: incompressibleBlob,
+            providerFailure: { category: "rate_limit", retryAt: "2099-02-01T00:00:00.000Z" },
+          },
+          createdAt: at,
+          updatedAt: at,
+          finishedAt: at,
+        },
+      ]);
+      await tx.insert(heartbeatRunEvents).values([normalRunId, limitRunId].map((runId) => ({
+        companyId,
+        agentId: workerId,
+        runId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      })));
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+
+    const readToastBlocks = async () =>
+      db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_stat_clear_snapshot()`);
+        const rows = await tx.execute<{ total: string | number }>(
+          sql`select coalesce(toast_blks_read, 0) + coalesce(toast_blks_hit, 0) as total from pg_statio_user_tables where relname = 'heartbeat_runs'`,
+        );
+        return Number(rows[0]?.total ?? 0);
+      });
+
+    const singleBefore = await readToastBlocks();
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select ${heartbeatRuns.resultJson} -> 'providerFailure' from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId}`,
+      );
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    const singleDelta = (await readToastBlocks()) - singleBefore;
+    expect(singleDelta).toBeGreaterThan(0);
+
+    const exhaustedBefore = await readToastBlocks();
+    const rows = await db.transaction(async (tx) => {
+      const result = await listAttentionExhaustedRuns(tx as unknown as Db, companyId, {
+        excludeClosedIssues: true,
+        compact: true,
+      });
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+      return result;
+    });
+    const exhaustedDelta = (await readToastBlocks()) - exhaustedBefore;
+
+    expect(exhaustedDelta).toBeLessThanOrEqual(singleDelta);
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    expect(byId.get(normalRunId)).toMatchObject({
+      providerLimited: false,
+      providerResumed: false,
+      providerRetryAt: null,
+      account: null,
+    });
+    expect(byId.get(limitRunId)).toMatchObject({
+      providerLimited: true,
+      providerResumed: false,
+      providerRetryAt: "2099-02-01T00:00:00.000Z",
+      account: "sub-rjt",
+    });
+  });
+
+  it("probes newer native runs via native_issue_id index with zero context_snapshot TOAST reads", async () => {
+    const { companyId, workerId } = await seedCompany("NVR");
+    const nativeIssueId = await insertIssue({ companyId, identifier: "NVR-1", title: "Native newer run", status: "in_progress" });
+    const legacyIssueId = await insertIssue({ companyId, identifier: "NVR-2", title: "Legacy newer run", status: "in_progress" });
+    const noiseIssueId = await insertIssue({ companyId, identifier: "NVR-3", title: "Noise runs", status: "in_progress" });
+    const baseAt = new Date("2026-07-11T12:00:00.000Z");
+    const laterAt = new Date("2026-07-11T12:05:00.000Z");
+
+    const incompressibleBlob = Array.from({ length: 16_000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0")).join("");
+    const nativeFailedId = randomUUID();
+    const nativeNewerId = randomUUID();
+    const legacyFailedId = randomUUID();
+    const legacyNewerId = randomUUID();
+
+    await db.transaction(async (tx) => {
+      await tx.insert(heartbeatRuns).values([
+        ...Array.from({ length: 80 }, (_, idx) => ({
+          id: randomUUID(),
+          companyId,
+          agentId: workerId,
+          nativeIssueId: noiseIssueId,
+          status: "succeeded",
+          createdAt: new Date(laterAt.getTime() + (idx + 1) * 1_000),
+          updatedAt: new Date(laterAt.getTime() + (idx + 1) * 1_000),
+        })),
+        {
+          id: nativeFailedId,
+          companyId,
+          agentId: workerId,
+          nativeIssueId,
+          status: "failed",
+          contextSnapshot: { blob: incompressibleBlob },
+          createdAt: baseAt,
+          updatedAt: baseAt,
+          finishedAt: baseAt,
+        },
+        {
+          id: nativeNewerId,
+          companyId,
+          agentId: workerId,
+          nativeIssueId,
+          status: "succeeded",
+          contextSnapshot: { blob: incompressibleBlob },
+          createdAt: laterAt,
+          updatedAt: laterAt,
+          finishedAt: laterAt,
+        },
+        {
+          id: legacyFailedId,
+          companyId,
+          agentId: workerId,
+          status: "failed",
+          contextSnapshot: { issueId: legacyIssueId },
+          createdAt: baseAt,
+          updatedAt: baseAt,
+          finishedAt: baseAt,
+        },
+        {
+          id: legacyNewerId,
+          companyId,
+          agentId: workerId,
+          status: "succeeded",
+          contextSnapshot: { issueId: legacyIssueId },
+          createdAt: laterAt,
+          updatedAt: laterAt,
+          finishedAt: laterAt,
+        },
+      ]);
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    await db.$client.unsafe("ANALYZE heartbeat_runs");
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+
+    const readToastBlocks = async () =>
+      db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_stat_clear_snapshot()`);
+        const rows = await tx.execute<{ total: string | number }>(
+          sql`select coalesce(toast_blks_read, 0) + coalesce(toast_blks_hit, 0) as total from pg_statio_user_tables where relname = 'heartbeat_runs'`,
+        );
+        return Number(rows[0]?.total ?? 0);
+      });
+
+    const toastBefore = await readToastBlocks();
+    const nativeOnly = await db.transaction(async (tx) => {
+      const found = await listFailedRunsWithNewerRun(tx as unknown as Db, companyId, [
+        { id: nativeFailedId, agentId: workerId, issueId: nativeIssueId, createdAt: baseAt },
+      ]);
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+      return found;
+    });
+    const toastAfter = await readToastBlocks();
+
+    expect(nativeOnly.has(nativeFailedId)).toBe(true);
+    expect(toastAfter - toastBefore).toBe(0);
+
+    const { queries } = await captureClientQueries(db, () =>
+      listFailedRunsWithNewerRun(db, companyId, [
+        { id: nativeFailedId, agentId: workerId, issueId: nativeIssueId, createdAt: baseAt },
+      ]),
+    );
+    const probeQuery = queries.find((q) => q.query.includes("cross join lateral"));
+    expect(probeQuery).toBeDefined();
+    const planNodes = await explainGenericPlan(db, probeQuery!, { disableSeqScan: true });
+    expect(planNodes.some((n) => n.index === "heartbeat_runs_company_native_issue_created_idx")).toBe(true);
+
+    const mixed = await listFailedRunsWithNewerRun(db, companyId, [
+      { id: nativeFailedId, agentId: workerId, issueId: nativeIssueId, createdAt: baseAt },
+      { id: legacyFailedId, agentId: workerId, issueId: legacyIssueId, createdAt: baseAt },
+    ]);
+    expect(mixed.has(nativeFailedId)).toBe(true);
+    expect(mixed.has(legacyFailedId)).toBe(true);
   });
 });

@@ -1,5 +1,5 @@
 import {describe,expect,it} from "vitest";
-import {ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS,environmentTaskCredentialSchema,environmentTaskOperationSchema,environmentTaskResultSchema} from "../src/environment-tasks.js";
+import {ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS,environmentTaskCredentialSchema,environmentTaskOperationSchema,environmentTaskResultSchema,parseEnvironmentTaskResult} from "../src/environment-tasks.js";
 const submit={kind:"submit",projectIds:[],bootstrapTicket:"synthetic",runner:{harness:"codex",protocolMin:1,protocolMax:3,runnerId:"runner",leaseId:"lease",runId:"run",sessionId:"session",turnId:"turn",itemId:"item"},
  launch:{runnerVersion:"fixture",runnerDigest:`sha256:${"a".repeat(64)}`,maxOutboxBytes:262144,p0ReserveBytes:65536,lifecyclePolicy:{mode:"warm",idleTimeoutMs:300000}}};
 describe("task lifecycle policy",()=>{
@@ -23,6 +23,28 @@ const prepare = {
     preparedConversation: false, includeCollaborationModeInstructions: false,
   },
 };
+
+it("only accepts a single request for distinct packages offered to this task", () => {
+  const digest = "a".repeat(64);
+  const files = [{ path: "SKILL.md", sha256: digest, mode: 0o444, size: 42 }];
+  const directory = { rootPath: "/worker/input", files };
+  const reference = { index: 1, versionId: "pin", digest, fileCount: 1, totalBytes: 42, archiveSha256: digest, archiveBytes: 128 };
+  const assets = { version: 1, instructions: directory, skills: [directory, { files, package: reference }] };
+  const request = (input: unknown, missing = [1], taskId = "task") => parseEnvironmentTaskResult(
+    environmentTaskOperationSchema.parse(input), "task", { kind: "missing_skill_packages", taskId, missing });
+  const offer = { ...prepare, assets };
+  expect(request(offer)).toMatchObject({ missing: [1] });
+  for (const indices of [[0], [2], [-1], [1, 1], []]) expect(() => request(offer, indices)).toThrow();
+  expect(() => request(offer, [1], "other")).toThrow();
+  expect(() => request(prepare)).toThrow();
+  expect(() => request({ ...offer, assets: { ...assets, archives: [] } })).toThrow();
+  const compact = { ...assets, version: 2, skills: [directory, { package: reference }] };
+  expect(request({ ...offer, assets: compact })).toMatchObject({ missing: [1] });
+  expect(() => request({ ...offer, assets: compact }, [0])).toThrow();
+  expect(() => request({ ...offer, assets: { ...assets, version: 2 } })).toThrow();
+  expect(() => request({ ...offer, assets: { ...compact, version: 1 } })).toThrow();
+  expect(() => request({ ...offer, assets: { ...compact, archives: [] } })).toThrow();
+});
 
 describe("retained source launch fields", () => {
   it("uses the existing source identity and resume reference without a recovery mode", () => {

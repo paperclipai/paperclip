@@ -2,12 +2,14 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
-import { aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { aiRuntimeConnectionBindingSchema, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentsApi, type AdapterModel } from "@/api/agents";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
+import { captureComposerModelCacheOwner, composerModelCacheScope, readCachedComposerModels, writeCachedComposerModels } from "@/lib/composer-model-cache";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
@@ -49,13 +51,11 @@ interface Props {
   initialAssigneeSearch?: string;
 }
 
-const HARNESS_LABELS: Record<string, string> = {
-  claude_local: "Claude Code", codex_local: "Codex", opencode_local: "OpenCode",
-  pi_local: "Pi", kimi_local: "Kimi Code", gemini_local: "Gemini CLI",
-  cursor: "Cursor", cursor_cloud: "Cursor Cloud", grok_local: "Grok CLI",
-  hermes_local: "Hermes CLI", paperclip_runner: "Paperclip Runner",
-  process: "Process", http: "HTTP", openclaw_gateway: "OpenClaw Gateway",
-  hermes_gateway: "Hermes Gateway",
+const PICKER_HARNESS_LABEL_OVERRIDES: Record<string, string> = {
+  antigravity_runtime: "Antigravity",
+  muse: "Muse",
+  claude_managed: "Claude Managed",
+  aws_agentcore: "AWS AgentCore",
 };
 
 const NO_ASSIGNEE_OPTION: InlineEntityOption = { id: "", label: "No assignee", searchText: "Unassigned" };
@@ -63,10 +63,12 @@ const RECENT_ASSIGNEE_LIMIT = 5;
 
 function harnessLabel(agent: Agent | undefined): string {
   if (!agent) return "Choose an agent";
-  const harness = HARNESS_LABELS[agentHarnessType(agent.adapterType, agent.adapterConfig)] ?? agent.adapterType;
+  const displayType = agentDisplayAdapterType(agent);
+  const providerKey = displayType === "paperclip_runner" && typeof agent.adapterConfig?.provider === "string"
+    ? agent.adapterConfig.provider
+    : displayType;
+  const harness = PICKER_HARNESS_LABEL_OVERRIDES[providerKey] ?? getAdapterLabel(displayType);
   const provider = composerCatalogProvider(agent);
-  const binding = aiRuntimeConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data;
-  const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   return provider === "openrouter" ? `${harness} · OpenRouter` : harness;
 }
 
@@ -138,26 +140,47 @@ export function ComposerRunSettingsPicker({
     () => preferenceScope && !hasTaskOverrides ? readRecentTaskRunSettings(preferenceScope) : undefined,
     [preferenceScope, hasTaskOverrides, settings],
   );
-  const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
-  const requestNativeModels = Boolean(nativeCatalog && open && view !== "agents" && !modelOptionsOverride);
-  const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
+  const modelCacheScope = agent && modelSupported
+    ? composerModelCacheScope({
+      adapterType: agent.adapterType,
+      environmentId: agent.defaultEnvironmentId ?? null,
+      provider,
+      poolId,
+      nativeCatalog,
+      acpxAgent,
+    })
+    : null;
+  const cachedModels = useMemo(
+    () => (modelCacheScope && !modelOptionsOverride ? readCachedComposerModels(companyId, modelCacheScope) : undefined),
+    [companyId, modelCacheScope, modelOptionsOverride],
+  );
+  const requestModelsOnOpen = Boolean(agent && modelSupported && open && view !== "agents" && !modelOptionsOverride);
+  const requestNativeModels = Boolean(nativeCatalog && requestModelsOnOpen);
+  const { data: fetchedModels = [], isPending: modelsPending, isFetching: modelsFetching, refetch: refreshModels } = useQuery({
     queryKey: agent && modelSupported
       ? [...queryKeys.agents.adapterModels(companyId, agent.adapterType, agent.defaultEnvironmentId ?? null, provider), poolId ?? null, nativeCatalog ?? null, acpxAgent ?? null]
       : ["agents", "composer-models", "none"],
-    queryFn: () => agentsApi.adapterModels(companyId, agent!.adapterType, {
-      environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
-    }),
+    queryFn: async () => {
+      const ownerAtStart = captureComposerModelCacheOwner();
+      const result = await agentsApi.adapterModels(companyId, agent!.adapterType, {
+        environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
+      });
+      if (modelCacheScope) writeCachedComposerModels(companyId, modelCacheScope, result, ownerAtStart);
+      return result;
+    },
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
+    ...(cachedModels ? { initialData: cachedModels, initialDataUpdatedAt: 0 } : {}),
     enabled: Boolean(agent && modelSupported && !modelOptionsOverride && (!nativeCatalog || requestNativeModels)),
   });
   useEffect(() => {
-    if (requestNativeModels) void refreshModels();
-  }, [requestNativeModels, nativeCatalogScope, companyId, agent?.defaultEnvironmentId, refreshModels]);
+    if (requestModelsOnOpen) void refreshModels({ cancelRefetch: false });
+  }, [requestModelsOnOpen, modelCacheScope, companyId, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
     ?? fetchedModels;
   const catalogPending = modelsPending && !modelOptionsOverride;
+  const catalogLoading = (modelsPending || modelsFetching) && !modelOptionsOverride;
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
@@ -193,11 +216,11 @@ export function ComposerRunSettingsPicker({
       confirmTaskEffortModel(preferenceScope, remembered, model);
     }
     const next = { model: selected.model, effort: restoredEffort, fast: selected.fast };
-    pendingEffort.current = preferenceScope && catalogPending && preferredEffort && !restoredEffort
+    pendingEffort.current = preferenceScope && catalogLoading && preferredEffort && !restoredEffort
       ? { scope: preferenceScope, settings: next }
       : null;
     onSettingsChange(next);
-  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogPending, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
+  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogLoading, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
   const changed = Boolean(selected.model || selected.effort || selected.fast);
   const assigneeOptions = useMemo(() => {
     if (!open || view !== "agents") return [];
@@ -260,7 +283,7 @@ export function ComposerRunSettingsPicker({
     const nextChoices = composerEfforts(agent, effortModel, knownEffortModels);
     const preferred = selected.effort ?? preferredEffort;
     const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
-    if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
+    if (preferenceScope && catalogLoading && preferred && !nextChoices.length) {
       const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
       pendingEffort.current = { scope: preferenceScope, settings: next };
       saveSelection(next, validatedEffortModel, preferred);

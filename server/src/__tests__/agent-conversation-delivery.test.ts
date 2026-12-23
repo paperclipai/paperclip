@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { conflict } from "../errors.js";
@@ -35,14 +35,55 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   // Queue persistence only: these tests never start an agent or provider.
-  const enqueue = () => vi.fn<Parameters<typeof recoveryService>[1]["enqueueWakeup"]>(async (agentId, options) => {
-    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-    await db.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId,
+  const enqueue = (queueDb = db) => vi.fn<Parameters<typeof recoveryService>[1]["enqueueWakeup"]>(async (agentId, options) => {
+    const [agent] = await queueDb.select().from(agents).where(eq(agents.id, agentId));
+    await queueDb.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId,
       source: options?.source ?? "on_demand", status: "queued", idempotencyKey: options?.idempotencyKey,
       payload: options?.payload, requestedByActorType: options?.requestedByActorType,
       requestedByActorId: options?.requestedByActorId });
     return null;
   });
+
+  it("delivers competing chats while wake admission shares a one-connection primary pool", async () => {
+    const first = await fixture("idle"), second = await fixture("idle");
+    const [followUp] = await db.insert(issueComments).values({
+      companyId: first.companyId, issueId: first.chat.id, authorUserId: "local-board",
+      body: "Send this after the first message.", clientRequestId: randomUUID(),
+      createdAt: new Date(first.comment.createdAt.getTime() + 1),
+    }).returning();
+    const constrainedDb = createDb(temporary.connectionString, { maxConnections: 1, dedicatedConnectionMax: 2 });
+    const admit = enqueue(constrainedDb);
+    const wake: Parameters<typeof deliverConversationComments>[2] = async (agentId, options) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          constrainedDb.execute(sql`select 1`),
+          new Promise<never>((_, reject) => {
+            // test-budget:allow-sleep: Deadline for a stalled real pool checkout, cleared immediately on success.
+            timer = setTimeout(() => reject(new Error("Wake admission could not borrow the primary connection")), 3_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+      return admit(agentId, options);
+    };
+
+    try {
+      const deliveries = await Promise.allSettled([first, second, first].map(({ chat }) =>
+        deliverConversationComments(constrainedDb, chat, wake),
+      ));
+      expect(deliveries).toEqual(Array(3).fill({ status: "fulfilled", value: "delivered" }));
+      expect(admit.mock.calls.filter(([agentId]) => agentId === first.agentId).map(([, options]) => options?.idempotencyKey))
+        .toEqual([`conversation-comment:${first.comment.id}`, `conversation-comment:${followUp.id}`]);
+      expect(admit.mock.calls.filter(([agentId]) => agentId === second.agentId).map(([, options]) => options?.idempotencyKey))
+        .toEqual([`conversation-comment:${second.comment.id}`]);
+      expect(await first.pending()).toEqual([]);
+      expect(await second.pending()).toEqual([]);
+    } finally {
+      await constrainedDb.$client.end({ timeout: 0 });
+    }
+  }, 15_000);
 
   it.each(["paused", "terminated", "pending_approval"])("defers %s agents without consuming their comment", async (status) => {
     const f = await fixture(status);

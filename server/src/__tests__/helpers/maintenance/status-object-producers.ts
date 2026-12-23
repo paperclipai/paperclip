@@ -8,7 +8,11 @@ type Server = Awaited<ReturnType<typeof startMaintenanceServer>>;
 async function assertManagedOwnerFeature(server: Server, chosen: 'enableStatusCards' | 'enableExternalObjects') {
   const settings = await server.api<InstanceExperimentalSettingsWithManaged>('GET', '/instance/settings/experimental');
   assert.equal(settings[chosen], true);
-  assert.deepEqual(settings.managedKeys?.[chosen], { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY });
+  if (chosen === 'enableStatusCards') {
+    assert.deepEqual(settings.managedKeys?.[chosen], { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY });
+  } else {
+    assert.equal(settings.managedKeys?.[chosen], undefined);
+  }
   const unchosen = chosen === 'enableStatusCards' ? 'enableExternalObjects' : 'enableStatusCards';
   assert.equal(settings[unchosen], INSTANCE_FEATURE_CATALOG[unchosen].cloudDefault);
   assert.equal(settings.managedKeys?.[unchosen], undefined);

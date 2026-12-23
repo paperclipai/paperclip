@@ -510,4 +510,43 @@ describe("Capability semantic catalog and authorization", () => {
       ],
     });
   });
+
+  it("always exposes and validates request_human_input interactionKind=decision_view", async () => {
+    const adapter = await running();
+    const enabledDispatcher = new CapabilitySemanticDispatcher(adapter);
+    const enabledTool = enabledDispatcher.listTools(OPEN.identity.runId).find((tool) => tool.name === "request_human_input")!;
+    const enabledEnum = (enabledTool.inputSchema.properties?.interactionKind as { enum?: string[] } | undefined)?.enum ?? [];
+    expect(enabledEnum).toContain("decision_view");
+    expect(enabledTool.description).toContain("decision_view");
+
+    const missingHtml = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-missing-html",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-missing-html",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: {},
+      },
+    });
+    expect(missingHtml).toMatchObject({ ok: false, denial: { code: "input_invalid" } });
+
+    const allowed = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-allowed",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-allowed",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: { html: "<div>Replies</div>", submitLabel: "Approve all" },
+      },
+    });
+    expect(allowed).toMatchObject({ ok: true, result: { disposition: "applied" } });
+  });
 });

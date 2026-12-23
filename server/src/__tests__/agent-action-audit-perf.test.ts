@@ -329,6 +329,95 @@ describe("agentActionAuditService perf and hydration waves", () => {
     expect(tables).toContain("instance_settings");
     expect(tables).not.toContain("issue_comments");
     expect(tables).not.toContain("issue_documents");
+    expect(tables).not.toContain("heartbeat_runs");
+  });
+
+  it("omits heartbeat_runs join on the primary query and overlaps fallback run lookup inside the hydration wave", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const fallbackRunId = randomUUID();
+    const directRunId = randomUUID();
+    const issueId = randomUUID();
+    const createdAt = new Date("2026-07-17T00:00:05.000Z");
+
+    const postPageDeferreds = new Map<string, Deferred<unknown[]>>();
+    const startedTables: string[] = [];
+    let primarySql = "";
+
+    const { db } = createMockDrizzleDb((query) => {
+      const sqlLower = query.sql.toLowerCase();
+      if (sqlLower.includes('from "activity_log"')) {
+        primarySql = sqlLower;
+        return [
+          {
+            id: randomUUID(),
+            companyId,
+            actorType: "agent",
+            actorId: agentId,
+            action: "issue.updated",
+            entityType: "issue",
+            entityId: issueId,
+            agentId,
+            runId: fallbackRunId,
+            responsibleUserId: null,
+            details: { ok: true },
+            createdAt,
+            cursorCreatedAt: "2026-07-17T00:00:05.000000Z",
+          },
+          {
+            id: randomUUID(),
+            companyId,
+            actorType: "agent",
+            actorId: agentId,
+            action: "company.updated",
+            entityType: "company",
+            entityId: companyId,
+            agentId,
+            runId: directRunId,
+            responsibleUserId: "direct-user",
+            details: null,
+            createdAt,
+            cursorCreatedAt: "2026-07-17T00:00:04.000000Z",
+          },
+        ];
+      }
+
+      const tableMatch = sqlLower.match(/from "([a-z_]+)"/);
+      const table = tableMatch?.[1] ?? "unknown";
+      startedTables.push(table);
+      const deferred = createDeferred<unknown[]>();
+      postPageDeferreds.set(table, deferred);
+      return deferred.promise;
+    });
+
+    const listPromise = agentActionAuditService(db).list({
+      companyId,
+      actorScope: "all",
+      limit: 10,
+    });
+
+    await flushMicrotasks();
+
+    expect(primarySql).not.toContain("heartbeat_runs");
+    expect(new Set(startedTables)).toEqual(
+      new Set(["issues", "heartbeat_runs", "instance_settings"]),
+    );
+    expect(startedTables).toHaveLength(3);
+
+    postPageDeferreds.get("issues")!.resolve([
+      { id: issueId, identifier: "TST-3", title: "Fallback run issue" },
+    ]);
+    postPageDeferreds.get("heartbeat_runs")!.resolve([
+      { id: fallbackRunId, responsibleUserId: "legacy-run-user" },
+    ]);
+    postPageDeferreds.get("instance_settings")!.resolve([
+      { general: { censorUsernameInLogs: false } },
+    ]);
+
+    const result = await listPromise;
+    expect(result.items).toHaveLength(2);
+    expect(result.items[0]!.responsibleUserId).toBe("legacy-run-user");
+    expect(result.items[1]!.responsibleUserId).toBe("direct-user");
   });
 });
 

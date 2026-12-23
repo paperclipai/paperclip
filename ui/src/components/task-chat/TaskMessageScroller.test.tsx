@@ -31,11 +31,11 @@ describe("task transcript focus", () => {
   function render(
     kind: boolean | "agent",
     scrollingHistory?: ScrollingHistory,
-    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean; openedWithShortcut?: boolean },
+    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean; startAtTitle?: boolean; restore?: boolean; hash?: string },
   ) {
     act(() => root.render(
-      <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"} openedWithShortcut={entry?.openedWithShortcut}>
-        <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: "", restore: false, pathname: entry.visiblePath ?? entry.pathname } : null}>
+      <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"}>
+        <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: entry.hash ?? "", startAtTitle: entry.startAtTitle, restore: entry.restore ?? false, pathname: entry.visiblePath ?? entry.pathname } : null}>
           <TaskChatScrollReady.Provider value={entry?.ready ?? true}>
             <TaskMessageScroller contentKey="fixture" transcriptKind={kind === true ? "task" : kind === "agent" ? "agent" : undefined} entryFocusBlocked={entry?.blocked} scrollingHistory={scrollingHistory}>
               <p>Saved findings</p>
@@ -53,6 +53,35 @@ describe("task transcript focus", () => {
   function click(target: Element, init: MouseEventInit = {}) {
     act(() => { target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, ...init })); });
   }
+
+  it.each([24, 700])("holds the title on a fresh Tasks open and Back with %i pixels of overflow", (overflow) => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(300 + overflow);
+    const entry = { pathname: "/PAP/issues/PAP-7", startAtTitle: true };
+    render(true, undefined, { ...entry, ready: false });
+    const scroller = render(true, undefined, { ...entry, ready: true });
+    expect(scroller.scrollTop).toBe(0);
+    expect(container.querySelector('button[aria-label="Scroll to latest"]')).not.toBeNull();
+    act(() => root.render(null));
+    const restored = render(true, undefined, { pathname: entry.pathname, ready: true, restore: true });
+    expect(restored.scrollTop).toBe(0);
+    const latest = container.querySelector<HTMLButtonElement>('button[aria-label="Scroll to latest"]')!;
+    click(latest);
+    expect(restored.scrollTop).toBeGreaterThan(0);
+  });
+
+  it("keeps a message link ahead of the initial title position", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(1000);
+    const entry = { pathname: "/PAP/issues/PAP-7", startAtTitle: true, hash: "#report" };
+    const scroller = render(true, undefined, { ...entry, ready: false });
+    const target = scroller.querySelector("p")!;
+    target.id = "report";
+    scroller.scrollTop = 0;
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 320, 100, 20));
+    render(true, undefined, { ...entry, ready: true });
+    expect(scroller.scrollTop).toBe(320);
+  });
 
   it("exposes a stable named tab stop without pagination and keeps the existing chat semantics", () => {
     const scroller = render(true);
@@ -110,10 +139,8 @@ describe("task transcript focus", () => {
     render(true, undefined, { pathname, ready: true });
     expect(document.activeElement).toBe(scroller);
     expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
-    expect(scroller.dataset.silentTaskFocus).toBe("true");
     const input = container.querySelector("textarea")!;
     input.focus();
-    expect(scroller.dataset.silentTaskFocus).toBeUndefined();
     render(true, undefined, { pathname, ready: false });
     render(true, undefined, { pathname, ready: true });
     expect(document.activeElement).toBe(input);
@@ -153,10 +180,9 @@ describe("task transcript focus", () => {
     render("agent", undefined, { pathname, ready: true });
     expect(document.activeElement).toBe(scroller);
     expect(scroller.getAttribute("aria-label")).toBe("Conversation messages");
-    expect(scroller.dataset.silentTaskFocus).toBe("true");
   });
 
-  it.each(["task link", "task list shortcut", "inbox shortcut", "agent link"])("shows the outline only after a deliberate Enter on a %s", kind => {
+  it.each(["task link", "task list shortcut", "inbox shortcut", "agent link"])("focuses the transcript on Enter for a %s without adding a viewport outline marker", kind => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
     const shortcut = kind.endsWith("shortcut");
     const source = kind === "agent link" ? "/PAP/chats" : kind === "inbox shortcut" ? "/PAP/inbox/mine" : "/PAP/issues";
@@ -170,16 +196,15 @@ describe("task transcript focus", () => {
     if (target === link) link.focus();
     target.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     window.history.replaceState(null, "", pathname);
-    const scroller = render(kind === "agent link" ? "agent" : true, undefined, { pathname, ready: true, openedWithShortcut: shortcut });
-    expect(document.activeElement).toBe(scroller);
-    expect(scroller.dataset.keyboardEntryFocus).toBe("true");
-    expect(scroller.dataset.silentTaskFocus).toBeUndefined();
-    scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    expect(scroller.dataset.keyboardEntryFocus).toBe("true");
-    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 80 }));
+    const scroller = render(kind === "agent link" ? "agent" : true, undefined, { pathname, ready: true });
     expect(document.activeElement).toBe(scroller);
     expect(scroller.dataset.keyboardEntryFocus).toBeUndefined();
-    expect(scroller.dataset.silentTaskFocus).toBe("true");
+    expect(scroller.className).toContain("outline-none");
+    expect(scroller.className).toContain("focus-visible:outline-none");
+    scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(document.activeElement).toBe(scroller);
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 80 }));
+    expect(document.activeElement).toBe(scroller);
   });
 
   it("does not autofocus a transcript with a blocking card, even after it closes", () => {
@@ -191,26 +216,38 @@ describe("task transcript focus", () => {
     expect(document.activeElement).not.toBe(scroller);
   });
 
-  it("keeps clicking, wheels and scrolling keys silent until focus leaves and re-enters", () => {
+  it("keeps focus on the transcript across clicks, wheels, and scroll keys without adding an outline", () => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
     const scroller = render(true, undefined, { pathname: "/PAP/issues/PAP-7", ready: true });
     const wheel = () => scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 150 }));
     wheel();
-    expect(scroller.dataset.silentTaskFocus).toBe("true");
+    expect(document.activeElement).toBe(scroller);
     scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
-    expect(scroller.dataset.silentTaskFocus).toBe("true");
+    expect(document.activeElement).toBe(scroller);
     const input = container.querySelector("textarea")!;
     input.focus();
     scroller.focus();
-    expect(scroller.dataset.silentTaskFocus).toBeUndefined();
-    scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    expect(scroller.dataset.silentTaskFocus).toBeUndefined();
+    expect(document.activeElement).toBe(scroller);
+    expect(scroller.className).toContain("outline-none");
+    expect(scroller.className).toContain("focus-visible:outline-none");
     wheel();
-    expect(scroller.dataset.silentTaskFocus).toBe("true");
     expect(document.activeElement).toBe(scroller);
     input.focus();
     click(scroller.querySelector("p")!);
-    expect(scroller.dataset.silentTaskFocus).toBe("true");
+    expect(document.activeElement).toBe(scroller);
+  });
+
+  it("keeps the transcript scroller free of focus-ring border classes across task and chat modes", () => {
+    for (const kind of [true, "agent"] as const) {
+      const scroller = render(kind);
+      expect(scroller.className).toContain("outline-none");
+      expect(scroller.className).toContain("focus-visible:outline-none");
+      expect(scroller.className).not.toContain("outline-ring");
+      expect(scroller.className).not.toContain("outline-2");
+    }
+    const paginatedOnly = render(false, { hasMore: true, loading: false, load: vi.fn() });
+    expect(paginatedOnly.className).toContain("outline-none");
+    expect(paginatedOnly.className).toContain("focus-visible:outline-none");
   });
 
   it("only uses scroll keys on the task region to signal earlier history", async () => {

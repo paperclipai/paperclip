@@ -1,9 +1,10 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { authorizationCheckScopeActive } from "./authorization-read-scope.js";
+import { authorizationCheckScopeActive, withFreshAuthorizationReads } from "./authorization-read-scope.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
-import { agents, agentApiKeys, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, routines, type Db } from "@paperclipai/db";
+import { agents, agentApiKeys, companyMemberships, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, routines, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { authorizationService, authorizationDeniedDetails, canActorReadIssuePrivacy, canActorReadProjectPrivacy, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { captureRunIdentity, runIdentityTaskFields, type RunIdentityCapture } from "./run-identity.js";
@@ -48,6 +49,7 @@ type PreparedAuthorization = {
   workContext: ConnectionManagementContext["workContext"];
   capturedRun: CapturedConnectionRun | undefined;
   expandedTargets: Set<string>;
+  prefetchedCompanyTargets?: ReadonlySet<string>;
   referencedConnections: string[];
   currentGatewayResource: ConnectionManagementResource | undefined;
   savedConnection: boolean;
@@ -126,7 +128,7 @@ export function connectionManagementService(db: Db) {
         if (!key || key.revokedAt || key.responsibleUserId !== responsibleUserId || (key.scopeConfig && key.scopeConfig.kind !== "standard")) throw forbidden("Agent key authority is no longer valid");
       }
       if (actor.runId) {
-        const reusable = options.capabilityProbe && !options.afterHumanAction && options.readContext?.actor === actor && options.readContext.resource.companyId === resource.companyId
+        const reusable = (options.capabilityProbe || (options.mutation === false && action === "connections:read")) && !options.afterHumanAction && options.readContext?.actor === actor && options.readContext.resource.companyId === resource.companyId
           ? connectionReadRuns.get(options.readContext) : undefined;
         const captured = reusable ?? (options.afterHumanAction ? await (async () => {
           const [run] = await db.select(runIdentityTaskFields).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, actor.runId!), eq(heartbeatRuns.agentId, actor.agentId!), eq(heartbeatRuns.companyId, resource.companyId)));
@@ -148,6 +150,7 @@ export function connectionManagementService(db: Db) {
       }
     }
     const expandedTargets = new Set(options.targetAgentIds ?? []);
+    let prefetchedCompanyTargets: ReadonlySet<string> | undefined;
     const referencedConnections: string[] = [];
     let currentGatewayResource: ConnectionManagementResource | undefined;
     let savedConnection = false;
@@ -187,7 +190,7 @@ export function connectionManagementService(db: Db) {
       }
       const linkedGateways = await db.select({ id: toolMcpGateways.id }).from(toolMcpGateways).where(and(eq(toolMcpGateways.companyId, resource.companyId), eq(toolMcpGateways.profileId, profile.id)));
       for (const gateway of linkedGateways) await authorizeBindingTarget(actor, action, resource, { targetType: "gateway", targetId: gateway.id }, options);
-      const entries = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, profile.id));
+      const entries = await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, resource.companyId), eq(toolProfileEntries.profileId, profile.id)));
       for (const entry of entries) if (entry.connectionId) referencedConnections.push(entry.connectionId);
       const applicationIds = new Set(entries.flatMap(entry => entry.selectorType === "application" && entry.applicationId ? [entry.applicationId] : []));
       const catalogIds = new Set(entries.flatMap(entry => entry.catalogEntryId ? [entry.catalogEntryId] : []));
@@ -219,8 +222,27 @@ export function connectionManagementService(db: Db) {
       }
     }
     if (resource.connectionId) {
-      const [connection] = await db.select().from(toolConnections).where(and(eq(toolConnections.id, resource.connectionId), eq(toolConnections.companyId, resource.companyId)));
+      const prefetchTargetAgentId =
+        (options.mutation === false || action === "connections:read") &&
+        resource.targetAgentId &&
+        !resource.profileId &&
+        !resource.gatewayId &&
+        !resource.routineId &&
+        isUuidLike(resource.targetAgentId) &&
+        resource.targetAgentId === resource.targetAgentId.toLowerCase()
+          ? resource.targetAgentId
+          : undefined;
+      const [connectionRows, prefetchedAgentRows] = await Promise.all([
+        db.select().from(toolConnections).where(and(eq(toolConnections.id, resource.connectionId), eq(toolConnections.companyId, resource.companyId))),
+        prefetchTargetAgentId
+          ? db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, prefetchTargetAgentId), eq(agents.companyId, resource.companyId)))
+          : Promise.resolve(undefined),
+      ]);
+      const [connection] = connectionRows;
       if (!connection) throw forbidden("Connection is unavailable in this company");
+      if (prefetchedAgentRows) {
+        prefetchedCompanyTargets = new Set(prefetchedAgentRows.map((row) => row.id));
+      }
       savedConnection = true;
       resource = { ...resource, selfServiceUserId: connection.createdByUserId,
         purpose: connection.connectionPurpose === "ai" ? "ai" : connection.connectionPurpose === "channel" ? "chat" : "tool",
@@ -303,13 +325,24 @@ export function connectionManagementService(db: Db) {
       }
     }
     return { actor, action, resource, options, responsibleUserId, workContext, capturedRun,
-      expandedTargets, referencedConnections, currentGatewayResource, savedConnection };
+      expandedTargets, prefetchedCompanyTargets, referencedConnections, currentGatewayResource, savedConnection };
   }
 
   async function evaluateTarget(prepared: PreparedAuthorization, targetAgentId: string | undefined, companyTargets?: ReadonlySet<string>): Promise<AuthorizationDecision> {
     const { actor, action, resource, responsibleUserId } = prepared;
     const resolved = { ...resource, ...(targetAgentId ? { targetAgentId } : {}) };
-    const decision = await authorization.decide({ actor, action, resource: resolved, scope: { ...resolved } });
+    const reusableBoardReadDecision =
+      actor.type === "board" &&
+      action === "connections:read" &&
+      prepared.options.mutation === false &&
+      !prepared.options.afterHumanAction &&
+      prepared.options.readContext?.actor === actor &&
+      prepared.options.readContext.decision.allowed &&
+      prepared.options.readContext.decision.action === "connections:read" &&
+      prepared.options.readContext.resource.companyId === resource.companyId
+        ? prepared.options.readContext.decision
+        : undefined;
+    const decision = reusableBoardReadDecision ?? await authorization.decide({ actor, action, resource: resolved, scope: { ...resolved } });
     if (!decision.allowed) throw forbidden(decision.explanation, { reason: decision.reason, code: decision.code, operation: resource.operation });
     if (Object.hasOwn(resource, "requestedProvider") && resource.requestedProvider !== resource.provider) {
       const proposed = { ...resolved, provider: resource.requestedProvider };
@@ -346,10 +379,13 @@ export function connectionManagementService(db: Db) {
     const targets = [...new Set([...expandedTargets, ...(resource.targetAgentId ? [resource.targetAgentId] : [])])];
     // Preserve the ordinary lookup for noncanonical UUID spellings. Decisions
     // remain per target, including scoped grants and agent interaction checks.
-    const companyTargets = authorizationCheckScopeActive() && targets.length && targets.every(id => isUuidLike(id) && id === id.toLowerCase())
-      ? new Set((await db.select({ id: agents.id }).from(agents)
-        .where(and(eq(agents.companyId, resource.companyId), inArray(agents.id, targets)))).map(row => row.id))
-      : undefined;
+    const companyTargets =
+      prepared.prefetchedCompanyTargets && targets.length === 1 && targets[0] === resource.targetAgentId
+        ? prepared.prefetchedCompanyTargets
+        : authorizationCheckScopeActive() && targets.length && targets.every(id => isUuidLike(id) && id === id.toLowerCase())
+          ? new Set((await db.select({ id: agents.id }).from(agents)
+            .where(and(eq(agents.companyId, resource.companyId), inArray(agents.id, targets)))).map(row => row.id))
+          : undefined;
     let decision: AuthorizationDecision | undefined;
     for (const targetAgentId of targets.length ? targets : [undefined]) {
       decision = await evaluateTarget(prepared, targetAgentId, companyTargets);
@@ -368,7 +404,7 @@ export function connectionManagementService(db: Db) {
       audit: { authorization: { action, operation: resource.operation, reason: decision!.reason }, actorType: actor.type === "agent" ? "agent" : "user", actorId: actor.type === "agent" ? actor.agentId! : actor.userId ?? "board",
         agentId: actor.agentId ?? null, runId: actor.runId ?? null, agentApiKeyId: actor.keyId ?? null, responsibleUserIdOverride: responsibleUserId },
       reauthorize: async (continuation) => {
-        const current = await authorize(actor, action, resource, { ...options, afterHumanAction: continuation?.afterHumanAction ?? options.afterHumanAction });
+        const current = await authorize(actor, action, resource, { ...options, readContext: undefined, afterHumanAction: continuation?.afterHumanAction ?? options.afterHumanAction });
         context.workContext = current.workContext;
         const snapshot = connectionReadRuns.get(current);
         if (snapshot) connectionReadRuns.set(context, snapshot);
@@ -512,7 +548,177 @@ export function connectionManagementService(db: Db) {
     }
     return results;
   }
-  return { authorize, authorizeBindingTarget, capability, describeAgentInstallCapabilities };
+
+  /** Batched connections:read filter for saved AI connections, matching
+   * GET /companies/:companyId/ai-connections without per-connection SQL loops. */
+  async function filterReadableAiConnections<T extends { id: string }>(
+    actor: AuthorizationActor,
+    companyId: string,
+    accounts: readonly T[],
+    options: { probeScope?: CapabilityProbeScope } = {},
+  ): Promise<T[]> {
+    if (accounts.length === 0) return [];
+    const responsibleUserId = responsibleConnectionUser(actor);
+    if (actor.type === "agent" && (!responsibleUserId || !actor.agentId || actor.companyId !== companyId)) {
+      return [];
+    }
+    return withFreshAuthorizationReads(async () => {
+      if (actor.type === "agent") {
+        const memberships = await db
+          .select({ principalType: companyMemberships.principalType })
+          .from(companyMemberships)
+          .where(and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.status, "active"),
+            or(
+              and(eq(companyMemberships.principalType, "agent"), eq(companyMemberships.principalId, actor.agentId!)),
+              and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, responsibleUserId!)),
+            ),
+          ));
+        if (!memberships.some((m) => m.principalType === "agent") || !memberships.some((m) => m.principalType === "user")) {
+          return [];
+        }
+      }
+      const rootResource: ConnectionManagementResource = {
+        type: "connection_management",
+        companyId,
+        purpose: "ai",
+        operation: "GET /companies/:companyId/ai-connections",
+        readOnly: true,
+        selfServiceUserId: responsibleUserId,
+      };
+      let rootPrepared: PreparedAuthorization;
+      try {
+        rootPrepared = await prepareAuthorization(actor, "connections:read", rootResource, {
+          mutation: false,
+          capabilityProbe: true,
+          probeScope: options.probeScope,
+        });
+        await evaluateTarget(rootPrepared, undefined);
+      } catch (error) {
+        if (error instanceof Error && "status" in error && error.status === 403) return [];
+        throw error;
+      }
+
+      const uniqueIds = [...new Set(accounts.map((account) => account.id))];
+      const [connectionRows, poolRows, ownGrantRows] = await Promise.all([
+        db
+          .select()
+          .from(toolConnections)
+          .where(and(eq(toolConnections.companyId, companyId), inUuidArray(toolConnections.id, uniqueIds))),
+        db
+          .select()
+          .from(aiConnectionPools)
+          .where(inUuidArray(aiConnectionPools.id, uniqueIds)),
+        responsibleUserId
+          ? db
+            .select({ connectionId: connectionGrants.connectionId })
+            .from(connectionGrants)
+            .where(and(
+              eq(connectionGrants.companyId, companyId),
+              inUuidArray(connectionGrants.connectionId, uniqueIds),
+              eq(connectionGrants.status, "active"),
+              eq(connectionGrants.kind, "user"),
+              eq(connectionGrants.subjectUserId, responsibleUserId),
+            ))
+          : Promise.resolve([]),
+      ]);
+
+      const connectionsById = new Map(connectionRows.map((row) => [row.id, row] as const));
+      const poolsById = new Map(poolRows.map((row) => [row.id, row] as const));
+      const ownGrantConnectionIds = new Set(ownGrantRows.map((row) => row.connectionId));
+
+      const missingMemberIds = [...new Set(
+        poolRows.flatMap((pool) => (pool.config.members ?? []).map((member) => member.binding.connectionId)),
+      )].filter((id) => !connectionsById.has(id));
+      if (missingMemberIds.length > 0) {
+        const [memberRows, memberOwnGrants] = await Promise.all([
+          db
+            .select()
+            .from(toolConnections)
+            .where(and(eq(toolConnections.companyId, companyId), inUuidArray(toolConnections.id, missingMemberIds))),
+          responsibleUserId
+            ? db
+              .select({ connectionId: connectionGrants.connectionId })
+              .from(connectionGrants)
+              .where(and(
+                eq(connectionGrants.companyId, companyId),
+                inUuidArray(connectionGrants.connectionId, missingMemberIds),
+                eq(connectionGrants.status, "active"),
+                eq(connectionGrants.kind, "user"),
+                eq(connectionGrants.subjectUserId, responsibleUserId),
+              ))
+            : Promise.resolve([]),
+        ]);
+        for (const row of memberRows) connectionsById.set(row.id, row);
+        for (const row of memberOwnGrants) ownGrantConnectionIds.add(row.connectionId);
+      }
+
+      const decisionById = new Map<string, Promise<boolean>>();
+      const canReadConnection = (connectionId: string, seen = new Set<string>()): Promise<boolean> => {
+        if (seen.has(connectionId)) return Promise.resolve(true);
+        const existing = decisionById.get(connectionId);
+        if (existing) return existing;
+        const pending = (async () => {
+          const connection = connectionsById.get(connectionId);
+          if (!connection) return false;
+          const hasOwnGrant = ownGrantConnectionIds.has(connection.id);
+          if (
+            actor.type === "agent"
+            && connection.credentialPolicy === "per_user"
+            && connection.createdByUserId !== responsibleUserId
+            && !hasOwnGrant
+          ) {
+            return false;
+          }
+          const selfServiceUserId = connection.credentialPolicy === "per_user" && hasOwnGrant
+            ? responsibleUserId
+            : connection.createdByUserId;
+          const provider = typeof connection.config.sourceTemplateKey === "string"
+            ? connection.config.sourceTemplateKey
+            : typeof connection.config.provider === "string"
+              ? connection.config.provider
+              : typeof (connection.config.ai as Record<string, unknown> | undefined)?.provider === "string"
+                ? String((connection.config.ai as Record<string, unknown>).provider)
+                : typeof connection.transportConfig.sourceTemplateKey === "string"
+                  ? connection.transportConfig.sourceTemplateKey
+                  : null;
+          const resource: ConnectionManagementResource = {
+            ...rootResource,
+            connectionId: connection.id,
+            purpose: connection.connectionPurpose === "ai" ? "ai" : connection.connectionPurpose === "channel" ? "chat" : "tool",
+            provider,
+            selfServiceUserId,
+          };
+          try {
+            await evaluateTarget({ ...rootPrepared, resource }, undefined);
+          } catch (error) {
+            if (error instanceof Error && "status" in error && error.status === 403) return false;
+            throw error;
+          }
+          const pool = poolsById.get(connection.id);
+          if (pool) {
+            const nextSeen = new Set(seen);
+            nextSeen.add(connection.id);
+            for (const member of pool.config.members ?? []) {
+              if (!(await canReadConnection(member.binding.connectionId, nextSeen))) return false;
+            }
+          }
+          return true;
+        })();
+        decisionById.set(connectionId, pending);
+        return pending;
+      };
+
+      await Promise.all(uniqueIds.map((id) => canReadConnection(id)));
+      const allowedIds = new Set<string>();
+      for (const id of uniqueIds) {
+        if (await decisionById.get(id)) allowedIds.add(id);
+      }
+      return accounts.filter((account) => allowedIds.has(account.id));
+    });
+  }
+  return { authorize, authorizeBindingTarget, capability, describeAgentInstallCapabilities, filterReadableAiConnections };
 }
 
 /** A pending provider login can finish after a successful yielding run. This

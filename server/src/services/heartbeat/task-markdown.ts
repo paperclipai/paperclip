@@ -1,6 +1,6 @@
 import type { AskUserQuestionsResult } from "@paperclipai/shared";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
-import { AGENT_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
+import { renderAgentChatDirective, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { slackChatAgentGuidance } from "../connectors/slack/agent-guidance.js";
 import type { ConversationConfirmationContext } from "../conversation-confirmation-context.js";
@@ -118,6 +118,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // Current wake events are rendered by the structured wake prompt on
   // adapter lanes. Keep the legacy default for standalone callers.
   includeWakeComments?: boolean;
+  grokChatOffer?: "full" | "compact";
 }) {
   const quoteTaskScalar = (value: string) => JSON.stringify(value);
   const fenceTaskText = (value: string) => {
@@ -129,6 +130,7 @@ export function buildPaperclipTaskMarkdown(input: {
     return [fence + "text", value, fence].join("\n");
   };
   const issue = input.issue;
+  const compactGrokChatOffer = input.grokChatOffer === "compact";
   // Unnumbered chats get the company's prefix directly. Legacy numbered chats
   // can fall back to their identifier so guidance always names real page paths.
   const companyPagePrefix = input.companyPrefix ?? /^(.+)-\d+$/.exec(issue?.identifier ?? "")?.[1] ?? null;
@@ -275,7 +277,9 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
   } else if (issue) {
-    lines.push("", "Task question guidance:", TASK_QUESTION_GUIDANCE);
+    lines.push("", "Task question guidance:", compactGrokChatOffer
+      ? "Use current answers as context. Do not repeat answered questions, confuse a saved question with a current blocker, or treat clarification as approval. Read the full assignment before opening or acting on a question or confirmation card."
+      : TASK_QUESTION_GUIDANCE);
     if (input.nativeRunner && !issue.conversationAgentId) {
       lines.push(
         "",
@@ -306,9 +310,9 @@ export function buildPaperclipTaskMarkdown(input: {
     if (input.responsibilityStandardsGuidance) {
       lines.push("", "Responsibility standards:", input.responsibilityStandardsGuidance);
     }
-    if (input.nativeRunner && (input.coordinatorWorkspace || requiredQualityReview(issue.executionPolicy))) {
+    const requiredReview = input.nativeRunner ? requiredQualityReview(issue.executionPolicy) : null;
+    if (input.nativeRunner && (requiredReview || (input.coordinatorWorkspace && !compactGrokChatOffer))) {
       lines.push("", "Requested quality review:", REQUIRED_QUALITY_REVIEW_GUIDANCE);
-      const requiredReview = requiredQualityReview(issue.executionPolicy);
       if (requiredReview) lines.push(`Required quality outputs: ${JSON.stringify(requiredReview)}`);
     }
     lines.push(
@@ -324,7 +328,12 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
     if (issue.conversationAgentId) {
-      lines.push("", "Chat mode directive:", companyPages(AGENT_CHAT_DIRECTIVE), `Current composer mode: ${issue.workMode ?? "standard"}.`);
+      const chatDirective = renderAgentChatDirective(companyPagePrefix).text;
+      lines.push("", "Chat mode directive:", compactGrokChatOffer
+        ? "Answer a clear self-contained chat request directly. If you need an app, tool, change, handoff, approval, question card, or deliverable, read the full assignment after acceptance before proceeding. Follow existing authority and approval rules. Keep this chat's task separate from delegated work."
+        : input.grokChatOffer === "full"
+          ? chatDirective.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
+          : chatDirective, `Current composer mode: ${issue.workMode ?? "standard"}.`);
       if (input.onboardingChat) {
         lines.push("", "Onboarding conversation:",
           input.onboardingStartingPoint === "show_capabilities" ? ONBOARDING_CAPABILITIES_DIRECTIVE : ONBOARDING_CHAT_DIRECTIVE,
@@ -340,12 +349,12 @@ export function buildPaperclipTaskMarkdown(input: {
       if (input.personTimeZone) {
         lines.push(`The person's time zone is ${input.personTimeZone} (from their browser). Read times and dates they give, such as "nine in the morning" or "today", in that zone, and save schedules such as routine triggers with that timezone; say the zone when you report a schedule.`);
       }
-      if (input.nativeRunner && input.coordinatorWorkspace && !input.onboardingChat) {
+      if (!compactGrokChatOffer && input.nativeRunner && input.coordinatorWorkspace && !input.onboardingChat) {
         lines.push("", "Coordinator task proposals:", companyPages(COORDINATOR_CHAT_HANDOFF_DIRECTIVE));
       }
-      if (input.conferenceRoomEnabled) lines.push("", "Conference Room:", companyPages(CONFERENCE_ROOM_CHAT_DIRECTIVE));
-      if (input.statusCardsEnabled) lines.push("", "Status Cards:", companyPages(STATUS_CARDS_CHAT_DIRECTIVE));
-      if (input.responsibilitiesEnabled !== undefined) {
+      if (!compactGrokChatOffer && input.conferenceRoomEnabled) lines.push("", "Conference Room:", companyPages(CONFERENCE_ROOM_CHAT_DIRECTIVE));
+      if (!compactGrokChatOffer && input.statusCardsEnabled) lines.push("", "Status Cards:", companyPages(STATUS_CARDS_CHAT_DIRECTIVE));
+      if (!compactGrokChatOffer && input.responsibilitiesEnabled !== undefined) {
         lines.push("", "Areas and responsibilities:", input.responsibilitiesEnabled ? companyPages(RESPONSIBILITIES_CHAT_DIRECTIVE) : RESPONSIBILITIES_OFF_CHAT_DIRECTIVE);
       }
       if (input.conversationConfirmations?.cards.length) {

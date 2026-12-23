@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { agents, companies, companyMemberships, authUsers, mcpOauthGrants, mcpOauthTokens, museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museMailboxItems as mailbox, externalAgentHolds as holds, type Db } from "@paperclipai/db";
 import { MUSE_ACCESS_TTL_MS, MUSE_REFRESH_INACTIVITY_MS, MUSE_RESOURCE_PATH, MUSE_CLEANUP_TTL_MS, type AgentConnectionSubject, type MuseCredentials } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -36,19 +37,31 @@ export function museCleanupBoundaryIds(db:MuseIdentityDatabase,s:AgentConnection
 export function museStopControlBoundaryIds(db:MuseIdentityDatabase,b:typeof bindings.$inferSelect,now=new Date()) {
   return scopedMuseStopBoundaryIds(db,b,false,now);
 }
+const museAgentMembership = alias(companyMemberships, "muse_agent_membership");
 export async function assertMuseCurrentAuthority(db: MuseIdentityDatabase, b: typeof bindings.$inferSelect, allowSetup = false, allowPaused = false) {
-  const [agent] = await db.select().from(agents).where(and(eq(agents.id,b.agentId),eq(agents.companyId,b.companyId)));
-  const [company] = await db.select().from(companies).where(eq(companies.id,b.companyId));
-  const [user] = await db.select({id:authUsers.id}).from(authUsers).where(eq(authUsers.id,b.operatorId));
-  const [member] = await db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId,b.companyId),eq(companyMemberships.principalType,"user"),eq(companyMemberships.principalId,b.operatorId),eq(companyMemberships.status,"active")));
-  const [agentMember] = await db.select({id:companyMemberships.id}).from(companyMemberships).where(and(eq(companyMemberships.companyId,b.companyId),eq(companyMemberships.principalType,"agent"),eq(companyMemberships.principalId,b.agentId),eq(companyMemberships.status,"active")));
+  // One statement observes a consistent membership snapshot, including on
+  // the five-second public signal path. Both joins use the company/principal key.
+  const [row] = await db.select({
+    status: agents.status, lifecycleState: agents.lifecycleState, adapterType: agents.adapterType,
+    noLifecycleHolds: sql<boolean>`${agents.lifecycleHolds} = '[]'::jsonb`,
+    adapterConfig: agents.adapterConfig, membershipRole: companyMemberships.membershipRole,
+  }).from(agents)
+    .innerJoin(companies, and(eq(companies.id, agents.companyId), eq(companies.status, "active")))
+    .innerJoin(authUsers, eq(authUsers.id, b.operatorId))
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, agents.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, b.operatorId),
+      eq(companyMemberships.status, "active")))
+    .innerJoin(museAgentMembership, and(eq(museAgentMembership.companyId, agents.companyId),
+      eq(museAgentMembership.principalType, "agent"), eq(museAgentMembership.principalId, b.agentId),
+      eq(museAgentMembership.status, "active")))
+    .where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId)));
   if (b.qualificationExpiresAt && b.qualificationExpiresAt<=new Date())throw forbidden("Muse qualification deadline elapsed; native effects are fenced.");
-  if (!user || !agentMember || !member || member.membershipRole==="viewer" || !agent || company?.status!=="active"
-    || agent.adapterType!=="paperclip_runner" || agent.adapterConfig.provider!=="muse" || agent.adapterConfig.museBindingId!==b.id
-    || ["terminated","pending_approval"].includes(agent.status)
-    || (!allowPaused && (allowSetup ? !canConfigureAgentConnection(agent) : agent.status==="paused"))
+  if (!row || row.membershipRole==="viewer"
+    || row.adapterType!=="paperclip_runner" || row.adapterConfig.provider!=="muse" || row.adapterConfig.museBindingId!==b.id
+    || ["terminated","pending_approval"].includes(row.status)
+    || (!allowPaused && (allowSetup ? !canConfigureAgentConnection(row) : row.status==="paused"))
     || (!allowSetup && b.status!=="ready")) throw forbidden("Muse connection authority is unavailable.");
-  return agent;
+  return { status: row.status, lifecycleState: row.lifecycleState, noLifecycleHolds: row.noLifecycleHolds };
 }
 
 function expectedMuseResource(value?:string) {
@@ -61,22 +74,35 @@ function expectedMuseResource(value?:string) {
 
 /** Revalidate an issued subject without exposing either credential table to callers. */
 export async function assertMuseSubjectCredential(db: MuseIdentityDatabase, s: AgentConnectionSubject, expectedResource?:string) {
-  const [b] = await db.select().from(bindings).where(and(eq(bindings.id,s.bindingId),eq(bindings.companyId,s.companyId),
-    eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),eq(bindings.operatorId,s.authorizingUserId),isNull(bindings.revokedAt)));
-  if (!b || (b.qualificationExpiresAt && b.qualificationExpiresAt <= new Date())) throw unauthorized("Muse authority was fenced.");
-  if (s.credentialSource === "oauth") {
-    const [row] = await db.select({grant:mcpOauthGrants}).from(mcpOauthTokens).innerJoin(mcpOauthGrants,eq(mcpOauthGrants.id,mcpOauthTokens.grantId))
-      .where(and(eq(mcpOauthTokens.id,s.credentialId),eq(mcpOauthTokens.grantId,s.grantId),eq(mcpOauthTokens.kind,"access"),
-        isNull(mcpOauthTokens.usedAt),gt(mcpOauthTokens.expiresAt,new Date()),isNull(mcpOauthGrants.revokedAt),
-        eq(mcpOauthGrants.purpose,"agent"),eq(mcpOauthGrants.companyId,s.companyId),eq(mcpOauthGrants.agentId,s.agentId),eq(mcpOauthGrants.userId,s.authorizingUserId)));
-    if (!row || b.grantId !== s.grantId || !row.grant.scopes.includes("paperclip:agent")
-        || !row.grant.scopes.includes("offline_access") || row.grant.resource !== expectedMuseResource(expectedResource)) throw unauthorized("Muse OAuth authority was fenced.");
-  } else {
-    const [c] = await db.select({id:credentials.id}).from(credentials).where(and(eq(credentials.id,s.credentialId),
-      eq(credentials.companyId,s.companyId),eq(credentials.bindingId,s.bindingId),eq(credentials.bindingGeneration,s.generation),
-      eq(credentials.kind,"access"),isNull(credentials.revokedAt),isNull(credentials.consumedAt),gt(credentials.expiresAt,new Date())));
-    if (!c || b.grantId) throw unauthorized("Muse test credential is unavailable.");
+  const bindingScope = and(eq(bindings.id,s.bindingId),eq(bindings.companyId,s.companyId),
+    eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),eq(bindings.operatorId,s.authorizingUserId),isNull(bindings.revokedAt));
+  function requireLiveBinding(binding: typeof bindings.$inferSelect | undefined) {
+    if (!binding || (binding.qualificationExpiresAt && binding.qualificationExpiresAt <= new Date())) throw unauthorized("Muse authority was fenced.");
+    return binding;
   }
+
+  if (s.credentialSource === "oauth") {
+    const [row] = await db.select({
+      binding: bindings, grant: { scopes: mcpOauthGrants.scopes, resource: mcpOauthGrants.resource },
+    }).from(bindings)
+      .leftJoin(mcpOauthTokens, and(eq(mcpOauthTokens.grantId,bindings.grantId),eq(mcpOauthTokens.grantId,s.grantId),
+        eq(mcpOauthTokens.id,s.credentialId),eq(mcpOauthTokens.kind,"access"),isNull(mcpOauthTokens.usedAt),gt(mcpOauthTokens.expiresAt,new Date())))
+      .leftJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id,mcpOauthTokens.grantId),isNull(mcpOauthGrants.revokedAt),
+        eq(mcpOauthGrants.purpose,"agent"),eq(mcpOauthGrants.companyId,s.companyId),eq(mcpOauthGrants.agentId,s.agentId),eq(mcpOauthGrants.userId,s.authorizingUserId)))
+      .where(bindingScope);
+    const b = requireLiveBinding(row?.binding);
+    const grant = row?.grant;
+    if (!grant || !grant.scopes.includes("paperclip:agent") || !grant.scopes.includes("offline_access")
+        || grant.resource !== expectedMuseResource(expectedResource)) throw unauthorized("Muse OAuth authority was fenced.");
+    return b;
+  }
+
+  const [binding] = await db.select().from(bindings).where(bindingScope);
+  const b = requireLiveBinding(binding);
+  const [c] = await db.select({id:credentials.id}).from(credentials).where(and(eq(credentials.id,s.credentialId),
+    eq(credentials.companyId,s.companyId),eq(credentials.bindingId,s.bindingId),eq(credentials.bindingGeneration,s.generation),
+    eq(credentials.kind,"access"),isNull(credentials.revokedAt),isNull(credentials.consumedAt),gt(credentials.expiresAt,new Date())));
+  if (!c || b.grantId) throw unauthorized("Muse test credential is unavailable.");
   return b;
 }
 /** Disabled OAuth cannot refresh. Do not wake a worker for stop control when
@@ -110,14 +136,18 @@ export async function inspectMuseConnectionCredential(db:MuseIdentityDatabase,b:
   if(!b.pairedAt)return result(b.ticketExpiresAt&&b.ticketExpiresAt>now?"pending":"expired");
   if(!b.workerActivityAt||b.workerActivityAt.getTime()+MUSE_REFRESH_INACTIVITY_MS<=now.getTime())return result("expired");
   if(b.grantId){
-    const [grant]=await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,b.grantId),eq(mcpOauthGrants.companyId,b.companyId),
-      eq(mcpOauthGrants.agentId,b.agentId),eq(mcpOauthGrants.userId,b.operatorId),eq(mcpOauthGrants.purpose,"agent")));
+    const [grant] = await db.select({
+      revokedAt: mcpOauthGrants.revokedAt, scopes: mcpOauthGrants.scopes, resource: mcpOauthGrants.resource,
+      refreshExpiresAt: mcpOauthTokens.expiresAt,
+    }).from(mcpOauthGrants)
+      .leftJoin(mcpOauthTokens, and(eq(mcpOauthTokens.grantId,mcpOauthGrants.id),eq(mcpOauthTokens.kind,"refresh"),
+        isNull(mcpOauthTokens.usedAt),gt(mcpOauthTokens.expiresAt,now)))
+      .where(and(eq(mcpOauthGrants.id,b.grantId),eq(mcpOauthGrants.companyId,b.companyId),
+        eq(mcpOauthGrants.agentId,b.agentId),eq(mcpOauthGrants.userId,b.operatorId),eq(mcpOauthGrants.purpose,"agent"))).limit(1);
     if(!grant||grant.revokedAt||!grant.scopes.includes("paperclip:agent")||!grant.scopes.includes("offline_access")||grant.resource!==expectedMuseResource(expectedResource))return result("revoked");
-    const [refresh]=await db.select({expiresAt:mcpOauthTokens.expiresAt}).from(mcpOauthTokens).where(and(eq(mcpOauthTokens.grantId,grant.id),
-      eq(mcpOauthTokens.kind,"refresh"),isNull(mcpOauthTokens.usedAt),gt(mcpOauthTokens.expiresAt,now))).limit(1);
-    if(refresh)return result("active",refresh.expiresAt);
+    if(grant.refreshExpiresAt)return result("active",grant.refreshExpiresAt);
     const {mcpOauthRequests}=await import("@paperclipai/db");
-    const [code]=await db.select({id:mcpOauthRequests.id}).from(mcpOauthRequests).where(and(eq(mcpOauthRequests.grantId,grant.id),
+    const [code]=await db.select({id:mcpOauthRequests.id}).from(mcpOauthRequests).where(and(eq(mcpOauthRequests.grantId,b.grantId),
       eq(mcpOauthRequests.resource,grant.resource),isNotNull(mcpOauthRequests.codeHash),isNotNull(mcpOauthRequests.decidedAt),isNull(mcpOauthRequests.consumedAt),gt(mcpOauthRequests.expiresAt,now))).limit(1);
     return result(code?"pending":"expired");
   }

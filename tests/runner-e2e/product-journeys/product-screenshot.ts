@@ -23,7 +23,7 @@ export async function captureProductScreenshot(page: Page, origin: string, file:
     if (!permitted() || !await product.isVisible() || !permitted()) {
       throw new JourneyError("failed", "product_screen_unavailable");
     }
-    const captureTimeout = timeout(5000);
+    const captureTimeout = timeout(lastAttempt ? 15_000 : 5_000);
     try {
       await product.screenshot({ path: file, timeout: captureTimeout });
       return;

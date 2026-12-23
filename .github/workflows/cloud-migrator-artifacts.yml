@@ -45,7 +45,7 @@ jobs:
       - name: Create read-only GitHub App token for release CI reads
         id: release_reader_token
         if: steps.release_reader_config.outputs.configured == 'true'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
           private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
@@ -126,7 +126,7 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: migrator-artifacts/manifest.json
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: arn:aws:iam::078455283791:role/paperclip-cloud-migrator-github
           aws-region: us-east-1

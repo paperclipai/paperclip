@@ -26,6 +26,10 @@ import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repositor
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
@@ -87,6 +91,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { columnPlaceholder, preparedStatement, preparedStatements } from "../prepared-statements.js";
 import type { Db } from "@paperclipai/db";
 import {
   hasCommittedNativeBoardResponseWait,
@@ -262,6 +267,250 @@ const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
   "running",
   "scheduled_retry",
 ] as const;
+
+function supportsPreparedStatements(db: Db): boolean {
+  return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const latestIssueRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      id: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      status: heartbeatRuns.status,
+      error: heartbeatRuns.error,
+      errorCode: heartbeatRuns.errorCode,
+      contextSnapshot: recoveryRunContextColumn,
+      rowVersion: recoveryRunVersionColumn,
+      livenessState: heartbeatRuns.livenessState,
+      resultJson: recoveryRunResultColumn,
+      startedAt: heartbeatRuns.startedAt,
+      createdAt: heartbeatRuns.createdAt,
+      finishedAt: heartbeatRuns.finishedAt,
+      retryOfRunId: heartbeatRuns.retryOfRunId,
+      scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      controllerBootId: heartbeatRuns.controllerBootId,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(1)
+    .prepare("recovery_latest_issue_run"),
+);
+
+const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      id: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      status: heartbeatRuns.status,
+      error: heartbeatRuns.error,
+      errorCode: heartbeatRuns.errorCode,
+      contextSnapshot: recoveryRunContextColumn,
+      rowVersion: recoveryRunVersionColumn,
+      livenessState: heartbeatRuns.livenessState,
+      resultJson: recoveryRunResultColumn,
+      startedAt: heartbeatRuns.startedAt,
+      createdAt: heartbeatRuns.createdAt,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(1)
+    .prepare("recovery_latest_issue_run_for_agent"),
+);
+
+const latestIssueRunSinceStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      id: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      status: heartbeatRuns.status,
+      error: heartbeatRuns.error,
+      errorCode: heartbeatRuns.errorCode,
+      contextSnapshot: recoveryRunContextColumn,
+      rowVersion: recoveryRunVersionColumn,
+      livenessState: heartbeatRuns.livenessState,
+      resultJson: recoveryRunResultColumn,
+      startedAt: heartbeatRuns.startedAt,
+      createdAt: heartbeatRuns.createdAt,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        or(
+          gte(heartbeatRuns.createdAt, columnPlaceholder("since", heartbeatRuns.createdAt)),
+          gte(heartbeatRuns.finishedAt, columnPlaceholder("since", heartbeatRuns.finishedAt)),
+        ),
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(1)
+    .prepare("recovery_latest_issue_run_since"),
+);
+
+const terminalRunSettlingUntilStatement = preparedStatement((db: Db) =>
+  db
+    .select({ leaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        eq(heartbeatRuns.id, sql.placeholder("runId")),
+        sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
+        sql`${heartbeatRuns.controllerBootId} is not null`,
+        sql`${heartbeatRuns.controllerBootId} <> ${sql.placeholder("bootId")}`,
+        sql`${heartbeatRuns.controllerLeaseExpiresAt} > now()`,
+      ),
+    )
+    .prepare("recovery_terminal_run_settling_until"),
+);
+
+const hasActiveExecutionPathStatements = preparedStatements((db: Db, shape: "any" | "agent") => {
+  const withAgent = shape === "agent";
+  const companyId = sql.placeholder("companyId");
+  const issueId = sql.placeholder("issueId");
+  const agentId = sql.placeholder("agentId");
+  return db
+    .select({
+      active: sql<boolean>`(
+        exists (
+          select 1 from ${heartbeatRuns}
+          where ${heartbeatRuns.companyId} = ${companyId}::uuid
+            and ${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')
+            and ${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}
+            ${withAgent ? sql`and ${heartbeatRuns.agentId} = ${agentId}::uuid` : sql``}
+        )
+        or exists (
+          select 1 from ${agentWakeupRequests}
+          where ${agentWakeupRequests.companyId} = ${companyId}::uuid
+            and (
+              ${agentWakeupRequests.status} = 'deferred_issue_execution'
+              or (
+                ${agentWakeupRequests.requestedByActorType} = 'system'
+                and ${agentWakeupRequests.requestedByActorId} = ${sql.raw(`'${NATIVE_STATUS_COMMITTER_ACTOR_ID}'`)}
+                and ${agentWakeupRequests.status} in ('queued', 'claimed')
+                and ${agentWakeupRequests.runId} is null
+              )
+            )
+            and ${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}
+            ${withAgent ? sql`and ${agentWakeupRequests.agentId} = ${agentId}::uuid` : sql``}
+        )
+        or exists (
+          select 1 from "native_run_finalizations" f
+          inner join "heartbeat_runs" r on r.id = f.run_id
+          where f.company_id = ${companyId}::uuid
+            and f.issue_id = ${issueId}::uuid
+            and f.result_id is null
+            ${withAgent ? sql`and r.agent_id = ${agentId}::uuid` : sql``}
+            and not (
+              coalesce(f.failure_detail->>'replacementDenied', '') <> ''
+              and r.status in ('failed', 'cancelled', 'timed_out', 'interrupted', 'succeeded')
+            )
+            and (
+              f.recovery_state in ('awaiting_evidence', 'awaiting_runner_reattach', 'resuming_session', 'bootstrap_incomplete')
+              or f.phase = 'retryable_failure'
+            )
+        )
+      )`,
+    })
+    .from(sql`(select 1) as _once`)
+    .prepare(`recovery_has_active_execution_path_${shape}`);
+});
+
+type StaleLockCandidateShape = `${0 | 1}:${0 | 1}`;
+
+const staleLockCandidatesStatements = preparedStatements((db: Db, shape: StaleLockCandidateShape) => {
+  const [hasCompany, hasIssue] = shape.split(":").map((flag) => flag === "1");
+  return db
+    .select({
+      id: issues.id,
+      companyId: issues.companyId,
+      status: issues.status,
+      checkoutRunId: issues.checkoutRunId,
+      executionRunId: issues.executionRunId,
+    })
+    .from(issues)
+    .where(
+      and(
+        sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
+        hasCompany ? eq(issues.companyId, sql.placeholder("companyId")) : undefined,
+        hasIssue ? eq(issues.id, sql.placeholder("issueId")) : undefined,
+      ),
+    )
+    .prepare(`recovery_stale_lock_candidates_${shape.replace(":", "_")}`);
+});
+
+const staleLockRunsStatements = preparedStatements((db: Db, hasCompany: "0" | "1") =>
+  db
+    .select()
+    .from(heartbeatRuns)
+    .where(
+      and(
+        sql`${heartbeatRuns.id} = any(${sql.placeholder("runIds")}::uuid[])`,
+        hasCompany === "1" ? eq(heartbeatRuns.companyId, sql.placeholder("companyId")) : undefined,
+      ),
+    )
+    .prepare(`recovery_stale_lock_runs_${hasCompany}`),
+);
+
+const staleLockOwnershipRefsStatements = preparedStatements((db: Db, hasCompany: "0" | "1") =>
+  db
+    .select({
+      companyId: issues.companyId,
+      status: issues.status,
+      checkoutRunId: issues.checkoutRunId,
+      executionRunId: issues.executionRunId,
+    })
+    .from(issues)
+    .where(
+      and(
+        hasCompany === "1" ? eq(issues.companyId, sql.placeholder("companyId")) : undefined,
+        sql`(${issues.checkoutRunId} = any(${sql.placeholder("runIds")}::uuid[]) or ${issues.executionRunId} = any(${sql.placeholder("runIds")}::uuid[]))`,
+      ),
+    )
+    .prepare(`recovery_stale_lock_ownership_refs_${hasCompany}`),
+);
+
+const staleLockPendingResumeStatement = preparedStatement((db: Db) =>
+  db
+    .select({ runId: nativeRunFinalizations.runId })
+    .from(nativeRunFinalizations)
+    .where(
+      and(
+        sql`${nativeRunFinalizations.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+        sql`${nativeRunFinalizations.phase} = 'retryable_failure'`,
+        isNull(nativeRunFinalizations.resultId),
+      ),
+    )
+    .prepare("recovery_stale_lock_pending_resume"),
+);
+
+const STALE_LOCK_PENDING_RESUME_SQL = sql<boolean>`exists (select 1 from ${nativeRunFinalizations} pending_resume
+  where pending_resume.company_id = ${issues.companyId}
+    and pending_resume.run_id in (${issues.checkoutRunId}, ${issues.executionRunId})
+    and pending_resume.phase = 'retryable_failure'
+    and pending_resume.result_id is null)`;
+
+const STALE_LOCK_RUN_LIVE_SQL = sql<boolean>`exists (select 1 from ${heartbeatRuns} lock_run
+  where lock_run.id in (${issues.checkoutRunId}, ${issues.executionRunId})
+    and lock_run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`;
 const CONTINUATION_REFUSED_NOTICE: StrandedRecoveryNoticeSeed = {
   title: "Retry needed",
   body: "Paperclip could not continue this task on its own. The earlier Retry or message no longer matches the task, " +
@@ -378,6 +627,7 @@ export type StrandedRecoveryCause =
   | "codex_output_inactivity_monitor"
   | "workspace_validation_failed"
   | "configuration_incomplete"
+  | "dot_remote_workspace_access_unavailable"
   | "native_session_interrupted"
   | "native_runner_process_exited"
   | "provider_transport_failed"
@@ -437,6 +687,8 @@ function recoveryCauseTitle(cause: StrandedRecoveryCause) {
       return "workspace validation failed";
     case "configuration_incomplete":
       return "configuration incomplete";
+    case "dot_remote_workspace_access_unavailable":
+      return "dot workspace access unavailable";
     case "execution_review_participant_recovery":
       return "reviewer recovery failed";
     case "provider_quota":
@@ -664,6 +916,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
   CLAUDE_CODE_VERSION_FAILURE,
+  "dot_remote_workspace_access_unavailable",
   "agent_not_invokable",
   "agent_not_found",
   "budget_blocked",
@@ -702,6 +955,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // A low-trust secret binding denial repeats until a person changes the
   // agent's secrets or its trust preset.
   "binding_not_allowed",
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   ...TRUST_PRESET_DENY_REASONS,
 ]);
 
@@ -749,7 +1004,8 @@ export function classifyAdapterFailureForRecovery(
   // An engine prerequisite cannot be repaired by asking the same unavailable
   // engine to retry. Use the existing configuration-blocker path.
   if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid"
-      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE) {
+      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE
+      || latestRun.errorCode === "dot_remote_workspace_access_unavailable") {
     return { kind: "configuration_incomplete" };
   }
   if (
@@ -1170,6 +1426,11 @@ export function recoveryService(
     companyId: string,
     issueId: string,
   ): Promise<LatestIssueRun> {
+    if (supportsPreparedStatements(db)) {
+      return latestIssueRunStatement(db)
+        .execute({ companyId, issueId })
+        .then((rows) => rows[0] ?? null);
+    }
     return db
       .select({
         id: heartbeatRuns.id,
@@ -1207,6 +1468,11 @@ export function recoveryService(
     issueId: string,
     agentId: string,
   ): Promise<LatestIssueRun> {
+    if (supportsPreparedStatements(db)) {
+      return latestIssueRunForAgentStatement(db)
+        .execute({ companyId, issueId, agentId })
+        .then((rows) => rows[0] ?? null);
+    }
     return db
       .select({
         id: heartbeatRuns.id,
@@ -1303,11 +1569,17 @@ export function recoveryService(
     if (deps.liveRunExecutions?.has(runId)) return new Date(Date.now() + 30_000);
     if (known?.runtimeMode !== undefined && (known.runtimeMode !== "legacy" || !known.controllerBootId
       || known.controllerBootId === legacyControllerBootId)) return null;
-    const [run] = await db.select({ leaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
-        eq(heartbeatRuns.runtimeMode, "legacy"), sql`${heartbeatRuns.controllerBootId} is not null`,
-        sql`${heartbeatRuns.controllerBootId} <> ${legacyControllerBootId}`,
-        sql`${heartbeatRuns.controllerLeaseExpiresAt} > now()`));
+    const [run] = supportsPreparedStatements(db)
+      ? await terminalRunSettlingUntilStatement(db).execute({
+          companyId,
+          runId,
+          bootId: legacyControllerBootId,
+        })
+      : await db.select({ leaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+            eq(heartbeatRuns.runtimeMode, "legacy"), sql`${heartbeatRuns.controllerBootId} is not null`,
+            sql`${heartbeatRuns.controllerBootId} <> ${legacyControllerBootId}`,
+            sql`${heartbeatRuns.controllerLeaseExpiresAt} > now()`));
     return run?.leaseExpiresAt ?? null;
   }
 
@@ -1323,6 +1595,12 @@ export function recoveryService(
     issueId: string,
     agentId?: string | null,
   ) {
+    if (supportsPreparedStatements(db)) {
+      const [row] = await hasActiveExecutionPathStatements(db, agentId ? "agent" : "any").execute(
+        agentId ? { companyId, issueId, agentId } : { companyId, issueId },
+      );
+      return Boolean(row?.active);
+    }
     const [run, deferredWake, nativeRecovery] = await Promise.all([
       db
         .select({ id: heartbeatRuns.id })
@@ -1346,11 +1624,11 @@ export function recoveryService(
           and(
             eq(agentWakeupRequests.companyId, companyId),
             or(
-              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
               and(
                 eq(agentWakeupRequests.requestedByActorType, "system"),
                 eq(agentWakeupRequests.requestedByActorId, NATIVE_STATUS_COMMITTER_ACTOR_ID),
-                inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+                sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
                 isNull(agentWakeupRequests.runId),
               ),
             ),
@@ -1373,9 +1651,9 @@ export function recoveryService(
             eq(nativeRunFinalizations.issueId, issueId),
             isNull(nativeRunFinalizations.resultId),
             agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
-            // A person's Retry or message already replaced this stopped run;
-            // the run it admitted owns the task, not this leftover state.
-            sql`not (coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = 'explicit_user_continuation'
+            // A continuation or reconciliation already replaced this stopped run;
+            // the replacement owns the task, not this leftover state.
+            sql`not (coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> ''
               and ${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'succeeded'))`,
             or(
               inArray(nativeRunFinalizations.recoveryState, [
@@ -1446,16 +1724,33 @@ export function recoveryService(
       gt(issues.completedAt, blockedTransitionAt),
     )).limit(1);
     if (newlyCompletedBlocker.length > 0) return false;
-    const newlyFinalizedBlocker = await db.select({ id: workspaceOperations.id }).from(workspaceOperations)
-      .innerJoin(issues, and(eq(issues.companyId, companyId), inArray(issues.id, blockerIssueIds),
+    const newlyFinalizedWorkspaceBlocker = await db.select({ id: workspaceOperations.id }).from(issues)
+      .innerJoin(workspaceOperations, and(
+        eq(workspaceOperations.companyId, issues.companyId),
+        eq(workspaceOperations.executionWorkspaceId, issues.executionWorkspaceId),
         eq(workspaceOperations.issueId, issues.id),
-        or(eq(issues.executionWorkspaceId, workspaceOperations.executionWorkspaceId),
-          and(isNull(workspaceOperations.executionWorkspaceId),
-            sql`${workspaceOperations.metadata}->>'owningService' = 'workspace_recovery'`))))
-      .where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.phase, "workspace_finalize"),
-        eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
+      ))
+      .where(and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, blockerIssueIds),
+        eq(workspaceOperations.phase, "workspace_finalize"),
+        eq(workspaceOperations.status, "succeeded"),
+        gt(workspaceOperations.finishedAt, blockedTransitionAt),
+      ))
       .limit(1);
-    return newlyFinalizedBlocker.length === 0;
+    if (newlyFinalizedWorkspaceBlocker.length > 0) return false;
+    const newlyRecoveredBlocker = await db.select({ id: workspaceOperations.id }).from(workspaceOperations)
+      .where(and(
+        eq(workspaceOperations.companyId, companyId),
+        isNull(workspaceOperations.executionWorkspaceId),
+        inArray(workspaceOperations.issueId, blockerIssueIds),
+        eq(workspaceOperations.phase, "workspace_finalize"),
+        eq(workspaceOperations.status, "succeeded"),
+        gt(workspaceOperations.finishedAt, blockedTransitionAt),
+        sql`${workspaceOperations.metadata}->>'owningService' = 'workspace_recovery'`,
+      ))
+      .limit(1);
+    return newlyRecoveredBlocker.length === 0;
   }
 
   /**
@@ -2121,7 +2416,7 @@ export function recoveryService(
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
-          eq(agentWakeupRequests.status, "queued"),
+          sql`${agentWakeupRequests.status} = 'queued'`,
           sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
           agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
         ),
@@ -2201,6 +2496,11 @@ export function recoveryService(
     agentId: string,
     since: Date,
   ): Promise<LatestIssueRun> {
+    if (supportsPreparedStatements(db)) {
+      return latestIssueRunSinceStatement(db)
+        .execute({ companyId, issueId, agentId, since })
+        .then((rows) => rows[0] ?? null);
+    }
     return db
       .select({
         id: heartbeatRuns.id,
@@ -4600,6 +4900,8 @@ export function recoveryService(
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
           providerFailure: parseObject(input.latestRun?.resultJson).providerFailure,
           configurationIncomplete: parseObject(input.latestRun?.resultJson).configurationIncomplete,
+          workspaceProviderFailure: parseObject(input.latestRun?.resultJson).workspaceProviderFailure,
+          connectionFailure: parseObject(input.latestRun?.resultJson).connectionFailure,
         }),
       recoveryOwner:
         recoveryAction.ownerAgentId && recoveryOwner
@@ -7225,20 +7527,31 @@ export function recoveryService(
       terminalizedRunIds: [] as string[],
     };
 
-    const candidates = await db
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        status: issues.status,
-        checkoutRunId: issues.checkoutRunId,
-        executionRunId: issues.executionRunId,
-      })
-      .from(issues)
-      .where(
-        and(sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
-          opts?.companyId ? eq(issues.companyId, opts.companyId) : undefined,
-          opts?.issueId ? eq(issues.id, opts.issueId) : undefined),
-      );
+    const prepared = supportsPreparedStatements(db);
+    const candidates = prepared
+      ? await staleLockCandidatesStatements(
+          db,
+          `${opts?.companyId ? 1 : 0}:${opts?.issueId ? 1 : 0}`,
+        ).execute({
+          ...(opts?.companyId ? { companyId: opts.companyId } : {}),
+          ...(opts?.issueId ? { issueId: opts.issueId } : {}),
+        })
+      : await db
+          .select({
+            id: issues.id,
+            companyId: issues.companyId,
+            status: issues.status,
+            checkoutRunId: issues.checkoutRunId,
+            executionRunId: issues.executionRunId,
+          })
+          .from(issues)
+          .where(
+            and(sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
+              opts?.companyId ? eq(issues.companyId, opts.companyId) : undefined,
+              opts?.issueId ? eq(issues.id, opts.issueId) : undefined),
+          );
+
+    if (candidates.length === 0) return result;
 
     const referencedRunIds = [
       ...new Set(
@@ -7249,11 +7562,16 @@ export function recoveryService(
     ];
     const runRows =
       referencedRunIds.length > 0
-        ? await db
-            .select()
-            .from(heartbeatRuns)
-            .where(and(inArray(heartbeatRuns.id, referencedRunIds),
-              opts?.companyId ? eq(heartbeatRuns.companyId, opts.companyId) : undefined))
+        ? (prepared
+            ? await staleLockRunsStatements(db, opts?.companyId ? "1" : "0").execute({
+                runIds: referencedRunIds,
+                ...(opts?.companyId ? { companyId: opts.companyId } : {}),
+              })
+            : await db
+                .select()
+                .from(heartbeatRuns)
+                .where(and(inArray(heartbeatRuns.id, referencedRunIds),
+                  opts?.companyId ? eq(heartbeatRuns.companyId, opts.companyId) : undefined)))
         : [];
     const runStatusById = new Map<string, string>();
     for (const row of runRows) runStatusById.set(row.id, row.status);
@@ -7265,11 +7583,16 @@ export function recoveryService(
     // not terminalize a run that an active issue still owns, so exclude these
     // runs from the issue-terminal authority below.
     const ownershipReferences = opts?.issueId && referencedRunIds.length > 0
-      ? await db.select({ companyId: issues.companyId, status: issues.status,
-          checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId }).from(issues).where(and(
-          opts.companyId ? eq(issues.companyId, opts.companyId) : undefined,
-          or(inArray(issues.checkoutRunId, referencedRunIds), inArray(issues.executionRunId, referencedRunIds)),
-        ))
+      ? (prepared
+          ? await staleLockOwnershipRefsStatements(db, opts.companyId ? "1" : "0").execute({
+              runIds: referencedRunIds,
+              ...(opts.companyId ? { companyId: opts.companyId } : {}),
+            })
+          : await db.select({ companyId: issues.companyId, status: issues.status,
+              checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId }).from(issues).where(and(
+              opts.companyId ? eq(issues.companyId, opts.companyId) : undefined,
+              or(inArray(issues.checkoutRunId, referencedRunIds), inArray(issues.executionRunId, referencedRunIds)),
+            )))
       : candidates;
     const runIdsReferencedByActiveIssue = new Set<string>();
     for (const issue of ownershipReferences) {
@@ -7329,22 +7652,31 @@ export function recoveryService(
     // but keeps both task locks for that resume. Clearing them lets another
     // run take the task first, and then the resume can never run. Only a
     // closed task releases them here.
-    const pendingResumeLock = sql<boolean>`exists (select 1 from ${nativeRunFinalizations} pending_resume
-      where pending_resume.company_id = ${issues.companyId}
-        and pending_resume.run_id in (${issues.checkoutRunId}, ${issues.executionRunId})
-        and pending_resume.phase = 'retryable_failure'
-        and pending_resume.result_id is null)`;
-    const lockRunLive = sql<boolean>`exists (select 1 from ${heartbeatRuns} lock_run
-      where lock_run.id in (${issues.checkoutRunId}, ${issues.executionRunId})
-        and lock_run.status not in (${sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map(status => sql`${status}`), sql`, `)}))`;
-    const pendingResumeRunIds = new Set(referencedRunIds.length === 0 ? [] : (await db
-      .select({ runId: nativeRunFinalizations.runId })
-      .from(nativeRunFinalizations)
-      .where(and(
-        inArray(nativeRunFinalizations.runId, referencedRunIds),
-        eq(nativeRunFinalizations.phase, "retryable_failure"),
-        isNull(nativeRunFinalizations.resultId),
-      ))).map(row => row.runId));
+    const pendingResumeCandidateRunIds = [
+      ...new Set(
+        candidates.flatMap((issue) => {
+          const taskClosed = issue.status === "done" || issue.status === "cancelled";
+          if (taskClosed || !isCleanable(issue.checkoutRunId) || !isCleanable(issue.executionRunId)) {
+            return [];
+          }
+          return [issue.checkoutRunId, issue.executionRunId].filter((id): id is string => id !== null);
+        }),
+      ),
+    ];
+    const pendingResumeRunIds = new Set(
+      pendingResumeCandidateRunIds.length === 0
+        ? []
+        : (prepared
+            ? await staleLockPendingResumeStatement(db).execute({ runIds: pendingResumeCandidateRunIds })
+            : await db
+                .select({ runId: nativeRunFinalizations.runId })
+                .from(nativeRunFinalizations)
+                .where(and(
+                  inArray(nativeRunFinalizations.runId, pendingResumeCandidateRunIds),
+                  eq(nativeRunFinalizations.phase, "retryable_failure"),
+                  isNull(nativeRunFinalizations.resultId),
+                ))).map((row) => row.runId),
+    );
 
     for (const issue of candidates) {
       const originalOwner = issue.executionRunId ? runById.get(issue.executionRunId) : undefined;
@@ -7413,8 +7745,8 @@ export function recoveryService(
               : isNull(issues.executionRunId),
             // The reads above can be stale here. A resume claim can return a
             // referenced run to running, and a failure can schedule a resume.
-            not(lockRunLive),
-            taskClosed ? undefined : not(pendingResumeLock),
+            not(STALE_LOCK_RUN_LIVE_SQL),
+            taskClosed ? undefined : not(STALE_LOCK_PENDING_RESUME_SQL),
           ),
         )
         .returning({ id: issues.id })
