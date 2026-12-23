@@ -7963,4 +7963,80 @@ describe("host-tool callback orphaned by a server restart", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("clears run-scoped failures on run replacement and prevents old callbacks from blocking the new run", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-run-scoped-failures-"));
+    let rejectCall1!: (error: Error) => void;
+    let rejectCall2!: (error: Error) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: (call) =>
+        new Promise<{ result: unknown }>((_resolve, reject) => {
+          if (call.callId === "call-1") rejectCall1 = reject;
+          else rejectCall2 = reject;
+        }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      const evt2 = semanticInputEvent(2);
+      ((evt2.payload as Record<string, unknown>).payload as Record<string, unknown> & { semantic_tool: Record<string, unknown> }).semantic_tool.callId = "call-2";
+      sendSecure(client, evt2);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      // Fail call-2 before expiry (records an unresolved failure and disconnects client).
+      rejectCall2(new Error("boom"));
+      await vi.waitFor(() => expect(core.semanticToolSettlementDiagnostics()).toMatchObject({
+        persistenceFailed: true,
+        failures: [{ callId: "call-2", stage: "dispatch" }],
+      }), { timeout: 2_000 });
+      client.socket.destroy();
+
+      // Reconnect and expire both call-1 (still in-flight) and call-2 (failed).
+      const reconnected = (await authenticate(core, leaseToken, identity, expectedRunnerDigest, undefined, false, 2, 1))!;
+      const base = semanticInputEvent(3);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(reconnected, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expire_both",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [
+              { callId: "call-1", operationId: "get_task_context" },
+              { callId: "call-2", operationId: "get_task_context" },
+            ],
+          },
+        },
+      });
+      expect((await receiveSecure(reconnected))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      reconnected.socket.destroy();
+
+      // Replace the run (wipes committedEvents just like warm activation / rotation).
+      core.rotateRunIdentity({ ...identity, runId: "run_replacement_2" });
+      expect(core.semanticToolResultsSettled()).toBe(true);
+
+      // Old call-1 callback rejects after replacement: must not re-add a failure or block the new run.
+      rejectCall1(new Error("late old callback failure"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      expect(core.store.state.commands).toHaveLength(0);
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

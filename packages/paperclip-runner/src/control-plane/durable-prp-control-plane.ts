@@ -3240,7 +3240,7 @@ export class DurablePrpControlPlane {
   #inboundFrameSettledAt = 0;
   #eventCommittedAt: number | null = null;
   #semanticResultPersistenceFailed = false;
-  #unresolvedSemanticFailures = new Map<string, { callId: string; operationId: string; sourceSeq: number }>();
+  #unresolvedSemanticFailures = new Map<string, { runId: string; callId: string; operationId: string; sourceSeq: number }>();
   #semanticResultFailures: Array<{
     callId: string;
     operationId: string;
@@ -3978,7 +3978,7 @@ export class DurablePrpControlPlane {
           this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(call.callId, call.operationId));
         } catch (error) {
           if (error instanceof CommandJournalLimitError) {
-            this.#recordSemanticFailure(call, "persist_result", error.code, saved.sourceSeq);
+            this.#recordSemanticFailure(identity.runId, call, "persist_result", error.code, saved.sourceSeq);
             continue;
           }
           throw error;
@@ -4091,6 +4091,7 @@ export class DurablePrpControlPlane {
   }
 
   #recordSemanticFailure(
+    runId: string,
     call: { callId: string; operationId: string },
     stage: "persist_result" | "dispatch",
     code: string,
@@ -4100,9 +4101,10 @@ export class DurablePrpControlPlane {
     const key = expiredSemanticCallKey(call.callId, call.operationId);
     const previous = this.#unresolvedSemanticFailures.get(key);
     this.#unresolvedSemanticFailures.set(key, {
+      runId,
       callId: call.callId,
       operationId: call.operationId,
-      sourceSeq: Math.max(previous?.sourceSeq ?? -1, sourceSeq),
+      sourceSeq: previous?.runId === runId ? Math.max(previous.sourceSeq, sourceSeq) : sourceSeq,
     });
     this.#semanticResultFailures.push({
       callId: call.callId,
@@ -4113,14 +4115,26 @@ export class DurablePrpControlPlane {
     this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
   }
 
+  #resetRunScopedSemanticTracking(): void {
+    this.#unresolvedSemanticFailures.clear();
+    this.#semanticResultPersistenceFailed = false;
+    this.#semanticResultFailures = [];
+    this.#pendingSemanticCalls.clear();
+    this.#liveDispatchedSemanticCalls.clear();
+  }
+
   #evictionContext(stateIdentity: DurableRecoveryIdentity): EvictionCandidateContext | undefined {
     if (stateIdentity.runId !== this.#identity.runId) return undefined;
-    if (this.#pendingSemanticCalls.size === 0 && this.#unresolvedSemanticFailures.size === 0) {
+    const activeFailureKeys = new Set<string>();
+    for (const [key, failure] of this.#unresolvedSemanticFailures.entries()) {
+      if (failure.runId === stateIdentity.runId) activeFailureKeys.add(key);
+    }
+    if (this.#pendingSemanticCalls.size === 0 && activeFailureKeys.size === 0) {
       return undefined;
     }
     return {
       activeSemanticCommandIds: this.#pendingSemanticCalls,
-      activeSemanticCallKeys: new Set(this.#unresolvedSemanticFailures.keys()),
+      activeSemanticCallKeys: activeFailureKeys,
     };
   }
 
@@ -4130,8 +4144,10 @@ export class DurablePrpControlPlane {
       this.#store.state.committedEvents,
       this.#store.state.identity,
     );
+    const currentRunId = this.#store.state.identity.runId;
     const hasUnexpiredPersistenceFailure = [...this.#unresolvedSemanticFailures.entries()].some(
       ([key, failure]) => {
+        if (failure.runId !== currentRunId) return false;
         const expiredSeq = expired.get(key);
         return expiredSeq === undefined || expiredSeq <= failure.sourceSeq;
       },
@@ -4304,6 +4320,7 @@ export class DurablePrpControlPlane {
     });
     delete this.#store.state.compactedThroughControllerSeq;
     this.#identity = structuredClone(identity);
+    this.#resetRunScopedSemanticTracking();
     this.#store.save();
   }
 
@@ -5793,6 +5810,7 @@ export class DurablePrpControlPlane {
         candidate.runAttachTemplate = structuredClone(runAttachTemplate);
         this.#store.commit(candidate);
         this.#identity = structuredClone(candidate.identity);
+        this.#resetRunScopedSemanticTracking();
         lease = this.#store.state.leases[lease.credentialId]!;
       }
     }
@@ -6553,17 +6571,18 @@ export class DurablePrpControlPlane {
         const call = liveCall;
         const commandId = liveCommandId;
         const recordFailure = (stage: "persist_result" | "dispatch", error: unknown) => {
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           // Keep diagnostics bounded and content-free. Exception messages can
           // contain tool bodies or credentials; retain only known error codes.
           const storageCode = error && typeof error === "object" && "code" in error ? error.code : null;
           const code = error instanceof CommandJournalLimitError ? error.code
             : typeof storageCode === "string" && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS"].includes(storageCode)
               ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
-          this.#recordSemanticFailure(call, stage, code, sourceSeq);
+          this.#recordSemanticFailure(identity.runId, call, stage, code, sourceSeq);
           this.disconnectActiveRunner();
         };
         const queueResult = (result: unknown, isError: boolean): void => {
-          if (this.#semanticCallbacksRetired) return;
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           try {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
@@ -6606,7 +6625,9 @@ export class DurablePrpControlPlane {
             // rolled back. Do not fabricate a final failure or retry the write.
             recordFailure("dispatch", error);
           })
-          .finally(() => this.#pendingSemanticCalls.delete(commandId));
+          .finally(() => {
+            if (this.#identity === identity) this.#pendingSemanticCalls.delete(commandId);
+          });
       }
       this.#sendJson(connection,
         this.#controlEnvelope(
