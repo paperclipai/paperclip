@@ -33,7 +33,10 @@ it("never connects the listener with migration privileges, another tenant, or th
     .toBe(env.PAPERCLIP_DATABASE_LISTEN_URL);
   for (const url of [env.PAPERCLIP_DATABASE_LISTEN_URL.replace("runtime:", "migration:"),
     env.PAPERCLIP_DATABASE_LISTEN_URL.replace("/tenant", "/neighbor"), config.databaseUrl,
-    env.PAPERCLIP_DATABASE_LISTEN_URL.replace("ep-example.", "ep-neighbor.")]) {
+    env.PAPERCLIP_DATABASE_LISTEN_URL.replace("ep-example.", "ep-neighbor."),
+    `${env.PAPERCLIP_DATABASE_LISTEN_URL}?host=/run/pg-b`,
+    `${env.PAPERCLIP_DATABASE_LISTEN_URL}?port=5433`,
+    `${env.PAPERCLIP_DATABASE_LISTEN_URL}?hostaddr=10.0.0.2`]) {
     expect(resolveValidatedDirectDatabaseUrl(config.databaseUrl, url)).toBeUndefined();
     expect(() => assertEphemeralServerConfig(config, { ...env, PAPERCLIP_DATABASE_LISTEN_URL: url })).toThrow("runtime role");
   }

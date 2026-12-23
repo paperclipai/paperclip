@@ -31,10 +31,23 @@ export function resolveValidatedDirectDatabaseUrl(
   } catch {
     return undefined;
   }
+  const runtimeHost = runtime.searchParams.get("host") || runtime.hostname;
+  const listenerHost = listener.searchParams.get("host") || listener.hostname;
+  const runtimePort = runtime.searchParams.get("port") || runtime.port || "5432";
+  const listenerPort = listener.searchParams.get("port") || listener.port || "5432";
   if (![runtime, listener].every(url => ["postgres:", "postgresql:"].includes(url.protocol))
-    || runtime.username !== listener.username || runtime.password !== listener.password || runtime.pathname !== listener.pathname
-    || runtime.hostname.replace(/-pooler(?=\.)/, "") !== listener.hostname
-    || /pooler|pgbouncer/i.test(listener.hostname)) {
+    || runtime.username !== listener.username
+    || runtime.password !== listener.password
+    || runtime.pathname !== listener.pathname
+    || runtimePort !== listenerPort
+    || runtime.searchParams.get("hostaddr") !== listener.searchParams.get("hostaddr")
+    || runtime.searchParams.get("dbname") !== listener.searchParams.get("dbname")
+    || runtime.searchParams.get("user") !== listener.searchParams.get("user")
+    || runtime.searchParams.get("password") !== listener.searchParams.get("password")
+    || !runtimeHost
+    || !listenerHost
+    || runtimeHost.replace(/-pooler(?=\.)/, "") !== listenerHost
+    || /pooler|pgbouncer/i.test(listenerHost)) {
     return undefined;
   }
   return listener.href;
