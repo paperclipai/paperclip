@@ -37,3 +37,68 @@ describe("CLI exit code on failure", () => {
     150_000,
   );
 });
+
+describe("bootstrap-ceo exit code", () => {
+  function writeConfig(home: string, options: { deploymentMode: "local_trusted" | "authenticated"; connectionString?: string }) {
+    const configPath = path.join(home, "config.json");
+    const runtimeRoot = path.join(home, "runtime");
+    const config = {
+      $meta: { version: 1, updatedAt: "2026-03-10T00:00:00.000Z", source: "configure" },
+      database: options.connectionString
+        ? { mode: "postgres", connectionString: options.connectionString }
+        : { mode: "embedded-postgres", embeddedPostgresDataDir: path.join(runtimeRoot, "db"), embeddedPostgresPort: 55432 },
+      logging: { mode: "file", logDir: path.join(runtimeRoot, "logs") },
+      server: {
+        deploymentMode: options.deploymentMode,
+        exposure: "private",
+        host: "127.0.0.1",
+        port: 3100,
+        allowedHostnames: [],
+        serveUi: true,
+      },
+      telemetry: { enabled: false },
+    };
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+    return configPath;
+  }
+
+  function runBootstrap(configPath: string, home: string) {
+    return spawnSync(
+      process.execPath,
+      ["--import", loader, cliEntry, "auth", "bootstrap-ceo", "--config", configPath],
+      {
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, USERPROFILE: home, PAPERCLIP_UPDATE_CHECK: "0", DATABASE_URL: "" },
+        timeout: 120_000,
+      },
+    );
+  }
+
+  it("exits 0 when deployment mode is local_trusted", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-exit-code-"));
+    try {
+      const result = runBootstrap(writeConfig(home, { deploymentMode: "local_trusted" }), home);
+      expect(result.error).toBeUndefined();
+      expect(result.stdout).toContain("local_trusted");
+      expect(result.status, result.stderr).toBe(0);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("exits 1 when the database cannot be reached in authenticated mode", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-exit-code-"));
+    try {
+      const configPath = writeConfig(home, {
+        deploymentMode: "authenticated",
+        connectionString: "postgres://paperclip:paperclip@127.0.0.1:1/paperclip",
+      });
+      const result = runBootstrap(configPath, home);
+      expect(result.error).toBeUndefined();
+      expect(result.stdout).toContain("Could not create bootstrap invite");
+      expect(result.status, result.stderr).toBe(1);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }, 150_000);
+});
