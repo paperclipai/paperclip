@@ -121,20 +121,28 @@ export function createSlackRegistrationStore(db: Db, options: SlackSetupOptions)
       accessContext: { consumerType: "system", consumerId: `slack-registration:${row.endpointId}`, configPath: `slack_registration.${key}`, actorType: "system" },
     });
   }
-  async function setFailure(row: Registration, status: Registration["status"], code: string, lease: CredentialMutationLeaseGuard) {
+  async function setFailure(
+    row: Registration,
+    status: Registration["status"],
+    code: string,
+    lease: CredentialMutationLeaseGuard,
+    failureOptions?: { recordTelemetry?: boolean },
+  ) {
     await lease.assertOwned();
     await db.update(chatSlackRegistrations).set({ status, errorCode: code, updatedAt: new Date() })
       .where(and(eq(chatSlackRegistrations.endpointId, row.endpointId), eq(chatSlackRegistrations.requestId, row.requestId)));
-    emitConnectionError({
-      companyId: row.companyId,
-      userId: row.createdByUserId,
-      connectorKind: "chat",
-      connectorKey: "slack",
-      authMethod: "oauth",
-      stage: "callback",
-      flow: "oauth_callback",
-      errorCode: code,
-    });
+    if (failureOptions?.recordTelemetry !== false) {
+      emitConnectionError({
+        companyId: row.companyId,
+        userId: row.createdByUserId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        errorCode: code,
+      });
+    }
   }
   async function saveAvatar(row: Registration, avatar: SlackAvatarState, actor: SlackSetupActor, lease: CredentialMutationLeaseGuard) {
     await endpoint(row.endpointId, actor);

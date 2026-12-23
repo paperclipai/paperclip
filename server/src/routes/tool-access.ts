@@ -2124,6 +2124,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
       if (!existing) return;
       const parsed = parseManualOAuthCodeInput(req.body.input, req.body.state);
       if (!parsed.ok) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: existing.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          errorCode: "oauth_manual_code_invalid",
+          httpStatus: 400,
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         throw badRequest(parsed.message, {
           code: "oauth_manual_code_invalid",
           reason: parsed.reason,
@@ -2135,6 +2148,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
         || pendingState.connectionId !== existing.id
         || !hasCompanyAccess(req, pendingState.companyId)
       ) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: existing.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          errorCode: "oauth_state_missing",
+          httpStatus: 400,
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         throw badRequest("Invalid or expired OAuth state", {
           code: "oauth_state_missing",
         });
@@ -2153,6 +2179,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ? existing.config.oauth as Record<string, unknown>
         : null;
       if (savedOauth?.expectIssParameter === true && !parsed.iss && !parsed.error) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: existing.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          errorCode: "oauth_issuer_missing",
+          httpStatus: 400,
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         throw badRequest(
           "This server requires the full callback URL (including the iss parameter). Copy the full address from your browser and paste it here.",
           { code: "oauth_issuer_missing" },
@@ -2169,6 +2208,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
           actor: getActorInfo(req),
         });
       } catch (callbackError) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: pendingState.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          ...classifyServerConnectionError(callbackError, "oauth_callback_failed"),
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         const details = callbackError instanceof HttpError
           && callbackError.details
           && typeof callbackError.details === "object"
