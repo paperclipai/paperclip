@@ -16,7 +16,7 @@ import { attachmentDownloadPath, isMarkdownAttachment, isTextAttachment } from "
 import { resolveCanonicalIssueId } from "@/lib/issue-alias-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
-import { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
+import { readTextPreview, textPreviewMaxBytes } from "@/lib/text-preview";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 export { readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
@@ -64,13 +64,14 @@ export function TaskAttachmentPanel({ issueId, attachmentId }: { issueId: string
   });
   // Re-resolve against this task's authorized attachment list; never trust persisted URLs.
   const attachment = attachments.data?.find((item) => item.id === attachmentId);
-  const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= TEXT_PREVIEW_MAX_BYTES;
+  const maxBytes = textPreviewMaxBytes(attachment?.contentType, attachment?.originalFilename);
+  const eligible = attachment && isTextAttachment(attachment) && attachment.byteSize <= maxBytes;
   const content = useQuery({
     queryKey: ["task-text-attachment", canonicalIssueId, attachmentId],
     queryFn: async ({ signal }) => readTextPreview(await fetch(
       `/api/attachments/${encodeURIComponent(attachmentId)}/content`,
       { signal, credentials: "same-origin" },
-    )),
+    ), maxBytes),
     enabled: Boolean(eligible),
   });
   const attachmentsView = useQueryView(attachments);
