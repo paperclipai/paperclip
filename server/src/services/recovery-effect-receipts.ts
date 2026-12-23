@@ -1,7 +1,7 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, chatActions, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
-import { isDefiniteSlackPreflightRejectionCode } from "./connectors/slack-writes.js";
+import { isDefiniteSlackPreflightRejectionCode } from "./connectors/slack-write-errors.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
 const record = (value: unknown): Record<string, unknown> =>

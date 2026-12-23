@@ -2037,14 +2037,13 @@ export async function listAuthorizedChatAttachments(input: {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
-    const waitAuth = await resolveExternalChatResponseWaitAuthorizationInTransaction(
-      tx as unknown as Db,
-      input.binding,
-      "blocking",
-    );
     if (
-      waitAuth === "not_applicable" &&
-      current.conversationAgentId === input.binding.agentId
+      current.conversationAgentId === input.binding.agentId &&
+      (await resolveExternalChatResponseWaitAuthorizationInTransaction(
+        tx as unknown as Db,
+        input.binding,
+        "blocking",
+      )) === "not_applicable"
     ) {
       const sourceFilter = input.sourceCommentId ?? null;
       const cursor = decodeListCursor(
