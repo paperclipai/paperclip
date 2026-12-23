@@ -246,7 +246,7 @@ export function createPluginRunnerTaskOwner(input: {
   });
   void submitAccepted.catch(() => undefined);
   if (launched) markSubmitAccepted();
-  let confirmStopped: (code: number, error?: Error) => void = () => {};
+  let confirmStopped: (code: number, error?: Error, diagnostic?: string) => void = () => {};
   let stoppedState: Extract<PluginEnvironmentTaskResult, { kind: "status" }> | undefined;
   let completed = false;
   let retiredBeforeClaim = false;
@@ -371,10 +371,64 @@ export function createPluginRunnerTaskOwner(input: {
     if (result.kind !== "state") throw new Error("Plugin Runner state unavailable");
     return result.state;
   };
+  const formatStoppedStatusDiagnostic = (
+    status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+    durableState: Record<string, unknown> | null,
+  ): string => {
+    const parts = [
+      `plugin task phase=${status.phase}`,
+      `exitCode=${typeof status.exitCode === "number" ? String(status.exitCode) : "unreported"}`,
+      `sessionStateAvailable=${typeof status.sessionStateAvailable === "boolean" ? String(status.sessionStateAvailable) : "unknown"}`,
+    ];
+    if (durableState) {
+      const { runnerLifecycle } = describeExitedRemoteRunner(durableState);
+      const { runnerRecoverableFailure, runnerDiagnostics } = describeExitedRemoteRunnerReason(
+        durableState,
+        redactSensitiveText,
+      );
+      if (runnerLifecycle) parts.push(`lifecycle=${runnerLifecycle}`);
+      if (runnerRecoverableFailure) parts.push(`recoverableFailure=${runnerRecoverableFailure}`);
+      if (runnerDiagnostics?.length) parts.push(`diagnostics=${runnerDiagnostics.join(" | ")}`);
+    }
+    return redactSensitiveText(parts.join(" ")).slice(-1_000);
+  };
+  const readStoppedDiagnosticState = async (
+    status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
+  ): Promise<Record<string, unknown> | null> => {
+    if (status.sessionStateAvailable !== true) return null;
+    const identity = submitted ? preparedIdentity : input.priorIdentity ?? preparedIdentity;
+    if (!identity) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        call({
+          kind: "read_state",
+          identity,
+          ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}),
+        }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 1_500);
+          timer.unref?.();
+        }),
+      ]);
+      return result && result.kind === "state" ? result.state : null;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   const recordStatusState = (state: Extract<PluginEnvironmentTaskResult, { kind: "status" }>) => {
     if (state.executionStopped === true && !stoppedState) {
       stoppedState = state;
-      confirmStopped(state.exitCode ?? (state.phase === "completed" ? 0 : 1));
+      const code = state.exitCode ?? (state.phase === "completed" ? 0 : 1);
+      if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && (state.phase !== "completed" || code !== 0)) {
+        return readStoppedDiagnosticState(state).then((durableState) => {
+          confirmStopped(code, undefined, formatStoppedStatusDiagnostic(state, durableState));
+          return state;
+        });
+      }
+      confirmStopped(code, undefined, formatStoppedStatusDiagnostic(state, null));
     }
     return state;
   };
@@ -444,11 +498,11 @@ export function createPluginRunnerTaskOwner(input: {
     const child: RunnerProcessHandle["child"] = { exitCode: null, signalCode: null,
       kill: () => { stopRequested = true; if (!stoppedState && !detached) void stopAndConfirm().catch(rejectFailure); return true; } };
     const completion = new Promise<Awaited<RunnerProcessHandle["completion"]>>(resolve => {
-      confirmStopped = (code, error) => {
+      confirmStopped = (code, error, diagnostic) => {
         if (child.exitCode !== null) return;
         child.exitCode = code;
         failReady(error ?? new Error("Plugin Runner stopped before connection"));
-        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? "" });
+        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? diagnostic ?? "" });
       };
     });
     const deadline = Date.now() + RELAUNCH_TICKET_TTL_MS;
@@ -520,11 +574,11 @@ export function createPluginRunnerTaskOwner(input: {
         return true;
       } };
     const completion = new Promise<Awaited<RunnerProcessHandle["completion"]>>(resolve => {
-      confirmStopped = (code, error) => {
+      confirmStopped = (code, error, diagnostic) => {
         if (child.exitCode !== null) return;
         child.exitCode = code;
         failReady(error ?? new Error("Plugin Runner stopped before connection"));
-        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? "" });
+        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? diagnostic ?? "" });
       };
     });
     void (async () => {

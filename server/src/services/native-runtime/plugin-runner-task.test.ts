@@ -611,6 +611,85 @@ describe("plugin native Runner ownership", () => {
       await registration.release().catch(() => undefined);
     }
   });
+
+  it.each([
+    { sessionStateAvailable: false, expectReadState: false },
+    { sessionStateAvailable: true, expectReadState: true },
+  ] as const)(
+    "captures bounded status and redacted durable state diagnostics in completion stderr on unexpected post-auth stop (sessionStateAvailable=%s)",
+    async ({ sessionStateAvailable, expectReadState }) => {
+      const actualOutbound = await vi.importActual<typeof import("../../realtime/runner-prp-outbound.js")>("../../realtime/runner-prp-outbound.js");
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let crashed = false;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "status" && crashed) {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable };
+        }
+        if (operation.kind === "read_state" && crashed) {
+          return {
+            kind: "state",
+            taskId: "task",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...launchSpec().nativeRunner!.identity,
+              lifecycle: "failed",
+              recoverableFailure: "transport_reconnect_grace_exceeded",
+              diagnostics: ["runnerd panicked: Authorization: Bearer secret-token-value"],
+              outbox: [],
+            },
+          };
+        }
+        return perform(operation);
+      });
+      const createdSockets: FakeSocket[] = [];
+      sockets.create = () => {
+        const socket = new FakeSocket();
+        createdSockets.push(socket);
+        queueMicrotask(() => {
+          if (socket.readyState !== WebSocket.CONNECTING) return;
+          socket.readyState = WebSocket.OPEN;
+          socket.emit("open");
+        });
+        return socket;
+      };
+      let allowAuth = true;
+      const authority = {
+        connectionLeaseFailure: null,
+        attachWireConnection: vi.fn(() => {
+          const authenticated = allowAuth;
+          return { isAuthenticated: () => authenticated };
+        }),
+      };
+      ingress.connect.mockReset().mockImplementation((options: any) => actualOutbound.connectRunnerPrpIngress(options));
+      const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "antigravity", pollMs: 1 });
+      await prepare(owner, launchRequirements("antigravity"));
+      const registration = await owner.registration(authority as never, "run");
+      void registration.failure.catch(() => undefined);
+      try {
+        const handle = owner.launcher(launchSpec());
+        registration.activate();
+        await registration.ready();
+        crashed = true;
+        allowAuth = false;
+        createdSockets[0]!.terminate();
+        const result = await handle.completion;
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("phase=failed");
+        expect(result.stderr).toContain("exitCode=1");
+        expect(result.stderr).toContain(`sessionStateAvailable=${sessionStateAvailable}`);
+        if (expectReadState) {
+          expect(result.stderr).toContain("lifecycle=failed");
+          expect(result.stderr).toContain("transport_reconnect_grace_exceeded");
+          expect(result.stderr).toContain("runnerd panicked:");
+          expect(result.stderr).not.toContain("secret-token-value");
+        }
+      } finally {
+        sockets.create = null;
+        await registration.release().catch(() => undefined);
+      }
+    },
+  );
   it("sends Stop only once when an aborted execution context is later checkpointed", async () => {
     const context = new NativeExecutionContext({ binding: { companyId: "company", agentId: "agent", runId: "run" } } as never, 1_000);
     const { task } = provider();
