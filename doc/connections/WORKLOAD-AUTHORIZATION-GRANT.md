@@ -14,8 +14,9 @@ off hides setup only; existing connections keep running.
 ## Requirements
 
 - The Paperclip instance has a public HTTPS address with no port
-  (`PAPERCLIP_PUBLIC_URL`). The authorization server fetches the issuer's keys
-  from it. See [the workload identity issuer](../../docs/api/workload-identity.md).
+  (`PAPERCLIP_PUBLIC_URL`), or a dedicated issuer address
+  (`PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL`) for a private instance. The
+  authorization server fetches the issuer's keys from it. See [the workload identity issuer](../../docs/api/workload-identity.md).
 - The MCP server uses HTTPS and names its authorization server in its
   protected-resource metadata or `WWW-Authenticate` challenge, or the admin
   enters the authorization server's address.

@@ -55,6 +55,19 @@ describe("agent setup progress", () => {
 
   const path = (url: string) => new URL(url).pathname;
 
+  it("sends the agent to the instance address, not a dedicated workload identity address", async () => {
+    const org = await company();
+    vi.stubEnv("PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL", "https://identity.example.com");
+    try {
+      const created = await request(app([org.id])).post(`/api/companies/${org.id}/agent-setup-progress`)
+        .send({ purpose: "aws_connection", subjectId: org.connectionId }).expect(201);
+      const urls = Object.values((created.body as AgentSetupProgressHandoff).urls);
+      expect(urls.map((url) => new URL(url).origin)).toEqual(urls.map(() => "https://acme.paperclip.app"));
+    } finally {
+      vi.stubEnv("PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL", "");
+    }
+  });
+
   it("lets the agent set and tick off its checklist with the prompt's token, live, then finish", async () => {
     const org = await company();
     const server = app([org.id]);
