@@ -7554,6 +7554,7 @@ rl.on("line", (line) => {
     {
       label: "failed with uncertain transport error",
       status: "failed" as const,
+      providerType: "paperclip_slack_chat" as const,
       errorCode: "slack_transport_uncertain",
       errorMessage: "Slack request did not complete; delivery may be uncertain",
       expectedHttpStatus: 502,
@@ -7564,10 +7565,22 @@ rl.on("line", (line) => {
     {
       label: "failed with uncertain http error",
       status: "failed" as const,
+      providerType: "paperclip_slack_chat" as const,
       errorCode: "slack_http_error",
       errorMessage: "Slack request failed",
       expectedHttpStatus: 502,
       expectedReasonCode: "slack_http_error",
+      expectedAuditAction: "tool_gateway.call_failed",
+      expectUnknownDelivery: true,
+    },
+    {
+      label: "failed with in-progress Slack write error",
+      status: "failed" as const,
+      providerType: "paperclip_slack_chat" as const,
+      errorCode: "slack_write_in_progress",
+      errorMessage: "Slack write is already in progress. Delivery outcome is unknown; do not retry with another key.",
+      expectedHttpStatus: 502,
+      expectedReasonCode: "slack_write_in_progress",
       expectedAuditAction: "tool_gateway.call_failed",
       expectUnknownDelivery: true,
     },
@@ -7704,6 +7717,7 @@ rl.on("line", (line) => {
       };
       await db.update(toolInvocations).set({
         status: scenario.status,
+        ...("providerType" in scenario && scenario.providerType ? { providerType: scenario.providerType } : {}),
         errorCode: scenario.errorCode,
         errorMessage: scenario.errorMessage,
         resultSummary: scenario.status === "succeeded" ? storedResult : null,

@@ -73,14 +73,13 @@ import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "./cognee
 import { HttpError } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
 import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
-import { SLACK_UNCERTAIN_ERROR_CODES } from "./connectors/slack-writes.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi } from "@paperclipai/shared";
 import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
-import { executeSlackTool } from "./connectors/slack.js";
+import { executeSlackTool, slackInvocationDeliveryOutcome } from "./connectors/slack.js";
 import {
   GITHUB_DURABLE_PUBLICATION_TOOLS,
   githubGuestBotConnectionForSession,
@@ -4156,16 +4155,21 @@ export function createToolGatewayService(
   function replayedInvocationFailure(
     invocation: typeof toolInvocations.$inferSelect,
     toolName: string,
+    toolProviderType?: string | null,
   ) {
     const status = invocation.status;
     const storedCode = invocation.errorCode ?? undefined;
     const storedMessage = invocation.errorMessage ?? undefined;
+    const providerType = invocation.providerType ?? toolProviderType ?? null;
+    const providerUnknownDelivery =
+      providerType === "paperclip_slack_chat" &&
+      slackInvocationDeliveryOutcome(storedCode) === "unknown";
     const uncertainDelivery =
       status === "timed_out" ||
       status === "pending" ||
       status === "authorized" ||
       status === "executing" ||
-      (storedCode !== undefined && SLACK_UNCERTAIN_ERROR_CODES.has(storedCode));
+      providerUnknownDelivery;
     const deliveryInstruction =
       "Do not retry with another key. Inspect delivery before reconciling an uncertain result.";
     const withUnknownDeliveryNotice = (base: string) =>
@@ -16518,7 +16522,11 @@ export function createToolGatewayService(
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           if (recorded.invocation.status !== "succeeded") {
-            const failure = replayedInvocationFailure(recorded.invocation, tool.name);
+            const failure = replayedInvocationFailure(
+              recorded.invocation,
+              tool.name,
+              tool.providerType,
+            );
             await writeAudit({
               session,
               companyId: session.companyId,

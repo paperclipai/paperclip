@@ -7,7 +7,8 @@ import {
   toSlackForwardedMessageView,
 } from "./slack-forwarded-messages.js";
 import { slackMessage } from "./slack-message.js";
-import { executeSlackWrite } from "./slack-writes.js";
+import { executeSlackWrite, slackInvocationDeliveryOutcome } from "./slack-writes.js";
+export { slackInvocationDeliveryOutcome };
 import { slackBotCatalogEntriesByConnection, slackBotCatalogIsCurrent, syncSlackBotTools } from "./slack-catalog.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import { measureRunPhase } from "../execution-preparation-timing.js";

@@ -32,7 +32,7 @@ import {
 } from "./slack-client.js";
 import { logActivity } from "../activity-log.js";
 
-export const SLACK_UNCERTAIN_ERROR_CODES = new Set([
+const SLACK_UNCERTAIN_ERROR_CODES = new Set([
   "slack_transport_uncertain",
   "slack_delivery_uncertain",
   "slack_http_error",
@@ -42,6 +42,19 @@ export const SLACK_UNCERTAIN_ERROR_CODES = new Set([
   "slack_request_timeout",
   "slack_service_unavailable",
 ]);
+
+export function slackInvocationDeliveryOutcome(
+  errorCode: string | null | undefined,
+): "unknown" | undefined {
+  if (!errorCode) return undefined;
+  if (
+    SLACK_UNCERTAIN_ERROR_CODES.has(errorCode) ||
+    errorCode === "slack_write_in_progress"
+  ) {
+    return "unknown";
+  }
+  return undefined;
+}
 
 const richText = (text: unknown) => [
   {

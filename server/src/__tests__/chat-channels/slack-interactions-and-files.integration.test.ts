@@ -5693,6 +5693,12 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     globalThis.fetch = slackFetch as typeof fetch;
     onTestFinished(() => { globalThis.fetch = originalFetch; });
 
+    const controlArgs = { channel: "CREPLAY", text: "Positive control post", idempotencyKey: randomUUID() };
+    await expect(executeConnectorTool(db, binding1, "slack_post_message", controlArgs)).resolves.toMatchObject({
+      status: "completed",
+    });
+    expect(postCallCount).toBe(1);
+
     const rejectedKey = randomUUID();
     const rejectedArgs = { channel: "CDISALLOWED", text: "Should fail", idempotencyKey: rejectedKey };
     await db.delete(activityLog).where(eq(activityLog.companyId, fixture.companyId));
@@ -5703,7 +5709,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       reasonCode: "slack_operation_rejected",
       details: { replayed: true, priorStatus: "failed" },
     });
-    expect(postCallCount).toBe(0);
+    expect(postCallCount).toBe(1);
     const replayLogs = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
     expect(replayLogs.filter(e => e.action === "tool_gateway.call_completed")).toHaveLength(0);
     expect(replayLogs.filter(e => e.action === "tool_gateway.call_failed" && e.details?.replayed === true)).toHaveLength(1);
@@ -5729,14 +5735,14 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     });
     const binding2 = { companyId: fixture.companyId, agentId: fixture.assignedAgentId, runId: run2Id, issueId: conversation.issueId };
     const gateway = createToolGatewayService(db);
-    const session2 = await gateway.createSession({ ...binding2, endpointId: undefined });
+    const session2 = await gateway.createSession(binding2);
     const toolName = `slack-bot.${endpoint.id}:slack_post_message`;
 
     for (const scenario of [
-      { status: "failed" as const, result: { code: "channel_not_found" }, expectedReasonCode: "channel_not_found", expectedState: "failed" },
-      { status: "failed" as const, result: { code: "slack_rate_limited", retryAt: new Date(Date.now() + 60_000).toISOString() }, expectedReasonCode: "slack_rate_limited", expectedState: "failed" },
-      { status: "uncertain" as const, result: { code: "slack_transport_uncertain" }, expectedReasonCode: "slack_transport_uncertain", expectedState: "uncertain" },
-      { status: "processing" as const, result: null, expectedReasonCode: "slack_write_in_progress", expectedState: "processing" },
+      { status: "failed" as const, result: { code: "channel_not_found" }, expectedReasonCode: "channel_not_found", expectedState: "failed", expectUnknownOnReplay: false },
+      { status: "failed" as const, result: { code: "slack_rate_limited", retryAt: new Date(Date.now() + 60_000).toISOString() }, expectedReasonCode: "slack_rate_limited", expectedState: "failed", expectUnknownOnReplay: false },
+      { status: "uncertain" as const, result: { code: "slack_transport_uncertain" }, expectedReasonCode: "slack_transport_uncertain", expectedState: "uncertain", expectUnknownOnReplay: true },
+      { status: "processing" as const, result: null, expectedReasonCode: "slack_write_in_progress", expectedState: "processing", expectUnknownOnReplay: true },
     ]) {
       const key = randomUUID();
       const args = { channel: "CREPLAY", text: `Existing ${scenario.status}`, idempotencyKey: key };
@@ -5763,12 +5769,38 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
         reasonCode: scenario.expectedReasonCode,
         details: { state: scenario.expectedState },
       });
-      expect(postCallCount).toBe(0);
+      expect(postCallCount).toBe(1);
       const [inv] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, fixture.companyId), eq(toolInvocations.idempotencyKey, invocationKey)));
       expect(inv?.status).not.toBe("succeeded");
       const logs = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
       expect(logs.filter(e => e.action === "tool_gateway.call_completed")).toHaveLength(0);
       expect(logs.filter(e => e.action === "tool_gateway.call_failed")).toHaveLength(1);
+
+      if (scenario.expectUnknownOnReplay) {
+        await db.delete(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+        await expect(gateway.executeTool({
+          sessionToken: session2.token,
+          tool: toolName,
+          parameters: args,
+          idempotencyKey: invocationKey,
+        })).rejects.toMatchObject({
+          reasonCode: scenario.expectedReasonCode,
+          details: {
+            replayed: true,
+            priorStatus: "failed",
+            deliveryOutcome: "unknown",
+            instruction: expect.any(String),
+          },
+        });
+        expect(postCallCount).toBe(1);
+        const secondReplayLogs = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+        expect(secondReplayLogs.filter(e => e.action === "tool_gateway.call_completed")).toHaveLength(0);
+        expect(secondReplayLogs.filter(e =>
+          e.action === "tool_gateway.call_failed" &&
+          e.details?.replayed === true &&
+          e.details?.deliveryOutcome === "unknown",
+        )).toHaveLength(1);
+      }
     }
 
     const deliveredKey = randomUUID();
@@ -5796,7 +5828,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       status: "completed",
       result: { data: { state: "delivered", channel: "CREPLAY", ts: "8200.99" } },
     });
-    expect(postCallCount).toBe(0);
+    expect(postCallCount).toBe(1);
     const deliveredLogs = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
     expect(deliveredLogs.filter(e => e.action === "tool_gateway.call_completed")).toHaveLength(1);
 
