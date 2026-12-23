@@ -245,17 +245,17 @@ export async function assertTaskWorkspaceExecutionAccess(
     ]);
 
     const [issueDecision, ...projectDecisions] = decisions;
-    const sourceProjectId = source?.projectId ?? workspace?.projectId;
-    const trust = resolveCoreTrustPreset({ companyId, agent, issue: task,
-      project: selectedProjects.find(project => project.id === task.projectId),
-      workspaceSourceProject: selectedProjects.find(project => project.id === sourceProjectId),
-      run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
     if (!issueDecision?.allowed) {
       if (issueDecision?.reason === "deny_low_trust_boundary") {
         throw forbidden(issueDecision.explanation, { code: "low_trust_boundary_mismatch" });
       }
-      if (issueDecision?.reason === "deny_policy_restricted" && trust.kind === "denied") {
-        throw forbidden(trust.detail, { code: trust.reason });
+      if (issueDecision?.reason === "deny_policy_restricted") {
+        // Match authorization's issue:read inputs (no workspaceSourceProject) so a
+        // boundary on an external workspace source does not mask a missing-scope denial.
+        const issueTrust = resolveCoreTrustPreset({ companyId, agent, issue: task,
+          project: selectedProjects.find(project => project.id === task.projectId),
+          run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
+        if (issueTrust.kind === "denied") throw forbidden(issueTrust.detail, { code: issueTrust.reason });
       }
       throw forbidden(issueDecision?.explanation ?? "Access denied");
     }
@@ -297,6 +297,11 @@ export async function assertTaskWorkspaceExecutionAccess(
         taskContainerOnly: projectId === task.projectId && projectId !== workspace?.projectId && projectId !== source?.projectId,
       });
     }
+    const sourceProjectId = source?.projectId ?? workspace?.projectId;
+    const trust = resolveCoreTrustPreset({ companyId, agent, issue: task,
+      project: selectedProjects.find(project => project.id === task.projectId),
+      workspaceSourceProject: selectedProjects.find(project => project.id === sourceProjectId),
+      run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
     if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
     await measureRunPhase("workspace.access.trust", () => assertSelectedWorkspaceTrust(db, { companyId, actor, issueId: task.id,
       sourceProjectId: sourceProjectId ?? null, sourceWorkspaceId: effectiveSelection ? workspace?.id ?? null : workspace?.id }));

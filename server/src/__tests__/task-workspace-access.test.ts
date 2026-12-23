@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -7,6 +8,7 @@ import {
   createDb,
   issues,
   projects,
+  projectWorkspaces,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
@@ -18,7 +20,8 @@ import { assertTaskWorkspaceExecutionAccess } from "../services/task-workspace-a
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "../services/trust-preset-resolver.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-const support = await getEmbeddedPostgresTestSupport();
+const hasExternalTestDatabase = Boolean(process.env.PAPERCLIP_TEST_DATABASE_URL);
+const support = hasExternalTestDatabase ? { supported: true } : await getEmbeddedPostgresTestSupport();
 
 (support.supported ? describe : describe.skip)("assertTaskWorkspaceExecutionAccess low-trust boundary denials", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -146,6 +149,51 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("preserves typed trust-preset denial codes when issue authorization rejects a missing low-trust boundary scope", async () => {
     const f = await seedBoundaryFixture({ omitBoundaryScope: true });
+    let caught: unknown;
+    try {
+      await assertTaskWorkspaceExecutionAccess(db, f.actor, f.companyId, { issueId: f.issueId });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(HttpError);
+    expect(caught).toMatchObject({
+      status: 403,
+      message: MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
+      details: { code: "missing_low_trust_boundary_scope" },
+    });
+    expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has("missing_low_trust_boundary_scope")).toBe(true);
+  });
+
+  it("preserves missing_low_trust_boundary_scope even when a workspace source project supplies a boundary", async () => {
+    const f = await seedBoundaryFixture({ omitBoundaryScope: true });
+    const sourceProjectId = randomUUID();
+    await db.insert(projects).values({
+      id: sourceProjectId,
+      companyId: f.companyId,
+      name: "Workspace source project",
+      executionWorkspacePolicy: {
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        authorizationPolicy: {
+          reviewPreset: { id: LOW_TRUST_REVIEW_PRESET, version: 1, rawOutputDisposition: "quarantine" },
+          trustBoundary: {
+            mode: LOW_TRUST_REVIEW_PRESET,
+            companyId: f.companyId,
+            projectIds: [sourceProjectId],
+            allowedToolClasses: ["git.read"],
+            allowedSecretBindingIds: [],
+          },
+        },
+      },
+    });
+    const [sourceWorkspace] = await db.insert(projectWorkspaces).values({
+      companyId: f.companyId,
+      projectId: sourceProjectId,
+      name: "Source repo",
+      cwd: "/tmp/source-repo",
+    }).returning();
+    await db.update(issues).set({ projectWorkspaceId: sourceWorkspace!.id }).where(eq(issues.id, f.issueId));
+
     let caught: unknown;
     try {
       await assertTaskWorkspaceExecutionAccess(db, f.actor, f.companyId, { issueId: f.issueId });
