@@ -100,6 +100,7 @@ import {
 } from "./live-events.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
+import { humanUnblockAskOf, loadHumanUnblockActivityAt } from "./attention-human-unblock-activity.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interactions.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
@@ -1896,6 +1897,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           state: "stalled" | "needs_attention";
         }>>();
 
+        const humanUnblockActivityAt = await loadHumanUnblockActivityAt(
+          readDb,
+          companyId,
+          blockedIssues.flatMap((issue) => humanUnblockAskOf(issue, options.userId) ?? []),
+        );
+
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
@@ -1922,7 +1929,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               exitRule: "Issue leaves blocked status.",
               dedupKey: ownerDedupKey,
               severity: "high",
-              activityAt: toIso(issue.blockedTransitionAt),
+              activityAt: toIso(humanUnblockActivityAt.get(issue.id) ?? issue.blockedTransitionAt),
               createdAt: toIso(issue.createdAt),
               updatedAt: toIso(issue.updatedAt),
               relatedIssue: null,

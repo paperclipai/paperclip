@@ -296,6 +296,104 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${issueId}:${transitionAt.toISOString()}`)).toBe(false);
   });
 
+  it("uses the latest human action on a board-owned unblock card as its activity time", async () => {
+    const { companyId } = await seedCompany("ATH");
+    const transitionAt = new Date("2026-12-01T12:00:00.000Z");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATH-1",
+      title: "Needs board action",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    await db.insert(activityLog).values([
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.comment_added", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-05T09:00:00.000Z") },
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-12T20:00:00.000Z") },
+      { companyId, actorType: "agent", actorId: "agent-1", action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-15T10:00:00.000Z") },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const item = feed.items.find((row) => row.dedupKey === `blocked-owner:${issueId}:${transitionAt.toISOString()}`);
+
+    expect(item).toMatchObject({ whyNow: "Approve the exception", activityAt: "2026-12-12T20:00:00.000Z" });
+  });
+
+  it("uses only the named unblock owner's own action as the activity time of their card", async () => {
+    const { companyId } = await seedCompany("ATI");
+    const transitionAt = new Date("2026-12-01T12:00:00.000Z");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATI-1",
+      title: "Needs a named user",
+      status: "blocked",
+      unblockDescriptor: { owner: { userId: "human-user" }, action: "Confirm the vendor" },
+      blockedTransitionAt: transitionAt,
+    });
+    await db.insert(activityLog).values([
+      { companyId, actorType: "user", actorId: "human-user", action: "issue.comment_added", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-12T20:00:00.000Z") },
+      { companyId, actorType: "user", actorId: "other-user", action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-14T08:00:00.000Z") },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: "human-user" });
+    const item = feed.items.find((row) => row.dedupKey === `blocked-owner:${issueId}:${transitionAt.toISOString()}`);
+
+    expect(item).toMatchObject({ whyNow: "Confirm the vendor", activityAt: "2026-12-12T20:00:00.000Z" });
+  });
+
+  it("ignores read and archive bookkeeping and actions from before the blocked episode", async () => {
+    const { companyId } = await seedCompany("ATJ");
+    const transitionAt = new Date("2026-12-01T12:00:00.000Z");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATJ-1",
+      title: "Needs board action",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    await db.insert(activityLog).values([
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.comment_added", entityType: "issue", entityId: issueId, createdAt: new Date("2026-11-20T09:00:00.000Z") },
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.read_marked", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-13T09:00:00.000Z") },
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.inbox_archived", entityType: "issue", entityId: issueId, createdAt: new Date("2026-12-14T09:00:00.000Z") },
+    ]);
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const item = feed.items.find((row) => row.dedupKey === `blocked-owner:${issueId}:${transitionAt.toISOString()}`);
+
+    expect(item).toMatchObject({ activityAt: transitionAt.toISOString() });
+  });
+
+  it("keeps a board-owned unblock card in an activity window that contains its human action", async () => {
+    const { companyId } = await seedCompany("ATK");
+    const transitionAt = new Date("2026-12-01T12:00:00.000Z");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATK-1",
+      title: "Needs board action",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: "board-user",
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: issueId,
+      createdAt: new Date("2026-12-12T20:00:00.000Z"),
+    });
+
+    const feed = await attentionService(db).list(companyId, {
+      userId: "board-user",
+      activitySince: "2026-12-10T00:00:00.000Z",
+      activityUntil: "2026-12-13T00:00:00.000Z",
+    });
+
+    expect(feed.items.some((row) => row.dedupKey === `blocked-owner:${issueId}:${transitionAt.toISOString()}`)).toBe(true);
+  });
+
   it("returns one pending approval row when the approval is linked to multiple tasks", async () => {
     const { companyId } = await seedCompany("ATM");
     const approvalId = randomUUID();
