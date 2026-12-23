@@ -27,6 +27,7 @@ import { CompanyProvider } from "@/context/CompanyContext";
 import { DialogProvider } from "@/context/DialogContext";
 import { EditorAutocompleteProvider } from "@/context/EditorAutocompleteContext";
 import { PanelProvider } from "@/context/PanelContext";
+import { PluginLauncherProvider } from "@/plugins/launchers";
 import { SidebarProvider } from "@/context/SidebarContext";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { ToastProvider } from "@/context/ToastContext";
@@ -838,7 +839,9 @@ function StorybookProviders({
                   <BreadcrumbProvider>
                     <SidebarProvider>
                       <PanelProvider>
-                        <DialogProvider>{children}</DialogProvider>
+                        <PluginLauncherProvider>
+                          <DialogProvider>{children}</DialogProvider>
+                        </PluginLauncherProvider>
                       </PanelProvider>
                     </SidebarProvider>
                   </BreadcrumbProvider>
