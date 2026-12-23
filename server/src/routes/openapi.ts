@@ -10403,8 +10403,16 @@ registry.registerPath({
   path: "/api/environments/{id}/leases",
   tags: ["environments"],
   summary: "List leases for an environment",
-  request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  description:
+    "Lists leases for an environment. Instance admins and local implicit callers can inspect leases across companies; company-scoped callers see only leases belonging to companies they have access to and receive 403 if they request an unauthorized companyId.",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      status: z.string().optional(),
+      companyId: z.string().optional(),
+    }),
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -10412,6 +10420,8 @@ registry.registerPath({
   path: "/api/environment-leases/{leaseId}",
   tags: ["environments"],
   summary: "Get an environment lease",
+  description:
+    "Returns one environment lease. Company-scoped callers receive 404 when the lease does not exist or belongs to a company they cannot access.",
   request: { params: z.object({ leaseId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
