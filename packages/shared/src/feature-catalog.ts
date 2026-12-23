@@ -163,6 +163,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: false,
   },
+  enableWorkloadAuthorizationGrant: {
+    title: "Workload identity sign-in",
+    description: "Offer workload identity (OAuth Workload Authorization Grant) when connecting a remote MCP server. Agents get short-lived tokens with no stored keys. Existing connections keep running when hidden.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableMemoryConnectors: {
     title: "Memory connectors",
     description: "Show experimental Mem0, Zep, Supermemory, Cognee, and Honcho setup. Existing connections keep running when hidden.",

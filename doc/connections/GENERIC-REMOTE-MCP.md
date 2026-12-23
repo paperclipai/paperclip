@@ -136,6 +136,11 @@ beneath it when selected:
   client you registered with the provider, using a Paperclip key or a client
   secret, with no person involved. It runs its own setup and test in place of
   **Check link**. See [Machine sign-in](./MCP-CLIENT-CREDENTIALS.md).
+- **Workload identity** — organization connections only, behind the
+  `enableWorkloadAuthorizationGrant` experimental setting. The server's
+  authorization server trusts this company's Paperclip issuer once, and each
+  agent then gets its own short-lived token. No keys are stored. It runs its own
+  setup and test. See [Workload identity sign-in](./WORKLOAD-AUTHORIZATION-GRANT.md).
 
 **Done** collapses the list back to a one-line summary of the choice. It stays
 open while the chosen option still needs a value.

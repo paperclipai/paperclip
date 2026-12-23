@@ -326,6 +326,7 @@ import {
   connectToolAppSchema,
   probeGenericMcpSchema,
   createMachineSignInSchema,
+  createWorkloadGrantConnectionSchema,
   testMachineSignInSchema,
   rotateMachineSignInSchema,
   configureRailwaySshSchema,
@@ -13721,6 +13722,38 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/machine-sign-in/rotate/complete",
   tags: ["tool-access"],
   summary: "Switch to the new machine sign-in key once the provider accepts it",
+  responses: { 200: r.ok(), ...MACHINE_SIGN_IN_ERRORS },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/tools/workload-grant",
+  tags: ["tool-access"],
+  summary: "Start workload identity sign-in (OAuth Workload Authorization Grant) for an organization connection",
+  description: "Creates a draft organization connection to a remote MCP server whose authorization server accepts workload authorization grants. Returns the company's Paperclip issuer and key set URL to register as a trusted workload identity provider. No keys or tokens are stored. 403 unless the enableWorkloadAuthorizationGrant experimental setting is on; 422 when the instance has no public HTTPS address or the authorization server does not accept the grant.",
+  body: createWorkloadGrantConnectionSchema,
+  responses: { 201: r.ok(), ...MACHINE_SIGN_IN_ERRORS },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "get",
+  path: "/api/tool-connections/{connectionId}/workload-grant",
+  tags: ["tool-access"],
+  summary: "Read a connection's workload identity settings (no secret values)",
+  responses: { 200: r.ok(), ...MACHINE_SIGN_IN_ERRORS },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/tool-connections/{connectionId}/workload-grant/test",
+  tags: ["tool-access"],
+  summary: "Test workload identity against the authorization server and server, then turn the connection on",
   responses: { 200: r.ok(), ...MACHINE_SIGN_IN_ERRORS },
 });
 

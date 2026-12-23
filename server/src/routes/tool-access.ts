@@ -35,6 +35,7 @@ import {
   connectToolAppSchema,
   probeGenericMcpSchema,
   createMachineSignInSchema,
+  createWorkloadGrantConnectionSchema,
   testMachineSignInSchema,
   rotateMachineSignInSchema,
   type MachineSignInStatus,
@@ -1410,6 +1411,59 @@ function connectorEnrollmentPrincipal(req: Request): string {
       entityType: "tool_connection",
       entityId: existing.id,
       details: machineSignInActivityDetails(result.machineSignIn),
+    });
+    res.json(result);
+  });
+
+  async function assertWorkloadGrantSetupEnabled() {
+    const settings = await instanceSettingsService(db).getExperimental();
+    if (!settings.enableWorkloadAuthorizationGrant) {
+      throw forbidden("Enable workload identity sign-in in Settings → Experimental to set up this connection", {
+        code: "workload_grant_disabled",
+      });
+    }
+  }
+
+  router.post("/companies/:companyId/tools/workload-grant", managementGuard("connections:configure", "POST /companies/:companyId/tools/workload-grant"), validate(createWorkloadGrantConnectionSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertToolAppMutationAccess(req, companyId);
+    if (!await isToolConnectionManagerQuiet(req, companyId)) throw forbidden(ORGANIZATION_GRANT_DENIAL_REASON);
+    await assertWorkloadGrantSetupEnabled();
+    try {
+      const result = await svc.createWorkloadGrantConnection(companyId, req.body, connectionRequestActor(req));
+      await logActivity(db, {
+        companyId,
+        ...connectionRequestActor(req),
+        action: "tool_connection.workload_grant_created",
+        entityType: "tool_connection",
+        entityId: result.connectionId,
+        details: { authorizationServerIssuer: result.workloadGrant.authorizationServerIssuer, issuer: result.workloadGrant.issuer },
+      });
+      res.status(201).json(result);
+    } catch (error) {
+      svc.ensureNoDuplicateNameError(error);
+    }
+  });
+
+  router.get("/tool-connections/:connectionId/workload-grant", managementGuard("connections:configure", "GET /tool-connections/:connectionId/workload-grant"), async (req, res) => {
+    const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    if (!existing) return;
+    await assertToolConnectionConfigureAccess(req, existing);
+    res.json(await svc.getWorkloadGrant(existing.companyId, existing.id));
+  });
+
+  router.post("/tool-connections/:connectionId/workload-grant/test", managementGuard("connections:configure", "POST /tool-connections/:connectionId/workload-grant/test"), async (req, res) => {
+    const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    if (!existing) return;
+    await assertToolConnectionConfigureAccess(req, existing);
+    const result = await svc.testWorkloadGrant(existing.companyId, existing.id, connectionRequestActor(req));
+    await logActivity(db, {
+      companyId: existing.companyId,
+      ...connectionRequestActor(req),
+      action: "tool_connection.workload_grant_verified",
+      entityType: "tool_connection",
+      entityId: existing.id,
+      details: { catalogEntryCount: result.catalog.length },
     });
     res.json(result);
   });

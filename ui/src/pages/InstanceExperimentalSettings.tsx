@@ -614,6 +614,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Workload identity sign-in"
+          description="Connect remote MCP servers whose authorization server accepts workload authorization grants. Agents get short-lived tokens; no keys are stored."
+          footnote="Needs a public HTTPS address for this instance. Turning this off hides setup. Existing connections keep running."
+          checked={experimentalQuery.data?.enableWorkloadAuthorizationGrant === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableWorkloadAuthorizationGrant: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableWorkloadAuthorizationGrant"
+          managed={managedKeys.enableWorkloadAuthorizationGrant}
+          ariaLabel="Toggle workload identity sign-in experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Muse — Personal agent"
           description="Connect your personal Meta Muse. Pair it, detect its receiver, and verify an independent background reply before assigning tasks."
           footnote="Requires Paperclip Runner and an authenticated instance with a public HTTPS URL. Turning this off blocks new work; cleanup and stop evidence remain available. Provider usage and cost are unavailable."

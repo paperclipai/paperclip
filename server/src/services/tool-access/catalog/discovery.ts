@@ -1,6 +1,7 @@
 import { assertSupportedConnection } from "../connections/setup-policy.js";
 import { isAwsMcpConnection } from "../../connectors/aws/mcp-credentials.js";
 import { isGitHubAppConnection } from "../../connectors/github/app-credentials.js";
+import { isWorkloadGrantConnection } from "../../connectors/workload-grant/minter.js";
 import { usesClientCredentials } from "../oauth/client-credentials.js";
 import { vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { destinationsAfterDiscovery, lockConnectionAddress } from "../../connection-credential-destination.js";
@@ -356,7 +357,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       await response.body?.cancel().catch(() => undefined);
       throw unprocessable(INSUFFICIENT_CONNECTION_SCOPE_MESSAGE, { code: "oauth_insufficient_scope", connectionId: connection.id });
     }
-    if (response.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection))) {
+    if (response.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection) || isWorkloadGrantConnection(connection))) {
       // A refused minted token: mint a fresh one and list again (listing has no side effects).
       headers = {
         ...projectedConnectionHeaders(connection),
