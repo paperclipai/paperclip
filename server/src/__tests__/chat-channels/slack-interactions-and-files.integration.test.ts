@@ -327,8 +327,13 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     const openArgs = { idempotencyKey: randomUUID() };
     await expect(executeConnectorTool(db, binding, "slack_open_dm", openArgs)).resolves.toMatchObject({ status: "completed" });
     await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DROUTINE", text: "Here is your day.", idempotencyKey: randomUUID() })).resolves.toMatchObject({ status: "completed" });
-    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DOTHER", text: "Wrong person", idempotencyKey: randomUUID() })).rejects.toThrow();
+    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DOTHER", text: "Wrong person", idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 403, reasonCode: "slack_dm_not_accessible" });
     expect(upstream.mock.calls.filter(call => String(call[0]).endsWith("chat.postMessage"))).toHaveLength(1);
+    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "CPUBLIC", text: "Not enabled yet", idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 403, reasonCode: "slack_channel_responses_disabled" });
+    await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, issue.id));
+    await expect(executeConnectorTool(db, binding, "slack_history", { channel: "DROUTINE" })).resolves.toMatchObject({ status: "completed" });
+    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DROUTINE", text: "Blocked in planning", idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 403, reasonCode: "slack_write_requires_standard_mode" });
+    await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, issue.id));
     await expect(resolveSlackTaskAuthority(db, { ...binding, endpointId: randomUUID() })).rejects.toThrow();
     await expect(resolveSlackTaskAuthority(db, { ...binding, agentId: fixture.replacementAgentId })).rejects.toThrow();
     await expect(executeConnectorTool(db, { ...binding, endpointId: undefined }, "slack_open_dm", { endpointId: randomUUID(), idempotencyKey: randomUUID() })).rejects.toThrow();
@@ -336,10 +341,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await expect(executeConnectorTool(db, { ...binding, endpointId: undefined }, "slack_open_dm", { endpointId: endpoint.id, idempotencyKey: randomUUID() })).resolves.toMatchObject({ status: "completed" });
     await db.insert(chatEndpointResources).values({ companyId: fixture.companyId, endpointId: endpoint.id, type: "channel", providerResourceId: "CPUBLIC", label: "Public", enabled: true, availability: "available" });
     await expect(executeConnectorTool(db, binding, "slack_history", { channel: "CPRIVATE" })).resolves.toMatchObject({ status: "completed" });
-    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "CPUBLIC", text: "Private research", idempotencyKey: randomUUID() })).rejects.toThrow();
+    await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "CPUBLIC", text: "Private research", idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 403, reasonCode: "slack_private_research_boundary" });
     await expect(executeConnectorTool(db, binding, "slack_post_message", { channel: "DROUTINE", text: "Your private briefing", idempotencyKey: randomUUID() })).resolves.toMatchObject({ status: "completed" });
     await service.update(endpoint.id, { allowDirectMessages: false }, "owner-user");
-    await expect(executeConnectorTool(db, binding, "slack_open_dm", { idempotencyKey: randomUUID() })).rejects.toThrow("Direct messages are disabled");
+    await expect(executeConnectorTool(db, binding, "slack_open_dm", { idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 403, reasonCode: "slack_dm_disabled" });
     await service.update(endpoint.id, { allowDirectMessages: true }, "owner-user");
     await service.revokeLink(endpoint.id, principal.id);
     await expect(resolveConnectorAssignments(db, binding)).resolves.toEqual([]);

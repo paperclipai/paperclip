@@ -181,7 +181,10 @@ export async function resolveSlackTaskAuthority(
   binding: SlackTaskBinding,
 ) {
   const registration = authorities.get(db);
-  if (!registration) throw forbidden("Slack task authority is unavailable");
+  if (!registration)
+    throw forbidden("Slack task authority is unavailable", {
+      code: "slack_task_authority_unavailable",
+    });
   const resolve = registration.resolve;
   const scope = matchingPreparationScope(db, binding);
   if (!scope) return resolve(binding);
@@ -204,7 +207,10 @@ export async function resolveSlackTaskAuthorization(
   binding: SlackTaskBinding,
 ): Promise<SlackTaskAuthorization> {
   const registration = authorities.get(db);
-  if (!registration) throw forbidden("Slack task authority is unavailable");
+  if (!registration)
+    throw forbidden("Slack task authority is unavailable", {
+      code: "slack_task_authority_unavailable",
+    });
   const authorize = registration.authorize ?? registration.resolve;
   const scope = matchingPreparationScope(db, binding);
   if (!scope) return authorize(binding);
@@ -265,7 +271,9 @@ async function loadSlackRunOrigin(db: Db, binding: SlackTaskBinding) {
         ),
       );
     if (!approved || !binding.identityContextId)
-      throw forbidden("Slack approval is not executing for this task");
+      throw forbidden("Slack approval is not executing for this task", {
+        code: "slack_approval_not_executing",
+      });
     const [[run], [context]] = await Promise.all([
       db
         .select(runIdentityTaskFields)
@@ -297,6 +305,7 @@ async function loadSlackRunOrigin(db: Db, binding: SlackTaskBinding) {
     )
       throw forbidden(
         "The accepted requester changed after Slack approval was requested",
+        { code: "slack_requester_changed" },
       );
     captured = { run, context };
   } else {
@@ -307,6 +316,7 @@ async function loadSlackRunOrigin(db: Db, binding: SlackTaskBinding) {
     )
       throw forbidden(
         "The accepted requester changed before the Slack operation executed",
+        { code: "slack_requester_changed" },
       );
   }
   if (
@@ -315,6 +325,7 @@ async function loadSlackRunOrigin(db: Db, binding: SlackTaskBinding) {
   )
     throw forbidden(
       "Slack tools require the bound task and an accepted linked user",
+      { code: "slack_task_binding_required" },
     );
   return { ...captured, sourceMessageId: await chatRunSourceMessageId(db, captured.run, { context: captured.context }) };
 }

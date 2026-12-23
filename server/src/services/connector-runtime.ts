@@ -183,7 +183,9 @@ export async function executeConnectorTool(
     entry.tools.some((tool) => tool.name === name),
   );
   if (!connector || !(await connector.resolve(db, binding)).length)
-    throw forbidden("This connector is no longer assigned or authorized");
+    throw forbidden("This connector is no longer assigned or authorized", {
+      code: "connector_not_authorized",
+    });
   return connector.execute(db, binding, name, value);
 }
 

@@ -5203,7 +5203,11 @@ export function createToolGatewayService(
       } catch (error) {
         if (error instanceof HttpError) {
           const details = asRecord(error.details) ?? {};
-          throw new ToolGatewayHttpError(error.status, error.message, typeof details.code === "string" ? details.code : "slack_operation_rejected", details);
+          const code =
+            typeof details.code === "string" && details.code.trim().length > 0
+              ? details.code.trim()
+              : "slack_operation_rejected";
+          throw new ToolGatewayHttpError(error.status, error.message, code, details);
         }
         throw error;
       }
@@ -8536,8 +8540,20 @@ export function createToolGatewayService(
   ): Promise<Record<string, unknown> | null> {
     if (tool.providerType === "paperclip_slack_chat") {
       if (!session.agentId || !session.runId || !session.issueId) throw new ToolGatewayHttpError(403, "Slack task binding required", "slack_task_required");
-      const authority = await resolveSlackTaskAuthority(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId });
-      return { endpointId: authority.endpoint.id, userId: authority.userId, revision: authority.revision, identityContextId: authority.identityContextId };
+      try {
+        const authority = await resolveSlackTaskAuthority(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId, approvedInvocationId: session.approvedSlackInvocationId });
+        return { endpointId: authority.endpoint.id, userId: authority.userId, revision: authority.revision, identityContextId: authority.identityContextId };
+      } catch (error) {
+        if (error instanceof HttpError) {
+          const details = asRecord(error.details) ?? {};
+          const code =
+            typeof details.code === "string" && details.code.trim().length > 0
+              ? details.code.trim()
+              : "slack_operation_rejected";
+          throw new ToolGatewayHttpError(error.status, error.message, code, details);
+        }
+        throw error;
+      }
     }
     if (
       (tool.providerType !== "mcp_remote_http" && tool.providerType !== "provider_rest"
