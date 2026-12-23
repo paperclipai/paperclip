@@ -5360,6 +5360,22 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
               execute: vi.fn(async (request: { args: string[] }) => {
                 const script = request.args[1] ?? "";
                 const tag = request.args[2] ?? "";
+                if (script.includes("base64")) {
+                  return {
+                    exitCode: 0,
+                    timedOut: false,
+                    stderr: "",
+                    stdout: Buffer.from(JSON.stringify({
+                      schema: "paperclip.runner.durable.state.v1",
+                      runnerInstanceId: fixture.native.runnerInstanceId,
+                      environmentLeaseId: fixture.runId,
+                      runId: fixture.runId,
+                      normalizedSessionId: fixture.native.normalizedSessionId,
+                      turnId: `turn-${fixture.runId}`,
+                      itemId: `item-${fixture.runId}`,
+                    })).toString("base64"),
+                  };
+                }
                 if (tag === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
                   return {
                     exitCode: 0,
@@ -5375,6 +5391,82 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
           } as never,
           bootstrapRetryLeaseOwner: claim!.leaseOwner,
         })).resolves.toBeDefined();
+        expect(existsSync(resolve(scoped, "control-plane"))).toBe(false);
+      } finally {
+        await rm(scoped, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      { label: "stop_failed", mode: "stop_failed" as const },
+      { label: "stop_unproven", mode: "stop_unproven" as const },
+    ])("fails closed with authority_indeterminate and quarantines local state when pre_turn remote runner stop returns $label", async ({ mode }) => {
+      const { fixture, execution, scoped, claim } = await seedTicketedRemoteBootstrapRetry(
+        mode,
+        { connectedPreTurn: true },
+      );
+      expect(claim).not.toBeNull();
+      try {
+        await expect(migrateRunnerdStateRootForExecution({
+          db: fixture.db,
+          execution,
+          allowVerifiedBackup: true,
+          allowLocalRecovery: false,
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: "/workspace",
+            environmentId: randomUUID(),
+            leaseId: fixture.runId,
+            providerKey: "daytona",
+            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sbx-retry" },
+            runner: {
+              execute: vi.fn(async (request: { args: string[] }) => {
+                const script = request.args[1] ?? "";
+                const tag = request.args[2] ?? "";
+                if (script.includes("base64")) {
+                  return {
+                    exitCode: 0,
+                    timedOut: false,
+                    stderr: "",
+                    stdout: Buffer.from(JSON.stringify({
+                      schema: "paperclip.runner.durable.state.v1",
+                      runnerInstanceId: fixture.native.runnerInstanceId,
+                      environmentLeaseId: fixture.runId,
+                      runId: fixture.runId,
+                      normalizedSessionId: fixture.native.normalizedSessionId,
+                      turnId: `turn-${fixture.runId}`,
+                      itemId: `item-${fixture.runId}`,
+                    })).toString("base64"),
+                  };
+                }
+                if (tag === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
+                  if (mode === "stop_unproven") {
+                    return { exitCode: 1, timedOut: false, stderr: "exec timeout", stdout: "" };
+                  }
+                  return {
+                    exitCode: 0,
+                    timedOut: false,
+                    stderr: "",
+                    stdout: `nonce\n1806\n2026-11-13T08:30:36.187Z\n${fixture.native.runnerInstanceId}\nlinux:abcd-1234:100\n`,
+                  };
+                }
+                if (tag === "paperclip-runner-recovery-check" && script.includes("kill -")) {
+                  return { exitCode: 1, timedOut: false, stderr: "signal failed", stdout: "" };
+                }
+                if (tag === "paperclip-runner-recovery-check") {
+                  return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+                }
+                if (tag === "paperclip-runner-recovery-signal") {
+                  return { exitCode: 1, timedOut: false, stderr: "signal failed", stdout: "" };
+                }
+                return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+              }),
+              syncIn: vi.fn(async () => undefined),
+            },
+          } as never,
+          bootstrapRetryLeaseOwner: claim!.leaseOwner,
+        })).rejects.toThrow("runner_state_identity_mismatch: authority_indeterminate");
         expect(existsSync(resolve(scoped, "control-plane"))).toBe(false);
       } finally {
         await rm(scoped, { recursive: true, force: true });

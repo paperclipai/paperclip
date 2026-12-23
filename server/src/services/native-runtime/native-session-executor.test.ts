@@ -25757,6 +25757,9 @@ describe("runnerd provider runtime wiring", () => {
       dbHasProviderEvent?: boolean;
       dbHasSessionCheckpoint?: boolean;
       sandboxProviderState?: Record<string, unknown>;
+      seedPriorMigrationStopProof?: boolean;
+      sandboxRunnerLifecycle?: string;
+      sandboxRunnerInstanceId?: string;
     } = {}) {
       const targetExecution = parseNativeExecutionInput({
         ...scopedNativeExecution(`scheduled-bootstrap-retry-${randomUUID()}`),
@@ -25771,13 +25774,13 @@ describe("runnerd provider runtime wiring", () => {
       const sandboxRunId = options.sandboxRunnerRunId ?? targetExecution.binding.runId;
       const sandboxRunnerState = {
         schema: "paperclip.runner.durable.state.v1",
-        runnerInstanceId: "attempt-1-runner",
+        runnerInstanceId: options.sandboxRunnerInstanceId ?? "attempt-1-runner",
         environmentLeaseId: "lease-attempt-1",
         runId: sandboxRunId,
         normalizedSessionId: targetExecution.session.normalizedSessionId!,
         turnId: `turn-${sandboxRunId}`,
         itemId: `item-${sandboxRunId}`,
-        lifecycle: "ready",
+        lifecycle: options.sandboxRunnerLifecycle ?? "ready",
         nextSourceSeq: 1,
         ackedSourceSeq: 0,
         lastControllerCommandSeq: 1,
@@ -25973,6 +25976,9 @@ describe("runnerd provider runtime wiring", () => {
           runnerExecutionTarget: target,
           bootstrapRetryLeaseOwner: leaseOwner,
         });
+        if (options.seedPriorMigrationStopProof) {
+          recordRemoteBootstrapRestartProof(targetExecution.binding.runId, "absent_confirmed", "attempt-1-runner");
+        }
 
         state.createBackend.mockClear();
         state.createTransport.mockClear();
@@ -26053,6 +26059,8 @@ describe("runnerd provider runtime wiring", () => {
       { label: "foreign runId", options: { sandboxRunnerRunId: "foreign-run-id" } },
       { label: "turn.start in processedCommands", options: { sandboxProcessedCommands: { c1: { commandId: "c1", commandType: "turn.start", status: "completed" } } } },
       { label: "turn.started in outbox", options: { sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }] } },
+      { label: "turn.started in outbox even when prior migration stop proof was recorded", options: { seedPriorMigrationStopProof: true, sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }] } },
+      { label: "turn.start in processedCommands even when prior migration stop proof was recorded", options: { seedPriorMigrationStopProof: true, sandboxProcessedCommands: { c1: { commandId: "c1", commandType: "turn.start", status: "completed" } } } },
       { label: "pendingTerminalDelivery set", options: { sandboxPendingTerminalDelivery: { eventId: "evt" } } },
       { label: "compactedCommandCount non-zero", options: { sandboxCompactedCommandCount: 1 } },
       { label: "live stale runner cannot be stopped", options: { sandboxRunnerAliveAndUnstoppable: true } },
@@ -26060,6 +26068,23 @@ describe("runnerd provider runtime wiring", () => {
       { label: "DB has sessionCheckpoint", options: { dbHasSessionCheckpoint: true } },
     ])("fails closed when $label", async ({ options }) => {
       await expect(runScheduledBootstrapRetryRestore(options)).rejects.toThrow("runner_harness_state_mismatch: resumed_");
+    });
+
+    it("fails closed on suspended unopened provider-state when outbox has turn.started even with prior migration proof", async () => {
+      await expect(runScheduledBootstrapRetryRestore({
+        seedPriorMigrationStopProof: true,
+        sandboxRunnerInstanceId: "attempt-3-runner",
+        sandboxRunnerLifecycle: "suspended",
+        sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }],
+        sandboxProviderState: {
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "prepared",
+          threadId: null,
+          providerSessionId: null,
+          activeProviderTurnId: null,
+          ambiguousTurnStartPending: false,
+        },
+      })).rejects.toThrow("runner_harness_state_mismatch: provider_identity_incomplete");
     });
   });
 
