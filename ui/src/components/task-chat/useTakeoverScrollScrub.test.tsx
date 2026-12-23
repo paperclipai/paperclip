@@ -517,4 +517,127 @@ describe("useTakeoverScrollScrub", () => {
     expect(takeover.dataset.scrubbedCompact).toBe("false");
     expect(body.style.maxHeight).toBe("");
   });
+
+  it("keeps takeover scrollable at the bottom of the thread under subpixel scroll rounding", () => {
+    flags.uiRefresh = true;
+    let resize!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    const { scroller, takeover, body, dock } = mountWithGeometry();
+    scroller!.scrollTop = 1199;
+    act(() => {
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    expect(takeover.style.overflow).toBe("");
+    expect(takeover.style.maxHeight).toBe("");
+    expect(body.style.overflow).toBe("");
+    expect(body.style.maxHeight).toBe("");
+
+    mockGeometry(takeover, { height: 480 });
+    mockGeometry(dock!, { height: 580 });
+    act(() => {
+      resize();
+    });
+    expect(scroller!.scrollTop).toBe(1800);
+  });
+
+  it("lets a scrollable takeover card scroll when wheeling at a scrollable descendant's boundary", () => {
+    const { scroller, takeover, body } = mountWithGeometry();
+    takeover.style.overflowY = "auto";
+    mockGeometry(takeover, { clientHeight: 300, scrollHeight: 520, height: 300 });
+    takeover.scrollTop = 0;
+
+    const textarea = document.createElement("textarea");
+    textarea.style.overflowY = "auto";
+    mockGeometry(textarea, { clientHeight: 120, scrollHeight: 180, height: 120 });
+    textarea.scrollTop = 60;
+    body.appendChild(textarea);
+
+    const wheelDown = new WheelEvent("wheel", { deltaY: 60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(wheelDown);
+    });
+    expect(wheelDown.defaultPrevented).toBe(false);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    takeover.scrollTop = 100;
+    textarea.scrollTop = 0;
+    const wheelUpMid = new WheelEvent("wheel", { deltaY: -60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(wheelUpMid);
+    });
+    expect(wheelUpMid.defaultPrevented).toBe(false);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    takeover.scrollTop = 0;
+    const wheelUpTop = new WheelEvent("wheel", { deltaY: -60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(wheelUpTop);
+    });
+    expect(wheelUpTop.defaultPrevented).toBe(true);
+    expect(scroller!.scrollTop).toBe(1200);
+  });
+
+  it("clears scrub overflow locks immediately on keyboard focus inside a partially scrubbed card", () => {
+    const { scroller, takeover, body } = mountWithGeometry();
+    const textarea = document.createElement("textarea");
+    body.appendChild(textarea);
+
+    act(() => {
+      scroller!.scrollTop = 1170;
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+    expect(body.inert).toBe(false);
+
+    act(() => {
+      textarea.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(takeover.style.overflow).toBe("");
+    expect(takeover.style.maxHeight).toBe("");
+    expect(body.style.overflow).toBe("");
+    expect(body.style.maxHeight).toBe("");
+  });
+
+  it("defers focus expansion during a pointer click on a partially scrubbed card until click finishes", () => {
+    const { scroller, takeover, body } = mountWithGeometry();
+    const optionButton = document.createElement("button");
+    optionButton.type = "button";
+    let overflowDuringClick = "";
+    optionButton.addEventListener("click", () => {
+      overflowDuringClick = takeover.style.overflow;
+    });
+    body.appendChild(optionButton);
+
+    act(() => {
+      scroller!.scrollTop = 1170;
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+
+    act(() => {
+      optionButton.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      optionButton.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      optionButton.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+
+    act(() => {
+      optionButton.dispatchEvent(new Event("pointerup", { bubbles: true }));
+      optionButton.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+
+    act(() => {
+      optionButton.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(overflowDuringClick).toBe("hidden");
+    expect(takeover.style.overflow).toBe("");
+    expect(takeover.style.maxHeight).toBe("");
+    expect(body.style.overflow).toBe("");
+    expect(body.style.maxHeight).toBe("");
+  });
 });
