@@ -176,10 +176,16 @@ import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, n
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
-import { admitUnclaimedNativeBootstrapRetry, admitUnconnectedContinuationRetry } from "./native-bootstrap-retry.js";
+import {
+  admitPreProviderRemoteBootstrapRetry,
+  admitUnclaimedNativeBootstrapRetry,
+  admitUnconnectedContinuationRetry,
+  hasScheduledRemoteBootstrapRetryProofInDb,
+} from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
-  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap, unconnectedAuthorityRefusals,
+  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap, runnerJournalProvesNoProviderTurn,
+  unconnectedAuthorityRefusals,
   type UnconnectedAuthorityRelaunchRefusal,
   type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
@@ -8160,11 +8166,55 @@ async function migrateRunnerdStateRoot(input: {
         && await retireNeverOpenedCandidateRunRoot(input.execution, scoped)) return;
       if (!input.restartRecovery && !input.retainedWarmOwnerRunId && input.bootstrapRetryLeaseOwner
         && input.runnerExecutionTarget?.kind === "remote"
-        && runnerdAuthorityLifecycle(scoped, identity) === "absent"
-        && await admitUnclaimedNativeBootstrapRetry({ db: input.db, execution: input.execution,
-          leaseOwner: input.bootstrapRetryLeaseOwner, preparedExecutionAdmission: input.preparedExecutionAdmission,
-          localStateContents: readBoundedNativeFile(resolve(scoped, "control-plane", "control-plane-state.json"),
-            8 * 1024 * 1024, "native_runner_checkpoint_invalid").toString("utf8") })) return;
+        && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
+        const localStateContents = readBoundedNativeFile(
+          resolve(scoped, "control-plane", "control-plane-state.json"),
+          8 * 1024 * 1024,
+          "native_runner_checkpoint_invalid",
+        ).toString("utf8");
+        if (await admitUnclaimedNativeBootstrapRetry({
+          db: input.db,
+          execution: input.execution,
+          leaseOwner: input.bootstrapRetryLeaseOwner,
+          preparedExecutionAdmission: input.preparedExecutionAdmission,
+          localStateContents,
+        })) {
+          return;
+        }
+        const taskLeaseTarget = input.runnerExecutionTarget;
+        const preProviderBootstrap = await admitPreProviderRemoteBootstrapRetry({
+          db: input.db,
+          execution: input.execution,
+          leaseOwner: input.bootstrapRetryLeaseOwner,
+          preparedExecutionAdmission: input.preparedExecutionAdmission,
+          localStateContents,
+          expectedEnvironmentLeaseId: (
+            taskLeaseTarget?.kind === "remote" && taskLeaseTarget.transport === "sandbox" && taskLeaseTarget.runnerTask
+              ? taskLeaseTarget.leaseId
+              : undefined
+          ) ?? input.execution.binding.executionWorkspaceId,
+        });
+        if (preProviderBootstrap) {
+          const target = input.runnerExecutionTarget;
+          const remoteSandbox = target.kind === "remote" && target.transport === "sandbox" && !target.runnerTask;
+          if (remoteSandbox && target.runner && target.sandboxLeaseAcquisition?.providerLeaseId
+            && target.sandboxLeaseAcquisition.outcome !== "replacement") {
+            const stopOutcome = await stopStaleRemoteRunnerBeforeBootstrap({ ...input, identity });
+            recordRemoteBootstrapRestartProof(
+              input.execution.binding.runId,
+              stopOutcome,
+              preProviderBootstrap.runnerInstanceId,
+            );
+            if (preProviderBootstrap.kind === "pre_turn" && (stopOutcome === "stop_failed" || stopOutcome === "stop_unproven")) {
+              quarantineRunnerdStateRoot(scoped, "identity_indeterminate");
+              throw new Error("runner_state_identity_mismatch: authority_indeterminate");
+            }
+          }
+          scrubRunnerdQuarantineLaunchState(scoped);
+          archiveRunnerdStateKeepingBackup(scoped);
+          return;
+        }
+      }
       if (!input.restartRecovery
         && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
         && identity.environmentLeaseId === taskTarget.leaseId
@@ -8761,10 +8811,17 @@ export function noteRemoteBootstrapRestartProven(runId: string, stopped: "absent
 type RemoteBootstrapRestartProofOutcome = Awaited<ReturnType<typeof stopStaleRemoteRunnerBeforeBootstrap>>;
 const REMOTE_BOOTSTRAP_RESTART_PROOF_OUTCOME_LIMIT = 1_000;
 const remoteBootstrapRestartProofOutcomes = new Map<string, RemoteBootstrapRestartProofOutcome>();
+const provenRemoteBootstrapRestartRunnerIds = new Map<string, Set<string>>();
+const remoteScheduledBootstrapRetryProofs = new Map<string, string>();
 
 export function recordRemoteBootstrapRestartProof(runId: string,
-  stopped: RemoteBootstrapRestartProofOutcome): boolean {
+  stopped: RemoteBootstrapRestartProofOutcome,
+  runnerInstanceId?: string): boolean {
+  const priorRunnerIds = provenRemoteBootstrapRestarts.has(runId)
+    ? provenRemoteBootstrapRestartRunnerIds.get(runId)
+    : undefined;
   provenRemoteBootstrapRestarts.delete(runId);
+  provenRemoteBootstrapRestartRunnerIds.delete(runId);
   remoteBootstrapRestartProofOutcomes.delete(runId);
   remoteBootstrapRestartProofOutcomes.set(runId, stopped);
   if (remoteBootstrapRestartProofOutcomes.size > REMOTE_BOOTSTRAP_RESTART_PROOF_OUTCOME_LIMIT) {
@@ -8773,6 +8830,11 @@ export function recordRemoteBootstrapRestartProof(runId: string,
   }
   if (stopped !== "absent_confirmed" && stopped !== "stopped" && stopped !== "killed") return false;
   provenRemoteBootstrapRestarts.set(runId, stopped);
+  if (typeof runnerInstanceId === "string" && runnerInstanceId.length > 0) {
+    const nextRunnerIds = new Set(priorRunnerIds);
+    nextRunnerIds.add(runnerInstanceId);
+    provenRemoteBootstrapRestartRunnerIds.set(runId, nextRunnerIds);
+  }
   return true;
 }
 
@@ -8787,28 +8849,58 @@ const claimTimeRemoteBootstrapProofs = new Map<string, string>();
 export async function captureClaimTimeRemoteBootstrapProof(input: {
   db: Pick<Db, "select">;
   execution: NativeExecutionInput;
+  preparedExecutionAdmission?: NativePreparedExecutionAdmission;
+  bootstrapRetryLeaseOwner?: string;
   restartRecovery?: NativeRestartRecoveryClaim;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
 }): Promise<void> {
   const runId = input.execution.binding.runId;
   claimTimeRemoteBootstrapProofs.delete(runId);
+  remoteScheduledBootstrapRetryProofs.delete(runId);
   const target = input.runnerExecutionTarget;
-  if (input.restartRecovery?.kind !== "bootstrap_incomplete" || input.restartRecovery.runId !== runId
-    || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask) return;
-  const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(input.db, input.execution.binding,
-    nativeSessionKey(input.execution));
-  if (evidence) claimTimeRemoteBootstrapProofs.set(runId, evidence.runnerInstanceId);
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask) return;
+  if (input.restartRecovery?.kind === "bootstrap_incomplete" && input.restartRecovery.runId === runId) {
+    const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(input.db, input.execution.binding,
+      nativeSessionKey(input.execution));
+    if (evidence) claimTimeRemoteBootstrapProofs.set(runId, evidence.runnerInstanceId);
+    return;
+  }
+  if (!input.restartRecovery && input.bootstrapRetryLeaseOwner) {
+    const scheduled = await hasScheduledRemoteBootstrapRetryProofInDb({
+      db: input.db as Db,
+      execution: input.execution,
+      leaseOwner: input.bootstrapRetryLeaseOwner,
+      preparedExecutionAdmission: input.preparedExecutionAdmission,
+    });
+    if (!scheduled) return;
+    remoteScheduledBootstrapRetryProofs.set(runId, input.bootstrapRetryLeaseOwner);
+    const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(input.db, input.execution.binding,
+      nativeSessionKey(input.execution));
+    if (evidence) claimTimeRemoteBootstrapProofs.set(runId, evidence.runnerInstanceId);
+  }
 }
 
 export function claimTimeRemoteBootstrapProofHolds(runId: string, runnerInstanceId: unknown): boolean {
   return typeof runnerInstanceId === "string" && claimTimeRemoteBootstrapProofs.get(runId) === runnerInstanceId;
 }
 
-export function hasRemoteBootstrapRestartProof(runId: string): boolean {
-  return provenRemoteBootstrapRestarts.has(runId);
+export function hasRemoteBootstrapRestartProof(runId: string, runnerInstanceId?: unknown): boolean {
+  if (!provenRemoteBootstrapRestarts.has(runId)) return false;
+  if (typeof runnerInstanceId !== "string" || runnerInstanceId.length === 0) return true;
+  const scopedRunnerIds = provenRemoteBootstrapRestartRunnerIds.get(runId);
+  if (!scopedRunnerIds) return true;
+  return scopedRunnerIds.has(runnerInstanceId);
+}
+
+export function hasScheduledRemoteBootstrapRetryProof(runId: string, leaseOwner: unknown): boolean {
+  return typeof leaseOwner === "string"
+    && leaseOwner.length > 0
+    && remoteScheduledBootstrapRetryProofs.get(runId) === leaseOwner;
 }
 
 export function takeRemoteBootstrapRestartProof(runId: string): boolean {
+  provenRemoteBootstrapRestartRunnerIds.delete(runId);
+  remoteScheduledBootstrapRetryProofs.delete(runId);
   return provenRemoteBootstrapRestarts.delete(runId);
 }
 
@@ -13890,6 +13982,7 @@ export async function executePaperclipNativeSession(input: {
         if (nativeSessionStartups.get(runId) === startup) {
           nativeSessionStartups.delete(runId);
           setNativeExecutionActive(runId, false);
+          takeRemoteBootstrapRestartProof(runId);
         }
       }
       if (startupUnsettled) throw new NativeStartupCleanupPendingError(startup.executionContext!.id,
@@ -21388,6 +21481,7 @@ export async function createRunnerdBackend(input: {
   execution: NativeExecutionInput;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
+  leaseOwner?: string;
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   restartRecovery?: NativeRestartRecoveryClaim;
   recoveryPurpose?: "execution" | "stop_cleanup";
@@ -21491,6 +21585,7 @@ export async function createRunnerdBackend(input: {
         onLog: input.onLog,
         restartRecovery: input.restartRecovery,
         runnerExecutionTarget: input.runnerExecutionTarget,
+        bootstrapRetryLeaseOwner: input.leaseOwner,
       })).binding;
     }
     input.executionContext?.signal.throwIfAborted();
@@ -23325,13 +23420,20 @@ async function createRunnerdBackendWithinSessionClaim(
    * this invocation's archived rotation snapshot; every other caller,
    * including close checkpointing, must inspect the live Runner state.
    */
-  const provenOwnBootstrapRestart = (runId: string | null | undefined) =>
-    input.restartRecovery?.kind === "bootstrap_incomplete"
+  const provenOwnBootstrapRestart = (runId: string | null | undefined, runnerInstanceId?: unknown) =>
+    (input.restartRecovery?.kind === "bootstrap_incomplete"
+      || (!input.restartRecovery && hasScheduledRemoteBootstrapRetryProof(input.execution.binding.runId, input.leaseOwner)))
     && runId === input.execution.binding.runId
-    && hasRemoteBootstrapRestartProof(input.execution.binding.runId);
-  const restartableBootstrapState = (state: { incompleteReason: string | null; notSuspendedRunId?: string | null }) =>
-    (state.incompleteReason === "not_suspended" || state.incompleteReason === "provider_unopened")
-    && provenOwnBootstrapRestart(state.notSuspendedRunId);
+    && hasRemoteBootstrapRestartProof(input.execution.binding.runId, runnerInstanceId);
+  const restartableBootstrapState = (state: {
+    incompleteReason: string | null;
+    notSuspendedRunId?: string | null;
+    verifiedBootstrapRestart?: boolean;
+    verifiedRunnerInstanceId?: unknown;
+  }) =>
+    state.verifiedBootstrapRestart === true
+    && (state.incompleteReason === "not_suspended" || state.incompleteReason === "provider_unopened")
+    && provenOwnBootstrapRestart(state.notSuspendedRunId, state.verifiedRunnerInstanceId);
   /**
    * A controller detached mid-bootstrap can stop after staging launch files
    * into the session root but before launching its Runner. The launch writes
@@ -23345,37 +23447,74 @@ async function createRunnerdBackendWithinSessionClaim(
     const probe = await remoteCommandRunner.execute({
       command: "sh",
       args: ["-c",
-        // An archived authority epoch holds a real session's Runner state, so
-        // any Runner state or launch marker anywhere under the root fails closed.
-        'set -eu; test -d "$1" && test ! -L "$1" || exit 1; for path in "$2" "$3" "$1/authority-epochs"; do if test -e "$path" || test -L "$path"; then exit 1; fi; done; found=$(find "$1" \\( -name runner-state.json -o -name runner-process.identity \\) -print); test -z "$found"',
+        // An archived authority epoch holds a real session's Runner state, and a
+        // provider-state file can hold an opened provider thread even without a
+        // runner journal, so any Runner/provider state or launch marker anywhere
+        // under the root fails closed.
+        'set -eu; test -d "$1" && test ! -L "$1" || exit 1; for path in "$2" "$3" "$4" "$1/authority-epochs"; do if test -e "$path" || test -L "$path"; then exit 1; fi; done; found=$(find "$1" \\( -name runner-state.json -o -name runner-process.identity -o -name "*-provider-state*.json" \\) -print); test -z "$found"',
         "paperclip-runner-unlaunched-bootstrap", remoteSessionRoot,
-        posix.join(remoteStateDirectory, "runner-state.json"), posix.join(remoteStateDirectory, "runner-process.identity")],
+        posix.join(remoteStateDirectory, "runner-state.json"), posix.join(remoteStateDirectory, "runner-process.identity"),
+        posix.join(remoteStateDirectory, runnerProviderStateFilename(input.execution))],
       bypassSession: true,
       timeoutMs: 10_000,
     }).catch(() => null);
     return probe?.exitCode === 0 && !probe.timedOut;
   };
-  const inspectOwnUnpreparedBootstrap = async (): Promise<string | null> => {
+  const inspectOwnUnpreparedBootstrap = async (): Promise<{ runId: string; runnerInstanceId?: unknown } | null> => {
     const runId = input.execution.binding.runId;
+    const bootstrapIncomplete = input.restartRecovery?.kind === "bootstrap_incomplete" && input.restartRecovery.runId === runId;
+    const scheduledBootstrapRetry = !input.restartRecovery
+      && hasScheduledRemoteBootstrapRetryProof(runId, input.leaseOwner);
     if (!remoteCommandRunner || !remoteStateDirectory || archivedRotationRunnerStatePath
-      || input.restartRecovery?.kind !== "bootstrap_incomplete" || input.restartRecovery.runId !== runId
+      || (!bootstrapIncomplete && !scheduledBootstrapRetry)
       || harnessBackupCandidates(root).some(candidate => existsSync(resolve(candidate, "manifest.json")))) return null;
     const runnerState = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory })
       .then(record, () => null);
     if (!runnerState && await remoteBootstrapNeverLaunchedRunner()) {
       recordRemoteBootstrapRestartProof(runId, "absent_confirmed");
       await input.onLog?.("stdout", "[paperclip-runner] The interrupted bootstrap never started its runner; restarting the bootstrap.\n");
-      return provenOwnBootstrapRestart(runId) ? runId : null;
+      return provenOwnBootstrapRestart(runId) ? { runId } : null;
     }
-    if (!runnerState || runnerState.runnerInstanceId !== input.runnerInstanceId || runnerState.runId !== runId
+    if (!runnerState || runnerState.runId !== runId
       || runnerState.normalizedSessionId !== nativeSessionKey(input.execution)
       || typeof runnerState.lifecycle !== "string" || runnerState.lifecycle === "suspended") return null;
-    if (!hasRemoteBootstrapRestartProof(runId) && !((remoteRunnerStateNeverConnected(runnerState)
-      || claimTimeRemoteBootstrapProofHolds(runId, runnerState.runnerInstanceId))
-      && recordRemoteBootstrapRestartProof(runId, await stopStaleRemoteRunnerBeforeBootstrap({
-        execution: input.execution, runnerExecutionTarget: input.runnerExecutionTarget, identity: runnerState, onLog: input.onLog,
-      })))) return null;
-    return provenOwnBootstrapRestart(runId) ? runId : null;
+    if (bootstrapIncomplete) {
+      if (runnerState.runnerInstanceId !== input.runnerInstanceId) return null;
+      if (!hasRemoteBootstrapRestartProof(runId, runnerState.runnerInstanceId) && !((remoteRunnerStateNeverConnected(runnerState)
+        || claimTimeRemoteBootstrapProofHolds(runId, runnerState.runnerInstanceId))
+        && recordRemoteBootstrapRestartProof(runId, await stopStaleRemoteRunnerBeforeBootstrap({
+          execution: input.execution, runnerExecutionTarget: input.runnerExecutionTarget, identity: runnerState, onLog: input.onLog,
+        }), String(runnerState.runnerInstanceId)))) return null;
+    } else {
+      if (!runnerJournalProvesNoProviderTurn(runnerState, {
+        runId,
+        normalizedSessionId: nativeSessionKey(input.execution),
+      })) {
+        takeRemoteBootstrapRestartProof(runId);
+        return null;
+      }
+      if (!hasRemoteBootstrapRestartProof(runId, runnerState.runnerInstanceId)
+        && !recordRemoteBootstrapRestartProof(runId, await stopStaleRemoteRunnerBeforeBootstrap({
+          execution: input.execution, runnerExecutionTarget: input.runnerExecutionTarget, identity: runnerState, onLog: input.onLog,
+        }), String(runnerState.runnerInstanceId))) return null;
+      try {
+        const providerState = await readRemoteRunnerProviderState({
+          runner: remoteCommandRunner,
+          stateDirectory: remoteStateDirectory,
+          execution: input.execution,
+        });
+        if (!remoteProviderStateNeverOpened(input.execution, providerState)) {
+          takeRemoteBootstrapRestartProof(runId);
+          return null;
+        }
+      } catch {
+        takeRemoteBootstrapRestartProof(runId);
+        return null;
+      }
+    }
+    return provenOwnBootstrapRestart(runId, runnerState.runnerInstanceId)
+      ? { runId, runnerInstanceId: runnerState.runnerInstanceId }
+      : null;
   };
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
@@ -23386,6 +23525,8 @@ async function createRunnerdBackendWithinSessionClaim(
     providerSessionIdentity: Record<string, unknown> | null;
     incompleteReason: "unavailable" | "not_suspended" | "provider_unopened" | null;
     notSuspendedRunId?: string | null;
+    verifiedBootstrapRestart?: boolean;
+    verifiedRunnerInstanceId?: unknown;
   }> => {
     const activeRemoteCommandRunner = runnerOverride ?? remoteCommandRunner;
     if (!activeRemoteCommandRunner || !remoteStateDirectory) {
@@ -23449,14 +23590,16 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     }
     if (inspected.exitCode !== 0 || inspected.timedOut) {
-      const unpreparedBootstrapRunId = source === "host_preparation" ? await inspectOwnUnpreparedBootstrap() : null;
-      if (unpreparedBootstrapRunId) {
+      const unpreparedBootstrap = source === "host_preparation" ? await inspectOwnUnpreparedBootstrap() : null;
+      if (unpreparedBootstrap) {
         return {
           complete: false,
           runnerState: null,
           providerSessionIdentity: null,
           incompleteReason: "not_suspended",
-          notSuspendedRunId: unpreparedBootstrapRunId,
+          notSuspendedRunId: unpreparedBootstrap.runId,
+          verifiedBootstrapRestart: true,
+          verifiedRunnerInstanceId: unpreparedBootstrap.runnerInstanceId,
         };
       }
       return {
@@ -23483,6 +23626,34 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerState.runnerInstanceId !== expectedHarnessRunnerInstanceId ||
       runnerState.normalizedSessionId !== nativeSessionKey(input.execution)
     ) {
+      if (
+        source === "host_preparation"
+        && runnerState.runId === input.execution.binding.runId
+        && runnerState.normalizedSessionId === nativeSessionKey(input.execution)
+        && runnerState.lifecycle !== "suspended"
+        && !input.restartRecovery
+        && hasScheduledRemoteBootstrapRetryProof(input.execution.binding.runId, input.leaseOwner)
+      ) {
+        const providerState = await readRemoteRunnerProviderState({
+          runner: activeRemoteCommandRunner,
+          stateDirectory: remoteStateDirectory,
+          execution: input.execution,
+        }).catch(() => null);
+        if (providerState && remoteProviderStateNeverOpened(input.execution, providerState)) {
+          const unpreparedBootstrap = await inspectOwnUnpreparedBootstrap();
+          if (unpreparedBootstrap) {
+            return {
+              complete: false,
+              runnerState: null,
+              providerSessionIdentity: null,
+              incompleteReason: "not_suspended",
+              notSuspendedRunId: unpreparedBootstrap.runId,
+              verifiedBootstrapRestart: true,
+              verifiedRunnerInstanceId: unpreparedBootstrap.runnerInstanceId,
+            };
+          }
+        }
+      }
       throw new Error("runner_harness_state_mismatch: runner_identity");
     }
     const stagedReadyCleanup =
@@ -23500,15 +23671,17 @@ async function createRunnerdBackendWithinSessionClaim(
       }).ok;
     if (runnerState.lifecycle !== "suspended" && !stagedReadyCleanup) {
       const notSuspendedRunId = typeof runnerState.runId === "string" ? runnerState.runId : null;
-      if (source === "host_preparation" && notSuspendedRunId === input.execution.binding.runId) {
-        await inspectOwnUnpreparedBootstrap();
-      }
+      const unpreparedBootstrap = source === "host_preparation" && notSuspendedRunId === input.execution.binding.runId
+        ? await inspectOwnUnpreparedBootstrap()
+        : null;
       return {
         complete: false,
         runnerState: null,
         providerSessionIdentity: null,
         incompleteReason: "not_suspended",
         notSuspendedRunId,
+        verifiedBootstrapRestart: unpreparedBootstrap !== null && unpreparedBootstrap.runId === notSuspendedRunId,
+        verifiedRunnerInstanceId: unpreparedBootstrap?.runnerInstanceId,
       };
     }
     if (recoveredArchivedEpoch) {
@@ -23536,14 +23709,28 @@ async function createRunnerdBackendWithinSessionClaim(
       providerState,
     });
     if (!providerSessionIdentityIsPresent(providerSessionIdentity)) {
+      const runnerRunId = typeof runnerState.runId === "string" ? runnerState.runId : null;
+      const runnerInstId = runnerState.runnerInstanceId;
+      const scheduledJournalSafe =
+        input.restartRecovery?.kind === "bootstrap_incomplete"
+        || runnerJournalProvesNoProviderTurn(runnerState, {
+          runId: input.execution.binding.runId,
+          normalizedSessionId: nativeSessionKey(input.execution),
+        });
+      if (!scheduledJournalSafe && !input.restartRecovery) {
+        takeRemoteBootstrapRestartProof(input.execution.binding.runId);
+      }
       if (source === "host_preparation" && remoteProviderStateNeverOpened(input.execution, providerState)
-        && provenOwnBootstrapRestart(typeof runnerState.runId === "string" ? runnerState.runId : null)) {
+        && scheduledJournalSafe
+        && provenOwnBootstrapRestart(runnerRunId, runnerInstId)) {
         return {
           complete: false,
           runnerState: null,
           providerSessionIdentity: null,
           incompleteReason: "provider_unopened",
           notSuspendedRunId: input.execution.binding.runId,
+          verifiedBootstrapRestart: true,
+          verifiedRunnerInstanceId: runnerInstId,
         };
       }
       const restartRefusal = source === "host_preparation" ? remoteBootstrapRestartRefusalDiagnostic({
