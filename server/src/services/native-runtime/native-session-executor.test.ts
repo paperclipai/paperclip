@@ -9254,14 +9254,11 @@ describe("stopped native conversation physical cleanup", () => {
             await expect(cancelNativeSession(run.id, "Operator stop", { db: fixture.db })).resolves.toMatchObject({ dispatched: false });
             expect(fixture.getResultJson().nativeCancellation).toMatchObject({ dispatchState: "acknowledged",
               stoppedOwnerEvidence: { runId: run.id, stateFingerprint: expect.any(String) }, acknowledgementAuditId: expect.any(String) });
-            // The proven-dead hold is released with the acknowledgement, so the
-            // caller's terminal write (ownership not held) can settle the run.
             expect(isNativeRunnerOwnershipHeld(fixture.getRun())).toBe(false);
             expect(fixture.getRun().errorCode).toBe(NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE);
           } else {
             await expect(cancelNativeSession(run.id, "Operator stop", { db: fixture.db })).rejects.toBeInstanceOf(NativeRunnerOwnershipUnverifiedError);
             expect((fixture.getResultJson().nativeCancellation as any)?.dispatchState).not.toBe("acknowledged");
-            // Live, unknown, remote and changed owners keep their hold.
             expect(isNativeRunnerOwnershipHeld(fixture.getRun())).toBe(true);
           }
           return;
@@ -9278,8 +9275,6 @@ describe("stopped native conversation physical cleanup", () => {
         if (mode === "changed_state") await writeFile(runnerPath, "{}");
         const kill = mode === "changed_pid" ? vi.spyOn(process, "kill").mockReturnValue(true) : null;
         try {
-          // The continuation proof type does not expose revalidate; the
-          // cancellation proof (and the continuation lineage prover) do.
           expect((proof as { revalidate: () => boolean }).revalidate()).toBe(!["changed_state", "changed_pid"].includes(mode));
           if (purpose === "continuation") expect(proof!.retire()).toBe(["stopped", "replacement", "normalized_session_receipt", "live_lease", "controller_lease", "unknown_host", "lease_changed", "missing_lease"].includes(mode));
         } finally { kill?.mockRestore(); }
@@ -10316,8 +10311,6 @@ function cancellationDb(options?: {
       where: () => {
         updates.push({ table, values });
         if (table === nativeRunFinalizations && coordinator) Object.assign(coordinator, values);
-        // Persist hold columns so callers observe the run row the next
-        // terminal write would actually evaluate.
         if (table === heartbeatRuns) for (const key of ["errorCode", "nativePhase"] as const)
           if (key in values) (initialRun as Record<string, unknown>)[key] = values[key];
         const updatesResultJson = "resultJson" in values;
@@ -12545,9 +12538,6 @@ describe("native session cancellation", () => {
       auditId: "native-cancellation-audit",
     });
 
-    // Two run-row locks (intent + acknowledgement transactions) plus the
-    // coordinator NOWAIT lock the acknowledgement takes to revalidate the
-    // stopped-owner proof under the same transaction.
     expect(persistence.getForUpdateCount()).toBe(3);
     const cancellationUpdate = persistence.updates
       .filter((entry) => "resultJson" in entry.values)
