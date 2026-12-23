@@ -20,7 +20,6 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_DEPLOYMENT_EXPOSURE` | `private` | Exposure policy when deployment mode is `authenticated` |
 | `PAPERCLIP_API_URL` | (auto-derived) | Paperclip API base URL. When set externally (e.g., via Kubernetes ConfigMap, load balancer, or reverse proxy), the server preserves the value instead of deriving it from the listen host and port. Useful for deployments where the public-facing URL differs from the local bind address. |
 | `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` | (Paperclip public origin) | Optional HTTPS origin for native chat provider webhooks when ingress and Paperclip use different hosts. Must have no credentials, path, query, or fragment; invalid configuration refuses startup. Used only for provider callback URLs, not app links, authentication, trusted hosts, or identity confirmation. In `authenticated` mode with `private` exposure, also add the ingress hostname to `PAPERCLIP_ALLOWED_HOSTNAMES`. Otherwise the private-hostname guard rejects provider callbacks with 403 before they reach the webhook route. The guard reads `X-Forwarded-Host` before `Host`, so a reverse proxy that rewrites `Host` but forwards the original `X-Forwarded-Host` still gets 403. |
-| `PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL` | (Paperclip public origin) | Optional HTTPS origin, with no port, for the company workload identity issuers (`/oidc/companies/{companyId}`) that outside clouds and authorization servers verify: AWS role connections and workload identity sign-in. Set it when the instance is private and only the issuer documents are published. When set, it is used as is: an invalid value (`http`, a port, a loopback host) turns signing off rather than falling back to the instance address. Changing it changes every issuer, so each trusting cloud or authorization server must be updated. In `authenticated` mode with `private` exposure, also add its hostname to `PAPERCLIP_ALLOWED_HOSTNAMES`. See [Private instance with a public issuer](#private-instance-with-a-public-issuer). |
 | `PAPERCLIP_RUNNER_PUBLIC_URL` | (unset) | Explicit `wss://` base URL used only when a remote `paperclip_runner` target dials Paperclip directly. Paperclip appends `/api/runner/v1/connect/<runId>`; the reverse proxy must forward WebSocket upgrades for that route. This value is never inferred from request headers. Daytona ignores it and uses provider ingress. |
 | `PAPERCLIP_RUNNER_CA_BUNDLE_PATH` | (unset) | Optional PEM CA bundle for direct runner WSS. Platform roots remain enabled. There is no insecure TLS bypass. |
 | `PAPERCLIP_RUNNER_REMOTE_BINARY_PATH` | (host build) | Host-local path to a `paperclip-runnerd` artifact built for the remote target OS and architecture. Required when Paperclip and the remote sandbox do not share a compatible platform; build metadata and the required transport mode are verified before launch. When the sandbox image already has a `paperclip-runnerd` with the same SHA-256, Paperclip uses that copy and does not upload this file. |
@@ -40,21 +39,6 @@ runs retain their recovery path. The deprecated `enableRunnerPreviewIngress`
 key remains accepted in stored and managed configuration for version-skew
 compatibility, but it has no runtime effect. The setting has no effect on
 legacy adapters or callback bridges.
-
-### Private instance with a public issuer
-
-Workload identity issuers live under `/oidc/companies/{companyId}` and are built
-from the instance's public address. A private instance can publish only them: set
-`PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL=https://identity.example.com` and have
-that host forward only these unauthenticated GET routes, without redirects:
-
-- `/oidc/companies/{companyId}/.well-known/openid-configuration`
-- `/oidc/companies/{companyId}/jwks.json`
-
-Both documents hold only public keys. Keep edge caching at five minutes or less,
-and purge it after an emergency key rotation. Set the variable before any cloud
-or authorization server registers an issuer; changing it later stops signing
-until each one trusts the new issuer.
 
 ### Webhook-only chat ingress
 

@@ -137,19 +137,6 @@ describe("company workload identity issuer", () => {
     }
   });
 
-  it("uses a dedicated issuer address when set, and never falls back from an invalid one", () => {
-    try {
-      vi.stubEnv("PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL", "https://identity.example.com/");
-      expect(workloadIdentityIssuerOrigin()).toEqual({ available: true, origin: "https://identity.example.com" });
-      vi.stubEnv("PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL", "http://identity.example.com");
-      expect(workloadIdentityIssuerOrigin()).toEqual({ available: false, reason: "not_https" });
-      vi.stubEnv("PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL", "  ");
-      expect(workloadIdentityIssuerOrigin()).toEqual({ available: true, origin: ORIGIN });
-    } finally {
-      vi.stubEnv("PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL", "");
-    }
-  });
-
   it("publishes nothing until a company uses it, then converges on one key", async () => {
     const companyId = await company();
     const app = express().use(workloadIdentityPublicRoutes(db));

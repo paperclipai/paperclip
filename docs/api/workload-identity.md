@@ -24,9 +24,7 @@ is also `404` unless the instance has a public HTTPS address with no port that
 isn't a loopback host, because an outside cloud can't use any other issuer.
 Responses are cacheable for five minutes.
 
-The issuer is `https://{instance}/oidc/companies/{companyId}`, where
-`{instance}` is `PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL` when it is set, and
-otherwise the instance's public address. Tokens have
+The issuer is `https://{instance}/oidc/companies/{companyId}`. Tokens have
 `sub` set to `connection:{connectionId}`, an `aud` chosen by the connection
 type, and a lifetime of five minutes. A disabled, archived or switched-off connection gets no token, so
 turning a connection off stops new tokens at once. A draft can get one, so

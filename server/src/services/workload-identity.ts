@@ -45,15 +45,8 @@ export function setWorkloadIdentityConfiguredPublicOrigin(origin: string | null 
   configuredPublicOrigin = origin?.trim() || null;
 }
 
-/** The instance's own public address, which a dedicated issuer address never replaces. */
-export function instancePublicOrigin(): string | null {
-  return runtimePublicOrigin() ?? configuredPublicOrigin;
-}
-
-/** A dedicated issuer address lets a private instance publish only its keys; when set, it never falls back. */
 export function workloadIdentityPublicOrigin(): string | null {
-  const dedicatedOrigin = process.env.PAPERCLIP_WORKLOAD_IDENTITY_PUBLIC_URL?.trim();
-  return dedicatedOrigin || instancePublicOrigin();
+  return runtimePublicOrigin() ?? configuredPublicOrigin;
 }
 
 /** AWS requires an https issuer with no port that it can reach from the internet. */

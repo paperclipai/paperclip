@@ -18,7 +18,7 @@ import { notFound, unprocessable } from "../errors.js";
 import { connectionManagementGuard } from "./connection-management-authz.js";
 import { validate } from "../middleware/validate.js";
 import { agentSetupProgressService } from "../services/agent-setup-progress.js";
-import { instancePublicOrigin } from "../services/workload-identity.js";
+import { workloadIdentityPublicOrigin } from "../services/workload-identity.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 
 const idSchema = z.string().uuid();
@@ -64,7 +64,7 @@ export function agentSetupProgressAgentRoutes(db: Db) {
 
 /** The address the agent should call: the instance's public address, else the one the page used. */
 function agentOrigin(req: Request) {
-  return instancePublicOrigin() ?? `${req.protocol}://${req.get("host")}`;
+  return workloadIdentityPublicOrigin() ?? `${req.protocol}://${req.get("host")}`;
 }
 
 /**
