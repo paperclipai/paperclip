@@ -13,7 +13,8 @@ missing or partial upstream configuration when the remote base exists, preserve
 complete existing configuration and recorded ownership, and never adopt an
 unowned historical branch. Exact operator-branch attachment retains its existing
 ownership and tracking behavior. External writers and process crashes remain
-outside the in-process queue.
+outside the in-process queue; an upstream write that meets another process's
+brief configuration lock is retried a few times before the attempt fails.
 
 ## Workspace metadata reads
 

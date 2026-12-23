@@ -3185,7 +3185,7 @@ async function runWorkspaceCommand(input: {
 }
 
 /**
- * `git worktree add` writes the repository's shared `.git/config` (the new
+ * Creating a task worktree writes the repository's shared `.git/config` (the new
  * branch's upstream). Two creates on one repository at once fail with "could
  * not lock config file". Creates in this process run one at a time per
  * repository, keyed by its git common dir; a create that still meets another
@@ -3216,8 +3216,13 @@ function isGitConfigLockFailure(result: { code: number | null; stderr: string })
   return result.code !== 0 && /could not lock config file/i.test(result.stderr);
 }
 
+function isWorktreeCreateStep(args: string[]) {
+  return (args[0] === "worktree" && args[1] === "add")
+    || (args[0] === "branch" && args[1]?.startsWith("--set-upstream-to=") === true);
+}
+
 async function executeGitCommand(args: string[], cwd: string) {
-  if (args[0] !== "worktree" || args[1] !== "add") return executeProcess({ command: "git", args, cwd });
+  if (!isWorktreeCreateStep(args)) return executeProcess({ command: "git", args, cwd });
   for (let attempt = 0; ; attempt += 1) {
     const result = await executeProcess({ command: "git", args, cwd, timeoutMs: worktreeCreateLimits.timeoutMs });
     if (!isGitConfigLockFailure(result)) return result;
