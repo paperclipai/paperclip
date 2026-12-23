@@ -157,10 +157,6 @@ export function warmBoundlessModelsCache(): void {
   startBackgroundRefresh(now);
 }
 
-/**
- * Returns the cached context window (in tokens) for a Boundless catalog model
- * without blocking on a network fetch. Triggers a background refresh if cold.
- */
 export function getCachedBoundlessModelContextTokens(modelId: string): number | undefined {
   const normalized = modelId.startsWith("paperclip/") ? modelId.slice("paperclip/".length) : modelId;
   if (!normalized) return undefined;

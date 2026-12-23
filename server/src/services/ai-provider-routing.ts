@@ -6,19 +6,12 @@ import {
 } from "@paperclipai/shared";
 
 const DEFAULT_OPENCODE_CUSTOM_CONTEXT_WINDOW = 128_000;
-const DEFAULT_OPENCODE_CUSTOM_OUTPUT_LIMIT = 16_384;
 
 function openCodeCustomModelLimit(contextWindow?: number): { context: number; output: number } {
   if (typeof contextWindow === "number" && Number.isInteger(contextWindow) && contextWindow >= 1024 && contextWindow <= 100_000_000) {
-    return {
-      context: contextWindow,
-      output: Math.min(32_768, Math.max(1024, Math.floor(contextWindow / 4))),
-    };
+    return { context: contextWindow, output: 0 };
   }
-  return {
-    context: DEFAULT_OPENCODE_CUSTOM_CONTEXT_WINDOW,
-    output: DEFAULT_OPENCODE_CUSTOM_OUTPUT_LIMIT,
-  };
+  return { context: DEFAULT_OPENCODE_CUSTOM_CONTEXT_WINDOW, output: 0 };
 }
 
 /** Projects one authoritative connection into an isolated harness environment. */

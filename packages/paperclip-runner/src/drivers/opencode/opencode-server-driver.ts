@@ -3450,17 +3450,11 @@ async function startRuntime(input: {
       Number.isInteger(parsedContextWindow) && parsedContextWindow >= 1024 && parsedContextWindow <= 100_000_000
         ? parsedContextWindow
         : undefined;
-    // OpenCode disables auto-compaction whenever a custom model's limit.context
-    // is 0 (its default for providers outside models.dev). Always supply an
-    // explicit limit for Paperclip-routed custom providers so compaction fires.
     const modelLimit =
       validContextWindow !== undefined
-        ? {
-            context: validContextWindow,
-            output: Math.min(32_768, Math.max(1024, Math.floor(validContextWindow / 4))),
-          }
+        ? { context: validContextWindow, output: 0 }
         : modelProvider === "paperclip"
-          ? { context: 128_000, output: 16_384 }
+          ? { context: 128_000, output: 0 }
           : undefined;
 
     const config = {

@@ -315,7 +315,7 @@ describe("provider routing", () => {
           models: {
             "deepseek/deepseek-v4.1-flash-1017": {
               name: "deepseek/deepseek-v4.1-flash-1017",
-              limit: { context: 1048576, output: 32768 },
+              limit: { context: 1048576, output: 0 },
             },
           },
         },

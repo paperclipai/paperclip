@@ -4449,7 +4449,7 @@ describe("OpenCodeServerDriver", () => {
       ) as { provider: { paperclip: { models: Record<string, { limit?: { context: number; output: number } }> } } };
       expect(config.provider.paperclip.models["boundless/deepseek-v4.1-flash-1214-abliterated"]?.limit).toEqual({
         context: 1048576,
-        output: 32768,
+        output: 0,
       });
 
       const events = collectTurnEvents(session.events());
@@ -4498,9 +4498,6 @@ describe("OpenCodeServerDriver", () => {
       await session.close({ reason: "test complete" });
     }
 
-    // Without an explicit PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW, custom paperclip/*
-    // models still receive a non-zero default limit so OpenCode auto-compaction
-    // remains active instead of defaulting limit.context to 0.
     const fallbackRoot = await mkdtemp(join(tmpdir(), "paperclip-opencode-fallback-limit-"));
     roots.push(fallbackRoot);
     const fallbackDriver = new OpenCodeServerDriver({
@@ -4525,7 +4522,7 @@ describe("OpenCodeServerDriver", () => {
       ) as { provider: { paperclip: { models: Record<string, { limit?: { context: number; output: number } }> } } };
       expect(fallbackConfig.provider.paperclip.models["custom/my-model"]?.limit).toEqual({
         context: 128000,
-        output: 16384,
+        output: 0,
       });
     } finally {
       await fallbackSession.close({ reason: "test complete" });
@@ -5598,7 +5595,6 @@ describe("OpenCodeServerDriver", () => {
         "OPENCODE_PURE",
       ]));
       for (const disallowed of [
-        // Pruning trims old tool outputs from the session history; disabling it causes long sessions to overflow context.
         "OPENCODE_DISABLE_PRUNE",
         "OPENCODE_DISABLE_CLAUDE_CODE",
         "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
