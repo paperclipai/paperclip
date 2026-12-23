@@ -41,6 +41,7 @@ import type {
   PluginJobRecord,
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+import { nextPluginJobRunAt } from "./plugin-job-schedule-override.js";
 
 /**
  * The statuses used for job *definitions* in the `plugin_jobs` table.
@@ -181,18 +182,23 @@ export function pluginJobStore(db: PluginJobDatabase) {
               .onConflictDoUpdate({
                 target: [pluginJobs.pluginId, pluginJobs.jobKey],
                 set: {
-                  schedule,
-                  nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
-                  status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
+                  schedule: sql`coalesce(${pluginJobs.scheduleOverride}, ${schedule})`,
+                  nextRunAt: sql`case when ${pluginJobs.schedule} = coalesce(${pluginJobs.scheduleOverride}, ${schedule}) then ${pluginJobs.nextRunAt} else null end`,
+                  status: sql`case when ${pluginJobs.status} = 'paused' and not ${pluginJobs.pausedByOperator} then 'active' else ${pluginJobs.status} end`,
                   updatedAt: new Date(),
                 },
               });
           } else {
             const existing = existingByKey.get(jobKey);
-            if (existing && existing.status !== "paused") {
+            if (existing && (existing.status !== "paused" || existing.scheduleOverride !== null || existing.pausedByOperator)) {
               await db
                 .update(pluginJobs)
-                .set({ status: "paused", updatedAt: new Date() })
+                .set({
+                  status: "paused",
+                  scheduleOverride: null,
+                  pausedByOperator: false,
+                  updatedAt: new Date(),
+                })
                 .where(eq(pluginJobs.id, existing.id));
             }
           }
@@ -291,6 +297,50 @@ export function pluginJobStore(db: PluginJobDatabase) {
           .update(pluginJobs)
           .set({ status, updatedAt: new Date() })
           .where(eq(pluginJobs.id, jobId));
+      });
+    },
+
+    async applyOverride(
+      jobId: string,
+      patch: { scheduleOverride?: string | null; paused?: boolean },
+      now: Date = new Date(),
+    ): Promise<typeof pluginJobs.$inferSelect | null> {
+      return writePluginJobChange(db, async db => {
+        const [owner] = await db
+          .select({ pluginId: pluginJobs.pluginId })
+          .from(pluginJobs)
+          .where(eq(pluginJobs.id, jobId));
+        if (!owner) return null;
+        const [plugin] = await db
+          .select({ manifestJson: plugins.manifestJson })
+          .from(plugins)
+          .where(eq(plugins.id, owner.pluginId))
+          .for("share");
+        const [row] = await db
+          .select()
+          .from(pluginJobs)
+          .where(eq(pluginJobs.id, jobId))
+          .for("update");
+        if (!plugin || !row || row.pluginId !== owner.pluginId) return null;
+        const declaration = (plugin.manifestJson?.jobs ?? []).find((entry) => entry.jobKey === row.jobKey);
+        if (!declaration) return null;
+        const declaredSchedule = declaration.schedule ?? "";
+        const scheduleOverride = patch.scheduleOverride !== undefined ? patch.scheduleOverride : row.scheduleOverride;
+        const pausedByOperator = patch.paused ?? row.pausedByOperator;
+        const schedule = scheduleOverride ?? declaredSchedule;
+        const status: JobDefinitionStatus = pausedByOperator ? "paused" : "active";
+        const changed = schedule !== row.schedule || status !== row.status;
+        const nextRunAt = status !== "active"
+          ? null
+          : changed
+            ? nextPluginJobRunAt(schedule, now)
+            : row.nextRunAt;
+        const [updated] = await db
+          .update(pluginJobs)
+          .set({ scheduleOverride, pausedByOperator, schedule, status, nextRunAt, updatedAt: now })
+          .where(eq(pluginJobs.id, jobId))
+          .returning();
+        return updated ?? null;
       });
     },
 

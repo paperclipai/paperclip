@@ -3,6 +3,7 @@ import {
   uuid,
   text,
   integer,
+  boolean,
   timestamp,
   jsonb,
   index,
@@ -40,6 +41,8 @@ export const pluginJobs = pgTable(
     jobKey: text("job_key").notNull(),
     /** Cron expression (e.g. `"0 * * * *"`) or interval string. */
     schedule: text("schedule").notNull(),
+    scheduleOverride: text("schedule_override"),
+    pausedByOperator: boolean("paused_by_operator").notNull().default(false),
     /** Current scheduling state. */
     status: text("status").$type<PluginJobStatus>().notNull().default("active"),
     /** Timestamp of the most recent successful execution. */
