@@ -241,7 +241,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       if(!created)throw conflict("Operation reservation failed.");return created;
     }));
   }
-  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true}, waitForInlineGrokReport=false) {
+  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true}) {
     const authority=await identity.authorize(subject,id),{binding:b,assignment:a}=authority;
     if(!z.uuid().safeParse(requestId).success||Buffer.byteLength(JSON.stringify(input))>256*1024)throw conflict("Use a UUID requestId and bounded arguments.");
     if(provider==="openai_dot"&&["request_user_input","consume_input"].includes(action))throw forbidden("Dot-family runtime questions remain disabled.");
@@ -251,8 +251,8 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const reserved=await reserveNativeOperation(subject,authority,command,proof);
     if(store.replay.some(status=>status===reserved.status))void forward(reserved).catch(()=>{});
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
-    const grokAccept = provider === "openai_dot" && b.providerKind === "grok_bot" && action === "accept";
-    const waitForCommit = (grokAccept || waitForInlineGrokReport) && runnerConnected();
+    const waitForCommit = provider === "openai_dot" && b.providerKind === "grok_bot" &&
+      (action === "accept" || action === "tool") && runnerConnected();
     const waitStartedAt = performance.now();
     const deadline = waitStartedAt + (waitForCommit ? 12_000 : 1_500);
     const observer = waitForCommit ? receiptSignals.observe(reserved.id) : null;
@@ -460,7 +460,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   return {
     operation, operationStatus, port,
     submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>) =>
-      operation(subject, assignmentId, requestId, "tool", report, undefined, true),
+      operation(subject, assignmentId, requestId, "tool", report),
     revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},
   };
 }
