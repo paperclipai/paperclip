@@ -6,7 +6,12 @@ import { createNativeExternalBroker } from "./native-broker.js";
 import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
-import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "./grok-wake-offer.js";
+import {
+  grokAssignmentInboxInstructions,
+  maybeIncludeGrokIntakeOffer,
+  maybeIncludeGrokWakeOffer,
+  previewGrokDirectChatTools,
+} from "./grok-wake-offer.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
@@ -554,7 +559,7 @@ function createBroker(db: Db) {
       const assignmentInboxAfter = firstAssignmentMailboxId === undefined ? undefined : Math.max(0, firstAssignmentMailboxId - 1);
       const assignmentInboxInstructions = assignmentInboxAfter === undefined
         ? ""
-        : " For pre-finish feedback on this assignment, call paperclip_grok_inbox({after: assignmentInboxAfter}) and page with its nextCursor. This is an assignment check only: keep your binding-wide cursor separate and use it for normal inbox drains.";
+        : ` ${grokAssignmentInboxInstructions()}`;
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),

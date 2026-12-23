@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
-import { maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "../modules/external-agents/grok-wake-offer.js";
+import { maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "../modules/external-agents/grok-wake-offer.js";
 
 describe("Grok direct chat tool preview", () => {
   const coreTools = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress"]
@@ -58,5 +58,57 @@ describe("maybeIncludeGrokWakeOffer", () => {
 
     await expect(maybeIncludeGrokWakeOffer(receipt, false, read)).resolves.toEqual(receipt);
     expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe("Grok intake feedback instructions", () => {
+  const assignment = { id: "assignment-1", status: "offered" };
+
+  it("points ID-only callers to the current assignment before they check feedback", async () => {
+    const read = vi.fn();
+    const receipt = { assignment, instruction: "Read the returned assignment ID." };
+    const result = await maybeIncludeGrokIntakeOffer(receipt, false, read);
+    const feedback = "paperclip_grok_inbox({after: assignmentInboxAfter}) and page with its nextCursor";
+    expect(result).toMatchObject({
+      assignment,
+      message: expect.stringMatching(/paperclip_grok_read.*paperclip_grok_accept.*paperclip_grok_inbox/),
+      instruction: expect.stringContaining(feedback),
+    });
+    expect(result.message).toContain(feedback);
+    expect(result).not.toHaveProperty("offer");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 418])("uses the supplied inbox anchor %i without an extra read", async after => {
+    const offer = { assignmentId: assignment.id, status: "offered", assignmentInboxAfter: after };
+    const read = vi.fn().mockResolvedValue(offer);
+    const result = await maybeIncludeGrokIntakeOffer({ assignment }, true, read);
+    expect(result).toMatchObject({
+      offer,
+      message: expect.stringContaining(`paperclip_grok_inbox({after: ${after}}) and page with its nextCursor`),
+    });
+    expect(result).not.toHaveProperty("instruction");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([-1, 0.5, "418", Number.MAX_SAFE_INTEGER + 1])("omits feedback guidance for invalid inbox cursor %p", async after => {
+    const offer = { assignmentId: assignment.id, status: "offered", assignmentInboxAfter: after };
+    const read = vi.fn().mockResolvedValue(offer);
+    const result = await maybeIncludeGrokIntakeOffer({ assignment }, true, read);
+    expect(result).toMatchObject({ offer, message: expect.not.stringContaining("paperclip_grok_inbox") });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not invent an anchor or direct absent and accepted assignments to accept", async () => {
+    const read = vi.fn().mockResolvedValue({ status: "offered" });
+    const queued = { assignment: null, message: "queued" };
+    await expect(maybeIncludeGrokIntakeOffer(queued, false, read)).resolves.toBe(queued);
+    const accepted = { assignment: { ...assignment, status: "accepted" }, instruction: "old" };
+    await expect(maybeIncludeGrokIntakeOffer(accepted, false, read)).resolves.toMatchObject({
+      instruction: expect.stringContaining("without accepting again"),
+    });
+    const result = await maybeIncludeGrokIntakeOffer({ assignment }, true, read);
+    expect(result).toMatchObject({ message: expect.not.stringContaining("after:") });
+    expect(read).toHaveBeenCalledTimes(1);
   });
 });

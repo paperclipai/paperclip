@@ -49,19 +49,33 @@ export async function maybeIncludeGrokWakeOffer<TReceipt extends GrokWakeReceipt
   return { ...contact, offerAvailable: false };
 }
 
+export function grokAssignmentInboxInstructions(after?: number) {
+  return `For pre-finish feedback on this assignment, when assignmentInboxAfter is available, call paperclip_grok_inbox({after: ${after ?? "assignmentInboxAfter"}}) and page with its nextCursor. For normal inbox drains, keep your binding-wide cursor separate and page from it.`;
+}
+
 /** Intake retries reuse the admission receipt. Never replay a cached assignment payload. */
 export async function maybeIncludeGrokIntakeOffer(
   receipt: { assignment?: { id: string; status: string } | null; [key: string]: unknown },
   includeAssignment: boolean,
   readAssignment: (id: string) => Promise<GrokAssignment>,
 ) {
-  if (!includeAssignment || !receipt.assignment) return receipt;
+  if (!receipt.assignment) return receipt;
   const instructions = (message: string) => "instruction" in receipt ? { message, instruction: message } : { message };
   if (receipt.assignment.status === "accepted") {
     return { ...receipt, ...instructions("Already accepted. Continue the same assignment without accepting again.") };
   }
+  if (!includeAssignment) {
+    return { ...receipt, ...instructions(
+      "Call paperclip_grok_read with assignmentId set to assignment.id before using tools. Accept the offer with paperclip_grok_accept and a stable UUID. " +
+      grokAssignmentInboxInstructions(),
+    ) };
+  }
   const offer = await readCurrentOffer(receipt.assignment.id, readAssignment);
   if (!offer) return { ...receipt, assignment: null, offerAvailable: false,
     ...instructions("This offer is no longer available. Stop and check the original run before continuing.") };
-  return { ...receipt, offer, ...instructions("Use offer directly. Accept it separately with paperclip_grok_accept and a stable UUID, then use its catalog.") };
+  const after = offer.assignmentInboxAfter;
+  const feedback = typeof after === "number" && Number.isSafeInteger(after) && after >= 0
+    ? ` ${grokAssignmentInboxInstructions(after)}`
+    : "";
+  return { ...receipt, offer, ...instructions("Use offer directly. Accept it separately with paperclip_grok_accept and a stable UUID, then use its catalog." + feedback) };
 }
