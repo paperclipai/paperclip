@@ -43,12 +43,12 @@ export interface FeatureCatalogEntry {
 
 export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalogEntry> = {
   enableEnvironments: {
-    title: "Environments",
+    title: "Environments (Deprecated)",
     description:
-      "Show environment management in company settings and allow project and agent environment assignment controls.",
+      "Compatibility-only key retained for older stored settings and managed configs. Environments are always enabled.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableAiConnectionRouters: {
     title: "AI connection routers",

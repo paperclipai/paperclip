@@ -246,7 +246,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
   const parsed = instanceExperimentalSettingsStorageSchema.safeParse(raw ?? {});
   if (parsed.success) {
     return {
-      enableEnvironments: parsed.data.enableEnvironments ?? false,
+      // Environments graduated from Experimental; ignore historical off values.
+      enableEnvironments: true,
       // Paperclip Runner graduated from Experimental; ignore historical off values.
       enableNativeRunner: true,
       enableAiConnectionRouters: parsed.data.enableAiConnectionRouters ?? false,
@@ -325,7 +326,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     };
   }
   return {
-    enableEnvironments: false,
+    enableEnvironments: true,
     enableNativeRunner: true,
     enableAiConnectionRouters: false,
     enableManagedSandboxOnly: false,
@@ -424,6 +425,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableAgentChat"
       || key === "enableMcpAggregators"
       || key === "enablePublicMcp"
+      || key === "enableEnvironments"
       || key === "enableNativeRunner"
       || key === "enableAwsConnector"
       || key === "enableGitHubReviewBots"
@@ -707,6 +709,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         // Retired keys are ignored on read, so an old client's write must not be rejected.
         if (
           key === "enablePublicMcp"
+          || key === "enableEnvironments"
           || key === "enableNativeRunner"
           || key === "enableAwsConnector"
           || key === "enableGitHubReviewBots"
