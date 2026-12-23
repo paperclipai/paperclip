@@ -7278,6 +7278,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     mode: z.enum(["memory_only", "full"]).optional(),
     previousAgentId: z.string().uuid().optional(),
     projectId: z.string().uuid().nullable().optional(),
+    issueId: z.string().uuid().nullable().optional(),
     mentionedSkillKeys: z
       .array(z.string().trim().min(1).max(PREWARM_MAX_SKILL_KEY_LENGTH).regex(/^[^\x00-\x1f\x7f]+$/))
       .max(PREWARM_MAX_MENTIONED_SKILL_KEYS)
@@ -7317,6 +7318,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
 
+    let requestedIssueId = parsedBody.data.issueId ?? null;
+    if (requestedIssueId) {
+      const readCondition = await issueReadSqlCondition(db, req.actor);
+      const [issue] = await db
+        .select({ id: issuesTable.id })
+        .from(issuesTable)
+        .where(and(eq(issuesTable.id, requestedIssueId), eq(issuesTable.companyId, agent.companyId), readCondition))
+        .limit(1);
+      if (!issue) {
+        res.status(404).json({ error: "Issue not found" });
+        return;
+      }
+      requestedIssueId = issue.id;
+    }
+
     if (!isAgentPrewarmEligibleStatus(agent.status)) {
       const previousAgentId = parsedBody.data.previousAgentId;
       const cancelledPreviousAgentId =
@@ -7342,6 +7358,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       mode: parsedBody.data.mode,
       previousAgentId: parsedBody.data.previousAgentId,
       projectId: requestedProjectId,
+      issueId: requestedIssueId,
       mentionedSkillKeys: parsedBody.data.mentionedSkillKeys,
     });
     res.status(202).json(result);

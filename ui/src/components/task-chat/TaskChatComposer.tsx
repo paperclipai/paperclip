@@ -407,6 +407,7 @@ function ComposerEditor({ draft, value, companyId, assigneeAgentId, prewarmEnabl
   useAgentPrewarm({
     agentId: assigneeAgentId,
     companyId,
+    issueId: props.currentIssueId ?? null,
     mentionedSkillKeys,
     source: "composer",
     enabled: prewarmEnabled,

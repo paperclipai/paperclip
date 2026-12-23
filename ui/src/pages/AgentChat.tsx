@@ -379,6 +379,7 @@ export function AgentChat() {
     agentId: effectiveAgent?.id,
     companyId: effectiveCompanyId,
     projectId: effectiveChat?.projectId ?? null,
+    issueId: effectiveChat?.id ?? null,
     source: "composer",
     mode: composerEngaged ? "full" : "memory_only",
     enabled: enabled && Boolean(effectiveAgent?.id),
