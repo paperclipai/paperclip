@@ -30,7 +30,7 @@ const meta = {
       implementation: "prototype",
       boundary: "fixtures",
       notes:
-        "Devserver-only Teams dialogs: Create Team, Edit Team, Add Member with low-trust single-team conflict warning, Audited Break-Glass Confirmation, and Active Break-Glass Banner.",
+        "Devserver-only Teams dialogs: minimal Create/Edit Team (Name + Privacy), Add Member with low-trust single-team conflict warning, Audited Break-Glass Confirmation, and Active Break-Glass Banner.",
     },
   },
 } satisfies Meta<typeof DialogStoryHost>;
@@ -45,7 +45,7 @@ export const CreateTeam: Story = {
     return (
       <DialogStoryHost>
         <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-          Reopen Create Team dialog
+          Open Create team
         </Button>
         <CreateEditTeamDialog
           open={open}
@@ -65,7 +65,7 @@ export const EditTeam: Story = {
     return (
       <DialogStoryHost>
         <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-          Reopen Edit Team dialog
+          Open Edit team
         </Button>
         <CreateEditTeamDialog
           open={open}
@@ -86,13 +86,14 @@ export const AddMemberWithLowTrustConflict: Story = {
     return (
       <DialogStoryHost>
         <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-          Reopen Add Member dialog
+          Open Add member
         </Button>
         <AddTeamMemberDialog
           open={open}
           onOpenChange={setOpen}
           teamName="Sales"
           candidates={addablePrincipalsFixture}
+          initialSelection="agent:agent-inbound-email"
           onAddMember={() => setOpen(false)}
         />
       </DialogStoryHost>
@@ -107,7 +108,7 @@ export const AuditedBreakGlassConfirmation: Story = {
     return (
       <DialogStoryHost>
         <Button variant="destructive" size="sm" onClick={() => setOpen(true)}>
-          Reopen Break-Glass confirmation
+          Open Break-glass confirmation
         </Button>
         <TeamBreakGlassDialog
           open={open}
@@ -128,14 +129,14 @@ export const ActiveBreakGlassBanner: Story = {
   render: () => {
     const [active, setActive] = useState(true);
     return (
-      <div className="mx-auto max-w-4xl space-y-3">
+      <div className="mx-auto max-w-3xl space-y-3">
         {active ? (
           <TeamBreakGlassBanner
             context={peopleOpsBreakGlassFixture}
             onExit={() => setActive(false)}
           />
         ) : (
-          <div className="flex items-center justify-between rounded-lg border border-border bg-card px-4 py-3 text-xs text-muted-foreground">
+          <div className="flex items-center justify-between rounded-md border border-border bg-card px-3.5 py-2.5 text-xs text-muted-foreground">
             <span>Break-glass session ended.</span>
             <Button variant="outline" size="xs" onClick={() => setActive(true)}>
               Restore banner

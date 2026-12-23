@@ -1,296 +1,495 @@
-import { useState } from "react";
-import { AlertTriangle, Globe, Lock, Plus, ShieldAlert, X } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
+import { useMemo, useState } from "react";
+import { AlertTriangle, Globe, Lock, Trash2, UserPlus } from "lucide-react";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+  renderAccessIdentity,
+  type AccessSelectOption,
+} from "@/components/AccessSelectIdentity";
+import { AgentAvatar } from "@/components/AgentAvatar";
+import { deriveInitials, Identity } from "@/components/Identity";
+import {
+  SearchableSelect,
+  type SearchableSelectGroup,
+} from "@/components/SearchableSelect";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { NativeSelect } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import { isTeamsDevUiEnabled } from "./featureFlag";
 import { TeamBadge } from "./TeamBadge";
 import type {
-  ResourceAccessAudienceValue,
+  ResourceAccessCandidate,
+  ResourceAccessEntity,
+  ResourceAccessLevel,
+  ResourceAccessValue,
   TeamPlanEnforcement,
-  TeamResourcePermission,
-  TeamSummary,
 } from "./types";
 
+const ACCESS_LEVEL_LABELS: Record<ResourceAccessLevel, string> = {
+  view: "Can view",
+  edit: "Can edit",
+  manage: "Can manage",
+};
+
+function entitySubtitle(entity: ResourceAccessEntity): string {
+  if (entity.entityType === "agent") return "Agent";
+  if (entity.entityType === "team") {
+    const parts = ["Team"];
+    if (typeof entity.memberCount === "number") {
+      parts.push(`${entity.memberCount} ${entity.memberCount === 1 ? "member" : "members"}`);
+    }
+    if (entity.isLowTrustPod) {
+      parts.push("Low-trust");
+    }
+    return parts.join(" · ");
+  }
+  return "Person";
+}
+
+function EntityRowAvatar({ entity }: { entity: ResourceAccessEntity }) {
+  if (entity.entityType === "team") {
+    return <TeamBadge size="sm" />;
+  }
+  if (entity.entityType === "agent") {
+    return (
+      <AgentAvatar
+        agent={{
+          id: entity.entityId,
+          name: entity.displayName,
+          appearance: entity.appearance,
+        }}
+        size={24}
+      />
+    );
+  }
+  return (
+    <Avatar size="sm" aria-hidden="true">
+      {entity.avatarUrl ? <AvatarImage src={entity.avatarUrl} alt="" /> : null}
+      <AvatarFallback>{deriveInitials(entity.displayName)}</AvatarFallback>
+    </Avatar>
+  );
+}
+
 export interface ResourceAccessAudiencePickerProps {
-  /** Plain-language label for the resource being configured (e.g. "sales@company.com Gmail grant"). */
-  resourceLabel: string;
-  /** Resource kind badge (e.g. "Project", "Connector grant", "Record database"). */
-  resourceKindLabel: string;
-  teams: TeamSummary[];
-  value: ResourceAccessAudienceValue;
-  onChange: (next: ResourceAccessAudienceValue) => void;
+  /** Resource name shown when rendered as a standalone dialog or accessible label. */
+  resourceName: string;
+  candidates: ResourceAccessCandidate[];
+  value: ResourceAccessValue;
+  onChange: (next: ResourceAccessValue) => void;
+  /** Whether each row has Can edit / Can view / Can manage controls (default true). */
+  showAccessLevels?: boolean;
+  /** Hide the Private / Open to company toggle strip for always-scoped resources (e.g. connectors, secrets). */
+  hideVisibilityToggle?: boolean;
+  /** Can the current actor manage access (default true). */
+  canManage?: boolean;
   planEnforcement?: TeamPlanEnforcement;
   disabled?: boolean;
   className?: string;
 }
 
-const COMPANY_WIDE_OWNER = "__company_wide__";
-
+/**
+ * Unified Person, Agent, and Team access control matching Paperclip's native
+ * share dialog (`DatabaseShareDialog`). Every principal type is added through
+ * one picker and configured in the same entity row list.
+ */
 export function ResourceAccessAudiencePicker({
-  resourceLabel,
-  resourceKindLabel,
-  teams,
+  resourceName,
+  candidates,
   value,
   onChange,
+  showAccessLevels = true,
+  hideVisibilityToggle = false,
+  canManage = true,
   planEnforcement = { status: "active" },
   disabled = false,
   className,
 }: ResourceAccessAudiencePickerProps) {
-  const [teamToAdd, setTeamToAdd] = useState<string>("");
-  const [permissionToAdd, setPermissionToAdd] = useState<TeamResourcePermission>("read");
+  const [selection, setSelection] = useState("");
+  const [inviteLevel, setInviteLevel] = useState<ResourceAccessLevel>("edit");
 
   const isReadOnlyDowngraded = planEnforcement.status === "read_only_downgraded";
-  const controlsDisabled = disabled || isReadOnlyDowngraded;
+  const isPrivate = hideVisibilityToggle || value.visibility === "private";
+  const controlsDisabled = disabled || !canManage;
 
-  const teamById = new Map(teams.map((t) => [t.id, t]));
-  const ownerTeam = value.ownerTeamId ? teamById.get(value.ownerTeamId) ?? null : null;
+  const activeKeys = useMemo(
+    () => new Set(value.entities.map((entity) => `${entity.entityType}:${entity.entityId}`)),
+    [value.entities],
+  );
 
-  const alreadyIncludedIds = new Set<string>([
-    ...(value.ownerTeamId ? [value.ownerTeamId] : []),
-    ...value.sharedTeams.map((s) => s.teamId),
-  ]);
-  const availableToShare = teams.filter((t) => !alreadyIncludedIds.has(t.id));
+  const pickerGroups = useMemo<SearchableSelectGroup<string, AccessSelectOption>[]>(() => {
+    const teamOptions = isReadOnlyDowngraded
+      ? []
+      : candidates
+          .filter(
+            (candidate) =>
+              candidate.entityType === "team" && !activeKeys.has(`team:${candidate.entityId}`),
+          )
+          .map((candidate) => ({
+            key: `team:${candidate.entityId}`,
+            value: `team:${candidate.entityId}`,
+            label: candidate.displayName,
+            searchText: candidate.searchText ?? "",
+            identity: (
+              <>
+                <TeamBadge size="sm" />
+                <span className="truncate">{candidate.displayName}</span>
+              </>
+            ),
+          }));
 
-  const handleOwnerChange = (nextOwner: string) => {
-    const ownerTeamId = nextOwner === COMPANY_WIDE_OWNER ? null : nextOwner;
-    const nextShared = ownerTeamId
-      ? value.sharedTeams.filter((s) => s.teamId !== ownerTeamId)
-      : value.sharedTeams;
-    onChange({ ownerTeamId, sharedTeams: nextShared });
-  };
+    const peopleOptions = candidates
+      .filter(
+        (candidate) =>
+          candidate.entityType === "user" && !activeKeys.has(`user:${candidate.entityId}`),
+      )
+      .map((candidate) => ({
+        key: `user:${candidate.entityId}`,
+        value: `user:${candidate.entityId}`,
+        label: candidate.displayName,
+        searchText: candidate.searchText ?? "",
+        identity: (
+          <Identity
+            name={candidate.displayName}
+            avatarUrl={candidate.avatarUrl}
+            size="sm"
+          />
+        ),
+      }));
 
-  const handleAddSharedTeam = () => {
-    if (!teamToAdd || controlsDisabled) return;
-    onChange({
-      ...value,
-      sharedTeams: [...value.sharedTeams, { teamId: teamToAdd, permission: permissionToAdd }],
-    });
-    setTeamToAdd("");
-    setPermissionToAdd("read");
-  };
+    const agentOptions = candidates
+      .filter(
+        (candidate) =>
+          candidate.entityType === "agent" && !activeKeys.has(`agent:${candidate.entityId}`),
+      )
+      .map((candidate) => ({
+        key: `agent:${candidate.entityId}`,
+        value: `agent:${candidate.entityId}`,
+        label: candidate.displayName,
+        searchText: candidate.searchText ?? "",
+        identity: (
+          <>
+            <AgentAvatar
+              agent={{
+                id: candidate.entityId,
+                name: candidate.displayName,
+                appearance: candidate.appearance,
+              }}
+              size={24}
+            />
+            <span className="truncate">{candidate.displayName}</span>
+          </>
+        ),
+      }));
 
-  const handleUpdatePermission = (teamId: string, permission: TeamResourcePermission) => {
+    return [
+      ...(teamOptions.length > 0 ? [{ id: "teams", label: "Teams", options: teamOptions }] : []),
+      ...(peopleOptions.length > 0 ? [{ id: "people", label: "People", options: peopleOptions }] : []),
+      ...(agentOptions.length > 0 ? [{ id: "agents", label: "Agents", options: agentOptions }] : []),
+    ];
+  }, [activeKeys, candidates, isReadOnlyDowngraded]);
+
+  const selectedCandidate = useMemo(
+    () =>
+      candidates.find(
+        (candidate) => `${candidate.entityType}:${candidate.entityId}` === selection,
+      ) ?? null,
+    [candidates, selection],
+  );
+
+  const sharingWithSharedAgent = Boolean(
+    isPrivate && selectedCandidate?.entityType === "agent" && selectedCandidate.isSharedAgent,
+  );
+
+  const handleToggleVisibility = () => {
     if (controlsDisabled) return;
     onChange({
       ...value,
-      sharedTeams: value.sharedTeams.map((share) =>
-        share.teamId === teamId ? { ...share, permission } : share,
+      visibility: isPrivate ? "company_open" : "private",
+    });
+  };
+
+  const handleAddEntity = () => {
+    if (controlsDisabled || !selectedCandidate) return;
+    const nextEntity: ResourceAccessEntity = {
+      id: `${selectedCandidate.entityType}:${selectedCandidate.entityId}`,
+      entityType: selectedCandidate.entityType,
+      entityId: selectedCandidate.entityId,
+      displayName: selectedCandidate.displayName,
+      avatarUrl: selectedCandidate.avatarUrl,
+      appearance: selectedCandidate.appearance,
+      memberCount: selectedCandidate.memberCount,
+      isLowTrustPod: selectedCandidate.isLowTrustPod,
+      accessLevel: inviteLevel,
+    };
+    onChange({
+      ...value,
+      visibility: "private",
+      entities: [...value.entities, nextEntity],
+    });
+    setSelection("");
+  };
+
+  const handleChangeLevel = (entityId: string, accessLevel: ResourceAccessLevel) => {
+    if (controlsDisabled) return;
+    onChange({
+      ...value,
+      entities: value.entities.map((entity) =>
+        entity.id === entityId ? { ...entity, accessLevel } : entity,
       ),
     });
   };
 
-  const handleRemoveSharedTeam = (teamId: string) => {
+  const handleRemoveEntity = (entityId: string) => {
     if (controlsDisabled) return;
     onChange({
       ...value,
-      sharedTeams: value.sharedTeams.filter((share) => share.teamId !== teamId),
+      entities: value.entities.filter((entity) => entity.id !== entityId),
     });
   };
+
+  const owners = value.entities.filter((entity) => entity.isOwner);
+  const members = value.entities.filter((entity) => !entity.isOwner);
 
   return (
     <div
       data-slot="resource-access-audience-picker"
-      className={cn("space-y-4 rounded-lg border border-border bg-card p-4", className)}
+      className={cn("space-y-4", className)}
     >
-      {/* Context header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
-        <div className="min-w-0 space-y-0.5">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold text-foreground">{resourceLabel}</span>
-            <Badge variant="outline" className="text-[11px] text-muted-foreground">
-              {resourceKindLabel}
-            </Badge>
+      {!hideVisibilityToggle && (
+        <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2.5">
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-foreground">
+              {isPrivate ? "Private" : "Open to company"}
+            </div>
+            <div className="text-xs text-muted-foreground">
+              {isPrivate
+                ? "Only invited people, agents, and teams"
+                : "Everyone in the company can access"}
+            </div>
           </div>
-          <p className="text-xs text-muted-foreground">
-            Control which team owns this resource and which additional teams are granted access.
-          </p>
-        </div>
 
-        <Badge variant="outline" className="gap-1 text-muted-foreground">
-          {ownerTeam ? (
-            <>
-              <Lock className="size-3" />
-              Team-scoped
-            </>
-          ) : (
-            <>
-              <Globe className="size-3" />
-              Company-wide
-            </>
-          )}
-        </Badge>
-      </div>
-
-      {/* Read-only downgraded notice */}
-      {isReadOnlyDowngraded && (
-        <div className="flex items-start gap-2.5 rounded-md border border-warning/30 bg-warning-surface px-3 py-2.5 text-xs">
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
-          <p className="text-foreground">
-            <span className="font-medium">Read-only enforcement:</span> Existing team access rules remain active, but changing owner or shared teams is locked until you upgrade your workspace plan.
-          </p>
+          {canManage ? (
+            isPrivate ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={disabled}
+                onClick={handleToggleVisibility}
+              >
+                <Globe className="size-3.5" aria-hidden="true" />
+                Open to company…
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={disabled}
+                onClick={handleToggleVisibility}
+              >
+                <Lock className="size-3.5" aria-hidden="true" />
+                Make private
+              </Button>
+            )
+          ) : null}
         </div>
       )}
 
-      {/* Owner Team selector */}
-      <div className="space-y-1.5">
-        <Label htmlFor="resource-owner-team">Owner team</Label>
-        <Select
-          value={value.ownerTeamId ?? COMPANY_WIDE_OWNER}
-          onValueChange={handleOwnerChange}
-          disabled={controlsDisabled}
-        >
-          <SelectTrigger id="resource-owner-team" className="w-full">
-            <SelectValue placeholder="Select owner team" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={COMPANY_WIDE_OWNER}>
-              Company-wide (no single owner team)
-            </SelectItem>
-            {teams.map((team) => (
-              <SelectItem key={team.id} value={team.id}>
-                {team.name}
-                {team.defaultVisibility === "team_private" ? " · Team-private" : " · Company-open"}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <p className="text-xs text-muted-foreground">
-          {ownerTeam
-            ? `${ownerTeam.name} members have automatic access. Team leads receive break-glass notifications if a company admin inspects this resource.`
-            : "Accessible according to company-wide defaults unless restricted to specific teams below."}
-        </p>
-      </div>
-
-      {/* Shared Teams section */}
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-between">
-          <Label>Shared with additional teams</Label>
-          <span className="text-xs text-muted-foreground">
-            {value.sharedTeams.length} {value.sharedTeams.length === 1 ? "team" : "teams"}
-          </span>
+      {isReadOnlyDowngraded && (
+        <div className="flex items-center gap-2 rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-foreground">
+          <AlertTriangle className="size-3.5 shrink-0 text-warning" aria-hidden="true" />
+          <span>Team access is read-only on your current plan. Existing rules stay enforced.</span>
         </div>
+      )}
 
-        {value.sharedTeams.length === 0 ? (
-          <div className="rounded-md border border-dashed border-border px-3 py-2.5 text-xs text-muted-foreground">
-            Not shared with any other teams.
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {value.sharedTeams.map((share) => {
-              const team = teamById.get(share.teamId);
-              if (!team) return null;
+      {isPrivate ? (
+        <div className="space-y-3">
+          {canManage && !disabled ? (
+            <div className="flex items-center gap-1.5">
+              <SearchableSelect
+                value={selection}
+                groups={pickerGroups}
+                renderValue={(option) =>
+                  option
+                    ? renderAccessIdentity(option)
+                    : isReadOnlyDowngraded
+                      ? "Add a person or agent"
+                      : "Add a person, agent, or team"
+                }
+                renderOption={renderAccessIdentity}
+                onValueChange={setSelection}
+                placeholder={
+                  isReadOnlyDowngraded
+                    ? "Add a person or agent"
+                    : "Add a person, agent, or team"
+                }
+                triggerAriaLabel={
+                  isReadOnlyDowngraded
+                    ? "Add a person or agent"
+                    : "Add a person, agent, or team"
+                }
+                searchPlaceholder={
+                  isReadOnlyDowngraded
+                    ? "Search people and agents"
+                    : "Search people, agents, and teams"
+                }
+                emptyMessage="No one left to add"
+                disablePortal
+                className="min-w-0 flex-1"
+              />
+              {showAccessLevels && (
+                <NativeSelect
+                  aria-label="Invite access level"
+                  value={inviteLevel}
+                  onChange={(e) => setInviteLevel(e.target.value as ResourceAccessLevel)}
+                  className="h-9 w-auto shrink-0 py-1 text-base whitespace-nowrap md:text-xs"
+                >
+                  <option value="edit">Can edit</option>
+                  <option value="view">Can view</option>
+                  <option value="manage">Can manage</option>
+                </NativeSelect>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                disabled={!selection}
+                onClick={handleAddEntity}
+              >
+                <UserPlus className="size-3.5" aria-hidden="true" />
+                Add
+              </Button>
+            </div>
+          ) : null}
+
+          {sharingWithSharedAgent && (
+            <p className="rounded-md border border-border bg-muted px-3 py-2 text-xs text-foreground">
+              This shared agent can retain private context in its memory and workspace for later
+              runs. Removing access cannot erase what it has already learned.
+            </p>
+          )}
+
+          <div
+            aria-label={`${resourceName} access members`}
+            className="divide-y divide-border/60"
+          >
+            {owners.map((owner) => (
+              <div key={owner.id} className="flex items-center justify-between gap-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <Identity
+                    name={owner.displayName}
+                    avatarUrl={owner.avatarUrl}
+                    size="sm"
+                  />
+                </div>
+                <span className="shrink-0 text-xs text-muted-foreground">Owner</span>
+              </div>
+            ))}
+
+            {members.map((entity) => {
+              const rowReadOnly =
+                controlsDisabled || (isReadOnlyDowngraded && entity.entityType === "team");
+
               return (
                 <div
-                  key={share.teamId}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2"
+                  key={entity.id}
+                  className="flex items-center justify-between gap-2 py-2"
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <TeamBadge icon={team.icon} color={team.color} size="sm" />
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {team.name}
-                    </span>
-                    {team.isLowTrustPod && (
-                      <Badge className="gap-1 border-warning/30 bg-warning-surface text-[11px] text-warning">
-                        <ShieldAlert className="size-2.5" />
-                        Low-trust
-                      </Badge>
-                    )}
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <EntityRowAvatar entity={entity} />
+                    <div className="min-w-0">
+                      <div className="truncate text-sm text-foreground">
+                        {entity.displayName}
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        {entitySubtitle(entity)}
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5">
-                    <Select
-                      value={share.permission}
-                      onValueChange={(next) =>
-                        handleUpdatePermission(share.teamId, next as TeamResourcePermission)
-                      }
-                      disabled={controlsDisabled}
-                    >
-                      <SelectTrigger
-                        className="h-7 w-24 text-xs"
-                        aria-label={`Permission for ${team.name}`}
+                  {!rowReadOnly ? (
+                    <div className="flex shrink-0 items-center gap-1">
+                      {showAccessLevels && (
+                        <NativeSelect
+                          aria-label={`Access level for ${entity.displayName}`}
+                          value={entity.accessLevel}
+                          onChange={(e) =>
+                            handleChangeLevel(entity.id, e.target.value as ResourceAccessLevel)
+                          }
+                          className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
+                        >
+                          <option value="edit">Can edit</option>
+                          <option value="view">Can view</option>
+                          <option value="manage">Can manage</option>
+                        </NativeSelect>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Remove ${entity.displayName}`}
+                        onClick={() => handleRemoveEntity(entity.id)}
                       >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="read">Read</SelectItem>
-                        <SelectItem value="write">Write</SelectItem>
-                        <SelectItem value="admin">Admin</SelectItem>
-                      </SelectContent>
-                    </Select>
-
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      disabled={controlsDisabled}
-                      onClick={() => handleRemoveSharedTeam(share.teamId)}
-                      aria-label={`Remove ${team.name} access`}
-                      className="text-muted-foreground hover:text-destructive"
-                    >
-                      <X className="size-3.5" />
-                    </Button>
-                  </div>
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ) : showAccessLevels ? (
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {ACCESS_LEVEL_LABELS[entity.accessLevel]}
+                    </span>
+                  ) : null}
                 </div>
               );
             })}
           </div>
-        )}
-
-        {/* Add team row */}
-        {!controlsDisabled && availableToShare.length > 0 && (
-          <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center">
-            <Select value={teamToAdd} onValueChange={setTeamToAdd}>
-              <SelectTrigger className="h-8 flex-1 text-xs" aria-label="Choose a team to share with">
-                <SelectValue placeholder="Share with another team..." />
-              </SelectTrigger>
-              <SelectContent>
-                {availableToShare.map((team) => (
-                  <SelectItem key={team.id} value={team.id}>
-                    {team.name}
-                    {team.isLowTrustPod ? " (Low-trust pod)" : ""}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-
-            <Select
-              value={permissionToAdd}
-              onValueChange={(next) => setPermissionToAdd(next as TeamResourcePermission)}
-            >
-              <SelectTrigger className="h-8 w-24 text-xs" aria-label="Permission level">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="read">Read</SelectItem>
-                <SelectItem value="write">Write</SelectItem>
-                <SelectItem value="admin">Admin</SelectItem>
-              </SelectContent>
-            </Select>
-
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-8"
-              disabled={!teamToAdd}
-              onClick={handleAddSharedTeam}
-            >
-              <Plus className="size-3.5" />
-              Share
-            </Button>
-          </div>
-        )}
-      </div>
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+export interface ResourceShareDialogProps extends ResourceAccessAudiencePickerProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+export function ResourceShareDialog({
+  open,
+  onOpenChange,
+  resourceName,
+  ...pickerProps
+}: ResourceShareDialogProps) {
+  const isPrivate = pickerProps.hideVisibilityToggle || pickerProps.value.visibility === "private";
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className="sm:max-w-lg"
+        onOpenAutoFocus={(e) => e.preventDefault()}
+      >
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            {isPrivate ? (
+              <Lock className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            ) : (
+              <Globe className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            )}
+            <span className="truncate">Share {resourceName}</span>
+          </DialogTitle>
+          <DialogDescription className="sr-only">
+            Manage which people, agents, and teams can access {resourceName}.
+          </DialogDescription>
+        </DialogHeader>
+
+        <ResourceAccessAudiencePicker resourceName={resourceName} {...pickerProps} />
+      </DialogContent>
+    </Dialog>
   );
 }
 

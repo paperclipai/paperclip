@@ -1,14 +1,22 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { ResourceAccessAudiencePicker } from "@/components/teams/ResourceAccessAudiencePicker";
-import type { ResourceAccessAudienceValue } from "@/components/teams/types";
-import { downgradedPlanEnforcement, storybookTeams } from "../../fixtures/teams";
+import {
+  ResourceShareDialog,
+  type ResourceShareDialogProps,
+} from "@/components/teams/ResourceAccessAudiencePicker";
+import type { ResourceAccessValue } from "@/components/teams/types";
+import { Button } from "@/components/ui/button";
+import {
+  downgradedPlanEnforcement,
+  resourceAccessCandidatesFixture,
+  supportKbEntitiesFixture,
+} from "../../fixtures/teams";
 
 const meta = {
   id: "teams-resource-access-picker",
   title:
-    "Agents and reusable capabilities/Team packages and installation/Teams Access Control/Resource Access Audience Picker",
-  component: ResourceAccessAudiencePicker,
+    "Agents and reusable capabilities/Team packages and installation/Teams Access Control/Share Dialog (Person, Agent, or Team)",
+  component: ResourceShareDialog,
   parameters: {
     layout: "padded",
     paperclip: {
@@ -17,58 +25,112 @@ const meta = {
       implementation: "prototype",
       boundary: "fixtures",
       notes:
-        "Reusable Owner Team & Shared Teams picker designed for the resourceAccessAudience plugin UI slot across Projects, Connector Grants, Secrets, Record Databases, Routines, and Channels.",
+        "Unified Person, Agent, and Team share dialog matching DatabaseShareDialog. All three entity types are added via the same SearchableSelect and configured identically in one row list.",
     },
   },
-} satisfies Meta<typeof ResourceAccessAudiencePicker>;
+} satisfies Meta<typeof ResourceShareDialog>;
 
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-function InteractivePicker({
-  resourceLabel,
-  resourceKindLabel,
+function InteractiveShareDialog({
+  resourceName,
   initialValue,
+  showAccessLevels = true,
+  hideVisibilityToggle = false,
   downgraded = false,
 }: {
-  resourceLabel: string;
-  resourceKindLabel: string;
-  initialValue: ResourceAccessAudienceValue;
+  resourceName: string;
+  initialValue: ResourceAccessValue;
+  showAccessLevels?: boolean;
+  hideVisibilityToggle?: boolean;
   downgraded?: boolean;
 }) {
-  const [value, setValue] = useState<ResourceAccessAudienceValue>(initialValue);
+  const [open, setOpen] = useState(true);
+  const [value, setValue] = useState<ResourceAccessValue>(initialValue);
+
   return (
-    <div className="mx-auto max-w-xl">
-      <ResourceAccessAudiencePicker
-        resourceLabel={resourceLabel}
-        resourceKindLabel={resourceKindLabel}
-        teams={storybookTeams}
+    <div className="min-h-80 p-4">
+      <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+        Share {resourceName}
+      </Button>
+      <ResourceShareDialog
+        open={open}
+        onOpenChange={setOpen}
+        resourceName={resourceName}
+        candidates={resourceAccessCandidatesFixture}
         value={value}
         onChange={setValue}
+        showAccessLevels={showAccessLevels}
+        hideVisibilityToggle={hideVisibilityToggle}
         planEnforcement={downgraded ? downgradedPlanEnforcement : { status: "active" }}
       />
     </div>
   );
 }
 
+const baseArgs: ResourceShareDialogProps = {
+  open: true,
+  onOpenChange: () => {},
+  resourceName: "Support KB articles",
+  candidates: resourceAccessCandidatesFixture,
+  value: {
+    visibility: "private",
+    entities: supportKbEntitiesFixture,
+  },
+  onChange: () => {},
+};
+
+export const RecordDatabaseAcl: Story = {
+  args: baseArgs,
+  render: () => (
+    <InteractiveShareDialog
+      resourceName="Support KB articles"
+      initialValue={{
+        visibility: "private",
+        entities: supportKbEntitiesFixture,
+      }}
+    />
+  ),
+};
+
 export const ProjectSharing: Story = {
   args: {
-    resourceLabel: "Project Apollo Diligence",
-    resourceKindLabel: "Project",
-    teams: storybookTeams,
-    value: {
-      ownerTeamId: "team-project-apollo",
-      sharedTeams: [{ teamId: "team-infra-sre", permission: "read" }],
-    },
-    onChange: () => {},
+    ...baseArgs,
+    resourceName: "Project Apollo",
+    showAccessLevels: false,
   },
   render: () => (
-    <InteractivePicker
-      resourceLabel="Project Apollo Diligence"
-      resourceKindLabel="Project"
+    <InteractiveShareDialog
+      resourceName="Project Apollo"
+      showAccessLevels={false}
       initialValue={{
-        ownerTeamId: "team-project-apollo",
-        sharedTeams: [{ teamId: "team-infra-sre", permission: "read" }],
+        visibility: "private",
+        entities: [
+          {
+            id: "user:user-michael",
+            entityType: "user",
+            entityId: "user-michael",
+            displayName: "Michael Nguyen",
+            isOwner: true,
+            accessLevel: "manage",
+          },
+          {
+            id: "team:team-project-apollo",
+            entityType: "team",
+            entityId: "team-project-apollo",
+            displayName: "Project Apollo",
+            memberCount: 4,
+            accessLevel: "edit",
+          },
+          {
+            id: "agent:agent-fde-bot",
+            entityType: "agent",
+            entityId: "agent-fde-bot",
+            displayName: "FDE-Bot",
+            accessLevel: "edit",
+          },
+        ],
       }}
     />
   ),
@@ -76,50 +138,40 @@ export const ProjectSharing: Story = {
 
 export const SalesGmailConnectorGrant: Story = {
   args: {
-    resourceLabel: "sales@company.com (Gmail)",
-    resourceKindLabel: "Connector grant",
-    teams: storybookTeams,
-    value: {
-      ownerTeamId: "team-sales",
-      sharedTeams: [],
-    },
-    onChange: () => {},
+    ...baseArgs,
+    resourceName: "sales@company.com",
+    hideVisibilityToggle: true,
   },
   render: () => (
-    <InteractivePicker
-      resourceLabel="sales@company.com (Gmail)"
-      resourceKindLabel="Connector grant"
+    <InteractiveShareDialog
+      resourceName="sales@company.com"
+      hideVisibilityToggle
       initialValue={{
-        ownerTeamId: "team-sales",
-        sharedTeams: [],
-      }}
-    />
-  ),
-};
-
-export const RecordDatabaseAcl: Story = {
-  args: {
-    resourceLabel: "sales/deals",
-    resourceKindLabel: "Record database",
-    teams: storybookTeams,
-    value: {
-      ownerTeamId: "team-sales",
-      sharedTeams: [
-        { teamId: "team-product-eng", permission: "read" },
-        { teamId: "team-project-apollo", permission: "write" },
-      ],
-    },
-    onChange: () => {},
-  },
-  render: () => (
-    <InteractivePicker
-      resourceLabel="sales/deals"
-      resourceKindLabel="Record database"
-      initialValue={{
-        ownerTeamId: "team-sales",
-        sharedTeams: [
-          { teamId: "team-product-eng", permission: "read" },
-          { teamId: "team-project-apollo", permission: "write" },
+        visibility: "private",
+        entities: [
+          {
+            id: "user:user-elena",
+            entityType: "user",
+            entityId: "user-elena",
+            displayName: "Elena Rostova",
+            isOwner: true,
+            accessLevel: "manage",
+          },
+          {
+            id: "team:team-sales",
+            entityType: "team",
+            entityId: "team-sales",
+            displayName: "Sales",
+            memberCount: 6,
+            accessLevel: "edit",
+          },
+          {
+            id: "agent:agent-deal-desk",
+            entityType: "agent",
+            entityId: "agent-deal-desk",
+            displayName: "Deal Desk Copilot",
+            accessLevel: "edit",
+          },
         ],
       }}
     />
@@ -128,25 +180,42 @@ export const RecordDatabaseAcl: Story = {
 
 export const ReadOnlyDowngradedState: Story = {
   args: {
-    resourceLabel: "people/compensation_bands",
-    resourceKindLabel: "Record database",
-    teams: storybookTeams,
-    value: {
-      ownerTeamId: "team-people-ops",
-      sharedTeams: [{ teamId: "team-project-apollo", permission: "read" }],
-    },
+    ...baseArgs,
+    resourceName: "Compensation bands",
     planEnforcement: downgradedPlanEnforcement,
-    onChange: () => {},
   },
   render: () => (
-    <InteractivePicker
-      resourceLabel="people/compensation_bands"
-      resourceKindLabel="Record database"
-      initialValue={{
-        ownerTeamId: "team-people-ops",
-        sharedTeams: [{ teamId: "team-project-apollo", permission: "read" }],
-      }}
+    <InteractiveShareDialog
+      resourceName="Compensation bands"
       downgraded
+      initialValue={{
+        visibility: "private",
+        entities: [
+          {
+            id: "user:user-claire",
+            entityType: "user",
+            entityId: "user-claire",
+            displayName: "Claire Bennett",
+            isOwner: true,
+            accessLevel: "manage",
+          },
+          {
+            id: "team:team-people-ops",
+            entityType: "team",
+            entityId: "team-people-ops",
+            displayName: "People Ops",
+            memberCount: 3,
+            accessLevel: "manage",
+          },
+          {
+            id: "user:user-jordan",
+            entityType: "user",
+            entityId: "user-jordan",
+            displayName: "Jordan Lee",
+            accessLevel: "view",
+          },
+        ],
+      }}
     />
   ),
 };

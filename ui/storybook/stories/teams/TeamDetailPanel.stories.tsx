@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { TeamDetailPanel } from "@/components/teams/TeamDetailPanel";
 import {
+  addablePrincipalsFixture,
   externalTriagePodDetail,
   peopleOpsBreakGlassFixture,
   peopleOpsDetail,
@@ -20,7 +21,7 @@ const meta = {
       implementation: "prototype",
       boundary: "fixtures",
       notes:
-        "Devserver-only TeamDetailPanel showing Members (humans + agents, low-trust single-team badge, role controls), Shared Resources (connectors, secrets, record databases, routines, environments, budget), and Settings tabs.",
+        "Devserver-only TeamDetailPanel with inline person/agent member picker, shared resources list, and minimal Name + Privacy settings.",
     },
   },
 } satisfies Meta<typeof TeamDetailPanel>;
@@ -31,6 +32,7 @@ type Story = StoryObj<typeof meta>;
 export const LowTrustQuarantinePod: Story = {
   args: {
     team: externalTriagePodDetail,
+    addableCandidates: addablePrincipalsFixture,
     canManageMembers: true,
     canEditSettings: true,
     defaultTab: "members",
@@ -40,6 +42,7 @@ export const LowTrustQuarantinePod: Story = {
 export const SalesSharedInboxTeam: Story = {
   args: {
     team: salesTeamDetail,
+    addableCandidates: addablePrincipalsFixture,
     canManageMembers: true,
     canEditSettings: true,
     defaultTab: "resources",
@@ -49,6 +52,7 @@ export const SalesSharedInboxTeam: Story = {
 export const PeopleOpsConfidentialTeam: Story = {
   args: {
     team: peopleOpsDetail,
+    addableCandidates: addablePrincipalsFixture,
     canManageMembers: true,
     canEditSettings: true,
     breakGlassContext: peopleOpsBreakGlassFixture,
