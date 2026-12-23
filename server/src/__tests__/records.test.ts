@@ -4310,7 +4310,7 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
     await request(app)
       .post(`/api/companies/${companyId}/records/${rec1Id}/attachments`)
       .set("x-test-user-id", ownerUserId)
-      .field("columnId", filesColId)
+      .field("column", filesColId)
       .attach("file", Buffer.from("launch-spec-bytes"), {
         filename: "launch-spec.txt",
         contentType: "text/plain",
@@ -4400,5 +4400,132 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
         maxRecords: 1,
       }),
     ).rejects.toMatchObject({ status: 413 });
+  });
+
+  it("excludes hidden files-column attachments in current_view ZIP exports while keeping visible-column and page-level attachments", async () => {
+    const app = createAttachmentTestApp();
+
+    const createdDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "ops/vendor-docs",
+        name: "Vendor Docs",
+        singularName: "Vendor",
+        columns: [
+          { key: "public_files", name: "Public Files", kind: "files" },
+          { key: "hidden_files", name: "Hidden Files", kind: "files" },
+        ],
+      })
+      .expect(201);
+    const dbId = createdDbRes.body.id as string;
+    const publicFilesColId = createdDbRes.body.columns.find(
+      (c: { key: string }) => c.key === "public_files",
+    ).id as string;
+    const hiddenFilesColId = createdDbRes.body.columns.find(
+      (c: { key: string }) => c.key === "hidden_files",
+    ).id as string;
+
+    const recRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Acme Corp",
+        body: "Vendor profile notes.",
+      })
+      .expect(201);
+    const recId = recRes.body.id as string;
+
+    // 1) Visible files-column attachment
+    const publicUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", publicFilesColId)
+      .attach("file", Buffer.from("public-brochure-bytes"), {
+        filename: "public-brochure.txt",
+        contentType: "text/plain",
+      })
+      .expect(201);
+    expect(publicUploadRes.body.attachment.columnId).toBe(publicFilesColId);
+
+    // 2) Hidden files-column attachment (must be excluded when hidden_files is not in visibleColumnIds)
+    const hiddenUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", hiddenFilesColId)
+      .attach("file", Buffer.from("secret-pricing-bytes"), {
+        filename: "secret-pricing.txt",
+        contentType: "text/plain",
+      })
+      .expect(201);
+    expect(hiddenUploadRes.body.attachment.columnId).toBe(hiddenFilesColId);
+
+    // 3) Page-level attachment (column omitted -> null, must be preserved in ## Attachments)
+    const pageUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .attach("file", Buffer.from("page-summary-bytes"), {
+        filename: "page-summary.txt",
+        contentType: "text/plain",
+      })
+      .expect(201);
+    expect(pageUploadRes.body.attachment.columnId).toBeNull();
+
+    const zipRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/export`)
+      .set("x-test-user-id", ownerUserId)
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => callback(null, Buffer.concat(chunks)));
+      })
+      .send({
+        format: "markdown_csv",
+        includeContent: "everything",
+        viewScope: "current_view",
+        visibleColumnIds: [publicFilesColId],
+      })
+      .expect(200);
+
+    const zipBuf = zipRes.body as Buffer;
+    // Parse PKZIP local file headers and inflate entries to inspect exact filenames and contents.
+    const { inflateRawSync } = await import("node:zlib");
+    const entries = new Map<string, string>();
+    let offset = 0;
+    while (offset + 30 <= zipBuf.length && zipBuf.readUInt32LE(offset) === 0x04034b50) {
+      const compressionMethod = zipBuf.readUInt16LE(offset + 8);
+      const compressedSize = zipBuf.readUInt32LE(offset + 18);
+      const nameLen = zipBuf.readUInt16LE(offset + 26);
+      const extraLen = zipBuf.readUInt16LE(offset + 28);
+      const nameStart = offset + 30;
+      const name = zipBuf.subarray(nameStart, nameStart + nameLen).toString("utf8");
+      const dataStart = nameStart + nameLen + extraLen;
+      const rawData = zipBuf.subarray(dataStart, dataStart + compressedSize);
+      const data = compressionMethod === 8 ? inflateRawSync(rawData) : rawData;
+      entries.set(name, data.toString("utf8"));
+      offset = dataStart + compressedSize;
+    }
+
+    const entryNames = [...entries.keys()];
+    const shortId = recId.replace(/-/g, "").slice(0, 8);
+    const mdName = `Vendor Docs/Acme Corp ${shortId}.md`;
+    expect(entryNames).toContain("Vendor Docs.csv");
+    expect(entryNames).toContain(mdName);
+    expect(entryNames.some((n) => n.endsWith("/public-brochure.txt"))).toBe(true);
+    expect(entryNames.some((n) => n.endsWith("/page-summary.txt"))).toBe(true);
+    expect(entryNames.some((n) => n.includes("secret-pricing.txt"))).toBe(false);
+    expect(entries.has("_export_notes.txt")).toBe(false);
+
+    const mdContent = entries.get(mdName) ?? "";
+    expect(mdContent).toContain("Public Files:");
+    expect(mdContent).toContain("public-brochure.txt");
+    expect(mdContent).toContain("Attachments: [page-summary.txt]");
+    expect(mdContent).not.toContain("Hidden Files");
+    expect(mdContent).not.toContain("secret-pricing.txt");
+
+    const csvContent = entries.get("Vendor Docs.csv") ?? "";
+    expect(csvContent).toContain("public-brochure.txt");
+    expect(csvContent).not.toContain("secret-pricing.txt");
   });
 });

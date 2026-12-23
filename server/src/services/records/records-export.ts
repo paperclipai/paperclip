@@ -180,7 +180,17 @@ async function bundleRecordAttachments(params: {
     )
     .orderBy(asc(recordAttachments.createdAt), asc(recordAttachments.id));
 
-  if (attachmentRows.length === 0) {
+  const exportedFileColIds = new Set(
+    exportColumns.filter((c) => c.kind === "files").map((c) => c.id),
+  );
+
+  // Skip attachments bound to hidden/excluded files columns while preserving
+  // visible files-column bindings and page-level attachments (`columnId === null`).
+  const eligibleAttachmentRows = attachmentRows.filter(
+    (row) => row.columnId === null || exportedFileColIds.has(row.columnId),
+  );
+
+  if (eligibleAttachmentRows.length === 0) {
     return {
       zipEntries,
       bundledAttachmentPathsByRecordId,
@@ -193,7 +203,9 @@ async function bundleRecordAttachments(params: {
   // Enforce the exact same asset-content authorization policy as `/api/assets/:id/content`,
   // batched across all candidate assets to avoid N+1 queries while preserving `issue:read`,
   // `runner-api`, draft, and quarantine gates.
-  const uniqueAssets = [...new Map(attachmentRows.map((row) => [row.asset.id, row.asset])).values()];
+  const uniqueAssets = [
+    ...new Map(eligibleAttachmentRows.map((row) => [row.asset.id, row.asset])).values(),
+  ];
   let readableAssetIds: Set<string>;
   if (actor) {
     readableAssetIds = await filterActorReadableAssetIds(
@@ -235,16 +247,12 @@ async function bundleRecordAttachments(params: {
   );
   let totalAttachmentBytes = 0;
 
-  const rowsByRecordId = new Map<string, typeof attachmentRows>();
-  for (const row of attachmentRows) {
+  const rowsByRecordId = new Map<string, typeof eligibleAttachmentRows>();
+  for (const row of eligibleAttachmentRows) {
     const list = rowsByRecordId.get(row.recordId) ?? [];
     list.push(row);
     rowsByRecordId.set(row.recordId, list);
   }
-
-  const exportedFileColIds = new Set(
-    exportColumns.filter((c) => c.kind === "files").map((c) => c.id),
-  );
 
   for (const record of allRecords) {
     const rows = rowsByRecordId.get(record.id);
@@ -266,7 +274,7 @@ async function bundleRecordAttachments(params: {
       }
 
       const displayName = asset.originalFilename || asset.id;
-      if (!row.columnId || !exportedFileColIds.has(row.columnId)) {
+      if (row.columnId === null) {
         extras.push({
           id: row.attachmentId,
           assetId: asset.id,
@@ -431,7 +439,7 @@ export async function exportRecordDatabase(params: {
       },
       actor,
     );
-    if (page.totalCount > maxRecords) {
+    if (page.totalCount !== undefined && page.totalCount > maxRecords) {
       throw new HttpError(
         413,
         `Export exceeds the ${maxRecords.toLocaleString("en-US")} record limit. Apply filters or narrow the view and try again.`,
