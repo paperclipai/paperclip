@@ -25,6 +25,8 @@ import { stageManagedAntigravityCredential } from "./antigravity-credentials.js"
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
 import { prepareStdioMcpBindings, stdioMcpLaunchBindings } from "../stdio-mcp.js";
+import { claudeSandboxRequired, openClaudeSandbox, withClaudeSandbox } from "./claude-sandbox.js";
+import { trustedRuntimeReadOnlyRoots } from "../../sandbox-roots.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -270,7 +272,7 @@ export type AcpxSemanticToolSession = Omit<RunnerToolBridgeOptions, "secret" | "
 
 export interface AcpxRetainedCleanupFailure {
   resource:
-    "credential" | "provider_lifetime" | "command" | "runtime" | "tool_bridge" | "skills";
+    "credential" | "provider_lifetime" | "command" | "runtime" | "tool_bridge" | "skills" | "sandbox";
   attempt: number;
   error: unknown;
 }
@@ -284,6 +286,8 @@ export interface AcpxRuntimeHostDependencies {
   openRuntime(options: AcpxRuntimePortOpenOptions): Promise<AcpxRuntimePort>;
   /** Internal test seam for deterministic sandbox-admission scheduling. */
   prepareSandbox?: typeof prepareAcpxRuntimeSandbox;
+  /** Internal test seam for Claude's bubblewrap sandbox. */
+  openClaudeSandbox?: typeof openClaudeSandbox;
   /** Internal test seam for the post-handshake admission deadline. */
   admissionVerificationTimeoutMs?: number;
   /** Internal test seam for failed-admission cleanup. */
@@ -893,6 +897,35 @@ export class AcpxRuntimeHost {
         signal => installation.openCommand({ signal }),
       );
       command = commandOwner.command;
+      if (claudeSandboxRequired(options.agent, options.environment)) {
+        admissionStage = "sandbox";
+        const environment = options.environment ?? process.env;
+        const openSandbox = () => (dependencies.openClaudeSandbox ?? openClaudeSandbox)({
+          environment,
+          readOnly: options.providerPolicy?.readOnly === true,
+          workspacePath: binding.workspacePath,
+          writablePaths: [
+            sandbox.root, sandbox.stateDirectory, sandbox.homeDirectory,
+            sandbox.configDirectory, sandbox.dataDirectory, sandbox.cacheDirectory, sandbox.agentHomeDirectory,
+            sandbox.harnessStateRoot,
+            // As Codex does, a host or prepared home stays writable for the provider.
+            preconfigured ? environment.HOME : undefined, preparedHome,
+            options.runtimeContext?.instructions?.workingCopy?.rootPath,
+          ],
+          readablePaths: [
+            ...trustedRuntimeReadOnlyRoots(environment),
+            options.runtimeContext?.instructions?.bundle?.rootPath,
+            ...(options.runtimeContext?.skills ?? []).map((skill) => skill.bundle.rootPath),
+          ],
+          toolBridgeUrl: (toolBridge as RunnerToolBridge | null)?.url ?? null,
+        });
+        // Cancelled startup does not wait for the sandbox check; a sandbox that opens late is closed.
+        command = withClaudeSandbox(command, await acquireAbortableAdmissionResource({
+          signal: options.signal, acquire: openSandbox,
+          resource: "sandbox", releaseLate: (late) => late.close(),
+          reportFailure: dependencies.reportRetainedCleanupFailure,
+        }));
+      }
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
