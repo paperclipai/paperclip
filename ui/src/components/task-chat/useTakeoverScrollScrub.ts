@@ -89,6 +89,8 @@ function wheelDeltaPx(event: WheelEvent, scroller: HTMLElement): number {
   return event.deltaY * unit;
 }
 
+type ScrollAbsorption = "descendant-scroll" | "descendant-boundary" | "boundary" | null;
+
 function isVerticallyScrollable(node: HTMLElement): boolean {
   const style = window.getComputedStyle(node);
   return (
@@ -97,22 +99,11 @@ function isVerticallyScrollable(node: HTMLElement): boolean {
   );
 }
 
-/**
- * Finds a scrollable element from `start` up through and including `boundary`
- * that should absorb wheel/touch scrolling instead of forwarding to the thread.
- *
- * - Any scrollable descendant strictly inside `boundary` (such as a tool-action
- *   preview or unfolded arguments block) always absorbs scrolling while hovered
- *   so reaching its top or bottom never chains into the background thread or
- *   collapses the decision card.
- * - `boundary` itself absorbs scrolling while it still has remaining travel in
- *   `deltaY`'s direction.
- */
 function findAbsorbingScroller(
   start: EventTarget | null,
   boundary: HTMLElement,
   deltaY: number,
-): { element: HTMLElement; isBoundary: boolean } | null {
+): ScrollAbsorption {
   let node: HTMLElement | null =
     start instanceof HTMLElement
       ? start
@@ -121,13 +112,14 @@ function findAbsorbingScroller(
         : null;
   while (node) {
     if (isVerticallyScrollable(node)) {
-      if (node !== boundary) {
-        return { element: node, isBoundary: false };
-      }
       const atTop = node.scrollTop <= 0;
       const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
-      if ((deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom)) {
-        return { element: node, isBoundary: true };
+      const canScrollInDirection = (deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom);
+      if (node !== boundary) {
+        return canScrollInDirection ? "descendant-scroll" : "descendant-boundary";
+      }
+      if (canScrollInDirection) {
+        return "boundary";
       }
     }
     if (node === boundary) break;
@@ -527,8 +519,12 @@ export function useTakeoverScrollScrub({
       if (deltaPx === 0) return;
       const direction: -1 | 1 = deltaPx < 0 ? -1 : 1;
       const absorbing = findAbsorbingScroller(event.target, takeoverEl, deltaPx);
+      if (absorbing === "descendant-boundary") {
+        event.preventDefault();
+        return;
+      }
       if (absorbing) {
-        if (absorbing.isBoundary) {
+        if (absorbing === "boundary") {
           lastBoundaryScroll = { direction, at: Date.now() };
         }
         return;

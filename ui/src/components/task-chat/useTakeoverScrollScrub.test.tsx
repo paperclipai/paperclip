@@ -367,20 +367,18 @@ describe("useTakeoverScrollScrub", () => {
     preview.appendChild(svg);
     body.appendChild(preview);
 
-    // Wheeling up at the top of the scrollable preview text must stay contained and not scroll the thread
     const wheelAtTop = new WheelEvent("wheel", { deltaY: -80, deltaMode: 0, bubbles: true, cancelable: true });
     act(() => {
       preview.dispatchEvent(wheelAtTop);
     });
-    expect(wheelAtTop.defaultPrevented).toBe(false);
+    expect(wheelAtTop.defaultPrevented).toBe(true);
     expect(scroller!.scrollTop).toBe(1200);
 
-    // Same when the pointer is over an SVG child inside the scrollable preview text
     const wheelOnSvg = new WheelEvent("wheel", { deltaY: -80, deltaMode: 0, bubbles: true, cancelable: true });
     act(() => {
       svg.dispatchEvent(wheelOnSvg);
     });
-    expect(wheelOnSvg.defaultPrevented).toBe(false);
+    expect(wheelOnSvg.defaultPrevented).toBe(true);
     expect(scroller!.scrollTop).toBe(1200);
   });
 
@@ -391,7 +389,6 @@ describe("useTakeoverScrollScrub", () => {
     mockGeometry(takeover, { clientHeight: 300, scrollHeight: 520, height: 300 });
     takeover.scrollTop = 20;
 
-    // Scrolling up while the card has remaining scroll absorbs the wheel event
     const wheelInnerUp = new WheelEvent("wheel", { deltaY: -40, deltaMode: 0, bubbles: true, cancelable: true });
     act(() => {
       takeover.dispatchEvent(wheelInnerUp);
@@ -399,7 +396,6 @@ describe("useTakeoverScrollScrub", () => {
     expect(wheelInnerUp.defaultPrevented).toBe(false);
     expect(scroller!.scrollTop).toBe(1200);
 
-    // Card hits scrollTop=0 during the same upward trackpad momentum gesture
     takeover.scrollTop = 0;
     act(() => {
       vi.advanceTimersByTime(16);
@@ -411,7 +407,6 @@ describe("useTakeoverScrollScrub", () => {
     expect(wheelMomentumUp.defaultPrevented).toBe(false);
     expect(scroller!.scrollTop).toBe(1200);
 
-    // After the momentum window settles, a fresh deliberate upward scroll forwards to the thread
     act(() => {
       vi.advanceTimersByTime(500);
     });

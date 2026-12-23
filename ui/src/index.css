@@ -1234,7 +1234,7 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
 }
 
 .paperclip-app-shell {
-  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.72);
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
 }
 
 html[data-fixed-task-viewport],
@@ -1366,6 +1366,13 @@ html[data-fixed-task-viewport] #root {
 }
 
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))

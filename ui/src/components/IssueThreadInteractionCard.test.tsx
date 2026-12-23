@@ -1628,12 +1628,25 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     expect(details.querySelector("pre")?.textContent).toBe(rawMalformed);
   });
 
-  it("omits the destructive action warning banner while keeping the destructive approve button", () => {
+  it("falls back to raw arguments text when unfolded JSON exceeds nesting depth cap", async () => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    const deeplyNested = `${"[".repeat(40)}1${"]".repeat(40)}`;
+    interaction.payload.toolAction!.argumentsSummaryJson = deeplyNested;
+    const host = renderCard({ interaction });
+    const details = host.querySelector("details")!;
+    await act(async () => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
+    expect(details.querySelector("pre")?.textContent).toBe(deeplyNested);
+  });
+
+  it("omits the destructive action warning banner while keeping accessible destructive cue on the approve button", () => {
     const interaction = structuredClone(pendingToolActionWriteInteraction);
     interaction.payload.toolAction!.risk = "destructive";
     const host = renderCard({ interaction, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn() });
     expect(host.textContent).not.toContain("Destructive action — runs once immediately when approved.");
-    expect(host.textContent).toContain("Approve & run");
+    const approve = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Approve & run");
+    expect(approve).toBeDefined();
+    expect(approve?.getAttribute("aria-description")).toContain("Destructive action");
   });
 
   it.each([undefined, { secret: "must not render" }, "x".repeat(20_001)])("withholds missing, malformed or oversized proposal details (%#)", summary => {
