@@ -1624,6 +1624,50 @@ export async function claimNativeRestartRecoveries(input: {
       const handedOff = row.issueExecutionRunId === null && nativeRunHandedOffTask(row.run.resultJson, issue);
       if (row.issueExecutionRunId !== row.run.id && !(stopCleanup && row.issueExecutionRunId === null) && !releasedRemoteRetry
         && !admission.exhausted && !handedOff) {
+        if (
+          row.run.status === "failed" &&
+          row.coordinator.phase === "observed" &&
+          row.coordinator.attempt === 0 &&
+          row.coordinator.leaseOwner === null &&
+          row.coordinator.controllerBootId === null &&
+          row.coordinator.resultId === null &&
+          !(await hasNativeExecutionStartEvidence(tx as unknown as Db, { companyId: row.run.companyId, id: row.run.id }))
+        ) {
+          const settled = await tx
+            .update(nativeRunFinalizations)
+            .set({
+              phase: "terminal_failure",
+              failureCode: row.run.errorCode ?? "native_pre_dispatch_failure",
+              recoveryState: null,
+              nextAttemptAt: null,
+              controlDeadlineAt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(nativeRunFinalizations.companyId, row.run.companyId),
+                eq(nativeRunFinalizations.runId, row.run.id),
+                eq(nativeRunFinalizations.phase, "observed"),
+                eq(nativeRunFinalizations.attempt, 0),
+                isNull(nativeRunFinalizations.leaseOwner),
+                isNull(nativeRunFinalizations.controllerBootId),
+                isNull(nativeRunFinalizations.resultId),
+              ),
+            )
+            .returning({ runId: nativeRunFinalizations.runId });
+          if (settled.length === 1) {
+            await notifyExecutionRunWork(tx as unknown as Db, {
+              companyId: row.run.companyId,
+              runId: row.issueExecutionRunId ?? row.run.id,
+            });
+            return {
+              kind: "blocked",
+              runId: row.run.id,
+              reason: "unclaimed_failed_predecessor_settled",
+              transitionUnchanged: true,
+            } as const;
+          }
+        }
         return {
           kind: "blocked",
           runId: row.run.id,

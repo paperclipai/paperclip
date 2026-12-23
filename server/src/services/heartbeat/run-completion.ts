@@ -1463,14 +1463,33 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
   /**
    * Runtime selection leaves an unclaimed coordinator ("observed", attempt 0).
    * It counts as pending cleanup and would hold the re-queued successor, so a
-   * failure proven to start no provider work closes it as a terminal failure.
+   * failure proven to start no provider work closes it as a terminal failure
+   * and clears any shutdown-stamped recoveryState.
    * The guard matches only an unclaimed row; a claimed one keeps its owner.
    */
-  async function settleUnclaimedNativeCoordinator(run: Pick<Run, "id" | "companyId">) {
-    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: NATIVE_PRE_DISPATCH_FAILURE_CODE,
-      updatedAt: new Date() }).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
+  async function settleUnclaimedNativeCoordinator(
+    run: Pick<Run, "id" | "companyId">,
+    failureCode: string = NATIVE_PRE_DISPATCH_FAILURE_CODE,
+  ) {
+    await db.update(nativeRunFinalizations).set({
+      phase: "terminal_failure",
+      failureCode,
+      recoveryState: null,
+      nextAttemptAt: null,
+      controlDeadlineAt: null,
+      updatedAt: new Date(),
+    }).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
       eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0),
       isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.controllerBootId), isNull(nativeRunFinalizations.resultId)));
+  }
+
+  async function settleUnclaimedNativeCoordinatorIfProvenNoWork(
+    run: Pick<Run, "id" | "companyId" | "runtimeMode" | "errorCode">,
+    failureCode?: string | null,
+  ) {
+    if (run.runtimeMode !== "native") return;
+    if (await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })) return;
+    await settleUnclaimedNativeCoordinator(run, failureCode ?? run.errorCode ?? NATIVE_PRE_DISPATCH_FAILURE_CODE);
   }
 
   /**
@@ -1546,7 +1565,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         run = { ...run, resultJson: { ...parseObject(run.resultJson), ...record } };
       }
       await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: NATIVE_PRE_DISPATCH_FAILURE_CODE,
-        leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null, updatedAt: new Date() })
+        leaseOwner: null, leaseExpiresAt: null, recoveryState: null, nextAttemptAt: null, controlDeadlineAt: null, updatedAt: new Date() })
         .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
           isNull(nativeRunFinalizations.resultId), inArray(nativeRunFinalizations.phase, ["observed", "retryable_failure", "terminal_failure"])));
     } catch (error) {
@@ -2048,6 +2067,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
+        if (livenessRun.runtimeMode === "native" && nativeTerminalFailureCode === null
+          && (livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
+            || livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
+            || (livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode)))) {
+          await settleUnclaimedNativeCoordinatorIfProvenNoWork(livenessRun, livenessRun.errorCode).catch((settleError) => {
+            logger.warn({ err: settleError, runId: livenessRun.id }, "could not close unclaimed native coordinator before scheduling bounded retry");
+          });
+        }
         const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE && nativeTerminalFailureCode === null
           ? await scheduleBoundedRetryForRun(livenessRun, agent, STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a storage wait after a storage outage");
@@ -2122,6 +2149,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             livenessRun,
             agent,
           );
+          if (fallbackRetry?.outcome === "scheduled" && livenessRun.runtimeMode === "native" && nativeTerminalFailureCode === null) {
+            await settleUnclaimedNativeCoordinatorIfProvenNoWork(livenessRun, livenessRun.errorCode).catch((settleError) => {
+              logger.warn({ err: settleError, runId: livenessRun.id }, "could not close unclaimed native coordinator after scheduling interaction continuation retry");
+            });
+          }
         }
         // Another retry that took over after a failed storage wait keeps the promise.
         autoRetryScheduled =
@@ -2675,6 +2707,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && (retry?.outcome === "scheduled" || retry?.outcome === "retry_exhausted");
           nativePreDispatchRetryScheduled = retry?.outcome === "scheduled" && isNativePreDispatchTransientFailure(livenessRun);
         }
+      }
+      if (setupRetryScheduled && livenessRun.runtimeMode === "native") {
+        await settleUnclaimedNativeCoordinatorIfProvenNoWork(livenessRun, livenessRun.errorCode).catch((settleError) => {
+          logger.warn({ err: settleError, runId: livenessRun.id }, "could not close unclaimed native coordinator after scheduling setup retry");
+        });
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
       await settleRunnerRevisionWaitMessage(livenessRun, storageWait);
