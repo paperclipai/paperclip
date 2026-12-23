@@ -17744,6 +17744,7 @@ async function executePaperclipNativeSessionAttempt(
         || error.message === "Plugin Runner startup cancelled"
         || error.message === "Plugin Runner operation failed; reconcile the saved task"
         || error.message === "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"
+        || error.message === "Plugin-provided Runner execution lease is not active"
         || readPluginTaskError(error) !== null
       );
       if (!startupUnsettled && protocolIntegrityFailure === null && cancellationRaceError) {
