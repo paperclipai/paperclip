@@ -172,7 +172,8 @@ program
   .alias("--fix")
   .option("-y, --yes", "Skip repair confirmation prompts")
   .action(async (opts) => {
-    await doctor(opts);
+    const summary = await doctor(opts);
+    if (summary.failed > 0) process.exitCode = 1;
   });
 
 program
@@ -292,7 +293,9 @@ auth
   .option("--force", "Create new invite even if admin already exists", false)
   .option("--expires-hours <hours>", "Invite expiration window in hours", (value) => Number(value))
   .option("--base-url <url>", "Public base URL used to print invite link")
-  .action(bootstrapCeoInvite);
+  .action(async (opts) => {
+    if (!(await bootstrapCeoInvite(opts))) process.exitCode = 1;
+  });
 
 registerClientAuthCommands(auth);
 registerOpenCommand(program);
