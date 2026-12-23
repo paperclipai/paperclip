@@ -7,8 +7,7 @@ import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } fro
  *
  * 1. a live run (queued or running) whose owner is not proven gone;
  * 2. a durable pending intent that will start one (a queued wake, a scheduled
- *    retry, a monitor check, a native recovery the coordinator still owns, a
- *    pending hand-off);
+ *    retry, a monitor check, a native recovery the coordinator still owns);
  * 3. a named, user-visible reason it is waiting that is truly someone else's
  *    move. The list is closed (`WAITING_REASONS`): anything not on it is not a
  *    reason to wait.
@@ -23,7 +22,6 @@ export const PENDING_INTENTS = [
   "scheduled_retry",
   "scheduled_monitor",
   "native_recovery",
-  "pending_handoff",
   "session_goal",
   "system_recovery_working",
   "saved_work_recovery",
@@ -99,7 +97,9 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
  * (stranded work, interrupted sessions, unknown codes) is a recovery outcome. */
 const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   configuration_incomplete: "credential",
+  dot_remote_workspace_access_unavailable: "credential",
   ownership_owner_unprovable: "board_confirmation",
+  fresh_continuation_limit_reached: "board_confirmation",
 };
 /** Provider usage limits are a wait only while a resume time is known. */
 const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_limit"]);
@@ -148,6 +148,7 @@ export type AssignedWorkFacts = {
     queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null }>;
   latestRun: {
     id: string;
+    agentId?: string | null;
     status: string;
     runtimeMode?: string | null;
     errorCode: string | null;
@@ -158,7 +159,6 @@ export type AssignedWorkFacts = {
   } | null;
   pendingWakes: number;
   nativeRecoveryPending: boolean;
-  pendingHandoff: boolean;
   sessionGoal: "active" | "paused" | null;
   /** The user-visible interruption projection (task-interruption-presentation.ts). */
   interruption: {
@@ -289,7 +289,6 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
   if (facts.pendingWakes > 0) return "queued_wake";
   if (facts.activeRuns.some(run => run.status === "scheduled_retry")) return "scheduled_retry";
   if (facts.nativeRecoveryPending) return "native_recovery";
-  if (facts.pendingHandoff) return "pending_handoff";
   if (facts.sessionGoal === "active") return "session_goal";
   if (facts.issue.monitorNextCheckAt && facts.issue.monitorNextCheckAt.getTime() > now.getTime()) return "scheduled_monitor";
   if (facts.savedWorkRecovery && savedWorkRecoveryPending(facts.savedWorkRecovery, now)) return "saved_work_recovery";

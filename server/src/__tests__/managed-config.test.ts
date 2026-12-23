@@ -247,12 +247,13 @@ describe("parseManagedConfigEnv", () => {
     );
   });
 
-  it.each([true, false])("ignores the retired Pipelines flag (%s) from older Cloud catalogs", (enabled) => {
+  it.each([true, false])("ignores retired Pipelines and Cases flags (%s) from older Cloud catalogs", (enabled) => {
     const config = parseManagedConfigEnv(envWith(validDoc({
-      features: { enablePipelines: enabled, enableCases: true },
+      features: { enablePipelines: enabled, enableCases: enabled, enableStatusCards: true },
     })));
-    expect(config?.features).toEqual({ enableCases: true });
+    expect(config?.features).toEqual({ enableStatusCards: true });
     expect(managedFeatureKeySet().has("enablePipelines")).toBe(false);
+    expect(managedFeatureKeySet().has("enableCases")).toBe(false);
   });
 
   it("throws on an unknown feature key", () => {
@@ -576,5 +577,28 @@ describe("getManagedInstanceConfig", () => {
   it("rethrows parse failures on every call instead of caching them", () => {
     expect(() => getManagedInstanceConfig(envWith("{bad"))).toThrow(/not valid JSON/);
     expect(() => getManagedInstanceConfig(envWith("{bad"))).toThrow(/not valid JSON/);
+  });
+});
+
+describe("visibleExperimentalSettings", () => {
+  it("is absent when omitted and accepts empty or explicit feature key arrays", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc()))?.visibleExperimentalSettings).toBeUndefined();
+    expect(
+      parseManagedConfigEnv(envWith(validDoc({ visibleExperimentalSettings: [] })))?.visibleExperimentalSettings,
+    ).toEqual([]);
+    expect(
+      parseManagedConfigEnv(
+        envWith(validDoc({ visibleExperimentalSettings: ["enableChatConnectors", "enableEnvironments"] })),
+      )?.visibleExperimentalSettings,
+    ).toEqual(["enableChatConnectors", "enableEnvironments"]);
+  });
+
+  it.each([
+    ["a non-array value", { enableChatConnectors: true }, /must be an array of feature keys/],
+    ["an empty key", [""], /non-empty strings/],
+    ["a padded key", [" enableChatConnectors"], /non-empty strings/],
+    ["a duplicate key", ["enableChatConnectors", "enableChatConnectors"], /duplicate entry/],
+  ])("refuses to start with %s", (_label, visibleExperimentalSettings, message) => {
+    expect(() => parseManagedConfigEnv(envWith(validDoc({ visibleExperimentalSettings })))).toThrow(message);
   });
 });

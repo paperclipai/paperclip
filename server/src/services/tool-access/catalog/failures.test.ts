@@ -21,6 +21,30 @@ describe("healthFailureHttpStatus", () => {
     expect(healthFailureHttpStatus(failure)).toBe(502);
   });
 
+  it("answers GitHub App configuration refusals with 422 and keeps GitHub App outages as 502", () => {
+    for (const [code, status] of [
+      ["github_app_settings_invalid", 422],
+      ["github_app_key_invalid", 422],
+      ["github_app_not_installed", 422],
+      ["github_app_installation_ambiguous", 422],
+      ["github_app_token_denied", 403],
+    ] as const) {
+      const failure = sanitizeHttpFailure(new HttpError(status, "GitHub App message", { code }));
+      expect(failure).toEqual({ status: "error", message: "GitHub App message", code });
+      expect(healthFailureHttpStatus(failure)).toBe(422);
+    }
+
+    const unavailable = sanitizeHttpFailure(
+      new HttpError(503, "GitHub could not be reached", { code: "github_app_unavailable" }),
+    );
+    expect(unavailable).toEqual({
+      status: "degraded",
+      message: "GitHub could not be reached",
+      code: "github_app_unavailable",
+    });
+    expect(healthFailureHttpStatus(unavailable)).toBe(502);
+  });
+
   it("answers 1Password refusals of the customer's service account token with 422, so they are not reported as server crashes", () => {
     for (const [code, status] of [
       ["onepassword_credential_invalid", 422],
@@ -42,6 +66,19 @@ describe("healthFailureHttpStatus", () => {
       const failure = sanitizeHttpFailure(new HttpError(status, "1Password message", { code }));
       expect(healthFailureHttpStatus(failure)).toBe(502);
     }
+  });
+
+  it("answers a REST provider's refusal of the customer's token with 422, so it is not reported as a server crash", () => {
+    const message = "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect.";
+    const failure = sanitizeHttpFailure(new HttpError(403, message, { code: "vercel_request_failed", upstreamCredentialRejected: true }));
+    expect(failure).toEqual({ status: "error", message, code: "connector_credential_rejected" });
+    expect(healthFailureHttpStatus(failure)).toBe(422);
+  });
+
+  it("keeps other REST provider failures as gateway failures", () => {
+    const failure = sanitizeHttpFailure(new HttpError(429, "Vercel rate limited this request. Wait before retrying.", { code: "vercel_request_failed" }));
+    expect(failure.code).toBe("paperclip_error");
+    expect(healthFailureHttpStatus(failure)).toBe(502);
   });
 
   it("answers a missing or refused OAuth client setup with 422, so it is not reported as a server crash", () => {

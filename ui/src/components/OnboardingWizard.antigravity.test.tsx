@@ -104,13 +104,32 @@ function createFetchMock(options: {
     calls.push({ method, pathname: url.pathname, search: url.search, body });
 
     if (url.pathname.endsWith("/health")) {
-      return json({ status: "ok", deploymentMode: "local_trusted", localAiLoginSupported: true });
+      return json({
+        status: "ok",
+        deploymentMode: "local_trusted",
+        localAiLoginSupported: true,
+        hostedGoogleAiLoginSupported: true,
+      });
     }
     if (url.pathname.endsWith("/ai-connections")) {
       if (method === "POST") {
         return json({ id: "conn-google-1", grantId: "grant-google-1", provider: "google", method: "api_key" }, 201);
       }
       return json({ currentUserId: "user-1", canManageConnections: true, connections });
+    }
+    if (url.pathname.includes("/ai-connections/local/attempts")) {
+      return json({ sessionId: "local-ag-1", expiresAt: "2099-01-01T00:00:00.000Z" });
+    }
+    if (url.pathname.endsWith("/ai-connections/local/check")) {
+      return connections.length > 0
+        ? json({ status: "ready", accountLabel: "ag@example.com" })
+        : json({
+            status: "sign_in_required",
+            authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=test",
+          });
+    }
+    if (url.pathname.endsWith("/ai-connections/local") && method === "POST") {
+      return json({ connectionId: "conn-google-sub", grantId: "grant-google-sub" }, 201);
     }
     if (url.pathname.includes("/ai-connections/") && url.pathname.endsWith("/default")) {
       return json({ ok: true });
@@ -199,10 +218,10 @@ describe("OnboardingWizard Antigravity integration", () => {
     window.fetch = fetchMock;
     mountWizard();
 
-    const agTile = await waitFor(() => button("AntigravitySubscription"), "the Antigravity tile");
+    const agTile = await waitFor(() => button("Antigravity"), "the Antigravity tile");
     expect(agTile.querySelector('img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
-    expect(button("ClaudeSubscription")).toBeTruthy();
-    expect(button("OpenAISubscription")).toBeTruthy();
+    expect(button("Claude")).toBeTruthy();
+    expect(button("OpenAI")).toBeTruthy();
   });
 
   it("hides Antigravity tile when paperclip_runner is unavailable", async () => {
@@ -210,8 +229,8 @@ describe("OnboardingWizard Antigravity integration", () => {
     window.fetch = fetchMock;
     mountWizard();
 
-    await waitFor(() => button("ClaudeSubscription"), "the Claude tile");
-    expect(button("AntigravitySubscription")).toBeUndefined();
+    await waitFor(() => button("Claude"), "the Claude tile");
+    expect(button("Antigravity")).toBeUndefined();
   });
 
   it("connects and hires an Antigravity agent with a Gemini API key", async () => {
@@ -219,8 +238,8 @@ describe("OnboardingWizard Antigravity integration", () => {
     window.fetch = fetchMock;
     mountWizard();
 
+    (await waitFor(() => button("Antigravity"), "the Antigravity tile")).click();
     (await waitFor(() => button("Use API key instead"), "the API key link")).click();
-    (await waitFor(() => button("AntigravityAPI key"), "the Antigravity API key tile")).click();
 
     const field = await waitFor(
       () => document.querySelector<HTMLInputElement>('input[aria-label="API key"]'),
@@ -265,8 +284,8 @@ describe("OnboardingWizard Antigravity integration", () => {
     window.fetch = fetchMock;
     mountWizard();
 
+    (await waitFor(() => button("Antigravity"), "the Antigravity tile")).click();
     (await waitFor(() => button("Use API key instead"), "the API key link")).click();
-    (await waitFor(() => button("AntigravityAPI key"), "the Antigravity API key tile")).click();
 
     const field = await waitFor(
       () => document.querySelector<HTMLInputElement>('input[aria-label="API key"]'),
@@ -332,7 +351,7 @@ describe("OnboardingWizard Antigravity integration", () => {
     window.fetch = fetchMock;
     mountWizard();
 
-    (await waitFor(() => button("AntigravitySubscription"), "the Antigravity subscription tile")).click();
+    (await waitFor(() => button("Antigravity"), "the Antigravity tile")).click();
 
     const hireCall = await waitFor(
       () => calls.find((c) => c.method === "POST" && c.pathname.endsWith("/agent-hires")),

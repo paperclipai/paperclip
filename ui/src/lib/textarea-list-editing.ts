@@ -1,4 +1,4 @@
-import type { ComposerSubmitKey } from "./list-editing";
+import type { ComposerSubmitKey } from "./list-selection";
 import {
   INDENT_STEP,
   dedentDescendantBlock,

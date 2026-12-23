@@ -12,6 +12,7 @@ import { logger } from "../../../middleware/logger.js";
 import { logActivity } from "../../activity-log.js";
 import { issueService } from "../../issues.js";
 import type { EndpointRecord } from "../runtime-types.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import type { createChatCredentials } from "../credentials.js";
 import type { IssueAssignmentWakeupDeps } from "../../issue-assignment-wakeup.js";
 type BoardMessageOptions = {
@@ -56,9 +57,9 @@ export function createSlackBoardMessages(db: Db, options: BoardMessageOptions) {
         }
         try {
           const [publication] = await db.select().from(chatPublications).where(and(eq(chatPublications.companyId, action.companyId), eq(chatPublications.endpointId, action.endpointId), eq(chatPublications.commentId, commentId))).limit(1);
-          const [conversation] = await db.select().from(chatConversations).where(and(eq(chatConversations.companyId, action.companyId), eq(chatConversations.id, action.conversationId!)));
+          const [conversation] = await db.select(chatConversationColumnsWithoutGuidance).from(chatConversations).where(and(eq(chatConversations.companyId, action.companyId), eq(chatConversations.id, action.conversationId!)));
           const credentials = currentEndpoint ? await resolveCredentials(currentEndpoint.endpoint) : null;
-          if (!publication || !conversation || !currentEndpoint || !await authorizeSlackBoardPublication(db, currentEndpoint.endpoint, conversation, publication, credentials?.botToken ?? "", lease.fetch)) {
+          if (!publication || !conversation || !currentEndpoint || !await authorizeSlackBoardPublication(db, currentEndpoint.endpoint, { ...conversation, communicationGuidance: null }, publication, credentials?.botToken ?? "", lease.fetch)) {
             throw forbidden("The Slack message author no longer has access to this conversation");
           }
           // Persist the resume and its marker together before waking. If a

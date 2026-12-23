@@ -10,9 +10,13 @@ import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore }
 import { bindConnectivity, createAppQueryClient } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { ApiUnavailableError } from "@/api/response";
+import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
+import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
+
+let mockLocation = { pathname: "/CON/agents/conan/instructions", search: "?tab=edit", hash: "#draft" };
 
 vi.mock("@/lib/router", () => ({
-  useLocation: () => ({ pathname: "/CON/agents/conan/instructions", search: "?tab=edit", hash: "#draft" }),
+  useLocation: () => mockLocation,
   Navigate: ({ to }: { to: string }) => <div data-redirect={to} />,
   Outlet: () => <textarea aria-label="Instructions" defaultValue="Unsaved instructions" />,
 }));
@@ -50,6 +54,9 @@ describe("CloudAccessGate restart recovery", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    mockLocation = { pathname: "/CON/agents/conan/instructions", search: "?tab=edit", hash: "#draft" };
+    delete (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
+    resetIssueChatBootstrapsForTest();
     failingPath = null;
     failure = () => new Response("<!doctype html><h1>Restarting</h1>", { status: 200 });
     fetchMock.mockImplementation(async (path: string) => {
@@ -76,6 +83,8 @@ describe("CloudAccessGate restart recovery", () => {
     client.clear();
     focusManager.setFocused(undefined);
     container.remove();
+    delete (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
+    resetIssueChatBootstrapsForTest();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.clearAllMocks();
@@ -225,6 +234,17 @@ describe("CloudAccessGate restart recovery", () => {
     expect(container.textContent).not.toContain("Reconnecting");
   });
 
+  it("asks a browser that has not signed in to a protected local board to open it from the terminal", async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({
+      status: "ok",
+      deploymentMode: "local_trusted",
+      localOperatorSignInRequired: true,
+    }));
+    await render();
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.textContent).toContain("paperclipai open");
+  });
+
   it("supports manual retry while startup health is pending", async () => {
     fetchMock.mockResolvedValueOnce(Response.json({ status: "starting", deploymentMode: "local_trusted" }));
     await render();
@@ -313,5 +333,115 @@ describe("CloudAccessGate restart recovery", () => {
     expect(container.querySelector("textarea")).toBeNull();
     expect(container.querySelector("[data-redirect]")?.getAttribute("data-redirect"))
       .toBe("/auth?next=%2FCON%2Fagents%2Fconan%2Finstructions%3Ftab%3Dedit");
+  });
+
+  it("opens /chats/:agentRef immediately when an authenticated early agent-chat bootstrap resolves before /api/auth/get-session", async () => {
+    mockLocation = { pathname: "/ACME/chats/helper", search: "", hash: "" };
+    let resolveSession!: (response: Response) => void;
+    const sessionPending = new Promise<Response>((resolve) => {
+      resolveSession = resolve;
+    });
+    fetchMock.mockImplementation(async (path: string) => {
+      if (path === "/api/auth/get-session") return sessionPending;
+      if (!(path in responses)) throw new Error(`Unexpected request: ${path}`);
+      return Response.json(responses[path]);
+    });
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "helper",
+      startedAt: Date.now(),
+      promise: Promise.resolve({
+        companyId: "company",
+        userId: "user",
+        agentRef: "helper",
+        agent: { id: "agent-1", companyId: "company", name: "Helper" },
+        chat: null,
+        bootstrap: null,
+      }),
+    };
+
+    await render();
+
+    // Outlet opens immediately without waiting for /api/auth/get-session.
+    const outletEditor = container.querySelector("textarea");
+    expect(outletEditor).not.toBeNull();
+    expect(container.querySelector("[data-redirect]")).toBeNull();
+
+    // Once /api/auth/get-session resolves for the same authenticated user, Outlet stays mounted seamlessly.
+    resolveSession(Response.json({
+      ...(responses["/api/auth/get-session"] as object),
+      boardBootstrap: {
+        userId: "user",
+        companies: [],
+        boardAccess: { userId: "user", isInstanceAdmin: false, companyIds: ["company"] },
+      },
+    }));
+    await flushReact();
+    expect(container.querySelector("textarea")).toBe(outletEditor);
+  });
+
+  it("fails closed when early agent-chat bootstrap resolves to null (401/403) or session later resolves unauthenticated", async () => {
+    mockLocation = { pathname: "/ACME/chats/helper", search: "", hash: "" };
+    let resolveSession!: (response: Response) => void;
+    const sessionPending = new Promise<Response>((resolve) => {
+      resolveSession = resolve;
+    });
+    fetchMock.mockImplementation(async (path: string) => {
+      if (path === "/api/auth/get-session") return sessionPending;
+      if (!(path in responses)) throw new Error(`Unexpected request: ${path}`);
+      return Response.json(responses[path]);
+    });
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "helper",
+      startedAt: Date.now(),
+      promise: Promise.resolve(null),
+    };
+
+    await render();
+    // Unauthenticated/failed early bootstrap must NOT open the outlet early.
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.textContent).toContain("Loading…");
+
+    resolveSession(Response.json({ error: "unauthorized" }, { status: 401 }));
+    await flushReact();
+    expect(container.querySelector("[data-redirect]")?.getAttribute("data-redirect"))
+      .toBe("/auth?next=%2FACME%2Fchats%2Fhelper");
+  });
+
+  it("fails closed immediately if /api/auth/get-session resolves to 401 after early agent-chat bootstrap opened", async () => {
+    mockLocation = { pathname: "/ACME/chats/helper", search: "", hash: "" };
+    let resolveSession!: (response: Response) => void;
+    const sessionPending = new Promise<Response>((resolve) => {
+      resolveSession = resolve;
+    });
+    fetchMock.mockImplementation(async (path: string) => {
+      if (path === "/api/auth/get-session") return sessionPending;
+      if (!(path in responses)) throw new Error(`Unexpected request: ${path}`);
+      return Response.json(responses[path]);
+    });
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "helper",
+      startedAt: Date.now(),
+      promise: Promise.resolve({
+        companyId: "company",
+        userId: "user",
+        agentRef: "helper",
+        agent: { id: "agent-1", companyId: "company", name: "Helper" },
+        chat: null,
+        bootstrap: null,
+      }),
+    };
+
+    await render();
+    expect(container.querySelector("textarea")).not.toBeNull();
+
+    // Session resolves unauthenticated -> immediately unmounts Outlet and redirects to /auth.
+    resolveSession(Response.json({ error: "unauthorized" }, { status: 401 }));
+    await flushReact();
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.querySelector("[data-redirect]")?.getAttribute("data-redirect"))
+      .toBe("/auth?next=%2FACME%2Fchats%2Fhelper");
   });
 });

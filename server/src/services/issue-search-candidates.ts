@@ -6,7 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { canonicalIssueActivityLogFilter } from "./issue-participation-candidates.js";
-import { parseSqlTimestamp } from "./issue-comment-stats.js";
+import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 import {
   taskSearchAny,
   taskSearchBitmaskOf,
@@ -45,10 +45,6 @@ export type SearchCandidateCaps = {
   prefixBatchMax?: number;
   prefixBatchMin?: number;
 };
-
-function toArray<T>(rows: unknown): T[] {
-  return (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>)) as T[];
-}
 
 /**
  * Probes each search token with a bounded `LIMIT` across `issues`,
