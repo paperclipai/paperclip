@@ -85,6 +85,51 @@ suite("fresh-continuation fallback", () => {
 
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
+  it.each([
+    ["Codex", "Invalid 'input': string too long. Expected at most 1048576 characters."],
+    ["Claude Code", "Prompt is too long"],
+  ])("redelivers a review request when %s rejected its input", async (_provider, diagnostic) => {
+    const issueId = randomUUID();
+    const acceptedId = randomUUID();
+    const rejectedId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review a change", status: "in_progress", assigneeAgentId: agentId });
+    const context = { issueId };
+    const build = (previousContextRunId?: string) => buildExecutionContinuation({
+      db, companyId, agentId, issueId, context, previousContextRunId, summary: null, exposeLowTrustRaw: false,
+    });
+    const addRequest = async (body: string) => (await db.insert(issueComments).values({
+      companyId, issueId, body, authorType: "user", authorUserId: userId,
+    }).returning())[0]!;
+    await addRequest("Review the old validation check.");
+    await db.insert(heartbeatRuns).values({
+      id: acceptedId, companyId, agentId, issueId, status: "succeeded",
+      contextSnapshot: { ...context, executionContinuation: await build() },
+    });
+    const rejected = await addRequest("Review the revised validation check.");
+    const rejectedInput = await build(acceptedId);
+    const wake = (executionContinuation: Awaited<ReturnType<typeof buildExecutionContinuation>>) => ({
+      reason: "issue_commented", externalChatProvider: "github", issue: { id: issueId }, executionContinuation,
+    });
+    const provider = async (prompt: string) => {
+      expect(prompt).toContain(rejected.body);
+      throw new Error(diagnostic);
+    };
+    const rejection = await provider(renderPaperclipWakePrompt(wake(rejectedInput), { resumedSession: true }))
+      .catch((error: Error) => error.message);
+    expect(rejection).toBe(diagnostic);
+    await db.insert(heartbeatRuns).values({
+      id: rejectedId, companyId, agentId, issueId, status: "failed", error: rejection, errorCode: "acpx_turn_failed",
+      contextSnapshot: { ...context, executionContinuation: rejectedInput },
+    });
+    const latest = await addRequest("Also review the new regression test.");
+    const resumed = await build(rejectedId);
+    expect(resumed.resumeDelta?.messages.map(message => message.id)).toEqual([rejected.id, latest.id]);
+    const prompt = renderPaperclipWakePrompt(wake(resumed), { resumedSession: true });
+    expect(prompt).toContain(rejected.body);
+    expect(prompt).toContain(latest.body);
+    expect(prompt).not.toContain("Review the old validation check.");
+  });
+
   /** A run that ended without finishing, in the shape today's release leaves it. */
   async function unfinishedRun(seed: Seed) {
     const issueId = randomUUID(), runId = randomUUID();
