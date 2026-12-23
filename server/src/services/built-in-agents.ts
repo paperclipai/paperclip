@@ -318,7 +318,7 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
     defaultInstructions:
       "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help users understand current company work, risks, and next actions.",
     defaultRole: "general",
-    allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
+    allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "antigravity_runtime", "process"],
     defaultBudgetMonthlyCents: 0,
   },
   {
@@ -329,7 +329,7 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
     defaultInstructions:
       "You are Paperclip's built-in Learning agent. Extract durable lessons from completed work, preserve useful patterns, and keep learning artifacts grounded in source context.",
     defaultRole: "general",
-    allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
+    allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "antigravity_runtime", "process"],
     defaultBudgetMonthlyCents: 0,
   },
   {
@@ -353,7 +353,7 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
     },
     defaultStatus: "paused",
     defaultManager: "single_root_agent",
-    allowedAdapterTypes: ["claude_local", "codex_local", "gemini_local", "opencode_local", "process"],
+    allowedAdapterTypes: ["claude_local", "codex_local", "gemini_local", "opencode_local", "antigravity_runtime", "process"],
     defaultBudgetMonthlyCents: 0,
     bundle: {
       stockVersion: "2026-07-08",
@@ -421,7 +421,7 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
     },
     defaultStatus: "paused",
     defaultManager: "single_root_agent",
-    allowedAdapterTypes: ["claude_local", "codex_local", "gemini_local", "opencode_local", "process"],
+    allowedAdapterTypes: ["claude_local", "codex_local", "gemini_local", "opencode_local", "antigravity_runtime", "process"],
     defaultAdapterType: "claude_local",
     defaultAdapterConfig: {
       model: "claude-haiku-4-5",
@@ -736,6 +736,17 @@ function builtInMetadata(definition: BuiltInAgentDefinition, existing?: Record<s
   });
 }
 
+function withoutModel(config: Record<string, unknown>): Record<string, unknown> {
+  const { model: _ignored, ...rest } = config;
+  return rest;
+}
+
+function defaultAdapterConfigFor(definition: BuiltInAgentDefinition, adapterType: string): Record<string, unknown> {
+  const defaults = definition.defaultAdapterConfig ?? {};
+  if (agentHarnessType(adapterType, {}) === defaultAdapterType(definition)) return defaults;
+  return withoutModel(defaults);
+}
+
 function definitionPatch(definition: BuiltInAgentDefinition, input: BuiltInAgentProvisionInput = {}) {
   const adapterType = input.adapterType ?? defaultAdapterType(definition);
   assertAdapterAllowed(definition, adapterType, input.adapterConfig);
@@ -747,7 +758,7 @@ function definitionPatch(definition: BuiltInAgentDefinition, input: BuiltInAgent
     icon: definition.defaultIcon ?? null,
     capabilities: definition.shortPurpose,
     adapterType,
-    adapterConfig: input.adapterConfig ?? definition.defaultAdapterConfig ?? {},
+    adapterConfig: input.adapterConfig ?? defaultAdapterConfigFor(definition, adapterType),
     permissions: definition.defaultPermissions ?? {},
     budgetMonthlyCents: input.budgetMonthlyCents ?? definition.defaultBudgetMonthlyCents ?? 0,
   };
@@ -758,7 +769,7 @@ async function assertKnownBuiltInAgentModel(
   input: BuiltInAgentProvisionInput,
 ) {
   const adapterType = input.adapterType ?? defaultAdapterType(definition);
-  const adapterConfig = input.adapterConfig ?? definition.defaultAdapterConfig ?? {};
+  const adapterConfig = input.adapterConfig ?? defaultAdapterConfigFor(definition, adapterType);
   const model = typeof adapterConfig.model === "string" ? adapterConfig.model.trim() : "";
   if (!model || !hasCompleteAdapterConfig(adapterType, adapterConfig)) return;
 
@@ -898,6 +909,17 @@ export function builtInAgentService(db: Db) {
       && hasCompleteAdapterConfig(row.adapterType, row.adapterConfig)
     );
     if (!candidate) return input;
+    if (candidate.adapterType === "paperclip_runner") {
+      const candidateConfig = isPlainRecord(candidate.adapterConfig) ? candidate.adapterConfig : {};
+      return {
+        ...input,
+        adapterType: candidate.adapterType,
+        adapterConfig: {
+          ...(typeof candidateConfig.provider === "string" ? { provider: candidateConfig.provider } : {}),
+          ...(typeof candidateConfig.acpxAgent === "string" ? { acpxAgent: candidateConfig.acpxAgent } : {}),
+        },
+      };
+    }
     return {
       ...input,
       adapterType: agentHarnessType(candidate.adapterType, candidate.adapterConfig),
@@ -1767,7 +1789,9 @@ export function builtInAgentService(db: Db) {
         && (resolvedInput.adapterType !== undefined || resolvedInput.adapterConfig !== undefined || resolvedInput.runner !== undefined)
       ) {
         const adapterType = resolvedInput.adapterType ?? existing.adapterType;
-        const adapterConfig = resolvedInput.adapterConfig ?? existing.adapterConfig;
+        const adapterConfig = resolvedInput.adapterConfig ?? (agentHarnessType(adapterType, existing.adapterConfig) === agentHarnessType(existing.adapterType, existing.adapterConfig)
+          ? existing.adapterConfig
+          : withoutModel(existing.adapterConfig));
         assertAdapterAllowed(definition, adapterType, adapterConfig);
         const selectedHarness = agentHarnessType(adapterType, adapterConfig);
         const sameQualifiedHarness = Boolean(paperclipRunnerProfileForHarness(selectedHarness))
