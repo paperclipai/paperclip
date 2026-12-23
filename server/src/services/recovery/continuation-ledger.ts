@@ -1,5 +1,6 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
@@ -166,7 +167,8 @@ export function runFailureSignature(run: { errorCode?: string | null; error?: st
  * Whether `run` and the source runs of the previous
  * `FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES - 1` fresh continuations since the
  * reset all failed the same way, and so did every other run of the task between
- * them (automatic retries and the fresh runs themselves). A fresh session will
+ * them (automatic retries and the fresh runs themselves; runs that ended before
+ * starting work are skipped). A fresh session will
  * not fix such a deterministic failure. Any run in that window that failed
  * differently, a missing source run, or a window larger than
  * `IDENTICAL_FAILURE_WINDOW_RUNS` keeps the general caps in charge.
@@ -192,10 +194,14 @@ export async function identicalFailureLimitReached(db: Db, input: {
     .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, sourceRunIds as string[])));
   if (sources.length < new Set(sourceRunIds.map(id => id!.toLowerCase())).size) return false;
   if (!sources.every(source => runFailureSignature(source) === signature)) return false;
-  // Every run of the task from the oldest compared source run on.
+  // Every run of the task from the oldest compared source run on. A run the
+  // execution gate refused (or that waited out a pre-dispatch resource) never
+  // started work, so its error says nothing about how the task fails; the
+  // fallback's successor check skips such runs for the same reason.
   const windowStart = new Date(Math.min(...sources.map(source => source.createdAt.getTime())));
   const window = await db.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), runOfIssue(issueId), gte(heartbeatRuns.createdAt, windowStart)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), runOfIssue(issueId), gte(heartbeatRuns.createdAt, windowStart),
+      sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`))
     .limit(IDENTICAL_FAILURE_WINDOW_RUNS + 1);
   if (window.length > IDENTICAL_FAILURE_WINDOW_RUNS) return false;
   return window.every(other => {

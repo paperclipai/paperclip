@@ -2438,6 +2438,22 @@ suite("fresh-continuation fallback", () => {
     expect(await continueHeldExecutions(db, new Date(now.getTime() + 2 * 60 * 60_000))).toMatchObject({ continued: 0 });
   }, 60_000);
 
+  it("still stops when an automatic continuation between the identical failures was refused before starting work", async () => {
+    // The execution gate cancelled one continuation before it started work.
+    // Its refusal error is not a failure of the task, so it must not reset the
+    // identical-failure count (the successor check skips such runs too).
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "cancelled", errorCode: "execution_reconciliation_required",
+      error: "Execution reconciliation required before this run can start", contextSnapshot: { issueId: f.issueId },
+      createdAt: new Date(now.getTime() - 30 * 60_000), startedAt: null, finishedAt: new Date(now.getTime() - 30 * 60_000) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+  }, 60_000);
+
   it("keeps continuing while consecutive failures differ, or before the identical-failure bound", async () => {
     const now = new Date();
     // Fewer identical failures than the bound.
