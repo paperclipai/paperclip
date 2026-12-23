@@ -51,6 +51,6 @@ not automatically promote its unreviewed comments, documents, or work products.
   runtime requirements, and human-directed work
 - [Low-Trust Agents guide](../docs/guides/board-operator/low-trust-agents.md):
   threat model, quarantine behavior, and operator procedures
-- [Untrusted PR Review](UNTRUSTED-PR-VIEW.md): manual Docker review workflow
+- [Untrusted PR Review](UNTRUSTED-PR-REVIEW.md): manual Docker review workflow
 - [Low-Trust Review Contract](plans/2026-06-03-low-trust-review-contract.md):
   original threat model and allowed/denied API matrix
