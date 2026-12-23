@@ -445,6 +445,100 @@ process.stdout.write(JSON.stringify({identity, token:process.env.GH_TOKEN ?? nul
     expect((await git("-C", "repo", "commit", "--allow-empty", "-m", "Managed work")).posts).toBe(1);
     expect((await git("-C", "repo", "log", "-1", "--format=%an <%ae>")).stdout).toBe("Managed <managed@example.test>");
   }, 20_000);
+  it("asks no broker and prints nothing for network commands whose remotes are all on other hosts", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-other-host-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed"), realBin = path.join(root, "real");
+    await mkdir(bin); await mkdir(realBin);
+    const realGit = (await exec("sh", ["-c", "command -v git"])).stdout.trim();
+    await writeFile(path.join(realBin, "git"), `#!${process.execPath}
+const {spawnSync} = require("node:child_process");
+const args = process.argv.slice(2);
+let i = 0; while (["-C", "-c", "--git-dir", "--work-tree"].includes(args[i])) i += 2;
+const command = args[i];
+if (["fetch", "push", "clone"].includes(command) || (command === "ls-remote" && !args.includes("--get-url"))) {
+  process.stdout.write("network " + command); process.exit(0);
+}
+process.exit(spawnSync(${JSON.stringify(realGit)}, args, {stdio: "inherit"}).status ?? 1);
+`, { mode: 0o700 });
+    await writeFile(path.join(bin, "git"), githubLauncherSource(), { mode: 0o700 });
+    let posts = 0;
+    const server = createServer((_req, res) => {
+      posts++;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status: "unavailable", reason: "No managed GitHub identity is available for this run" }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }),
+      GH_CONFIG_DIR: path.join(root, "config"), PATH: `${bin}${path.delimiter}${realBin}${path.delimiter}${process.env.PATH}` };
+    const git = async (...args: string[]) => {
+      const before = posts;
+      const { stdout, stderr } = await exec(path.join(bin, "git"), args, { cwd: root, env, timeout: 10_000 });
+      return { stdout, stderr, posts: posts - before };
+    };
+    const ado = "https://dev.azure.com/org/project/_git/repo";
+    await exec(realGit, ["init", "-q", path.join(root, "ado")]);
+    await exec(realGit, ["-C", path.join(root, "ado"), "remote", "add", "origin", ado]);
+    await exec(realGit, ["-C", path.join(root, "ado"), "remote", "add", "mirror", "git@ssh.dev.azure.com:v3/org/project/repo"]);
+    for (const args of [
+      ["-C", "ado", "fetch"],
+      ["-C", "ado", "fetch", "origin", "main"],
+      ["-C", "ado", "push", "origin", "HEAD:refs/heads/work"],
+      ["-C", "ado", "ls-remote", "origin"],
+      ["clone", "--branch", "main", ado, "copy"],
+    ]) {
+      const result = await git(...args);
+      expect(result.posts, args.join(" ")).toBe(0);
+      expect(result.stderr, args.join(" ")).toBe("");
+      expect(result.stdout, args.join(" ")).toMatch(/^network /);
+    }
+
+    await exec(realGit, ["init", "-q", path.join(root, "mixed")]);
+    await exec(realGit, ["-C", path.join(root, "mixed"), "remote", "add", "origin", ado]);
+    await exec(realGit, ["-C", path.join(root, "mixed"), "remote", "add", "upstream", "https://github.com/org/repo.git"]);
+    await exec(realGit, ["init", "-q", path.join(root, "alias")]);
+    await exec(realGit, ["-C", path.join(root, "alias"), "config", "url.https://github.com/.insteadOf", "gh:"]);
+    await exec(realGit, ["-C", path.join(root, "alias"), "remote", "add", "origin", "gh:org/repo"]);
+    await exec(realGit, ["init", "-q", path.join(root, "modules")]);
+    await exec(realGit, ["-C", path.join(root, "modules"), "remote", "add", "origin", ado]);
+    await writeFile(path.join(root, "modules", ".gitmodules"), '[submodule "lib"]\n\tpath = lib\n\turl = https://github.com/org/lib.git\n');
+    await exec(realGit, ["init", "-q", path.join(root, "pushurl")]);
+    await exec(realGit, ["-C", path.join(root, "pushurl"), "remote", "add", "origin", ado]);
+    await exec(realGit, ["-C", path.join(root, "pushurl"), "config", "remote.origin.pushurl", "https://github.com/org/repo.git"]);
+    await exec(realGit, ["init", "-q", path.join(root, "pushrewrite")]);
+    await exec(realGit, ["-C", path.join(root, "pushrewrite"), "remote", "add", "origin", "https://mirror.example.test/org/repo.git"]);
+    await exec(realGit, ["-C", path.join(root, "pushrewrite"), "config", "url.https://github.com/org/.pushInsteadOf", "https://mirror.example.test/org/"]);
+    await exec(realGit, ["init", "-q", path.join(root, "pushalias")]);
+    await exec(realGit, ["-C", path.join(root, "pushalias"), "remote", "add", "origin", ado]);
+    await exec(realGit, ["-C", path.join(root, "pushalias"), "config", "remote.origin.pushurl", "gh:org/private"]);
+    await exec(realGit, ["-C", path.join(root, "pushalias"), "config", "url.https://github.com/.insteadOf", "gh:"]);
+    for (const args of [
+      ["-C", "pushalias", "push", "origin", "main"],
+      ["-C", "ado", "push", "--repo=https://github.com/org/private.git", "main"],
+      ["-C", "ado", "push", "--repo", "https://github.com/org/private.git", "main"],
+      ["-C", "pushrewrite", "push", "origin", "main"],
+      ["-C", "mixed", "fetch", "origin"],
+      ["-C", "alias", "fetch"],
+      ["-C", "modules", "fetch"],
+      ["-C", "pushurl", "push", "origin", "main"],
+      ["-C", "ado", "fetch", "https://github.com/org/repo.git"],
+      ["-C", "ado", "fetch", "--recurse-submodules"],
+      ["clone", "https://github.com/org/repo.git", "copy2"],
+      ["clone", "--mirror", ado, "copy3"],
+      ["clone", "--config=url.https://github.com/.insteadOf=https://mirror.example.test/", "https://mirror.example.test/org/private.git", "copy6"],
+      ["clone", "-c", "url.https://github.com/.insteadOf=https://mirror.example.test/", "https://mirror.example.test/org/private.git", "copy7"],
+      ["clone", "https://%67ithub.com/org/private.git", "copy8"],
+      ["clone", "https://%47%49%54%48%55%42.com/org/private.git", "copy9"],
+      ["clone", "--recursive", ado, "copy4"],
+      ["clone", "--recursive=lib", ado, "copy5"],
+    ]) {
+      const result = await git(...args);
+      expect(result.posts, args.join(" ")).toBe(1);
+      expect(result.stderr, args.join(" ")).toContain("GitHub access unavailable");
+    }
+  }, 30_000);
   it.each([false, true])("lets a local git command fetch a private object with the managed credential only when Git asks (broker file: %s)", async brokerFile => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-lazy-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
