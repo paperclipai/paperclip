@@ -14,6 +14,7 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { resolvePaperclipRunnerProviderProfile, resolvePaperclipRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
 import {
   findPoolSingleAgentStarterPluginKey,
+  findSingleAgentStarterPluginKey,
   SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
 } from "./ai-provider-exhaustion-signal.js";
 
@@ -244,7 +245,16 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
 
   async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; persisted?: AiConnectionRouterSelection }) {
     const pinWhere = and(eq(aiConnectionTaskPins.companyId, input.companyId), eq(aiConnectionTaskPins.poolId, input.poolId), eq(aiConnectionTaskPins.agentId, input.agentId), eq(aiConnectionTaskPins.taskKey, input.taskKey));
-    const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
+    const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => {
+      const selected = await aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
+      if (await findSingleAgentStarterPluginKey(client, selected.connection)) {
+        throw unprocessable(
+          "Starter inference connections cannot be used in a connection pool.",
+          { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+        );
+      }
+      return selected;
+    };
     if (input.persisted) {
       if (input.persisted.poolId !== input.poolId) throw unprocessable("Persisted pool selection does not match this run");
       const [pin] = await db.select().from(aiConnectionTaskPins).where(pinWhere);
