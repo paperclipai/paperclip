@@ -4388,5 +4388,17 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .set("x-test-user-id", "outsider-no-access")
       .send({ format: "csv" })
       .expect(403);
+
+    // 5. Rejects exports exceeding maxRecords with 413 rather than silently truncating
+    const { exportRecordDatabase } = await import("../services/records/records-export.js");
+    await expect(
+      exportRecordDatabase({
+        db,
+        companyId,
+        dbRef: dbId,
+        input: { format: "csv", includeContent: "no_files", viewScope: "all", includeArchived: false },
+        maxRecords: 1,
+      }),
+    ).rejects.toMatchObject({ status: 413 });
   });
 });

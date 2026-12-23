@@ -1,7 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
-  agents,
-  authUsers,
   documentRevisions,
   documents,
   heartbeatRuns,
@@ -51,6 +49,7 @@ import {
   type RecordServiceActor,
 } from "./common.js";
 import { findRecordWithDatabaseByIdOrThrow } from "./records-crud.js";
+import { resolveCompanyPrincipalLabels } from "./principal-labels.js";
 import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
@@ -667,19 +666,8 @@ export async function listRecordHistory(
       ? await issueReadSqlCondition(db, toAuthorizationActorForRecords(actor, companyId))
       : undefined;
 
-  const [userRows, agentRows, targetRecordRows, visibleIssueRows] = await Promise.all([
-    userIds.length > 0
-      ? db
-          .select({ id: authUsers.id, name: authUsers.name, email: authUsers.email })
-          .from(authUsers)
-          .where(inArray(authUsers.id, userIds))
-      : Promise.resolve([]),
-    agentIds.length > 0
-      ? db
-          .select({ id: agents.id, name: agents.name })
-          .from(agents)
-          .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)))
-      : Promise.resolve([]),
+  const [principalLabels, targetRecordRows, visibleIssueRows] = await Promise.all([
+    resolveCompanyPrincipalLabels(db, companyId, { userIds, agentIds }),
     relatedRecordIds.size > 0
       ? db
           .select({
@@ -716,10 +704,8 @@ export async function listRecordHistory(
 
   const visibleIssueIdSet = new Set(visibleIssueRows.map((r) => r.id));
 
-  const userLabelMap = new Map(
-    userRows.map((u) => [u.id, (u.name && u.name.trim()) || u.email || u.id]),
-  );
-  const agentLabelMap = new Map(agentRows.map((a) => [a.id, a.name]));
+  const userLabelMap = principalLabels.users;
+  const agentLabelMap = principalLabels.agents;
 
   // Permission-check relation targets so restricted-database titles are never leaked
   const relatedTitleMap = new Map<string, RecordHistoryRelatedRecordTitle>();

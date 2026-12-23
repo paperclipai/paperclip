@@ -1,5 +1,5 @@
 import { promisify } from "node:util";
-import { deflateRaw, deflateRawSync } from "node:zlib";
+import { deflateRaw } from "node:zlib";
 
 const deflateRawAsync = promisify(deflateRaw);
 
@@ -65,101 +65,8 @@ export const MAX_ZIP_ENTRIES = 0xffff;
 
 /**
  * Builds a standards-compliant PKZIP 2.0 archive in memory with UTF-8 entry names
- * and automatic DEFLATE/STORE selection per entry.
- */
-export function buildZipBuffer(entries: readonly ZipEntryInput[]): Buffer {
-  if (entries.length > MAX_ZIP_ENTRIES) {
-    throw new Error(`ZIP archive exceeds maximum of ${MAX_ZIP_ENTRIES} entries`);
-  }
-  const localParts: Buffer[] = [];
-  const centralParts: Buffer[] = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const entryName = normalizeZipEntryName(entry.name);
-    const nameBytes = Buffer.from(entryName, "utf8");
-    const rawBytes =
-      typeof entry.data === "string"
-        ? Buffer.from(entry.data, "utf8")
-        : Buffer.isBuffer(entry.data)
-          ? entry.data
-          : Buffer.from(entry.data);
-
-    const crc = computeCrc32(rawBytes);
-    let method = METHOD_STORE;
-    let payloadBytes: Buffer = rawBytes;
-
-    // Only attempt DEFLATE on payloads large enough to benefit.
-    if (rawBytes.length >= 64) {
-      const deflated = deflateRawSync(rawBytes, { level: 6 });
-      if (deflated.length < rawBytes.length) {
-        method = METHOD_DEFLATE;
-        payloadBytes = deflated;
-      }
-    }
-
-    const { dosTime, dosDate } = toDosTimeDate(entry.mtime ?? new Date());
-
-    // Local File Header (30 bytes + filename)
-    const localHeader = Buffer.allocUnsafe(30);
-    localHeader.writeUInt32LE(0x04034b50, 0); // signature
-    localHeader.writeUInt16LE(20, 4); // version needed to extract (2.0)
-    localHeader.writeUInt16LE(UTF8_FLAG, 6); // general purpose bit flag
-    localHeader.writeUInt16LE(method, 8); // compression method
-    localHeader.writeUInt16LE(dosTime, 10);
-    localHeader.writeUInt16LE(dosDate, 12);
-    localHeader.writeUInt32LE(crc, 14);
-    localHeader.writeUInt32LE(payloadBytes.length, 18); // compressed size
-    localHeader.writeUInt32LE(rawBytes.length, 22); // uncompressed size
-    localHeader.writeUInt16LE(nameBytes.length, 26);
-    localHeader.writeUInt16LE(0, 28); // extra field length
-
-    localParts.push(localHeader, nameBytes, payloadBytes);
-
-    // Central Directory File Header (46 bytes + filename)
-    const centralHeader = Buffer.allocUnsafe(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0); // signature
-    centralHeader.writeUInt16LE(20, 4); // version made by
-    centralHeader.writeUInt16LE(20, 6); // version needed to extract
-    centralHeader.writeUInt16LE(UTF8_FLAG, 8);
-    centralHeader.writeUInt16LE(method, 10);
-    centralHeader.writeUInt16LE(dosTime, 12);
-    centralHeader.writeUInt16LE(dosDate, 14);
-    centralHeader.writeUInt32LE(crc, 16);
-    centralHeader.writeUInt32LE(payloadBytes.length, 20);
-    centralHeader.writeUInt32LE(rawBytes.length, 24);
-    centralHeader.writeUInt16LE(nameBytes.length, 28);
-    centralHeader.writeUInt16LE(0, 30); // extra length
-    centralHeader.writeUInt16LE(0, 32); // comment length
-    centralHeader.writeUInt16LE(0, 34); // disk number start
-    centralHeader.writeUInt16LE(0, 36); // internal file attributes
-    centralHeader.writeUInt32LE(0, 38); // external file attributes
-    centralHeader.writeUInt32LE(offset, 42); // relative offset of local header
-
-    centralParts.push(centralHeader, nameBytes);
-
-    offset += localHeader.length + nameBytes.length + payloadBytes.length;
-  }
-
-  const centralDirectorySize = centralParts.reduce((sum, part) => sum + part.length, 0);
-
-  // End of Central Directory Record (22 bytes)
-  const eocd = Buffer.allocUnsafe(22);
-  eocd.writeUInt32LE(0x06054b50, 0); // signature
-  eocd.writeUInt16LE(0, 4); // number of this disk
-  eocd.writeUInt16LE(0, 6); // disk where central directory starts
-  eocd.writeUInt16LE(entries.length, 8); // entries on this disk
-  eocd.writeUInt16LE(entries.length, 10); // total entries
-  eocd.writeUInt32LE(centralDirectorySize, 12);
-  eocd.writeUInt32LE(offset, 16); // offset of start of central directory
-  eocd.writeUInt16LE(0, 20); // comment length
-
-  return Buffer.concat([...localParts, ...centralParts, eocd]);
-}
-
-/**
- * Async variant of `buildZipBuffer` that runs DEFLATE off the main event loop
- * via libuv's threadpool and checks `signal?.aborted` between entries.
+ * and automatic DEFLATE/STORE selection per entry. Runs DEFLATE off the main event
+ * loop via libuv's threadpool and honors `signal?.aborted` between entries.
  */
 export async function buildZipBufferAsync(
   entries: readonly ZipEntryInput[],
@@ -189,6 +96,7 @@ export async function buildZipBufferAsync(
     let method = METHOD_STORE;
     let payloadBytes: Buffer = rawBytes;
 
+    // Only attempt DEFLATE on payloads large enough to benefit.
     if (rawBytes.length >= 64) {
       const deflated = await deflateRawAsync(rawBytes, { level: 6 });
       if (deflated.length < rawBytes.length) {
@@ -199,6 +107,7 @@ export async function buildZipBufferAsync(
 
     const { dosTime, dosDate } = toDosTimeDate(entry.mtime ?? new Date());
 
+    // Local File Header (30 bytes + filename)
     const localHeader = Buffer.allocUnsafe(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
@@ -214,6 +123,7 @@ export async function buildZipBufferAsync(
 
     localParts.push(localHeader, nameBytes, payloadBytes);
 
+    // Central Directory File Header (46 bytes + filename)
     const centralHeader = Buffer.allocUnsafe(46);
     centralHeader.writeUInt32LE(0x02014b50, 0);
     centralHeader.writeUInt16LE(20, 4);
@@ -230,7 +140,7 @@ export async function buildZipBufferAsync(
     centralHeader.writeUInt16LE(0, 32);
     centralHeader.writeUInt16LE(0, 34);
     centralHeader.writeUInt16LE(0, 36);
-    centralHeader.writeUInt16LE(0, 38);
+    centralHeader.writeUInt32LE(0, 38);
     centralHeader.writeUInt32LE(offset, 42);
 
     centralParts.push(centralHeader, nameBytes);
@@ -240,6 +150,7 @@ export async function buildZipBufferAsync(
 
   const centralDirectorySize = centralParts.reduce((sum, part) => sum + part.length, 0);
 
+  // End of Central Directory Record (22 bytes)
   const eocd = Buffer.allocUnsafe(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);

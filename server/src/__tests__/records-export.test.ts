@@ -1,14 +1,16 @@
 import { inflateRawSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { buildZipBuffer, buildZipBufferAsync, computeCrc32 } from "../lib/zip-writer.js";
+import type { CompanyRecord, RecordColumn, RecordDatabaseDetail } from "@paperclipai/shared";
+import { buildZipBufferAsync, computeCrc32 } from "../lib/zip-writer.js";
 import {
+  buildCsvString,
   escapeCsvCell,
   rewriteBundledAssetLinksInMarkdown,
   sanitizeExportFilename,
 } from "../services/records/records-export.js";
 
 /**
- * Minimal PKZIP reader used only in tests to verify that `buildZipBuffer` produces
+ * Minimal PKZIP reader used only in tests to verify that `buildZipBufferAsync` produces
  * structurally valid archives with matching CRCs, sizes, UTF-8 names, and payloads.
  */
 function parseZipBuffer(zip: Buffer): Map<string, Buffer> {
@@ -59,11 +61,11 @@ function parseZipBuffer(zip: Buffer): Map<string, Buffer> {
 }
 
 describe("zip-writer", () => {
-  it("writes valid PKZIP archives with STORE, DEFLATE, and UTF-8 entry names", () => {
+  it("writes valid PKZIP archives with STORE, DEFLATE, and UTF-8 entry names", async () => {
     const longMarkdown = "# Roadmap\n\n" + "Repeated content for deflate compression. ".repeat(40);
     const binaryAttachment = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
 
-    const zip = buildZipBuffer([
+    const zip = await buildZipBufferAsync([
       { name: "Q4 Launches.csv", data: "\uFEFFName,Status\r\nAlpha,Shipped\r\n" },
       { name: "Q4 Launches/Café Launch 12345678.md", data: longMarkdown },
       { name: "Q4 Launches/Café Launch 12345678/diagram.png", data: binaryAttachment },
@@ -86,12 +88,8 @@ describe("zip-writer", () => {
     );
   });
 
-  it("builds identical valid PKZIP archives asynchronously and honors abort signals", async () => {
+  it("honors abort signals during async ZIP builds", async () => {
     const content = "Async deflate payload ".repeat(30);
-    const zip = await buildZipBufferAsync([{ name: "notes/item.md", data: content }]);
-    const entries = parseZipBuffer(zip);
-    expect(entries.get("notes/item.md")?.toString("utf8")).toBe(content);
-
     const controller = new AbortController();
     controller.abort();
     await expect(
@@ -99,25 +97,30 @@ describe("zip-writer", () => {
     ).rejects.toThrow(/aborted/i);
   });
 
-  it("rejects path traversal entries", () => {
-    expect(() =>
-      buildZipBuffer([{ name: "../etc/passwd", data: "nope" }]),
-    ).toThrow(/Invalid ZIP entry path/);
+  it("rejects path traversal entries", async () => {
+    await expect(
+      buildZipBufferAsync([{ name: "../etc/passwd", data: "nope" }]),
+    ).rejects.toThrow(/Invalid ZIP entry path/);
   });
 });
 
 describe("records-export helpers", () => {
-  it("sanitizes unsafe filename characters and truncates by Unicode code points without splitting emojis", () => {
+  it("sanitizes unsafe filename characters and enforces UTF-8 byte limits without splitting emojis", () => {
     expect(sanitizeExportFilename('Q4: "Launch" / Plan?*', "database")).toBe("Q4 Launch Plan");
     expect(sanitizeExportFilename("   ...   ", "database")).toBe("database");
     expect(sanitizeExportFilename("Competitors (2026)", "database")).toBe("Competitors (2026)");
-    const withTrailingEmoji = `${"a".repeat(79)}🚀`;
-    const truncated = sanitizeExportFilename(withTrailingEmoji, "database", 80);
-    expect(truncated).toBe(withTrailingEmoji);
+
+    const emojiTitle = "🚀".repeat(64);
+    const truncated = sanitizeExportFilename(emojiTitle, "Untitled", 120);
+    expect(Buffer.byteLength(truncated, "utf8")).toBeLessThanOrEqual(120);
+    expect(Buffer.byteLength(`${truncated} 12345678.md`, "utf8")).toBeLessThanOrEqual(255);
     expect(() => encodeURIComponent(truncated)).not.toThrow();
-    const truncatedBeforeEmoji = sanitizeExportFilename(`${"a".repeat(80)}🚀`, "database", 80);
-    expect(truncatedBeforeEmoji).toBe("a".repeat(80));
-    expect(() => encodeURIComponent(truncatedBeforeEmoji)).not.toThrow();
+    expect(truncated).toBe("🚀".repeat(30));
+
+    // Boundary where a 4-byte emoji would cross maxBytes is omitted cleanly without splitting.
+    const boundary = sanitizeExportFilename(`${"a".repeat(78)}🚀`, "database", 80);
+    expect(boundary).toBe("a".repeat(78));
+    expect(() => encodeURIComponent(boundary)).not.toThrow();
   });
 
   it("rewrites inline /api/assets/.../content links to bundled relative paths for offline viewing", () => {
@@ -129,17 +132,60 @@ describe("records-export helpers", () => {
     );
   });
 
-  it("escapes CSV cells per RFC 4180 and neutralizes formula prefixes", () => {
+  it("escapes CSV cells per RFC 4180, neutralizes text formula prefixes, and preserves negative numbers", () => {
     expect(escapeCsvCell("plain")).toBe("plain");
     expect(escapeCsvCell("a, b")).toBe('"a, b"');
     expect(escapeCsvCell('say "hi"')).toBe('"say ""hi"""');
     expect(escapeCsvCell("line1\nline2")).toBe('"line1\nline2"');
     expect(escapeCsvCell("=CMD|' /C calc'!A0")).toBe("'=CMD|' /C calc'!A0");
     expect(escapeCsvCell("+1+2")).toBe("'+1+2");
-    expect(escapeCsvCell("-100")).toBe("'-100");
+    expect(escapeCsvCell("-1+1")).toBe("'-1+1");
     expect(escapeCsvCell("@SUM(A1:A2)")).toBe("'@SUM(A1:A2)");
     expect(escapeCsvCell("\t=1+1")).toBe("'\t=1+1");
     expect(escapeCsvCell("\r=1+1")).toBe("\"'\\r=1+1\"".replace("\\r", "\r"));
     expect(escapeCsvCell("\0=1+1")).toBe("'\0=1+1");
+    expect(escapeCsvCell("-100", { skipFormulaEscape: true })).toBe("-100");
+  });
+
+  it("preserves negative numeric values in buildCsvString while neutralizing text formulas", () => {
+    const columns = [
+      { id: "col-delta", key: "delta", name: "Delta", kind: "number", position: 0, config: {} },
+      { id: "col-notes", key: "notes", name: "Notes", kind: "text", position: 1, config: {} },
+      { id: "col-active", key: "active", name: "Active", kind: "boolean", position: 2, config: {} },
+    ] as unknown as RecordColumn[];
+
+    const database = {
+      id: "db-1",
+      name: "Budget",
+      singularName: "Item",
+      columns,
+    } as unknown as RecordDatabaseDetail;
+
+    const recordsList = [
+      {
+        id: "rec-1",
+        title: "Q4 Variance",
+        properties: { delta: -100, notes: "=SUM(A1:A2)", active: true },
+      },
+      {
+        id: "rec-2",
+        title: "-FormulaTitle",
+        properties: { delta: -42.5, notes: "-1+1", active: false },
+      },
+    ] as unknown as CompanyRecord[];
+
+    const csv = buildCsvString({
+      database,
+      columns,
+      recordsList,
+      optionLabelMaps: new Map(),
+      labels: { users: new Map(), agents: new Map() },
+    });
+
+    expect(csv).toBe(
+      "\uFEFFItem,Delta,Notes,Active\r\n" +
+        "Q4 Variance,-100,'=SUM(A1:A2),Yes\r\n" +
+        "'-FormulaTitle,-42.5,'-1+1,No\r\n",
+    );
   });
 });

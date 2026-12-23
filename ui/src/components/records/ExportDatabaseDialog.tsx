@@ -20,7 +20,7 @@ import {
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/select";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
-import { useToastActions } from "@/context/ToastContext";
+import { useOptionalToastActions } from "@/context/ToastContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { RecordDialogFooter } from "./RecordPrimitives";
@@ -71,7 +71,7 @@ export function ExportDatabaseDialog({
   onOpenChange,
   viewContext = null,
 }: ExportDatabaseDialogProps) {
-  const { pushToast } = useToastActions();
+  const toastActions = useOptionalToastActions();
   const [format, setFormat] = useState<RecordDatabaseExportFormat>("markdown_csv");
   const [includeContent, setIncludeContent] =
     useState<RecordDatabaseExportContentMode>("everything");
@@ -146,13 +146,13 @@ export function ExportDatabaseDialog({
       triggerBrowserDownload(result.blob, result.filename);
 
       if (result.skippedAttachments > 0) {
-        pushToast({
+        toastActions?.pushToast({
           title: `Exported ${result.filename}`,
           body: `${result.skippedAttachments} attachment${result.skippedAttachments === 1 ? "" : "s"} skipped (see _export_notes.txt).`,
           tone: "info",
         });
       } else {
-        pushToast({
+        toastActions?.pushToast({
           title: `Exported ${result.filename}`,
           body:
             result.recordCount !== null

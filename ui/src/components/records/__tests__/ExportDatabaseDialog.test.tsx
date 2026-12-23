@@ -19,6 +19,9 @@ vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({
     pushToast: mockPushToast,
   }),
+  useOptionalToastActions: () => ({
+    pushToast: mockPushToast,
+  }),
 }));
 
 describe("ExportDatabaseDialog", () => {
