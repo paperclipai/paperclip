@@ -28,12 +28,6 @@ export function isTransactionPooledDb(db: Pick<Db, "$client"> | HostOptionsShape
   return hosts.some((host) => typeof host === "string" && TRANSACTION_POOLER_HOST.test(host));
 }
 
-/**
- * Returns true when dedicated advisory-lock connections for `db` route through
- * a transaction-multiplexing pooler. When `createDb` was configured with a
- * validated non-pooled `directConnectionUrl`, dedicated lock connections bypass
- * the pooler even if the primary pool uses a `-pooler.` endpoint.
- */
 export function isDedicatedLockConnectionPooled(db: Pick<Db, "$client"> | HostOptionsShape): boolean {
   if (hasDirectDedicatedConnection(db as Db)) return false;
   return isTransactionPooledDb(db);

@@ -465,7 +465,6 @@ describePostgres("session advisory locks on direct Postgres", () => {
       directConnectionUrl: database.connectionString,
     });
     const originalHost = pooledWithDirectDb.$client.options.host;
-    // Simulate a Neon -pooler primary host while directConnectionUrl is non-pooled.
     (pooledWithDirectDb.$client.options as { host: string[] }).host = [
       "ep-test-pooler.us-east-2.aws.neon.tech",
     ];

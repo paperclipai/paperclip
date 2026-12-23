@@ -685,59 +685,70 @@ export function createSingletonLeaderElector(
       const eligibleBootIds = resolveBootIdFilter(options.eligibleBootIds);
       const excludeBootIds = resolveBootIdFilter(options.excludeBootIds);
 
-      // For real `createDb` clients, use `withSingleAdvisoryLock` so direct
-      // lock connections hold a session-level `pg_try_advisory_lock` outside
-      // any transaction (zero `idle in transaction`), while pooler-only setups
-      // safely fall back to `pg_try_advisory_xact_lock`.
       if (dedicatedDbConnectionStats(db as Db) !== null) {
         const fullDb = db as Db;
         if (requireElected) {
-          const rows = await queryOwnAndLiveCandidates(fullDb, bootId);
-          const evaluation = evaluateRows(
-            rows,
-            bootId,
-            normalizedScope,
-            strategy,
-            allowStandaloneFallback,
-            eligibleBootIds,
-            excludeBootIds,
-            requireExplicitWorkerEligibility,
-          );
-          if (!evaluation.isLeader) {
-            const skipReason: SingletonLeadershipSkipReason =
-              evaluation.reason === "role_ineligible"
-                ? "role_ineligible"
-                : evaluation.reason === "boot_stopped"
-                  ? "boot_stopped"
-                  : evaluation.reason === "boot_fenced"
-                    ? "boot_fenced"
-                    : evaluation.reason === "no_live_candidates"
-                      ? "no_live_candidates"
-                      : "peer_is_leader";
-            return {
-              acquired: false,
-              reason: skipReason,
-              leaderBootId:
-                skipReason === "boot_stopped"
-                || skipReason === "boot_fenced"
-                || skipReason === "role_ineligible"
-                  ? null
-                  : evaluation.leaderBootId,
-            };
-          }
+          const checkElected = async (queryDb: SingletonLeaderDb): Promise<
+            | { ok: true; leaderBootId: string | null }
+            | { ok: false; result: SingletonLeadershipResult<T> }
+          > => {
+            const rows = await queryOwnAndLiveCandidates(queryDb, bootId);
+            const evaluation = evaluateRows(
+              rows,
+              bootId,
+              normalizedScope,
+              strategy,
+              allowStandaloneFallback,
+              eligibleBootIds,
+              excludeBootIds,
+              requireExplicitWorkerEligibility,
+            );
+            if (!evaluation.isLeader) {
+              const skipReason: SingletonLeadershipSkipReason =
+                evaluation.reason === "role_ineligible"
+                  ? "role_ineligible"
+                  : evaluation.reason === "boot_stopped"
+                    ? "boot_stopped"
+                    : evaluation.reason === "boot_fenced"
+                      ? "boot_fenced"
+                      : evaluation.reason === "no_live_candidates"
+                        ? "no_live_candidates"
+                        : "peer_is_leader";
+              return {
+                ok: false,
+                result: {
+                  acquired: false,
+                  reason: skipReason,
+                  leaderBootId:
+                    skipReason === "boot_stopped"
+                    || skipReason === "boot_fenced"
+                    || skipReason === "role_ineligible"
+                      ? null
+                      : evaluation.leaderBootId,
+                },
+              };
+            }
+            return { ok: true, leaderBootId: evaluation.leaderBootId };
+          };
 
           return withSingleAdvisoryLock<SingletonLeadershipResult<T>>(
-            db as Db,
+            fullDb,
             lockKey,
             {
               tryOnly: true,
-              onBusy: () => ({
-                acquired: false,
-                reason: "lock_contended",
-                leaderBootId: evaluation.leaderBootId,
-              }),
+              onBusy: async () => {
+                const check = await checkElected(fullDb);
+                if (!check.ok) return check.result;
+                return {
+                  acquired: false,
+                  reason: "lock_contended",
+                  leaderBootId: check.leaderBootId,
+                };
+              },
             },
             async ({ lock }) => {
+              const check = await checkElected(lock);
+              if (!check.ok) return check.result;
               const value = await fn({
                 scope: normalizedScope,
                 bootId,
@@ -760,49 +771,58 @@ export function createSingletonLeaderElector(
           return { acquired: false, reason: "role_ineligible", leaderBootId: null };
         }
 
-        const gateRows = readExecutedRows<{
-          bootStopped: boolean;
-          bootFenced: boolean;
-          roleIneligible: boolean;
-        }>(
-          await fullDb.execute(sql`
-            with own as (
+        const checkOwnGate = async (queryDb: Db): Promise<SingletonLeadershipResult<T> | null> => {
+          const gateRows = readExecutedRows<{
+            bootStopped: boolean;
+            bootFenced: boolean;
+            roleIneligible: boolean;
+          }>(
+            await queryDb.execute(sql`
+              with own as (
+                select
+                  stopped_at,
+                  fenced_at,
+                  not (${SINGLETON_ELIGIBLE_ROLE_SQL}) as role_ineligible
+                from controller_instances
+                where boot_id = ${bootId}
+              )
               select
-                stopped_at,
-                fenced_at,
-                not (${SINGLETON_ELIGIBLE_ROLE_SQL}) as role_ineligible
-              from controller_instances
-              where boot_id = ${bootId}
-            )
-            select
-              coalesce((select stopped_at is not null from own limit 1), false) as "bootStopped",
-              coalesce((select fenced_at is not null from own limit 1), false) as "bootFenced",
-              coalesce((select role_ineligible from own limit 1), false) as "roleIneligible"
-          `),
-        );
-        const gate = gateRows[0];
-        if (gate?.roleIneligible) {
-          return { acquired: false, reason: "role_ineligible", leaderBootId: null };
-        }
-        if (gate?.bootStopped) {
-          return { acquired: false, reason: "boot_stopped", leaderBootId: null };
-        }
-        if (gate?.bootFenced) {
-          return { acquired: false, reason: "boot_fenced", leaderBootId: null };
-        }
+                coalesce((select stopped_at is not null from own limit 1), false) as "bootStopped",
+                coalesce((select fenced_at is not null from own limit 1), false) as "bootFenced",
+                coalesce((select role_ineligible from own limit 1), false) as "roleIneligible"
+            `),
+          );
+          const gate = gateRows[0];
+          if (gate?.roleIneligible) {
+            return { acquired: false, reason: "role_ineligible", leaderBootId: null };
+          }
+          if (gate?.bootStopped) {
+            return { acquired: false, reason: "boot_stopped", leaderBootId: null };
+          }
+          if (gate?.bootFenced) {
+            return { acquired: false, reason: "boot_fenced", leaderBootId: null };
+          }
+          return null;
+        };
 
         return withSingleAdvisoryLock<SingletonLeadershipResult<T>>(
-          db as Db,
+          fullDb,
           lockKey,
           {
             tryOnly: true,
-            onBusy: () => ({
-              acquired: false,
-              reason: "lock_contended",
-              leaderBootId: null,
-            }),
+            onBusy: async () => {
+              const blocked = await checkOwnGate(fullDb);
+              if (blocked) return blocked;
+              return {
+                acquired: false,
+                reason: "lock_contended",
+                leaderBootId: null,
+              };
+            },
           },
           async ({ lock }) => {
+            const blocked = await checkOwnGate(lock);
+            if (blocked) return blocked;
             const value = await fn({
               scope: normalizedScope,
               bootId,

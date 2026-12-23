@@ -1931,6 +1931,14 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
       });
 
       try {
+        await acct.transaction(async () => {
+          await db.select({ id: companies.id }).from(companies).where(eq(companies.id, f.company.id)).limit(1);
+        });
+        expect(crossPoolSelectCalls).toBe(1);
+
+        crossPoolSelectCalls = 0;
+        accountingTxEntered = 0;
+
         const continued = await f.service.execute(
           f.binding,
           f.grant,

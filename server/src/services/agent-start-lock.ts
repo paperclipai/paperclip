@@ -146,17 +146,6 @@ async function delayWithAbort(ms: number, signal: AbortSignal): Promise<boolean>
   });
 }
 
-/**
- * Runs `fn` while holding a non-blocking PostgreSQL advisory lock
- * (`hashtextextended('agent_dispatch:' || agentId, 0)`).
- *
- * Uses `withSingleAdvisoryLock` when `db` was created by `createDb`, holding a
- * session-level `pg_try_advisory_lock` outside any transaction on direct
- * connections (zero `idle in transaction`) and falling back to
- * `pg_try_advisory_xact_lock` on transaction-pooled connections.
- * When `signal` aborts, the lock is unlocked and the dedicated connection is
- * closed immediately even if `fn` hung.
- */
 export async function tryAcquireAgentDispatchDbLock<T>(
   db: Db,
   agentId: string,

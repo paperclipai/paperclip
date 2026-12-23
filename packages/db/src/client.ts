@@ -183,12 +183,6 @@ export interface DatabaseClientOptions {
   statementTimeoutMs?: number;
   dedicatedConnectionMax?: number;
   dedicatedConnectionWaitMs?: number;
-  /**
-   * Optional direct (non-pooled) PostgreSQL URL for dedicated session-level
-   * advisory-lock connections (e.g. Neon's direct endpoint alongside a
-   * `-pooler.` primary `DATABASE_URL`). Ignored if it is not a valid
-   * non-pooled postgres URL.
-   */
   directConnectionUrl?: string;
 }
 

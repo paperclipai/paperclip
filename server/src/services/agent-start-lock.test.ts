@@ -356,7 +356,7 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
   it("does not deadlock a single-connection main pool while holding the DB dispatch lock", async () => {
     const agentId = randomUUID();
     const result = await tryAcquireAgentDispatchDbLock(tightPoolDb, agentId, async () => {
-      // Runs on the main 1-connection pool while the advisory lock is held on a dedicated session connection.
+      // Runs on the main 1-connection pool while the advisory lock transaction is held on a dedicated connection.
       const rows = await tightPoolDb.execute<{ ok: number }>(sql`select 1 as ok`);
       return Number((rows as unknown as Array<{ ok: number }>)[0]?.ok);
     });

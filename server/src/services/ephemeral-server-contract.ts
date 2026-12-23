@@ -19,11 +19,6 @@ import { logger } from "../middleware/logger.js";
 
 export { ephemeralServerEnabled };
 
-/**
- * Validates that `candidateUrl` is a direct (non-pooled) PostgreSQL URL for
- * the same database, role, and endpoint as `databaseUrl`. Returns the
- * normalized URL string when valid, or `undefined` otherwise.
- */
 export function resolveValidatedDirectDatabaseUrl(
   databaseUrl: string | undefined,
   candidateUrl: string | undefined,
