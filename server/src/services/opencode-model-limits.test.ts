@@ -64,66 +64,123 @@ it("loads real OpenRouter context_length and max_completion_tokens on a cold cac
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
-it("probes and caches custom OpenAI-compatible gateway /models limits with auth and redirect: error", async () => {
-  const fetchMock = vi.fn().mockResolvedValue({
-    ok: true,
-    json: async () => ({
-      data: [
-        { id: "vllm/llama-4-maverick", max_model_len: 524288, max_output_tokens: 32768 },
-      ],
-    }),
+it("probes and caches custom OpenAI-compatible gateway /models limits per credential scope", async () => {
+  const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+    const context = auth === "Bearer account-a-key" ? 524288 : 131072;
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({
+        data: [
+          { id: "vllm/llama-4-maverick", max_model_len: context, max_output_tokens: 32768 },
+        ],
+      }),
+    });
   });
-  const first = await resolveOpenCodeModelLimits({
-    route: {
-      kind: "gateway",
-      protocol: "chat",
-      baseUrl: "https://gateway.example/v1",
-      auth: "bearer",
-      models: [],
-    },
+  const route = {
+    kind: "gateway" as const,
+    protocol: "chat" as const,
     baseUrl: "https://gateway.example/v1",
-    credential: "fixture-gateway-key",
+    auth: "bearer" as const,
+    models: [],
+  };
+  const accountA = await resolveOpenCodeModelLimits({
+    route,
+    baseUrl: "https://gateway.example/v1",
+    credential: "account-a-key",
     model: "paperclip/vllm/llama-4-maverick",
     fetchImpl: fetchMock as unknown as typeof fetch,
   });
-  expect(first).toEqual({ contextWindow: 524288, outputLimit: 32768 });
+  expect(accountA).toEqual({ contextWindow: 524288, outputLimit: 32768 });
   expect(fetchMock).toHaveBeenCalledWith("https://gateway.example/v1/models", {
     redirect: "error",
-    headers: { Authorization: "Bearer fixture-gateway-key" },
+    headers: { Authorization: "Bearer account-a-key" },
     signal: expect.any(AbortSignal),
   });
 
-  const second = await resolveOpenCodeModelLimits({
-    route: {
-      kind: "gateway",
-      protocol: "chat",
-      baseUrl: "https://gateway.example/v1",
-      auth: "bearer",
-      models: [],
-    },
+  const accountACached = await resolveOpenCodeModelLimits({
+    route,
     baseUrl: "https://gateway.example/v1",
-    credential: "fixture-gateway-key",
+    credential: "account-a-key",
     model: "paperclip/vllm/llama-4-maverick",
     fetchImpl: fetchMock as unknown as typeof fetch,
   });
-  expect(second).toEqual({ contextWindow: 524288, outputLimit: 32768 });
+  expect(accountACached).toEqual({ contextWindow: 524288, outputLimit: 32768 });
   expect(fetchMock).toHaveBeenCalledTimes(1);
-});
 
-it("falls back cleanly to undefined when a gateway /models probe fails or times out", async () => {
-  const fetchMock = vi.fn().mockRejectedValue(new TypeError("network unreachable"));
-  const limits = await resolveOpenCodeModelLimits({
-    route: {
-      kind: "gateway",
-      protocol: "chat",
-      baseUrl: "https://unreachable.example/v1",
-      auth: "none",
-      models: [],
-    },
-    baseUrl: "https://unreachable.example/v1",
-    credential: "",
-    model: "paperclip/unknown/model",
+  const accountB = await resolveOpenCodeModelLimits({
+    route,
+    baseUrl: "https://gateway.example/v1",
+    credential: "account-b-key",
+    model: "paperclip/vllm/llama-4-maverick",
     fetchImpl: fetchMock as unknown as typeof fetch,
   });
-  expect(limits).toBeUndefined();
+  expect(accountB).toEqual({ contextWindow: 131072, outputLimit: 32768 });
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+it("aborts a stalled gateway /models probe at its deadline and backs off repeated launches", async () => {
+  let observedSignal: AbortSignal | undefined;
+  const stalledFetch = vi.fn((_url: string, init?: RequestInit) => {
+    observedSignal = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      observedSignal?.addEventListener("abort", () => reject(observedSignal?.reason));
+    });
+  });
+  const route = {
+    kind: "gateway" as const,
+    protocol: "chat" as const,
+    baseUrl: "https://stalled.example/v1",
+    auth: "none" as const,
+    models: [],
+  };
+  const first = await resolveOpenCodeModelLimits({
+    route,
+    baseUrl: "https://stalled.example/v1",
+    credential: "",
+    model: "paperclip/unknown/model",
+    fetchImpl: stalledFetch as unknown as typeof fetch,
+    timeoutMs: 25,
+  });
+  expect(first).toBeUndefined();
+  expect(observedSignal?.aborted).toBe(true);
+  expect(stalledFetch).toHaveBeenCalledTimes(1);
+
+  const second = await resolveOpenCodeModelLimits({
+    route,
+    baseUrl: "https://stalled.example/v1",
+    credential: "",
+    model: "paperclip/unknown/model",
+    fetchImpl: stalledFetch as unknown as typeof fetch,
+    timeoutMs: 25,
+  });
+  expect(second).toBeUndefined();
+  expect(stalledFetch).toHaveBeenCalledTimes(1);
+});
+
+it("ends cold Boundless and OpenRouter catalog waits cleanly at their launch deadline", async () => {
+  const stalledCatalogFetch = vi.fn((_url: string, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+    }),
+  );
+  vi.stubGlobal("fetch", stalledCatalogFetch);
+
+  const boundless = await resolveOpenCodeModelLimits({
+    route: { kind: "boundless", protocol: "chat", auth: "bearer", region: "us", models: [] },
+    baseUrl: "https://api.inference.boundless.network/v1",
+    credential: "fixture-key",
+    model: "paperclip/boundless/deepseek-v4.1-flash-1214-abliterated",
+    timeoutMs: 25,
+  });
+  expect(boundless).toBeUndefined();
+
+  const openrouter = await resolveOpenCodeModelLimits({
+    route: { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] },
+    baseUrl: "https://openrouter.ai/api/v1",
+    credential: "fixture-key",
+    model: "openrouter/openai/gpt-6.2-cyber",
+    timeoutMs: 25,
+  });
+  expect(openrouter).toBeUndefined();
 });

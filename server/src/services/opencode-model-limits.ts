@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AiProviderRouting } from "@paperclipai/shared";
 import {
   getCachedBoundlessModelContextTokens,
@@ -14,6 +15,7 @@ export interface OpenCodeModelLimits {
 }
 
 const GATEWAY_CACHE_TTL_MS = 10 * 60_000;
+const GATEWAY_FAILURE_BACKOFF_MS = 30_000;
 const GATEWAY_CACHE_MAX_ENTRIES = 128;
 const DEFAULT_GATEWAY_TIMEOUT_MS = 2_000;
 
@@ -77,6 +79,26 @@ function stripProviderPrefix(model: string): string {
   return model;
 }
 
+function gatewayCacheKey(baseUrl: string, auth: AiProviderRouting["auth"], credential: string): string {
+  const digest = auth === "none" || !credential
+    ? "none"
+    : createHash("sha256").update(credential).digest("hex").slice(0, 16);
+  return `${baseUrl}\0${auth}\0${digest}`;
+}
+
+function storeGatewayCache(cacheKey: string, limitsById: Map<string, OpenCodeModelLimits>, ttlMs: number): void {
+  if (gatewayLimitsCache.has(cacheKey)) {
+    gatewayLimitsCache.delete(cacheKey);
+  } else if (gatewayLimitsCache.size >= GATEWAY_CACHE_MAX_ENTRIES) {
+    const oldestKey = gatewayLimitsCache.keys().next().value;
+    if (oldestKey !== undefined) gatewayLimitsCache.delete(oldestKey);
+  }
+  gatewayLimitsCache.set(cacheKey, {
+    expiresAt: Date.now() + ttlMs,
+    limitsById,
+  });
+}
+
 async function fetchGatewayModelLimits(input: {
   baseUrl: string;
   auth: AiProviderRouting["auth"];
@@ -85,8 +107,9 @@ async function fetchGatewayModelLimits(input: {
   timeoutMs?: number;
 }): Promise<Map<string, OpenCodeModelLimits>> {
   const normalizedBase = input.baseUrl.replace(/\/+$/, "");
+  const cacheKey = gatewayCacheKey(normalizedBase, input.auth, input.credential);
   const now = Date.now();
-  const cached = gatewayLimitsCache.get(normalizedBase);
+  const cached = gatewayLimitsCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
     return cached.limitsById;
   }
@@ -106,6 +129,7 @@ async function fetchGatewayModelLimits(input: {
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      storeGatewayCache(cacheKey, limitsById, GATEWAY_FAILURE_BACKOFF_MS);
       return limitsById;
     }
     const body = await response.json() as unknown;
@@ -120,15 +144,9 @@ async function fetchGatewayModelLimits(input: {
       const limits = extractEntryLimits(entry);
       if (limits) limitsById.set(entry.id.trim(), limits);
     }
-    if (gatewayLimitsCache.size >= GATEWAY_CACHE_MAX_ENTRIES) {
-      const oldestKey = gatewayLimitsCache.keys().next().value;
-      if (oldestKey !== undefined) gatewayLimitsCache.delete(oldestKey);
-    }
-    gatewayLimitsCache.set(normalizedBase, {
-      expiresAt: Date.now() + GATEWAY_CACHE_TTL_MS,
-      limitsById,
-    });
+    storeGatewayCache(cacheKey, limitsById, GATEWAY_CACHE_TTL_MS);
   } catch {
+    storeGatewayCache(cacheKey, limitsById, GATEWAY_FAILURE_BACKOFF_MS);
     return limitsById;
   }
   return limitsById;
