@@ -499,6 +499,7 @@ export class CodexAcpxDriver implements HarnessDriver {
         workingDirectory: input.workingDirectory,
         agent: this.#options.agent ?? "codex",
         clientCapabilities: acpxProfileClientCapabilities(this.#options.agent ?? "codex"),
+        elicitationModes: ["form"],
         model: this.#options.model,
         permissionMode: this.#options.permissionMode ?? "approve-all",
         mode: this.#options.mode,
