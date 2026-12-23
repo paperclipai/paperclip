@@ -38,7 +38,7 @@ import {
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
-import { OPEN_CODE_STOP_RECEIPT, OpenCodeStoppedToolError, OpenCodeStoppedToolResult, type OpenCodeToolStop } from "./stopped-tool-result.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeFailedToolResult, OpenCodeStoppedToolError, OpenCodeStoppedToolResult, type OpenCodeToolStop } from "./stopped-tool-result.js";
 import {
   type OpenCodeProviderTrafficEvidence,
   type OpenCodeProviderTrafficMeter,
@@ -1736,7 +1736,8 @@ class OpenCodeHarnessSession implements HarnessSession {
         ...(call.signal ? { signal: call.signal } : {}),
       });
       const stopped = response instanceof OpenCodeStoppedToolResult ? response : null;
-      const result = stopped ? stopped.content : response;
+      const failed = response instanceof OpenCodeFailedToolResult;
+      const result = failed ? response.content : stopped ? stopped.content : response;
       this.#emit(
         "item.completed",
         {
@@ -1747,12 +1748,13 @@ class OpenCodeHarnessSession implements HarnessSession {
             tool_use_id: call.callId,
             name: tool,
             result,
+            ...(failed ? { is_error: true } : {}),
           },
         },
         { turnId, itemId: call.callId },
         stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : { toolStartedAt },
       );
-      return response;
+      return failed ? response.content : response;
     } catch (error) {
       this.#emit(
         "item.completed",

@@ -526,13 +526,35 @@ function createBroker(db: Db) {
         !isConversation(issue) && issue.originKind !== "chat_channel" && !isExternalChatPresentationContext(run.contextSnapshot) &&
         run.contextSnapshot?.skipIssueComment !== true && !readNativeReviewAssignmentContext(run.contextSnapshot) &&
         resolveNativeCompletionPolicy(issue).risk === "low";
+      const firstAssignmentMailboxId = grok && ["offered", "accepted"].includes(assignment.status)
+        ? await db.transaction(async tx => {
+          // Serialize with mailbox writers before choosing an anchor so an
+          // earlier correction cannot commit behind this cursor.
+          const [currentBinding] = await tx.select({ id: bindings.id }).from(bindings).where(and(
+            eq(bindings.id, binding.id), eq(bindings.companyId, binding.companyId),
+            eq(bindings.generation, binding.generation), isNull(bindings.revokedAt),
+          )).for("update");
+          if (!currentBinding) return undefined;
+          const [firstItem] = await tx.select({ id: mailbox.id }).from(mailbox).where(and(
+            eq(mailbox.companyId, binding.companyId), eq(mailbox.bindingId, binding.id),
+            eq(mailbox.bindingGeneration, binding.generation), eq(mailbox.assignmentId, assignment.id),
+          )).orderBy(asc(mailbox.id)).limit(1);
+          return firstItem?.id;
+        })
+        : undefined;
+      const assignmentInboxAfter = firstAssignmentMailboxId === undefined ? undefined : Math.max(0, firstAssignmentMailboxId - 1);
+      const assignmentInboxInstructions = assignmentInboxAfter === undefined
+        ? ""
+        : " For pre-finish feedback on this assignment, call paperclip_grok_inbox({after: assignmentInboxAfter}) and page with its nextCursor. This is an assignment check only: keep your binding-wide cursor separate and use it for normal inbox drains.";
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection, ...grokTools,
+        ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
         requestOrigin: fromBotConversation ? (grok ? "grok_conversation" : "dot_conversation") : "paperclip",
-        assignmentInstructions: fromBotConversation
+        assignmentInstructions: (fromBotConversation
           ? `This assignment carries a request from your ${grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
           : directChatReply ? DIRECT_CHAT_INSTRUCTIONS + (grok ? ` ${GROK_DIRECT_CHAT_INSTRUCTIONS}` : "")
-            : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS + (ordinaryGrokTask ? ` ${GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS}` : ""),
+            : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS + (ordinaryGrokTask ? ` ${GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS}` : "")) +
+          assignmentInboxInstructions,
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
         completionInstructions: completionInstructions(toolPrefix),
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,

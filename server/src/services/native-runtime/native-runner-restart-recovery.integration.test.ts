@@ -3472,6 +3472,108 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
   }
 
   it.each([
+    { label: "restarts", mode: "rebound" },
+    { label: "restarts a prior same_session_resume busy deferral of", mode: "legacy_same_session_resume" },
+    { label: "restarts across repeated busy deferrals of", mode: "repeated_deferral" },
+    { label: "keeps a carried active turn held on", mode: "active_turn" },
+    { label: "keeps a non-empty cursor held on", mode: "cursor_present" },
+    { label: "keeps a projected provider turn event held on", mode: "turn_event" },
+    { label: "keeps a post-claim runner launch request held on", mode: "process_start_requested" },
+    { label: "keeps a runner identity recorded during the wait held on", mode: "identity_recorded" },
+  ] as const)("$label a restarted continued-session follow-up that waited for a busy agent directory", async ({ mode }) => {
+    const fixture = await seedUnlaunchedRemoteClaim(`FOLLOW-UP-BUSY-DIR-${mode}`, { attempt: 0 });
+    await reboundFollowUpCheckpoint(fixture);
+    const [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 2 });
+    if (claim?.kind !== "bootstrap_incomplete") throw new Error("restart recovery did not restart the bootstrap");
+
+    const schedule = vi.fn();
+    const deferral = await prepareWithAgentDirectoryDeferral(async () => { throw new AgentDirectoryOperationBusyError(); })
+      .catch(error => error);
+    expect(await deferRunForBusyAgentDirectory(fixture.db, { run: { id: fixture.runId, companyId }, error: deferral,
+      restartRecovery: claim, schedule, record: async () => undefined, random: () => 0 })).toBe("deferred");
+    const [, retryAt, scheduleMode] = schedule.mock.calls[0]! as [string, Date, string | undefined];
+    expect(scheduleMode).toBe("restart");
+
+    if (mode === "rebound" || mode === "repeated_deferral") {
+      const [deferredCoordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(deferredCoordinator).toMatchObject({
+        phase: "retryable_failure",
+        recoveryState: "bootstrap_incomplete",
+        failureCode: "agent_directory_operation_busy",
+        failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry" }),
+      });
+    }
+
+    if (mode === "legacy_same_session_resume") {
+      const [deferredCoordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(nativeRunFinalizations).set({
+        recoveryState: "resuming_session",
+        failureDetail: {
+          ...deferredCoordinator.failureDetail,
+          recoveryMode: "same_session_resume",
+        },
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+    } else if (mode === "active_turn") {
+      await reboundFollowUpCheckpoint(fixture, { activeTurnId: "turn-in-flight" }, false);
+    } else if (mode === "cursor_present") {
+      await reboundFollowUpCheckpoint(fixture, { cursor: { offset: 1 } }, false);
+    } else if (mode === "turn_event" || mode === "process_start_requested" || mode === "identity_recorded") {
+      await fixture.db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId: fixture.runId,
+        agentId,
+        seq: 950,
+        stream: "system",
+        level: "info",
+        eventType: mode === "turn_event"
+          ? "turn.started"
+          : mode === "process_start_requested"
+            ? "native.process_start_requested"
+            : "native.process_identity_recorded",
+      });
+    }
+
+    const [resumed] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId], now: retryAt });
+    if (mode === "active_turn" || mode === "cursor_present" || mode === "turn_event" || mode === "process_start_requested" || mode === "identity_recorded") {
+      expect(resumed).toMatchObject({ kind: "reattach_remote_runner", runId: fixture.runId, providerAttempt: 0,
+        controllerGeneration: 3 });
+      const [heldCoordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(heldCoordinator.recoveryHistory.at(-1)).toMatchObject({
+        disposition: "reattach_remote_runner",
+        reason: "remote_runner_requires_sandbox_verification",
+      });
+      return;
+    }
+    expect(resumed).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 3 });
+    if (resumed?.kind !== "bootstrap_incomplete") throw new Error("deferred restart recovery did not restart the bootstrap");
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator).toMatchObject({ phase: "observed", leaseOwner: resumed.leaseOwner, recoveryState: "bootstrap_incomplete" });
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_bootstrap_restart_deferred_before_launch" });
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run).toMatchObject({ status: "running", errorCode: null });
+
+    if (mode === "repeated_deferral") {
+      const schedule2 = vi.fn();
+      expect(await deferRunForBusyAgentDirectory(fixture.db, { run: { id: fixture.runId, companyId }, error: deferral,
+        restartRecovery: resumed, schedule: schedule2, record: async () => undefined, random: () => 0 })).toBe("deferred");
+      const [, retryAt2] = schedule2.mock.calls[0]! as [string, Date, string | undefined];
+      const [resumed2] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+        restartKind: "hard", runIds: [fixture.runId], now: retryAt2 });
+      expect(resumed2).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 4 });
+      const [coordinator2] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(coordinator2.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_bootstrap_restart_deferred_before_launch" });
+    }
+  });
+
+  it.each([
     { label: "restarts", mode: "unlaunched" },
     { label: "restarts with its predecessor's remote runner identity", mode: "inherited_process" },
     { label: "keeps its own recorded runner held", mode: "identity_recorded" },

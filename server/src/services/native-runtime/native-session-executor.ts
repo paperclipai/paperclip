@@ -104,6 +104,7 @@ import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
+import { retireResumedPluginRunnerTask } from "./plugin-runner-task-retirement.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
@@ -481,6 +482,7 @@ import {
   populateCachedSshProviderPack,
   populateCachedSshRunner,
 } from "./ssh-artifact-cache.js";
+import { reuseSandboxRunnerArtifact } from "./sandbox-runner-artifact.js";
 import {
   NativeRunnerOwnershipUnverifiedError,
   isNativeRunnerOwnershipHeld,
@@ -11533,6 +11535,132 @@ function formatRemoteWarmSessionUnprovenDetail(
   return redactSensitiveText(parts.join(" ")).trim();
 }
 
+export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
+  target: AdapterExecutionTarget | null | undefined;
+  warmConfigDigest: string | null;
+  pluginTaskDescriptionTaskId?: string;
+  recovery: Pick<RemoteWarmSessionRecovery, "identity" | "portableSourceTaskId" | "remote">;
+  recovered?: { reason?: string; failureClass?: string; cause?: unknown } | null;
+  failureCause: unknown;
+  controlPlaneStatePath: string | null | undefined;
+  preRecoveryControlPlaneStateBytes: Buffer | null;
+  rotateStartupContext: () => Promise<NativeExecutionContext | undefined>;
+  activateRelaunch: (options: {
+    resumeFrom: string;
+    replacementDescription: PluginTaskDescription;
+  }) => Promise<void>;
+  createBackend: () => Promise<TBackend>;
+  signal?: AbortSignal;
+  pollMs?: number;
+  stopTimeoutMs?: number;
+}): Promise<
+  | { kind: "not_applicable" }
+  | { kind: "relaunched"; backend: TBackend }
+  | { kind: "unproven"; error: Error }
+> {
+  if (
+    input.warmConfigDigest === null ||
+    input.target?.kind !== "remote" ||
+    input.target.transport !== "sandbox" ||
+    !input.target.runnerTask
+  ) {
+    return { kind: "not_applicable" };
+  }
+  const runnerTask = input.target.runnerTask;
+  const retainedTaskId =
+    input.pluginTaskDescriptionTaskId ?? input.target.sandboxLeaseAcquisition?.providerLeaseId;
+  const unprovenResult = (retirementError?: unknown): { kind: "unproven"; error: Error } => {
+    const priorReason =
+      input.recovered?.reason ??
+      (input.failureCause instanceof Error ? input.failureCause.message : input.failureCause !== undefined ? String(input.failureCause) : "");
+    if (retirementError === undefined) {
+      return {
+        kind: "unproven",
+        error: createRemoteWarmSessionUnprovenError(
+          input.recovery,
+          input.recovered ?? {
+            reason: priorReason,
+            cause: input.failureCause,
+          },
+        ),
+      };
+    }
+    const retirementMsg = retirementError instanceof Error ? retirementError.message : String(retirementError);
+    const wrapped = new Error(priorReason ? `${retirementMsg}; prior_exit: ${priorReason}` : retirementMsg, {
+      cause: retirementError,
+    });
+    const preservedDiagnostic =
+      readRemoteRunnerRecoveryError(retirementError) ?? readRemoteRunnerRecoveryError(input.failureCause);
+    if (preservedDiagnostic) {
+      attachRemoteRunnerRecoveryDiagnostic(wrapped, preservedDiagnostic);
+    }
+    return {
+      kind: "unproven",
+      error: createRemoteWarmSessionUnprovenError(input.recovery, {
+        reason: wrapped.message,
+        cause: wrapped,
+      }),
+    };
+  };
+  if (!retainedTaskId) {
+    return unprovenResult();
+  }
+  try {
+    const retired = await retireResumedPluginRunnerTask(runnerTask, {
+      expectedTaskId: retainedTaskId,
+      requireRetainedSession: true,
+      signal: input.signal,
+      pollMs: input.pollMs,
+      stopTimeoutMs: input.stopTimeoutMs,
+    });
+    if (!retired) {
+      return unprovenResult(new Error("Plugin Runner retirement cancelled"));
+    }
+  } catch (retirementError) {
+    return unprovenResult(retirementError);
+  }
+  // Rotate any startup context locked to `retainedTaskId` (e.g. via prefetchEndpoint
+  // during `runner.resume.claim_released`) so `describe`'s replacement creation still
+  // receives an active startup context without failing `native_execution_context_target_changed`.
+  // Rotation runs outside the retirement catch so cancellation/expiry/authority errors propagate directly.
+  const replacementContext = await input.rotateStartupContext();
+  let description: PluginTaskDescription | undefined;
+  try {
+    const inspect = () =>
+      runnerTask(
+        { kind: "describe" },
+        replacementContext ? { executionContext: replacementContext } : undefined,
+      );
+    const parsed = environmentTaskResultSchema.parse(
+      await (replacementContext ? replacementContext.wait(inspect) : inspect()),
+    );
+    if (parsed.kind !== "description" || parsed.taskId === retainedTaskId) {
+      return unprovenResult();
+    }
+    description = parsed;
+  } catch (describeError) {
+    return unprovenResult(describeError);
+  }
+  // Once `describe` has rotated the lease to the replacement task, post-retirement
+  // filesystem, relaunch, or backend-creation errors must surface directly rather than
+  // being misclassified as `NativePredecessorRetirementUnprovenError`.
+  if (input.controlPlaneStatePath) {
+    if (input.preRecoveryControlPlaneStateBytes) {
+      mkdirSync(dirname(input.controlPlaneStatePath), { recursive: true, mode: 0o700 });
+      const temporary = `${input.controlPlaneStatePath}.${randomUUID()}.tmp`;
+      writeFileSync(temporary, input.preRecoveryControlPlaneStateBytes, { flag: "wx", mode: 0o600 });
+      renameSync(temporary, input.controlPlaneStatePath);
+    } else {
+      rmSync(input.controlPlaneStatePath, { force: true });
+    }
+  }
+  await input.activateRelaunch({
+    resumeFrom: retainedTaskId,
+    replacementDescription: description,
+  });
+  return { kind: "relaunched", backend: await input.createBackend() };
+}
+
 /**
  * Builds the error thrown when `remoteWarmRecovery` fails to adopt the idle
  * warm Runner (`recoverSession` returned `{ recovered: false }`).
@@ -14756,6 +14884,52 @@ async function executePaperclipNativeSessionAttempt(
     executionContext = undefined;
     startupForAdmission!.executionContext = undefined;
   };
+  const rotateStartupContextForReplacement = async (): Promise<NativeExecutionContext | undefined> => {
+    const previous = executionContext;
+    if (!previous) return undefined;
+    previous.assertOpen();
+    if (startupForAdmission?.stopRequested) {
+      throw new Error("native_session_cancelled");
+    }
+    const remainingMs = Math.max(1, previous.deadlineAtMs - Date.now());
+    const replacement = new NativeExecutionContext(input.execution, remainingMs);
+    replacement.pluginSupported = previous.pluginSupported;
+    if (claimedStartupContext && !claimedStartupContextCleared) {
+      const previousId = claimedStartupContext.id;
+      try {
+        await previous.wait(async () => {
+          const updated = await input.db.update(heartbeatRuns).set({
+            runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeStartupContext}', (${heartbeatRuns.runnerProfileJson}->'nativeStartupContext') || ${JSON.stringify({
+              contextId: replacement.id,
+              deadlineAtMs: replacement.deadlineAtMs,
+            })}::jsonb)`,
+          }).where(and(
+            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+            eq(heartbeatRuns.id, input.execution.binding.runId),
+            eq(heartbeatRuns.status, "running"),
+            sql`coalesce(${heartbeatRuns.resultJson}->'nativeStartupCleanup'->>'state', '') != 'pending'`,
+            sql`${heartbeatRuns.runnerProfileJson}->'nativeStartupContext'->>'contextId' = ${previousId}`,
+            sql`${heartbeatRuns.runnerProfileJson}->'nativeStartupContext'->>'leaseOwner' = ${leaseOwner}`,
+            sql`${heartbeatRuns.runnerProfileJson}->'nativeStartupContext'->>'controllerGeneration' = ${String(controllerGeneration)}`,
+          )).returning({ id: heartbeatRuns.id });
+          if (updated.length !== 1) {
+            throw new Error("Native startup fallback lost authority");
+          }
+        });
+      } catch (error) {
+        replacement.finish();
+        throw error;
+      }
+      claimedStartupContext = replacement;
+      claimedStartupContextCleared = false;
+    }
+    previous.finish();
+    executionContext = replacement;
+    if (startupForAdmission) {
+      startupForAdmission.executionContext = replacement;
+    }
+    return replacement;
+  };
   const retireUnretainedRemoteControllerState = async () => {
     if (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote" || otherSandboxPredecessorEnded) return;
     let migration: Awaited<ReturnType<typeof migrateRunnerdStateRootForExecution>>;
@@ -16477,37 +16651,33 @@ async function executePaperclipNativeSessionAttempt(
             ? readSettledPluginRunnerTaskExitState(failureCause)
             : undefined;
         const target = input.runnerExecutionTarget;
-        if (settledExitState && warmConfigDigest !== null && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask) {
-          const retainedTaskId = pluginTaskDescription?.taskId ?? target.sandboxLeaseAcquisition?.providerLeaseId;
-          const inspect = () => target.runnerTask!({ kind: "describe" }, executionContext ? { executionContext } : undefined);
-          const description = environmentTaskResultSchema.parse(await (executionContext ? executionContext.wait(inspect) : inspect()));
-          if (description.kind === "description" && retainedTaskId && description.taskId !== retainedTaskId) {
-            if (controlPlaneStatePath) {
-              if (preRecoveryControlPlaneStateBytes) {
-                mkdirSync(dirname(controlPlaneStatePath), { recursive: true, mode: 0o700 });
-                const temporary = `${controlPlaneStatePath}.${randomUUID()}.tmp`;
-                writeFileSync(temporary, preRecoveryControlPlaneStateBytes, { flag: "wx", mode: 0o600 });
-                renameSync(temporary, controlPlaneStatePath);
-              } else {
-                rmSync(controlPlaneStatePath, { force: true });
-              }
-            }
-            await activateSettledWarmPluginTaskRelaunch({
-              recovery,
-              resumeFrom: retainedTaskId,
-              replacementDescription: description,
-            });
-            runnerdBackend = await createExecutionBackend();
+        if (settledExitState) {
+          const relaunchResult = await retireAndRelaunchSettledWarmPluginTask({
+            target,
+            warmConfigDigest,
+            pluginTaskDescriptionTaskId: pluginTaskDescription?.taskId,
+            recovery,
+            recovered,
+            failureCause,
+            controlPlaneStatePath,
+            preRecoveryControlPlaneStateBytes,
+            rotateStartupContext: rotateStartupContextForReplacement,
+            activateRelaunch: ({ resumeFrom, replacementDescription }) =>
+              activateSettledWarmPluginTaskRelaunch({
+                recovery,
+                resumeFrom,
+                replacementDescription,
+              }),
+            createBackend: createExecutionBackend,
+            signal: executionContext?.signal,
+          });
+          if (relaunchResult.kind === "relaunched") {
+            runnerdBackend = relaunchResult.backend;
             settledWarmRunnerRelaunchBackends.add(runnerdBackend);
-          } else {
-            throw createRemoteWarmSessionUnprovenError(
-              recovery,
-              recovered ?? {
-                recovered: false,
-                reason: failureCause instanceof Error ? failureCause.message : String(failureCause),
-                cause: failureCause,
-              },
-            );
+          } else if (relaunchResult.kind === "unproven") {
+            throw relaunchResult.error;
+          } else if (recoverThrown !== undefined) {
+            throw recoverThrown;
           }
         } else if (recoverThrown !== undefined) {
           throw recoverThrown;
@@ -21184,6 +21354,64 @@ export async function createRunnerdBackend(input: {
   }
 }
 
+export async function prepareRemoteExternalRunnerArtifact({
+  target, runner, runnerBinary, remoteBinary, requiredMode, requiredProvider, expectedDigest,
+  explicitRunnerBinary, recovery, trace,
+}: {
+  target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
+  runner: CommandManagedRuntimeRunner;
+  runnerBinary: string;
+  remoteBinary: string;
+  requiredMode: RemoteRunnerTransportMode;
+  requiredProvider: NonNullable<Parameters<typeof assertRemoteRunnerBuildMetadata>[2]>;
+  expectedDigest: string;
+  explicitRunnerBinary: boolean;
+  recovery?: "reattach_verified" | "reattach_unverified";
+  trace?: NativeRunTrace;
+}): Promise<void> {
+  if (recovery === "reattach_verified") return;
+  if (recovery !== "reattach_unverified") {
+    if (!explicitRunnerBinary) {
+      const platform = await runner.execute({
+        command: "sh",
+        args: ["-c", "uname -s; uname -m"],
+        bypassSession: true,
+        timeoutMs: target.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10000,
+      });
+      const [os, arch] = platform.stdout.trim().split(/\r?\n/);
+      if (platform.exitCode !== 0 || platform.timedOut) {
+        throw new Error("runner_remote_platform_probe_failed: could not probe the sandbox platform");
+      }
+      if (os !== (process.platform === "darwin" ? "Darwin" : "Linux")
+        || ![process.arch === "x64" ? "x86_64" : "aarch64", process.arch].includes(arch)) {
+        throw new Error("runner_remote_artifact_platform_mismatch: configure PAPERCLIP_RUNNER_REMOTE_BINARY_PATH for the sandbox platform");
+      }
+    }
+    const reused = target.transport === "sandbox" && await measureNativeRunnerSpan(
+      trace,
+      "runner.artifact.reuse_sandbox",
+      () => reuseSandboxRunnerArtifact({
+        runner, workspace: target.remoteCwd, source: runnerBinary, destination: remoteBinary, expectedDigest,
+      }),
+    );
+    if (reused === "unsafe-directory") throw new Error("runner_remote_artifact_directory_unsafe");
+    if (!reused) await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
+  }
+  const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
+  if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
+  assertRemoteRunnerBuildMetadata(JSON.parse(metadata.stdout), requiredMode, requiredProvider);
+  const checksum = await runner.execute({ command: "sh", args: ["-c",
+    'if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi', "paperclip-dot-artifact", remoteBinary],
+    bypassSession: true, timeoutMs: 10000 });
+  if (checksum.exitCode !== 0 || checksum.timedOut || `sha256:${checksum.stdout.trim().split(/\s+/)[0]}` !== expectedDigest) {
+    throw new Error(formatRemoteArtifactVerificationError(
+      "checksum",
+      checksum,
+      checksum.exitCode === 0 && !checksum.timedOut ? "digest mismatch" : undefined,
+    ));
+  }
+}
+
 /** Dot uses the same managed process launcher and authenticated PRP transports.
  * Its execution contract still exposes no workspace, shell, or provider secrets. */
 async function prepareRemoteExternalRunner({ input, target, runner, root, identity }: {
@@ -21203,41 +21431,16 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     createHash("sha256").update(identity.normalizedSessionId).digest("hex"), "runner");
   const requiredMode = resolveRemoteRunnerTransportMode({ target, runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl });
   const artifact = input.controllerPersistence?.runnerArtifact ?? readRunnerdArtifactBinding(runnerBinary);
-  const prepare = async () => {
-    if (input.restartRecovery?.kind === "reattach_remote_runner" && input.controllerPersistence?.runnerArtifact) return;
-    if (input.restartRecovery?.kind !== "reattach_remote_runner") {
-      if (!input.runnerRemoteBinaryPath?.trim()) {
-        const platform = await runner.execute({
-          command: "sh",
-          args: ["-c", "uname -s; uname -m"],
-          bypassSession: true,
-          timeoutMs: target.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10000,
-        });
-        const [os, arch] = platform.stdout.trim().split(/\r?\n/);
-        if (platform.exitCode !== 0 || platform.timedOut) {
-          throw new Error("runner_remote_platform_probe_failed: could not probe the sandbox platform");
-        }
-        if (os !== (process.platform === "darwin" ? "Darwin" : "Linux")
-          || ![process.arch === "x64" ? "x86_64" : "aarch64", process.arch].includes(arch)) {
-          throw new Error("runner_remote_artifact_platform_mismatch: configure PAPERCLIP_RUNNER_REMOTE_BINARY_PATH for the sandbox platform");
-        }
-      }
-      await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
-    }
-    const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
-    if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
-    assertRemoteRunnerBuildMetadata(JSON.parse(metadata.stdout), requiredMode, muse ? "muse_external_v1" : input.execution.provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp");
-    const checksum = await runner.execute({ command: "sh", args: ["-c",
-      'if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi', "paperclip-dot-artifact", remoteBinary],
-      bypassSession: true, timeoutMs: 10000 });
-    if (checksum.exitCode !== 0 || checksum.timedOut || `sha256:${checksum.stdout.trim().split(/\s+/)[0]}` !== artifact.digest) {
-      throw new Error(formatRemoteArtifactVerificationError(
-        "checksum",
-        checksum,
-        checksum.exitCode === 0 && !checksum.timedOut ? "digest mismatch" : undefined,
-      ));
-    }
-  };
+  const prepare = () => prepareRemoteExternalRunnerArtifact({
+    target, runner, runnerBinary, remoteBinary, requiredMode,
+    requiredProvider: muse ? "muse_external_v1" : input.execution.provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp",
+    expectedDigest: artifact.digest,
+    explicitRunnerBinary: Boolean(input.runnerRemoteBinaryPath?.trim()),
+    trace: input.trace,
+    recovery: input.restartRecovery?.kind === "reattach_remote_runner"
+      ? input.controllerPersistence?.runnerArtifact ? "reattach_verified" : "reattach_unverified"
+      : undefined,
+  });
   const readProviderState = async () => {
     const result = await runner.execute({ command: "sh", args: ["-c",
       READ_PROVIDER_CHECKPOINT_SCRIPT,
@@ -21491,16 +21694,10 @@ async function createRunnerdBackendWithinSessionClaim(
         if (needsResumedStopBeforeDescribe) {
           let stoppedCleanly = false;
           await timeController("plugin_task_resumed_reset", async () => {
-            if (pluginTaskPrefetchCancelled) return;
-            await pluginTask!({ kind: "stop" });
-            if (pluginTaskPrefetchCancelled) return;
-            const stopped = environmentTaskResultSchema.parse(await pluginTask!({ kind: "status" }));
-            if (stopped.kind !== "status" || stopped.executionStopped !== true) {
-              throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
-            }
-            if (pluginTaskPrefetchCancelled) return;
-            await pluginTask!({ kind: "complete" });
-            stoppedCleanly = true;
+            stoppedCleanly = await retireResumedPluginRunnerTask(pluginTask!, {
+              shouldContinue: () => !pluginTaskPrefetchCancelled,
+              signal: input.executionContext?.signal,
+            });
           });
           if (pluginTaskPrefetchCancelled || !stoppedCleanly) return undefined;
         }
@@ -21953,12 +22150,13 @@ async function createRunnerdBackendWithinSessionClaim(
       && !input.relaunchReleased) {
       if (!prefetched?.resumedStopApplied) {
         // A new logical session (including fresh retries) cannot inherit the old process authority.
-        await timeController("plugin_task_resumed_reset", async () => {
-          await pluginTask({kind:"stop"});
-          const stopped=environmentTaskResultSchema.parse(await pluginTask({kind:"status"}));
-          if(stopped.kind!=="status" || stopped.executionStopped!==true) throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
-          await pluginTask({kind:"complete"});
-        });
+        const retired = await timeController("plugin_task_resumed_reset", () =>
+          retireResumedPluginRunnerTask(pluginTask, { signal: input.executionContext?.signal }),
+        );
+        if (!retired) {
+          input.executionContext?.signal.throwIfAborted();
+          throw new Error("Plugin Runner termination cancelled; reconcile the saved task");
+        }
       }
       priorDescription = undefined;
     }

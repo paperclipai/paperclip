@@ -57,6 +57,7 @@ import { createReleaseIssueExecution } from "../modules/wake-queue/application/u
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
 import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_DOT_RUNNER_TEST_DATABASE_URL");
@@ -141,7 +142,7 @@ describe("durable Dot Runner integration", () => {
     if (provider === "grok_bot") await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Dot operator", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
-    const [company] = await db.insert(companies).values({ name: "Dot test", issuePrefix: "DT" + randomBytes(3).toString("hex") }).returning();
+    const [company] = await db.insert(companies).values({ name: "Dot test", issuePrefix: uniqueIssuePrefix("DT") }).returning();
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
     await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : "Dot", adapterType: "paperclip_runner", status: "active", adapterConfig: { provider, allowUnmeteredProvider: true } }).returning();
@@ -210,18 +211,176 @@ describe("durable Dot Runner integration", () => {
     await expect(f.events.subscribe(f.principal, f.subscription)).rejects.toThrow();
   }, 30000);
 
-  async function offeredWork(f: Awaited<ReturnType<typeof fixture>>) {
+  async function offeredWork(f: Awaited<ReturnType<typeof fixture>>, includeMailboxItem = true) {
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
       status: "queued", invocationSource: "assignment", triggerDetail: "system" }).returning();
     const [assignment] = await db.insert(dotRunnerAssignments).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
       bindingGeneration: f.snapshot.bindingGeneration, runId: run!.id, agentId: f.agent.id, normalizedSessionId: randomUUID(),
       turnId: randomUUID(), controllerGeneration: 1, catalogDigest: "test", status: "offered", projection: {},
       acceptBy: new Date(Date.now() + 10 * 60_000), expiresAt: new Date(Date.now() + 2 * 60 * 60_000) }).returning();
-    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+    if (includeMailboxItem) await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
       bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment!.id, kind: "assignment", sourceEventId: randomUUID(),
       references: { assignmentId: assignment!.id, runId: run!.id, revision: 1 } });
     return { run: run!, assignment: assignment! };
   }
+
+  it("anchors Grok assignment inbox checks at the first correction without advancing the binding-wide cursor", async () => {
+    const f = await fixture({ provider: "grok_bot" });
+    const old = await offeredWork(f);
+    await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, old.assignment.id));
+    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: old.assignment.id, kind: "authority_revoked",
+      sourceEventId: `old-fence-${randomUUID()}`, references: { assignmentId: old.assignment.id } });
+    for (let batch = 0; batch < 10; batch += 1) {
+      await db.insert(dotMailboxItems).values(Array.from({ length: 1_000 }, (_, index) => ({
+        companyId: f.company.id,
+        bindingId: f.snapshot.bindingId,
+        bindingGeneration: f.snapshot.bindingGeneration,
+        assignmentId: old.assignment.id,
+        kind: "operation_result" as const,
+        sourceEventId: `old-mail-${batch * 1_000 + index}-${randomUUID()}`,
+        references: { requestId: randomUUID() },
+      })));
+    }
+    const { run, assignment } = await offeredWork(f, false);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Current anchored task",
+      assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress" }).returning({ id: issues.id });
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issue!.id,
+      nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: issue!.id,
+      phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    const earlyCorrectionId = randomUUID();
+    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id, kind: "follow_up",
+      sourceEventId: `early-correction-${earlyCorrectionId}`, references: { assignmentId: assignment.id, commentId: earlyCorrectionId } });
+    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id, kind: "assignment",
+      sourceEventId: randomUUID(), references: { assignmentId: assignment.id, runId: run.id, revision: 1 } });
+    const [assignmentItem] = await db.select().from(dotMailboxItems).where(and(
+      eq(dotMailboxItems.assignmentId, assignment.id), eq(dotMailboxItems.kind, "assignment")));
+    const [earlyCorrection] = await db.select().from(dotMailboxItems).where(and(
+      eq(dotMailboxItems.assignmentId, assignment.id), eq(dotMailboxItems.kind, "follow_up"),
+      eq(dotMailboxItems.sourceEventId, `early-correction-${earlyCorrectionId}`)));
+    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: null, kind: "readiness_challenge",
+      sourceEventId: `interleaved-mail-${randomUUID()}`, references: { challenge: "opaque" } });
+    const correctionId = randomUUID();
+    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id, kind: "follow_up",
+      sourceEventId: `current-correction-${correctionId}`, references: { assignmentId: assignment.id, commentId: correctionId } });
+
+    await db.execute(sql`ANALYZE dot_mailbox_items`);
+    const anchorPlan = await db.execute(sql`EXPLAIN (FORMAT JSON)
+      SELECT id FROM dot_mailbox_items
+      WHERE company_id = ${f.company.id}::uuid AND binding_id = ${f.snapshot.bindingId}::uuid
+        AND binding_generation = ${f.snapshot.bindingGeneration} AND assignment_id = ${assignment.id}::uuid
+      ORDER BY id ASC LIMIT 1`);
+    expect(JSON.stringify(anchorPlan)).toContain("dot_mailbox_assignment_cursor_idx");
+
+    const work = await f.broker.read(f.principal, assignment.id) as Awaited<ReturnType<typeof f.broker.read>> & {
+      assignmentInboxAfter?: number;
+    };
+    expect(work.assignmentInboxAfter).toBe(earlyCorrection!.id - 1);
+    const scopedCheck = await f.broker.mailbox(f.principal, work.assignmentInboxAfter);
+    expect(scopedCheck.items.map(item => item.id)).toEqual(expect.arrayContaining([assignmentItem!.id]));
+    expect(scopedCheck.items).toContainEqual(expect.objectContaining({ assignmentId: assignment.id, kind: "follow_up" }));
+    expect(scopedCheck.items).toContainEqual(expect.objectContaining({ assignmentId: null, kind: "readiness_challenge" }));
+    expect(scopedCheck.items).toHaveLength(4);
+    expect(work.assignmentInstructions).toContain("keep your binding-wide cursor separate");
+
+    const dispatcher = grokRoutineService(db, async () => ({ delivery: "accepted" as const, httpStatus: 200 }));
+    const wake = await dispatcher.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.snapshot.bindingId,
+      sourceEventId: randomUUID(), kind: "mailbox_updated", assignmentId: assignment.id });
+    await dispatcher.send(f.company.id, f.agent.id, wake.id);
+    const inlineAck = await grokTestClient(f)("paperclip_grok_ack_wake", {
+      bindingId: f.snapshot.bindingId, bindingGeneration: f.snapshot.bindingGeneration,
+      correlationId: wake.id, includeAssignment: true,
+    });
+    expect(inlineAck.assignment).toMatchObject({ assignmentId: assignment.id,
+      assignmentInboxAfter: earlyCorrection!.id - 1 });
+
+    await db.update(dotRunnerAssignments).set({ status: "accepted" }).where(eq(dotRunnerAssignments.id, assignment.id));
+    await expect(f.broker.read(f.principal, assignment.id)).resolves.toMatchObject({
+      status: "accepted", assignmentInboxAfter: earlyCorrection!.id - 1,
+    });
+
+    // The hint is a separate starting point for this assignment. The normal
+    // binding-wide cursor still exposes the older references, including fences.
+    const globalPage = await f.broker.mailbox(f.principal, 0);
+    expect(globalPage.items).toHaveLength(50);
+    expect(globalPage.items.some(item => item.kind === "authority_revoked")).toBe(true);
+    await db.delete(dotMailboxItems).where(eq(dotMailboxItems.assignmentId, assignment.id));
+    const withoutAnchor = await f.broker.read(f.principal, assignment.id);
+    expect(withoutAnchor).not.toHaveProperty("assignmentInboxAfter");
+    await f.events.stop();
+  }, 30000);
+
+  it("does not add an assignment inbox anchor to Dot reads", async () => {
+    const f = await fixture();
+    const { run, assignment } = await offeredWork(f);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Dot task",
+      assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress" }).returning({ id: issues.id });
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issue!.id,
+      nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: issue!.id,
+      phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    const work = await f.broker.read(f.principal, assignment.id);
+    expect(work).not.toHaveProperty("assignmentInboxAfter");
+    await f.events.stop();
+  }, 30000);
+
+  it("waits for a concurrent earlier assignment correction before choosing the Grok inbox anchor", async () => {
+    const f = await fixture({ provider: "grok_bot" });
+    const { run, assignment } = await offeredWork(f, false);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Contended anchored task",
+      assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress" }).returning({ id: issues.id });
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issue!.id,
+      nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: issue!.id,
+      phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+
+    const [reservedId] = await db.execute<{ id: number }>(sql`select nextval(pg_get_serial_sequence('dot_mailbox_items', 'id'))::integer as id`);
+    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id, kind: "assignment",
+      sourceEventId: randomUUID(), references: { assignmentId: assignment.id, runId: run.id, revision: 1 } });
+
+    let allowCommit!: () => void;
+    let notifyInserted!: () => void;
+    const commitGate = new Promise<void>(resolve => { allowCommit = resolve; });
+    const inserted = new Promise<void>(resolve => { notifyInserted = resolve; });
+    const correctionId = randomUUID();
+    const correctionTransaction = db.transaction(async tx => {
+      await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(and(
+        eq(dotAgentBindings.id, f.snapshot.bindingId), eq(dotAgentBindings.companyId, f.company.id),
+        eq(dotAgentBindings.generation, f.snapshot.bindingGeneration),
+      )).for("update");
+      await tx.insert(dotMailboxItems).values({ id: reservedId!.id, companyId: f.company.id,
+        bindingId: f.snapshot.bindingId, bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id,
+        kind: "follow_up", sourceEventId: `concurrent-correction-${correctionId}`,
+        references: { assignmentId: assignment.id, commentId: correctionId } });
+      notifyInserted();
+      await commitGate;
+    });
+    await inserted;
+
+    let readSettled = false;
+    const readPromise = f.broker.read(f.principal, assignment.id).then(work => {
+      readSettled = true;
+      return work as typeof work & { assignmentInboxAfter?: number };
+    });
+    await delay(25);
+    const waitedForCorrection = !readSettled;
+    allowCommit();
+    await correctionTransaction;
+
+    const work = await readPromise;
+    expect(waitedForCorrection).toBe(true);
+    expect(work.assignmentInboxAfter).toBe(reservedId!.id - 1);
+    const page = await f.broker.mailbox(f.principal, work.assignmentInboxAfter);
+    expect(page.items).toContainEqual(expect.objectContaining({ assignmentId: assignment.id,
+      kind: "follow_up", sourceEventId: `concurrent-correction-${correctionId}` }));
+    await f.events.stop();
+  }, 30000);
 
   it.each([
     ["openai_dot", "paperclip"], ["openai_dot", "dot_conversation"],
