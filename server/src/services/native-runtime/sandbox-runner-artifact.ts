@@ -36,9 +36,12 @@ if (!path.isAbsolute(workspace) || !/^sha256:[0-9a-f]{64}$/.test(expected)
 const managed = [".paperclip-runtime", "paperclip-runner", "bin"];
 if (destination !== path.join(workspace, ...managed, "paperclip-runnerd")) process.exit(1);
 
+class UnsafeRuntimeDirectory extends Error {}
+
 function assertTrustedDirectory(stats) {
-  if (!stats?.isDirectory() || stats.uid !== owner || (stats.mode & 0o022) !== 0) {
-    throw new Error("invalid runtime directory");
+  // Providers can provision these directories as root before the sandbox user runs.
+  if (!stats?.isDirectory() || (stats.uid !== owner && stats.uid !== 0) || (stats.mode & 0o022) !== 0) {
+    throw new UnsafeRuntimeDirectory();
   }
 }
 
@@ -94,7 +97,10 @@ async function reuse() {
 reuse().then(result => {
   if (result) process.stdout.write(result + "\\n");
   else process.exitCode = 1;
-}).catch(() => { process.exitCode = 1; });
+}).catch(error => {
+  if (error instanceof UnsafeRuntimeDirectory) process.stdout.write("unsafe-directory\\n");
+  else process.exitCode = 1;
+});
 `;
 
 export async function reuseSandboxRunnerArtifact(input: {
@@ -103,10 +109,10 @@ export async function reuseSandboxRunnerArtifact(input: {
   source: string;
   destination: string;
   expectedDigest: string;
-}): Promise<boolean> {
+}): Promise<"retained" | "preinstalled" | "unsafe-directory" | null> {
   try {
     const source = await stat(input.source);
-    if (!source.isFile() || source.size < 1) return false;
+    if (!source.isFile() || source.size < 1) return null;
     const probe = await input.runner.execute({
       command: "node",
       args: ["-e", REUSE_SANDBOX_RUNNER_ARTIFACT_SCRIPT, input.workspace, input.destination, input.expectedDigest, String(source.size)],
@@ -114,9 +120,10 @@ export async function reuseSandboxRunnerArtifact(input: {
       bypassSession: true,
       timeoutMs: 10_000,
     });
-    return probe.exitCode === 0 && !probe.timedOut && !probe.signal
-      && ["retained", "preinstalled"].includes(probe.stdout.trim());
+    if (probe.exitCode !== 0 || probe.timedOut || probe.signal) return null;
+    const result = probe.stdout.trim();
+    return result === "retained" || result === "preinstalled" || result === "unsafe-directory" ? result : null;
   } catch {
-    return false;
+    return null;
   }
 }

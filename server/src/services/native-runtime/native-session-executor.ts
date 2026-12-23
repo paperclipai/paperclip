@@ -21225,6 +21225,7 @@ export async function prepareRemoteExternalRunnerArtifact({
         runner, workspace: target.remoteCwd, source: runnerBinary, destination: remoteBinary, expectedDigest,
       }),
     );
+    if (reused === "unsafe-directory") throw new Error("runner_remote_artifact_directory_unsafe");
     if (!reused) await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
   }
   const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });

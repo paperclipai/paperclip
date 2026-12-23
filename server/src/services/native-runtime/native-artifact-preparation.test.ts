@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -239,7 +239,7 @@ describe("remote external Runner artifact preparation", () => {
     expect(installed.mode & 0o777).toBe(0o700);
   });
 
-  it.each(["missing", "stale", "symlink"])("uploads when the sandbox artifact is %s", async state => {
+  it.each(["missing", "stale", "symlink", "hardlink", "mode"])("uploads when the sandbox artifact is %s", async state => {
     const f = await externalFixture();
     await mkdir(dirname(f.remoteBinary), { recursive: true });
     await rm(f.runnerSource);
@@ -249,41 +249,38 @@ describe("remote external Runner artifact preparation", () => {
     } else if (state === "symlink") {
       await symlink(f.options.runnerBinary, f.remoteBinary);
       await symlink(f.options.runnerBinary, f.runnerSource);
+    } else if (state === "hardlink") {
+      await link(f.options.runnerBinary, f.remoteBinary);
+    } else if (state === "mode") {
+      await writeFile(f.remoteBinary, f.script, { mode: 0o755 });
     }
     await prepareRemoteExternalRunnerArtifact(f.options);
     expect(f.requests.filter(request => request.stdin)).toHaveLength(1);
     expect(await readFile(f.remoteBinary, "utf8")).toBe(f.script);
-    expect((await lstat(f.remoteBinary)).isFile()).toBe(true);
+    const uploaded = await lstat(f.remoteBinary);
+    expect(uploaded.isFile()).toBe(true);
+    expect(uploaded.nlink).toBe(1);
+    expect(uploaded.mode & 0o777).toBe(0o700);
   });
 
-  it("leaves a symlinked runtime directory to the existing staging path", async () => {
+  it("refuses to stage through a symlinked runtime directory", async () => {
     const f = await externalFixture();
     const outside = join(dirname(f.options.target.remoteCwd), "outside");
     await mkdir(outside);
     await symlink(outside, join(f.options.target.remoteCwd, ".paperclip-runtime"));
-    const stage = new Error("stage rejected an unsafe target");
-    const original = f.options.runner.execute;
-    const runner = {
-      ...f.options.runner,
-      execute(request: Request) {
-        if (request.stdin) throw stage;
-        return original(request);
-      },
-    };
-    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, runner })).rejects.toBe(stage);
+    await expect(prepareRemoteExternalRunnerArtifact(f.options)).rejects.toThrow("runner_remote_artifact_directory_unsafe");
+    expect(f.requests.some(request => request.stdin)).toBe(false);
     await expect(lstat(join(outside, "paperclip-runner"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it.each([0o720, 0o702])("falls back to staging when a managed directory is writable by others (%s)", async mode => {
+  it.each([0o720, 0o702])("refuses a managed directory writable by other users (%s)", async mode => {
     const f = await externalFixture();
     const runtime = dirname(f.remoteBinary);
     await mkdir(runtime, { recursive: true });
     await chmod(runtime, mode);
     await writeFile(f.remoteBinary, f.script, { mode: 0o700 });
-    const original = await lstat(f.remoteBinary);
-    await prepareRemoteExternalRunnerArtifact(f.options);
-    expect(f.requests.filter(request => request.stdin)).toHaveLength(1);
-    expect((await lstat(f.remoteBinary)).ino).not.toBe(original.ino);
+    await expect(prepareRemoteExternalRunnerArtifact(f.options)).rejects.toThrow("runner_remote_artifact_directory_unsafe");
+    expect(f.requests.some(request => request.stdin)).toBe(false);
   });
 
   it.each(["malformed", "timed out", "unavailable"])("uploads for a %s reuse probe", async state => {
