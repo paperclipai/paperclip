@@ -738,9 +738,10 @@ jobs:
       - name: Publish nightly
         env:
           GITHUB_ACTIONS: "true"
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           args=(nightly --skip-verify)
-          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
           ./scripts/release.sh "${args[@]}"
@@ -790,13 +791,15 @@ jobs:
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.select_nightly.outputs.sha }}
+          SOURCE_CANARY: ${{ needs.select_nightly.outputs.canary_version }}
         run: |
           tag="$(git tag --points-at HEAD | grep '^nightly/v' | head -1)"
           {
             echo "## Nightly published"
             echo ""
-            echo "- Source SHA: \`${{ needs.select_nightly.outputs.sha }}\`"
-            echo "- Source canary: \`${{ needs.select_nightly.outputs.canary_version }}\`"
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Source canary: \`${SOURCE_CANARY}\`"
             echo "- Published nightly: \`${tag#nightly/v}\`"
             echo "- Docker build dispatched at \`${tag}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1027,12 +1030,14 @@ jobs:
       - name: Publish beta
         env:
           GITHUB_ACTIONS: "true"
+          BETA_MODE: ${{ needs.select_beta.outputs.mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           args=(beta --skip-verify)
-          if [ "${{ needs.select_beta.outputs.mode }}" = "candidate" ]; then
+          if [ "$BETA_MODE" = "candidate" ]; then
             args+=(--from-candidate)
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
           ./scripts/release.sh "${args[@]}"
@@ -1083,14 +1088,16 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.select_beta.outputs.sha }}
+          SOURCE_NIGHTLY: ${{ needs.select_beta.outputs.nightly_version }}
         run: |
           tag="$(git tag --points-at HEAD | grep '^beta/v' | head -1)"
           echo "beta_version=${tag#beta/v}" >> "$GITHUB_OUTPUT"
           {
             echo "## Beta published"
             echo ""
-            echo "- Source SHA: \`${{ needs.select_beta.outputs.sha }}\`"
-            echo "- Source nightly: \`${{ needs.select_beta.outputs.nightly_version }}\`"
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Source nightly: \`${SOURCE_NIGHTLY}\`"
             echo "- Published beta: \`${tag#beta/v}\`"
             echo "- Docker build dispatched at \`${tag}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1410,10 +1417,11 @@ jobs:
       - name: Dry-run stable release
         env:
           GITHUB_ACTIONS: "true"
+          STABLE_DATE: ${{ inputs.stable_date }}
         run: |
           args=(stable --skip-verify --dry-run)
-          if [ -n "${{ inputs.stable_date }}" ]; then
-            args+=(--date "${{ inputs.stable_date }}")
+          if [ -n "$STABLE_DATE" ]; then
+            args+=(--date "$STABLE_DATE")
           fi
           ./scripts/release.sh "${args[@]}"
 
@@ -1499,10 +1507,11 @@ jobs:
       - name: Publish stable
         env:
           GITHUB_ACTIONS: "true"
+          STABLE_DATE: ${{ inputs.stable_date }}
         run: |
           args=(stable --skip-verify)
-          if [ -n "${{ inputs.stable_date }}" ]; then
-            args+=(--date "${{ inputs.stable_date }}")
+          if [ -n "$STABLE_DATE" ]; then
+            args+=(--date "$STABLE_DATE")
           fi
           if [ -n "${STABLE_NOTES_FILE:-}" ]; then
             args+=(--notes-file "$STABLE_NOTES_FILE")
