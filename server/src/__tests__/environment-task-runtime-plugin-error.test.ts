@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { JSONRPC_ERROR_CODES, JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { executionWorkspaces, environmentLeases, issues, type Db } from "@paperclipai/db";
 import { executeEnvironmentTask, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "../services/environment-task-runtime.js";
 import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
@@ -292,6 +293,45 @@ describe("executeEnvironmentTask non-RPC pluginTaskError classification", () => 
       retryable: true,
     });
     expect(JSON.stringify({ ...replacementErr, message: replacementErr.message })).not.toContain("secret-replacement-token");
+
+    // When the worker manager rejects with a fresh INTERNAL_ERROR after observe() fails,
+    // the original observeError must still propagate without retryable classification.
+    const observeWorkers = makeWorker();
+    observeWorkers.call
+      .mockResolvedValueOnce({ kind: "status", taskId: "attempt-1", phase: "completed", executionStopped: true, sessionStateAvailable: false })
+      .mockResolvedValueOnce({ kind: "accepted", taskId: "attempt-1" })
+      .mockImplementationOnce(async (...args: any[]) => {
+        args[5]?.();
+        const observe = args[7] as ((result: any) => Promise<void>) | undefined;
+        try {
+          await observe?.({ providerLeaseId: "attempt-1" });
+        } catch {
+          throw new JsonRpcCallError({
+            code: JSONRPC_ERROR_CODES.INTERNAL_ERROR,
+            message: "Plugin result could not be recorded",
+          });
+        }
+        return { providerLeaseId: "attempt-1" };
+      });
+    const observeContext = new NativeExecutionContext(
+      { binding: { companyId: "company", agentId: "agent", runId: "run" } } as never,
+      5_000,
+    );
+    try {
+      const observeErr = await executeEnvironmentTask(makeDb(reusedRow), observeWorkers as never, {
+        companyId: "company",
+        leaseId,
+        operation: { kind: "describe" },
+        executionContext: observeContext,
+      }).catch(caught => caught);
+
+      expect(observeErr.pluginTaskError).toEqual({ operation: "describe" });
+      expect(observeErr.pluginTaskError.retryable).toBeUndefined();
+      expect(observeErr.pluginTaskError.rpcErrorCode).toBeUndefined();
+      expect(nativeSessionFailureSourceCode(observeErr)).toBe("native_session_interrupted");
+    } finally {
+      observeContext.finish();
+    }
   });
 
   it("does not mark non-timeout context aborts or result validation failures as retryable", async () => {

@@ -609,7 +609,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
                 ? creationWorker!.call("environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe)
                 : workers.call(plugin.id, "environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe);
               return acquire.catch(error => {
-                if (error === observeError || hasClassifiedPluginTaskFailure(error)) throw error;
+                if (observeError !== undefined) throw observeError;
+                if (hasClassifiedPluginTaskFailure(error)) throw error;
                 throw new PluginTaskHostError("replacement_unavailable", "Plugin replacement task unavailable", { cause: error });
               });
             });
