@@ -74,7 +74,6 @@ describe("cloud configuration qualification reads", () => {
     failures.adapterSettings.push(droppedConnectionError('select "general" from "instance_settings"'));
 
     await expect(qualify()).resolves.toMatchObject({ configurationPackagesEligible: true, blockers: [] });
-    // One dropped read, its replay, then the locked read inside the transaction.
     expect(reads.adapterSettings).toBe(3);
   });
 

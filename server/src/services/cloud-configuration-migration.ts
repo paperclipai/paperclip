@@ -148,10 +148,6 @@ export function cloudConfigurationMigrationService(db: CloudConfigurationDb, opt
       imageCatalogUnavailable?: boolean;
     }) {
       assertManaged();
-      // These unlocked reads only fingerprint the state that the transaction
-      // below locks and compares, so a replay cannot change the result. A
-      // pooled socket that closed while a warm server was idle fails the first
-      // query with CONNECTION_CLOSED; without a replay it fails server startup.
       const readBefore = async () => ({
         adapter: await adapters.inspectStored(),
         runtime: await config.inspectStored(),
