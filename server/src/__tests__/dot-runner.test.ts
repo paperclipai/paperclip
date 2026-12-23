@@ -3166,12 +3166,16 @@ describe("durable Dot Runner integration", () => {
             offer: { assignmentId: assignment!.id, status: "offered" } });
           expect((await requestTurn()).offer).toEqual(pickup.offer);
           const legacy = await call("paperclip_grok_request_turn", intake);
+          const taskReadTool = pickup.offer.tools.find((tool: { operationId: string }) => tool.operationId === "get_task");
+          expect(taskReadTool).toMatchObject({ operationId: "get_task", inputSchema: { required: ["taskId"] } });
+          expect(legacy.offer.tools).toContainEqual(taskReadTool);
+          expect(legacy.offer.deferredToolIds).not.toContain("get_task");
           expect(legacy.offer).toMatchObject({
             assignmentId: assignment!.id, status: "offered", requestOrigin: "grok_conversation",
             text: pickup.offer.text, instructions: pickup.offer.instructions,
             toolUsageInstructions: expect.stringContaining("paperclip_grok_read"),
             deferredToolIds: expect.arrayContaining(["write_document"]),
-            tools: expect.arrayContaining(["get_task_history", "create_task", "paperclip_finish"]
+            tools: expect.arrayContaining(["search_tasks", "get_task_history", "get_agent", "call_api", "create_task", "paperclip_finish"]
               .map(operationId => expect.objectContaining({ operationId }))),
           });
           expect(JSON.stringify(legacy.offer).length).toBeLessThan(JSON.stringify(pickup.offer).length);
