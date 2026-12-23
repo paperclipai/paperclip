@@ -132,14 +132,9 @@ export function isNativeRunnerOwnershipHeld(run: {
   );
 }
 
-/** Recorded when a Stop proves the held owner's process lineage is gone. The
- * hold no longer matches, so the caller's ordinary terminal write can settle
- * the run and its agent. Only a revalidated stopped-owner proof may set it. */
 export const NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE =
   "native_execution_owner_stopped_for_cancellation";
 
-/** Patch that releases a proven-dead ownership hold. Apply it only inside the
- * transaction that locked the run and revalidated the stopped-owner proof. */
 export function nativeStoppedOwnerHoldRelease() {
   return { errorCode: NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE } as const;
 }
