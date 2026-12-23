@@ -249,7 +249,10 @@ OAuth credential bodies and redirect locations are redacted from HTTP logs.
 
 `paperclip_create_task` takes at most one of `assigneeAgentId` and
 `assigneeUserId`, the same fields as the REST issues API; passing both is a
-validation error. An agent assignee is submitted to normal scheduling and may
+validation error. It also accepts an optional `workMode` (`standard`,
+`planning`, or `ask`, defaulting to `standard`), and `paperclip_update_task`
+can change `workMode` among those values. Task responses include the current
+`workMode`. An agent assignee is submitted to normal scheduling and may
 start a run that spends the company's budget. A person (a `userId` from
 `paperclip_list_people`) or no assignee creates a `todo` task without waking any
 agent, so a connection from another Paperclip instance can file work without

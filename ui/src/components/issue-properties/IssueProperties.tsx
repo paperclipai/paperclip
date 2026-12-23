@@ -148,6 +148,7 @@ import {
   reusableWorkspaceOptionMatches,
 } from "../../lib/reusable-execution-workspaces";
 import { issueReviewPolicyBadge } from "../../lib/review-policy";
+import { workModeMetaFor, workModeMetaList } from "../../lib/work-mode-meta";
 import { ExpandRelationListButton, RemovableIssueReferencePill } from "./relation-controls";
 import { RoutineOriginRow } from "./routine-origin-row";
 import { Badge } from "@/components/ui/badge";
@@ -431,6 +432,7 @@ export function IssueProperties({
       return next;
     });
   }, [documentDeepLink]);
+  const [workModeOpen, setWorkModeOpen] = useState(false);
   const [assigneeOpen, setAssigneeOpen] = useState(false);
   const [assigneeSearch, setAssigneeSearch] = useState("");
   /** When a run is live, a selection is staged here until the operator confirms
@@ -2344,6 +2346,59 @@ export function IssueProperties({
             />
           </PropertyRow>
         )}
+
+        {(() => {
+          const currentWorkMode = issue.workMode ?? "standard";
+          const currentWorkModeMeta = workModeMetaFor(currentWorkMode);
+          const CurrentWorkModeIcon = currentWorkModeMeta.icon;
+          return (
+            <PropertyPicker
+              inline={inline}
+              label="Work mode"
+              open={workModeOpen}
+              onOpenChange={setWorkModeOpen}
+              triggerTestId="issue-properties-work-mode"
+              popoverClassName="w-56"
+              triggerContent={(
+                <span className={cn("inline-flex items-center gap-1.5 text-sm", currentWorkMode !== "standard" && currentWorkModeMeta.classes.menuItem)}>
+                  <CurrentWorkModeIcon className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <span className="truncate">{currentWorkModeMeta.label}</span>
+                </span>
+              )}
+            >
+              <div className="space-y-0.5">
+                {workModeMetaList().map((option) => {
+                  const OptionIcon = option.icon;
+                  const selected = currentWorkMode === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      data-testid={`issue-properties-work-mode-option-${option.value}`}
+                      className={cn(
+                        "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent/50",
+                        selected && "bg-accent",
+                      )}
+                      onClick={() => {
+                        if (option.value !== currentWorkMode) {
+                          onUpdate({ workMode: option.value });
+                        }
+                        setWorkModeOpen(false);
+                      }}
+                    >
+                      <OptionIcon className={cn("h-3.5 w-3.5 shrink-0", option.value !== "standard" ? option.classes.menuItem : "text-muted-foreground")} aria-hidden />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium text-foreground">{option.label}</span>
+                        <span className="block truncate text-muted-foreground">{option.description}</span>
+                      </span>
+                      {selected ? <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </PropertyPicker>
+          );
+        })()}
 
         <PropertyPicker
           inline={inline}

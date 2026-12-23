@@ -1,13 +1,14 @@
 import { brandChipBadge } from "./status-colors";
 import { uiStyle } from "./ui-refresh";
 import type { IssueWorkMode } from "@paperclipai/shared";
-import { ClipboardList, Hammer, MessageCircleQuestion, type LucideIcon } from "lucide-react";
+import { ClipboardList, FlaskConical, Hammer, MessageCircleQuestion, type LucideIcon } from "lucide-react";
 
-export type WorkModeTone = "neutral" | "ask" | "planning";
+export type WorkModeTone = "neutral" | "ask" | "planning" | "skill_test";
 
 export interface WorkModeMeta {
   value: IssueWorkMode;
   label: string;
+  description: string;
   icon: LucideIcon;
   tone: WorkModeTone;
   classes: {
@@ -39,6 +40,22 @@ const PLANNING_CLASSES = {
   badge: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", brandChipBadge.amber),
 };
 
+const SKILL_TEST_CLASSES = {
+  chip: uiStyle("border-violet-500/60 bg-violet-500/15 text-violet-800 hover:bg-violet-500/25 dark:border-violet-500/50 dark:bg-violet-500/15 dark:text-violet-200 dark:hover:bg-violet-500/25", brandChipBadge.violet),
+  container: "border-violet-500/60 bg-violet-50/60 supports-[backdrop-filter]:bg-violet-50/40 dark:border-violet-500/50 dark:bg-violet-500/[0.07] dark:supports-[backdrop-filter]:bg-violet-500/[0.07]",
+  menuItem: "text-violet-700 dark:text-violet-300",
+  badge: uiStyle("border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300", brandChipBadge.violet),
+};
+
+const SKILL_TEST_META: WorkModeMeta = {
+  value: "skill_test",
+  label: "Skill test",
+  description: "Isolated skill test run",
+  icon: FlaskConical,
+  tone: "skill_test",
+  classes: SKILL_TEST_CLASSES,
+};
+
 export function isIssueWorkMode(value: unknown): value is IssueWorkMode {
   return value === "standard" || value === "ask" || value === "planning";
 }
@@ -48,6 +65,7 @@ export function workModeMetaList(): WorkModeMeta[] {
     {
       value: "standard",
       label: "Auto mode",
+      description: "Act directly",
       icon: Hammer,
       tone: "neutral",
       classes: STANDARD_CLASSES,
@@ -55,6 +73,7 @@ export function workModeMetaList(): WorkModeMeta[] {
     {
       value: "planning",
       label: "Plan mode",
+      description: "Plan before acting",
       icon: ClipboardList,
       tone: "planning",
       classes: PLANNING_CLASSES,
@@ -62,6 +81,7 @@ export function workModeMetaList(): WorkModeMeta[] {
     {
       value: "ask",
       label: "Ask mode",
+      description: "Answer without changes",
       icon: MessageCircleQuestion,
       tone: "ask",
       classes: ASK_CLASSES,
@@ -70,6 +90,7 @@ export function workModeMetaList(): WorkModeMeta[] {
 }
 
 export function workModeMetaFor(mode: IssueWorkMode): WorkModeMeta {
+  if (mode === "skill_test") return SKILL_TEST_META;
   const modes = workModeMetaList();
   return modes.find((meta) => meta.value === mode) ?? modes[0]!;
 }
