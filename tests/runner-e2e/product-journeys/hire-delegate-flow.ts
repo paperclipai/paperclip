@@ -297,12 +297,24 @@ export async function openSavedHireResult(page: Page, origin: string, issuePrefi
       const links = await reply.locator("a[href]").evaluateAll(elements => elements.map(element => element.getAttribute("href")!));
       const href = links.find(href => hireResultLinkMatches({ origin, issuePrefix }, task, href));
       if (!href) continue;
-      await reply.locator(`a[href=${JSON.stringify(href)}]`).first().click({ timeout: Math.max(1, deadlineAt - Date.now()) });
-      await page.reload();
-      await expect(page).toHaveURL(url => url.origin === origin
-        && [task.id, task.identifier].some(id => url.pathname === `/${issuePrefix}/issues/${id}`), { timeout: Math.max(1, deadlineAt - Date.now()) });
-      await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: task.title, exact: true }))
-        .toBeVisible({ timeout: Math.max(1, deadlineAt - Date.now()) });
+      const timeout = () => Math.max(1, deadlineAt - Date.now());
+      const atTask = (url: URL) => url.origin === origin
+        && [task.id, task.identifier].some(id => url.pathname === `/${issuePrefix}/issues/${id}`);
+      let failure = "hire_result_click_failed";
+      try {
+        await reply.locator(`a[href=${JSON.stringify(href)}]`).first().click({ timeout: timeout() });
+        // A client-side route can commit after click returns. Reloading chat cancels it.
+        failure = "hire_result_navigation_failed";
+        await expect(page).toHaveURL(atTask, { timeout: timeout() });
+        failure = "hire_result_reload_failed";
+        await page.reload({ timeout: timeout() });
+        await expect(page).toHaveURL(atTask, { timeout: timeout() });
+        failure = "hire_result_title_missing";
+        await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: task.title, exact: true }))
+          .toBeVisible({ timeout: timeout() });
+      } catch {
+        throw new JourneyError("failed", failure);
+      }
       return true;
     }
     await new Promise(resolve => setTimeout(resolve, Math.min(200, Math.max(1, deadlineAt - Date.now()))));
