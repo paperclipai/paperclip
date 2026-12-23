@@ -241,18 +241,6 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
 
-export const SUMMARY_SLOT_SCOPE_KINDS = [
-  "project",
-  "workspaces_overview",
-  "project_workspace",
-  "execution_workspace",
-] as const;
-export type SummarySlotScopeKind = (typeof SUMMARY_SLOT_SCOPE_KINDS)[number];
-export const SUMMARY_SLOT_KEYS = ["header"] as const;
-export type SummarySlotKey = (typeof SUMMARY_SLOT_KEYS)[number];
-export const SUMMARY_SLOT_STATUSES = ["idle", "generating", "failed"] as const;
-export type SummarySlotStatus = (typeof SUMMARY_SLOT_STATUSES)[number];
-
 export const ISSUE_COMMENT_AUTHOR_TYPES = ["user", "agent", "system"] as const;
 export type IssueCommentAuthorType = (typeof ISSUE_COMMENT_AUTHOR_TYPES)[number];
 

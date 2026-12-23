@@ -1,4 +1,5 @@
 import { userDisplayName } from "../services/user-display-name.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
@@ -1381,7 +1382,8 @@ async function addCompanyMemberRemovalAccess(
 }
 
 async function loadCompanyUserDirectory(db: Db, companyId: string) {
-  const rows = await db
+  // Read-only: replay when a pooled connection drops mid-query (ECONNRESET, CONNECTION_CLOSED).
+  const rows = await retryIdempotentDatabaseOperation(() => db
     .select({
       principalId: companyMemberships.principalId,
       membershipRole: companyMemberships.membershipRole,
@@ -1399,7 +1401,7 @@ async function loadCompanyUserDirectory(db: Db, companyId: string) {
         eq(companyMemberships.status, "active"),
       ),
     )
-    .orderBy(desc(companyMemberships.updatedAt));
+    .orderBy(desc(companyMemberships.updatedAt)));
 
   return rows.map((row) => ({
     principalId: row.principalId,

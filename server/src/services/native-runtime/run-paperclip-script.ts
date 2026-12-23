@@ -19,6 +19,7 @@ import {
   getPaperclipScriptWorkerPoolStats,
   isScriptChildAlive,
   killScriptWorkerChild,
+  recordScriptWorkerPoolMiss,
   recordScriptWorkerSpawn,
   releasePaperclipScriptWorker,
   returnIdleScriptWorker,
@@ -538,6 +539,7 @@ export async function executePaperclipScript(
     spawned.stdout.on("error", () => {});
     spawned.stderr.on("error", () => {});
     recordScriptWorkerSpawn();
+    recordScriptWorkerPoolMiss();
     worker = {
       child: spawned,
       executions: 0,

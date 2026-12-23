@@ -1,6 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, getTableColumns, gte, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, ne, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
+import {
+  ensureCostSpendReadCacheHooks,
+  readCachedMonthlySpendByAgentIds,
+} from "../services/cost-spend-read-cache.js";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
   agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
@@ -340,6 +344,7 @@ export function deduplicateAgentName(
 }
 
 export function agentRecordQueries(db: Db) {
+  ensureCostSpendReadCacheHooks(db);
   function currentUtcMonthWindow(now = new Date()) {
     const year = now.getUTCFullYear();
     const month = now.getUTCMonth();
@@ -421,23 +426,7 @@ export function agentRecordQueries(db: Db) {
 
   async function getMonthlySpendByAgentIds(companyId: string, agentIds: string[]) {
     if (agentIds.length === 0) return new Map<string, number>();
-    const { start, end } = currentUtcMonthWindow();
-    const rows = await db
-      .select({
-        agentId: costEvents.agentId,
-        spentMonthlyCents: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-      })
-      .from(costEvents)
-      .where(
-        and(
-          eq(costEvents.companyId, companyId),
-          inArray(costEvents.agentId, agentIds),
-          gte(costEvents.occurredAt, start),
-          lt(costEvents.occurredAt, end),
-        ),
-      )
-      .groupBy(costEvents.agentId);
-    return new Map(rows.map((row) => [row.agentId, Number(row.spentMonthlyCents ?? 0)]));
+    return readCachedMonthlySpendByAgentIds(db, companyId, agentIds, currentUtcMonthWindow());
   }
 
   async function hydrateAgentSpend<T extends { id: string; companyId: string; spentMonthlyCents: number }>(rows: T[]) {

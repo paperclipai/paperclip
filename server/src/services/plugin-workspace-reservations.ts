@@ -8,7 +8,6 @@ import { conflict } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 
 type Workspace = typeof executionWorkspaces.$inferSelect;
@@ -98,7 +97,6 @@ export async function replaceCollidingPluginWorkspaceReservation(db: Db, workspa
         cleanupReason: "branch_name_collision", updatedAt: now, metadata: { ...current.metadata, lifecycleGeneration: generation,
           workspaceProviderRemoval: { generation, operation: removal, operationId } },
       }).where(eq(executionWorkspaces.id, current.id));
-      await notifyStatusCardIssueChange(tx, current.companyId);
       await tx.update(issues).set({ executionWorkspaceId: id, executionWorkspacePreference: "reuse_existing",
         workspaceBindingRevision: task.workspaceBindingRevision + 1,
         workspacePendingSelection: task.workspacePendingSelection?.expectedBindingRevision === task.workspaceBindingRevision

@@ -5,7 +5,7 @@ import {
   withDedicatedDbConnection,
   type Db,
 } from "@paperclipai/db";
-import { appSupportsCatalogSetup, APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled, isMemoryConnectorId } from "@paperclipai/shared";
+import { appSupportsCatalogSetup, APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity } from "@paperclipai/shared/aggregator-app-catalog";
 import { instanceSettingsService } from "./instance-settings.js";
 import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
@@ -31,8 +31,7 @@ export async function availablePluginNames(db: Db, options?: PluginAvailabilityO
       || appSupportsCatalogSetup({
         ...app,
         methods: app.methods.filter(method => method.purpose !== "channel" && method.transport !== "chat_sdk"),
-      }))
-    && (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug)));
+      })));
   const plugins = await loadPluginAppCatalog(db);
   const routers = await aiConnectionRouterService(db).catalog();
   const aiProviders = await aiProviderPluginService(db, options?.pluginWorkerManager).catalog();

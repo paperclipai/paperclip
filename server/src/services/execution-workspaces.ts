@@ -1,6 +1,5 @@
 import { ifGitFails, ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
 import { ownTaskRepository, prepareTaskRepository } from "./task-repository-preparation.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
@@ -1527,7 +1526,6 @@ export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: 
   })) return false;
   if (await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId: input.runId })) return false;
   const selection = task.workspaceSelection;
-  await notifyStatusCardIssueChange(tx, task.companyId);
   await tx.update(issues).set({
     executionWorkspaceId: null,
     executionWorkspacePreference: null,
@@ -1726,7 +1724,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       await validateSelection(input, tx);
       const intent: TaskWorkspaceIntent = { version: 1, request: { key: input.requestKey, expectedBindingRevision: input.expectedBindingRevision }, selection: input.selection, source: input.source ?? "explicit" };
       const nextRevision = task.workspaceBindingRevision + 1;
-      await notifyStatusCardIssueChange(tx, task.companyId);
       await tx.update(issues).set({ workspaceBindingRevision: nextRevision,
         workspacePendingSelection: { version: 1, requestKey: input.requestKey,
           expectedBindingRevision: nextRevision, intent }, updatedAt: new Date() }).where(eq(issues.id, task.id));
@@ -1800,7 +1797,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           eq(heartbeatRuns.status, "failed"),
         ));
       }
-      await notifyStatusCardIssueChange(tx, task.companyId);
       await tx.update(issues).set({ ...patch, assigneeAdapterOverrides, workspaceSelection: pending.intent, workspacePendingSelection: null,
         workspaceBindingRevision: task.workspaceBindingRevision + 1, updatedAt: now }).where(eq(issues.id, task.id));
       return true;
@@ -1906,7 +1902,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         resolveSourceWorkspaceStrategy,
       });
       if (initializingSource && !derived.projectWorkspaceId) return false;
-      await notifyStatusCardIssueChange(tx, input.companyId);
       await tx.update(issues).set({
         ...derived,
         workspaceBindingRevision: task.workspaceBindingRevision + 1,
@@ -1936,7 +1931,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const pendingAfterFirstBinding = !task.executionWorkspaceId && pending?.expectedBindingRevision === task.workspaceBindingRevision
         ? { ...pending, expectedBindingRevision: nextRevision }
         : pending;
-      await notifyStatusCardIssueChange(tx, companyId);
       const [bound] = await tx.update(issues).set({ ...patch, executionWorkspaceId: workspaceId,
         workspaceBindingRevision: nextRevision, workspacePendingSelection: pendingAfterFirstBinding, updatedAt: new Date() })
         .where(eq(issues.id, issueId)).returning();
@@ -2941,7 +2935,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       });
       if (cleanup.cleaned && workspace.mode === "shared_workspace") {
         await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, workspace.companyId);
           await tx
           .update(issues)
           .set({ executionWorkspaceId: null, updatedAt: now() })
@@ -4859,7 +4852,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                     eq(issues.companyId, issue.companyId),
                     eq(issues.executionWorkspaceId, row.id),
                   ));
-                  await notifyStatusCardIssueChange(commitTx, issue.companyId);
                 }
                 const [currentRow] = await commitTx.select().from(executionWorkspaces).where(and(
                   eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, issue.companyId)));

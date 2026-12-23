@@ -1111,61 +1111,52 @@
     {
       "id": "skill:skills/paperclip/references/company-skills.md:105",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/company-skills.md#L105:source-types-in-order-of-preference",
-      "heading": "Source types (in order of preference)",
+      "sourceAnchor": "skills/paperclip/references/company-skills.md#L105:source-types",
+      "heading": "Source types",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/company-skills.md:116",
+      "id": "skill:skills/paperclip/references/company-skills.md:114",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/company-skills.md#L116:example-skills-sh-import-preferred",
-      "heading": "Example: skills.sh import (preferred)",
-      "primaryDisposition": "optional_agent_tool",
-      "semanticOperation": "scoped_discovery",
-      "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/references/company-skills.md:138",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/company-skills.md#L138:example-github-import",
+      "sourceAnchor": "skills/paperclip/references/company-skills.md#L114:example-github-import",
       "heading": "Example: GitHub import",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/company-skills.md:164",
+      "id": "skill:skills/paperclip/references/company-skills.md:136",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/company-skills.md#L164:inspect-what-was-installed",
+      "sourceAnchor": "skills/paperclip/references/company-skills.md#L136:inspect-what-was-installed",
       "heading": "Inspect What Was Installed",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/company-skills.md:181",
+      "id": "skill:skills/paperclip/references/company-skills.md:153",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/company-skills.md#L181:assign-skills-to-an-existing-agent",
+      "sourceAnchor": "skills/paperclip/references/company-skills.md#L153:assign-skills-to-an-existing-agent",
       "heading": "Assign Skills To An Existing Agent",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/company-skills.md:216",
+      "id": "skill:skills/paperclip/references/company-skills.md:188",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/company-skills.md#L216:include-skills-during-hire-or-create",
+      "sourceAnchor": "skills/paperclip/references/company-skills.md#L188:include-skills-during-hire-or-create",
       "heading": "Include Skills During Hire Or Create",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/company-skills.md:256",
+      "id": "skill:skills/paperclip/references/company-skills.md:228",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/company-skills.md#L256:notes",
+      "sourceAnchor": "skills/paperclip/references/company-skills.md#L228:notes",
       "heading": "Notes",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",

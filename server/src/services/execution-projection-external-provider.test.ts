@@ -5,7 +5,7 @@ import {
   agents, companies, createDb, dotAgentBindings, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
   issues, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -18,11 +18,11 @@ const now = new Date("2026-10-13T18:36:00Z");
     database = await startEmbeddedPostgresTestDatabase("external-provider-projection-");
     db = createDb(database.connectionString);
   }, 60_000);
-  afterAll(async () => { await database?.cleanup(); });
+  afterAll(async () => { await database?.cleanup(); }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   async function fixture(provider: "muse" | "openai_dot" | "grok_bot", options: {
     companyId?: string; generation?: number; revoked?: boolean;
-    claimed?: boolean; nativeAccepted?: boolean; assignmentCompanyId?: string; offeredAt?: Date;
+    claimed?: boolean; nativeAccepted?: boolean; assignmentCompanyId?: string; offeredAt?: Date; coordinator?: boolean;
   } = {}) {
     const companyId = options.companyId ?? randomUUID(), agentId = randomUUID();
     const issueId = randomUUID(), runId = randomUUID(), bindingId = randomUUID(), assignmentId = randomUUID();
@@ -31,7 +31,7 @@ const now = new Date("2026-10-13T18:36:00Z");
     await db.insert(issues).values({ id: issueId, companyId, title: "Assigned work", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", driverKind: provider === "muse" ? "muse_external" : provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", startedAt: now });
-    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed",
+    if (options.coordinator !== false) await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed",
       leaseExpiresAt: new Date(now.getTime() + 60_000), controllerGeneration: 1 });
     const binding = { id: bindingId, companyId, agentId, operatorId: "projection-operator", generation: 1,
       status: "ready" as const, revokedAt: options.revoked ? now : null };
@@ -43,6 +43,7 @@ const now = new Date("2026-10-13T18:36:00Z");
     if (provider === "muse") {
       await db.insert(museAgentBindings).values(binding);
       await db.insert(museRunnerAssignments).values({ ...assignment,
+        offeredAt: options.offeredAt ?? now,
         status: options.claimed ? "claimed" : "offered", claimedAt: options.claimed ? now : null,
         nativeAcceptedAt: options.nativeAccepted ? now : null });
     } else {
@@ -53,10 +54,10 @@ const now = new Date("2026-10-13T18:36:00Z");
   }
 
   it("batches Muse offered/claimed, Dot offered, and Grok Bot offered runs without calling them working", async () => {
-    const muse = await fixture("muse");
-    const claimed = await fixture("muse", { companyId: muse.companyId, claimed: true });
-    const dot = await fixture("openai_dot", { companyId: muse.companyId });
     const offeredAt = new Date(now.getTime() + 15_000);
+    const muse = await fixture("muse", { offeredAt });
+    const claimed = await fixture("muse", { companyId: muse.companyId, claimed: true, offeredAt });
+    const dot = await fixture("openai_dot", { companyId: muse.companyId });
     const grok = await fixture("grok_bot", { companyId: muse.companyId, offeredAt });
     // Reservation/claim is not the Runner's native acceptance receipt.
     for (const [table, assignmentId] of [[museRunnerOperations, claimed.assignmentId], [dotRunnerOperations, dot.assignmentId], [dotRunnerOperations, grok.assignmentId]] as const) {
@@ -66,8 +67,8 @@ const now = new Date("2026-10-13T18:36:00Z");
     const select = vi.spyOn(db, "select");
     try {
       const projections = await executionProjectionsForRuns(db, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
-      expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse" });
-      expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse" });
+      expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
+      expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
       expect(projections.get(dot.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Dot" });
       expect(projections.get(grok.runId)).toMatchObject({
         phase: "waiting_for_provider", label: "Waiting for Grok Bot", canStop: true,
@@ -92,6 +93,16 @@ const now = new Date("2026-10-13T18:36:00Z");
     const f = await fixture("muse");
     await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(now.getTime() - 1) }).where(eq(nativeRunFinalizations.runId, f.runId));
     expect((await f.project()).get(f.runId)).toMatchObject({ phase: "reconnecting", label: "Confirming execution" });
+  });
+
+  it("shows a Muse offer after turn start before the controller lease is observed", async () => {
+    const offeredAt = new Date(now.getTime() - 15_000);
+    const f = await fixture("muse", { offeredAt, coordinator: false });
+    expect((await f.project()).get(f.runId)).toMatchObject({
+      phase: "waiting_for_provider", label: "Waiting for Muse",
+      nextAction: "Muse has not accepted this assignment yet.",
+      lastConfirmedActivityAt: offeredAt.toISOString(),
+    });
   });
 
   it("isolates company, requested run, binding generation and revocation", async () => {

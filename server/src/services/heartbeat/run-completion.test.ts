@@ -4490,6 +4490,164 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(coordinator?.failureDetail).toMatchObject({ successorRunId: successor!.id });
   });
 
+  it("settles an unclaimed observed native coordinator (including SIGTERM recoveryState) when runner_revision_wait is scheduled so the successor does not hang", async () => {
+    const { hasPendingRunCleanup } = await import("../execution-blocker.js");
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Pre-claim runner mismatch during shutdown",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "observed",
+      attempt: 0,
+      leaseOwner: null,
+      controllerBootId: null,
+      resultId: null,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    const [successor] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      status: "scheduled_retry",
+      retryOfRunId: f.run.id,
+      scheduledRetryReason: "runner_revision_wait",
+    }).returning();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: successor!,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      recoveryState: null,
+      failureDetail: expect.objectContaining({ successorRunId: successor!.id }),
+    });
+    expect(await hasPendingRunCleanup(db, f.run.companyId, f.run.id)).toBe(false);
+  });
+
+  it("settles an unclaimed observed native coordinator even when bounded retry is exhausted", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Pre-claim runner mismatch retry exhausted",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "observed",
+      attempt: 0,
+      leaseOwner: null,
+      controllerBootId: null,
+      resultId: null,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "retry_exhausted",
+      attempt: 10,
+      maxAttempts: 10,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      recoveryState: null,
+    });
+    const { hasPendingRunCleanup } = await import("../execution-blocker.js");
+    expect(await hasPendingRunCleanup(db, f.run.companyId, f.run.id)).toBe(false);
+  });
+
+  it("does not overwrite a claimed native coordinator during pre-claim retry settlement", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Claimed coordinator stays intact",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "observed",
+      attempt: 1,
+      leaseOwner: "controller-1",
+      controllerBootId: "boot-1",
+      resultId: null,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    const [successor] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      status: "scheduled_retry",
+      retryOfRunId: f.run.id,
+      scheduledRetryReason: "runner_revision_wait",
+    }).returning();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: successor!,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "observed",
+      attempt: 1,
+      leaseOwner: "controller-1",
+      recoveryState: "awaiting_runner_reattach",
+    });
+  });
+
   it.each(["run", "setup"] as const)(
     "stops promising automatic runner checks once runner_revision_wait retries are exhausted or not scheduled (%s)",
     async (phase) => {

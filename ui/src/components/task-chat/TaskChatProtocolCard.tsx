@@ -1122,7 +1122,12 @@ function ResourceCard({
       return <ArtifactFileRow subject={subjectFromAttachment(item.attachment)} source={fileRowSourceFromAttachment(item.attachment)} updatedAtLabel={item.timestamp ?? ""} testId={testId} />;
     }
     const subject = item.document
-      ? subjectFromDocumentSummary(item.document)
+      ? {
+          ...subjectFromDocumentSummary(item.document),
+          ...(item.document.latestRevisionNumber != null
+            ? { sizeLabel: `Rev ${item.document.latestRevisionNumber}` }
+            : {}),
+        }
       : { kind: item.resourceKind === "document" ? ("document" as const) : ("file" as const), title: item.title };
     return <ArtifactRow subject={subject} href={href} external={item.resourceKind === "attachment"} testId={testId} />;
   }

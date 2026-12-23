@@ -83,9 +83,7 @@ export function projectRoutes(db: Db) {
   const secretsSvc = secretService(db);
   const workspaceOperations = workspaceOperationService(db);
   const instanceSettings = instanceSettingsService(db);
-  const externalObjectsSvc = externalObjectService(db, {
-    enabled: async () => (await instanceSettings.getExperimental()).enableExternalObjects === true,
-  });
+  const externalObjectsSvc = externalObjectService(db);
   const strictSecretsMode = process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true";
 
   /**

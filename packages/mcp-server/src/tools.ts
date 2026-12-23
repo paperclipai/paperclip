@@ -283,16 +283,16 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
 
 export interface CreateToolDefinitionsOptions {
   /**
-   * When true, exposes the experimental `paperclipRequestDecisionView` tool.
-   * Defaults to false so agents do not receive the tool unless the instance's
-   * `enableInteractiveDecisionViews` experimental flag is turned on.
+   * @deprecated Compatibility key only. Interactive decision views graduated
+   * from Experimental and `paperclipRequestDecisionView` is always exposed;
+   * this option is ignored.
    */
   enableInteractiveDecisionViews?: boolean;
 }
 
 export function createToolDefinitions(
   client: PaperclipApiClient,
-  options: CreateToolDefinitionsOptions = {},
+  _options: CreateToolDefinitionsOptions = {},
 ): ToolDefinition[] {
   const allTools: ToolDefinition[] = [
     makeTool(
@@ -726,7 +726,5 @@ export function createToolDefinitions(
       },
     ),
   ];
-  return options.enableInteractiveDecisionViews === true
-    ? allTools
-    : allTools.filter((tool) => tool.name !== "paperclipRequestDecisionView");
+  return allTools;
 }
