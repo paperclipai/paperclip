@@ -201,6 +201,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
         recoveredTerminal,
         (await this.#driver.descriptor()).capabilities.steering,
         this.terminalDrainTimeoutMs,
+        options.normalizeReplayPayload,
       ),
     };
   }
@@ -461,6 +462,7 @@ class HarnessNativeSession implements NativeSession {
     terminal?: PrpTerminalState | null,
     steeringSupported = false,
     private readonly terminalDrainTimeoutMs?: number,
+    private readonly normalizeReplayPayload?: NativeSessionRecoveryOptions["normalizeReplayPayload"],
   ) {
     this.#steeringSupported = steeringSupported;
     this.#input = structuredClone(input);
@@ -911,8 +913,11 @@ class HarnessNativeSession implements NativeSession {
     return this.#projectSnapshot(snapshot);
   }
 
-  async recoverySnapshot(saved: PersistedNativeSession) {
-    const snapshot = await this.#harnessSnapshot();
+  recoverySnapshot(saved: PersistedNativeSession) {
+    return this.#withProtocolIntegrity(async () => this.#verifyRecovery(saved, await this.#harnessSnapshot()));
+  }
+
+  #verifyRecovery(saved: PersistedNativeSession, snapshot: PersistedHarnessSession) {
     const checkpoint = this.#projectSnapshot(snapshot);
     if (!this.#session.replaysSettledResult || !saved.semanticResult ||
         saved.terminal?.turnTerminalState !== "completed" || saved.activeTurnId !== null ||
@@ -921,10 +926,14 @@ class HarnessNativeSession implements NativeSession {
     }
     const savedTurn = saved.terminalTurns[0]!;
     const replayedTurn = checkpoint.terminalTurns?.[0];
-    if (!savedTurn.turnId || snapshot.semanticResult?.turnId !== savedTurn.turnId ||
+    const normalizedResult = (result: PrpEvent["payload"]) => canonicalJson(this.normalizeReplayPayload?.(result) ?? result);
+    if (!snapshot.semanticResult || !checkpoint.semanticResult) {
+      throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict", "Successful replay of a settled turn omitted its required result.");
+    }
+    if (!savedTurn.turnId || snapshot.semanticResult.turnId !== savedTurn.turnId ||
         checkpoint.activeTurnId !== null || checkpoint.terminalTurns?.length !== 1 ||
         replayedTurn?.turnId !== savedTurn.turnId || replayedTurn.fingerprint !== savedTurn.fingerprint ||
-        canonicalJson(checkpoint.semanticResult) !== canonicalJson(saved.semanticResult) ||
+        normalizedResult(checkpoint.semanticResult) !== normalizedResult(saved.semanticResult) ||
         canonicalJson(checkpoint.terminal) !== canonicalJson(saved.terminal)) {
       throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict", "Recovered completion differs from the saved terminal turn.");
     }

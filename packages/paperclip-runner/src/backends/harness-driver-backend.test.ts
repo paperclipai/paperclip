@@ -574,19 +574,25 @@ describe("HarnessDriverBackend", () => {
     expect(receivedSignal).toBe(controller.signal);
   });
 
-  it.each(["result", "missing", "turn", "terminal"] as const)("rejects conflicting settled replay evidence (%s)", async (change) => {
+  it.each(["result", "missing", "turn", "terminal", "normalized", "transient"] as const)("verifies settled replay evidence (%s)", async (change) => {
+    const normalizedSummary = "Backend adapter completed with [REDACTED] output.";
     const saved = {
       backendKind: "runner" as const,
       driverKind: "fake", sessionId: "driver-1", providerSessionId: "provider-1",
       identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
-      activeTurnId: null, semanticResult: result,
+      activeTurnId: null, semanticResult: { ...result, summary: normalizedSummary },
       terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed",
         runTerminalState: "succeeded", reportedWorkDisposition: "done" } as const,
       terminalTurns: [{ turnId: "turn-1", fingerprint: "terminal-1" }],
     };
     class ReplayedSession extends FakeHarnessSession {
       readonly replaysSettledResult = true;
+      private failed = false;
       override async snapshot(): Promise<PersistedHarnessSession> {
+        if (change === "transient" && !this.failed) {
+          this.failed = true;
+          throw new Error("snapshot unavailable");
+        }
         return {
           ...await super.snapshot(), activeTurnId: null,
           semanticResult: change === "missing" ? null : {
@@ -600,11 +606,28 @@ describe("HarnessDriverBackend", () => {
     const backend = new HarnessDriverBackend({
       ...driver, async recoverSession() { return { recovered: true, session: new ReplayedSession() }; },
     });
-    const { session } = await backend.recoverSession(saved, { signal: new AbortController().signal });
-    await expect(session!.recoverySnapshot!(saved)).rejects.toMatchObject({
-      code: "native_event_replay_conflict", recovery: "operator_required",
+    const { session } = await backend.recoverSession(saved, {
+      signal: new AbortController().signal,
+      normalizeReplayPayload: payload => payload.summary === result.summary
+        ? { ...payload, summary: normalizedSummary } : payload,
     });
-    await session!.close({ reason: "replay rejected" });
+    try {
+      const recovery = session!.recoverySnapshot!(saved);
+      if (change === "normalized") {
+        await expect(recovery).resolves.toMatchObject({ settledResultTurnId: "turn-1" });
+      } else if (change === "transient") {
+        await expect(recovery).rejects.toThrow("snapshot unavailable");
+        await expect(session!.recoverySnapshot!(saved)).resolves.toMatchObject({ settledResultTurnId: "turn-1" });
+      } else {
+        await expect(recovery).rejects.toMatchObject({
+          code: "native_event_replay_conflict", recovery: "operator_required",
+        });
+        await expect(session!.snapshot()).rejects.toMatchObject({ code: "native_event_replay_conflict" });
+        await expect(session!.result()).rejects.toMatchObject({ code: "native_event_replay_conflict" });
+      }
+    } finally {
+      await session!.close({ reason: "test cleanup" });
+    }
   });
 
   it("does not resurrect a settled turn across repeated backend recovery", async () => {
