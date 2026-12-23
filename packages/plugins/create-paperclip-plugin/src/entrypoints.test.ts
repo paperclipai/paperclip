@@ -45,6 +45,7 @@ describe("create-paperclip-plugin entrypoints", () => {
 
     expect(isEntrypoint(target, moduleUrl)).toBe(true);
     expect(isEntrypoint(link, moduleUrl)).toBe(true);
+    fs.writeFileSync(path.join(dir, "other.js"), "");
     expect(isEntrypoint(path.join(dir, "other.js"), moduleUrl)).toBe(false);
     expect(isEntrypoint(undefined, moduleUrl)).toBe(false);
   });
