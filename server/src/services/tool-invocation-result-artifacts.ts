@@ -1,13 +1,36 @@
 import { and, eq } from "drizzle-orm";
 import { toolInvocationResultArtifacts, toolInvocations, type Db } from "@paperclipai/db";
-import { redactEventPayload } from "../redaction.js";
+import { REDACTED_EVENT_VALUE, redactEventPayload, redactSensitiveText } from "../redaction.js";
 import { TOOL_VALUE_SUMMARY_MAX_CHARS } from "./tool-content-guards.js";
 
 // Leaf-level redaction keeps the stored text valid JSON. Text-level scans can
 // swallow closing quotes, so the audit-text form is not a safe round-trip format.
+// Keys can carry header text such as "Authorization: Bearer x"; scan them with
+// the text redactor and replace changed keys with unique placeholders.
+function redactKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactKeys);
+  if (value === null || typeof value !== "object") return value;
+  const entries = Object.entries(value as Record<string, unknown>);
+  const taken = new Set(entries.map(([k]) => k));
+  let counter = 0;
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of entries) {
+    let safeKey = key;
+    if (redactSensitiveText(key) !== key) {
+      do {
+        counter += 1;
+        safeKey = counter === 1 ? REDACTED_EVENT_VALUE : `${REDACTED_EVENT_VALUE}_${counter}`;
+      } while (taken.has(safeKey));
+      taken.add(safeKey);
+    }
+    out[safeKey] = redactKeys(child);
+  }
+  return out;
+}
+
 function redactedJsonText(value: unknown): string {
   const wrapped = redactEventPayload({ value });
-  return JSON.stringify(wrapped?.value) ?? "null";
+  return JSON.stringify(redactKeys(wrapped?.value)) ?? "null";
 }
 
 export async function saveToolInvocationResultArtifact(

@@ -9,4 +9,21 @@ describe("tool result artifact redaction", () => {
     expect(parsed.message).not.toContain("abc");
     expect(parsed.padding).toHaveLength(5000);
   });
+
+  it("redacts header text embedded in object keys", async () => {
+    const { saveToolInvocationResultArtifact } = await import("../services/tool-invocation-result-artifacts.js");
+    let content = "";
+    const db = {
+      insert: () => ({
+        values: (v: { content: string }) => {
+          content = v.content;
+          return { onConflictDoUpdate: () => ({ returning: async () => [{ id: "a" }] }) };
+        },
+      }),
+    } as never;
+    const value = { "Authorization: Bearer example-secret": "ok", padding: "x".repeat(5000) };
+    await saveToolInvocationResultArtifact(db, { companyId: "c", invocationId: "i", value });
+    expect(content).not.toContain("example-secret");
+    expect(JSON.parse(content).padding).toHaveLength(5000);
+  });
 });
