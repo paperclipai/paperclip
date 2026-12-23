@@ -14,6 +14,7 @@ import { environmentService } from "./environments.js";
 import { readVerifiedLocalAiCredentialDetails } from "./local-ai-credentials.js";
 import { logActivity } from "./activity-log.js";
 import { startLocalBrowserLogin, type LocalBrowserLoginState } from "./local-ai-browser-login.js";
+import { emitConnectionError } from "./connector-telemetry.js";
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
 
 const LOCAL_LOGIN_METHOD = "local_subscription";
@@ -142,9 +143,22 @@ export function localAiLoginService(db: Db) {
       throw unprocessable("The previous sign-in is still stopping. Retry shortly.", { code: "ai_connection_busy" });
     } finally { clearTimeout(timeout); }
   }
-  function ensureBrowserLogin(id: string, provider: string) {
+  function ensureBrowserLogin(id: string, provider: string, companyId: string, userId: string) {
     if (browserLogins.has(id)) return;
-    browserLogins.set(id, startLocalBrowserLogin(provider as "anthropic" | "openai" | "google" | "xai", loginHome(id)));
+    browserLogins.set(id, startLocalBrowserLogin(provider as "anthropic" | "openai" | "google" | "xai", loginHome(id), {
+      onFailure: (errorCode) => {
+        emitConnectionError({
+          companyId,
+          userId,
+          connectorKind: "ai_model",
+          connectorKey: provider,
+          authMethod: "local_login",
+          stage: "callback",
+          flow: "connections",
+          errorCode,
+        });
+      },
+    }));
   }
   async function reapExpired() {
     // Waiting native owners have a completion wake, not a retry deadline. The
@@ -279,7 +293,7 @@ export function localAiLoginService(db: Db) {
       return presentAttempt(id, expiresAt);
     });
     if (retiredAttemptId) deferredRetirements.delete(retiredAttemptId);
-    ensureBrowserLogin(attempt.sessionId, intent.provider);
+    ensureBrowserLogin(attempt.sessionId, intent.provider, companyId, userId);
     return attempt;
   }
 

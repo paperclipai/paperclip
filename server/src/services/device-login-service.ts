@@ -1351,20 +1351,24 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       ...(ctx.resultClaim !== undefined ? { resultClaim: ctx.resultClaim } : {}),
     });
     if (!committed) {
-      // The reaper already terminated the row. Leave its terminal in place. The
-      // sandbox delete above is idempotent, so no sandbox survives.
+      // The reaper or a user cancel already terminated the row. Leave its
+      // terminal in place. Read the saved outcome before reporting so user
+      // cancellations never inflate timeout error counts.
+      const saved = await store.get(sessionId).catch(() => null);
       activity("timed_out");
-      emitConnectionError({
-        companyId,
-        userId,
-        connectorKind: "ai_model",
-        connectorKey: aiProviderForAdapterType(adapterType),
-        adapterType,
-        authMethod: "device_login",
-        stage: stage ?? "callback",
-        flow: "api",
-        errorCode: "timeout",
-      });
+      if (saved?.status === "timed_out" || saved?.status === "failed") {
+        emitConnectionError({
+          companyId,
+          userId,
+          connectorKind: "ai_model",
+          connectorKey: aiProviderForAdapterType(adapterType),
+          adapterType,
+          authMethod: "device_login",
+          stage: stage ?? "callback",
+          flow: "api",
+          errorCode: saved.status === "timed_out" ? "timeout" : (saved.failureReason ?? "device_login_failed"),
+        });
+      }
       return {
         sessionId,
         status: "timed_out",

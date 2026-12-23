@@ -57,15 +57,23 @@ sys.exit(os.waitstatus_to_exitcode(status))
 `;
 
 /** Run the same browser-code login used by sandbox connections on the local host. */
-export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "google" | "xai", home: string): LocalBrowserLoginState {
+export function startLocalBrowserLogin(
+  provider: "anthropic" | "openai" | "google" | "xai",
+  home: string,
+  options?: { onFailure?: (errorCode: string) => void },
+): LocalBrowserLoginState {
   if (provider === "google") {
     return startAntigravityBrowserLogin(home, {
       onFailure: (reason) => {
-        if (reason !== "aborted") logger.warn({ code: `ANTIGRAVITY_SIGN_IN_${reason.toUpperCase()}` }, "Google Antigravity sign-in failed");
+        if (reason !== "aborted") {
+          logger.warn({ code: `ANTIGRAVITY_SIGN_IN_${reason.toUpperCase()}` }, "Google Antigravity sign-in failed");
+          options?.onFailure?.(`antigravity_sign_in_${reason}`);
+        }
       },
     });
   }
   if (process.platform === "win32") {
+    options?.onFailure?.("unsupported_platform");
     return {
       outcome: "failure",
       error: "Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.",
@@ -170,20 +178,42 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
       } else if (result.outcome === "timeout" && result.codeSubmitted) {
         state.error = "Claude did not confirm the code in time. Start sign-in again to get a new code.";
       }
+      if (result.outcome !== "success" && result.outcome !== "cancelled" && !controller.signal.aborted) {
+        options?.onFailure?.(result.failureReason ?? (result.outcome === "timeout" ? "timeout" : "setup_token_failed"));
+      }
     })
-      .catch(() => { state.outcome = "failure"; });
+      .catch(() => {
+        state.outcome = "failure";
+        if (!controller.signal.aborted) options?.onFailure?.("setup_token_failed");
+      });
   } else if (provider === "xai") {
     void runGrokBrowserLogin(driver, {
       timeoutMs: 15 * 60_000, signal: controller.signal,
       onPrompt: (prompt) => { state.authorizationUrl = prompt.url; state.code = prompt.code; },
-    }).then((result) => { state.outcome = result.outcome === "success" ? "success" : "failure"; })
-      .catch(() => { state.outcome = "failure"; });
+    }).then((result) => {
+      state.outcome = result.outcome === "success" ? "success" : "failure";
+      if (result.outcome !== "success" && result.outcome !== "cancelled" && !controller.signal.aborted) {
+        options?.onFailure?.(result.outcome === "timeout" ? "timeout" : "local_login_failed");
+      }
+    })
+      .catch(() => {
+        state.outcome = "failure";
+        if (!controller.signal.aborted) options?.onFailure?.("local_login_failed");
+      });
   } else {
     void runDeviceLogin(driver, {
       timeoutMs: 15 * 60_000, signal: controller.signal,
       onPrompt: (prompt) => { state.authorizationUrl = prompt.url; state.code = prompt.code; },
-    }).then((result) => { state.outcome = result.outcome === "success" ? "success" : "failure"; })
-      .catch(() => { state.outcome = "failure"; });
+    }).then((result) => {
+      state.outcome = result.outcome === "success" ? "success" : "failure";
+      if (result.outcome !== "success" && result.outcome !== "cancelled" && !controller.signal.aborted) {
+        options?.onFailure?.(result.outcome === "timeout" ? "timeout" : "device_login_failed");
+      }
+    })
+      .catch(() => {
+        state.outcome = "failure";
+        if (!controller.signal.aborted) options?.onFailure?.("device_login_failed");
+      });
   }
   return state;
 }
