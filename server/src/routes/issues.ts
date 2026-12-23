@@ -3369,6 +3369,7 @@ export const ISSUE_LIST_NEXT_OFFSET_HEADER = "X-Paperclip-Next-Offset";
 export const ISSUE_LIST_NEXT_AFTER_ID_HEADER = "X-Paperclip-Next-After-Id";
 
 type IssueListPreparedResponse =
+  | { kind: "count"; body: { count: number } }
   | { kind: "inbox"; body: unknown; serverTimingPhases?: InboxMinePhaseDurations }
   | {
       kind: "compact";
@@ -4026,6 +4027,23 @@ export function issueRoutes(
   };
   const searchRateLimiter =
     opts.searchRateLimiter ?? defaultCompanySearchRateLimiter;
+  function admitCompanySearch(req: Request, res: Response, companyId: string) {
+    const rateLimit = searchRateLimiter.consume(
+      companySearchRateLimitActor(req, companyId),
+    );
+    res.setHeader("X-RateLimit-Limit", String(rateLimit.limit));
+    res.setHeader("X-RateLimit-Remaining", String(rateLimit.remaining));
+    if (!rateLimit.allowed) {
+      res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
+      res.status(429).json({
+        error: "Search rate limit exceeded",
+        retryAfterSeconds: rateLimit.retryAfterSeconds,
+      });
+      return false;
+    }
+    return true;
+  }
+
   const instanceSettings = instanceSettingsService(db);
   const agentsSvc = agentService(db);
   const projectsSvc = projectService(db);
@@ -8784,19 +8802,7 @@ export function issueRoutes(
       });
       return;
     }
-    const rateLimit = searchRateLimiter.consume(
-      companySearchRateLimitActor(req, companyId),
-    );
-    res.setHeader("X-RateLimit-Limit", String(rateLimit.limit));
-    res.setHeader("X-RateLimit-Remaining", String(rateLimit.remaining));
-    if (!rateLimit.allowed) {
-      res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
-      res.status(429).json({
-        error: "Search rate limit exceeded",
-        retryAfterSeconds: rateLimit.retryAfterSeconds,
-      });
-      return;
-    }
+    if (!admitCompanySearch(req, res, companyId)) return;
     const result = await getSearchService().extract(companyId, parsedQuery.data, {
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
     });
@@ -8834,19 +8840,7 @@ export function issueRoutes(
       }
       query = { ...query, assigneeUserId: req.actor.userId };
     }
-    const rateLimit = searchRateLimiter.consume(
-      companySearchRateLimitActor(req, companyId),
-    );
-    res.setHeader("X-RateLimit-Limit", String(rateLimit.limit));
-    res.setHeader("X-RateLimit-Remaining", String(rateLimit.remaining));
-    if (!rateLimit.allowed) {
-      res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
-      res.status(429).json({
-        error: "Search rate limit exceeded",
-        retryAfterSeconds: rateLimit.retryAfterSeconds,
-      });
-      return;
-    }
+    if (!admitCompanySearch(req, res, companyId)) return;
     const result = await getSearchService().search(companyId, query, {
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
       projectReadCondition: await projectReadSqlCondition(db, req.actor),
@@ -10364,7 +10358,7 @@ export function issueRoutes(
     res.setHeader(
       "Server-Timing",
       timing.header(
-        coordinated.response && coordinated.response.kind !== "inbox"
+        coordinated.response && coordinated.response.kind !== "inbox" && coordinated.response.kind !== "count"
           ? coordinated.response.serverTimingPhases
           : undefined,
       ),
@@ -10390,7 +10384,7 @@ export function issueRoutes(
       return;
     }
 
-    if (coordinated.response.kind !== "inbox") {
+    if (coordinated.response.kind !== "inbox" && coordinated.response.kind !== "count") {
       setIssueListPaginationHeaders(res, coordinated.response.pagination);
     }
     if (coordinated.response.kind === "compact") {
@@ -10452,10 +10446,10 @@ export function issueRoutes(
     const hasPlanDocument = parseOptionalBooleanQuery(
       req.query.hasPlanDocument,
     );
-    if (attention !== "blocked") {
+    if (attention !== undefined && attention !== "blocked") {
       res
         .status(400)
-        .json({ error: "issues/count currently requires attention=blocked" });
+        .json({ error: "attention must be blocked when provided" });
       return;
     }
     if (req.query.limit !== undefined || req.query.offset !== undefined) {
@@ -10464,10 +10458,55 @@ export function issueRoutes(
         .json({ error: "issues/count does not accept limit or offset" });
       return;
     }
+    if (req.query.ids !== undefined || req.query.parentIds !== undefined || req.query.oneChildPerParent !== undefined) {
+      res.status(400).json({ error: "issues/count does not accept ids, parentIds or oneChildPerParent" });
+      return;
+    }
     if (hasPlanDocument === null) {
       res
         .status(400)
         .json({ error: "hasPlanDocument must be true or false when provided" });
+      return;
+    }
+
+    const includeAgentCreatedTasks = parseOptionalBooleanQuery(req.query.includeAgentCreatedTasks);
+    const includeParticipatedTasks = parseOptionalBooleanQuery(req.query.includeParticipatedTasks);
+    if (includeAgentCreatedTasks === null || includeParticipatedTasks === null) {
+      res.status(400).json({ error: "creation visibility flags must be true or false when provided" });
+      return;
+    }
+    if (includeParticipatedTasks && (req.actor.type !== "board" || !req.actor.userId)) {
+      res.status(403).json({ error: "includeParticipatedTasks requires user authentication" });
+      return;
+    }
+
+    const userFilters: Record<string, string | undefined> = {};
+    for (const name of ["assigneeUserId", "touchedByUserId", "inboxArchivedByUserId", "unreadForUserId"] as const) {
+      const raw = req.query[name] as string | undefined;
+      const value = raw === "me" && req.actor.type === "board" ? req.actor.userId : raw;
+      if (raw === "me" && (!value || req.actor.type !== "board")) {
+        res.status(403).json({ error: `${name}=me requires board authentication` });
+        return;
+      }
+      userFilters[name] = value;
+    }
+    const updatedSince = req.query.updatedSince as string | undefined;
+    if (updatedSince !== undefined && !Number.isFinite(new Date(updatedSince).getTime())) {
+      res.status(400).json({ error: "updatedSince must be a valid ISO 8601 timestamp when provided" });
+      return;
+    }
+    const updatedBefore = req.query.updatedBefore as string | undefined;
+    if (updatedBefore !== undefined && !Number.isFinite(new Date(updatedBefore).getTime())) {
+      res.status(400).json({ error: "updatedBefore must be a valid ISO 8601 timestamp when provided" });
+      return;
+    }
+    const inboxArchive = req.query.inboxArchive;
+    if (inboxArchive !== undefined && ((inboxArchive !== "include" && inboxArchive !== "archived") || attention)) {
+      res.status(400).json({ error: "inboxArchive must be include or archived and cannot be used with attention" });
+      return;
+    }
+    if (inboxArchive && (req.actor.type !== "board" || !req.actor.userId)) {
+      res.status(403).json({ error: "inboxArchive requires board authentication" });
       return;
     }
 
@@ -10483,15 +10522,29 @@ export function issueRoutes(
       return;
     }
 
-    const blockedCountFilters = {
+    const countFilters = {
       readCondition: await issueReadSqlCondition(db, req.actor),
-      attention: "blocked",
+      channelIds: req.query.channel !== undefined
+        ? await resolveCanonicalChannelListFilter(db, req, companyId, req.query.channel)
+        : undefined,
+      kvLabelFilters: req.query.kvLabel !== undefined ? parseCanonicalKvLabelFilters(req.query.kvLabel) : undefined,
+      attention: attention as "blocked" | undefined,
+      includeAgentCreatedTasks,
+      creationVisibilityUserId: includeParticipatedTasks === true && req.actor.type === "board" ? req.actor.userId : undefined,
       status: req.query.status as string | string[] | undefined,
       displayStatus: req.query.displayStatus as string | string[] | undefined,
       scope: countScopeQuery.value,
       assigneeAgentId: req.query.assigneeAgentId as string | undefined,
       participantAgentId: countUuidFilters.participantAgentId,
-      assigneeUserId: req.query.assigneeUserId as string | undefined,
+      assigneeUserId: userFilters.assigneeUserId,
+      touchedByUserId: userFilters.touchedByUserId,
+      inboxArchivedByUserId: userFilters.inboxArchivedByUserId,
+      unreadForUserId: userFilters.unreadForUserId,
+      updatedSince,
+      updatedBefore,
+      inboxArchive: inboxArchive && req.actor.type === "board" && req.actor.userId
+        ? { mode: inboxArchive as "include" | "archived", userId: req.actor.userId }
+        : undefined,
       projectId: countUuidFilters.projectId,
       workspaceId: countUuidFilters.workspaceId,
       executionWorkspaceId: countUuidFilters.executionWorkspaceId,
@@ -10517,48 +10570,60 @@ export function issueRoutes(
       q: req.query.q as string | undefined,
     } as const;
 
-    if (!(await actorCanReadCompanyScope(req, companyId))) {
-      const trustResolution =
-        req.actor.type === "agent"
-          ? await resolveAgentTrustForIssue(
-              {
-                agentId: req.actor.agentId,
-                runId: req.actor.runId,
-              },
-              companyId,
-              null,
-            )
-          : null;
-      if (trustResolution?.kind === "denied") {
-        throw forbidden(trustResolution.detail);
-      }
-      if (trustResolution?.kind === "low_trust_review") {
-        const count = await svc.count(companyId, {
-          ...blockedCountFilters,
-          lowTrustBoundary: trustResolution.boundary,
-        });
-        res.json({ count });
-        return;
-      }
-
-      let offset = 0;
-      let visibleCount = 0;
-      while (true) {
-        const rows = await svc.list(companyId, {
-          ...blockedCountFilters,
-          limit: ISSUE_LIST_MAX_LIMIT,
-          offset,
-        });
-        visibleCount += (await filterIssuesForActor(req, rows)).length;
-        if (rows.length < ISSUE_LIST_MAX_LIMIT) break;
-        offset += rows.length;
-      }
-      res.json({ count: visibleCount });
+    const canReadCompanyScope = await actorCanReadCompanyScope(req, companyId);
+    let lowTrustBoundary: IssueFilters["lowTrustBoundary"];
+    if (!canReadCompanyScope && req.actor.type === "agent") {
+      const trust = await resolveAgentTrustForIssue(
+        { agentId: req.actor.agentId, runId: req.actor.runId }, companyId, null,
+      );
+      if (trust?.kind === "denied") throw forbidden(trust.detail);
+      if (trust?.kind === "low_trust_review") lowTrustBoundary = trust.boundary;
+    }
+    const filterBlockedRows = !canReadCompanyScope && !lowTrustBoundary;
+    if (filterBlockedRows && attention !== "blocked") {
+      res.status(403).json({ error: "issues/count requires company read scope unless attention=blocked" });
       return;
     }
+    if ((countFilters.q || countFilters.descendantOf) && !admitCompanySearch(req, res, companyId)) return;
 
-    const count = await svc.count(companyId, blockedCountFilters);
-    res.json({ count });
+    const { readCondition: _readCondition, ...keyFilters } = countFilters;
+    const requestKey = issueListRequestKey({
+      req,
+      companyId,
+      route: "GET /api/companies/:companyId/issues/count",
+      normalizedQuery: {
+        ...keyFilters, lowTrustBoundary, filterBlockedRows,
+        runId: req.actor.type === "agent" ? req.actor.runId : undefined,
+      },
+    });
+    const coordinated = await coordinateIssueListGet({
+      req, companyId, requestKey,
+      // Per-run authority and personal read/archive state can change between requests.
+      allowTtlCache: canReadCompanyScope && req.actor.type === "board" && !attention &&
+        !inboxArchive && !countFilters.inboxArchivedByUserId && !countFilters.unreadForUserId,
+      diagnostics: opts.issueListDiagnostics,
+      compute: async () => {
+        if (!filterBlockedRows) {
+          const count = await svc.count(companyId, { ...countFilters, lowTrustBoundary });
+          return { kind: "count", body: { count } };
+        }
+        let count = 0;
+        for (let offset = 0; ; offset += ISSUE_LIST_MAX_LIMIT) {
+          const rows = await svc.list(companyId, { ...countFilters, limit: ISSUE_LIST_MAX_LIMIT, offset });
+          count += (await filterIssuesForActor(req, rows)).length;
+          if (rows.length < ISSUE_LIST_MAX_LIMIT) break;
+        }
+        return { kind: "count", body: { count } };
+      },
+    });
+    res.setHeader("X-Paperclip-Request-Cache", coordinated.cacheStatus);
+    if (!coordinated.response) {
+      const retryAfterSeconds = coordinated.retryAfterSeconds ?? 1;
+      res.setHeader("Retry-After", String(retryAfterSeconds));
+      res.status(429).json({ error: "Too many concurrent issue-list requests for this actor/client", retryAfterSeconds });
+      return;
+    }
+    res.json(coordinated.response.body);
   });
 
   router.get("/companies/:companyId/labels", async (req, res) => {

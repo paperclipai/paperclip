@@ -8293,6 +8293,213 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
   return Boolean(issue);
 }
 
+/** List and count share one condition builder so board totals match the list. */
+async function prepareIssueListQuery(db: Db, companyId: string, filters?: IssueFilters, options?: { rows?: string }) {
+  const conditions = issueListVisibilityConditions(companyId, filters);
+  if (filters?.issueIds) {
+    if (filters.issueIds.length === 0) return null;
+    conditions.push(inArray(issues.id, filters.issueIds));
+  }
+  if (filters?.parentIds) {
+    if (filters.parentIds.length === 0) return null;
+    conditions.push(inArray(issues.parentId, filters.parentIds));
+  }
+  if (filters?.channelIds !== undefined) {
+    if (filters.channelIds.length === 0) return null;
+    conditions.push(
+      filters.channelIds.length === 1
+        ? eq(issues.channelId, filters.channelIds[0]!)
+        : inArray(issues.channelId, filters.channelIds),
+    );
+  }
+  if (filters?.kvLabelFilters?.length) {
+    for (const expr of filters.kvLabelFilters) {
+      conditions.push(issueKvLabelFilterCondition(expr));
+    }
+  }
+  const inboxArchive = filters?.inboxArchive;
+  const archivedCondition = inboxArchive
+    ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
+    : undefined;
+  if (inboxArchive?.mode === "archived" && archivedCondition) conditions.push(archivedCondition);
+  const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
+    filters?.assigneeAgentId,
+  );
+  assertValidAssigneeAgentFilter(assigneeAgentFilter);
+  const limit =
+    typeof filters?.limit === "number" && Number.isFinite(filters.limit)
+      ? Math.max(1, Math.floor(filters.limit))
+      : undefined;
+  const offset =
+    typeof filters?.offset === "number" && Number.isFinite(filters.offset)
+      ? Math.max(0, Math.floor(filters.offset))
+      : 0;
+  const touchedByUserId = filters?.touchedByUserId?.trim() || undefined;
+  const inboxArchivedByUserId =
+    filters?.inboxArchivedByUserId?.trim() || undefined;
+  const unreadForUserId = filters?.unreadForUserId?.trim() || undefined;
+  const contextUserId =
+    unreadForUserId ?? touchedByUserId ?? inboxArchivedByUserId ?? filters?.readStateForUserId;
+  const includeBlockedBy = filters?.includeBlockedBy === true;
+  const includeBlockedInboxAttention =
+    filters?.includeBlockedInboxAttention === true;
+  const includeLiveDescendantSummary =
+    filters?.includeLiveDescendantSummary === true;
+  const rawSearch = filters?.q?.trim() ?? "";
+  const hasSearch = rawSearch.length > 0;
+  const taskSearch = parseTaskSearch(rawSearch);
+  const participationUserId = touchedByUserId ?? unreadForUserId;
+  const participationCandidates = options?.rows !== "count" && filters?.touchedCandidates !== "scan"
+    && participationUserId !== undefined
+    && !hasSearch
+    && !filters?.oneChildPerParent
+    && (!filters?.issueIds || filters?.touchedCandidates === "participation")
+    && options?.rows !== "blocker_attention_roots";
+  const agentParticipationCandidates = options?.rows !== "count" && Boolean(filters?.participantAgentId)
+    && !participationCandidates && !hasSearch && !filters?.oneChildPerParent
+    && !filters?.issueIds && options?.rows !== "blocker_attention_roots";
+  const createdFromCandidates = options?.rows !== "count" && Boolean(filters?.createdFromIssueId)
+    && !participationCandidates && !agentParticipationCandidates && !hasSearch
+    && !filters?.oneChildPerParent && options?.rows !== "blocker_attention_roots";
+  if (filters?.createdFromIssueId) {
+    if (createdFromCandidates) {
+      assertValidCreatedFromIssueId(filters.createdFromIssueId);
+    } else {
+      conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
+    }
+  }
+  if (filters?.descendantOf) {
+    conditions.push(sql<boolean>`
+      ${issues.id} IN (
+        WITH RECURSIVE descendants(id) AS (
+          SELECT ${issues.id}
+          FROM ${issues}
+          WHERE ${issues.companyId} = ${companyId}
+            AND ${issues.parentId} = ${filters.descendantOf}
+          UNION
+          SELECT ${issues.id}
+          FROM ${issues}
+          JOIN descendants ON ${issues.parentId} = descendants.id
+          WHERE ${issues.companyId} = ${companyId}
+        )
+        SELECT id FROM descendants
+      )
+    `);
+  }
+  const displayStatuses = parseStatusFilter(filters?.displayStatus);
+  if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
+  const statuses = parseStatusFilter(filters?.status);
+  if (statuses.length === 1) {
+    conditions.push(eq(issues.status, statuses[0]));
+  } else if (statuses.length > 1) {
+    conditions.push(inArray(issues.status, statuses));
+  }
+  if (assigneeAgentFilter === null) {
+    conditions.push(isNull(issues.assigneeAgentId));
+  } else if (assigneeAgentFilter) {
+    conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
+  }
+  if (filters?.participantAgentId && !agentParticipationCandidates) {
+    conditions.push(
+      participatedByAgentCondition(companyId, filters.participantAgentId),
+    );
+  }
+  if (filters?.assigneeUserId) {
+    conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
+  }
+  if (touchedByUserId && !(participationCandidates && participationUserId === touchedByUserId)) {
+    conditions.push(touchedByUserCondition(companyId, touchedByUserId));
+  }
+  if (inboxArchivedByUserId && !participationCandidates) {
+    conditions.push(
+      inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
+    );
+  }
+  if (unreadForUserId) {
+    conditions.push(
+      unreadForUserCondition(companyId, unreadForUserId, undefined, {
+        alreadyTouched: participationCandidates && participationUserId === unreadForUserId,
+      }),
+    );
+  }
+  if (filters?.projectId)
+    conditions.push(eq(issues.projectId, filters.projectId));
+  if (filters?.workspaceId) {
+    conditions.push(
+      or(
+        eq(issues.executionWorkspaceId, filters.workspaceId),
+        eq(issues.projectWorkspaceId, filters.workspaceId),
+      )!,
+    );
+  }
+  if (filters?.executionWorkspaceId) {
+    conditions.push(
+      eq(issues.executionWorkspaceId, filters.executionWorkspaceId),
+    );
+  }
+  if (filters?.parentId)
+    conditions.push(eq(issues.parentId, filters.parentId));
+  if (filters?.originKind)
+    conditions.push(eq(issues.originKind, filters.originKind));
+  if (filters?.originKindPrefix)
+    conditions.push(originKindPrefixCondition(filters.originKindPrefix));
+  if (filters?.originId)
+    conditions.push(eq(issues.originId, filters.originId));
+  if (filters?.hasPlanDocument !== undefined) {
+    conditions.push(
+      hasPlanDocumentCondition(companyId, filters.hasPlanDocument),
+    );
+  }
+  if (filters?.labelId) {
+    const [targetLabel] = await db
+      .select()
+      .from(labels)
+      .where(
+        and(
+          eq(labels.companyId, companyId),
+          eq(labels.id, filters.labelId),
+        ),
+      );
+    if (!targetLabel) return null;
+    const key = effectiveLabelCatalogKey(targetLabel);
+    if (targetLabel.labelValue != null && targetLabel.labelValue !== "") {
+      conditions.push(
+        sql<boolean>`${issues.kvLabels}->>${key} = ${targetLabel.labelValue}`,
+      );
+    } else {
+      conditions.push(
+        sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${key}) OR EXISTS (
+          SELECT 1
+          FROM ${issueLabels} il
+          WHERE il.issue_id = ${issues.id}
+            AND il.company_id = ${companyId}
+            AND il.label_id = ${filters.labelId}
+        ))`,
+      );
+    }
+  }
+  if (filters?.updatedSince) {
+    const since = new Date(filters.updatedSince);
+    if (Number.isFinite(since.getTime())) {
+      conditions.push(gt(issues.updatedAt, since));
+    }
+  }
+  if (filters?.updatedBefore) {
+    const before = new Date(filters.updatedBefore);
+    if (Number.isFinite(before.getTime())) {
+      conditions.push(lt(issues.updatedAt, before));
+    }
+  }
+  if (
+    filters?.excludeRoutineExecutions &&
+    !filters?.originKind &&
+    !filters?.originId
+  ) {
+    conditions.push(ne(issues.originKind, "routine_execution"));
+  }
+  return { conditions, limit, offset, contextUserId, includeBlockedBy, includeBlockedInboxAttention, includeLiveDescendantSummary, hasSearch, taskSearch, participationCandidates, participationUserId, agentParticipationCandidates, createdFromCandidates, inboxArchive, archivedCondition, touchedByUserId, inboxArchivedByUserId };
+}
+
 export function issueStalledDependenciesQuery(companyId: string, issueId: string): SQL {
   return sql`
     with dep_children as (
@@ -9901,208 +10108,9 @@ export function issueService(db: Db) {
         });
       }
 
-      const conditions = issueListVisibilityConditions(companyId, filters);
-      if (filters?.issueIds) {
-        if (filters.issueIds.length === 0) return [];
-        conditions.push(inArray(issues.id, filters.issueIds));
-      }
-      if (filters?.parentIds) {
-        if (filters.parentIds.length === 0) return [];
-        conditions.push(inArray(issues.parentId, filters.parentIds));
-      }
-      if (filters?.channelIds !== undefined) {
-        if (filters.channelIds.length === 0) return [];
-        conditions.push(
-          filters.channelIds.length === 1
-            ? eq(issues.channelId, filters.channelIds[0]!)
-            : inArray(issues.channelId, filters.channelIds),
-        );
-      }
-      if (filters?.kvLabelFilters?.length) {
-        for (const expr of filters.kvLabelFilters) {
-          conditions.push(issueKvLabelFilterCondition(expr));
-        }
-      }
-      const inboxArchive = filters?.inboxArchive;
-      const archivedCondition = inboxArchive
-        ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
-        : undefined;
-      if (inboxArchive?.mode === "archived" && archivedCondition) conditions.push(archivedCondition);
-      const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
-        filters?.assigneeAgentId,
-      );
-      assertValidAssigneeAgentFilter(assigneeAgentFilter);
-      const limit =
-        typeof filters?.limit === "number" && Number.isFinite(filters.limit)
-          ? Math.max(1, Math.floor(filters.limit))
-          : undefined;
-      const offset =
-        typeof filters?.offset === "number" && Number.isFinite(filters.offset)
-          ? Math.max(0, Math.floor(filters.offset))
-          : 0;
-      const touchedByUserId = filters?.touchedByUserId?.trim() || undefined;
-      const inboxArchivedByUserId =
-        filters?.inboxArchivedByUserId?.trim() || undefined;
-      const unreadForUserId = filters?.unreadForUserId?.trim() || undefined;
-      const contextUserId =
-        unreadForUserId ?? touchedByUserId ?? inboxArchivedByUserId ?? filters?.readStateForUserId;
-      const includeBlockedBy = filters?.includeBlockedBy === true;
-      const includeBlockedInboxAttention =
-        filters?.includeBlockedInboxAttention === true;
-      const includeLiveDescendantSummary =
-        filters?.includeLiveDescendantSummary === true;
-      const rawSearch = filters?.q?.trim() ?? "";
-      const hasSearch = rawSearch.length > 0;
-      const taskSearch = parseTaskSearch(rawSearch);
-      const participationUserId = touchedByUserId ?? unreadForUserId;
-      const participationCandidates = filters?.touchedCandidates !== "scan"
-        && participationUserId !== undefined
-        && !hasSearch
-        && !filters?.oneChildPerParent
-        && (!filters?.issueIds || filters?.touchedCandidates === "participation")
-        && options?.rows !== "blocker_attention_roots";
-      const agentParticipationCandidates = Boolean(filters?.participantAgentId)
-        && !participationCandidates && !hasSearch && !filters?.oneChildPerParent
-        && !filters?.issueIds && options?.rows !== "blocker_attention_roots";
-      const createdFromCandidates = Boolean(filters?.createdFromIssueId)
-        && !participationCandidates && !agentParticipationCandidates && !hasSearch
-        && !filters?.oneChildPerParent && options?.rows !== "blocker_attention_roots";
-      if (filters?.createdFromIssueId) {
-        if (createdFromCandidates) {
-          assertValidCreatedFromIssueId(filters.createdFromIssueId);
-        } else {
-          conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
-        }
-      }
-      if (filters?.descendantOf) {
-        conditions.push(sql<boolean>`
-          ${issues.id} IN (
-            WITH RECURSIVE descendants(id) AS (
-              SELECT ${issues.id}
-              FROM ${issues}
-              WHERE ${issues.companyId} = ${companyId}
-                AND ${issues.parentId} = ${filters.descendantOf}
-              UNION
-              SELECT ${issues.id}
-              FROM ${issues}
-              JOIN descendants ON ${issues.parentId} = descendants.id
-              WHERE ${issues.companyId} = ${companyId}
-            )
-            SELECT id FROM descendants
-          )
-        `);
-      }
-      const displayStatuses = parseStatusFilter(filters?.displayStatus);
-      if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
-      const statuses = parseStatusFilter(filters?.status);
-      if (statuses.length === 1) {
-        conditions.push(eq(issues.status, statuses[0]));
-      } else if (statuses.length > 1) {
-        conditions.push(inArray(issues.status, statuses));
-      }
-      if (assigneeAgentFilter === null) {
-        conditions.push(isNull(issues.assigneeAgentId));
-      } else if (assigneeAgentFilter) {
-        conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
-      }
-      if (filters?.participantAgentId && !agentParticipationCandidates) {
-        conditions.push(
-          participatedByAgentCondition(companyId, filters.participantAgentId),
-        );
-      }
-      if (filters?.assigneeUserId) {
-        conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
-      }
-      if (touchedByUserId && !(participationCandidates && participationUserId === touchedByUserId)) {
-        conditions.push(touchedByUserCondition(companyId, touchedByUserId));
-      }
-      if (inboxArchivedByUserId && !participationCandidates) {
-        conditions.push(
-          inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
-        );
-      }
-      if (unreadForUserId) {
-        conditions.push(
-          unreadForUserCondition(companyId, unreadForUserId, undefined, {
-            alreadyTouched: participationCandidates && participationUserId === unreadForUserId,
-          }),
-        );
-      }
-      if (filters?.projectId)
-        conditions.push(eq(issues.projectId, filters.projectId));
-      if (filters?.workspaceId) {
-        conditions.push(
-          or(
-            eq(issues.executionWorkspaceId, filters.workspaceId),
-            eq(issues.projectWorkspaceId, filters.workspaceId),
-          )!,
-        );
-      }
-      if (filters?.executionWorkspaceId) {
-        conditions.push(
-          eq(issues.executionWorkspaceId, filters.executionWorkspaceId),
-        );
-      }
-      if (filters?.parentId)
-        conditions.push(eq(issues.parentId, filters.parentId));
-      if (filters?.originKind)
-        conditions.push(eq(issues.originKind, filters.originKind));
-      if (filters?.originKindPrefix)
-        conditions.push(originKindPrefixCondition(filters.originKindPrefix));
-      if (filters?.originId)
-        conditions.push(eq(issues.originId, filters.originId));
-      if (filters?.hasPlanDocument !== undefined) {
-        conditions.push(
-          hasPlanDocumentCondition(companyId, filters.hasPlanDocument),
-        );
-      }
-      if (filters?.labelId) {
-        const [targetLabel] = await db
-          .select()
-          .from(labels)
-          .where(
-            and(
-              eq(labels.companyId, companyId),
-              eq(labels.id, filters.labelId),
-            ),
-          );
-        if (!targetLabel) return [];
-        const key = effectiveLabelCatalogKey(targetLabel);
-        if (targetLabel.labelValue != null && targetLabel.labelValue !== "") {
-          conditions.push(
-            sql<boolean>`${issues.kvLabels}->>${key} = ${targetLabel.labelValue}`,
-          );
-        } else {
-          conditions.push(
-            sql<boolean>`(jsonb_exists(${issues.kvLabels}, ${key}) OR EXISTS (
-              SELECT 1
-              FROM ${issueLabels} il
-              WHERE il.issue_id = ${issues.id}
-                AND il.company_id = ${companyId}
-                AND il.label_id = ${filters.labelId}
-            ))`,
-          );
-        }
-      }
-      if (filters?.updatedSince) {
-        const since = new Date(filters.updatedSince);
-        if (Number.isFinite(since.getTime())) {
-          conditions.push(gt(issues.updatedAt, since));
-        }
-      }
-      if (filters?.updatedBefore) {
-        const before = new Date(filters.updatedBefore);
-        if (Number.isFinite(before.getTime())) {
-          conditions.push(lt(issues.updatedAt, before));
-        }
-      }
-      if (
-        filters?.excludeRoutineExecutions &&
-        !filters?.originKind &&
-        !filters?.originId
-      ) {
-        conditions.push(ne(issues.originKind, "routine_execution"));
-      }
+      const prepared = await prepareIssueListQuery(db, companyId, filters, options);
+      if (!prepared) return [];
+      const { conditions, limit, offset, contextUserId, includeBlockedBy, includeBlockedInboxAttention, includeLiveDescendantSummary, hasSearch, taskSearch, participationCandidates, participationUserId, agentParticipationCandidates, createdFromCandidates, inboxArchive, archivedCondition, touchedByUserId, inboxArchivedByUserId } = prepared;
       const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const searchOrder = sql<number>`-task_search.score`;
       const isCompactProjection = filters?.listProjection !== undefined;
@@ -10469,79 +10477,17 @@ export function issueService(db: Db) {
         return countBlockedInboxIssues(db, companyId, filters);
       }
 
-      const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
-      if (filters?.channelIds !== undefined) {
-        if (filters.channelIds.length === 0) return 0;
-        conditions.push(
-          filters.channelIds.length === 1
-            ? eq(issues.channelId, filters.channelIds[0]!)
-            : inArray(issues.channelId, filters.channelIds),
-        );
-      }
-      if (filters?.kvLabelFilters?.length) {
-        for (const expr of filters.kvLabelFilters) {
-          conditions.push(issueKvLabelFilterCondition(expr));
-        }
-      }
-      if (filters?.readCondition) conditions.push(filters.readCondition);
-      const creationCondition = creationVisibilityCondition(companyId, filters);
-      if (creationCondition) conditions.push(creationCondition);
-      const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
-      if (scopeCondition) conditions.push(scopeCondition);
-      if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
-        conditions.push(nonIdleSlackIssueCondition());
-      }
-      const displayStatuses = parseStatusFilter(filters?.displayStatus);
-      if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
-      const statuses = parseStatusFilter(filters?.status);
-      if (statuses.length === 1)
-        conditions.push(eq(issues.status, statuses[0]!));
-      else if (statuses.length > 1)
-        conditions.push(inArray(issues.status, statuses));
-      const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
-        filters?.assigneeAgentId,
-      );
-      assertValidAssigneeAgentFilter(assigneeAgentFilter);
-      if (assigneeAgentFilter === null) {
-        conditions.push(isNull(issues.assigneeAgentId));
-      } else if (assigneeAgentFilter) {
-        conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
-      }
-      if (filters?.assigneeUserId)
-        conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
-      if (filters?.projectId)
-        conditions.push(eq(issues.projectId, filters.projectId));
-      if (filters?.workspaceId) {
-        conditions.push(
-          or(
-            eq(issues.executionWorkspaceId, filters.workspaceId),
-            eq(issues.projectWorkspaceId, filters.workspaceId),
-          )!,
-        );
-      }
-      if (filters?.executionWorkspaceId)
-        conditions.push(
-          eq(issues.executionWorkspaceId, filters.executionWorkspaceId),
-        );
-      if (filters?.parentId)
-        conditions.push(eq(issues.parentId, filters.parentId));
-      if (filters?.originKind)
-        conditions.push(eq(issues.originKind, filters.originKind));
-      if (filters?.originKindPrefix)
-        conditions.push(originKindPrefixCondition(filters.originKindPrefix));
-      if (filters?.originId)
-        conditions.push(eq(issues.originId, filters.originId));
-      if (filters?.hasPlanDocument !== undefined) {
-        conditions.push(
-          hasPlanDocumentCondition(companyId, filters.hasPlanDocument),
-        );
-      }
-      if (!shouldIncludePluginOperationIssues(filters))
-        conditions.push(nonPluginOperationIssueCondition());
-      const [row] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(issues)
-        .where(and(...conditions));
+      const prepared = await prepareIssueListQuery(db, companyId, filters, { rows: "count" });
+      if (!prepared) return 0;
+      const { hasSearch, taskSearch, conditions } = prepared;
+      const source = db.select({ count: sql<number>`count(*)` }).from(issues);
+      const query = hasSearch
+        ? source.innerJoin(sql`(
+            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
+            SELECT id FROM matched
+          ) task_search`, sql`task_search.id = ${issues.id}`)
+        : source;
+      const [row] = await query.where(and(...conditions));
       return Number(row?.count ?? 0);
     },
 
