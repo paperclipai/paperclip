@@ -14,12 +14,17 @@ const GROK_DIRECT_CHAT_TOOLS = new Set([
   "get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
 ]);
 
+function splitGrokTools<T extends { operationId: string }>(tools: readonly T[], immediateIds: ReadonlySet<string>) {
+  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
+  const available = new Set(immediate.map(tool => tool.operationId));
+  if ([...GROK_DIRECT_CHAT_TOOLS].some(id => !available.has(id))) return undefined;
+  const deferredToolIds = tools.filter(tool => !immediateIds.has(tool.operationId)).map(tool => tool.operationId);
+  return { tools: immediate, deferredToolIds };
+}
+
 export function previewGrokDirectChatTools<T extends { operationId: string }>(tools: readonly T[]) {
-  const immediateTools = tools.filter(tool => GROK_DIRECT_CHAT_TOOLS.has(tool.operationId));
-  if (immediateTools.length === tools.length ||
-    new Set(immediateTools.map(tool => tool.operationId)).size !== GROK_DIRECT_CHAT_TOOLS.size) return undefined;
-  const deferredToolIds = tools.filter(tool => !GROK_DIRECT_CHAT_TOOLS.has(tool.operationId)).map(tool => tool.operationId);
-  return { tools: immediateTools, deferredToolIds };
+  const preview = splitGrokTools(tools, GROK_DIRECT_CHAT_TOOLS);
+  return preview?.deferredToolIds.length ? preview : undefined;
 }
 
 async function readCurrentOffer(
@@ -62,13 +67,11 @@ function previewConversationOffer(offer: GrokAssignment) {
   const { tools, toolUsageInstructions } = offer;
   if (offer.requestOrigin !== "grok_conversation" || typeof toolUsageInstructions !== "string"
     || !Array.isArray(tools) || !tools.every(tool => typeof tool?.operationId === "string")) return;
-  const immediate = tools.filter(tool => GROK_INTAKE_TOOLS.has(tool.operationId));
-  const available = new Set(immediate.map(tool => tool.operationId));
-  if (![...GROK_DIRECT_CHAT_TOOLS].every(id => available.has(id))) return;
-  const deferredToolIds = tools.filter(tool => !available.has(tool.operationId)).map(tool => tool.operationId);
-  if (!deferredToolIds.length) return offer;
+  const preview = splitGrokTools(tools, GROK_INTAKE_TOOLS);
+  if (!preview) return;
+  if (!preview.deferredToolIds.length) return offer;
   return {
-    ...offer, tools: immediate, deferredToolIds,
+    ...offer, ...preview,
     toolUsageInstructions: "Use these schemas directly after acceptance. For any operation in deferredToolIds, " +
       "call paperclip_grok_read once with the same assignmentId after acceptance to load the full catalog.\n\n" +
       toolUsageInstructions,
@@ -78,7 +81,7 @@ function previewConversationOffer(offer: GrokAssignment) {
 /** Intake retries reuse the admission receipt. Never replay a cached assignment payload. */
 export async function maybeIncludeGrokIntakeOffer(
   receipt: { assignment?: { id: string; status: string } | null; [key: string]: unknown },
-  includeAssignment: boolean | "conversation",
+  mode: "reference" | "full" | "compact",
   readAssignment: (id: string) => Promise<GrokAssignment>,
 ) {
   if (!receipt.assignment) return receipt;
@@ -90,11 +93,11 @@ export async function maybeIncludeGrokIntakeOffer(
     "Call paperclip_grok_read with assignmentId set to assignment.id before using tools. Accept the offer with paperclip_grok_accept and a stable UUID. " +
     grokAssignmentInboxInstructions(),
   ) });
-  if (!includeAssignment) return reference();
+  if (mode === "reference") return reference();
   const current = await readCurrentOffer(receipt.assignment.id, readAssignment);
   if (!current) return { ...receipt, assignment: null, offerAvailable: false,
     ...instructions("This offer is no longer available. Stop and check the original run before continuing.") };
-  const offer = includeAssignment === "conversation" ? previewConversationOffer(current) : current;
+  const offer = mode === "compact" ? previewConversationOffer(current) : current;
   if (!offer) return reference();
   const after = offer.assignmentInboxAfter;
   const feedback = typeof after === "number" && Number.isSafeInteger(after) && after >= 0
