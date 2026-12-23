@@ -12,6 +12,8 @@ import { accessService } from "../../../access.js";
 import { secretService } from "../../../secrets.js";
 import { writeConnectionCredential } from "../../../connection-credentials.js";
 import { logActivity } from "../../../activity-log.js";
+import { emitConnectionError } from "../../../connector-telemetry.js";
+import { normalizeOAuthProviderError } from "../../../tool-access/oauth/provider-errors.js";
 import { object, providerFailure, type SlackRegistrationStore, type SlackSetupActor } from "./registration.js";
 import { developmentSlackManager, type SlackManagerClient } from "./development-manager.js";
 
@@ -202,7 +204,20 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
         await lease.assertOwned();
         const latest = await endpoint(current.endpoint.id, actor);
         await db.update(chatEndpoints).set({ setup: { ...latest.endpoint.setup, slackManagerError: code ?? undefined } }).where(eq(chatEndpoints.id, current.endpoint.id));
-        if (code) await logActivity(db, { companyId: current.endpoint.companyId, actorType: "user", actorId: actor.userId, action: "chat_slack.manager_authorization_failed", entityType: "chat_endpoint", entityId: current.endpoint.id, details: { code } });
+        if (code) {
+          await logActivity(db, { companyId: current.endpoint.companyId, actorType: "user", actorId: actor.userId, action: "chat_slack.manager_authorization_failed", entityType: "chat_endpoint", entityId: current.endpoint.id, details: { code } });
+          emitConnectionError({
+            companyId: current.endpoint.companyId,
+            userId: actor.userId,
+            connectorKind: "chat",
+            connectorKey: "slack",
+            authMethod: "oauth",
+            stage: "callback",
+            flow: "oauth_callback",
+            errorCode: code,
+            ...(error ? { providerError: normalizeOAuthProviderError(error) } : {}),
+          });
+        }
         return current.endpoint.id;
       }
       if (error || !claimId || claimId.length > 4096) return outcome(error === "access_denied" ? "slack_install_declined" : "slack_manager_reauthorize");
