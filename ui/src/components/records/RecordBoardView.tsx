@@ -230,7 +230,7 @@ function renderCardPropertyValue(params: {
     const parsed = new Date(val);
     return (
       <span key={col.id} className="text-xs text-muted-foreground">
-        {Number.isNaN(parsed.getTime()) ? val : formatDate(parsed)}
+        {Number.isNaN(parsed.getTime()) ? val : formatDate(val)}
       </span>
     );
   }
