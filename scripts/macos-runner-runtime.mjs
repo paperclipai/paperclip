@@ -178,22 +178,30 @@ export function extractRunnerArtifactsImage(buildContexts) {
   throw Error("Missing verified runner-artifacts image reference");
 }
 
+export function extractCrossArchLinuxRuntime({ platform, runnerImage, stageDir, emptyDir, dockerfilePath }) {
+  // Stream a single tar archive out of BuildKit instead of `--output type=local`:
+  // `type=local` syncs every file in the ~2 GB provider-pack individually over gRPC
+  // fsutil, which timed out after 10 minutes on hosted ubuntu-24.04-arm runners.
+  execFileSync("bash", [
+    "-o", "pipefail",
+    "-c",
+    'docker buildx build --platform "$1" --build-context "runner=docker-image://$2" --file "$3" --output type=tar,dest=- "$4" | tar --no-same-owner -xf - -C "$5"',
+    "_",
+    platform,
+    runnerImage,
+    dockerfilePath,
+    emptyDir,
+    stageDir,
+  ], { stdio: "inherit" });
+}
+
 export function packageCrossArchLinuxRuntime({
   arch,
   runnerBuildContexts,
   runnerInputsDigest,
   runtimeInputsDigest,
   output,
-  extract = ({ platform, runnerImage, stageDir, emptyDir, dockerfilePath }) => {
-    execFileSync("docker", [
-      "buildx", "build",
-      "--platform", platform,
-      "--build-context", `runner=docker-image://${runnerImage}`,
-      "--file", dockerfilePath,
-      "--output", `type=local,dest=${stageDir}`,
-      emptyDir,
-    ], { stdio: "inherit" });
-  },
+  extract = extractCrossArchLinuxRuntime,
 }) {
   if (!Object.hasOwn(crossLinuxTargets, arch)) throw Error(`Unsupported matrix arch: ${arch}`);
   if (!/^[a-f0-9]{64}$/.test(runnerInputsDigest ?? "")) throw Error("Invalid expected runner inputs digest");
