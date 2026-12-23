@@ -333,26 +333,85 @@ describePostgres("session advisory locks on direct Postgres", () => {
     }
   });
 
-  it("preserves database work signals for inner transactions opened through a session lock handle", async () => {
+  it("runs inner lock transactions on the reserved backend (no main-pool deadlock with maxConnections=1) and preserves work signals", async () => {
+    const singlePoolDb = createDb(database.connectionString, { maxConnections: 1 });
     const workspaceId = randomUUID();
+    const key = `execution_workspace_lifecycle:${workspaceId}`;
     const topic = `session-lock-signal:${workspaceId}`;
     const events: Array<{ event: string; hints?: string[] }> = [];
-    const unsubscribe = subscribeDatabaseWork(db, topic, (event, hints) => {
+    const unsubscribe = subscribeDatabaseWork(singlePoolDb, topic, (event, hints) => {
       events.push({ event, hints: hints ? [...hints] : undefined });
     });
+
+    let mainEntered!: () => void;
+    let releaseMain!: () => void;
+    const mainStarted = new Promise<void>((resolve) => { mainEntered = resolve; });
+    const mainPending = new Promise<void>((resolve) => { releaseMain = resolve; });
+
     try {
-      await withExecutionWorkspaceLifecycleLock(db, workspaceId, (lock) =>
-        lock.transaction(async (tx) => {
-          await signalDatabaseWork(tx, topic, `workspace:${workspaceId}`);
-        }),
-      );
+      // Acquire the lifecycle lock first, then occupy the only main-pool connection.
+      await withExecutionWorkspaceLifecycleLock(singlePoolDb, workspaceId, async (lock) => {
+        const lockHolders = await inspectAdvisoryLockHolder(key);
+        expect(lockHolders).toHaveLength(1);
+        const lockPid = lockHolders[0]!.pid;
+
+        const mainHolder = singlePoolDb.transaction(async (mainTx) => {
+          await mainTx.execute(sql`select 1`);
+          mainEntered();
+          await mainPending;
+        });
+        await mainStarted;
+        try {
+          // Inner lock.transaction() must run on the reserved lock backend, not block on the saturated main pool.
+          const txPid = await lock.transaction(async (tx) => {
+            await signalDatabaseWork(tx, topic, `workspace:${workspaceId}`);
+            const rows = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+            return Number((rows[0] as { pid?: unknown } | undefined)?.pid);
+          });
+          expect(txPid).toBe(lockPid);
+        } finally {
+          releaseMain();
+          await mainHolder;
+        }
+      });
+
       expect(events).toEqual([
         { event: "intent", hints: [`workspace:${workspaceId}`] },
         { event: "settled", hints: [`workspace:${workspaceId}`] },
       ]);
     } finally {
       unsubscribe();
+      await singlePoolDb.$client.end({ timeout: 1 });
     }
+  });
+
+  it("fails an inner lock transaction if the reserved lock backend is terminated mid-transaction", async () => {
+    const workspaceId = randomUUID();
+    const key = `execution_workspace_lifecycle:${workspaceId}`;
+    let txEntered!: () => void;
+    let resumeTx!: () => void;
+    const txStarted = new Promise<void>((resolve) => { txEntered = resolve; });
+    const txPending = new Promise<void>((resolve) => { resumeTx = resolve; });
+
+    const work = withExecutionWorkspaceLifecycleLock(db, workspaceId, (lock) =>
+      lock.transaction(async (tx) => {
+        await tx.execute(sql`select 1`);
+        txEntered();
+        await txPending;
+        await tx.execute(sql`select 1`);
+        return "committed";
+      }),
+    );
+
+    await txStarted;
+    const holders = await inspectAdvisoryLockHolder(key);
+    expect(holders).toHaveLength(1);
+    await observer.execute(sql`select pg_terminate_backend(${holders[0]!.pid})`);
+    await delay(50);
+    resumeTx();
+
+    await expect(work).rejects.toThrow();
+    expect(await inspectAdvisoryLockHolder(key)).toHaveLength(0);
   });
 
   it("falls back to transaction-scoped pg_advisory_xact_lock when the Db host is transaction-pooled", async () => {
