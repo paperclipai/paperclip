@@ -37,7 +37,7 @@ describeEmbeddedPostgres("checkout adoption lock order", () => {
                 get(txTarget, txProp, txReceiver) {
                   if (txProp === "update") {
                     return (...args: unknown[]) => {
-                      const builder = (txTarget.update as (...a: unknown[]) => Record<string, unknown>)(...args);
+                      const builder = (txTarget.update as unknown as (...a: unknown[]) => Record<string, unknown>)(...args);
                       if (!pauseGate.armed) return builder;
                       const origSet = builder.set as (...a: unknown[]) => Record<string, unknown>;
                       builder.set = (...setArgs: unknown[]) => {
@@ -102,7 +102,7 @@ describeEmbeddedPostgres("checkout adoption lock order", () => {
       assigneeAgentId: agentId, checkoutRunId: null, executionRunId, executionLockedAt: new Date(),
     });
 
-    const svc = issueService(db);
+    const svc = newService();
     let release!: () => void;
     const reached = new Promise<void>((resolve) => { pauseGate.reached = resolve; });
     pauseGate.release = new Promise<void>((resolve) => { release = resolve; });

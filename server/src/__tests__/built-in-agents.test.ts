@@ -1735,4 +1735,39 @@ describeEmbeddedPostgres("built-in agents", () => {
     const [resetRoutine] = await db.select().from(routines).where(eq(routines.companyId, companyId));
     expect(resetRoutine?.title).toBe("Review recent agent trajectories for coaching proposals");
   });
+
+  it("pauses legacy active summarizer routines and disables their triggers on startup reconciliation", async () => {
+    const companyId = await seedCompany();
+    const [routine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Refresh stale summary slots",
+        status: "active",
+        originKind: "built_in_agent_bundle",
+        originId: "summarizer:refresh-stale-summaries",
+      })
+      .returning();
+    const [trigger] = await db
+      .insert(routineTriggers)
+      .values({
+        companyId,
+        routineId: routine!.id,
+        kind: "schedule",
+        label: "Daily stale-summary refresh",
+        enabled: true,
+        cronExpression: "0 8 * * *",
+        timezone: "UTC",
+        nextRunAt: new Date(Date.now() + 60_000),
+      })
+      .returning();
+
+    await reconcileBuiltInAgentsOnStartup(db);
+
+    const [updatedRoutine] = await db.select().from(routines).where(eq(routines.id, routine!.id));
+    expect(updatedRoutine?.status).toBe("paused");
+    const [updatedTrigger] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger!.id));
+    expect(updatedTrigger?.enabled).toBe(false);
+    expect(updatedTrigger?.nextRunAt).toBeNull();
+  });
 });

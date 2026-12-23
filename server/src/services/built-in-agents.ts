@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, routines, routineTriggers, fileStorageDb } from "@paperclipai/db";
 import { agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, syncRoutineVariablesWithTemplate, type AgentRunnerChoice } from "@paperclipai/shared";
@@ -2027,9 +2027,42 @@ export function builtInAgentService(db: Db) {
   };
 }
 
+const RETIRED_BUILT_IN_ROUTINE_ORIGIN_IDS = ["summarizer:refresh-stale-summaries"] as const;
+
+async function retireRemovedBuiltInRoutines(db: Db) {
+  const retired = await db
+    .select({ id: routines.id, status: routines.status })
+    .from(routines)
+    .where(
+      and(
+        eq(routines.originKind, "built_in_agent_bundle"),
+        inArray(routines.originId, [...RETIRED_BUILT_IN_ROUTINE_ORIGIN_IDS]),
+      ),
+    );
+  if (retired.length === 0) return 0;
+  const routineIds = retired.map((row) => row.id);
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    await tx
+      .update(routines)
+      .set({ status: "paused", updatedAt: now })
+      .where(and(inArray(routines.id, routineIds), eq(routines.status, "active")));
+    await tx
+      .update(routineTriggers)
+      .set({ enabled: false, nextRunAt: null, updatedAt: now })
+      .where(and(inArray(routineTriggers.routineId, routineIds), eq(routineTriggers.enabled, true)));
+  });
+  return routineIds.length;
+}
+
 export async function reconcileBuiltInAgentsOnStartup(db: Db) {
   const svc = builtInAgentService(db);
   const skills = companySkillService(db);
+  try {
+    await retireRemovedBuiltInRoutines(db);
+  } catch (err) {
+    console.error("retiring removed built-in routines failed; continuing startup reconciliation", err);
+  }
   const companyRows = await db
     .select({ id: companies.id })
     .from(companies);

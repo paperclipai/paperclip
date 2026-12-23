@@ -1750,9 +1750,6 @@ describe("sandbox callback bridge", () => {
 
     // Both transports admit the full attachment workflow.
     const http2Allowed: Array<{ method: string; path: string }> = [
-      { method: "GET", path: "/api/companies/co-1/summary-slots/workspaces_overview/header" },
-      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
-      { method: "PUT", path: "/api/companies/co-1/summary-slots/execution_workspace/header" },
       { method: "GET", path: "/api/issues/issue-1/attachments" },
       { method: "POST", path: "/api/companies/co-1/issues/issue-1/attachments" },
       { method: "GET", path: "/api/attachments/att-1/content" },
