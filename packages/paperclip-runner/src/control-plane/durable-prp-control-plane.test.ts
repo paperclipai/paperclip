@@ -7783,11 +7783,8 @@ describe("host-tool callback orphaned by a server restart", () => {
           logicalEffectCount: 1 as const,
         };
       });
-      core.store.commit({
-        ...core.store.state,
-        committedEvents: [...core.store.state.committedEvents, ...fillerEvents],
-        ackedSourceSeq: 4096,
-      });
+      core.store.state.committedEvents.push(...fillerEvents);
+      core.store.state.ackedSourceSeq = 4096;
 
       for (const nextSeq of [4097, 4098]) {
         const nextBase = semanticInputEvent(nextSeq);
