@@ -263,4 +263,34 @@ describeEmbeddedPostgres("native task completion telemetry", () => {
     expect(mockEmitAgentTaskCompleted).not.toHaveBeenCalled();
     expect(mockTrackAgentTaskCompleted).not.toHaveBeenCalled();
   });
+
+  it.each(["ask", "planning"] as const)(
+    "auto-resets %s workMode back to standard after a turn completes",
+    async (initialWorkMode) => {
+      const fixture = await seedArbitratedRun("in_progress");
+      await db.update(issues).set({ workMode: initialWorkMode }).where(eq(issues.id, fixture.issueId));
+
+      const committed = await commitNativeStatusDecision({
+        db,
+        companyId,
+        issueId: fixture.issueId,
+        runId: fixture.runId,
+        assessmentId: fixture.assessmentId,
+        priorStatus: fixture.status,
+        priorStatusVersion: 0,
+        priorDecisionId: null,
+        decision: {
+          policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+          statusAction: "preserve",
+          toStatus: "in_progress",
+          reasonCode: "turn_completed",
+          unblockDescriptor: null,
+          effects: [{ kind: "release_checkout" }],
+        },
+      });
+      expect(committed.issue.workMode).toBe("standard");
+      const [row] = await db.select({ workMode: issues.workMode }).from(issues).where(eq(issues.id, fixture.issueId));
+      expect(row?.workMode).toBe("standard");
+    },
+  );
 });

@@ -1,7 +1,23 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
-import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
+import { activityLog, chatActions, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
+
+const SLACK_UNCERTAIN_ERROR_CODES = new Set([
+  "slack_transport_uncertain",
+  "slack_http_error",
+  "slack_internal_error",
+  "slack_fatal_error",
+  "slack_unknown_error",
+  "slack_request_timeout",
+  "slack_service_unavailable",
+  "slack_delivery_uncertain",
+  "slack_delivery_processing",
+]);
+
+function isDefiniteSlackFailureCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && code.startsWith("slack_") && !SLACK_UNCERTAIN_ERROR_CODES.has(code);
+}
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -43,7 +59,11 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   const ancestry = await recoveryRunAncestry({ db, companyId: input.companyId,
     issueId: input.issueId, sourceRunIds: [input.runId] });
   if (!ancestry.some(source => source.id !== input.runId)) return null;
-  const [prior] = await db.select({ id: toolInvocations.id }).from(toolInvocations)
+  const priors = await db.select({
+    id: toolInvocations.id,
+    status: toolInvocations.status,
+    errorCode: toolInvocations.errorCode,
+  }).from(toolInvocations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId),
       eq(heartbeatRuns.companyId, input.companyId)))
     .where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.issueId, input.issueId),
@@ -54,8 +74,24 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       sql`${toolInvocations.startedAt} is not null`,
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
         where id = ${input.runId} and company_id = ${input.companyId})`,
-    )).limit(1);
-  return prior?.id ?? null;
+    ));
+  for (const prior of priors) {
+    // Definite pre-flight or client-side Slack rejections never delivered a message.
+    if (prior.status === "failed" && isDefiniteSlackFailureCode(prior.errorCode)) continue;
+    // If a Slack durable action receipt for this invocation already reached a
+    // terminal state (processed or failed), the outcome is resolved.
+    if (input.toolName.startsWith("slack-bot.")) {
+      const [action] = await db.select({ status: chatActions.status }).from(chatActions)
+        .where(and(
+          eq(chatActions.companyId, input.companyId),
+          eq(chatActions.kind, "slack_tool_write"),
+          sql`${chatActions.payload}->>'invocationId' = ${prior.id}`,
+        )).limit(1);
+      if (action && (action.status === "processed" || action.status === "failed")) continue;
+    }
+    return prior.id;
+  }
+  return null;
 }
 
 /** Keep the mutation fence across provider/session replacement. Read operations

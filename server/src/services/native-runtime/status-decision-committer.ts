@@ -2495,20 +2495,45 @@ export async function commitNativeStatusDecision(input: {
       );
     }
 
+    const continuesTurn = input.decision.effects.some(
+      (effect) =>
+        effect.kind === "enqueue_continuation" ||
+        effect.kind === "record_recovery" ||
+        effect.kind === "record_finalization_error",
+    );
+    const shouldResetWorkMode =
+      !continuesTurn &&
+      (issue.workMode === "ask" || issue.workMode === "planning");
+
     let updated: typeof issues.$inferSelect;
     if (input.decision.statusAction === "preserve") {
-      updated = (await tx
-        .select()
-        .from(issues)
-        .where(
-          and(
-            eq(issues.id, input.issueId),
-            eq(issues.companyId, input.companyId),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null)) as typeof issues.$inferSelect;
-      if (!updated) throw new NativeStatusRaceError();
+      if (shouldResetWorkMode) {
+        const [reset] = await tx
+          .update(issues)
+          .set({ workMode: "standard", updatedAt: new Date() })
+          .where(
+            and(
+              eq(issues.id, input.issueId),
+              eq(issues.companyId, input.companyId),
+            ),
+          )
+          .returning();
+        if (!reset) throw new NativeStatusRaceError();
+        updated = reset;
+      } else {
+        updated = (await tx
+          .select()
+          .from(issues)
+          .where(
+            and(
+              eq(issues.id, input.issueId),
+              eq(issues.companyId, input.companyId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null)) as typeof issues.$inferSelect;
+        if (!updated) throw new NativeStatusRaceError();
+      }
     } else {
       failAt("status_projection", input.failpoint);
       // Start the configured review stage from the locked task, as the issue
@@ -2531,6 +2556,7 @@ export async function commitNativeStatusDecision(input: {
           ...(materializedSchemaBlocks !== null
             ? { schemaBlocks: materializedSchemaBlocks }
             : {}),
+          ...(shouldResetWorkMode ? { workMode: "standard" as const } : {}),
           status: input.decision.toStatus,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,

@@ -51,7 +51,10 @@ export async function executeSlackWrite(
   const tool = SLACK_TOOLS.find((t) => t.name === name)!;
   let authority = await resolveSlackTaskAuthority(db, binding);
   if (authority.workMode !== "standard")
-    throw forbidden("Slack writes require standard work mode");
+    throw forbidden(
+      `Slack writes require standard work mode (current task mode: ${authority.workMode})`,
+      { code: "slack_write_requires_standard_mode", workMode: authority.workMode },
+    );
   const [invocation] = invocationId
     ? await db
         .select()
@@ -73,6 +76,7 @@ export async function executeSlackWrite(
   )
     throw forbidden(
       "Slack writes require a governed invocation and any required approval",
+      { code: "slack_approval_required" },
     );
   const api = slackClient(authority.botToken, fetchImpl);
   await recordSlackOriginBoundary(db, authority, api);
@@ -89,6 +93,7 @@ export async function executeSlackWrite(
   )
     throw forbidden(
       "Create channels in a separate task before reading private research; its content cannot be published to a new destination",
+      { code: "slack_private_research_boundary" },
     );
   if (name !== "slack_create_channel" && name !== "slack_open_dm")
     await authorizeSlackWrite(db, authority, api, String(args.channel));
@@ -96,7 +101,9 @@ export async function executeSlackWrite(
     name === "slack_invite" &&
     (args.users as string[]).includes(authority.endpoint.botExternalId!)
   )
-    throw forbidden("The bot cannot expand its own access");
+    throw forbidden("The bot cannot expand its own access", {
+      code: "slack_bot_self_invite_forbidden",
+    });
   const hash = createHash("sha256")
     .update(JSON.stringify({ name, args }))
     .digest("hex");
@@ -148,13 +155,21 @@ export async function executeSlackWrite(
     );
   if (action.status === "processed")
     return { actionId: action.id, state: "delivered", ...action.result };
+  if (action.status === "failed") {
+    const priorCode =
+      typeof object(action.result).code === "string"
+        ? String(object(action.result).code)
+        : "slack_delivery_failed";
+    throw unprocessable(
+      "A previous Slack write with this idempotency key failed and did not deliver. Use a new idempotency key after resolving the cause.",
+      { code: priorCode, actionId: action.id, state: "failed" },
+    );
+  }
   if (action.status !== "received")
-    return {
-      actionId: action.id,
-      state: action.status,
-      instruction:
-        "Do not retry with another key. Inspect delivery before reconciling an uncertain result.",
-    };
+    throw conflict(
+      "A Slack write with this idempotency key is still processing or has an uncertain delivery state. Do not retry with another key; inspect delivery first.",
+      { code: "slack_delivery_uncertain", actionId: action.id, state: action.status },
+    );
   const [claimed] = await db.transaction(async (tx) => {
     await notifyChatPublicationWork(tx);
     return tx
@@ -165,28 +180,40 @@ export async function executeSlackWrite(
       )
       .returning();
   });
-  if (!claimed) return { actionId: action.id, state: "processing" };
+  if (!claimed)
+    throw conflict(
+      "This Slack write is already being processed. Inspect delivery before retrying.",
+      { code: "slack_delivery_processing", actionId: action.id, state: "processing" },
+    );
   try {
     authority = await resolveSlackTaskAuthority(db, binding);
     if (authority.workMode !== "standard")
-      throw forbidden("Slack writes require standard work mode");
+      throw forbidden(
+        `Slack writes require standard work mode (current task mode: ${authority.workMode})`,
+        { code: "slack_write_requires_standard_mode", workMode: authority.workMode },
+      );
     if (authority.revision !== action.payload.revision)
       throw forbidden(
         "Slack authorization changed after this operation was queued",
+        { code: "slack_authorization_changed" },
       );
     if (name !== "slack_create_channel" && name !== "slack_open_dm")
       await authorizeSlackWrite(db, authority, api, String(args.channel));
     if (name === "slack_update_message" || name === "slack_delete_message") {
       const message = await slackMessage(api, args);
       if (!message || message.user !== authority.endpoint.botExternalId)
-        throw forbidden("Only this bot's own messages can be changed");
+        throw forbidden("Only this bot's own messages can be changed", {
+          code: "slack_not_bot_message",
+        });
     }
     if (args.file) await authorizeSlackDocument(db, authority, api, args, true);
     let result: SlackObject;
     const { idempotencyKey: _key, thread_ts: _thread, ...parameters } = args;
     if (name === "slack_open_dm") {
       if (!authority.endpoint.allowDirectMessages)
-        throw forbidden("Direct messages are disabled");
+        throw forbidden("Direct messages are disabled", {
+          code: "slack_dm_disabled",
+        });
       const user = object(
         (await api("users.info", { user: authority.slackUserId })).user,
       );
@@ -198,6 +225,7 @@ export async function executeSlackWrite(
       )
         throw forbidden(
           "The linked Slack user is no longer an active workspace member",
+          { code: "slack_user_inactive" },
         );
       result = await api(tool.method, { users: authority.slackUserId });
     } else if (name === "slack_upload_file") {

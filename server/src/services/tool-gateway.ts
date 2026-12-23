@@ -16441,6 +16441,34 @@ export function createToolGatewayService(
         if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          if (recorded.invocation.status !== "succeeded") {
+            const priorCode = recorded.invocation.errorCode ?? "idempotent_replay_not_completed";
+            const priorMessage = recorded.invocation.errorMessage
+              ?? "A previous invocation with this idempotency key did not complete.";
+            await writeAudit({
+              session,
+              companyId: session.companyId,
+              agentId: session.agentId,
+              runId: session.runId,
+              issueId: session.issueId,
+              action: "tool_gateway.call_failed",
+              details: {
+                invocationId,
+                decision: "deny",
+                reasonCode: priorCode,
+                tool: tool.name,
+                ...toolAuditMetadata(tool),
+                replayed: true,
+                priorStatus: recorded.invocation.status,
+              },
+            });
+            throw new ToolGatewayHttpError(
+              recorded.invocation.status === "executing" ? 409 : 422,
+              priorMessage,
+              priorCode,
+              { invocationId, replayed: true, priorStatus: recorded.invocation.status },
+            );
+          }
           await writeAudit({
             session,
             companyId: session.companyId,
