@@ -1,5 +1,6 @@
 import { stat } from "node:fs/promises";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { REMOTE_HOME_BIN_SUBDIRECTORY, REMOTE_IMAGE_BIN_DIRECTORY } from "./codex-model-fallback.js";
 
 // Keep the launch path stable for restart recovery. Install a private copy of
 // the image binary and hash that copy before it can become executable.
@@ -9,6 +10,7 @@ const path = require("node:path");
 const { createHash } = require("node:crypto");
 const [workspace, destination, expected, sizeArg] = process.argv.slice(1);
 const size = Number(sizeArg);
+const owner = process.getuid();
 const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const candidate = stats => stats?.isFile() && stats.size === size && (stats.mode & 0o111) !== 0;
 
@@ -34,8 +36,15 @@ if (!path.isAbsolute(workspace) || !/^sha256:[0-9a-f]{64}$/.test(expected)
 const managed = [".paperclip-runtime", "paperclip-runner", "bin"];
 if (destination !== path.join(workspace, ...managed, "paperclip-runnerd")) process.exit(1);
 
+function assertTrustedDirectory(stats) {
+  if (!stats?.isDirectory() || stats.uid !== owner || (stats.mode & 0o022) !== 0) {
+    throw new Error("invalid runtime directory");
+  }
+}
+
 function managedDirectory(create) {
   let directory = fs.realpathSync(workspace);
+  assertTrustedDirectory(lstat(directory));
   for (const component of managed) {
     directory = path.join(directory, component);
     const stats = lstat(directory);
@@ -44,7 +53,7 @@ function managedDirectory(create) {
       try { fs.mkdirSync(directory, { mode: 0o700 }); }
       catch (error) { if (error.code !== "EEXIST") throw error; }
     }
-    if (!lstat(directory)?.isDirectory()) throw new Error("invalid runtime directory");
+    assertTrustedDirectory(lstat(directory));
   }
   return directory;
 }
@@ -53,11 +62,17 @@ async function reuse() {
   const directory = managedDirectory(false);
   const retained = directory && path.join(directory, "paperclip-runnerd");
   const stats = retained && lstat(retained);
-  if (candidate(stats) && stats.nlink === 1 && (stats.mode & 0o7777) === 0o700 && await matches(retained)) {
+  if (candidate(stats) && stats.uid === owner && stats.nlink === 1 && (stats.mode & 0o7777) === 0o700 && await matches(retained)) {
     return "retained";
   }
 
-  const locations = ["/opt/paperclip-runner/bin", "/usr/local/bin", ...(process.env.PATH ?? "").split(path.delimiter)];
+  const home = process.env.HOME ?? "";
+  const locations = [
+    ${JSON.stringify(REMOTE_IMAGE_BIN_DIRECTORY)},
+    path.join(home, ${JSON.stringify(REMOTE_HOME_BIN_SUBDIRECTORY)}),
+    "/usr/local/bin",
+    ...(process.env.PATH ?? "").split(path.delimiter),
+  ];
   for (const location of new Set(locations.filter(dir => path.isAbsolute(dir)))) {
     const source = path.join(location, "paperclip-runnerd");
     if (!candidate(lstat(source))) continue;

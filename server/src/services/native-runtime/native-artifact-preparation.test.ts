@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -21,6 +21,7 @@ const metadata = {
 
 async function fixture(input: {
   concurrent?: boolean;
+  imageBinInPath?: boolean;
   before?: (request: Request) => Promise<void>;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "native-artifact-preparation-"));
@@ -50,7 +51,7 @@ async function fixture(input: {
           const startedAt = new Date().toISOString();
           const child = execFile(request.command, request.args ?? [], {
             cwd: request.cwd ?? cwd,
-            env: { HOME: home, PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+            env: { HOME: home, PATH: [input.imageBinInPath === false ? "" : bin, process.env.PATH ?? "/usr/bin:/bin"].filter(Boolean).join(":") },
             timeout: 10_000,
           }, (error, stdout, stderr) => {
             if (error && typeof error.code !== "number") return reject(error);
@@ -193,8 +194,8 @@ describe("remote native artifact preparation", () => {
   });
 });
 
-async function externalFixture() {
-  const f = await fixture();
+async function externalFixture(input: Parameters<typeof fixture>[0] = {}) {
+  const f = await fixture(input);
   const remoteBinary = join(f.options.target.remoteCwd, ".paperclip-runtime", "paperclip-runner", "bin", "paperclip-runnerd");
   const runnerBinary = join(dirname(f.options.target.remoteCwd), "controller-runnerd");
   const script = f.runnerScript.replace(JSON.stringify(metadata),
@@ -216,7 +217,9 @@ describe("remote external Runner artifact preparation", () => {
     async requiredProvider => {
       const f = await externalFixture();
       await rm(f.runnerSource);
-      await mkdir(dirname(f.remoteBinary), { recursive: true });
+      const bin = dirname(f.remoteBinary);
+      await mkdir(bin, { recursive: true });
+      await chmod(bin, 0o755);
       await writeFile(f.remoteBinary, f.script, { mode: 0o700 });
       const original = await lstat(f.remoteBinary);
       await prepareRemoteExternalRunnerArtifact({ ...f.options, requiredProvider });
@@ -225,8 +228,8 @@ describe("remote external Runner artifact preparation", () => {
     },
   );
 
-  it("copies the exact image artifact to the managed path without uploading or linking", async () => {
-    const f = await externalFixture();
+  it("copies the exact image artifact outside PATH to the managed path without uploading or linking", async () => {
+    const f = await externalFixture({ imageBinInPath: false });
     await prepareRemoteExternalRunnerArtifact(f.options);
     expect(f.requests.some(request => request.stdin)).toBe(false);
     expect(await readFile(f.remoteBinary, "utf8")).toBe(f.script);
@@ -269,6 +272,18 @@ describe("remote external Runner artifact preparation", () => {
     };
     await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, runner })).rejects.toBe(stage);
     await expect(lstat(join(outside, "paperclip-runner"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each([0o720, 0o702])("falls back to staging when a managed directory is writable by others (%s)", async mode => {
+    const f = await externalFixture();
+    const runtime = dirname(f.remoteBinary);
+    await mkdir(runtime, { recursive: true });
+    await chmod(runtime, mode);
+    await writeFile(f.remoteBinary, f.script, { mode: 0o700 });
+    const original = await lstat(f.remoteBinary);
+    await prepareRemoteExternalRunnerArtifact(f.options);
+    expect(f.requests.filter(request => request.stdin)).toHaveLength(1);
+    expect((await lstat(f.remoteBinary)).ino).not.toBe(original.ino);
   });
 
   it.each(["malformed", "timed out", "unavailable"])("uploads for a %s reuse probe", async state => {
