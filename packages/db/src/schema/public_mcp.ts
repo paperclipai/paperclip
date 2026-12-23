@@ -176,6 +176,10 @@ export const mcpEventDeliveries = pgTable("mcp_event_deliveries", {
   uniqueIndex("mcp_event_deliveries_mailbox_uq").on(t.subscriptionId, t.mailboxItemId),
   uniqueIndex("mcp_event_deliveries_activity_uq").on(t.subscriptionId, t.activityId),
   index("mcp_event_deliveries_due_idx").on(t.nextAttemptAt),
+  index("mcp_event_deliveries_unfinished_due_idx")
+    .on(t.nextAttemptAt, t.subscriptionId)
+    .where(sql`${t.finishedAt} IS NULL`)
+    .concurrently(),
 ]);
 
 // Upload identities outlive their short-lived tickets so retries cannot duplicate files.

@@ -1,3 +1,4 @@
+import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, isNotNull, lte, or, sql } from "drizzle-orm";
@@ -297,7 +298,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       .where(and(eq(routines.companyId, companyId), eq(routines.bindingId, bindingId), eq(routines.recoveryReason, "dispatch")));
   }
 
-  async function acknowledge(principal: McpPrincipal, raw: Ack) {
+  async function acknowledgeWithOfferHint(principal: McpPrincipal, raw: Ack) {
     const input = grokWakeAcknowledgementSchema.parse(raw);
     const binding = await authorizeExternalBotBinding(db, principal, { provider: "grok_bot", requireReady: false, allowPaused: true });
     if (input.bindingId !== binding.id || input.bindingGeneration !== binding.generation) throw fail("Wake is outside this connection.");
@@ -311,6 +312,7 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       if (!row || !routine || routine.bindingGeneration !== currentBinding.generation || row.routineRevision !== routine.revision
         || row.expiresAt <= new Date() || !["sending", "accepted", "unknown", "acknowledged", "cancelled"].includes(row.status)) throw fail("Wake expired, was cancelled, or its authority changed.");
       let offeredAssignmentId: string | undefined;
+      let compactOfferCandidate = false;
       if (row.kind === "verify") {
         if (row.status === "cancelled") throw fail("Verification was cancelled.");
         await authorizeExternalBotBinding(database, principal, { provider: "grok_bot", requireReady: false });
@@ -324,9 +326,12 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
         if (row.status === "cancelled" && !settledDelivery) throw fail("Wake was cancelled.");
         if (row.kind === "mailbox_updated" && row.assignmentId && !settledDelivery) {
           const { dotRunnerBroker } = await import("../dot-runner-broker.js");
-          const { assignment: authorized } = await dotRunnerBroker(database)
+          const { assignment: authorized, run } = await dotRunnerBroker(database)
             .assertWakeAuthority(binding.companyId, binding.agentId, binding.id, row.assignmentId);
-          if (authorized.status === "offered" && authorized.acceptBy > new Date()) offeredAssignmentId = authorized.id;
+          if (authorized.status === "offered" && authorized.acceptBy > new Date()) {
+            offeredAssignmentId = authorized.id;
+            compactOfferCandidate = hasGrokChatOfferMarkdown(run?.contextSnapshot);
+          }
         }
         if (!assignment || (row.kind === "authority_revoked" ? assignment.status !== "fenced"
           : !settledDelivery && (!["offered", "accepted"].includes(assignment.status) || assignment.expiresAt <= new Date()))) throw fail("Work wake authority is no longer current.");
@@ -334,7 +339,8 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
       const receipt = { status: "acknowledged" as const, correlationId: row.id, workSessionClosed: false,
         remoteTerminationConfirmed: false, ...(row.kind === "mailbox_updated" ? { offerAvailable: !!offeredAssignmentId } : {}),
         ...(offeredAssignmentId ? { assignmentId: offeredAssignmentId } : {}) };
-      if (row.status === "acknowledged") return receipt;
+      const outcome = { receipt, compactOfferCandidate };
+      if (row.status === "acknowledged") return outcome;
       await tx.update(dispatches).set({ status: "acknowledged", acknowledgedAt: new Date(), updatedAt: new Date() }).where(eq(dispatches.id, row.id));
       await tx.update(routines).set({ lastContactAt: new Date(), updatedAt: new Date(),
         ...(row.kind === "verify" ? { verifiedAt: new Date(), verifiedGrantId: principal.grant.id } : {}) }).where(eq(routines.id, routine.id));
@@ -350,10 +356,13 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
         action: row.kind === "verify" ? "grok.wake_verified" : "grok.wake_acknowledged", entityType: "agent", entityId: binding.agentId,
         details: { bindingId: binding.id, generation: binding.generation, correlationId: row.id, kind: row.kind,
           authorizingPersonId: binding.operatorId, grantId: principal.grant.id, remoteTerminationConfirmed: false } });
-      return receipt;
+      return outcome;
     });
     if (input.challenge) scheduleAgentLifecycle(db, binding.agentId);
     return result;
   }
-  return { state, configure, reserve, send, acknowledge, settleWorkNotifications, recoveryNeeded, recover, retryRejected };
+  async function acknowledge(principal: McpPrincipal, raw: Ack) {
+    return (await acknowledgeWithOfferHint(principal, raw)).receipt;
+  }
+  return { state, configure, reserve, send, acknowledge, acknowledgeWithOfferHint, settleWorkNotifications, recoveryNeeded, recover, retryRejected };
 }

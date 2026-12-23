@@ -11,6 +11,7 @@ const listAiConnectionsMock = vi.fn();
 const createAiConnectionMock = vi.fn();
 const listAgentsMock = vi.fn();
 const foundryPreflightMock = vi.fn();
+const getExperimentalMock = vi.fn();
 
 vi.mock("@/pages/apps/AppLogo", () => ({
   AppLogo: (props: Record<string, unknown>) => appLogoMock(props),
@@ -31,6 +32,11 @@ vi.mock("@/api/agents", () => ({
     list: (...args: unknown[]) => listAgentsMock(...args),
   },
 }));
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: {
+    getExperimental: (...args: unknown[]) => getExperimentalMock(...args),
+  },
+}));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -41,7 +47,9 @@ beforeEach(() => {
   createAiConnectionMock.mockReset();
   listAgentsMock.mockReset();
   foundryPreflightMock.mockReset();
+  getExperimentalMock.mockReset();
   listAgentsMock.mockResolvedValue([]);
+  getExperimentalMock.mockResolvedValue({ enableAzureFoundry: false });
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -206,6 +214,7 @@ it.each([
     connectionId: "11111111-1111-4111-8111-111111111111",
     grantId: "22222222-2222-4222-8222-222222222222",
   });
+  getExperimentalMock.mockResolvedValue({ enableAzureFoundry: true });
 
   const onComplete = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -307,6 +316,7 @@ it("tests and saves a Microsoft Foundry connection with Entra Service Principal 
     connectionId: "11111111-1111-4111-8111-111111111111",
     grantId: "22222222-2222-4222-8222-222222222222",
   });
+  getExperimentalMock.mockResolvedValue({ enableAzureFoundry: true });
 
   const onComplete = vi.fn();
   const queryClient = new QueryClient({
@@ -403,6 +413,56 @@ it("tests and saves a Microsoft Foundry connection with Entra Service Principal 
     }),
   );
   expect(onComplete).toHaveBeenCalled();
+});
+
+it("hides Microsoft Foundry from provider choices and blocks initialProvider=microsoft-foundry when enableAzureFoundry is false", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [],
+  });
+  getExperimentalMock.mockResolvedValue({ enableAzureFoundry: false });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          advancedOnly
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("Amazon Bedrock");
+  });
+  expect(container.textContent).not.toContain("Microsoft Foundry");
+
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          key="direct-foundry"
+          companyId="company-1"
+          initialProvider="microsoft-foundry"
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain(
+      "Microsoft Foundry is not available on this instance.",
+    );
+  });
+  expect(container.querySelector('input[aria-label="Project Endpoint"]')).toBeNull();
 });
 
 it("shows non-destructive Boundless budget guidance with Team vs Member key instructions", async () => {

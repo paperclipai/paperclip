@@ -79,7 +79,7 @@ import {
   RoutineBatchRunFailedError,
 } from "./services/coordination/event-triggers.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
-import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
+import { assertEphemeralServerConfig, assertEphemeralServerData, resolveValidatedDirectDatabaseUrl } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
@@ -208,7 +208,6 @@ import { questionResponseDeliveryService, registerQuestionResponseDeliveryWork }
 import { moveAgentsOffRetiredEnvironments, retireUninstalledPluginEnvironments } from "./services/managed-plugin-uninstall.js";
 import { createAgentLifecycle } from "./services/agent-lifecycle.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
-import { registerStatusCardEvaluationWork, statusCardEvaluationService } from "./services/status-card-evaluation.js";
 import { createSecretProposalsService } from "./services/secret-proposals.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { historicalCleanupVerificationService } from "./services/historical-cleanup-verification.js";
@@ -573,7 +572,14 @@ async function startServerWithDatabaseTeardown(
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
-    db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
+    const directConnectionUrl = resolveValidatedDirectDatabaseUrl(
+      startupConfig.databaseUrl,
+      process.env.PAPERCLIP_DATABASE_LISTEN_URL,
+    );
+    db = createDb(startupConfig.databaseUrl, {
+      ...serverDatabaseClientOptions(),
+      ...(directConnectionUrl ? { directConnectionUrl } : {}),
+    });
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
     activeDatabaseConnectionString = startupConfig.databaseUrl;
@@ -1470,7 +1476,6 @@ async function startServerWithDatabaseTeardown(
   });
   const externalObjects = externalObjectService(db as any, {
     pluginWorkerManager,
-    enabled: async () => (await instanceSettingsService(db).getExperimental()).enableExternalObjects === true,
   });
 
   // The retry backstop for orphan sandboxes. An acquire that rejects a
@@ -1734,7 +1739,6 @@ async function startServerWithDatabaseTeardown(
     releaseSettledNativeProcessesForShutdown = () => releaseOwnedSettledNativeRunProcessesAtShutdown(db as any);
     prepareHotRestartShutdown = heartbeat.prepareHotRestartShutdown;
     const routines = routineService(db as any, { pluginWorkerManager });
-    const statusCardEvaluation = statusCardEvaluationService(db as any, heartbeat);
     const issues = issueService(db as any);
     const mergedPullRequestConfirmations = issueThreadInteractionService(db as any, {
       wakeup: heartbeat.wakeup,
@@ -1949,8 +1953,8 @@ async function startServerWithDatabaseTeardown(
     // The first passes of the periodic recovery queues below (residual
     // recovery, the full queued-run dispatch, watchdogs, native settlement)
     // scale with saved work: minutes on a busy workspace. They need not finish
-    // before the server serves requests correctly, so they run after readiness,
-    // in this order, as tracked scheduler work:
+    // before the server serves requests correctly, so they run as tracked
+    // scheduler work without delaying readiness:
     // - Every gate that can refuse a start (the volume-free data gate, native
     //   recovery failing closed) and the adoption of old runs (native recovery,
     //   hot-restart adoption) still complete before ready.
@@ -1966,11 +1970,23 @@ async function startServerWithDatabaseTeardown(
       // Each pass is isolated: one that throws is logged and the passes after
       // it still run. A pass's queue stays registered and retries on its own
       // schedule (retry interval, deadlines, commit wakes).
-      const pass = async (name: string, work: () => unknown) => {
+      const pass = async <T>(name: string, work: () => Promise<T>) => {
         if (heartbeatSchedulerStopped) return;
-        try { await work(); }
+        try { return await work(); }
         catch (err) { logger.error({ err, startupRecoveryPass: name }, "startup recovery pass failed; its queue retries on its own schedule"); }
       };
+      const queuedRunPass = pass("RunDispatch", async () => {
+        try {
+          const work = heartbeat.registerQueuedRunDispatchWork(deliveryWork,
+            () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+          await work.ready;
+          startupTimeline.mark("queued_run_pass");
+          logger.info({ processUptimeMs: Math.round(process.uptime() * 1000) }, "startup queued-run dispatch pass complete");
+          return work;
+        } finally {
+          setStartupQueuedRunPassPending(false);
+        }
+      });
       await pass("ResidualRecovery", () => heartbeat.registerResidualRecoveryWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
     // Report-only ownership reconciliation (durable ownership plan, Phase 1).
@@ -1994,24 +2010,22 @@ async function startServerWithDatabaseTeardown(
       await pass("ProviderLimitResume", () => heartbeat.registerProviderLimitResumeWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       () => budgetResumeDelivery.prepareChatRetry).ready);
-      await pass("RunDispatch", async () => {
-        const work = heartbeat.registerRunDispatchWork(deliveryWork,
+      const retryDispatch = await pass("ScheduledRetryDispatch", async () => {
+        const retries = heartbeat.registerScheduledRetryDispatchWork(deliveryWork,
           () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
-        idleDeadlineOwners.retries = bindIdleDeadlineOwner(work.retries.reconciliationSnapshot, readIdleRetrySchedule,
+        idleDeadlineOwners.retries = bindIdleDeadlineOwner(retries.reconciliationSnapshot, readIdleRetrySchedule,
           snapshot => ({ coverage: { kind: "scheduled_retries", runIds: snapshot.runIds, wakeIds: snapshot.wakeIds }, issueWaits: snapshot.issueWaits }));
-        try { await work.ready; }
-        // A failed first pass still ends the "waiting for server restart"
-        // status: the dispatch queue now owns those turns and retries them.
-        finally { setStartupQueuedRunPassPending(false); }
-        startupTimeline.mark("queued_run_pass");
-        // Queued-run dispatch is running here now: take new run starts over from
-        // an older server, then sweep the queue so runs it left start at once.
-        if (runStartHandover && !heartbeatSchedulerStopped) {
-          await runStartHandover.begin()
-            .catch(err => logger.warn({ err }, "could not record that this server starts runs; an older server keeps starting them"));
-          if (runStartHandover.isHandingOver()) work.wake();
+        await retries.ready;
+        return retries;
+      });
+      const runDispatchWork = await queuedRunPass;
+      if (runDispatchWork && retryDispatch && runStartHandover) await pass("RunStartHandover", async () => {
+        await runStartHandover.begin()
+          .catch(err => logger.warn({ err }, "could not record that this server starts runs; an older server keeps starting them"));
+        if (runStartHandover.isHandingOver()) {
+          retryDispatch.wake();
+          runDispatchWork.wake();
         }
-        logger.info({ processUptimeMs: Math.round(process.uptime() * 1000) }, "startup queued-run dispatch pass complete");
       });
       await pass("ScheduledRetryCancellation", () => heartbeat.registerScheduledRetryCancellationWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
@@ -2131,14 +2145,6 @@ async function startServerWithDatabaseTeardown(
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
       await step("join_request_retention", () => registerJoinRequestRetentionWork(deliveryWork, joinRequestRetentionService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
-      await step("status_card_evaluation", () => {
-        const work = registerStatusCardEvaluationWork(deliveryWork, statusCardEvaluation,
-          () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
-        idleDeadlineOwners.statusCards = bindIdleDeadlineOwner(work.reconciliationSnapshot,
-          (tx, now, owner) => statusCardEvaluation.readIdleSchedule(tx, now, owner),
-          () => ({ coverage: { kind: "status_cards" } }));
-        return work.ready;
-      });
       await step("attention_retention", () => registerAttentionRetentionWork(deliveryWork, attentionRetentionService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
       await step("decision_prioritization", () => {
@@ -2212,8 +2218,8 @@ async function startServerWithDatabaseTeardown(
         ...(scheduled.coordination ? [scheduled.coordination.ready] : []),
       ]));
     };
-    // Same order as before: recovery passes, then housekeeping, then the
-    // scheduler. A pass that fails is logged and the passes after it, the
+    // Wait for recovery passes before housekeeping and the scheduler.
+    // A pass that fails is logged and the passes after it, the
     // housekeeping and the scheduler still run, as after a failed housekeeping
     // step. A queue whose first pass failed stays registered and retries.
     setStartupQueuedRunPassPending(true);

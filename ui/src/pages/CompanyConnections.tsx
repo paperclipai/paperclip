@@ -1,14 +1,11 @@
-import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
 import { Link2 } from "lucide-react";
 import { hidesCompanySection } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { fastResponsesApi } from "../api/fast-responses";
 import { DecisionModelSettingsSection } from "../components/decision-models/DecisionModelSettings";
 import { FastResponseSettingsSection } from "../components/fast-responses/FastResponseSettings";
 import { useCloudInstance } from "../hooks/useCloudInstance";
-import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { PromptInjectionPreventionSettingsSection } from "../components/prompt-injection-prevention/PromptInjectionPreventionSettings";
 
@@ -17,40 +14,9 @@ export function CompanyConnections() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const cloudInstance = useCloudInstance();
   const { hidden: hiddenSettings } = useHiddenSettings();
-  const fastResponsesHidden =
-    cloudInstance?.managed === true ||
-    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
-  const { enabled } = useFastResponsesEnabled();
-  const [trialFastResponseCompanyId, setTrialFastResponseCompanyId] = useState<string | null>(null);
-  const fastResponseQuery = useQuery({
-    queryKey: ["fast-response", selectedCompanyId],
-    queryFn: () => fastResponsesApi.settings(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && !enabled && !fastResponsesHidden,
-  });
-  useEffect(() => {
-    if (
-      !fastResponsesHidden &&
-      selectedCompanyId &&
-      fastResponseQuery.data?.managedByCloud !== true &&
-      fastResponseQuery.data?.canManage !== false &&
-      fastResponseQuery.data?.settings?.usingCloudTrialDefault === true
-    ) {
-      setTrialFastResponseCompanyId(selectedCompanyId);
-    }
-  }, [
-    fastResponsesHidden,
-    selectedCompanyId,
-    fastResponseQuery.data?.managedByCloud,
-    fastResponseQuery.data?.canManage,
-    fastResponseQuery.data?.settings?.usingCloudTrialDefault,
-  ]);
   const showFastResponseSettings =
-    !fastResponsesHidden &&
-    fastResponseQuery.data?.managedByCloud !== true &&
-    (enabled ||
-      (fastResponseQuery.data?.canManage !== false &&
-        fastResponseQuery.data?.settings?.usingCloudTrialDefault === true) ||
-      (Boolean(selectedCompanyId) && trialFastResponseCompanyId === selectedCompanyId));
+    cloudInstance?.managed !== true &&
+    !hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
 
   useEffect(() => {
     setBreadcrumbs([

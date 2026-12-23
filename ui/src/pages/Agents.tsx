@@ -237,7 +237,6 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     orgTreeQuery,
     builtInAgentsEnabled,
     builtInAgents,
-    environmentsEnabled,
     environments,
     environmentCapabilities,
     instanceDefaultEnvironmentId,
@@ -339,8 +338,8 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     );
   }
 
-  const environmentDataLoading = environmentsEnabled && environments === undefined;
-  const showEnvironmentColumn = environmentsEnabled && (environments === undefined || environments.length > 1);
+  const environmentDataLoading = environments === undefined;
+  const showEnvironmentColumn = environments === undefined || environments.length > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor
