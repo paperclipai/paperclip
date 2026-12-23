@@ -10,8 +10,9 @@ it.each([false, true])("keeps execution queue consumers intact and emits only a 
     fn({ execute: async (query: SQL) => {
       const statement = new PgDialect().sqlToQuery(query);
       if (statement.sql.includes("pg_current_xact_id")) return [{ xid: "1" }];
-      expect(statement.sql).toContain("from heartbeat_runs");
       expect(statement.params).toContain("changed-company");
+      if (statement.sql.includes("from issue_recovery_actions")) return [{ pendingPreparationContinuation: false }];
+      expect(statement.sql).toContain("from heartbeat_runs");
       expect(statement.params).toContain("changed-run");
       return [];
     } }) });
