@@ -2006,7 +2006,9 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     ).resolves.toBeNull();
   });
 
-  it("still fences recovery when a prior Slack write failed with generic slack_operation_rejected", async () => {
+  it.each(["slack_operation_rejected", "slack_unclassified_future_error"] as const)(
+    "still fences recovery when a prior Slack write failed with %s",
+    async (errorCode) => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
     const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
@@ -2050,7 +2052,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
       toolName: "slack-bot.ep-1:slack_post_message",
       riskLevel: "write",
       status: "failed",
-      errorCode: "slack_operation_rejected",
+      errorCode,
       startedAt: new Date(),
     }).returning();
     const { unresolvedRecoveryToolInvocation } = await import("../services/recovery-effect-receipts.js");

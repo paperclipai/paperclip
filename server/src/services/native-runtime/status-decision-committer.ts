@@ -1727,6 +1727,33 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/**
+ * Reset `ask`/`planning` work mode back to `standard` only when the
+ * mode-bearing turn genuinely finishes (task done or entering completion
+ * review) without an internal continuation or retry. Passive waits (such as
+ * `native_plan_accepted_waiting_for_continuation`, `governed_gate_pending`,
+ * `board_response_waiting`, `external_chat_response_waiting`, and
+ * `scheduled_monitor_waiting`) and preserved/superseded runs keep their mode.
+ */
+export function shouldResetIssueWorkModeAfterDecision(
+  workMode: string | null | undefined,
+  decision: Pick<NativeStatusDecision, "statusAction" | "reasonCode" | "effects">,
+): boolean {
+  if (workMode !== "ask" && workMode !== "planning") return false;
+  const continuesTurn = decision.effects.some(
+    (effect) =>
+      effect.kind === "enqueue_continuation" ||
+      effect.kind === "schedule_retry" ||
+      effect.kind === "record_recovery" ||
+      effect.kind === "record_finalization_error",
+  );
+  if (continuesTurn) return false;
+  return (
+    decision.statusAction === "done" ||
+    decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON
+  );
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -2495,46 +2522,25 @@ export async function commitNativeStatusDecision(input: {
       );
     }
 
-    const continuesTurn = input.decision.effects.some(
-      (effect) =>
-        effect.kind === "enqueue_continuation" ||
-        effect.kind === "schedule_retry" ||
-        effect.kind === "record_recovery" ||
-        effect.kind === "record_finalization_error",
+    const shouldResetWorkMode = shouldResetIssueWorkModeAfterDecision(
+      issue.workMode,
+      input.decision,
     );
-    const shouldResetWorkMode =
-      !continuesTurn &&
-      (issue.workMode === "ask" || issue.workMode === "planning");
 
     let updated: typeof issues.$inferSelect;
     if (input.decision.statusAction === "preserve") {
-      if (shouldResetWorkMode) {
-        const [reset] = await tx
-          .update(issues)
-          .set({ workMode: "standard", updatedAt: new Date() })
-          .where(
-            and(
-              eq(issues.id, input.issueId),
-              eq(issues.companyId, input.companyId),
-            ),
-          )
-          .returning();
-        if (!reset) throw new NativeStatusRaceError();
-        updated = reset;
-      } else {
-        updated = (await tx
-          .select()
-          .from(issues)
-          .where(
-            and(
-              eq(issues.id, input.issueId),
-              eq(issues.companyId, input.companyId),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null)) as typeof issues.$inferSelect;
-        if (!updated) throw new NativeStatusRaceError();
-      }
+      updated = (await tx
+        .select()
+        .from(issues)
+        .where(
+          and(
+            eq(issues.id, input.issueId),
+            eq(issues.companyId, input.companyId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null)) as typeof issues.$inferSelect;
+      if (!updated) throw new NativeStatusRaceError();
     } else {
       failAt("status_projection", input.failpoint);
       // Start the configured review stage from the locked task, as the issue

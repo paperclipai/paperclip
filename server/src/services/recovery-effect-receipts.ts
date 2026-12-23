@@ -1,24 +1,8 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, chatActions, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
+import { isDefiniteSlackPreflightRejectionCode } from "./connectors/slack-writes.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
-
-const SLACK_UNCERTAIN_ERROR_CODES = new Set([
-  "slack_operation_rejected",
-  "slack_transport_uncertain",
-  "slack_http_error",
-  "slack_internal_error",
-  "slack_fatal_error",
-  "slack_unknown_error",
-  "slack_request_timeout",
-  "slack_service_unavailable",
-  "slack_delivery_uncertain",
-  "slack_delivery_processing",
-]);
-
-function isDefiniteSlackFailureCode(code: string | null | undefined): boolean {
-  return typeof code === "string" && code.startsWith("slack_") && !SLACK_UNCERTAIN_ERROR_CODES.has(code);
-}
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -91,7 +75,7 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       and(
         eq(chatActions.companyId, input.companyId),
         eq(chatActions.kind, "slack_tool_write"),
-        inArray(sql<string>`${chatActions.payload}->>'invocationId'`, priorIds),
+        sql<boolean>`${chatActions.payload}->>'invocationId' = any(${sql.param(priorIds)}::text[])`,
       ),
     );
   const actionStatusByInvocationId = new Map(
@@ -105,9 +89,9 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       if (actionStatus === "processed" || actionStatus === "failed") continue;
       return prior.id;
     }
-    // Without a durable action row, a specific pre-flight Slack rejection code
-    // proves the call was rejected before transport.
-    if (prior.status === "failed" && isDefiniteSlackFailureCode(prior.errorCode)) continue;
+    // Without a durable action row, only an explicitly allowlisted pre-flight
+    // Slack rejection code proves the call was rejected before transport.
+    if (prior.status === "failed" && isDefiniteSlackPreflightRejectionCode(prior.errorCode)) continue;
     return prior.id;
   }
   return null;
