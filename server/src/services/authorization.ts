@@ -2107,6 +2107,32 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: `Allowed by the ${membership.membershipRole ?? "operator"} membership role.`,
         });
       }
+      if (
+        input.principalType === "user"
+        && input.permissionKey === "teams:create"
+        && membership.membershipRole !== "viewer"
+        && grantsForHumanRole(normalizeHumanRole(membership.membershipRole, "operator"))
+          .some((defaultGrant) => defaultGrant.permissionKey === "teams:create")
+      ) {
+        const anyExplicitGrant = await db
+          .select({ id: principalPermissionGrants.id })
+          .from(principalPermissionGrants)
+          .where(
+            and(
+              eq(principalPermissionGrants.companyId, input.companyId),
+              eq(principalPermissionGrants.principalType, input.principalType),
+              eq(principalPermissionGrants.principalId, input.principalId),
+            ),
+          )
+          .limit(1);
+        if (anyExplicitGrant.length === 0) {
+          return allow({
+            action: input.action,
+            reason: "allow_role_default",
+            explanation: `Allowed by the default ${membership.membershipRole ?? "operator"} membership role.`,
+          });
+        }
+      }
       return deny({
         action: input.action,
         reason: "deny_missing_grant",
@@ -2465,6 +2491,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // the effective execution context (agent, project, issue, or run
       // policy) resolves to low trust.
       input.action === "agents:create" ||
+      input.action === "teams:create" ||
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||

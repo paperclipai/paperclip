@@ -381,3 +381,11 @@ export {
   type RoutineTriggerEventBufferRow,
   type NewRoutineTriggerEventBufferRow,
 } from "./coordination.js";
+export {
+  teams,
+  teamMembers,
+  type TeamRow,
+  type NewTeamRow,
+  type TeamMemberRow,
+  type NewTeamMemberRow,
+} from "./teams.js";

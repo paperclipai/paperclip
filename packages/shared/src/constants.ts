@@ -1177,6 +1177,7 @@ export const LIVE_EVENT_TYPES = [
   "agent_setup_progress.updated",
   "ai_provider.budget_exhausted",
   "cloud_trial.status.updated",
+  "team.break_glass_read",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
 
@@ -1249,6 +1250,7 @@ export const PERMISSION_KEYS = [
   "tasks:manage_active_checkouts",
   "tasks:retry",
   "joins:approve",
+  "teams:create",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 
@@ -1592,6 +1594,7 @@ export const PLUGIN_CAPABILITIES = [
   "authorization.grants.read",
   "authorization.policies.read",
   "authorization.audit.read",
+  "teams.read",
   "database.namespace.read",
   // Data Write
   "issues.create",
@@ -1624,6 +1627,10 @@ export const PLUGIN_CAPABILITIES = [
   "access.invites.write",
   "authorization.grants.write",
   "authorization.policies.write",
+  "teams.write",
+  "teams.members.write",
+  "teams.grants.write",
+  "teams.policy.provide",
   "agent.sessions.create",
   "agent.sessions.list",
   "agent.sessions.send",
@@ -1769,6 +1776,7 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "commentContextMenuItem",
   "settingsPage",
   "companySettingsPage",
+  "resourceAccessAudience",
 ] as const;
 export type PluginUiSlotType = (typeof PLUGIN_UI_SLOT_TYPES)[number];
 
