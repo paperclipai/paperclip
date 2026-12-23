@@ -44,6 +44,8 @@ import {
   type LoginCommandKey,
 } from "./login-command.js";
 import type { LoginPtyWorkerManagerLike } from "./setup-token-transport-binding.js";
+import { aiProviderForAdapterType } from "@paperclipai/shared";
+import { emitConnectionError } from "./connector-telemetry.js";
 
 // The login-session service. It creates a login session, acquires a fresh
 // sandbox lease, runs `codex login --device-auth` through the runner, and owns
@@ -996,6 +998,17 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         })
         .catch(() => {});
       activity("failed");
+      emitConnectionError({
+        companyId: input.companyId,
+        userId: input.startedByUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(input.adapterType),
+        adapterType: input.adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: "api",
+        errorCode: "lease_acquire_failed",
+      });
       throw error;
     }
 
@@ -1020,6 +1033,17 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         })
         .catch(() => {});
       activity("failed");
+      emitConnectionError({
+        companyId: input.companyId,
+        userId: input.startedByUserId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(input.adapterType),
+        adapterType: input.adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: "api",
+        errorCode: "session_transition_failed",
+      });
       throw error;
     }
     activity("lease_acquired");
@@ -1160,9 +1184,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         // sandbox. The terminal write is conditional on the held claim.
         return await terminate({
           sessionId,
+          companyId: input.companyId,
+          userId: input.startedByUserId,
+          adapterType: input.adapterType,
           lease,
           terminal: "failed",
           reason: "promotion_failed",
+          stage: "finalize",
           expectedStatuses: ["promoting"],
           conditionalTransition,
           activity,
@@ -1174,6 +1202,9 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       const commitAuthenticated = (resultClaim?: Record<string, unknown>) =>
         terminate({
           sessionId,
+          companyId: input.companyId,
+          userId: input.startedByUserId,
+          adapterType: input.adapterType,
           lease,
           terminal: "authenticated",
           reason: null,
@@ -1201,9 +1232,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
         // does: never publish `authenticated`, still delete the sandbox.
         return await terminate({
           sessionId,
+          companyId: input.companyId,
+          userId: input.startedByUserId,
+          adapterType: input.adapterType,
           lease,
           terminal: "failed",
           reason: "promotion_failed",
+          stage: "finalize",
           expectedStatuses: ["promoting"],
           conditionalTransition,
           activity,
@@ -1223,9 +1258,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     // win without a clobber; the service never revives a reaped row.
     return await terminate({
       sessionId,
+      companyId: input.companyId,
+      userId: input.startedByUserId,
+      adapterType: input.adapterType,
       lease,
       terminal,
       reason,
+      stage: "callback",
       expectedStatuses: ["starting", "waiting_for_user"],
       conditionalTransition,
       activity,
@@ -1259,9 +1298,13 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
 
   async function terminate(ctx: {
     sessionId: string;
+    companyId: string;
+    userId: string;
+    adapterType: string;
     lease: LoginSessionLease;
     terminal: AdapterAuthSessionStatus;
     reason: string | null;
+    stage?: "callback" | "finalize";
     /** The statuses the terminal write may replace. The write is conditional. */
     expectedStatuses: readonly AdapterAuthSessionInternalStatus[];
     conditionalTransition: (
@@ -1278,7 +1321,7 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
     /** The non-secret claim to record atomically with a terminal success. */
     resultClaim?: Record<string, unknown> | null;
   }): Promise<DeviceLoginOutcome> {
-    const { sessionId, lease, terminal, reason, expectedStatuses, conditionalTransition, activity } =
+    const { sessionId, companyId, userId, adapterType, lease, terminal, reason, stage, expectedStatuses, conditionalTransition, activity } =
       ctx;
 
     // Delete the in-memory prompt on every terminal transition this function
@@ -1311,12 +1354,36 @@ export function createDeviceLoginService(deps: DeviceLoginServiceDeps) {
       // The reaper already terminated the row. Leave its terminal in place. The
       // sandbox delete above is idempotent, so no sandbox survives.
       activity("timed_out");
+      emitConnectionError({
+        companyId,
+        userId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: stage ?? "callback",
+        flow: "api",
+        errorCode: "timeout",
+      });
       return {
         sessionId,
         status: "timed_out",
         cleanupPending: false,
         sandboxDeleteObserved: observation.observed,
       };
+    }
+    if (terminal === "failed" || terminal === "timed_out") {
+      emitConnectionError({
+        companyId,
+        userId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: stage ?? "callback",
+        flow: "api",
+        errorCode: reason ?? (terminal === "timed_out" ? "timeout" : "device_login_failed"),
+      });
     }
     activity(observation.confirmed ? (terminal as LoginSessionActivityPhase) : "cleanup_pending");
     return {

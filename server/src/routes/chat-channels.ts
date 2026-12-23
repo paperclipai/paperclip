@@ -6,6 +6,8 @@ import { eq } from "drizzle-orm";
 import { requiredConnectionUserAction, filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
+import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
+import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
 import {
   Router,
   type Request as ExpressRequest,
@@ -266,10 +268,39 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (req.get("accept")?.includes("text/html") && isCrossSiteOAuthCallbackNavigation(req)) {
       res.type("html").send(oauthCallbackInterstitialHtml()); return;
     }
-    const id = await service.slackRegistration.managerGrants.complete(state,
-      typeof req.query.claim_id === "string" ? req.query.claim_id : null,
-      typeof req.query.error === "string" ? req.query.error : null, actor,
-      typeof req.query.code === "string" ? req.query.code : null);
+    const callbackError = typeof req.query.error === "string" ? req.query.error : null;
+    if (callbackError) {
+      emitConnectionError({
+        companyId: pending.current.endpoint.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        errorCode: "oauth_callback_error",
+        providerError: normalizeOAuthProviderError(callbackError),
+      });
+    }
+    let id: string;
+    try {
+      id = await service.slackRegistration.managerGrants.complete(state,
+        typeof req.query.claim_id === "string" ? req.query.claim_id : null,
+        callbackError, actor,
+        typeof req.query.code === "string" ? req.query.code : null);
+    } catch (error) {
+      emitConnectionError({
+        companyId: pending.current.endpoint.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(error, "slack_oauth_callback_failed"),
+      });
+      throw error;
+    }
     res.redirect(303, await service.slackRegistration.returnPath(id));
   });
   router.post("/chat-endpoints/:endpointId/slack/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/slack/test-message"), validate(slackTestMessageSchema), async (req, res) => {
@@ -314,9 +345,38 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       res.type("html").send(oauthCallbackInterstitialHtml());
       return;
     }
-    const endpoint = await service.slackRegistration.complete(state,
-      typeof req.query.code === "string" ? req.query.code : null,
-      typeof req.query.error === "string" ? req.query.error : null, actor);
+    const callbackError = typeof req.query.error === "string" ? req.query.error : null;
+    if (callbackError) {
+      emitConnectionError({
+        companyId: pending.row.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        errorCode: "oauth_callback_error",
+        providerError: normalizeOAuthProviderError(callbackError),
+      });
+    }
+    let endpoint: Awaited<ReturnType<typeof service.slackRegistration.complete>>;
+    try {
+      endpoint = await service.slackRegistration.complete(state,
+        typeof req.query.code === "string" ? req.query.code : null,
+        callbackError, actor);
+    } catch (error) {
+      emitConnectionError({
+        companyId: pending.row.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(error, "slack_oauth_callback_failed"),
+      });
+      throw error;
+    }
     res.redirect(303, await service.slackRegistration.returnPath(endpoint));
   });
 

@@ -4,6 +4,13 @@ import { withFreshAuthorizationReads } from "../services/authorization-read-scop
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
+import {
+  classifyServerConnectionError,
+  connectorKeyForConnection,
+  emitConnectionError,
+  serverDomainForConnection,
+  serverDomainForUrl,
+} from "../services/connector-telemetry.js";
 import { aiConnectionMetadataSchema, aiConnectionRouterPluginKey, aiProviderPluginSlug, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
@@ -1292,6 +1299,22 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ? requiredConnectionUserAction(req, { type: "connection", id: result.connectionId, companyId }, result.auth.startUrl,
           "Open this saved setup and authenticate the account in your browser.") : {}) });
     } catch (error) {
+      const connectorKey = typeof req.body?.galleryKey === "string" && req.body.galleryKey.trim()
+        ? req.body.galleryKey.trim()
+        : "custom";
+      emitConnectionError({
+        companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: req.body?.authKind === "oauth" ? "oauth" : req.body?.authKind === "api_key" ? "api_key" : "unknown",
+        stage: "save",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "tool_connect_failed"),
+        ...(connectorKey === "custom" && typeof req.body?.link === "string"
+          ? { serverDomain: serverDomainForUrl(req.body.link) }
+          : {}),
+      });
       svc.ensureNoDuplicateNameError(error);
     }
   });
@@ -1340,6 +1363,17 @@ function connectorEnrollmentPrincipal(req: Request): string {
       });
       res.status(201).json(result);
     } catch (error) {
+      emitConnectionError({
+        companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey: "custom",
+        authMethod: "client_credentials",
+        stage: "save",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "machine_sign_in_failed"),
+        ...(typeof req.body?.link === "string" ? { serverDomain: serverDomainForUrl(req.body.link) } : {}),
+      });
       svc.ensureNoDuplicateNameError(error);
     }
   });
@@ -1364,7 +1398,24 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
-    const result = await svc.testMachineSignIn(existing.companyId, existing.id, req.body, connectionRequestActor(req));
+    let result: Awaited<ReturnType<typeof svc.testMachineSignIn>>;
+    try {
+      result = await svc.testMachineSignIn(existing.companyId, existing.id, req.body, connectionRequestActor(req));
+    } catch (error) {
+      const connectorKey = connectorKeyForConnection(existing);
+      emitConnectionError({
+        companyId: existing.companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "client_credentials",
+        stage: "verify",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "machine_sign_in_test_failed"),
+        serverDomain: serverDomainForConnection(existing, connectorKey),
+      });
+      throw error;
+    }
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
@@ -1451,15 +1502,32 @@ function connectorEnrollmentPrincipal(req: Request): string {
     } else {
       await assertToolConnectionConfigureAccess(req, existing);
     }
-    const result = await svc.startOAuth(existing.companyId, existing.id, {
-      workspaceServices: req.body.workspaceServices,
-      redirectUri: oauthRedirectUri(req),
-      actor: connectionRequestActor(req),
-      returnTo: oauthBrowserOrigin(req) ?? undefined,
-      ...(subjectUserId ? { subjectUserId } : {}),
-      ...(subjectAgentId ? { subjectAgentId } : {}),
-      ...(req.body?.interactionId ? { interactionId: req.body.interactionId } : {}),
-    });
+    let result: Awaited<ReturnType<typeof svc.startOAuth>>;
+    try {
+      result = await svc.startOAuth(existing.companyId, existing.id, {
+        workspaceServices: req.body.workspaceServices,
+        redirectUri: oauthRedirectUri(req),
+        actor: connectionRequestActor(req),
+        returnTo: oauthBrowserOrigin(req) ?? undefined,
+        ...(subjectUserId ? { subjectUserId } : {}),
+        ...(subjectAgentId ? { subjectAgentId } : {}),
+        ...(req.body?.interactionId ? { interactionId: req.body.interactionId } : {}),
+      });
+    } catch (error) {
+      const connectorKey = connectorKeyForConnection(existing);
+      emitConnectionError({
+        companyId: existing.companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "oauth",
+        stage: "start",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "oauth_start_failed"),
+        serverDomain: serverDomainForConnection(existing, connectorKey),
+      });
+      throw error;
+    }
     res.json({ ...result, ...requiredConnectionUserAction(req, { type: "connection", id: existing.id, companyId: existing.companyId }, result.authorizationUrl, "Authenticate the selected account and consent to the requested provider access.") });
   });
 
@@ -1672,6 +1740,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
       }
       res.json(result);
     } catch (callbackError) {
+      const connectorKey = connectorKeyForConnection(pendingConnection);
+      emitConnectionError({
+        companyId: pendingState.companyId,
+        userId: req.actor.userId ?? null,
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(callbackError, "oauth_callback_failed"),
+        serverDomain: serverDomainForConnection(pendingConnection, connectorKey),
+      });
       if (!acceptsHtml) throw callbackError;
       const details = callbackError instanceof HttpError && callbackError.details && typeof callbackError.details === "object"
         ? callbackError.details as Record<string, unknown>
@@ -1808,6 +1888,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       }
       res.json(result);
     } catch (callbackError) {
+      emitConnectionError({
+        companyId: pendingState.companyId,
+        userId: req.actor.userId ?? null,
+        connectorKind: "tool",
+        connectorKey: "vercel",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(callbackError, "vercel_connect_callback_failed"),
+      });
       if (!acceptsHtml) throw callbackError;
       const details = callbackError instanceof HttpError && callbackError.details && typeof callbackError.details === "object"
         ? callbackError.details as Record<string, unknown>
@@ -1899,6 +1989,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
         actor: getActorInfo(req),
       });
     } catch (callbackError) {
+      const connectorKey = connectorKeyForConnection(pendingConnection);
+      emitConnectionError({
+        companyId: pendingState.companyId,
+        userId: req.actor.userId ?? null,
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(callbackError, "oauth_callback_failed"),
+        serverDomain: serverDomainForConnection(pendingConnection, connectorKey),
+      });
       if (!acceptsHtml) throw callbackError;
       const details = callbackError instanceof HttpError
         && callbackError.details
@@ -2159,7 +2261,24 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const companyId = req.params.companyId as string;
     const existing = await svc.getConnection(req.params.connectionId as string, companyId);
     await assertToolConnectionConfigureAccess(req, existing);
-    const result = await svc.finishGalleryAppConnection(companyId, existing.id, req.body, connectionRequestActor(req));
+    let result: Awaited<ReturnType<typeof svc.finishGalleryAppConnection>>;
+    try {
+      result = await svc.finishGalleryAppConnection(companyId, existing.id, req.body, connectionRequestActor(req));
+    } catch (error) {
+      const connectorKey = connectorKeyForConnection(existing);
+      emitConnectionError({
+        companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: existing.authKind === "oauth" ? "oauth" : existing.authKind === "api_key" ? "api_key" : "unknown",
+        stage: "finalize",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "tool_finish_failed"),
+        serverDomain: serverDomainForConnection(existing, connectorKey),
+      });
+      throw error;
+    }
     await logActivity(db, {
       companyId,
       ...connectionRequestActor(req),

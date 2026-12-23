@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
   ONBOARDING_TELEMETRY_EVENTS,
+  aiProviderForAdapterType,
   onboardingTelemetryEventToPostHogProperties,
   type AgentChatSurface,
   type OnboardingAnalyticsOutcome,
@@ -14,6 +15,7 @@ import {
   type OnboardingTelemetryEventInput,
   type OnboardingWorkspaceSkipReason,
 } from "@paperclipai/shared";
+import { captureConnectionError } from "./connection-error-analytics";
 import { captureProductAnalyticsEvent } from "./product-analytics";
 
 export const ONBOARDING_ANALYTICS_EVENTS = ONBOARDING_TELEMETRY_EVENTS;
@@ -222,6 +224,34 @@ export function captureOnboardingStepFailed(input: {
     ...(adapterType ? { adapterType } : {}),
     ...(input.method ? { method: input.method } : {}),
   });
+  if (
+    input.step === "connect_model" ||
+    input.reason === "subscription_login_failed" ||
+    input.reason === "api_key_save_failed" ||
+    input.reason === "api_key_rejected" ||
+    input.reason === "environment_test_failed"
+  ) {
+    captureConnectionError({
+      companyId,
+      connectorKind: "ai_model",
+      connectorKey: provider ?? aiProviderForAdapterType(adapterType),
+      adapterType,
+      authMethod:
+        input.method === "api_key" || input.reason === "api_key_save_failed" || input.reason === "api_key_rejected"
+          ? "api_key"
+          : adapterType === "claude_local"
+            ? "setup_token"
+            : "device_login",
+      stage:
+        input.reason === "api_key_rejected" || input.reason === "environment_test_failed"
+          ? "verify"
+          : input.reason === "api_key_save_failed"
+            ? "save"
+            : "callback",
+      flow: "onboarding",
+      errorCode: input.reason,
+    });
+  }
 }
 
 export function captureOnboardingStepNavigated(input: {
