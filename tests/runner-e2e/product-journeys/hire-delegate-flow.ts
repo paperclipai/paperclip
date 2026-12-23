@@ -200,7 +200,6 @@ async function runHireDelegateReuse(context: JourneyContext, session: TargetSess
   };
   const turn = async (request: string, count: number, submission: { kind: "hire" } |
     { kind: "handoff"; references: ReturnType<typeof hireHandoffMentions>; taskName: string }) => {
-    // A lead that polls and reports completion inline suppresses the separate completion wake.
     const text = submission.kind === "handoff"
       ? request + " Acknowledge the assignment immediately and end this turn. Do not wait or poll. When notified of completion, link the result here in a separate reply."
       : request;
