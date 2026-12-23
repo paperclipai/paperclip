@@ -192,7 +192,10 @@ export async function resolveOpenCodeModelLimits(input: {
     return resolveOpenRouterModelLimits(input.model, { timeoutMs: input.timeoutMs });
   }
   const modelId = stripProviderPrefix(input.model);
-  if (input.baseUrl) {
+  if (
+    input.baseUrl
+    && (input.route.kind === "gateway" || input.route.kind === "local" || input.route.kind === "youcom-inference")
+  ) {
     const gatewayLimits = await fetchGatewayModelLimits({
       baseUrl: input.baseUrl,
       auth: input.route.auth,

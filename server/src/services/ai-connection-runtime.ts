@@ -289,6 +289,7 @@ export async function prepareManagedAiRuntime(
     executionTarget?: AdapterExecutionTarget | null;
     isRemoteTarget?: boolean;
     runId?: string | null;
+    skipModelLimitFetch?: boolean;
     config: Record<string, unknown>;
   },
 ) {
@@ -694,7 +695,7 @@ export async function prepareManagedAiRuntime(
       }
     }
     const routingLimits =
-      effectiveRouting && harness === "opencode_local"
+      effectiveRouting && harness === "opencode_local" && !input.skipModelLimitFetch
         ? await resolveOpenCodeModelLimits({
             route: effectiveRouting,
             baseUrl: aiRoutingBaseUrl(effectiveRouting, harness),
@@ -725,6 +726,7 @@ export async function prepareManagedAiRuntime(
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
     } else if (
       harness === "opencode_local"
+      && !input.skipModelLimitFetch
       && (selection.attribution.provider === "openrouter" || effectiveModel.startsWith("openrouter/"))
     ) {
       const openRouterLimits = await resolveOpenRouterModelLimits(effectiveModel);
@@ -996,7 +998,7 @@ export async function withManagedAiProbe<T>(
   input: Parameters<typeof prepareManagedAiRuntime>[1],
   probe: (runtime: Awaited<ReturnType<typeof prepareManagedAiRuntime>>) => Promise<T>,
 ): Promise<T> {
-  const runtime = await prepareManagedAiRuntime(db, input);
+  const runtime = await prepareManagedAiRuntime(db, { ...input, skipModelLimitFetch: true });
   let retained = false;
   try {
     return await probe(runtime);
