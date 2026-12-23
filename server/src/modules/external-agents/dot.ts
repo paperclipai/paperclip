@@ -149,7 +149,7 @@ const GROK_CHAT_REPLY_INSTRUCTIONS =
   "If feedback.status is feedback_required, read get_task_history through paperclip_grok_tool and incorporate the feedback. " +
   `Call paperclip_grok_tool({assignmentId, requestId: finishRequestId, name: "${GROK_REPORT_AND_FINISH}", arguments: {reportRequestId, report: {name: "paperclip_finish", arguments: reportArguments}}}). ` +
   "Use the usual completion report arguments, or use paperclip_block with its usual arguments when needed. " +
-  "If the offer supplies replyReport and all criteria are satisfied, set its arguments.summary to your exact reply and use it as report. " +
+  "If the offer supplies replyReport, verify the completion criteria, set its arguments.summary to your exact reply, and fill in its completion claim as directed in the offer before using it as report. " +
   "Use distinct stable UUIDs for the report and finish. " +
   "The combined call checks for new assignment feedback, so skip the separate final inbox call for this short reply. " +
   "If phase is feedback, read task history and update the report before trying again. For a pending report, check the report request ID with paperclip_grok_operation_status. When accepted, repeat the same tool call with the same IDs and report. " +
@@ -180,6 +180,16 @@ const GROK_POSTED_COMMENT_LOOKUP_INSTRUCTIONS =
   'Through paperclip_grok_tool, call search_api once with {"query":"GET /api/issues/{id}/comments","limit":1}. ' +
   'If permitted, use call_api with that operationId and pathParams.id set to the target task UUID. For only the latest comment, pass query {"order":"desc","limit":1}. ' +
   "Read queued comments only when requested. If access is unavailable, report that to the user.";
+
+function isStandardLowRiskGrokAssignment(
+  binding: Pick<typeof bindings.$inferSelect, "providerKind">,
+  issue: typeof issues.$inferSelect | null | undefined,
+  run: typeof heartbeatRuns.$inferSelect | undefined,
+): issue is typeof issues.$inferSelect {
+  return binding.providerKind === "grok_bot" && issue?.workMode === "standard" &&
+    !readNativeReviewAssignmentContext(run?.contextSnapshot) && !isExternalChatPresentationContext(run?.contextSnapshot) &&
+    resolveNativeCompletionPolicy(issue).risk === "low";
+}
 
 const dotIntakeOriginPrefix = (binding: Pick<typeof bindings.$inferSelect, "id" | "generation">) =>
   `dot-intake:${binding.id}:${binding.generation}:`;
@@ -286,9 +296,8 @@ function createBroker(db: Db) {
   }
 
   async function canCombineGrokChatReply({ binding, assignment, issue, run }: Awaited<ReturnType<typeof authorizeAssignment>>, queryDb = db) {
-    return binding.providerKind === "grok_bot" && assignment.status === "accepted" && issue?.workMode === "standard" &&
-      hasHistoryTool(assignment) && !readNativeReviewAssignmentContext(run?.contextSnapshot) &&
-      !isExternalChatPresentationContext(run?.contextSnapshot) && resolveNativeCompletionPolicy(issue).risk === "low" &&
+    return assignment.status === "accepted" && hasHistoryTool(assignment) &&
+      isStandardLowRiskGrokAssignment(binding, issue, run) &&
       await isDirectOperatorChatMessage(queryDb, binding, issue, run);
   }
 
@@ -526,9 +535,7 @@ function createBroker(db: Db) {
       const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
         ? tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
         : undefined;
-      const standardLowRiskGrok = grok && issue?.workMode === "standard" &&
-        !readNativeReviewAssignmentContext(run?.contextSnapshot) && !isExternalChatPresentationContext(run?.contextSnapshot) &&
-        resolveNativeCompletionPolicy(issue).risk === "low";
+      const standardLowRiskGrok = isStandardLowRiskGrokAssignment(binding, issue, run);
       const toolPreview = standardLowRiskGrok && grokTools && assignment.status === "offered" && directChatReply
         ? previewGrokDirectChatTools(grokTools)
         : undefined;
