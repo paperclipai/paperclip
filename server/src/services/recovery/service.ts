@@ -2405,21 +2405,21 @@ export function recoveryService(
     return queued ? "queued" : "skipped";
   }
 
-  async function hasActiveBoardEscalation(companyId: string, issueId: string) {
-    return db
-      .select({ id: issueRecoveryActions.id })
+  async function listActiveBoardEscalationIssueIds(companyId: string, issueIds: string[]) {
+    if (issueIds.length === 0) return new Set<string>();
+    const rows = await db
+      .selectDistinct({ issueId: issueRecoveryActions.sourceIssueId })
       .from(issueRecoveryActions)
       .where(
         and(
           eq(issueRecoveryActions.companyId, companyId),
-          eq(issueRecoveryActions.sourceIssueId, issueId),
+          inArray(issueRecoveryActions.sourceIssueId, issueIds),
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
           eq(issueRecoveryActions.ownerType, "board"),
           sql`${issueRecoveryActions.wakePolicy} ->> 'type' = 'board_escalation'`,
         ),
-      )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
+      );
+    return new Set(rows.map((row) => row.issueId));
   }
 
   async function hasQueuedIssueWake(
@@ -7014,6 +7014,10 @@ export function recoveryService(
         companyId,
         companyCandidates.map((candidate) => candidate.id),
       );
+      const boardEscalatedIssueIds = await listActiveBoardEscalationIssueIds(
+        companyId,
+        companyCandidates.map((candidate) => candidate.id),
+      );
 
       for (const candidate of companyCandidates) {
         const agentId = candidate.assigneeAgentId;
@@ -7061,7 +7065,7 @@ export function recoveryService(
           continue;
         }
 
-        if (await hasActiveBoardEscalation(companyId, candidate.id)) {
+        if (boardEscalatedIssueIds.has(candidate.id)) {
           result.boardEscalationSkipped += 1;
           continue;
         }
