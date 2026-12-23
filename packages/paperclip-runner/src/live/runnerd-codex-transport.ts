@@ -1565,14 +1565,14 @@ function runnerSuspensionProofRefutation(state: Record<string, unknown>, expecte
 
 type RemoteRunnerCloseOptions = Pick<
   CapabilityRunnerdCodexTransportOptions,
-  "adoptExistingRunner" | "prepareLaunch" | "readRunnerState" | "runnerProcessLauncher"
+  "adoptExistingRunner" | "prepareLaunch" | "runnerFilesystemRoot" | "runnerProcessLauncher"
 >;
 
 function hasRemoteRunnerCloseOptions(options: RemoteRunnerCloseOptions): boolean {
   return (
     options.adoptExistingRunner !== undefined ||
     options.prepareLaunch !== undefined ||
-    options.readRunnerState !== undefined ||
+    options.runnerFilesystemRoot !== undefined ||
     options.runnerProcessLauncher !== undefined
   );
 }
@@ -5484,7 +5484,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const source = structuredClone(episode.source);
     const runner = this.#core.expectedRunner();
     const operation = (async () => {
-      const deadline = Date.now() + runnerCloseGraceMs(this.options);
+      const deadline = Date.now() + this.#effectiveCloseGraceMs();
       this.#controllerDetachedForRestart = true;
       this.#closed = true;
       this.#resolveClosedSignal();
@@ -6260,7 +6260,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#failedCloseCheckpoint = failed;
       throw error;
     }
-    await failed.finish(Date.now() + runnerCloseGraceMs(this.options));
+    await failed.finish(Date.now() + this.#effectiveCloseGraceMs());
   }
 
   async settleCancelledTurn(input: { turnId: string; reason: string }) {
@@ -6352,7 +6352,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #detachControllerOnce(): Promise<void> {
     if (this.#closed) return;
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const deadline = Date.now() + this.#effectiveCloseGraceMs();
     this.#controllerDetachedForRestart = true;
     this.#closed = true;
     this.#resolveClosedSignal();
@@ -6430,8 +6430,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
 
+  #effectiveCloseGraceMs(): number {
+    const graceMs = runnerCloseGraceMs(this.options);
+    if (this.options.closeGraceMs !== undefined || this.#startupComplete) return graceMs;
+    if (this.options.provider === "acpx" && this.options.acpxAgent === "pi") return graceMs;
+    // Failed or aborted pre-startup sessions never require durable remote
+    // suspension proof; keep their cleanup bounded to the 10 s local grace.
+    return Math.min(graceMs, 10_000);
+  }
+
   async #closeOnce(): Promise<void> {
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const deadline = Date.now() + this.#effectiveCloseGraceMs();
     try {
       await this.#closeAndSettle();
       this.#closeFinished = true;
@@ -6458,7 +6467,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#resolveClosedSignal();
     const closeStartedAt = Date.now();
     const timings = this.#closeTimings;
-    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, runnerCloseGraceMs(this.options));
+    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, this.#effectiveCloseGraceMs());
     let preparationConfirmed = true;
     const attachmentPending = this.#attachmentOperation !== null;
     if (this.#startupOperation !== null || attachmentPending) {
@@ -6587,7 +6596,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         timings.stopMs = Date.now() - stopStartedAt;
         const drainStartedAt = Date.now();
         if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
-          const drainCapMs = hasRemoteRunnerCloseOptions(this.options) ? 15_000 : 5_000;
+          const drainCapMs = hasRemoteRunnerCloseOptions(this.options) && this.#startupComplete ? 15_000 : 5_000;
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
             Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,
@@ -6917,7 +6926,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       } else if (retirementFailed && !releaseFailed && !processStopFailed) {
         this.#pendingCloseCheckpointRetry = {
           checkpoint: async () => {
-            await this.#stopAndDrainAuthority(Date.now() + runnerCloseGraceMs(this.options));
+            await this.#stopAndDrainAuthority(Date.now() + this.#effectiveCloseGraceMs());
             await proveSuspensionLate();
             await checkpoint?.(runnerSettled ? "settled" : "unsettled");
           },

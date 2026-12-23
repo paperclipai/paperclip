@@ -557,7 +557,8 @@ it.skipIf(process.platform === "win32")(
     let claimantRunId: string = identity.runId;
     let adopting = false;
     let delayCloseCommands = false;
-    let delayedFrames = 0;
+    let activeDelayedCommandType: "runner.drain" | "runner.suspend" | null = null;
+    const delayedCommandTypes: Array<"runner.drain" | "runner.suspend"> = [];
     let closeCheckpointSettlement: "settled" | "unsettled" | null = null;
     const fixture = createPrivateHostControlFixture();
 
@@ -568,6 +569,20 @@ it.skipIf(process.platform === "win32")(
     });
     const registration = async (core: DurablePrpControlPlane) => {
       authority = core;
+      if (adopting) {
+        const queueCommand = core.queueCommand.bind(core);
+        vi.spyOn(core, "queueCommand").mockImplementation((type, ...rest) => {
+          if (delayCloseCommands && (type === "runner.drain" || type === "runner.suspend")) {
+            activeDelayedCommandType = type;
+            try {
+              return queueCommand(type, ...rest);
+            } finally {
+              activeDelayedCommandType = null;
+            }
+          }
+          return queueCommand(type, ...rest);
+        });
+      }
       let socket: PrpWireConnection | null = null;
       return {
         connection: {
@@ -589,9 +604,8 @@ it.skipIf(process.platform === "win32")(
             const wrapped: PrpWireConnection = adopting
               ? {
                   sendJson: (value) => {
-                    const frame = value as { kind?: string };
-                    if (delayCloseCommands && frame.kind !== "command_result_ack" && frame.kind !== "ack" && delayedFrames < 2) {
-                      delayedFrames += 1;
+                    if (activeDelayedCommandType !== null) {
+                      delayedCommandTypes.push(activeDelayedCommandType);
                       setTimeout(() => candidate.sendJson(value), 5_500);
                       return;
                     }
@@ -684,6 +698,10 @@ it.skipIf(process.platform === "win32")(
         await new Promise(resolveWait => setTimeout(resolveWait, 1_500));
         return await read(runnerFile) as Record<string, unknown>;
       });
+      const adoptedSignal = vi.fn(() => {
+        handle!.child.kill("SIGKILL");
+        return true;
+      });
       bundle = createCapabilityRunnerdCodexTransport({
         runnerBinary: binary,
         runnerArtifact: readRunnerdArtifactBinding(binary),
@@ -703,7 +721,7 @@ it.skipIf(process.platform === "win32")(
           processGroupId: null,
           startedAt: null,
           isAlive: () => handle!.isExitConfirmed?.() === false,
-          signal: () => { handle!.child.kill("SIGKILL"); return true; },
+          signal: adoptedSignal,
         },
         resumeProviderSession: { driverSessionId: threadId, providerSessionId: original.sessionId, ...(original.providerIdentity ? { providerIdentity: original.providerIdentity } : {}) },
       });
@@ -725,9 +743,11 @@ it.skipIf(process.platform === "win32")(
       expect(recovered.recovered, recovered.reason).toBe(true);
       delayCloseCommands = true;
       await recovered.session!.close({ reason: "recovered warm session requires current process configuration" });
+      expect(delayedCommandTypes).toEqual(["runner.drain", "runner.suspend"]);
+      expect(adoptedSignal).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(handle!.isExitConfirmed?.()).toBe(true), { timeout: 5_000 });
       await fixture.close();
       expect(closeCheckpointSettlement).toBe("settled");
-      expect(handle!.isExitConfirmed?.()).toBe(true);
       expect(await read(runnerFile)).toMatchObject({
         lifecycle: "suspended",
         runId: identity.runId,

@@ -359,6 +359,14 @@ it("uses a remote close grace default when remote or adopted options are present
   })).toBe(30_000);
   expect(runnerdRecoveryInternals.runnerCloseGraceMs({
     provider: "codex",
+    runnerFilesystemRoot: "/guest/.paperclip/runner",
+  })).toBe(30_000);
+  expect(runnerdRecoveryInternals.runnerCloseGraceMs({
+    provider: "codex",
+    readRunnerState: async () => ({}),
+  })).toBe(10_000);
+  expect(runnerdRecoveryInternals.runnerCloseGraceMs({
+    provider: "codex",
     readRunnerState: async () => ({}),
     closeGraceMs: 6_000,
   })).toBe(6_000);
