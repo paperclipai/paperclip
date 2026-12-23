@@ -433,7 +433,6 @@ describe("durable task Retry admission", () => {
     await expect(dispatchRun(f.input, successor)).resolves.toMatchObject({ interruptedRunId: f.parent.id });
     expect(await readFreshWorkspaceReadiness(db, successor)).toEqual(f.readiness);
 
-    // A second consecutive bootstrap workspace-storage failure also carries readiness forward.
     const finishedAt = new Date(Date.now() - 5_000);
     await db.update(heartbeatRuns).set({
       status: "failed",
@@ -463,23 +462,30 @@ describe("durable task Retry admission", () => {
     expect(result.outcome).not.toBe("scheduled");
     expect(await successorsOf(f.parent.id)).toHaveLength(0);
   });
-  it("restores taskRetry strategy to continue when workspace verification confirms reuse", async () => {
-    const f = await seedFreshAttemptStoppedByShutdown("preparation");
-    const workspaceId = randomUUID();
-    await recordVerifiedRetryWorkspace(db, { companyId: f.input.companyId, id: f.parent.id }, f.input.issueId, {
-      mode: "reuse_issue_workspace", retryIntentId: f.retryRequestId, sourceRunId: f.source.id, workspaceId, cwd: null,
-    });
-    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.retryRequestId));
-    expect((wake.payload?.taskRetry as Record<string, unknown>).strategy).toBe("continue");
-    await db.update(heartbeatRuns).set({
-      status: "failed",
-      errorCode: "remote_workspace_restore_failed",
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
-    }).where(eq(heartbeatRuns.id, f.parent.id));
-    await db.update(issues).set({ status: "in_progress", executionRunId: f.parent.id }).where(eq(issues.id, f.input.issueId));
-    const scheduled = await heartbeatService(db).scheduleBoundedRetry(f.parent.id, { now: new Date() });
-    expect(scheduled).toMatchObject({ outcome: "scheduled" });
-  });
+  it.each(["preparation", "admission"] as const)(
+    "restores taskRetry strategy and clears admitted fresh readiness when verification confirms reuse (%s)",
+    async selectedAt => {
+      const f = await seedFreshAttemptStoppedByShutdown(selectedAt);
+      const workspaceId = randomUUID();
+      const inMemoryContext = structuredClone(f.parent.contextSnapshot) as Record<string, unknown>;
+      await recordVerifiedRetryWorkspace(db, { companyId: f.input.companyId, id: f.parent.id }, f.input.issueId, {
+        mode: "reuse_issue_workspace", retryIntentId: f.retryRequestId, sourceRunId: f.source.id, workspaceId, cwd: null,
+      }, inMemoryContext);
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.retryRequestId));
+      expect((wake.payload?.taskRetry as Record<string, unknown>).strategy).toBe("continue");
+      const [updatedParent] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.parent.id));
+      expect((updatedParent.contextSnapshot?.explicitUserContinuation as Record<string, unknown>)?.readiness).toBeUndefined();
+      expect((inMemoryContext.explicitUserContinuation as Record<string, unknown>)?.readiness).toBeUndefined();
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "remote_workspace_restore_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      }).where(eq(heartbeatRuns.id, f.parent.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: f.parent.id }).where(eq(issues.id, f.input.issueId));
+      const scheduled = await heartbeatService(db).scheduleBoundedRetry(f.parent.id, { now: new Date() });
+      expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    },
+  );
   // Staging: the Retry replaced a native session that had
   // left session state behind. The sweep treated that state as the task's live
   // path and never offered the stopped Retry run its continuation.

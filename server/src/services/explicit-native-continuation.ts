@@ -808,11 +808,10 @@ async function readCommentRetryAuthority(db: Db, input: {
  * chat and queued-message Retries keep their own contracts.
  *
  * A fresh-workspace Retry (selected at admission, or when its preparation found
- * the saved files unrestorable) is renewable only when no provider work started
- * — a graceful shutdown or a retryable bootstrap workspace-storage failure
- * (`WORKSPACE_STORAGE_RETRY_CODES`): the person asked for that attempt and it
- * never ran. The successor carries the same workspace selection, so it prepares
- * the same attempt rather than the workspace the Retry left. */
+ * the saved files unrestorable) is renewable only for a run that a graceful
+ * shutdown stopped before provider work: the person asked for that fresh
+ * attempt and it never ran. The successor carries the same workspace selection,
+ * so it prepares the same attempt rather than the workspace the Retry left. */
 async function readTaskRetryRetryAuthority(db: Db, input: {
   companyId: string; issueId: string; agentId: string; parentRunId: string; explicit: Record<string, unknown>;
   workspaceSelectionRenewable: boolean;
@@ -884,10 +883,6 @@ function isShutdownInterruptedPreparation(run: typeof heartbeatRuns.$inferSelect
     && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false;
 }
 
-/** A retryable workspace-storage failure stopped this legacy run before any
- * provider work started. Because no agent work ran, bounded automatic retry
- * can revalidate the same task Retry and carry its workspace selection on.
- */
 function isBootstrapWorkspaceStorageFailure(run: typeof heartbeatRuns.$inferSelect): boolean {
   const recovery = run.resultJson?.executionRecovery;
   const evidence = recovery && typeof recovery === "object" && !Array.isArray(recovery)
