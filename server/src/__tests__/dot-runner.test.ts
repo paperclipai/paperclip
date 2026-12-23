@@ -230,15 +230,17 @@ describe("durable Dot Runner integration", () => {
     await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
       bindingGeneration: f.snapshot.bindingGeneration, assignmentId: old.assignment.id, kind: "authority_revoked",
       sourceEventId: `old-fence-${randomUUID()}`, references: { assignmentId: old.assignment.id } });
-    await db.insert(dotMailboxItems).values(Array.from({ length: 320 }, (_, index) => ({
-      companyId: f.company.id,
-      bindingId: f.snapshot.bindingId,
-      bindingGeneration: f.snapshot.bindingGeneration,
-      assignmentId: old.assignment.id,
-      kind: "operation_result" as const,
-      sourceEventId: `old-mail-${index}-${randomUUID()}`,
-      references: { requestId: randomUUID() },
-    })));
+    for (let batch = 0; batch < 10; batch += 1) {
+      await db.insert(dotMailboxItems).values(Array.from({ length: 1_000 }, (_, index) => ({
+        companyId: f.company.id,
+        bindingId: f.snapshot.bindingId,
+        bindingGeneration: f.snapshot.bindingGeneration,
+        assignmentId: old.assignment.id,
+        kind: "operation_result" as const,
+        sourceEventId: `old-mail-${batch * 1_000 + index}-${randomUUID()}`,
+        references: { requestId: randomUUID() },
+      })));
+    }
     const { run, assignment } = await offeredWork(f, false);
     const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Current anchored task",
       assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress" }).returning({ id: issues.id });
@@ -265,6 +267,14 @@ describe("durable Dot Runner integration", () => {
     await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
       bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id, kind: "follow_up",
       sourceEventId: `current-correction-${correctionId}`, references: { assignmentId: assignment.id, commentId: correctionId } });
+
+    await db.execute(sql`ANALYZE dot_mailbox_items`);
+    const anchorPlan = await db.execute(sql`EXPLAIN (FORMAT JSON)
+      SELECT id FROM dot_mailbox_items
+      WHERE company_id = ${f.company.id}::uuid AND binding_id = ${f.snapshot.bindingId}::uuid
+        AND binding_generation = ${f.snapshot.bindingGeneration} AND assignment_id = ${assignment.id}::uuid
+      ORDER BY id ASC LIMIT 1`);
+    expect(JSON.stringify(anchorPlan)).toContain("dot_mailbox_assignment_cursor_idx");
 
     const work = await f.broker.read(f.principal, assignment.id) as Awaited<ReturnType<typeof f.broker.read>> & {
       assignmentInboxAfter?: number;
@@ -295,19 +305,9 @@ describe("durable Dot Runner integration", () => {
 
     // The hint is a separate starting point for this assignment. The normal
     // binding-wide cursor still exposes the older references, including fences.
-    let globalCursor = 0;
-    let globalPages = 0;
-    do {
-      const page = await f.broker.mailbox(f.principal, globalCursor);
-      globalPages += 1;
-      if (globalPages === 1) {
-        expect(page.items).toHaveLength(50);
-        expect(page.items.some(item => item.kind === "authority_revoked")).toBe(true);
-      }
-      globalCursor = page.nextCursor;
-      if (page.items.length < 50) break;
-    } while (globalPages < 10);
-    expect(globalPages).toBe(7);
+    const globalPage = await f.broker.mailbox(f.principal, 0);
+    expect(globalPage.items).toHaveLength(50);
+    expect(globalPage.items.some(item => item.kind === "authority_revoked")).toBe(true);
     await db.delete(dotMailboxItems).where(eq(dotMailboxItems.assignmentId, assignment.id));
     const withoutAnchor = await f.broker.read(f.principal, assignment.id);
     expect(withoutAnchor).not.toHaveProperty("assignmentInboxAfter");
@@ -325,6 +325,59 @@ describe("durable Dot Runner integration", () => {
       phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
     const work = await f.broker.read(f.principal, assignment.id);
     expect(work).not.toHaveProperty("assignmentInboxAfter");
+    await f.events.stop();
+  }, 30000);
+
+  it("waits for a concurrent earlier assignment correction before choosing the Grok inbox anchor", async () => {
+    const f = await fixture({ provider: "grok_bot" });
+    const { run, assignment } = await offeredWork(f, false);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Contended anchored task",
+      assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress" }).returning({ id: issues.id });
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issue!.id,
+      nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: issue!.id,
+      phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+
+    const [reservedId] = await db.execute<{ id: number }>(sql`select nextval(pg_get_serial_sequence('dot_mailbox_items', 'id'))::integer as id`);
+    await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.snapshot.bindingId,
+      bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id, kind: "assignment",
+      sourceEventId: randomUUID(), references: { assignmentId: assignment.id, runId: run.id, revision: 1 } });
+
+    let allowCommit!: () => void;
+    let notifyInserted!: () => void;
+    const commitGate = new Promise<void>(resolve => { allowCommit = resolve; });
+    const inserted = new Promise<void>(resolve => { notifyInserted = resolve; });
+    const correctionId = randomUUID();
+    const correctionTransaction = db.transaction(async tx => {
+      await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(and(
+        eq(dotAgentBindings.id, f.snapshot.bindingId), eq(dotAgentBindings.companyId, f.company.id),
+        eq(dotAgentBindings.generation, f.snapshot.bindingGeneration),
+      )).for("update");
+      await tx.insert(dotMailboxItems).values({ id: reservedId!.id, companyId: f.company.id,
+        bindingId: f.snapshot.bindingId, bindingGeneration: f.snapshot.bindingGeneration, assignmentId: assignment.id,
+        kind: "follow_up", sourceEventId: `concurrent-correction-${correctionId}`,
+        references: { assignmentId: assignment.id, commentId: correctionId } });
+      notifyInserted();
+      await commitGate;
+    });
+    await inserted;
+
+    let readSettled = false;
+    const readPromise = f.broker.read(f.principal, assignment.id).then(work => {
+      readSettled = true;
+      return work as typeof work & { assignmentInboxAfter?: number };
+    });
+    await delay(25);
+    const waitedForCorrection = !readSettled;
+    allowCommit();
+    await correctionTransaction;
+
+    const work = await readPromise;
+    expect(waitedForCorrection).toBe(true);
+    expect(work.assignmentInboxAfter).toBe(reservedId!.id - 1);
+    const page = await f.broker.mailbox(f.principal, work.assignmentInboxAfter);
+    expect(page.items).toContainEqual(expect.objectContaining({ assignmentId: assignment.id,
+      kind: "follow_up", sourceEventId: `concurrent-correction-${correctionId}` }));
     await f.events.stop();
   }, 30000);
 
