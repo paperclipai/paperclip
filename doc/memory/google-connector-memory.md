@@ -12,7 +12,7 @@ Related: [production checklist](../plans/2026-11-17-google-workspace-production-
 [code-fix plan](../plans/2026-11-17-google-workspace-code-fixes.md),
 [connector doc](../connections/GOOGLE-WORKSPACE.md).
 
-Last updated: November 24, 2026.
+Last updated: December 5, 2026.
 
 ## Decisions
 
@@ -115,6 +115,7 @@ What Paperclip still does before it sends a call to Google's MCP server:
 - A confirmation question from Google (MCP elicitation) goes on the task's
   question card for a person. Skipping it sends "decline"; until it is
   answered, the call stops again and nothing is changed.
+- Switch-back fix (Nov 25, `fix/google-mcp-adopt-saved-rest-definitions`): #22815 recognised only the current REST schemas, so rows saved by #22634 (before the #22706 strict schemas) were held for review on the staging tester (34 of 36). A refresh now adopts Google's definition for any shipped REST schema hash (`shipped-schema-hashes.ts`). Actions already held stay held for a person to review: the hold replaced the saved definition, and no record proves the row's definition before the hold (an auto-release from call history was dropped after review, because a refresh can save rows and stop before its audit).
 
 What only the REST tools did, and does not happen on MCP:
 
@@ -143,15 +144,39 @@ They apply only while a service is on the REST fallback.
 
 ## Still open
 
-- **Reviewer sign-in with the real review code.** The login is switched on
-  and the review code exists, but the code has not been given to Google's
-  reviewers and nobody has signed in with it yet. Only the owner holds it.
-  This test also decides whether the reviewer's `member` role can add a
-  Google connection or must be raised.
-- **Live test on Google's MCP servers.** The switch back (Nov 24) is tested
-  with fakes only. On the staging tester: mark the client as an agent client,
-  enable the six MCP APIs, then run all 36 actions, one Google confirmation
-  answered and one declined, disconnect and "Delete data".
+- **Reviewer journey passed on the staging tester (December 5), with four
+  findings to fix before the link goes to Google.** The owner signed in with
+  the real review code; the coordinator then worked as the reviewer. The
+  `member` role is enough: the reviewer added a Google connection (picker,
+  then Google sign-in with a test account), an agent created, wrote and read
+  back a Google Doc through it, "Delete data" cleared the run's Google
+  results and transcript within a minute, and "Remove connection" archived
+  it without touching the owner's connection. Findings:
+  1. The reviewer sees the owner's Google connection. Remove it from the
+     tester before handing over (needs the owner's OK).
+  2. The first two agent runs failed and the third succeeded. Run 1 lost
+     its session transport twice, and its recovery then failed with
+     `provider_identity_incomplete (identity_binding)`. Run 2 failed with
+     `opencode_server_exited`. The task shows "The
+     OpenCode run failed before it completed." The tester is pinned to
+     `a336e29`; check whether current master fixes this, then move the pin.
+  3. A new connection reused an archived connection's ID, so it is listed
+     under the owner's name ("Dotta B", the old creator) and "Delete data"
+     says "Last deleted 10d ago". The cause: adding a Google connection
+     again reuses a removed connection's ID (first seen in the November 25
+     disconnect tests; not yet tracked elsewhere).
+  4. The Google Sign-in window is a pop-up; a pop-up blocker shows "Paperclip
+     couldn't open the sign-in window", and "Open sign-in in a new tab"
+     recovers. Mention it in the reviewer instructions.
+  Revocation at Google for this removal was not checked on the test
+  account's Google connections page. The test left a Google Doc named
+  "Paperclip QA 1205 reviewer" in the test account.
+- **Live test on Google's MCP servers.** The Console is ready (checked
+  December 5: the tester's client is an agent client and its project has the
+  six MCP APIs on). The December 5 reviewer test used the Drive, Docs, Gmail
+  and Sheets MCP APIs. Still to do on the staging tester: run all 36 actions,
+  one Google confirmation answered and one declined, disconnect and "Delete
+  data".
 - **Retention after disconnect (owner decision).** See "Google AI Tools
   Addendum".
 - **Company deletion race.** A late activity entry can fail a company
@@ -183,10 +208,11 @@ They apply only while a service is on the REST fallback.
 
 ## Next steps
 
-1. Mark the OAuth clients as agent clients in the Google Console and test
-   the MCP build live on the staging tester (see "Still open").
-2. Owner signs in as the reviewer on the staging tester; then test connect,
-   an agent task, disconnect and "Delete data" as the reviewer.
+1. Test the MCP build live on the staging tester (see "Still open"). The
+   Console part is done: every connector client is an agent client and both
+   projects have the six MCP APIs on (checked December 5).
+2. Done December 5: the reviewer journey passed on the staging tester.
+   Fix its four findings (see "Still open") before the link goes to Google.
 3. Deploy to production on the owner's go: app first, then broker. The
    production GitHub Environment already has the reviewer login switch set
    to on (November 23), so no action is needed there. Without that switch,
@@ -217,7 +243,8 @@ Staging tester state (November 23):
 - **On the separate Google app.** That app is External, In Production, with
   the six REST APIs enabled and the staging broker callback on its one web
   client. For the MCP build it also needs the six Workspace MCP APIs enabled
-  and its client marked as an agent client (not done as of Nov 24). The consent screen names the app by its domain and shows one
+  and its client marked as an agent client. Both were done when checked on
+  December 5. The consent screen names the app by its domain and shows one
   unticked box per permission. The staging environment lists the tester's
   stack for the alternate client, for the Workspace group only.
 - Never set the alternate stack list before its client secret exists: the
@@ -225,8 +252,8 @@ Staging tester state (November 23):
 - **Reviewer login is switched on, not yet handed over.** The deploy owns
   the switch (`CLOUD_HARNESS_REVIEWER_LOGIN_ENABLED` in the GitHub
   Environment). The reviewer account is a `member` of the workspace. A
-  wrong review code is refused. Sign-in with the real review code is not
-  tested (see "Still open").
+  wrong review code is refused. Sign-in with the real review code works
+  (December 5; see "Still open").
 
 Passed live on the tester, on the REST build against real Google (November 23;
 the MCP build is not tested live yet):
@@ -283,7 +310,10 @@ the reviewers only through the review channel.
 - On Google's MCP servers (since Nov 24), each project needs the Gmail,
   Drive, Docs, Sheets, Slides and Calendar MCP APIs enabled, and each OAuth
   client that calls them marked "Use this client for an AI-powered agent".
-  Keep the REST APIs enabled too, for the fallback.
+  Keep the REST APIs enabled too, for the fallback. Checked December 5:
+  done in both projects for every connector client (production, staging and
+  the tester's alternate client). The sign-in (Paperclip ID) clients do not
+  call Google's MCP servers and need nothing.
 
 ## Google AI Tools Addendum
 
@@ -407,7 +437,7 @@ nested run answers and migrated log originals.
 | Approval requests and their approval cards in the task | Preview, arguments and the executed result | Yes, for settled requests. | Yes. Cards are deleted with the task; requests are cleared. | Yes, rows deleted |
 | Results passed to a later run (run context and wake payload) | Approved action results | Yes, for settled runs and wakes. | Yes | Yes, rows deleted |
 | App views | Tool input, result and shared context | Yes, rows deleted. | Yes, rows deleted | Yes, rows deleted |
-| Run transcripts: the run log in every copy (object journal, archive, original local file and its S3 mirror), run events, output excerpts and answer text at any depth of the run result | Full content | Yes, the whole transcript of every settled run that called the connection or received an approved result. | Yes, for each of the task's runs that called a connection or received an approved result. The runs themselves stay. | Yes. Rows deleted, then every run log is removed from storage in the background. |
+| Run transcripts: the run log in every copy (object journal, archive, original local file and its S3 mirror), run events, output excerpts, answer text at any depth of the run result, the free text of every `paperclip.run_result.v1` object in `result_json` (for example `nativeResult` evidence refs, verification details and completion-claim evidence refs), and the session checkpoint copy in `runner_profile_json.sessionCheckpoint` (`semanticResult`, `governedWait.result` and `governedWait.sourceEvent.payload`; `terminalTurns[]` fingerprints become `sha256:` hashes). In a run result only the fixed enum fields (by exact path) and `completionClaim.contractRevision` stay; criterion ids, target agent ids, `idempotencyKey` and `handoffId` become `sha256:` hashes; every other string becomes "Removed because the connection data was deleted.", so the result stays valid | Full content | Yes, the whole transcript of every settled run that called the connection or received an approved result. | Yes, for each of the task's runs that called a connection or received an approved result. The runs themselves stay. | Yes. Rows deleted, then every run log is removed from storage in the background. |
 | Saved tool results over 500,000 bytes (`runner-api` files and their asset rows) | Full result | Yes, for the runs whose transcript is deleted. Files attached to a task stay. | Yes, for those runs | Yes, file and row |
 | Comments, documents and attached files agents wrote into tasks | Whatever the agent copied | No, by design. The user edits or deletes them, or the task. | Yes. Attached files are also removed from storage, and retried until it succeeds. | Yes. Every company file is removed from storage in the background. |
 | Transcripts of later runs that read an app view's shared context | Shared context | No. Nothing records which runs read it. | Only when the run belongs to the deleted task | Yes |
@@ -505,6 +535,31 @@ the person chose to disconnect that identity.
   crash between saving and clearing is never resumed.
 - A refresh failure counts only if the refresh still holds the grant's
   refresh lease; a late answer after a new sign-in deletes nothing.
+- Connection state (November 25): when a refresh marks a grant
+  `needs_reauthorization` and no grant on the connection is still active, the
+  connection gets the existing expired-sign-in state: `health_status` `error`,
+  `last_error` `oauth_reauthorization_required` and the message "Access to
+  this app ended. Reconnect to continue." Its status and
+  enabled flag do not change, so the app list shows "Needs attention" (not
+  "Paused") and a reconnect keeps the chosen tools. The tool gateway does not
+  offer a connection's tools while it has a `needs_reauthorization` grant and
+  no active grant. A successful reconnect refreshes the catalog and sets
+  health back to `ok`. The removal message and dialog count a connection as
+  "available to agents" only when it is on, is not waiting for a new sign-in,
+  and its tools are offered (healthy, personal, or plugin).
+- Each store carries its own mark: `result_json.answerCopiesDeletedAt` and
+  `sessionCheckpoint.contentDeletedAt`. A run in scope whose run result or
+  checkpoint lacks its mark is cleaned again, so runs cleaned by an older
+  build, and a checkpoint rewritten later, are fixed by the next deletion.
+  The control-plane port also cleans a checkpoint it writes for a run whose
+  result has `contentDeletedAt`.
+- Kept on purpose: the task description and prompt copies
+  (`contextSnapshot.paperclipIssue.description`,
+  `runnerProfileJson.nativeExecutionInput.task`), which are the user's text,
+  and structural run fields (status, schema, disposition, criterion ids,
+  check status, counts, hashes). Not yet covered: the encrypted controller
+  checkpoint rows (`native_runner_checkpoints`), which the harness backup
+  expiration removes.
 - New in the job for every app: tool error text (`tool_invocations` and
   `tool_call_events` `error_message`, the approval card's
   `toolAction.errorMessage`), and the session pointers above.
@@ -519,7 +574,7 @@ the person chose to disconnect that identity.
 
 User data obtained from Google:
 
-| Place | Delete data before | When access ends (first PR) | Next |
+| Place | Delete data before | When access ends (first PR) | Second PR |
 | --- | --- | --- | --- |
 | Tool-call records: request and result previews | Yes | Yes | |
 | Tool-call error text (invocations, call events, approval card) | No | Yes | |
@@ -530,14 +585,14 @@ User data obtained from Google:
 | Run transcripts: run log in every copy, run events, excerpts, answer text | Yes | Yes, also for runs that were still working | |
 | Saved large results (`runner-api` files) | Yes | Yes | |
 | Saved harness session pointers | No | Yes | |
-| The harness's own transcript files on the agent's machine or sandbox (Codex `sessions`, Claude `projects`, ACP) | No | No; no longer resumed | Second PR: delete the session files where Paperclip owns the folder |
-| `paperclip_runner` harness backups and runner checkpoints (encrypted) | No | No; removed 7 days after the task closes | Second PR |
-| Task document `continuation-summary` and its revisions (system copy of the run summary and run error) | No | No | Second PR |
-| Handoff copy of the last run summary in the next run's context | No | No | Second PR |
-| `native_run_results.result_json`, `heartbeat_runs.error` | No | No | Second PR |
-| Decision training examples (manual snapshots of runs and cards; JSONL export) | No | No | Second PR (training finding) |
-| Feedback exports (local payload; bundle sent to Paperclip Labs when sharing is on) | No | No | Second PR (training finding) |
-| Customer observability export (OTLP or Braintrust, tool content on by default) | Outside Paperclip | Outside Paperclip | Second PR |
+| The harness's own transcript files on the agent's machine or sandbox (Codex `sessions`, Claude `projects`, ACP) | No | No; no longer resumed | Not yet. Open: delete the session files where Paperclip owns the folder (local adapters) and the sandbox copy |
+| `paperclip_runner` harness backups and runner checkpoints (encrypted) | No | No; removed 7 days after the task closes | Not yet. Open: remove the backups of a cleaned run's task at once |
+| Task document `continuation-summary` and its revisions (system copy of the run summary and run error) | No | No | Yes: revisions the cleaned run wrote are emptied, and the document body if that revision is the latest. Later revisions can keep paths or a next action carried over from it |
+| Handoff copy of the last run summary in the next run's context | No | No | Yes: removed from later settled runs of the same task, and from a run still working when it finishes; never included in training or feedback exports |
+| `native_run_results.result_json`, `heartbeat_runs.error` | No | No | Yes: every free-text value in the native result cleared (structural keys stay), and the run error cleared |
+| Decision training examples (manual snapshots of runs and cards; JSONL export) | No | No | Yes: a new snapshot stores only id, status and times for runs that called Google, received an approved Google result, or share a harness session with such a run, and drops the Google action from the card; the JSONL export applies the same rule to examples saved earlier; a cleaned run is replaced the same way in stored snapshots |
+| Feedback exports (local payload; bundle sent to Paperclip Labs when sharing is on) | No | No | Yes: a shared trace whose run, or any run of its harness session, called Google carries only run id, status and times; no events, log or harness files |
+| Customer observability export (OTLP or Braintrust, tool content on by default) | Outside Paperclip | Outside Paperclip | Not changed. Owner question below |
 | Raw provider traces | Expire in 24 hours | Expire in 24 hours | |
 | Comments, documents, descriptions, work products, agent memory files and attachments that agents wrote | No, by design | No | Owner question below |
 | Text search indexes | Follow their rows | Follow their rows | |
@@ -545,18 +600,53 @@ User data obtained from Google:
 
 Google Technical Information (derived, not user data):
 
-| Place | Next |
+| Place | Second PR |
 | --- | --- |
-| Tool catalog from Google's `tools/list` (names, descriptions, schemas) | Second PR: 30-day limit |
-| Connection health message and last error (Google failure text) | Second PR: 30-day limit |
-| Tool-call error codes and messages (failure patterns) | Messages cleared when access ends; second PR: 30-day limit |
-| Grant scope evidence (`providerTenant.oauth`) | Second PR: decide |
-| Prompt-injection screening findings (codes, no content) | Second PR: decide |
+| Tool catalog from Google's `tools/list` (title, description, schemas, annotations, app view, icons) | Stripped 30 days after Google last listed the tool, and at once when the connection is removed. Name, risk and status stay. An active connection's catalog is marked stale, so the next read lists the tools again |
+| Connection health message and last error (Google failure text) | Cleared 30 days after the last check, and at once when the connection is removed |
+| Tool-call error messages (invocations, call events, approval card) | Cleared 30 days after the call, and at once when access ends (first PR). Status and error code stay |
+| Scope evidence on a revoked grant (`providerTenant.oauth`) | Removed at once. A live grant keeps it: it is the record of the user's current consent, needed to run the grant |
+| Prompt-injection screening findings (labels, no content) | Kept: Paperclip's own classification of a result, not information from Google's access points |
 | `google_pending_revocations` | Already: 30-day hard stop |
 | Activity rows for tool calls (IDs and status only) | Kept: activity log invariant |
 
+The sweep (`google-technical-information.ts`, worker
+`google-technical-information-work.ts`) follows the sleep-aware rule: its next
+deadline is the oldest item plus 30 days. While a Google connection that is
+not removed exists, it is never later than the start of today (UTC) plus 30
+days, a value that stays the same all day. Any item created later is due later
+than that, so no deadline is missed without hooking every gateway path that
+writes an error. With no live Google connection and nothing left to clear it
+schedules nothing. Removing a connection, ending access and a catalog refresh wake it
+through a transaction-aware notification. The idle deadline proof includes the
+same deadline, so a sleeping instance wakes for it. Two partial indexes
+(`tool_invocations` and `tool_call_events` on `connection_id, created_at`
+where `error_message` is set, migration 0507, built concurrently) keep the
+deadline query cheap.
+
 Google tools create no attachments: Drive downloads come back inside the tool
 result (covered above), so there is no byte-copy attachment to delete.
+
+### No training or scraping (checked November 24)
+
+- Product analytics (connector telemetry and browser PostHog) carry no tool
+  arguments or results: connector events send only the app key, domain,
+  transport, status, origin and duration; browser text is masked.
+- Server OpenTelemetry runs only when configured and adds no content.
+- Decision training examples and Feedback exports to Paperclip Labs could
+  carry Google results. Both now leave them out (second PR).
+- No embeddings, vector stores, evaluation datasets or model training use
+  Paperclip data. Tool calls happen only in an agent's task; the catalog is
+  listed when a connection is set up or its cache expires on use.
+
+### Owner question: customer observability export
+
+A company admin can send agent traces to their own OTLP endpoint or to
+Braintrust. Tool content is on by default, so Google results go there too.
+This is the customer's own processing, not Paperclip's, but Braintrust is an
+evaluation platform. Options: keep it (customer's choice; say so in the
+policy), turn tool content off by default for Google tools, or refuse
+Google tool content in that export.
 
 ### Owner question: content agents wrote from Google data
 

@@ -4,25 +4,33 @@ import { eq } from "drizzle-orm";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { agents, companies, companyMemberships, createDb, issues } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryTaskId } from "../telemetry-company-scope.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const calls = vi.hoisted(() => [] as Array<{ event: string; dims: Record<string, unknown>; companyId: string | undefined }>);
 const people = vi.hoisted(() => [] as Array<{ event: string; person: unknown }>);
+const cloudEvents = vi.hoisted(() => [] as Array<{ event: string; properties: unknown; context: unknown }>);
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: () => mockTelemetryClient,
+  trackCloudPostHogEvent: (event: string, properties?: unknown, context?: unknown) => {
+    cloudEvents.push({ event, properties, context });
+  },
 }));
 
 vi.mock("@paperclipai/shared/telemetry", async () => {
   const actual = await vi.importActual<typeof import("@paperclipai/shared/telemetry")>("@paperclipai/shared/telemetry");
   const record = (event: string) => (_client: unknown, dims: Record<string, unknown>) => {
-    calls.push({ event, dims, companyId: scopedTelemetryCompanyId() });
+    // taskId is a Cloud-only context property, not a contract dimension. It is
+    // recorded next to the dimensions so emit-site tests can assert on it.
+    expect(dims).not.toHaveProperty("taskId");
+    const taskId = scopedTelemetryTaskId();
+    calls.push({ event, dims: { ...dims, ...(taskId ? { taskId } : {}) }, companyId: scopedTelemetryCompanyId() });
     people.push({ event, person: scopedTelemetryPerson() ?? null });
   };
   return {
@@ -91,6 +99,7 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
   beforeEach(async () => {
     calls.length = 0;
     people.length = 0;
+    cloudEvents.length = 0;
     companyId = randomUUID();
     agentId = randomUUID();
     await db.insert(companies).values({
@@ -155,6 +164,93 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     expect(sent("task.created")).toEqual([]);
   });
 
+  it("emits Cloud chat.started on the chat owner's first message, not when the chat is created", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", originKind: "onboarding_chat", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    expect(sent("task.created")).toEqual([]);
+    expect(cloudEvents).toEqual([]);
+
+    await issueService(db).addComment(chat.id, "Welcome!", {}, { authorType: "system" });
+    await issueService(db).addComment(chat.id, "Not the owner", { userId: "user-2" });
+    expect(cloudEvents).toEqual([]);
+
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    await issueService(db).addComment(chat.id, "Hi again", { userId: "user-1" });
+    expect(cloudEvents).toEqual([
+      { event: "chat.started", properties: { surface: "onboarding_chat", agent_id: agentId }, context: { userId: "user-1", companyId } },
+    ]);
+  });
+
+  it("still emits chat.started on the first message after the owner cancelled a question card", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", originKind: "onboarding_chat", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId: chat.id, kind: "ask_user_questions", status: "cancelled", resolvedByUserId: "user-1",
+      payload: { version: 1, questions: [] } as never,
+    });
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
+  });
+
+  it("does not treat a headless skip's decision comment as the owner's first message", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    // What a headless one-line reject leaves behind: a user comment recording
+    // the decision, referenced from the skipped card's result.
+    const [decision] = await db.insert(issueComments).values({
+      companyId, issueId: chat.id, authorType: "user", authorUserId: "user-1", body: "Rejected",
+    }).returning();
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId: chat.id, kind: "ask_user_questions", status: "rejected", resolvedByUserId: "user-1",
+      payload: { version: 1, questions: [] } as never,
+      result: { version: 1, outcome: "skipped", answers: [], commentId: decision.id } as never,
+    });
+    expect(cloudEvents).toEqual([]);
+
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
+  });
+
+  it("keeps a first message that resolved a confirmation card as the owner's first turn", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    const first = await issueService(db).addComment(chat.id, "No, do it differently", { userId: "user-1" });
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId: chat.id, kind: "request_confirmation", status: "rejected", resolvedByUserId: "user-1",
+      payload: { version: 1, prompt: "Proceed?" } as never,
+      result: { version: 1, outcome: "rejected", commentId: first.id } as never,
+    });
+    await issueService(db).addComment(chat.id, "Second message", { userId: "user-1" });
+    expect(cloudEvents.map((entry) => entry.event)).toEqual(["chat.started"]);
+  });
+
+  it("emits no chat.started for a first message whose transaction rolls back, or on a task", async () => {
+    const chat = await issueService(db).create(companyId, {
+      title: "Chat with Coder", status: "in_review", conversationState: "waiting",
+      conversationAgentId: agentId, conversationUserId: "user-1", assigneeAgentId: agentId, createdByUserId: "user-1",
+    });
+    await expect(db.transaction(async (tx) => {
+      await issueService(tx as unknown as typeof db).addComment(chat.id, "Hi", { userId: "user-1" }, undefined, tx);
+      throw new Error("rollback");
+    })).rejects.toThrow("rollback");
+    const task = await issueService(db).create(companyId, { title: "Task", createdByUserId: "user-1" });
+    await issueService(db).addComment(task.id, "On a task", { userId: "user-1" });
+    expect(cloudEvents).toEqual([]);
+
+    await issueService(db).addComment(chat.id, "Hi", { userId: "user-1" });
+    expect(cloudEvents).toEqual([
+      { event: "chat.started", properties: { surface: "agent_chat", agent_id: agentId }, context: { userId: "user-1", companyId } },
+    ]);
+  });
+
   it("emits task.completed once per transition to done", async () => {
     const id = await seedIssue({ status: "in_progress" });
     await issueService(db).update(id, { status: "done", actorAgentId: agentId });
@@ -163,8 +259,8 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     await issueService(db).update(id, { status: "done" });
 
     expect(sent("task.completed").map((call) => [call.dims, call.companyId])).toEqual([
-      [{ completedByKind: "agent", isSubtask: false }, companyId],
-      [{ completedByKind: "system", isSubtask: false }, companyId],
+      [{ completedByKind: "agent", isSubtask: false, taskId: id }, companyId],
+      [{ completedByKind: "system", isSubtask: false, taskId: id }, companyId],
     ]);
   });
 
@@ -182,10 +278,10 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     await issueService(db).update(waitingOnCancelled, { status: "blocked", blockedByIssueIds: [cancelledBlocker], actorUserId: "user-1" });
 
     expect(sent("task.blocked").map((call) => call.dims)).toEqual([
-      { blockedReason: "waiting_on_task", blockedByKind: "agent" },
-      { blockedReason: "needs_recovery", blockedByKind: "system" },
-      { blockedReason: "waiting_for_person", blockedByKind: "agent" },
-      { blockedReason: "waiting_on_task", blockedByKind: "user" },
+      { blockedReason: "waiting_on_task", blockedByKind: "agent", taskId: waiting },
+      { blockedReason: "needs_recovery", blockedByKind: "system", taskId: recovering },
+      { blockedReason: "waiting_for_person", blockedByKind: "agent", taskId: forPerson },
+      { blockedReason: "waiting_on_task", blockedByKind: "user", taskId: waitingOnCancelled },
     ]);
   });
 
@@ -206,9 +302,9 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     });
 
     expect(sent("task.blocked").map((call) => [call.dims, call.companyId])).toEqual([
-      [{ blockedReason: "waiting_on_task", blockedByKind: "system" }, companyId],
-      [{ blockedReason: "waiting_for_person", blockedByKind: "system" }, companyId],
-      [{ blockedReason: "needs_recovery", blockedByKind: "system" }, companyId],
+      [{ blockedReason: "waiting_on_task", blockedByKind: "system", taskId: dependent }, companyId],
+      [{ blockedReason: "waiting_for_person", blockedByKind: "system", taskId: ownerWait }, companyId],
+      [{ blockedReason: "needs_recovery", blockedByKind: "system", taskId: recovery }, companyId],
     ]);
   });
 
@@ -231,7 +327,7 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
     await documents.upsertIssueDocument({ issueId: id, key: "notes", format: "markdown", body: "Not a plan", createdByUserId: "user-1" });
 
     expect(sent("plan.created")).toEqual([
-      { event: "plan.created", dims: { createdByKind: "agent", atTaskCreation: false }, companyId },
+      { event: "plan.created", dims: { createdByKind: "agent", atTaskCreation: false, taskId: id }, companyId },
     ]);
   });
 
@@ -244,8 +340,8 @@ describeEmbeddedPostgres("product telemetry emit sites", () => {
       type: "preview_url", provider: "acme-private-deploys", title: "Preview", status: "active",
     });
     expect(sent("artifact.created")).toEqual([
-      { event: "artifact.created", dims: { artifactType: "pull_request", provider: "github", creationFlow: "direct" }, companyId },
-      { event: "artifact.created", dims: { artifactType: "preview_url", provider: "custom", creationFlow: "direct" }, companyId },
+      { event: "artifact.created", dims: { artifactType: "pull_request", provider: "github", creationFlow: "direct", taskId: id }, companyId },
+      { event: "artifact.created", dims: { artifactType: "preview_url", provider: "custom", creationFlow: "direct", taskId: id }, companyId },
     ]);
     expect(JSON.stringify(sent("artifact.created"))).not.toContain("acme");
     expect(people.filter((entry) => entry.event === "artifact.created").map((entry) => entry.person)).toEqual([null, null]);

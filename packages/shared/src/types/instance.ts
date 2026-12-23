@@ -73,7 +73,7 @@ export interface InstanceExperimentalSettings {
   enableApps: boolean;
   /** Exposes chat connector setup and Board surfaces; existing delivery continues when hidden. */
   enableChatConnectors: boolean;
-  /** Show GitHub review bot setup and management independently of chat connectors. */
+  /** @deprecated Compatibility key only. GitHub review bots are always enabled. */
   enableGitHubReviewBots: boolean;
   /** @deprecated Compatibility key only. Assistant connections (MCP) are always enabled. */
   enablePublicMcp: boolean;
@@ -89,9 +89,14 @@ export interface InstanceExperimentalSettings {
   enablePaperclipNotebook: boolean;
   /** Show and allow the built-in Google Workspace connector while its Google verification is pending. */
   enableGoogleWorkspaceConnector: boolean;
+  /** Show and allow the built-in Dreamdata MCP connector while Dreamdata OAuth allowlist approval is pending. */
+  enableDreamdataConnector: boolean;
+  /** Show and allow the self-managed Google Workspace Paperclip Closed Beta connector. */
+  enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
-  enableCases: boolean;
+  /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
+  enableAzureFoundry: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
@@ -111,9 +116,13 @@ export interface InstanceExperimentalSettings {
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
+  /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
+  enableRecords: boolean;
   enableDecisions: boolean;
   /** Show company connection settings and allow contextual fast-response acknowledgements. */
   enableFastResponses: boolean;
+  /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
+  enableDecisionPrioritization: boolean;
   enableGoalsSidebarLink: boolean;
   enableServerInfoDebugView: boolean;
   /** Shows internal Paperclip maintainer tools and observability links. */
@@ -132,6 +141,13 @@ export interface InstanceExperimentalSettings {
    * flipping it later does not change an existing first task.
    */
   enableFirstTaskPlanProposal: boolean;
+  /**
+   * Experimental Paperclip Cloud onboarding starter inference: provides a
+   * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
+   * the tenant server proxy so the user's first agent works out of the box,
+   * then prompts to connect their own subscription when exhausted.
+   */
+  enableCloudTrialInference: boolean;
   autoRestartDevServerWhenIdle: boolean;
   enableWorkspaceBranchReconcileForward: boolean;
   enableWorkspaceDirtyQuarantineRepair: boolean;
@@ -157,6 +173,11 @@ export interface InstanceExperimentalSettings {
    */
   enableMcpTasks: boolean;
   /**
+   * Let a signed-in user start Google Antigravity's native swarm with `/swarm`
+   * at the start of a task comment. Local hosts with a Google sign-in only. Default off.
+   */
+  enableAntigravitySwarm: boolean;
+  /**
    * @deprecated Compatibility-only. Provider WebSocket ingress now follows
    * enableNativeRunner and this value has no runtime effect.
    */
@@ -168,6 +189,18 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
+  /**
+   * Allow agents to attach sandboxed interactive HTML/JS review and decision
+   * surfaces (`request_decision_view`) to task decisions. Agents only receive
+   * the decision view tool when enabled.
+   */
+  enableInteractiveDecisionViews: boolean;
+  /**
+   * Expose the sandboxed `run_paperclip_script` tool (Code Mode) to Paperclip
+   * Runner agents so they can compose multiple Paperclip and connector tool
+   * calls, filter payloads, and reduce results in a single JavaScript step.
+   */
+  enableCodeMode: boolean;
   /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.

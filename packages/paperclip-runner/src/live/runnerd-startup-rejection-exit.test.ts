@@ -2,7 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { createCapabilityRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "./runnerd-codex-transport.js";
+import { CodexAppServerDriver, codexSemanticToolSpecs } from "../drivers/codex/codex-app-server-driver.js";
+import { createCapabilityRunnerdCodexTransport, defaultCapabilityRunnerdBinary, rejectedInitialCatalogCommand } from "./runnerd-codex-transport.js";
 
 const REJECTION = "error creating thread: fs sandbox helper failed: bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
 
@@ -75,6 +76,69 @@ it("gives no exit proof for a runner whose session opened", async () => {
     expect(bundle.transport.runnerExitConfirmed?.()).toBe(false);
   } finally {
     await bundle.transport.close().catch(() => undefined);
+    if (pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already stopped */ } }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("proves a runner whose run.prepare rejected initial_tool_catalog_capacity stopped promptly", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-catalog-rejection-"));
+  const reserved = ["get_identity", "paperclip_search_assigned_tools", "paperclip_call_assigned_tool"]
+    .map(name => ({ name, description: "Required", inputSchema: {} }));
+  const direct = Array.from(
+    { length: 260 - reserved.length - codexSemanticToolSpecs().length },
+    (_, i) => ({ name: `direct_${i}`, description: "Optional tool", inputSchema: {} }),
+  );
+  const identity = {
+    runnerInstanceId: "runner-catalog",
+    environmentLeaseId: "lease-catalog",
+    runId: "00000000-0000-4000-8000-000000000002",
+    normalizedSessionId: "session-catalog",
+    turnId: "turn-catalog",
+    itemId: "item-catalog",
+  };
+  let bundle: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
+  let pid: number | null = null;
+  const driver = new CodexAppServerDriver({
+    taskEnvelope: {
+      schema: "paperclip.skillless_task.v1",
+      objective: "Catalog rejection exit proof.",
+      completionContract: { revision: "catalog-v1", criteria: [] },
+      constraints: [],
+      expectedResultSchema: "paperclip.run_result.v1",
+    },
+    environment: {},
+    dynamicTools: [...reserved, ...direct],
+    transportFactory: () => {
+      bundle = createCapabilityRunnerdCodexTransport({
+        runnerBinary: defaultCapabilityRunnerdBinary(),
+        codexCommand: resolve(import.meta.dirname, "../../runner/target/debug/fake-codex-app-server"),
+        codexArgs: ["--state-file", join(root, "provider.json")],
+        stateDirectory: root,
+        prpIdentity: identity,
+        closeGraceMs: 10_000,
+      });
+      return bundle.transport;
+    },
+  });
+  try {
+    const startedAt = Date.now();
+    const failure = await driver.openSession({
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      workingDirectory: root,
+    }).then(() => null, (error: unknown) => error);
+    const elapsedMs = Date.now() - startedAt;
+    pid = bundle?.evidence().runnerPid ?? null;
+    expect(pid).not.toBeNull();
+    expect(String(failure)).toContain("initial_tool_catalog_capacity");
+    expect((failure as { runnerExitConfirmed?: unknown })?.runnerExitConfirmed).toBe(true);
+    expect(rejectedInitialCatalogCommand(failure, identity, { reserved, direct })).toBeTruthy();
+    expect(bundle?.transport.runnerExitConfirmed?.()).toBe(true);
+    expect(processAbsent(pid!)).toBe(true);
+    expect(elapsedMs).toBeLessThan(5_000);
+  } finally {
+    await bundle?.transport.close().catch(() => undefined);
     if (pid) { try { process.kill(-pid, "SIGKILL"); } catch { /* already stopped */ } }
     await rm(root, { recursive: true, force: true });
   }

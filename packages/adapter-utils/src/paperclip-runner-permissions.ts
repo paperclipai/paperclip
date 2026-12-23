@@ -1,5 +1,5 @@
 export type PaperclipRunnerProvider =
-  "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "acpx" | "openai_dot" | "grok_bot" | "muse" | "cursor_cloud";
+  "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "muse" | "cursor_cloud";
 
 export type CodexPermissionMode = "never" | "on-request" | "untrusted";
 export type OpenCodePermissionMode = "allow" | "ask" | "deny";
@@ -8,13 +8,14 @@ export type AcpxPermissionMode = "approve-all" | "approve-paperclip" | "approve-
 export type PaperclipRunnerPermissionMode =
   CodexPermissionMode | OpenCodePermissionMode | AcpxPermissionMode;
 
-export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS = 300_000;
+export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS = 1_800_000;
 export const PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS = 86_400_000;
 export const PAPERCLIP_RUNNER_DEFAULT_MODELS = {
   codex: "gpt-6.1-sol",
   acpx: "claude-opus-5-5",
   opencode: "openrouter/deepseek/deepseek-v4-flash-0731",
 } as const;
+export const PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL = "grok-4.7" as const;
 
 export interface PaperclipRunnerPermissionOption<
   TMode extends string = string,
@@ -103,6 +104,13 @@ export const PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES = {
     description:
       "AWS AgentCore runs non-interactively under its qualified harness profile and Paperclip policy.",
   },
+  azure_foundry: {
+    configurable: false,
+    defaultMode: "provider-managed",
+    options: [],
+    description:
+      "Microsoft Foundry runs your deployed custom agent over Responses or A2A. Optional scoped Paperclip MCP tools retain company permissions.",
+  },
   grok_bot: { configurable: false, defaultMode: "provider-managed", options: [], description: "Grok Bot uses first-party Paperclip tools and retains its native apps. Grok manages its model; spending, live steering, provider transcript streaming and remote interruption are unavailable." },
   muse: { configurable: false, defaultMode: "provider-managed", options: [], description: "Muse uses the admitted Paperclip tool catalog and its own approved tools. Provider usage is unavailable and remote stop is best effort." },
   openai_dot: { configurable: false, defaultMode: "provider-managed", options: [], description: "Dot uses the admitted Paperclip tool catalog. OpenAI manages its model and other tools; provider usage and global interruption are unavailable." },
@@ -151,6 +159,7 @@ export function isPaperclipRunnerProvider(
     value === "opencode" ||
     value === "claude_managed" ||
     value === "aws_agentcore" ||
+    value === "azure_foundry" ||
     value === "acpx" || value === "openai_dot" || value === "grok_bot" || value === "muse" || value === "cursor_cloud"
   );
 }
@@ -190,12 +199,41 @@ export function resolvePaperclipRunnerModel(
     : PAPERCLIP_RUNNER_DEFAULT_MODELS[provider];
 }
 
-export function resolvePaperclipRunnerIdleTimeoutMs(value: unknown): number {
-  return typeof value === "number" &&
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV = "PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS";
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS = 30_000;
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS = 1_800_000;
+
+export function resolveDefaultPaperclipRunnerIdleTimeoutMs(
+  env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {},
+): number {
+  const raw = env[PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  }
+  return Math.min(
+    PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS,
+    Math.max(PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS, parsed),
+  );
+}
+
+export function resolvePaperclipRunnerIdleTimeoutMs(
+  value: unknown,
+  defaultMs = PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS,
+): number {
+  if (
+    typeof value === "number" &&
     Number.isSafeInteger(value) &&
     value > 0 &&
     value <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
-    ? value
+  ) {
+    return value;
+  }
+  return Number.isSafeInteger(defaultMs) &&
+    defaultMs > 0 &&
+    defaultMs <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
+    ? defaultMs
     : PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
 }
 
@@ -233,7 +271,7 @@ export function paperclipRunnerTransitionConfig(
   const converted: Record<string, unknown> = {
     provider,
     model: provider === "acpx" && previousAdapterType === "grok_local"
-      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : "grok-4.7"
+      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL
       : provider === "acpx" && previousAdapterType === "pi_local"
       ? typeof previousModel === "string" ? previousModel.trim() : ""
       : resolvePaperclipRunnerModel(
@@ -268,7 +306,7 @@ export const PAPERCLIP_RUNNER_ACPX_PROFILES = Object.freeze([
   { value: "copilot", label: "GitHub Copilot", qualified: true, credentialEnvironment: ["COPILOT_GITHUB_TOKEN"] },
   { value: "pi", label: "Pi", qualified: true, credentialEnvironment: ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"] },
   { value: "kimi", label: "Kimi Code", qualified: true, credentialEnvironment: ["KIMI_API_KEY"] },
-  { value: "antigravity", label: "Google Antigravity", qualified: false, credentialEnvironment: ["GEMINI_API_KEY"] },
+  { value: "antigravity", label: "Google Antigravity", qualified: true, credentialEnvironment: ["GEMINI_API_KEY"] },
 ] as const);
 
 /** Exact Pi native thinking levels; aliases that silently clamp are not configuration. */

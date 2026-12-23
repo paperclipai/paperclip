@@ -6,6 +6,8 @@ export const MAX_ENVIRONMENT_TASK_FILE_BYTES = 10 * 1024 * 1024;
 const taskFilePath = z.string().min(1).max(2000).refine(value =>
   !/[\\\u0000-\u001f\u007f]/u.test(value) && !/^[a-z][a-z0-9+.-]*:/iu.test(value) &&
   value.replace(/^\//u, "").split("/").every(part => part !== "" && part !== "." && part !== ".."), "Expected a canonical task file path");
+// write_file targets only the task's prepared workspace, so absolute paths are never valid.
+const workspaceFilePath = taskFilePath.refine(value => !value.startsWith("/"), "Expected a workspace-relative path");
 // Provider IDs are opaque; providers validate their own addressing constraints.
 const providerId = z.string().min(1);
 // PRP identity.schema.json stableId.
@@ -59,12 +61,26 @@ export type PluginEnvironmentTaskConfiguredEnvironment = z.infer<typeof environm
 export const ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS = {
   grok: [["XAI_API_KEY"]],
   copilot: [["COPILOT_GITHUB_TOKEN"]],
-  opencode: [["OPENROUTER_API_KEY"], ["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY"]],
+  opencode: [
+    ["OPENROUTER_API_KEY"],
+    ["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY"],
+    ["PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN"],
+    ["GEMINI_API_KEY"],
+    ["GOOGLE_GENERATIVE_AI_API_KEY"],
+    ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+    ["OPENAI_API_KEY"],
+    ["ANTHROPIC_API_KEY"],
+    ["XAI_API_KEY"],
+    ["GROQ_API_KEY"],
+    ["OPENCODE_API_KEY"],
+  ],
+  antigravity: [["GEMINI_API_KEY"], ["PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET"]],
 } as const satisfies Record<string, readonly (readonly string[])[]>;
 export type PluginEnvironmentTaskCredentialProvider = keyof typeof ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS;
+const providerNames = Object.keys(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS) as [PluginEnvironmentTaskCredentialProvider, ...PluginEnvironmentTaskCredentialProvider[]];
 const providerCredential = z.object({
   type: z.literal("provider-env"),
-  provider: z.enum(["grok", "copilot", "opencode"]),
+  provider: z.enum(providerNames),
   environment: z.record(z.string(), credentialValue),
 }).strict().superRefine((credential, ctx) => {
   const names = Object.keys(credential.environment).sort();
@@ -74,20 +90,58 @@ const providerCredential = z.object({
   }
 });
 
+export const ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS = ["codex", "grok", "antigravity"] as const;
+export type PluginEnvironmentTaskAuthFileProvider = typeof ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS[number];
+
 /** Only provider authentication is transferred. Paths and executable settings remain provider-owned. */
 export const environmentTaskCredentialSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("codex-auth-json"), authJson: credentialValue }).strict(),
+  z.object({ type: z.literal("auth-file"), provider: z.enum(ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS), content: credentialValue }).strict(),
   z.object({ type: z.literal("claude-env"), environment: claudeCredentialEnvironment }).strict(),
   providerCredential,
 ]);
 export type PluginEnvironmentTaskCredential = z.infer<typeof environmentTaskCredentialSchema>;
 
+const assetDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const assetFiles = z.array(z.object({
+  path: z.string().min(1), sha256: assetDigest, mode: z.number().int().nonnegative(), size: z.number().int().nonnegative(),
+}).strict()).max(10_000);
+// Matches the Runner's authorized RuntimeSkillPackage. The index always addresses
+// requirements.runtimeContext.skills, including when only a subset is offered.
+const skillPackage = z.object({
+  index: z.number().int().nonnegative(), versionId: providerId, digest: assetDigest,
+  fileCount: z.number().int().positive(), totalBytes: z.number().int().nonnegative(),
+  archiveSha256: assetDigest, archiveBytes: z.number().int().positive(),
+  wrapper: z.string().optional(), policy: z.string().optional(),
+}).strict();
+
+const assetDirectory = z.object({ files: assetFiles, rootPath: providerId }).strict();
+const archive = z.object({ archiveSha256: assetDigest, path: z.string().min(1) }).strict();
+
+/** Ephemeral delivery information, excluded from launch identity and persisted requirements. */
+export const environmentTaskAssetsSchema = z.discriminatedUnion("version", [
+  z.object({
+    version: z.literal(1),
+    instructions: assetDirectory,
+    skills: z.array(z.union([assetDirectory, z.object({ files: assetFiles, package: skillPackage }).strict()])),
+    archives: z.array(archive).optional(),
+  }).strict(),
+  z.object({
+    version: z.literal(2),
+    instructions: assetDirectory,
+    skills: z.array(z.union([assetDirectory, z.object({ package: skillPackage }).strict()])),
+    // Only requested archives carry an inventory, relative to the package root.
+    archives: z.array(archive.extend({ files: assetFiles })).optional(),
+  }).strict(),
+]);
+export type PluginEnvironmentTaskAssets = z.infer<typeof environmentTaskAssetsSchema>;
+
 /** Runner owns this versioned data contract. The plugin resolves its execution-host locations. */
 export const environmentRunnerLaunchRequirementsSchema = z.object({
   schema: z.literal("paperclip.runner.launch-requirements.v1"),
   identity: durableIdentity,
-  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore"]),
+  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore", "openai_dot", "grok_bot", "muse"]),
   model: z.string().min(1).nullable(), instructions: z.string().max(1024 * 1024),
+  /** During prepare, roots are readable on the worker host except for explicitly offered package slots. */
   runtimeContext: z.record(z.string(), z.unknown()).nullable(),
   settings: z.object({ acpxAgent: identifier.optional(), acpxMode: z.string().optional(),
     acpxPermissionMode: z.enum(["approve-all", "approve-paperclip", "approve-reads", "deny-all"]).optional(),
@@ -111,8 +165,10 @@ const preparedLaunch = z.object({ configurationId: providerId.max(1024),
 /** One plugin-provided Runner execution attempt with a PRP connection. Secrets are transient RPC input. */
 export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("describe") }).strict(),
+  z.object({ kind: z.literal("read_external_provider_state"), identity: durableIdentity }).strict(),
   z.object({ kind: z.literal("copilot_metadata"), token: credentialValue, model: z.string().min(1).max(1024).optional() }).strict(),
   z.object({ kind: z.literal("prepare"), requirements: environmentRunnerLaunchRequirementsSchema,
+    assets: environmentTaskAssetsSchema.optional(),
     githubBroker: githubBroker.optional(),
     recovery: preparedLaunch.optional(), resumeFrom: providerId.optional(),
     priorIdentity: durableIdentity.optional(), accountIdentity: z.string().min(1).max(1024).optional(),
@@ -160,6 +216,20 @@ export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
     path: taskFilePath, maxBytes: z.number().int().positive().max(MAX_ENVIRONMENT_TASK_FILE_BYTES),
     projectIds: z.array(z.string().uuid()).max(64).refine(ids => new Set(ids).size === ids.length, "Duplicate project IDs"),
   }).strict(),
+  /**
+   * Create one verified file in the active task's workspace. `create` never replaces an
+   * existing file: identical bytes answer `identical`, anything else `conflict`. `verify`
+   * only compares an existing file, for a retry whose earlier outcome is unknown. A provider
+   * answers `verify` only after every earlier `create` for the same task and path has
+   * published or can no longer publish, so `missing` is final.
+   */
+  z.object({ kind: z.literal("write_file"), identity: durableIdentity,
+    path: workspaceFilePath, mode: z.enum(["create", "verify"]),
+    base64: z.string().min(1).max(4 * Math.ceil(MAX_ENVIRONMENT_TASK_FILE_BYTES / 3)),
+    byteSize: z.number().int().positive().max(MAX_ENVIRONMENT_TASK_FILE_BYTES),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    projectIds: z.array(z.string().uuid()).max(64).refine(ids => new Set(ids).size === ids.length, "Duplicate project IDs"),
+  }).strict(),
   z.object({ kind: z.literal("read_state"), identity: durableIdentity, resumeFrom: providerId.optional() }).strict(),
   z.object({ kind: z.literal("archive_state"), priorIdentity: durableIdentity,
     archiveKey: z.string().regex(/^[a-f0-9]{24}$/), resumeFrom: providerId }).strict(),
@@ -190,6 +260,8 @@ export const environmentTaskOperationSchema = z.discriminatedUnion("kind", [
 const runnerArtifact = z.object({ version: z.string().min(1), digest: z.string().regex(/^sha256:[a-f0-9]{64}$/) }).strict();
 
 export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("missing_skill_packages"), taskId: providerId,
+    missing: z.array(z.number().int().nonnegative()).nonempty() }).strict(),
   z.object({ kind: z.literal("accepted"), taskId: providerId }).strict(),
   z.object({ kind: z.literal("admission_rejected"), taskId: providerId,
     reason: z.enum(["session_state_unavailable", "account_binding_mismatch"]) }).strict(),
@@ -212,6 +284,12 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     byteSize: z.number().int().nonnegative().max(MAX_ENVIRONMENT_TASK_FILE_BYTES),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
   }).strict(),
+  /** `created` and `identical` describe the file now at the path; the others leave it untouched. */
+  z.object({ kind: z.literal("file_write"), taskId: providerId,
+    outcome: z.enum(["created", "identical", "conflict", "missing"]),
+    byteSize: z.number().int().nonnegative().max(MAX_ENVIRONMENT_TASK_FILE_BYTES).optional(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }).strict(),
   z.object({ kind: z.literal("state"), taskId: providerId, state: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ kind: z.literal("prepared"), taskId: providerId, launch: preparedLaunch, projectAuthCheckAtSubmit: z.literal(true).optional(),
     projectAuthChecked: z.literal(true).optional() }).strict(),
@@ -223,6 +301,7 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     releaseResumeVersion: z.literal(1).optional(),
     sessionHandoffVersion: z.literal(1).optional(),
     launchPreparationVersion: z.literal(1).optional(),
+    externalProviderBridgeVersion: z.literal(1).optional(),
     executionContextVersion: z.literal(1).optional(),
     /** Each version attests stopped-source recovery for its provider independently. */
     codexSourceRecoveryVersion: z.literal(1).optional(),
@@ -230,6 +309,7 @@ export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
     freshWorkspaceVersion: z.literal(1).optional(),
     projectAuthCheckVersion: z.literal(1).optional(),
     workspaceFileReadVersion: z.literal(1).optional(),
+    workspaceFileWriteVersion: z.literal(1).optional(),
     githubCredentialBrokerVersion: z.literal(1).optional(),
     configuredEnvironmentVersion: z.literal(1).optional(),
     resumeLaunchInputsVersion: z.literal(1).optional(),
@@ -296,6 +376,17 @@ export interface PluginEnvironmentTaskParams extends Omit<PluginEnvironmentDrive
 /** An accepted stop is not proof of process termination. */
 export function parseEnvironmentTaskResult(operation: PluginEnvironmentTaskOperation, taskId: string, value: unknown): PluginEnvironmentTaskResult {
   const result = environmentTaskResultSchema.parse(value);
+  if (result.kind === "missing_skill_packages") {
+    const offer = operation.kind === "prepare" && operation.assets;
+    if (!offer || offer.archives || result.taskId !== taskId || new Set(result.missing).size !== result.missing.length
+      || result.missing.some(index => {
+        const skill = offer.skills[index];
+        return !skill || !("package" in skill) || skill.package.index !== index;
+      })) {
+      throw new Error("Invalid plugin skill package request");
+    }
+    return result;
+  }
   if (operation.kind === "ensure_ownership") {
     if (result.kind !== "ownership" || result.taskId !== taskId || result.operationId !== operation.operationId ||
         result.targetGeneration !== operation.targetGeneration) {
@@ -303,7 +394,7 @@ export function parseEnvironmentTaskResult(operation: PluginEnvironmentTaskOpera
     }
     return result;
   }
-  const expected = operation.kind === "release" ? "released" : operation.kind === "resume" ? "resume" : operation.kind === "read_file" ? "file" : operation.kind === "describe" ? "description" : operation.kind === "prepare" ? "prepared" : operation.kind === "check_project_auth" ? "project_auth" : ["read_state", "archive_state"].includes(operation.kind) ? "state" : ["status", "connection", "credentials", "copilot_metadata"].includes(operation.kind) ? operation.kind : "accepted";
+  const expected = operation.kind === "release" ? "released" : operation.kind === "resume" ? "resume" : operation.kind === "read_file" ? "file" : operation.kind === "write_file" ? "file_write" : operation.kind === "describe" ? "description" : operation.kind === "prepare" ? "prepared" : operation.kind === "check_project_auth" ? "project_auth" : ["read_state", "read_external_provider_state", "archive_state"].includes(operation.kind) ? "state" : ["status", "connection", "credentials", "copilot_metadata"].includes(operation.kind) ? operation.kind : "accepted";
   const rejectedSubmit = operation.kind === "submit" && result.kind === "admission_rejected";
   if (result.taskId !== taskId || (result.kind !== expected && !rejectedSubmit)) throw new Error("Invalid plugin-provided Runner execution response");
   if (operation.kind === "resume" && result.kind === "resume" && operation.runner && result.outcome === "resumed" && !result.runner) {

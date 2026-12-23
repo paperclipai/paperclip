@@ -1,4 +1,5 @@
 import express from "express";
+import pino from "pino";
 import request from "supertest";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -9,6 +10,9 @@ import { isTransientStorageError, publishRetainedUiAssetsAtStartup, retainedUiAs
 import type { StorageProvider } from "../storage/types.js";
 import { staticUiFiles } from "../middleware/static-ui.js";
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "../middleware/idle-admission.js";
+import { createHttpLogger } from "../middleware/logger.js";
+import { authorizationReadScope } from "../services/authorization-read-scope.js";
+import { postHogRequestContextMiddleware } from "../services/posthog-direct/request-context.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
 const roots: string[] = [];
@@ -194,4 +198,29 @@ it("stops starting new assets after one collides, and still refuses the build", 
   provider.putObjectConditional = input => { writes++; return put(input); };
   await expect(retainedUiAssets(provider, { concurrency: 2 }).publish(root)).rejects.toThrow("collides");
   expect(writes).toBeLessThan(30);
+});
+
+it("streams retained assets through the global request middleware chain without emitting MaxListenersExceededWarning", async () => {
+  const root = await directory(), { provider } = storage();
+  await fs.writeFile(path.join(root, "chunk-retained.js"), "export const retained = true;");
+  const retained = retainedUiAssets(provider);
+  await retained.publish(root);
+  const app = express();
+  app.use(idleAdmissionMiddleware);
+  app.use(createHttpLogger(pino({ level: "silent" })));
+  app.use(postHogRequestContextMiddleware());
+  app.use(authorizationReadScope);
+  app.use("/assets", retained.serve);
+  const warnings: Error[] = [];
+  const onWarning = (warning: Error) => {
+    if (warning.name === "MaxListenersExceededWarning") warnings.push(warning);
+  };
+  process.on("warning", onWarning);
+  try {
+    await request(app).get("/assets/chunk-retained.js").expect(200).expect("export const retained = true;");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(warnings).toEqual([]);
+  } finally {
+    process.off("warning", onWarning);
+  }
 });

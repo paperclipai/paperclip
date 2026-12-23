@@ -1,8 +1,11 @@
 import { explicitTaskSkillNames } from "../contracts/runtime-context.js";
+import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { CODEX_SKILLLESS_BASE_INSTRUCTIONS } from "../contracts/codex.js";
+import { antigravitySwarmHandInInstructions, isAntigravitySwarmRoute } from "../drivers/acpx/antigravity-swarm-route.js";
 import { NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V6, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V8, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10, type NativeExecutionInput } from "../contracts/native-execution.js";
+import { NativeProviderStateIncompatibleError } from "../contracts/native-session-backend.js";
 import {
   type NativeRuntimeContextSnapshot,
   type NativeSkillInput,
@@ -20,15 +23,10 @@ export function nativeRunAttachReservedBytes(input: NativeExecutionInput): numbe
   }
 }
 
-export function nativeSystemInstructions(input: NativeExecutionInput): string {
-  if (!("runtimeContext" in input)) return CODEX_SKILLLESS_BASE_INSTRUCTIONS;
-  const configuredRoot = resolve(
-    input.runtimeContext.instructions.bundle.rootPath,
-  );
+function readContainedUtf8File(rootPath: string, relativeEntryPath: string): { content: Buffer; text: string } {
+  const configuredRoot = resolve(rootPath);
   const bundleRoot = realpathSync(configuredRoot);
-  const entryPath = realpathSync(
-    resolve(configuredRoot, input.runtimeContext.instructions.entryPath),
-  );
+  const entryPath = realpathSync(resolve(configuredRoot, relativeEntryPath));
   const pathFromRoot = relative(bundleRoot, entryPath);
   if (
     pathFromRoot === ".." ||
@@ -37,7 +35,61 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
   ) {
     throw new Error("native_runtime_context_entry_outside_bundle");
   }
-  const entry = readFileSync(entryPath, "utf8");
+  const content = readFileSync(entryPath);
+  return { content, text: content.toString("utf8") };
+}
+
+function singleFileBundleDigestMatches(entryPath: string, content: Buffer, expectedDigest: string): boolean {
+  const normalizedPath = entryPath.replaceAll("\\", "/");
+  const contentHash = createHash("sha256").update(content).digest("hex");
+  const digest = createHash("sha256")
+    .update(JSON.stringify([{ path: normalizedPath, sha256: contentHash, mode: 0o444, size: content.byteLength }]))
+    .digest("hex");
+  return digest === expectedDigest;
+}
+
+function readVerifiedWorkingCopyEntry(
+  instructions: NativeRuntimeContextSnapshot["instructions"],
+): string | null {
+  const workingCopy = instructions.workingCopy;
+  if (!workingCopy || instructions.bundle.fileCount !== 1) return null;
+  try {
+    const { content, text } = readContainedUtf8File(workingCopy.rootPath, workingCopy.entryPath);
+    if (content.byteLength !== instructions.bundle.totalBytes) return null;
+    if (!singleFileBundleDigestMatches(instructions.entryPath, content, instructions.bundle.digest)) return null;
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+export function nativeSystemInstructions(input: NativeExecutionInput): string {
+  if (!("runtimeContext" in input)) return CODEX_SKILLLESS_BASE_INSTRUCTIONS;
+  let entry: string;
+  try {
+    entry = readContainedUtf8File(
+      input.runtimeContext.instructions.bundle.rootPath,
+      input.runtimeContext.instructions.entryPath,
+    ).text;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      const recovered = readVerifiedWorkingCopyEntry(input.runtimeContext.instructions);
+      if (recovered !== null) {
+        entry = recovered;
+      } else {
+        throw new NativeProviderStateIncompatibleError(
+          `native_runtime_context_instructions_missing: ${(error as Error).message}`,
+          { cause: error },
+        );
+      }
+    } else {
+      throw error;
+    }
+  }
+  if (input.provider.kind === "acpx" && isAntigravitySwarmRoute(input.provider.agent, input.provider.mode)) {
+    return composeNativeSystemInstructions(input.runtimeContext,
+      [entry.trim(), antigravitySwarmHandInInstructions(input.completionContract.contract)].filter(Boolean).join("\n\n"));
+  }
   if (input.provider.kind === "muse") {
     return ["You are running as a named Paperclip agent. Complete the assigned task, follow the attached agent instructions, and use the admitted Paperclip catalog for coordination. Record durable text deliverables with write_document. When work depends on another task, preserve the existing dependencies with set_dependencies and report the concrete blocker through paperclip_block. Follow each tool's approval and completion rules.", entry.trim(),
       "Use the private Muse client's operation command for the admitted first-party Paperclip task and document catalog. Use your own approved tools for external work. Paperclip supplies no connector credentials or filesystem command grants. Keep all Paperclip data within this connection's company, agent, and current task. Use the client's ask command for questions; persist the exact saved answer into this run's continuation before consuming its input receipt. Pending or unconsumed answers block completion. Invoke paperclip_finish or paperclip_block through the native tool catalog, then submit that exact accepted report with the client's finish command."].join("\n\n");
@@ -133,7 +185,7 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
     ];
   }
   return [
-    "Use only the assigned skills and provider-native tools.",
+    "Use the assigned skills and provider-native tools; when search_skills and load_skill are advertised, you may also discover and load additional company library skills on demand.",
     ...(input.runtimeContext.instructions.workingCopy ? [
       input.runtimeContext.instructions.workingCopy.kind === "agent_files"
         ? `For this turn, AGENT_HOME is ${input.runtimeContext.instructions.workingCopy.rootPath}. This replaces any prior turn's agent directory path. It contains your instructions and persistent personal files, separate from the task working directory. Changes save after the provider stops; check the save receipt.`

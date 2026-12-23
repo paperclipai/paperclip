@@ -60,6 +60,13 @@ layer does not get that configuration, so it cannot derive the harness from
 `paperclip_runner`. The emitter sends the resolved value raw. It does not fall
 back to `other`.
 
+For a Paperclip runner agent backed by a hired Microsoft Foundry Hosted Agent
+(`provider: "azure_foundry"`), `agentHarnessType()` resolves the closed literal
+`azure_foundry` on `agent.task_run` and `agent.task_completed`. Foundry project
+endpoints, agent names, conversation identifiers, connection identifiers,
+credentials, and prompt or response content are never emitted in telemetry
+dimensions.
+
 If a dimension is privacy-protected before emission, emit only the protected
 value and its matching public marker as defined by the typed helper or generated
 contract. Do not emit private source material in telemetry dimensions.
@@ -95,7 +102,13 @@ credentials, tool arguments, and tool results stay out of those events.
 `interaction.created` records the interaction kind and whether the create
 request used a deprecated resolver-policy alias. It does not record the prompt,
 title, options, questions, target identifier, creator identifier, or resolver
-identifier.
+identifier. It is sent after the writing transaction commits. On Cloud direct
+delivery only, it is attributed to the task's person (the task creator, else
+its responsible user) and carries the Cloud-only `task_id` (see "Cloud Direct
+Delivery"). Only that path reads the two user ids, with a primary-key lookup in
+a savepoint, so a failed read only drops the person and never rolls back the
+interaction. Self-hosted installs make no extra read, and their collector
+payload is unchanged.
 
 `interaction.resolved` records the low-cardinality interaction outcome defined
 in the generated contract. Its `legacy_inherited_restriction` dimension is
@@ -118,6 +131,10 @@ for their exact dimensions and optionality.
 `agent.task_run` records one terminal state for one agent run: `succeeded`,
 `interrupted`, `failed`, `cancelled`, or `timed_out`. Emit it once per run, at
 the run's terminal transition. Do not emit it for a run that is still active.
+Every path that writes a run into a terminal state — including legacy heartbeat
+finalization, native session failure settlement, native restart recovery,
+execution-control reconciliation, and operator-contained native owner release —
+must emit `agent.task_run` once after commit without blocking run settlement.
 
 The event's `task_id` dimension is optional and privacy-protected. Never emit
 the raw task id. Pass the raw id to `trackAgentTaskRun()` in `events.ts`. The
@@ -147,6 +164,21 @@ Every runner harness is in the generated `adapter_type` enum. A test in
 `server/src/__tests__/agent-task-run-telemetry.test.ts` fails when a runner
 harness is missing from the contract. Add it to the telemetry-backend schema
 first, then copy the regenerated contract here.
+
+`agent.task_completed` records one task completion when an agent moves a task
+from a non-`done` status into `done`. The REST issue update route, the native
+status decision committer (`commitNativeStatusDecision` via
+`emitAgentTaskCompleted`), and agent-accepted `native_completion_review`
+interaction approvals (`issue-thread-interactions.ts`) emit this event once per
+committed transition into `done`. Native and interaction completion paths start
+the emit after the transaction commits without awaiting it, so telemetry lookups
+never block or fail run finalization. A rolled-back transaction, a replayed
+native decision (`replayed: true`), or a commit on a task that is already `done`
+(for example, already closed by the issue route) emits nothing. Native and
+interaction completion paths send the same dimensions as the issue route,
+including `telemetryAdapterType()` for Paperclip runner harnesses and
+`withTelemetryActor()` / `resolveTelemetryPerson()` for Cloud company and person
+attribution.
 
 ## Product Lifecycle Events
 
@@ -279,15 +311,31 @@ exposes the `TelemetryTransport` seam on `TelemetryClient`:
   event carries `attributed_via`: `request`, `task_creator`, `task_assigner`,
   `run_owner`, or `none`. The collector path never reads this scope, so the
   self-hosted envelope does not change.
+- `task_id` and `run_id` are Cloud-only direct properties, like `stack_id` and
+  `stack_url`. They are not in the generated contract as direct context fields.
+  The emit sites for `task.completed`, `task.blocked`, `plan.created`,
+  `artifact.created`, and `interaction.created` put the task's id in the same
+  scope (`withTelemetryActor({ companyId, person, taskId }, fn)`, through
+  `emitAfterCommit` in `server/src/services/product-telemetry.ts`).
+  `emitAgentTaskRun` in `server/src/services/agent-task-run-telemetry.ts` puts
+  the run's id in the same scope (`withTelemetryActor({ companyId, person,
+  runId }, fn)`). `buildPostHogDirectEvent` adds `task_id`, `run_id`, and the
+  stack's canonical origin `stack_url` (kept in sync with Cloud runtime
+  identity claims) so a Cloud event can be linked to its stack, task, and run,
+  and folds scoped `task_id` / `run_id` into the deterministic PostHog uuid.
+  The collector path never reads this scope or `stack_url`, so self-hosted
+  installs send no `run_id`, no `stack_url`, and no extra `task_id`.
 
 Cloud is Paperclip's own service under the Cloud terms, so its events carry
-real identifiers: raw agent and task ids, the stack id, and the company and
-acting user ids when known. Event names, dimension names, metadata keys, the
-deterministic event uuid, and enum fallback normalization stay the same as the
-collector path, so existing insights keep working. Request headers from the
-browser SDK only link an event to a browser session. They never set identity
-or grant access. Do not use this path to send fields that are not in the
-generated contract.
+real identifiers: raw agent, task, and run ids, the stack id and stack URL, and
+the company and acting user ids when known. Event names, dimension names,
+metadata keys, the deterministic event uuid, and enum fallback normalization
+stay the same as the collector path, so existing insights keep working. Request
+headers from the browser SDK only link an event to a browser session. They
+never set identity or grant access. Do not use this path to send fields that
+are not in the generated contract, other than the Cloud-only context properties
+described above (`stack_id`, `stack_url`, `company_id`, `user_id`,
+`attributed_via`, `task_id`, `run_id`).
 
 On each start, a Cloud server with direct delivery also sends one
 `cloud.workspace_started` event and a workspace `$groupidentify`, straight
@@ -399,12 +447,32 @@ no token material or PII, assign it to `operational_enum_count` in
 `EVENT_RETENTION_CLASS`. If no existing class fits, define a new class in
 `RETENTION_DAYS` and document it here.
 
-## GitHub-synced skills
+## Skills Surface Events
 
-The legacy import endpoint retains `skill.imported` with its existing `source_type`.
-For source-managed GitHub skills, `skill_ref` is omitted, including public sources:
-the saved repository may be private and its key contains user-authored names.
-Source discovery, selection, and refresh add no first-party telemetry events.
-Repository URLs, paths, commits, connection IDs, names, and file contents stay out
-of these telemetry dimensions. Review this suppression in privacy review alongside
-changes to the legacy import caller; the event schema and envelope are unchanged.
+`skill.catalog_viewed`, `skill.catalog_installed`, `skill.created`, `skill.updated`,
+`skill.forked`, `skill.deleted`, `skill.searched`, `skill.agent_synced`,
+`skill.studio_action`, `skill.source_action`, and `skill.used` measure usage of
+the Paperclip Skills Store, company skills library, Skills Studio, skill sources,
+and agent runtime skill access. The server emits all of them through
+`server/src/services/skill-telemetry.ts`.
+
+Privacy rules for skills telemetry:
+
+- `catalog_skill_slug` is emitted **only** for verified first-party Paperclip
+  skills: entries whose `sourceType` is `catalog` with a `catalogId` present in
+  `@paperclipai/skills-catalog`, or server-protected bundled runtime skills
+  (`metadata.sourceKind === "paperclip_bundled"` under `paperclipai/paperclip/`).
+  All user-authored, forked, local, GitHub, URL, skills.sh, and MCP skill names
+  omit `catalog_skill_slug` so customer skill names never leave the installation.
+- `skill.searched` records only booleans (`has_query`, `has_category_filter`),
+  the search surface, and the integer `result_count`. Search query strings never
+  leave the process.
+- `skill.studio_action` and `skill.source_action` record only enums and counts.
+  Test input prompts, templates, comment bodies, file paths, repository URLs,
+  branches, and commits never leave the process.
+- The legacy import endpoint retains `skill.imported` with its existing
+  `source_type`. For source-managed GitHub skills and project workspace scans,
+  `skill_ref` is omitted so private repository or local skill names never leave
+  the installation.
+- All 11 new skills events are assigned to `operational_enum_count` (90 days) in
+  `retention.ts`.

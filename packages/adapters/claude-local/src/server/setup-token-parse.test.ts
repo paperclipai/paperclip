@@ -283,6 +283,20 @@ describe("parseSetupTokenPrompt", () => {
     expect(result?.url).toBe(shortCode);
   });
 
+  it("accepts the claude 2.1.333+ opaque short authorization URL", () => {
+    const opaqueUrl = "https://claude.ai/oauth/authorize?IQ2RDWoHouqywHRo76dCv-ms1Qxya8PGzuNNvHH1OX8o";
+    const result = parseSetupTokenPrompt(completeOutput(opaqueUrl));
+    expect(result).not.toBeNull();
+    expect(result?.url).toBe(opaqueUrl);
+  });
+
+  it("rejects opaque authorization URLs that are too short or contain an API key prefix", () => {
+    expect(parseSetupTokenPrompt(completeOutput("https://claude.ai/oauth/authorize?tooshort"))).toBeNull();
+    expect(
+      parseSetupTokenPrompt(completeOutput("https://claude.ai/oauth/authorize?sk-ant-api03-1234567890abcdef1234567890")),
+    ).toBeNull();
+  });
+
   it("returns null for an empty code value", () => {
     const emptyCode = CLAUDE_COM_URL.replace(`code=${CODE}`, "code=");
     expect(parseSetupTokenPrompt(completeOutput(emptyCode))).toBeNull();
@@ -767,6 +781,21 @@ describe("parseSetupTokenCredential", () => {
 
   it("returns null when the after-anchor is absent", () => {
     const text = [SETUP_TOKEN_BEFORE_ANCHOR, "", FULL_TOKEN].join("\n");
+    expect(parseSetupTokenCredential(text)).toBeNull();
+  });
+
+  it.each(["less than a day", "1 day", "364 days", "365 days", "366 days", "11 months", "1 year"])("reads the token when the before-anchor says it is valid for %s", (validity) => {
+    const text = [`Your OAuth token (valid for ${validity}):`, "", FULL_TOKEN, "", SETUP_TOKEN_AFTER_ANCHOR].join("\n");
+    expect(parseSetupTokenCredential(text)).toBe(FULL_TOKEN);
+  });
+
+  it("returns null when the before-anchor line carries extra prose", () => {
+    const text = ["Your OAuth token (valid for 1 year): keep it", "", FULL_TOKEN, "", SETUP_TOKEN_AFTER_ANCHOR].join("\n");
+    expect(parseSetupTokenCredential(text)).toBeNull();
+  });
+
+  it("returns null when two before-anchor lines with different validity appear", () => {
+    const text = ["Your OAuth token (valid for 1 year):", "Your OAuth token (valid for 365 days):", FULL_TOKEN, SETUP_TOKEN_AFTER_ANCHOR].join("\n");
     expect(parseSetupTokenCredential(text)).toBeNull();
   });
 

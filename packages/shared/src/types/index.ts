@@ -1,3 +1,11 @@
+export {
+  COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
+  DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
+  type ComputerFileUploadContentEncoding,
+  type ComputerFileUploadTarget,
+  type CreateComputerFileUploadSessionResponse,
+  type CommitComputerFileUploadResponse,
+} from "./computer-file-upload.js";
 export { decisionEffectTargetIssueIds } from "./decision.js";
 export { WORKSPACE_SOURCE_VERIFICATION_REASONS, type WorkspaceSourceVerificationFailure,
   type WorkspaceSourceInspection } from "./workspace-source-verification.js";
@@ -11,6 +19,7 @@ export {
 } from "./native-finalization.js";
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,
@@ -22,6 +31,8 @@ export type {
 } from "./connection-intent.js";
 export type {
   Company,
+  CompanyStopStatus,
+  CompanyStopUnconfirmedLease,
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
 } from "./company.js";
@@ -64,6 +75,8 @@ export type {
   AttentionTaskIndex,
   AttentionFeedView,
   AttentionItem,
+  AttentionProviderLimit,
+  AttentionRunHistoryEntry,
   AttentionItemDetail,
   AttentionItemDismissal,
   AttentionFeedQuery,
@@ -73,6 +86,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -156,19 +171,10 @@ export type {
   BackupRetentionPolicy,
 } from "./instance.js";
 export type {
-  SmokeLabServiceStatus,
-  SmokeRun,
   SmokeRunStatus,
-  SmokeRunStep,
   SmokeRunStepPath,
   SmokeRunStepStatus,
   SmokeRunTrigger,
-} from "./smoke-lab.js";
-export {
-  SMOKE_RUN_STATUSES,
-  SMOKE_RUN_STEP_PATHS,
-  SMOKE_RUN_STEP_STATUSES,
-  SMOKE_RUN_TRIGGERS,
 } from "./smoke-lab.js";
 export {
   DAILY_RETENTION_PRESETS,
@@ -183,7 +189,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -382,6 +390,8 @@ export type {
   DocumentAnnotationAnchorSelector,
   DocumentAnnotationAnchorSnapshot,
   DocumentAnnotationComment,
+  DocumentAnnotationCommentReactionActor,
+  DocumentAnnotationCommentReactionSummary,
   DocumentAnnotationTextPositionSelector,
   DocumentAnnotationTextQuoteSelector,
   DocumentAnnotationThread,
@@ -529,10 +539,13 @@ export type {
   MachineSignInStatus,
   AwsConnectionSetup,
   MachineSignInSetupResult,
+  GenericMcpProbeAuthKind,
+  GenericMcpProbeResult,
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   FinishToolAppResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolTrustRuleArgumentFilters,
   ToolTrustRuleBatchApprovalConfig,
@@ -564,6 +577,7 @@ export type {
   ToolConnectionRemovalResult,
   ToolConnectionRemovalSummary,
   ManagedGoogleAccessRemoval,
+  AiSignInRemoval,
   ManagedGoogleRevocationOutcome,
   ConnectionGrantRevocationResult,
   ToolConnectionStoredContent,
@@ -587,6 +601,8 @@ export type {
   StartConnectionAuthorizationRequest,
   StartConnectionAuthorizationResponse,
   ToolConnection,
+  ToolConnectionPermissionsView,
+  ToolConnectionPermissionsViewConfig,
   ToolConnectionHealthStatus,
   ToolConnectionAuthKind,
   ToolConnectionCredentialSource,
@@ -596,6 +612,7 @@ export type {
   ToolConnectionTransport,
   ToolConnectionStatus,
   ToolConnectionKind,
+  ConnectionCredentialDestinations,
   VercelConnectCredentialReference,
   VercelConnectCredentialSummary,
   VercelConnectGrantReference,
@@ -647,7 +664,10 @@ export type {
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
+  ToolCatalogSummaryEntry,
   ToolProfileEffectiveSummary,
+  ToolProfileEffectiveSummaryView,
+  ToolProfileEffectiveConnectionsView,
   ToolProfileNewToolReviewDecision,
   ToolProfileNewToolReviewItem,
   ToolProfileNewToolsReview,
@@ -860,6 +880,8 @@ export type {
   RequestItemVerdictsPayload,
   RequestItemVerdictsResultItem,
   RequestItemVerdictsResult,
+  RequestDecisionViewPayload,
+  RequestDecisionViewResult,
   AcceptedPlanDecompositionStatus,
   AcceptedPlanDecompositionChild,
   AcceptedPlanDecomposition,
@@ -872,6 +894,7 @@ export type {
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestItemVerdictsInteraction,
+  RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
   ProposeResponsibilityBarInteraction,
@@ -946,6 +969,7 @@ export type {
 } from "./responsibility.js";
 export type { Approval, ApprovalComment } from "./approval.js";
 export type {
+  BudgetAttemptBreakdown,
   BudgetPolicy,
   BudgetPolicySummary,
   BudgetIncident,
@@ -1012,6 +1036,7 @@ export type {
   RoutineRevisionSnapshotV1,
   RoutineRevisionSnapshot,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineTrigger,
   RoutineWebhookDelivery,
   RoutineRun,
@@ -1020,6 +1045,7 @@ export type {
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
   RoutineListItem,
+  RoutineAutocompleteItem,
 } from "./routine.js";
 export type { CostEvent, CostSummary, CostDataQualityItem, CostDataQualityReport, CostDataQualityReason, IssueCostSummary, CostByUser, CostByUserReport, CostByAgent, CostByProviderModel, CostByBiller, CostByAgentModel, CostWindowSpendRow, CostByProject } from "./cost.js";
 export type { FinanceEvent, FinanceSummary, FinanceByBiller, FinanceByKind } from "./finance.js";
@@ -1033,6 +1059,7 @@ export type {
   HeartbeatRun,
   HeartbeatRunEvent,
   HeartbeatRunStatusPhase,
+  HeartbeatRunStartupStageEvent,
   ProviderTraceDebugRequest,
   ProviderTraceDirection,
   ProviderTraceDisposition,
@@ -1074,6 +1101,7 @@ export type {
 } from "./user-profile.js";
 export type { SidebarBadges } from "./sidebar-badges.js";
 export type { SidebarOrderPreference } from "./sidebar-preferences.js";
+export { RECENT_TASKS_MAX_ENTRIES, type RecentTaskList, type RecentTaskRecord } from "./recent-tasks.js";
 export type {
   ResourceMembershipResourceType,
   ResourceMembershipState,
@@ -1180,6 +1208,7 @@ export type {
   PluginManagedSkillResolution,
   PluginManagedResourceKind,
   PluginManagedResourceRef,
+  IssuePluginChatEmbed,
   PluginUiSlotDeclaration,
   PluginLauncherActionDeclaration,
   PluginLauncherRenderDeclaration,
@@ -1225,3 +1254,4 @@ export * from "./agent-lifecycle.js";
 
 export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
+export * from "./records.js";

@@ -10,6 +10,9 @@ export type TelemetryPerson = {
 type TelemetryScope = {
   companyId?: string;
   person?: TelemetryPerson;
+  // Cloud-only direct properties; see posthog-direct/event-shape.ts.
+  taskId?: string;
+  runId?: string;
 };
 
 const storage = new AsyncLocalStorage<TelemetryScope>();
@@ -20,13 +23,15 @@ export function withTelemetryCompany<T>(companyId: string | null | undefined, fn
 }
 
 export function withTelemetryActor<T>(
-  scope: { companyId?: string | null; person?: TelemetryPerson | null },
+  scope: { companyId?: string | null; person?: TelemetryPerson | null; taskId?: string | null; runId?: string | null },
   fn: () => T,
 ): T {
   const next: TelemetryScope = {};
   if (scope.companyId) next.companyId = scope.companyId;
   if (scope.person) next.person = scope.person;
-  return next.companyId || next.person ? storage.run(next, fn) : fn();
+  if (scope.taskId) next.taskId = scope.taskId;
+  if (scope.runId) next.runId = scope.runId;
+  return next.companyId || next.person || next.taskId || next.runId ? storage.run(next, fn) : fn();
 }
 
 export function scopedTelemetryCompanyId(): string | undefined {
@@ -35,6 +40,14 @@ export function scopedTelemetryCompanyId(): string | undefined {
 
 export function scopedTelemetryPerson(): TelemetryPerson | undefined {
   return storage.getStore()?.person;
+}
+
+export function scopedTelemetryTaskId(): string | undefined {
+  return storage.getStore()?.taskId;
+}
+
+export function scopedTelemetryRunId(): string | undefined {
+  return storage.getStore()?.runId;
 }
 
 function personUserId(value: string | null | undefined): string | null {

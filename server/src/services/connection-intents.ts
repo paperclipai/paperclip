@@ -1,7 +1,8 @@
 import { canActorReadIssuePrivacy } from "./authorization.js";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
-import { assertAgentConnectionInstallAccess, connectionManagementService } from "./connection-management.js";
+import { assertAgentConnectionInstallAccess, connectionManagementService, createCapabilityProbeScope } from "./connection-management.js";
 import { CHAT_HUMAN_CREDENTIAL_FIELDS, chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { emailChannelService } from "./email-channels.js";
@@ -12,9 +13,20 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logActivity } from "./activity-log.js";
 import { aiConnectionService } from "./ai-connections.js";
-import { aiConnectionBindingSchema, aiConnectionCatalogSlug, aiConnectionRouterBindingSchema, aiConnectionSourceSlug } from "@paperclipai/shared";
+import {
+  aiConnectionBindingSchema,
+  aiConnectionCatalogSlug,
+  aiConnectionRouterBindingSchema,
+  aiConnectionSourceSlug,
+  isAgentUsingCloudTrialInference,
+} from "@paperclipai/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
-import { and, eq, desc, isNull, notInArray, sql } from "drizzle-orm";
+import { findLatestHeartbeatRunIdByContextOrNative } from "./heartbeat-run-issue-lookup.js";
+import {
+  detectUnconfiguredGitHubAuthFailureInEvents,
+  isGitHubWorkspaceCloneAuthFailure,
+} from "./git-auth-connection-detection.js";
+import { and, eq, desc, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -29,6 +41,7 @@ import {
   toolProfileBindings,
   toolPolicies,
   companyMemberships,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueThreadInteractions,
   issueComments,
@@ -46,6 +59,7 @@ import {
   connectionIntentPayloadSchema,
   getAvailableConnectionMethods,
   isToolConnectionAttentionHealth,
+  type ConnectionSearchSavedAiConnection,
   type ConnectionSearchResultItem,
   type AggregatorServiceDefinition,
   getAppStoreDefinition,
@@ -96,6 +110,38 @@ export function savedChatSetupPath(prefix: string, endpoint: { id: string; provi
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type DiscoveryGrant = Pick<typeof connectionGrants.$inferSelect, "kind" | "status" | "subjectUserId" | "subjectAgentId">;
+type DiscoveryCatalogEntry = Pick<typeof toolCatalogEntries.$inferSelect, "toolName" | "description" | "lastSeenAt">;
+type PendingManagement = Map<
+  ConnectionSearchResultItem,
+  (workerDb: Db) => Promise<ConnectionSearchResultItem["methods"]>
+>;
+/** Returned search results whose management capability is resolved at once. */
+const SEARCH_MANAGEMENT_CONCURRENCY = 4;
+/** Hard ceiling for a single `connections_search` call (below the 300s MCP client timeout). */
+export const CONNECTIONS_SEARCH_TIMEOUT_MS = 120_000;
+
+function connectionsSearchTimeoutError(timeoutMs: number) {
+  return new HttpError(
+    504,
+    `Connection search did not finish within ${Math.max(1, Math.ceil(timeoutMs / 1000))} seconds; retry with a more specific query.`,
+    { code: "connections_search_timeout" },
+  );
+}
+
+function isStatementTimeoutError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === "object"; depth++) {
+    if ((current as { code?: unknown }).code === "57014") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+function grantMatchesAudience(grant: DiscoveryGrant, userId: string, agentId: string) {
+  return grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === userId)
+    || (grant.kind === "agent" && grant.subjectAgentId === agentId);
+}
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -155,7 +201,7 @@ function scopedToolRequestGuidance(connectionId: string, catalog: ReadonlyArray<
   return `Call connection_request again with connectionId ${JSON.stringify(connectionId)} and toolNames set to only the exact names this task needs. Available indexed tool names (first ${listed.length} of ${names.length}): ${JSON.stringify(listed)}. No access was granted.`;
 }
 
-export function connectionIntentService(db: Db) {
+function createConnectionIntentService(db: Db) {
   const interactions = issueThreadInteractionService(db);
   const access = toolAccessService(db);
 
@@ -217,7 +263,10 @@ export function connectionIntentService(db: Db) {
     }
   }
 
-  async function loadRunContext(claims: ConnectionRunClaims, mode: "active" | "failed_auth" | "queued_setup" = "active") {
+  async function loadRunContext(
+    claims: ConnectionRunClaims,
+    mode: "active" | "failed_auth" | "queued_setup" | "completed_git_auth" = "active",
+  ) {
     let run = await db
       .select({
         id: heartbeatRuns.id,
@@ -244,6 +293,7 @@ export function connectionIntentService(db: Db) {
     ) throw forbidden("Runtime tool token does not match its heartbeat run");
     if (mode === "failed_auth" ? run.status !== "failed" || !isAiAuthenticationRepairable(run)
       : mode === "queued_setup" ? run.status !== "queued" || run.startedAt !== null || run.runtimeMode !== "legacy" || run.activeIdentityContextId !== null
+      : mode === "completed_git_auth" ? (run.status !== "failed" && run.status !== "succeeded")
       : run.status !== "running") {
       throw forbidden("Runtime tool token is no longer active");
     }
@@ -320,8 +370,10 @@ export function connectionIntentService(db: Db) {
     return { agent, binding, adapterConfig: { ...agent.adapterConfig, ...pin.selection.runtimeConfig }, requiresAdoption: false };
   }
 
-  async function managedAgent(companyId: string, agentId: string, serviceSlug: string, options: { fallback?: AiConnectionBinding; sourceRunId?: string | null; agentSetup?: true; agentSetupOperationId?: string } = {}, client = db) {
-    const [agent] = await client.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+  async function managedAgent(companyId: string, agentId: string, serviceSlug: string, options: { fallback?: AiConnectionBinding; sourceRunId?: string | null; agentSetup?: true; agentSetupOperationId?: string;
+    /** This agent's row as one discovery already read it. */
+    agentRow?: () => Promise<typeof agents.$inferSelect | undefined> } = {}, client = db) {
+    const [agent] = options.agentRow ? [await options.agentRow()] : await client.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     if (!agent) return null;
     if (options.agentSetup) {
       if (options.agentSetupOperationId && options.agentSetupOperationId !== agent.lifecycleOperation?.id) return null;
@@ -363,9 +415,15 @@ export function connectionIntentService(db: Db) {
     sourceRunId?: string | null;
     agentSetup?: true;
     agentSetupOperationId?: string;
+    /** Discovery reads the agent row once for all of its AI services. */
+    agentRow?: () => Promise<typeof agents.$inferSelect | undefined>;
     inventory?: Awaited<ReturnType<typeof connectionInventory>>;
+    discovery?: {
+      matching: readonly ToolConnection[];
+      grantsByConnection: ReadonlyMap<string, DiscoveryGrant[]>;
+    };
   }) {
-    const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId }) : null;
+    const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId, agentRow: input.agentRow }) : null;
     if (managed) {
       try {
         const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
@@ -378,11 +436,14 @@ export function connectionIntentService(db: Db) {
       const inboxes = await assignedAgentmailInboxes(db, input.companyId, input.agentId);
       return inboxes[0] ? access.getConnection(inboxes[0].connectionId, input.companyId) : null;
     }
-    const inventory = input.inventory ?? await connectionInventory(input.companyId);
-    const matching = inventory.connections.filter((connection) =>
-      sourceSlugForConnection(connection, inventory.applicationsById) === input.serviceSlug
-      && connection.status !== "archived" && connection.connectionPurpose !== "ai"
-    );
+    let matching = input.discovery?.matching;
+    if (!matching) {
+      const inventory = input.inventory ?? await connectionInventory(input.companyId);
+      matching = inventory.connections.filter((connection) =>
+        sourceSlugForConnection(connection, inventory.applicationsById) === input.serviceSlug
+        && connection.status !== "archived" && connection.connectionPurpose !== "ai"
+      );
+    }
     if (matching.length === 0) return null;
     const effective = await access.getConnectionAssignmentsForAgent(input.companyId, input.agentId, matching.map(connection => connection.id));
     const installedIds = new Set(effective.installedConnections.map((connection) => connection.id));
@@ -398,10 +459,11 @@ export function connectionIntentService(db: Db) {
       });
       return usable(matching.find((connection) => connection.id === selection.grant?.connectionId));
     }
-    const installed = matching.filter((connection) => installedIds.has(connection.id));
+    const installed = matching.filter((connection) => installedIds.has(connection.id) && !connection.firstSignInPending);
     const grantsByConnection = await Promise.all(installed.map(async (connection) => ({
       connection,
-      grants: (await access.listConnectionGrants(connection.id, input.companyId)).grants,
+      grants: input.discovery ? input.discovery.grantsByConnection.get(connection.id) ?? []
+        : (await access.listConnectionGrants(connection.id, input.companyId)).grants,
     })));
 
     // Keep readiness aligned with runtime identity resolution. A dedicated
@@ -430,12 +492,18 @@ export function connectionIntentService(db: Db) {
     return activeOrganization.length === 1 ? usable(activeOrganization[0]!.connection) : null;
   }
 
-  async function administrativeDenial(companyId: string, agentId: string, serviceSlug: string, inventory: Awaited<ReturnType<typeof connectionInventory>>) {
-    const effective = await access.getEffectiveToolAssignmentsForAgent(companyId, agentId);
+  async function administrativeDenial(companyId: string, agentId: string, serviceSlug: string, inventory: Awaited<ReturnType<typeof connectionInventory>>,
+    effectiveAssignments = access.getEffectiveToolAssignmentsForAgent(companyId, agentId),
+  ) {
+    const effective = await effectiveAssignments;
     const installed = effective.installedConnections.filter((connection) => sourceSlugForConnection(connection, inventory.applicationsById) === serviceSlug);
     if (!installed.length || effective.allowedTools.some((tool) => installed.some((connection) => connection.id === tool.connectionId))) return false;
     for (const connection of installed) {
-      if ((await indexedCatalog(connection.id, companyId)).some((tool) => tool.entryKind === "tool")) return true;
+      const [tool] = await db.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries).where(and(
+        eq(toolCatalogEntries.companyId, companyId), eq(toolCatalogEntries.connectionId, connection.id),
+        eq(toolCatalogEntries.status, "active"), eq(toolCatalogEntries.entryKind, "tool"),
+      )).limit(1);
+      if (tool) return true;
     }
     return false;
   }
@@ -448,6 +516,51 @@ export function connectionIntentService(db: Db) {
     ));
   }
 
+  async function loadDiscoveryIndex(companyId: string, userId: string, agentId: string, connectionIds: string[]) {
+    const grantsByConnection = new Map<string, DiscoveryGrant[]>();
+    const catalogsByConnection = new Map<string, DiscoveryCatalogEntry[]>();
+    if (!connectionIds.length) return { grantsByConnection, catalogsByConnection };
+
+    const grants = await db.select({
+      connectionId: connectionGrants.connectionId,
+      kind: connectionGrants.kind,
+      status: connectionGrants.status,
+      subjectUserId: connectionGrants.subjectUserId,
+      subjectAgentId: connectionGrants.subjectAgentId,
+    }).from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, connectionIds),
+      or(
+        eq(connectionGrants.kind, "organization"),
+        and(eq(connectionGrants.kind, "user"), eq(connectionGrants.subjectUserId, userId)),
+        and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, agentId)),
+      ),
+    ));
+    for (const grant of grants) {
+      const matching = grantsByConnection.get(grant.connectionId);
+      if (matching) matching.push(grant);
+      else grantsByConnection.set(grant.connectionId, [grant]);
+    }
+
+    const authorizedIds = [...new Set(grants.filter(grant => grant.status === "active").map(grant => grant.connectionId))];
+    if (authorizedIds.length > 0) {
+      const entries = await db.select({
+        connectionId: toolCatalogEntries.connectionId,
+        toolName: toolCatalogEntries.toolName,
+        description: toolCatalogEntries.description,
+        lastSeenAt: toolCatalogEntries.lastSeenAt,
+      }).from(toolCatalogEntries).where(and(
+        eq(toolCatalogEntries.companyId, companyId), eq(toolCatalogEntries.status, "active"),
+        inArray(toolCatalogEntries.connectionId, authorizedIds),
+      ));
+      for (const entry of entries) {
+        const catalog = catalogsByConnection.get(entry.connectionId);
+        if (catalog) catalog.push(entry);
+        else catalogsByConnection.set(entry.connectionId, [entry]);
+      }
+    }
+    return { grantsByConnection, catalogsByConnection };
+  }
+
   // Readiness uses the same credential, feature and assignment checks as the
   // runtime's AgentMail tools; it never starts a worker or contacts the provider.
   function assignedAgentmailInboxes(database: Db, companyId: string, agentId: string) {
@@ -456,11 +569,14 @@ export function connectionIntentService(db: Db) {
     } } }).assignedInboxes(companyId, agentId);
   }
 
-  async function resolveService(service: string, companyId: string, userId: string, agentId: string, purpose?: "ai" | "channel") {
+  async function resolveService(service: string, companyId: string, userId: string, agentId: string, purpose?: "ai" | "channel", discovery?: {
+    settings: Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>;
+    configured?: { connection: ToolConnection; application?: ToolApplication; grants: DiscoveryGrant[] };
+  }) {
     if (!service.startsWith("connection:")) {
       const app = getAppStoreDefinition(purpose === "ai" ? aiConnectionCatalogSlug(service) : service);
       if (!app) throw notFound("Connection service was not found");
-      if (app.experimentalFeatureKey && !isConnectorFeatureEnabled(app, await instanceSettingsService(db).getExperimental())) {
+      if (app.experimentalFeatureKey && !isConnectorFeatureEnabled(app, discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
         throw notFound("Connection service was not found");
       }
       if (purpose === "channel" && !getAvailableConnectionMethods(app).some(method => method.purpose === "channel")) {
@@ -480,20 +596,22 @@ export function connectionIntentService(db: Db) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
       throw notFound("Configured connection was not found");
     }
-    const connection = await access.getConnection(id, companyId);
+    const preloaded = discovery?.configured;
+    const configured = isUuidLike(id) && preloaded?.connection.id === id && preloaded.connection.companyId === companyId
+      ? preloaded : undefined;
+    const connection = configured?.connection ?? await access.getConnection(id, companyId);
     if (connection.connectionPurpose === "ai" && purpose !== "ai") throw notFound("AI authentication is not a tool connection");
-    const { grants } = await access.listConnectionGrants(id, companyId);
-    if (connection.status === "archived" || !grants.some((grant) => grant.status === "active" && (
-      grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === userId)
-      || (grant.kind === "agent" && grant.subjectAgentId === agentId)
-    ))) throw notFound("Configured connection was not found");
-    const application = await access.getApplication(connection.applicationId, companyId);
+    const grants = configured?.grants ?? (await access.listConnectionGrants(id, companyId)).grants;
+    if (connection.status === "archived" || !grants.some(grant => grant.status === "active" && grantMatchesAudience(grant, userId, agentId))) {
+      throw notFound("Configured connection was not found");
+    }
+    const application = configured?.application ?? await access.getApplication(connection.applicationId, companyId);
     const definition = application.applicationKey != null
       ? getAppDefinitionForApplicationKey(application.applicationKey)
       : typeof connection.config?.sourceTemplateKey === "string"
         ? getAppStoreDefinition(connection.config?.sourceTemplateKey) : null;
     if (definition?.experimentalFeatureKey && !isConnectorFeatureEnabled(definition,
-      await instanceSettingsService(db).getExperimental())) {
+      discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
       throw notFound("Configured connection was not found");
     }
     return {
@@ -506,8 +624,110 @@ export function connectionIntentService(db: Db) {
     };
   }
 
-  async function search(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean } = {}): Promise<ConnectionsSearchResult> {
+  async function search(
+    claims: ConnectionRunClaims,
+    query: string,
+    options: { retryProviderChoice?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<ConnectionsSearchResult> {
+    const timeoutMs = options.timeoutMs ?? CONNECTIONS_SEARCH_TIMEOUT_MS;
+    const bounded = timeoutMs > 0 && Number.isFinite(timeoutMs);
+    const deadlineAtMs = bounded ? Date.now() + timeoutMs : null;
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort(options.signal?.reason);
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const timer = bounded
+      ? setTimeout(() => controller.abort(connectionsSearchTimeoutError(timeoutMs)), timeoutMs)
+      : null;
+    const { signal } = controller;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      const fail = () => reject(signal.reason ?? connectionsSearchTimeoutError(timeoutMs));
+      if (signal.aborted) fail();
+      else {
+        onAbort = fail;
+        signal.addEventListener("abort", fail, { once: true });
+      }
+    });
+    async function withStatementTimeout<T>(
+      fn: (txDb: Db) => Promise<T>,
+      shouldRun?: () => boolean,
+    ): Promise<T | undefined> {
+      signal.throwIfAborted();
+      if (shouldRun && !shouldRun()) return undefined;
+      if (deadlineAtMs === null) return fn(db);
+      if (Date.now() >= deadlineAtMs) throw connectionsSearchTimeoutError(timeoutMs);
+      try {
+        return await db.transaction(async (rawTx) => {
+          if (signal.aborted) throw signal.reason ?? connectionsSearchTimeoutError(timeoutMs);
+          if (shouldRun && !shouldRun()) return undefined;
+          const tx = rawTx as unknown as Db;
+          const budgetMs = Math.max(1, Math.floor(deadlineAtMs - Date.now()));
+          await tx.execute(sql`select set_config('statement_timeout', ${`${budgetMs}ms`}, true)`);
+          return fn(tx);
+        });
+      } catch (error) {
+        if (isStatementTimeoutError(error)) {
+          const timeoutError = connectionsSearchTimeoutError(timeoutMs);
+          controller.abort(timeoutError);
+          throw timeoutError;
+        }
+        throw error;
+      }
+    }
+    const runSearch = (async () => {
+      signal.throwIfAborted();
+      const pendingManagement: PendingManagement = new Map();
+      const result = (await withStatementTimeout((txDb) =>
+        createConnectionIntentService(txDb).searchResults(claims, query, options, pendingManagement, signal),
+      ))!;
+      signal.throwIfAborted();
+      // Attach management only to returned results, a few at a time. The
+      // resolvers are keyed by the result objects searchResults returns; a
+      // failure stops the other workers before they take another result.
+      const pending = result.results.flatMap(item => {
+        const resolve = pendingManagement.get(item);
+        return resolve ? [{ item, resolve }] : [];
+      });
+      if (pending.length > 0) {
+        let next = 0;
+        let failed = false;
+        const workerCount = Math.min(SEARCH_MANAGEMENT_CONCURRENCY, pending.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          await withStatementTimeout(async (workerDb) => {
+            while (!failed && !signal.aborted && next < pending.length) {
+              const entry = pending[next++]!;
+              try {
+                entry.item.methods = await entry.resolve(workerDb);
+              } catch (error) {
+                failed = true;
+                throw error;
+              }
+            }
+          }, () => !failed && !signal.aborted && next < pending.length);
+        }));
+      }
+      signal.throwIfAborted();
+      return result;
+    })();
+    // Prevent unhandled rejection if the timeout/abort wins the race while DB work is still unwinding.
+    runSearch.catch(() => undefined);
+    try {
+      return await Promise.race([runSearch, aborted]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      if (options.signal) options.signal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+
+  async function searchResults(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean },
+    pendingManagement: PendingManagement, signal?: AbortSignal): Promise<ConnectionsSearchResult> {
+    signal?.throwIfAborted();
     const { run, agent, issue } = await loadRunContext(claims);
+    signal?.throwIfAborted();
     const settings = await instanceSettingsService(db).getExperimental();
     const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, run.companyId));
     if (!company) throw notFound("Company was not found");
@@ -515,26 +735,153 @@ export function connectionIntentService(db: Db) {
     const serviceQuery = explicit?.serviceQuery ?? query;
     const preparedQuery = prepareConnectionSearch(serviceQuery);
     const inventory = await connectionInventory(run.companyId);
+    const userId = run.responsibleUserId!;
     const candidates: Array<{ item: ConnectionSearchResultItem; score: number; nameScore: number }> = [];
-    const authorizedCatalogs = new Map<string, Awaited<ReturnType<typeof indexedCatalog>>>();
     // New setup of these native services is offered through aggregators instead.
     const yieldsToAggregators = createNativeConnectorYield(settings);
     const yieldingServices = new Set<string>();
     const discoveryMethods = (app: (typeof APP_STORE_DEFINITIONS)[number]) => getAvailableConnectionMethods(app)
       .filter(method => method.purpose !== "channel" || app.slug === "agentmail"
-        || (method.provider === "github" ? settings.enableGitHubReviewBots : settings.enableChatConnectors));
+        || method.provider === "github" || method.provider === "speko" || settings.enableChatConnectors);
+    const connectionsByService = new Map<string, ToolConnection[]>();
+    for (const connection of inventory.connections) {
+      if (connection.status === "archived") continue;
+      const slug = sourceSlugForConnection(connection, inventory.applicationsById);
+      const matching = connectionsByService.get(slug);
+      if (matching) matching.push(connection);
+      else connectionsByService.set(slug, [connection]);
+    }
     const services = [...APP_STORE_DEFINITIONS.filter(app => isConnectorFeatureEnabled(app, settings)
       && discoveryMethods(app).length).map((app) => app.slug),
-      ...inventory.connections.filter((connection) =>
-        sourceSlugForConnection(connection, inventory.applicationsById)?.startsWith("connection:")
-        && connection.status !== "archived").map((connection) => `connection:${connection.id}`)];
-    for (const service of services) {
-      let app;
-      try { app = await resolveService(service, run.companyId, run.responsibleUserId!, agent.id); }
-      catch (error) { if (service.startsWith("connection:") && (error as { status?: number }).status === 404) continue; throw error; }
+      ...[...connectionsByService.keys()].filter(service => service.startsWith("connection:"))];
+    const serviceConnections = new Map(services.map(service => {
       const definition = getAppStoreDefinition(service);
+      const methods = definition ? discoveryMethods(definition) : [];
+      const aiOnly = definition && methods.every(method => method.purpose === "ai");
+      const matching = (connectionsByService.get(service) ?? []).filter(connection =>
+        aiOnly ? connection.connectionPurpose === "ai" : connection.connectionPurpose !== "ai");
+      return [service, { definition, methods, aiOnly, matching }] as const;
+    }));
+    const { grantsByConnection, catalogsByConnection: authorizedCatalogs } = await loadDiscoveryIndex(
+      run.companyId, userId, agent.id, [...serviceConnections.values()].flatMap(({ matching }) => matching.map(connection => connection.id)),
+    );
+    // Deferred management enrichment for catalog and configured results, and
+    // per-search memos so identical authorization questions are asked once.
+    const capabilities = new Map<string, Promise<Awaited<ReturnType<ReturnType<typeof connectionManagementService>["capability"]>>>>();
+    // One actor and probe scope for every probe: the actor's own agent, run
+    // identity and task reads are shared by this search's descriptions.
+    const managementActor = { type: "agent" as const, companyId: run.companyId,
+      agentId: agent.id, runId: run.id, onBehalfOfUserId: run.responsibleUserId };
+    const probeScope = createCapabilityProbeScope(managementActor);
+    // Surface authorized saved AI connections alongside matching AI provider catalog
+    // entries using the same company-scoped visibility and connections:read rules as
+    // GET /api/companies/:companyId/ai-connections. Skip all extra reads when the query
+    // cannot match any AI provider catalog entry or non-archived AI connection.
+    const savedAiByService = new Map<string, ConnectionSearchSavedAiConnection[]>();
+    const nonArchivedAiConnections = inventory.connections.filter(
+      (connection) => connection.connectionPurpose === "ai" && connection.status !== "archived",
+    );
+    if (nonArchivedAiConnections.length > 0) {
+      const queryCouldMatchAi = [...serviceConnections.values()].some(({ definition, methods, aiOnly }) => {
+        if (!aiOnly || !definition) return false;
+        const capabilitiesText = methods
+          .map((method) => `${method.whenToUse} ${method.label ?? ""} ${method.capabilityProfile?.description ?? ""}`)
+          .join(" ");
+        return scoreConnectionSearch(preparedQuery, [definition.slug, definition.name], `${definition.description ?? ""} ${capabilitiesText}`).score > 0;
+      }) || nonArchivedAiConnections.some((connection) => {
+        const aiConfig = record(connection.config?.ai);
+        const routing = record(aiConfig?.routing);
+        const provider = text(aiConfig?.provider) ?? "";
+        const routingKind = text(routing?.kind) ?? "";
+        return scoreConnectionSearch(preparedQuery, [connection.name], `${provider} ${routingKind}`).score > 0;
+      });
+
+      if (queryCouldMatchAi) {
+        const nonArchivedAiConnectionIds = new Set(nonArchivedAiConnections.map((connection) => connection.id));
+        const listedAi = (await aiConnectionService(db).list(run.companyId, userId, agent.id))
+          .filter((account) => account.status !== "revoked" && nonArchivedAiConnectionIds.has(account.id));
+        const readableAi = await connectionManagementService(db).filterReadableAiConnections(
+          managementActor,
+          run.companyId,
+          listedAi,
+          { probeScope },
+        );
+        for (const account of readableAi) {
+          if (account.status === "revoked") continue;
+          const catalogSlug = aiConnectionCatalogSlug(account.provider, account.routing);
+          const safeEntry: ConnectionSearchSavedAiConnection = {
+            connectionId: account.id,
+            grantId: account.grantId,
+            name: account.name,
+            provider: account.provider,
+            method: account.method,
+            ownership: account.ownership,
+            status: account.status,
+            routingKind: account.routing?.kind ?? null,
+          };
+          const bucket = savedAiByService.get(catalogSlug);
+          if (bucket) bucket.push(safeEntry);
+          else savedAiByService.set(catalogSlug, [safeEntry]);
+        }
+      }
+    }
+    function managementCapability(workerDb: Db, purpose: "chat" | "ai" | "tool", provider: string, ready: ToolConnection | null) {
+      const selfServiceUserId = ready?.createdByUserId ?? (purpose === "ai" ? run.responsibleUserId : null);
+      const key = JSON.stringify([purpose, provider, ready?.id ?? null, selfServiceUserId ?? null]);
+      let capability = capabilities.get(key);
+      if (!capability) {
+        capability = connectionManagementService(workerDb).capability(managementActor, "connections:configure", { type: "connection_management",
+          companyId: run.companyId, purpose, provider, connectionId: ready?.id, operation: "configure", selfServiceUserId }, { probeScope });
+        capabilities.set(key, capability);
+      }
+      return capability;
+    }
+    const toolAccessSummaries = new Map<string, Promise<{ allowedCount: number; askFirstCount: number }>>();
+    function connectionToolAccess(workerDb: Db, connectionId: string) {
+      let summary = toolAccessSummaries.get(connectionId);
+      if (!summary) {
+        summary = import("./tool-gateway.js").then(({ createToolGatewayService }) => createToolGatewayService(workerDb).summarizeConnectionAccessForAgent({
+          companyId: run.companyId, connectionId, agentId: agent.id, heartbeatRunId: run.id, issueId: issue?.id, signal,
+        }));
+        toolAccessSummaries.set(connectionId, summary);
+      }
+      return summary;
+    }
+    let agentRowRead: Promise<typeof agents.$inferSelect | undefined> | undefined;
+    const discoveryAgentRow = () => agentRowRead ??= db.select().from(agents)
+      .where(and(eq(agents.companyId, run.companyId), eq(agents.id, agent.id))).then(rows => rows[0]);
+    let effectiveAssignments: ReturnType<typeof access.getEffectiveToolAssignmentsForAgent> | undefined;
+    const denials = new Map<string, Promise<boolean>>();
+    function deniedForService(service: string) {
+      const previous = denials.get(service);
+      if (previous) return previous;
+      effectiveAssignments ??= access.getEffectiveToolAssignmentsForAgent(run.companyId, agent.id);
+      const denial = administrativeDenial(run.companyId, agent.id, service, inventory, effectiveAssignments);
+      denials.set(service, denial);
+      return denial;
+    }
+
+    for (const [service, { definition, methods: availableMethods, aiOnly, matching }] of serviceConnections) {
+      signal?.throwIfAborted();
+      const custom = service.startsWith("connection:");
+      const connection = custom ? matching[0] : undefined;
+      if (custom && !connection) continue;
+      let app;
+      try {
+        app = await resolveService(service, run.companyId, userId, agent.id, undefined, {
+          settings,
+          configured: connection ? {
+            connection,
+            application: inventory.applicationsById.get(connection.applicationId),
+            grants: grantsByConnection.get(connection.id) ?? [],
+          } : undefined,
+        });
+      } catch (error) {
+        if (custom && (error as { status?: number }).status === 404) continue;
+        throw error;
+      }
       if (definition) {
-        const methods = discoveryMethods(definition);
+        const methods = availableMethods;
         app = { ...app, searchCapabilities: methods.map(method => `${method.whenToUse} ${method.label ?? ""} ${method.capabilityProfile?.description ?? ""}`).join(" "),
           methods: methods.map(method => ({ key: method.key, label: method.label ?? method.key, auth: method.auth,
             purpose: method.purpose ?? "tool",
@@ -544,52 +891,29 @@ export function connectionIntentService(db: Db) {
           })),
         };
       }
-      const aiOnly = definition && discoveryMethods(definition).every(method => method.purpose === "ai");
-      const matching = inventory.connections.filter((connection) =>
-        sourceSlugForConnection(connection, inventory.applicationsById) === service && connection.status !== "archived"
-        && (aiOnly ? connection.connectionPurpose === "ai" : connection.connectionPurpose !== "ai"));
-      // Indexed descriptions can contain private workspace metadata, including
-      // for catalog providers. Check each configured connection's audience first.
-      const reauthorizationRequired: ToolConnection[] = [];
-      const catalogs = await Promise.all(matching.map(async (connection) => {
-        const { grants } = await access.listConnectionGrants(connection.id, run.companyId);
-        const audience = grants.filter((grant) =>
-          grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === run.responsibleUserId)
-          || (grant.kind === "agent" && grant.subjectAgentId === agent.id));
-        const authorized = audience.some((grant) => grant.status === "active");
-        // A rejected refresh marks the grant. Name only connections in this
-        // caller's audience so the agent can report the exact human action.
-        if (!authorized && audience.some((grant) => grant.status === "needs_reauthorization")) reauthorizationRequired.push(connection);
-        const entries = authorized ? await indexedCatalog(connection.id, run.companyId) : [];
-        authorizedCatalogs.set(connection.id, entries);
-        return entries;
-      }));
-      const catalog = catalogs.flat().filter((entry) => entry.status === "active");
-      const { score, nameScore } = scoreConnectionSearch(preparedQuery, [app.slug, app.name],
-        `${app.description ?? ""} ${app.searchCapabilities} ${catalog.map(tool => `${tool.toolName} ${tool.description ?? ""}`).join(" ")}`);
+      const reauthorizationRequired = matching.filter(connection => {
+        const audience = grantsByConnection.get(connection.id) ?? [];
+        return !audience.some(grant => grant.status === "active")
+          && audience.some(grant => grant.status === "needs_reauthorization");
+      });
+      const savedAi = aiOnly ? (savedAiByService.get(service) ?? []) : [];
+      const catalog = matching.flatMap(connection => authorizedCatalogs.get(connection.id) ?? []);
+      const { score, nameScore } = scoreConnectionSearch(
+        preparedQuery,
+        [app.slug, app.name, ...savedAi.map((saved) => saved.name)],
+        `${app.description ?? ""} ${app.searchCapabilities} ${savedAi.map((saved) => `${saved.provider} ${saved.routingKind ?? ""}`).join(" ")} ${catalog.map(tool => `${tool.toolName} ${tool.description ?? ""}`).join(" ")}`,
+      );
       if (!score) continue;
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
       const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
-        responsibleUserId: run.responsibleUserId!, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined, inventory });
-      const denied = !aiOnly && !ready && matching.length > 0 && await administrativeDenial(run.companyId, agent.id, service, inventory);
-      const methods = await Promise.all(app.methods.map(async method => {
-        const declaredPurpose = definition ? discoveryMethods(definition).find(candidate => candidate.key === method.key)?.purpose : undefined;
-        const purpose = declaredPurpose === "channel" ? "chat" : declaredPurpose === "ai" ? "ai" : "tool";
-        const capability = await connectionManagementService(db).capability({ type: "agent", companyId: run.companyId,
-          agentId: agent.id, runId: run.id, onBehalfOfUserId: run.responsibleUserId }, "connections:configure", {
-          type: "connection_management", companyId: run.companyId, purpose, provider: service, connectionId: ready?.id,
-          operation: "configure", selfServiceUserId: ready?.createdByUserId ?? (purpose === "ai" ? run.responsibleUserId : null),
-        });
-        const toolAccess = ready && purpose === "tool" ? await (await import("./tool-gateway.js")).createToolGatewayService(db).summarizeConnectionAccessForAgent({
-          companyId: run.companyId, connectionId: ready.id, agentId: agent.id, heartbeatRunId: run.id,
-          issueId: issue?.id,
-        }) : null;
-        return { ...method, management: { ...capability, canUse: toolAccess ? toolAccess.allowedCount > 0 : Boolean(ready),
-          requiresApproval: Boolean(toolAccess?.askFirstCount), requiresHumanAuthentication: method.auth !== "none" && !ready,
-          nextApiOperation: purpose === "chat" ? "POST /api/companies/{companyId}/chat-endpoints"
-            : purpose === "ai" ? "POST /api/companies/{companyId}/ai-connections" : "POST /api/companies/{companyId}/tools/apps/connect" } };
-      }));
-      candidates.push({ score, nameScore, item: {
+        responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
+        discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow });
+      const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
+      // Management capability and tool-access summaries cost several
+      // authorization reads per method. Only returned results need them, so
+      // they are attached after ranking (see withManagement).
+      const methods: ConnectionSearchResultItem["methods"] = app.methods.map(method => ({ ...method }));
+      const item: ConnectionSearchResultItem = {
         service, name: app.name, description: app.description ?? null, logoUrl: app.branding.logoUrl ?? null,
         methods, source: app.source,
         state: ready ? "ready" : (denied && !isRemoteMcpConnectorId(service)) || !app.available || !app.methods.length ? "unavailable"
@@ -597,9 +921,28 @@ export function connectionIntentService(db: Db) {
         reason: ready ? "Connection is installed and usable by this agent" : denied ? "Ask the responsible user to grant this agent access with connection_request" : !app.available ? "Connection is disabled or unavailable"
           : reauthorizationRequired.length ? `"${reauthorizationRequired[0]!.name}" must be signed in again. A person who manages this connection must reconnect it on its app page`
           : matching.some((connection) => isToolConnectionAttentionHealth(connection.healthStatus)) ? "Connection needs attention"
+          : savedAi.some((saved) => saved.status === "connected") ? "Saved AI connections are available for this provider"
           : matching.length ? "Review identity and access for this agent" : "Connect this service to continue",
         connectionId: ready?.id ?? null,
-      }});
+        ...(savedAi.length ? { savedConnections: savedAi } : {}),
+      };
+      const managedService = service;
+      pendingManagement.set(item, async (workerDb) => {
+        const resolvedMethods: ConnectionSearchResultItem["methods"] = [];
+        for (const method of app.methods) {
+          signal?.throwIfAborted();
+          const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
+          const purpose = declaredPurpose === "channel" ? "chat" : declaredPurpose === "ai" ? "ai" : "tool";
+          const capability = await managementCapability(workerDb, purpose, managedService, ready);
+          const toolAccess = ready && purpose === "tool" ? await connectionToolAccess(workerDb, ready.id) : null;
+          resolvedMethods.push({ ...method, management: { ...capability, canUse: toolAccess ? toolAccess.allowedCount > 0 : Boolean(ready),
+            requiresApproval: Boolean(toolAccess?.askFirstCount), requiresHumanAuthentication: method.auth !== "none" && !ready,
+            nextApiOperation: purpose === "chat" ? "POST /api/companies/{companyId}/chat-endpoints"
+              : purpose === "ai" ? "POST /api/companies/{companyId}/ai-connections" : "POST /api/companies/{companyId}/tools/apps/connect" } });
+        }
+        return resolvedMethods;
+      });
+      candidates.push({ score, nameScore, item });
     }
     if (!settings.enableChatConnectors) for (const app of APP_STORE_DEFINITIONS) {
       if (!isConnectorFeatureEnabled(app, settings) || discoveryMethods(app).length || findAggregatorService(app.slug) || findAggregatorService(app.name)
@@ -622,6 +965,7 @@ export function connectionIntentService(db: Db) {
     // native service remains the fallback.
     const yieldedRoutes: typeof candidates = [];
     for (const service of yieldingServices) {
+      signal?.throwIfAborted();
       const candidate = candidates.find(({ item }) => item.service === service);
       const routes = candidate ? await aggregatorAlternatives(service, candidate.item.name, findAggregatorService(service)) : [];
       if (!routes.length) continue;
@@ -691,13 +1035,9 @@ export function connectionIntentService(db: Db) {
         for (const provider of AGGREGATOR_PRIORITY) {
           // Broad execute/search descriptions are not evidence of app support. Only a
           // namespaced action (or an explicitly listed Executor integration) qualifies.
-          const connections = inventory.connections.filter(connection => connection.status !== "archived" && connection.enabled && sourceSlugForConnection(connection, inventory.applicationsById) === provider);
+          const connections = (connectionsByService.get(provider) ?? []).filter(connection => connection.enabled);
           let indexedAt: Date | undefined;
           for (const connection of connections) {
-            const { grants } = await access.listConnectionGrants(connection.id, run.companyId);
-            if (!grants.some(grant => grant.status === "active" && (grant.kind === "organization"
-              || grant.kind === "user" && grant.subjectUserId === run.responsibleUserId
-              || grant.kind === "agent" && grant.subjectAgentId === agent.id))) continue;
             const entries = authorizedCatalogs.get(connection.id) ?? [];
             const matching = entries.filter(entry => {
               const name = entry.toolName.toLowerCase();
@@ -710,10 +1050,12 @@ export function connectionIntentService(db: Db) {
           const publishedAt = publicService ? (publicService.providers as Partial<Record<string, string>>)[provider] : undefined;
           const published = Boolean(publishedAt);
           if (!published && !indexedAt) continue;
-          if (await administrativeDenial(run.companyId, agent.id, provider, inventory)) continue;
-          const app = await resolveService(provider, run.companyId, run.responsibleUserId!, agent.id);
+          if (await deniedForService(provider)) continue;
+          const app = await resolveService(provider, run.companyId, userId, agent.id, undefined, { settings });
           if (!app.available || !app.methods.length) continue;
-          const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id, responsibleUserId: run.responsibleUserId!, serviceSlug: provider, inventory });
+          const providerConnections = serviceConnections.get(provider);
+          const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id, responsibleUserId: userId, serviceSlug: provider, inventory,
+            discovery: providerConnections ? { matching: providerConnections.matching, grantsByConnection } : undefined });
           alternatives.push({
             service: `via:${provider}:${targetService}`, name: `${targetName} through ${app.name}`,
             source: "aggregator", state: "available", description: `Connect ${targetName} through ${app.name}, an external service.`,
@@ -784,7 +1126,7 @@ export function connectionIntentService(db: Db) {
       : !suggestions && isRemoteMcpConnectorId(results[0]!.service) && results[0]!.state !== "unavailable"
         ? `${results[0]!.name} is an external service. When the user explicitly names this provider, disclose that it handles the connection and requests to the requested app; no additional provider-choice question is necessary. ${results[0]!.state === "ready" ? aggregatorContinuationInstruction(results[0]!.service, "The requested app") : "Call connection_request with the returned service identifier and follow its instruction. Provider setup does not yet verify underlying app access."}`
       : (!suggestions || results.length === 1) && results[0]!.state === "unavailable" ? "This connection is unavailable or administratively restricted. Explain the reason. Do not bypass it using another provider."
-      : suggestions || results.length > 1 ? `These are ranked connection matches. Choose the relevant service and method using their descriptions and purposes; extra query words need not match. For user-requested configuration, inspect method.management and use search_api/call_api with nextApiOperation when allowed. Hand off only required authentication, consent, credentials, or decisions at the saved setupPath destination. Use connection_request when human setup or access is required for data or actions the person asked for. When the person asked how to connect an app or about its setup options, answer in plain words from these results, naming each method and any prerequisite, and, for a catalog app (a service without the connection: prefix), link its setup page as [Connect <app name>](/${prefix}/apps/connect?source=<service>) instead, because connection_request ends your turn before your answer is shown. A saved connection (service connection:<id>) has no catalog setup page: use connection_request for it. Do not create a connection or saved draft unless the person asked you to set it up. Use ready tools as installed; ready AI authentication is available for the agent's next execution and does not need reconnection. Respect unavailable states and recorded user choices. Clarify only if the intended service is still ambiguous; unrelated matches are not evidence of support. If none of these is the service the person named and they gave that service's own server URL, ${ownServer}`
+      : suggestions || results.length > 1 ? `These are ranked connection matches. Choose the relevant service and method using their descriptions and purposes; extra query words need not match.${results.some((item) => item.savedConnections?.length) ? ' For AI provider results that include savedConnections, check each entry\'s status: reuse an entry with status "connected" (connectionId and grantId) when hiring or configuring an agent, and follow the repair/reconnect flow at setupPath for "expired" or "needs_attention" entries instead of reusing them.' : ""} For user-requested configuration, inspect method.management and use search_api/call_api with nextApiOperation when allowed. Hand off only required authentication, consent, credentials, or decisions at the saved setupPath destination. Use connection_request when human setup or access is required for data or actions the person asked for. When the person asked how to connect an app or about its setup options, answer in plain words from these results, naming each method and any prerequisite, and, for a catalog app (a service without the connection: prefix), link its setup page as [Connect <app name>](/${prefix}/apps/connect?source=<service>) instead, because connection_request ends your turn before your answer is shown. A saved connection (service connection:<id>) has no catalog setup page: use connection_request for it. Do not create a connection or saved draft unless the person asked you to set it up. Use ready tools as installed; ready AI authentication is available for the agent's next execution and does not need reconnection. Respect unavailable states and recorded user choices. Clarify only if the intended service is still ambiguous; unrelated matches are not evidence of support. If none of these is the service the person named and they gave that service's own server URL, ${ownServer}`
       : results[0]!.state === "ready" && results[0]!.methods.every(method => method.purpose === "ai")
         ? "AI authentication is available for this agent's next execution. Do not create another connection request or ask the user to reconnect."
       : results[0]!.service === "agentmail"
@@ -792,7 +1134,9 @@ export function connectionIntentService(db: Db) {
           ? "An active AgentMail inbox is assigned to you. Use agentmail_inboxes to read its address. Do not request another connection."
           : "Call connection_request with service agentmail to show the inline API-key card. Do not send a setup link or ask for the key in chat. The card creates an inbox for this agent; wait for completion before claiming an email address."
       : results[0]!.methods.every(method => method.purpose && method.purpose !== "tool")
-        ? "Choose the method relevant to the task using its purpose and label. If method.management.allowed, configure through search_api/call_api using nextApiOperation. Hand off only required human authentication or consent at the saved setupPath. These methods do not use the tool connection_request card. Do not claim tools or an inbox are ready before setup finishes."
+        ? results[0]!.savedConnections?.length
+          ? 'Existing authorized AI connections are listed in savedConnections. Check each entry\'s status: reuse an entry with status "connected" (connectionId and grantId) when hiring or configuring an agent instead of asking the user to reconnect. Do not reuse entries with status "expired" or "needs_attention"; follow the repair/reconnect flow at setupPath or create a new connection through search_api/call_api using nextApiOperation if method.management.allowed. These methods do not use the tool connection_request card.'
+          : "Choose the method relevant to the task using its purpose and label. If method.management.allowed, configure through search_api/call_api using nextApiOperation. Hand off only required human authentication or consent at the saved setupPath. These methods do not use the tool connection_request card. Do not claim tools or an inbox are ready before setup finishes."
       : results[0]!.state === "ready" ? "Use the installed connection. Do not create another connection request."
       : setupRequested
         ? "The person asked you to set up this connection. If method.management.allowed, use search_api/call_api with nextApiOperation to configure it. Reuse a saved draft. Use connection_request only for required human input or access. Do not ask a generic confirmation or silently change policy to bypass a failed tool call."
@@ -892,7 +1236,7 @@ export function connectionIntentService(db: Db) {
     let upstreamService: { slug: string; name: string; selectionInteractionId?: string } | undefined;
     if (options.targetService) {
       if (route || options.purpose || !isRemoteMcpConnectorId(serviceSlug)) throw unprocessable("An explicit target app requires a direct external-provider request");
-      const found = await search(claims, `${options.targetService} through ${serviceSlug}`);
+      const found = await searchResults(claims, `${options.targetService} through ${serviceSlug}`, {}, new Map());
       const selected = found.results.find(item => item.aggregator?.provider === serviceSlug && (item.service === serviceSlug || Boolean(found.selectionInteractionId && !found.providerQuestion)));
       if (!selected?.aggregator) throw forbidden("The requested provider cannot connect this app without verified support and a recorded user choice or explicit user request");
       // Reuse the saved-answer validation below; a pending question also carries
@@ -902,7 +1246,7 @@ export function connectionIntentService(db: Db) {
     }
     if (route) {
       if (options.purpose) throw unprocessable("Aggregator routes are tool connections only");
-      const found = await search(claims, route.targetService);
+      const found = await searchResults(claims, route.targetService, {}, new Map());
       const selected = found.results.find(item => item.service === serviceSlug);
       if (!selected?.aggregator || !options.selectionInteractionId || found.selectionInteractionId !== options.selectionInteractionId) {
         throw forbidden("Choose an external provider using the returned provider question before requesting this connection");
@@ -1099,14 +1443,16 @@ export function connectionIntentService(db: Db) {
     }
     const app = await resolveService(payload.serviceSlug, loaded.issue.companyId, loaded.interaction.addresseeUserId!, payload.requestingAgentId, payload.purpose);
     if (payload.purpose === "channel") {
-      const [saved] = await db.select().from(toolConnections).where(and(
-        eq(toolConnections.companyId, loaded.issue.companyId),
-        eq(toolConnections.uid, `agentmail-account-${interactionId}`),
-      ));
+      const [[saved], inboxes] = await Promise.all([
+        db.select().from(toolConnections).where(and(
+          eq(toolConnections.companyId, loaded.issue.companyId),
+          eq(toolConnections.uid, `agentmail-account-${interactionId}`),
+        )),
+        assignedAgentmailInboxes(db, loaded.issue.companyId, payload.requestingAgentId),
+      ]);
       // A retry may recover only this card's account, after checking the
       // addressed person's current access. No arbitrary connection is selected.
       const credential = saved ? await emailConnectionService(db).get(loaded.issue.companyId, saved.id, { userId: loaded.interaction.addresseeUserId! }) : null;
-      const inboxes = await assignedAgentmailInboxes(db, loaded.issue.companyId, payload.requestingAgentId);
       return {
         version: 1, interaction: loaded.interaction,
         service: { service: app.slug, name: app.name, description: app.description ?? null,
@@ -1117,58 +1463,118 @@ export function connectionIntentService(db: Db) {
           readyConnectionId: inboxes.find(inbox => inbox.id === interactionId)?.connectionId ?? null },
       };
     }
-    let managed = payload.purpose === "ai" ? await managedAgent(loaded.issue.companyId, payload.requestingAgentId, app.slug, { sourceRunId: loaded.interaction.sourceRunId, agentSetup: payload.agentSetup, agentSetupOperationId: payload.agentSetupOperationId }) : null;
-    if (payload.purpose === "ai" && !managed) {
-      const [source] = await db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, loaded.interaction.sourceRunId!), eq(heartbeatRuns.companyId, loaded.issue.companyId),
-        eq(heartbeatRuns.agentId, payload.requestingAgentId),
-      ));
-      const [agent] = await db.select().from(agents).where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId)));
-      if (source?.status === "failed" && isAiAuthenticationRepairable(source) && !source.contextSnapshot?.aiConnection && agent && !agent.runtimeConfig.aiConnection) {
-        managed = await managedAgent(loaded.issue.companyId, agent.id, app.slug, { fallback: aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, source) });
+    const loadManagedAi = async () => {
+      if (payload.purpose !== "ai") return null;
+      let resolved = await managedAgent(loaded.issue.companyId, payload.requestingAgentId, app.slug, {
+        sourceRunId: loaded.interaction.sourceRunId,
+        agentSetup: payload.agentSetup,
+        agentSetupOperationId: payload.agentSetupOperationId,
+      });
+      if (!resolved) {
+        const [[source], [agent]] = await Promise.all([
+          db.select().from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.id, loaded.interaction.sourceRunId!), eq(heartbeatRuns.companyId, loaded.issue.companyId),
+            eq(heartbeatRuns.agentId, payload.requestingAgentId),
+          )),
+          db.select().from(agents).where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId))),
+        ]);
+        if (source?.status === "failed" && isAiAuthenticationRepairable(source) && !source.contextSnapshot?.aiConnection && agent && !agent.runtimeConfig.aiConnection) {
+          resolved = await managedAgent(loaded.issue.companyId, agent.id, app.slug, {
+            fallback: aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, source),
+          });
+        }
       }
-    }
+      return resolved;
+    };
+    const inventoryPromise = connectionInventory(loaded.issue.companyId);
+    const aiAccountsPromise = payload.purpose === "ai"
+      ? aiConnectionService(db).list(loaded.issue.companyId, loaded.interaction.addresseeUserId!)
+      : Promise.resolve([]);
+    // Attach no-op rejection handlers so throwing 409 on a missing managed AI
+    // binding never leaks an unhandled rejection from the parallel reads.
+    void inventoryPromise.catch(() => undefined);
+    void aiAccountsPromise.catch(() => undefined);
+
+    const managed = await loadManagedAi();
     if (payload.purpose === "ai" && !managed) throw conflict("The agent’s AI configuration changed. Start a new execution.");
-    const inventory = await connectionInventory(loaded.issue.companyId);
-    let usableAiConnection = managed ? await usableConnectionForAgent({
-      companyId: loaded.issue.companyId, agentId: payload.requestingAgentId,
-      responsibleUserId: loaded.interaction.addresseeUserId!, serviceSlug: app.slug, purpose: "ai", sourceRunId: loaded.interaction.sourceRunId, agentSetup: payload.agentSetup, agentSetupOperationId: payload.agentSetupOperationId,
-    }) : null;
-    if (managed?.requiresAdoption) {
-      try {
-        const selected = await aiConnectionService(db).select({
-          companyId: loaded.issue.companyId, agentId: managed.agent.id, userId: loaded.interaction.addresseeUserId!,
-          adapterType: managed.agent.adapterType, model: managed.adapterConfig.model,
-          runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent,
-          binding: managed.binding, allowUninstalledPersonal: true,
-        });
-        usableAiConnection = await access.getConnection(selected.connection.id, loaded.issue.companyId);
-      } catch (error) { if (![403, 404, 422].includes((error as { status?: number }).status ?? 0)) throw error; }
-    }
-    const aiAccounts = managed ? await aiConnectionService(db).list(loaded.issue.companyId, loaded.interaction.addresseeUserId!) : [];
+    const [inventory, aiAccounts] = await Promise.all([inventoryPromise, aiAccountsPromise]);
     const selectedAiAccount = managed ? aiAccounts.find((account) =>
       account.provider === managed.binding.provider && (managed.binding.mode === "responsible_user" || account.method === managed.binding.method)
       && (managed.binding.mode === "responsible_user" ? account.isDefault
         : account.id === managed.binding.connectionId && account.grantId === managed.binding.grantId)
     ) : undefined;
-    const selectedAiGrant = selectedAiAccount
-      ? (await access.listConnectionGrants(selectedAiAccount.id, loaded.issue.companyId)).grants.find(grant => grant.id === selectedAiAccount.grantId)
-      : undefined;
+    const selectUsableAiConnectionId = async () => {
+      if (!managed) return null;
+      try {
+        const selected = await aiConnectionService(db).select({
+          companyId: loaded.issue.companyId,
+          agentId: managed.agent.id,
+          userId: loaded.interaction.addresseeUserId!,
+          adapterType: managed.agent.adapterType,
+          model: managed.adapterConfig.model,
+          runnerProvider: managed.adapterConfig.provider,
+          acpxAgent: managed.adapterConfig.acpxAgent,
+          binding: managed.binding,
+          ...(managed.requiresAdoption ? { allowUninstalledPersonal: true } : {}),
+        });
+        return selected.connection.id;
+      } catch (error) {
+        if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null;
+        throw error;
+      }
+    };
+    const [usableAiConnectionId, selectedAiGrant] = await Promise.all([
+      selectUsableAiConnectionId(),
+      selectedAiAccount
+        ? db
+            .select({
+              id: connectionGrants.id,
+              createdByUserId: connectionGrants.createdByUserId,
+            })
+            .from(connectionGrants)
+            .where(and(
+              eq(connectionGrants.companyId, loaded.issue.companyId),
+              eq(connectionGrants.connectionId, selectedAiAccount.id),
+              eq(connectionGrants.id, selectedAiAccount.grantId),
+            ))
+            .then((rows) => rows[0])
+        : Promise.resolve(undefined),
+    ]);
     const matchingConnections = inventory.connections.filter((connection) =>
       sourceSlugForConnection(connection, inventory.applicationsById) === app.slug
       && connection.status === "active"
       && connection.enabled
     );
-    const existingConnections = (await Promise.all(matchingConnections.map(async (connection) => {
-      if (managed) return connection.id === usableAiConnection?.id ? connection : null;
-      const { grants } = await access.listConnectionGrants(connection.id, loaded.issue.companyId);
-      const eligible = grants.some((grant) =>
-        grant.status === "active"
-        && (grant.kind === "organization" || grant.subjectUserId === loaded.interaction.addresseeUserId
-          || (grant.kind === "agent" && grant.subjectAgentId === payload.requestingAgentId))
-      );
-      return eligible && connection.connectionPurpose !== "ai" ? connection : null;
-    }))).filter((connection): connection is ToolConnection => connection !== null);
+    let existingConnections: ToolConnection[];
+    if (managed) {
+      existingConnections = usableAiConnectionId
+        ? matchingConnections.filter((connection) => connection.id === usableAiConnectionId)
+        : [];
+    } else {
+      const candidateToolConnections = matchingConnections.filter((connection) => connection.connectionPurpose !== "ai");
+      if (candidateToolConnections.length === 0) {
+        existingConnections = [];
+      } else {
+        const grantMatchers = [
+          eq(connectionGrants.kind, "organization"),
+          ...(loaded.interaction.addresseeUserId
+            ? [eq(connectionGrants.subjectUserId, loaded.interaction.addresseeUserId)]
+            : []),
+          and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, payload.requestingAgentId)),
+        ];
+        const eligibleGrantRows = await db
+          .select({ connectionId: connectionGrants.connectionId })
+          .from(connectionGrants)
+          .where(and(
+            eq(connectionGrants.companyId, loaded.issue.companyId),
+            inArray(connectionGrants.connectionId, candidateToolConnections.map((connection) => connection.id)),
+            eq(connectionGrants.status, "active"),
+            or(...grantMatchers),
+          ));
+        const eligibleConnectionIds = new Set(eligibleGrantRows.map((row) => row.connectionId));
+        existingConnections = candidateToolConnections.filter((connection) => eligibleConnectionIds.has(connection.id));
+      }
+    }
     return {
       version: 1,
       interaction: loaded.interaction,
@@ -1299,9 +1705,7 @@ export function connectionIntentService(db: Db) {
         if (payload.purpose !== "ai") throw conflict("AI authentication cannot satisfy a tool connection request");
         let managed;
         if (options.validatedAdoption) {
-          await tx.select({ id: agents.id }).from(agents)
-            .where(and(eq(agents.companyId, loaded.issue.companyId), sql`${agents.status} NOT IN ('pending_approval', 'terminated')`))
-            .orderBy(agents.id).for("no key update");
+          await lockAgentRuntimeEvents(tx, loaded.issue.companyId, { allActive: true });
           const [agent] = await tx.select().from(agents).where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId))).for("no key update");
           if (!agent || agent.runtimeConfig.aiConnection || agent.updatedAt.getTime() !== options.validatedAdoption.agentUpdatedAt.getTime()) {
             throw conflict("The agent changed during validation. Reload the task and try again.");
@@ -1515,6 +1919,14 @@ export function connectionIntentService(db: Db) {
     validate: (claims: ConnectionRunClaims) => loadRunContext(claims),
     requestForQueuedAgentSetup,
     usableConnectionForAgent,
+    // Historical AI requests cannot constrain an explicitly selected new provider.
+    // A missing/invalid binding or a router still needs its normal readiness check.
+    async aiRequestHasSupersededProvider(companyId: string, agentId: string, serviceSlug: string) {
+      const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      const saved = aiConnectionBindingSchema.safeParse(agent?.runtimeConfig.aiConnection).data;
+      return !!saved && !aiBindingMatchesService(saved.provider, serviceSlug);
+    },
     search,
     request,
     requestChatHandoff,
@@ -1523,15 +1935,13 @@ export function connectionIntentService(db: Db) {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       if (!run || run.status !== "failed" || !isAiAuthenticationRepairable(run) || !run.responsibleUserId) return null;
       const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth");
-      const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, run.companyId),
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${context.issue.id}`,
-      )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-      if (latest?.id !== run.id) return null;
+      const latestRunId = await findLatestHeartbeatRunIdByContextOrNative(db, run.companyId, context.issue.id);
+      if (latestRunId !== run.id) return null;
       const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
       if (!agent) return null;
       const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
       const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
+      if (!saved && !router && isAgentUsingCloudTrialInference(agent.runtimeConfig)) return null;
       const selected = router ? record(run.contextSnapshot?.aiRouterSelection) : null;
       const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id }) : null;
       const binding = router ? managed?.binding : saved ?? aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, run);
@@ -1547,6 +1957,92 @@ export function connectionIntentService(db: Db) {
           attribution: attribution as unknown as AiConnectionAttribution & { identity: string } });
       }
       return requestWithContext(context, binding.provider, { purpose: "ai" });
+    },
+    // Controller-only entry point. Runtime tokens still require a running run.
+    requestForRunGitHubAuthFailure: async (runId: string, resultJsonOverride?: Record<string, unknown> | null) => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      if (!run || (run.status !== "failed" && run.status !== "succeeded") || !run.responsibleUserId) return null;
+      if (record(run.contextSnapshot)?.githubAuthenticationMode === "host") return null;
+      let detected = isGitHubWorkspaceCloneAuthFailure({
+        resultJson: resultJsonOverride ?? run.resultJson,
+        contextSnapshot: run.contextSnapshot,
+      });
+      if (!detected) {
+        const recentEvents = await db
+          .select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
+          .from(heartbeatRunEvents)
+          .where(and(
+            eq(heartbeatRunEvents.companyId, run.companyId),
+            eq(heartbeatRunEvents.runId, run.id),
+            inArray(heartbeatRunEvents.eventType, ["tool.execution.completed", "item.completed"]),
+          ))
+          .orderBy(desc(heartbeatRunEvents.seq))
+          .limit(200);
+        // Evaluate chronologically (oldest -> newest) so a later successful remote
+        // git/gh command clears an earlier auth failure.
+        detected = detectUnconfiguredGitHubAuthFailureInEvents(recentEvents.reverse());
+      }
+      if (!detected) return null;
+      let context: Awaited<ReturnType<typeof loadRunContext>>;
+      try {
+        context = await loadRunContext(
+          { sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId },
+          "completed_git_auth",
+        );
+      } catch (error) {
+        if (error instanceof HttpError && [403, 404, 409, 422].includes(error.status)) return null;
+        throw error;
+      }
+      const latestRunId = await findLatestHeartbeatRunIdByContextOrNative(db, run.companyId, context.issue.id);
+      if (latestRunId !== run.id) return null;
+      const [pendingGitHub] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, run.companyId),
+        eq(issueThreadInteractions.issueId, context.issue.id),
+        eq(issueThreadInteractions.kind, "connection_intent"),
+        eq(issueThreadInteractions.status, "pending"),
+        sql`${issueThreadInteractions.payload}->>'serviceSlug' = 'github'`,
+      )).limit(1);
+      if (pendingGitHub) {
+        return {
+          version: 1 as const,
+          service: "github",
+          state: "needs_user_action" as const,
+          connectionId: null,
+          interactionId: pendingGitHub.id,
+          instruction: "A GitHub connection card is already pending for the responsible user.",
+        };
+      }
+      const ready = await usableConnectionForAgent({
+        companyId: run.companyId,
+        agentId: run.agentId,
+        responsibleUserId: context.run.responsibleUserId!,
+        serviceSlug: "github",
+      });
+      if (ready) return null;
+      const managedGitHub = await resolveManagedGitHubIdentitySelection(db, run.companyId, {
+        agentId: run.agentId,
+        responsibleUserId: context.run.responsibleUserId!,
+      });
+      if (managedGitHub.configured && managedGitHub.grant?.status === "active") {
+        const [connection] = await db.select({
+          status: toolConnections.status,
+          enabled: toolConnections.enabled,
+          healthStatus: toolConnections.healthStatus,
+        }).from(toolConnections).where(and(
+          eq(toolConnections.companyId, run.companyId),
+          eq(toolConnections.id, managedGitHub.grant.connectionId),
+        )).limit(1);
+        if (connection && connection.status === "active" && connection.enabled && !isToolConnectionAttentionHealth(connection.healthStatus)) {
+          return null;
+        }
+      }
+      try {
+        const created = await requestWithContext(context, "github");
+        return created.interactionId ? created : null;
+      } catch (error) {
+        if (error instanceof HttpError && [403, 404, 409, 422].includes(error.status)) return null;
+        throw error;
+      }
     },
     loadIntent,
     setupOptions,
@@ -1588,5 +2084,11 @@ export function connectionIntentService(db: Db) {
       }
       return interactions.updateConnectionIntentPhase(loaded.issue, interactionId, phase, { userId }, setupAccess);
     },
+    searchResults,
   };
+}
+
+export function connectionIntentService(db: Db) {
+  const { searchResults: _searchResults, ...service } = createConnectionIntentService(db);
+  return service;
 }

@@ -1,0 +1,3 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "activity_log_company_agent_issue_idx" ON "activity_log" USING btree ("company_id","agent_id","entity_id") WHERE "activity_log"."entity_type" = 'issue' AND "activity_log"."agent_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "issue_comments_company_agent_author_idx" ON "issue_comments" USING btree ("company_id","author_agent_id","issue_id") WHERE "issue_comments"."author_agent_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "issues_company_agent_creator_idx" ON "issues" USING btree ("company_id","created_by_agent_id","id") WHERE "issues"."created_by_agent_id" IS NOT NULL;

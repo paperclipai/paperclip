@@ -3,7 +3,7 @@ import type { CompanySecret, EnvBinding, RoutineEnvConfig, RoutineTrigger, Routi
 import { GitBranch, Plus, Webhook, X } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { InlineEntitySelector } from "@/components/InlineEntitySelector";
-import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/LazyMarkdownEditor";
 import { RoutineVariablesEditor } from "@/components/RoutineVariablesEditor";
 import { ScheduleEditor } from "@/components/ScheduleEditor";
 import { EnvironmentVariablesEditor, type EnvironmentVariablesEditorHandle } from "@/components/environment-variables-editor";
@@ -60,6 +60,8 @@ export type RoutineEditDialogProps = {
   projects: readonly RoutinePageProject[];
   people: readonly RoutinePerson[];
   secrets: readonly CompanySecret[];
+  /** True while company secrets are still loading; suppresses false missing-secret warnings. */
+  secretsLoading?: boolean;
   /** Leave undefined while areas of responsibility are switched off; the field is then hidden. */
   responsibilities?: readonly RoutineResponsibilityOption[];
   mentions?: MentionOption[];
@@ -103,6 +105,7 @@ export function RoutineEditDialog({
   projects,
   people,
   secrets,
+  secretsLoading = false,
   responsibilities,
   mentions,
   canChangeResponsibleUser = true,
@@ -156,8 +159,13 @@ export function RoutineEditDialog({
   /** Saves the draft, including secrets rows still being typed. */
   const submit = () => {
     if (!canSave) return;
-    const flushed = secretsRef.current?.flushPendingDraft() ?? null;
-    onSave(flushed ? { ...draft, env: Object.keys(flushed).length > 0 ? flushed : null } : draft);
+    const flushed = secretsRef.current?.flushPendingDraft();
+    if (flushed?.status === "blocked") return;
+    onSave(
+      flushed?.status === "flushed"
+        ? { ...draft, env: Object.keys(flushed.value).length > 0 ? flushed.value : null }
+        : draft,
+    );
   };
 
   /** Escape, the close button and Cancel all come here. Nothing closes while a save is running, so a failed save keeps the draft and its error. */
@@ -492,6 +500,7 @@ export function RoutineEditDialog({
                 onDirtyChange={setSecretsDirty}
                 value={(draft.env ?? {}) as Record<string, EnvBinding>}
                 secrets={secrets}
+                secretsLoading={secretsLoading}
                 onCreateSecret={onCreateSecret}
                 onChange={(env) => patch({ env: env && Object.keys(env).length > 0 ? env : null })}
                 footerHint={null}

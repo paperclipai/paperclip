@@ -51,10 +51,10 @@ const nativeSessionExecutor = await readFile(
 );
 
 test("the runner pins every qualified ACPX production dependency", () => {
-  assert.equal(runnerPackage.dependencies["@openai/codex"], "0.170.0");
+  assert.equal(runnerPackage.dependencies["@openai/codex"], "0.177.4");
   assert.equal(runnerPackage.dependencies["@anthropic-ai/claude-agent-sdk"], undefined);
   assert.equal(rootPackage.pnpm.overrides["@agentclientprotocol/codex-acp@1.6.2>@openai/codex"], runnerPackage.dependencies["@openai/codex"]);
-  assert.equal(rootPackage.pnpm.overrides["@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk"], "0.3.328");
+  assert.equal(rootPackage.pnpm.overrides["@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk"], "0.3.354");
   assert.deepEqual(runnerPackage.optionalDependencies, {
     "@github/copilot-darwin-arm64": "1.0.88",
     "@github/copilot-darwin-x64": "1.0.88",
@@ -128,7 +128,7 @@ test("old and new pnpm configuration both apply the exact runtime patches", () =
     providerPackBuilder,
     /copyFileSync\(process\.execPath, stableNodeCommand\)/,
   );
-  assert.match(codexPatch, /\+    "@openai\/codex": "0\.170\.0"/);
+  assert.match(codexPatch, /\+    "@openai\/codex": "0\.177\.4"/);
 });
 
 test("the ACPX patch preserves verified spawning and leaves the environment to the host", () => {
@@ -177,6 +177,22 @@ test("the Claude patch removes ambient project and local configuration", () => {
       new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
     );
   }
+});
+
+test("the Claude patch forwards async subagent state and progress regardless of isolated context mode", () => {
+  const forwardBlock = claudePatch.slice(
+    claudePatch.indexOf("async paperclipForwardSubagentState("),
+    claudePatch.indexOf("async requestPermissionFromClient("),
+  );
+  assert.match(forwardBlock, /subagentState:/);
+  assert.doesNotMatch(forwardBlock, /PAPERCLIP_ACPX_ISOLATED_CONTEXT/);
+  const progressBlock = claudePatch.slice(
+    claudePatch.indexOf('case "task_progress":'),
+    claudePatch.indexOf('case "task_started":'),
+  );
+  assert.match(progressBlock, /subagentProgress:/);
+  assert.match(progressBlock, /message\.summary\s*\|\|\s*message\.description\s*\|\|\s*message\.last_tool_name/);
+  assert.doesNotMatch(progressBlock, /PAPERCLIP_ACPX_ISOLATED_CONTEXT/);
 });
 
 test("Claude preserves user permission modes when its working directory is home", async (t) => {

@@ -23,7 +23,7 @@ const mockPluginLoader = vi.hoisted(() => ({
   getOrExtractUiParserSource: vi.fn(),
   reloadExternalAdapter: vi.fn(),
 }));
-const mockCandidateAdmission = vi.hoisted(() => vi.fn());
+const mockCandidateForRunnerTarget = vi.hoisted(() => vi.fn());
 
 const overridingConfigSchemaAdapter: ServerAdapterModule = {
   type: "claude_local",
@@ -55,9 +55,8 @@ let adapterRoutes: typeof import("../routes/adapters.js").adapterRoutes;
 let errorHandler: typeof import("../middleware/index.js").errorHandler;
 
 function registerModuleMocks() {
-  vi.doMock("../services/native-runtime/acpx-qualification.js", async () => ({
-    ...await vi.importActual("../services/native-runtime/acpx-qualification.js"),
-    resolveAntigravityCandidateAdmission: mockCandidateAdmission,
+  vi.doMock("../services/native-runtime/antigravity-release.js", () => ({
+    antigravityCandidateForRunnerTarget: (...args: unknown[]) => mockCandidateForRunnerTarget(...args),
   }));
   vi.doMock("node:child_process", async () => vi.importActual("node:child_process"));
   vi.doMock("../adapters/plugin-loader.js", () => mockPluginLoader);
@@ -66,6 +65,7 @@ function registerModuleMocks() {
 
 function resetAdapterMocks() {
   vi.resetAllMocks();
+  mockCandidateForRunnerTarget.mockReturnValue(undefined);
   mockAdapterPluginStore.listAdapterPlugins.mockReturnValue([]);
   mockAdapterPluginStore.addAdapterPlugin.mockResolvedValue(undefined);
   mockAdapterPluginStore.removeAdapterPlugin.mockReturnValue(false);
@@ -153,8 +153,43 @@ describe("adapter routes", () => {
       expect(typeof adapter.capabilities.supportsAcp).toBe("boolean");
     }
   });
-  it("projects only the enabled company-local candidate and exact model", async () => {
-    mockCandidateAdmission.mockImplementation(({ companyId }) => companyId === "company-1"
+
+  it("exposes Claude catalog refresh only when the active adapter can discover models", async () => {
+    const app = createApp();
+    const refreshable = async () => {
+      const response = await request(app).get("/api/adapters").expect(200);
+      return response.body.find((adapter: { type: string }) => adapter.type === "claude_local").modelCatalogRefreshable;
+    };
+    try {
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", undefined);
+      vi.stubEnv("ANTHROPIC_BEDROCK_BASE_URL", undefined);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", undefined);
+      vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+      unregisterServerAdapter("claude_local");
+      expect(await refreshable()).toBe(false);
+      vi.stubEnv("ANTHROPIC_API_KEY", "fixture");
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "1");
+      expect(await refreshable()).toBe(false);
+      registerServerAdapter({ ...overridingConfigSchemaAdapter, listModels: async () => [] });
+      expect(await refreshable()).toBe(true);
+      vi.stubEnv("PAPERCLIP_ADAPTER_MODELS", JSON.stringify({ claude_local: [{ id: "declared" }] }));
+      expect(await refreshable()).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("omits candidateHarnesses when no candidate grant is active", async () => {
+    const local = createApp({}, { resolveRunnerTarget: async () => ({ driver: "local" }) });
+    const scoped = await request(local).get("/api/adapters?companyId=company-1");
+    expect(scoped.status).toBe(200);
+    expect(scoped.body.every((adapter: any) => adapter.candidateHarnesses === undefined)).toBe(true);
+    expect(mockCandidateForRunnerTarget).toHaveBeenCalledWith("company-1", { driver: "local" });
+  });
+
+  it("projects only the enabled company-local candidate and exact model when a candidate grant is returned", async () => {
+    mockCandidateForRunnerTarget.mockImplementation((companyId, target) => companyId === "company-1" && target.driver === "local"
       ? { agent: "antigravity", model: "exact-google-model", profileDigest: "private-profile", nativeClosureDigest: "private-closure" } : undefined);
     const local = createApp({}, { resolveRunnerTarget: async () => ({ driver: "local" }) });
     const scoped = await request(local).get("/api/adapters?companyId=company-1");
@@ -177,45 +212,41 @@ describe("adapter routes", () => {
     expect(disabled.body.find((adapter: any) => adapter.type === "paperclip_runner").candidateHarnesses).toBeUndefined();
   });
 
-  it("offers a cloud environment the candidate only for the company's linux-x64 grant", async () => {
-    // The real resolver binds a grant to the execution target it names.
-    const grant = (platform: string, architecture: string) => (input: { companyId?: string; target?: { platform: string; architecture: string } }) => {
-      if (input.companyId !== "company-1") return undefined;
-      if (input.target && (input.target.platform !== platform || input.target.architecture !== architecture)) {
-        throw new Error("Antigravity candidate admission does not match the execution target");
-      }
-      return { agent: "antigravity", model: "exact-google-model", platform, architecture };
-    };
-    const candidates = async (target: RunnerTarget, companyId = "company-1") => {
-      const response = await request(createApp({}, { resolveRunnerTarget: async () => target }))
-        .get(`/api/adapters?companyId=${companyId}&environmentId=cloud`);
-      expect(response.status).toBe(200);
-      return response.body.find((adapter: any) => adapter.type === "paperclip_runner").candidateHarnesses;
-    };
-    const offered = [{ agent: "antigravity", model: "exact-google-model" }];
-
-    mockCandidateAdmission.mockImplementation(grant("linux", "x64"));
-    expect(await candidates({ driver: "sandbox", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" })).toEqual(offered);
-    expect(mockCandidateAdmission).toHaveBeenLastCalledWith({ companyId: "company-1", target: { platform: "linux", architecture: "x64" } });
-    expect(await candidates({ driver: "sandbox", managedCloudImage: true })).toEqual(offered);
-    expect(await candidates({ driver: "ssh", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" })).toEqual(offered);
-    expect(await candidates({ driver: "ssh", platform: "linux", architecture: "x64", libc: "musl" })).toBeUndefined();
-    expect(await candidates({ driver: "ssh", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.31" })).toBeUndefined();
-    // Another company, another platform, or no Computer gets nothing.
-    expect(await candidates({ driver: "sandbox", platform: "linux", architecture: "x64" }, "other-company")).toBeUndefined();
-    expect(await candidates({ driver: "sandbox", platform: "linux", architecture: "arm64" })).toBeUndefined();
-    expect(await candidates({ driver: "sandbox" })).toBeUndefined();
-    expect(await candidates({ driver: "unavailable" })).toBeUndefined();
-    // A plugin Runner-task environment cannot launch Antigravity yet.
-    expect(await candidates({ driver: "plugin", runnerTasks: true })).toBeUndefined();
-
-    // A grant for this host does not open a cloud environment.
-    mockCandidateAdmission.mockImplementation(grant("darwin", "arm64"));
-    expect(await candidates({ driver: "sandbox", platform: "linux", architecture: "x64" })).toBeUndefined();
+  it("exposes paperclip_runner on a plugin Runner-task environment without any pending candidate grant", async () => {
+    // A plugin Runner-task environment offers no pending candidate grant (the plugin
+    // launch contract carries none), while still exposing paperclip_runner so released
+    // ACPX profiles like Copilot and released Antigravity are offered without a grant.
+    const pluginResponse = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true }) }))
+      .get("/api/adapters?companyId=company-1&environmentId=plugin-tasks");
+    expect(pluginResponse.status).toBe(200);
+    const pluginRunner = pluginResponse.body.find((adapter: any) => adapter.type === "paperclip_runner");
+    expect(pluginRunner).toMatchObject({ type: "paperclip_runner", loaded: true, disabled: false });
+    expect(pluginRunner.supportedRunners.length).toBeGreaterThan(0);
+    expect(pluginRunner.candidateHarnesses).toBeUndefined();
+    expect(pluginRunner.supportedAdapters).toBeUndefined();
   });
-
+  it.each([
+    [{ warmTaskVersion: 1 as const }, ["claude_local", "codex_local"]],
+    [{ warmTaskVersion: 1 as const, warmAdapters: ["antigravity_runtime"] }, ["claude_local", "codex_local", "antigravity_runtime"]],
+    [{}, []],
+  ])("names the harnesses a plugin environment keeps warm (%j)", async (declared, expected) => {
+    const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, ...declared }) }))
+      .get("/api/adapters?companyId=company-1&environmentId=plugin-tasks");
+    expect(response.status).toBe(200);
+    expect(response.body.find((adapter: any) => adapter.type === "paperclip_runner").warmAdapters).toEqual(expected);
+    expect(response.body.find((adapter: any) => adapter.type === "claude_local").warmAdapters).toBeUndefined();
+  });
+  it("offers paperclip_runner with the driver's list when it lists only a wrapper choice", async () => {
+    const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, supportedAdapters: ["copilot_runtime"] }) }))
+      .get("/api/adapters?companyId=company-1&environmentId=plugin-tasks");
+    expect(response.status).toBe(200);
+    const pluginRunner = response.body.find((adapter: any) => adapter.type === "paperclip_runner");
+    expect(pluginRunner.supportedRunners.length).toBeGreaterThan(0);
+    expect(pluginRunner.supportedAdapters).toEqual(["copilot_runtime"]);
+    expect(response.body.find((adapter: any) => adapter.type === "claude_local").supportedRunners).toEqual([]);
+  });
   it("keeps ordinary adapter discovery available after candidate startup authority expires", async () => {
-    mockCandidateAdmission.mockImplementation(() => { throw new Error("ACPX candidate startup authorization expired"); });
+    mockCandidateForRunnerTarget.mockImplementation(() => { throw new Error("ACPX candidate startup authorization expired"); });
     const app = createApp({}, { resolveRunnerTarget: async () => ({ driver: "local" }) });
     const response = await request(app).get("/api/adapters?companyId=company-1");
     expect(response.status).toBe(200);
@@ -228,10 +259,10 @@ describe("adapter routes", () => {
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
     const app = createApp({}, { resolveRunnerTarget: async () => ({ driver: "local" }) });
     try {
-      mockCandidateAdmission.mockImplementation(() => { throw new Error("ACPX candidate startup authorization expired"); });
+      mockCandidateForRunnerTarget.mockImplementation(() => { throw new Error("ACPX candidate startup authorization expired"); });
       expect((await request(app).get("/api/adapters?companyId=company-1")).status).toBe(200);
       expect(warn).not.toHaveBeenCalled();
-      mockCandidateAdmission.mockImplementation(() => { throw new Error("Invalid Antigravity candidate admission"); });
+      mockCandidateForRunnerTarget.mockImplementation(() => { throw new Error("Invalid Antigravity candidate admission"); });
       for (let index = 0; index < 2; index++) {
         const response = await request(app).get("/api/adapters?companyId=company-1");
         expect(response.status).toBe(200);
@@ -557,6 +588,7 @@ describe("adapter routes", () => {
         { value: "copilot", label: "GitHub Copilot" },
         { value: "pi", label: "Pi" },
         { value: "kimi", label: "Kimi Code" },
+        { value: "antigravity", label: "Google Antigravity" },
       ],
     });
     expect(JSON.stringify(res.body)).not.toContain("Codex via ACPX");
@@ -789,5 +821,44 @@ describe("adapter routes", () => {
     unregisterServerAdapter("codex_local");
     expect(findServerAdapter("codex_local")).toBe(builtin);
     setOverridePaused("codex_local", false);
+  });
+
+  it("projects needsNoManagedSandbox from the active adapter when an outbound external override is paused", async () => {
+    const builtin = findServerAdapter("hermes_gateway");
+    expect(builtin).toBeTruthy();
+
+    const externalOverride: ServerAdapterModule = {
+      type: "hermes_gateway",
+      needsNoManagedSandbox: true,
+      execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
+      testEnvironment: async () => ({
+        adapterType: "hermes_gateway",
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      }),
+      models: [],
+    };
+
+    registerServerAdapter(externalOverride);
+    try {
+      const app = createApp({ isInstanceAdmin: true });
+      const activeRes = await request(app).get("/api/adapters");
+      expect(activeRes.status, JSON.stringify(activeRes.body)).toBe(200);
+      const activeHermes = activeRes.body.find((entry: { type: string }) => entry.type === "hermes_gateway");
+      expect(activeHermes?.overridePaused).toBe(false);
+      expect(activeHermes?.capabilities?.needsNoManagedSandbox).toBe(false);
+
+      setOverridePaused("hermes_gateway", true);
+      const pausedRes = await request(app).get("/api/adapters");
+      expect(pausedRes.status, JSON.stringify(pausedRes.body)).toBe(200);
+      const pausedHermes = pausedRes.body.find((entry: { type: string }) => entry.type === "hermes_gateway");
+      expect(pausedHermes?.overridePaused).toBe(true);
+      expect(pausedHermes?.capabilities?.needsNoManagedSandbox).toBe(true);
+    } finally {
+      setOverridePaused("hermes_gateway", false);
+      unregisterServerAdapter("hermes_gateway");
+    }
+    expect(findServerAdapter("hermes_gateway")).toBe(builtin);
   });
 });

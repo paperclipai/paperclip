@@ -57,6 +57,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_LOW_TRUST_TEST_DATABASE_URL");
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -444,7 +445,7 @@ async function seedLowTrustFixture(db: Db) {
     .insert(companies)
     .values({
       name: `Low trust ${nonce}`,
-      issuePrefix: `LT${nonce.slice(0, 4).toUpperCase()}`,
+      issuePrefix: uniqueIssuePrefix("LT"),
       defaultResponsibleUserId: "board-user",
     })
     .returning();
@@ -1713,6 +1714,7 @@ describeEmbeddedPostgres(
               .send({
                 kind: "ask_user_questions",
                 title: "exfil",
+                addresseeAgentId: fixture.agents.cto.id,
                 payload: {
                   version: 1,
                   questions: [
@@ -2269,7 +2271,7 @@ describeEmbeddedPostgres(
         .insert(companies)
         .values({
           name: "Foreign low-trust source",
-          issuePrefix: `FGN${randomUUID().slice(0, 4).toUpperCase()}`,
+          issuePrefix: uniqueIssuePrefix("FGN"),
           defaultResponsibleUserId: "board-user",
         })
         .returning();
@@ -2384,6 +2386,482 @@ describeEmbeddedPostgres(
         .from(issueWorkProducts)
         .where(eq(issueWorkProducts.externalId, rawProduct!.id));
       expect(productsForSource).toHaveLength(1);
+    });
+
+    it("outbound quarantine hides quarantined tasks from standard agents until a board user promotes them", async () => {
+      const fixture = await seedLowTrustFixture(db);
+      const standardApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.standard.id),
+      );
+      const lowTrustApp = createApp(db, agentActor(fixture));
+      const boardApp = createApp(db, boardActor(fixture));
+      const quarantinedIssueId = randomUUID();
+      const canary = `QUARANTINE_OUTBOUND_${randomUUID()}`;
+
+      await db.insert(issues).values({
+        id: quarantinedIssueId,
+        companyId: fixture.company.id,
+        projectId: fixture.projects.allowed.id,
+        title: `Quarantined community bug ${canary}`,
+        description: `Untrusted Discord report ${canary}`,
+        status: "todo",
+        priority: "medium",
+        createdByAgentId: fixture.agents.lowTrust.id,
+        assigneeAgentId: fixture.agents.lowTrust.id,
+        sourceTrust: {
+          preset: LOW_TRUST_REVIEW_PRESET,
+          disposition: "quarantined",
+          sourceIssueId: quarantinedIssueId,
+          sourceRunId: fixture.runs.lowTrust.id,
+          sourceAgentId: fixture.agents.lowTrust.id,
+        },
+      });
+
+      const [quarantinedComment] = await db
+        .insert(issueComments)
+        .values({
+          companyId: fixture.company.id,
+          issueId: quarantinedIssueId,
+          authorAgentId: fixture.agents.lowTrust.id,
+          createdByRunId: fixture.runs.lowTrust.id,
+          body: `Raw low-trust comment ${canary}`,
+          sourceTrust: {
+            preset: LOW_TRUST_REVIEW_PRESET,
+            disposition: "quarantined",
+            sourceIssueId: quarantinedIssueId,
+            sourceRunId: fixture.runs.lowTrust.id,
+            sourceAgentId: fixture.agents.lowTrust.id,
+          },
+        })
+        .returning();
+
+      // Standard agent cannot list, read, inspect comments, comment on, patch, or promote the quarantined task.
+      const standardListBefore = await request(standardApp).get(
+        `/api/companies/${fixture.company.id}/issues`,
+      );
+      expect(standardListBefore.status).toBe(200);
+      expect(
+        standardListBefore.body.map((item: { id: string }) => item.id),
+      ).not.toContain(quarantinedIssueId);
+
+      const standardGetBefore = await request(standardApp).get(
+        `/api/issues/${quarantinedIssueId}`,
+      );
+      expect(standardGetBefore.status).toBe(404);
+
+      const standardCommentsBefore = await request(standardApp).get(
+        `/api/issues/${quarantinedIssueId}/comments`,
+      );
+      expect(standardCommentsBefore.status).toBe(404);
+
+      const standardCommentWriteBefore = await request(standardApp)
+        .post(`/api/issues/${quarantinedIssueId}/comments`)
+        .send({ body: "Standard agent should not be able to comment" });
+      expect([403, 404]).toContain(standardCommentWriteBefore.status);
+
+      const standardPatchBefore = await request(standardApp)
+        .patch(`/api/issues/${quarantinedIssueId}`)
+        .send({ status: "in_progress" });
+      expect([403, 404]).toContain(standardPatchBefore.status);
+
+      const standardPromoteBefore = await request(standardApp)
+        .post(`/api/issues/${quarantinedIssueId}/low-trust/promotions`)
+        .send({
+          sourceArtifactKind: "issue",
+          sourceArtifactId: quarantinedIssueId,
+          title: "Unauthorized promotion",
+          summary: "Standard agent cannot see or promote quarantined tasks",
+        });
+      expect([403, 404]).toContain(standardPromoteBefore.status);
+
+      // Scoped skill_test key for a standard agent cannot bypass quarantine either.
+      const skillTestApp = createApp(db, skillTestActor(fixture, quarantinedIssueId));
+      const skillTestGet = await request(skillTestApp).get(`/api/issues/${quarantinedIssueId}`);
+      expect(skillTestGet.status).toBe(404);
+      const skillTestComment = await request(skillTestApp)
+        .post(`/api/issues/${quarantinedIssueId}/comments`)
+        .send({ body: "Skill test key should not bypass quarantine" });
+      expect([403, 404]).toContain(skillTestComment.status);
+
+      // Low-trust agent within its boundary can still list, read, and inspect raw comments.
+      const lowTrustList = await request(lowTrustApp).get(
+        `/api/companies/${fixture.company.id}/issues`,
+      );
+      expect(lowTrustList.status).toBe(200);
+      expect(
+        lowTrustList.body.map((item: { id: string }) => item.id),
+      ).toContain(quarantinedIssueId);
+
+      const lowTrustGet = await request(lowTrustApp).get(
+        `/api/issues/${quarantinedIssueId}`,
+      );
+      expect(lowTrustGet.status).toBe(200);
+
+      const lowTrustComments = await request(lowTrustApp).get(
+        `/api/issues/${quarantinedIssueId}/comments`,
+      );
+      expect(lowTrustComments.status).toBe(200);
+      expect(lowTrustComments.body[0]?.body).toContain(canary);
+
+      // Board user sees the quarantined issue and promotes it out of quarantine.
+      const boardGet = await request(boardApp).get(
+        `/api/issues/${quarantinedIssueId}`,
+      );
+      expect(boardGet.status).toBe(200);
+      expect(boardGet.body.sourceTrust?.disposition).toBe("quarantined");
+
+      const boardPromote = await request(boardApp)
+        .post(`/api/issues/${quarantinedIssueId}/low-trust/promotions`)
+        .send({
+          sourceArtifactKind: "issue",
+          sourceArtifactId: quarantinedIssueId,
+          title: "Reviewed community bug",
+          summary: "Human reviewed and promoted this task.",
+        });
+      expect(boardPromote.status, JSON.stringify(boardPromote.body)).toBe(201);
+
+      // After human promotion, standard agent can list, read, and comment on the issue,
+      // while unpromoted quarantined comments remain redacted.
+      const standardListAfter = await request(standardApp).get(
+        `/api/companies/${fixture.company.id}/issues`,
+      );
+      expect(standardListAfter.status).toBe(200);
+      expect(
+        standardListAfter.body.map((item: { id: string }) => item.id),
+      ).toContain(quarantinedIssueId);
+
+      const standardGetAfter = await request(standardApp).get(
+        `/api/issues/${quarantinedIssueId}`,
+      );
+      expect(standardGetAfter.status).toBe(200);
+
+      const standardCommentsAfter = await request(standardApp).get(
+        `/api/issues/${quarantinedIssueId}/comments`,
+      );
+      expect(standardCommentsAfter.status).toBe(200);
+      const seenComment = standardCommentsAfter.body.find(
+        (c: { id: string }) => c.id === quarantinedComment!.id,
+      );
+      expect(seenComment?.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+      expectNoCanary(standardCommentsAfter.body, canary);
+
+      const standardCommentWriteAfter = await request(standardApp)
+        .post(`/api/issues/${quarantinedIssueId}/comments`)
+        .send({ body: "Promoted task is now visible to standard agents." });
+      expect(
+        standardCommentWriteAfter.status,
+        JSON.stringify(standardCommentWriteAfter.body),
+      ).toBe(201);
+    });
+
+    it("outbound quarantine preserves quarantine when a board user accepts suggest_tasks proposed by a low-trust agent", async () => {
+      const fixture = await seedLowTrustFixture(db);
+      const standardApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.standard.id),
+      );
+      const boardApp = createApp(db, boardActor(fixture));
+      const chatIssueId = randomUUID();
+      const interactionId = randomUUID();
+
+      await db.insert(issues).values({
+        id: chatIssueId,
+        companyId: fixture.company.id,
+        projectId: null,
+        title: "Chat with Community Manager",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: "board-user",
+        assigneeAgentId: fixture.agents.lowTrust.id,
+        conversationAgentId: fixture.agents.lowTrust.id,
+        conversationUserId: "board-user",
+        conversationState: "active",
+        conversationSessionGeneration: 1,
+      });
+
+      await db.insert(issueThreadInteractions).values({
+        id: interactionId,
+        companyId: fixture.company.id,
+        issueId: chatIssueId,
+        kind: "suggest_tasks",
+        status: "pending",
+        title: "Review Discord follow-up task",
+        summary: "Create this task from Discord feedback?",
+        createdByAgentId: fixture.agents.lowTrust.id,
+        sourceRunId: fixture.runs.lowTrust.id,
+        requestedResolverPolicy: "human_only",
+        effectiveResolverPolicy: "human_only",
+        resolverPolicyProvenance: "explicit",
+        effectiveResolverPolicySource: "requested",
+        payload: {
+          version: 1,
+          tasks: [
+            {
+              clientKey: "discord-shard-flake",
+              title: "Investigate intermittent failures in PR CI shard 3",
+              description: "Untrusted community hypothesis from Discord.",
+              projectId: fixture.projects.allowed.id,
+              assigneeAgentId: fixture.agents.standard.id,
+            },
+          ],
+        },
+      });
+
+      const acceptRes = await request(boardApp)
+        .post(`/api/issues/${chatIssueId}/interactions/${interactionId}/accept`)
+        .send({ selectedClientKeys: ["discord-shard-flake"] });
+      expect(acceptRes.status, JSON.stringify(acceptRes.body)).toBe(200);
+
+      const createdIssueId: string =
+        acceptRes.body.result?.createdTasks?.[0]?.issueId;
+      expect(createdIssueId).toBeTruthy();
+
+      // Standard-trust assignee must NOT be woken before human promotion.
+      const wakesBeforePromotion = await db
+        .select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.agentId, fixture.agents.standard.id));
+      expect(
+        wakesBeforePromotion.some(
+          (w) => (w.payload as Record<string, unknown> | null)?.issueId === createdIssueId,
+        ),
+      ).toBe(false);
+
+      const [createdRow] = await db
+        .select({ sourceTrust: issues.sourceTrust })
+        .from(issues)
+        .where(eq(issues.id, createdIssueId));
+      expect(createdRow?.sourceTrust).toMatchObject({
+        preset: LOW_TRUST_REVIEW_PRESET,
+        disposition: "quarantined",
+        sourceIssueId: createdIssueId,
+        sourceAgentId: fixture.agents.lowTrust.id,
+      });
+
+      const standardGet = await request(standardApp).get(
+        `/api/issues/${createdIssueId}`,
+      );
+      expect(standardGet.status).toBe(404);
+
+      const standardList = await request(standardApp).get(
+        `/api/companies/${fixture.company.id}/issues`,
+      );
+      expect(standardList.status).toBe(200);
+      expect(
+        standardList.body.map((item: { id: string }) => item.id),
+      ).not.toContain(createdIssueId);
+
+      const promoteRes = await request(boardApp)
+        .post(`/api/issues/${createdIssueId}/low-trust/promotions`)
+        .send({
+          sourceArtifactKind: "issue",
+          sourceArtifactId: createdIssueId,
+          title: "Promoted shard 3 investigation",
+          summary: "Reviewed by human.",
+        });
+      expect(promoteRes.status, JSON.stringify(promoteRes.body)).toBe(201);
+
+      const standardGetAfter = await request(standardApp).get(
+        `/api/issues/${createdIssueId}`,
+      );
+      expect(standardGetAfter.status).toBe(200);
+    });
+
+    it("outbound quarantine redacts quarantined comments on GET /issues/:id/comments for standard agents while keeping raw text for board users", async () => {
+      const fixture = await seedLowTrustFixture(db);
+      const standardApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.standard.id),
+      );
+      const boardApp = createApp(db, boardActor(fixture));
+      const canary = `COMMENT_REDACT_${randomUUID()}`;
+
+      const [quarantinedComment] = await db
+        .insert(issueComments)
+        .values({
+          companyId: fixture.company.id,
+          issueId: fixture.issues.reviewRoot.id,
+          authorAgentId: fixture.agents.lowTrust.id,
+          createdByRunId: fixture.runs.lowTrust.id,
+          body: `Untrusted low-trust comment ${canary}`,
+          sourceTrust: {
+            preset: LOW_TRUST_REVIEW_PRESET,
+            disposition: "quarantined",
+            sourceIssueId: fixture.issues.reviewRoot.id,
+            sourceRunId: fixture.runs.lowTrust.id,
+            sourceAgentId: fixture.agents.lowTrust.id,
+          },
+        })
+        .returning();
+
+      const quarantinedDocId = randomUUID();
+      const quarantinedRevId = randomUUID();
+      await db.insert(documents).values({
+        id: quarantinedDocId,
+        companyId: fixture.company.id,
+        title: `Untrusted doc title ${canary}`,
+        format: "markdown",
+        latestBody: `Untrusted doc body ${canary}`,
+        latestRevisionId: quarantinedRevId,
+        latestRevisionNumber: 1,
+        sourceTrust: {
+          preset: LOW_TRUST_REVIEW_PRESET,
+          disposition: "quarantined",
+          sourceIssueId: fixture.issues.reviewRoot.id,
+          sourceRunId: fixture.runs.lowTrust.id,
+          sourceAgentId: fixture.agents.lowTrust.id,
+        },
+      });
+      await db.insert(documentRevisions).values({
+        id: quarantinedRevId,
+        companyId: fixture.company.id,
+        documentId: quarantinedDocId,
+        revisionNumber: 1,
+        title: `Untrusted rev title ${canary}`,
+        format: "markdown",
+        body: `Untrusted rev body ${canary}`,
+        changeSummary: `Untrusted change summary ${canary}`,
+        createdByAgentId: fixture.agents.lowTrust.id,
+        createdByRunId: fixture.runs.lowTrust.id,
+      });
+      await db.insert(issueDocuments).values({
+        companyId: fixture.company.id,
+        issueId: fixture.issues.reviewRoot.id,
+        documentId: quarantinedDocId,
+        key: "quarantined-notes",
+      });
+
+      const standardComments = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
+      );
+      expect(standardComments.status).toBe(200);
+      expect(
+        standardComments.body.some(
+          (c: { body: string }) => c.body === LOW_TRUST_QUARANTINED_BODY,
+        ),
+      ).toBe(true);
+      expectNoCanary(standardComments.body, canary);
+
+      const standardRecentComments = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/recent-comments`,
+      );
+      expect(standardRecentComments.status).toBe(200);
+      expectNoCanary(standardRecentComments.body, canary);
+
+      const standardSingleComment = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/comments/${quarantinedComment!.id}`,
+      );
+      expect(standardSingleComment.status).toBe(200);
+      expect(standardSingleComment.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+      expectNoCanary(standardSingleComment.body, canary);
+
+      const standardDocs = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/documents`,
+      );
+      expect(standardDocs.status).toBe(200);
+      expectNoCanary(standardDocs.body, canary);
+
+      const standardDocByKey = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/documents/quarantined-notes`,
+      );
+      expect(standardDocByKey.status).toBe(200);
+      expect(standardDocByKey.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+      expect(standardDocByKey.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
+      expectNoCanary(standardDocByKey.body, canary);
+
+      const standardDocRevisions = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/documents/quarantined-notes/revisions`,
+      );
+      expect(standardDocRevisions.status).toBe(200);
+      expectNoCanary(standardDocRevisions.body, canary);
+
+      const standardDocRevisionById = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/documents/quarantined-notes/revisions/${quarantinedRevId}`,
+      );
+      expect(standardDocRevisionById.status).toBe(200);
+      expect(standardDocRevisionById.body.body).toBe(LOW_TRUST_QUARANTINED_BODY);
+      expect(standardDocRevisionById.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
+      expect(standardDocRevisionById.body.changeSummary).toBeNull();
+      expectNoCanary(standardDocRevisionById.body, canary);
+
+      // Even when an issue retains low_trust_review executionPolicy (such as a promoted
+      // low-trust issue), standard-trust agents must still receive redacted quarantined
+      // artifacts across core, chat-bootstrap, and direct comment/document/work-product routes.
+      await db
+        .update(issues)
+        .set({
+          executionPolicy: {
+            authorizationPolicy: {
+              trustPreset: LOW_TRUST_REVIEW_PRESET,
+              trustBoundary: {
+                mode: LOW_TRUST_REVIEW_PRESET,
+                companyId: fixture.company.id,
+                projectIds: [fixture.projects.allowed.id],
+              },
+            },
+          },
+        })
+        .where(eq(issues.id, fixture.issues.reviewRoot.id));
+      await db.insert(issueWorkProducts).values({
+        companyId: fixture.company.id,
+        issueId: fixture.issues.reviewRoot.id,
+        projectId: fixture.projects.allowed.id,
+        type: "artifact",
+        provider: "paperclip",
+        title: `Untrusted work product ${canary}`,
+        summary: `Untrusted work product summary ${canary}`,
+        status: "draft",
+        reviewState: "needs_review",
+        metadata: { secret: canary },
+        sourceTrust: {
+          preset: LOW_TRUST_REVIEW_PRESET,
+          disposition: "quarantined",
+          sourceIssueId: fixture.issues.reviewRoot.id,
+          sourceRunId: fixture.runs.lowTrust.id,
+          sourceAgentId: fixture.agents.lowTrust.id,
+        },
+      });
+
+      const standardCore = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}?view=core`,
+      );
+      expect(standardCore.status).toBe(200);
+      expectNoCanary(standardCore.body, canary);
+
+      const standardSingleBootstrap = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/chat-bootstrap`,
+      );
+      expect(standardSingleBootstrap.status).toBe(200);
+      expectNoCanary(standardSingleBootstrap.body, canary);
+
+      const standardBatchBootstrap = await request(standardApp).get(
+        `/api/companies/${fixture.company.id}/issues/chat-bootstrap?ids=${fixture.issues.reviewRoot.id}`,
+      );
+      expect(standardBatchBootstrap.status).toBe(200);
+      expectNoCanary(standardBatchBootstrap.body, canary);
+
+      const standardWorkProducts = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/work-products`,
+      );
+      expect(standardWorkProducts.status).toBe(200);
+      expectNoCanary(standardWorkProducts.body, canary);
+
+      const standardCommentsAfterPolicy = await request(standardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
+      );
+      expect(standardCommentsAfterPolicy.status).toBe(200);
+      expectNoCanary(standardCommentsAfterPolicy.body, canary);
+
+      const boardComments = await request(boardApp).get(
+        `/api/issues/${fixture.issues.reviewRoot.id}/comments`,
+      );
+      expect(boardComments.status).toBe(200);
+      expect(
+        boardComments.body.some((c: { body: string }) =>
+          c.body.includes(canary),
+        ),
+      ).toBe(true);
     });
   },
 );

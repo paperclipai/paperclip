@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
+import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
+import { createProviderFailure } from "../provider-failure.js";
 import { ANTIGRAVITY_CLI_DISTRIBUTION } from "./antigravity-cli-pins.js";
+import { GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE, type GeneratedAntigravitySwarmChannel } from "./generated-sidecar-contract.js";
 
 /**
  * Google Antigravity CLI route (`agy acp`), used only for a turn the signed-in
@@ -17,7 +20,7 @@ import { ANTIGRAVITY_CLI_DISTRIBUTION } from "./antigravity-cli-pins.js";
  * - none of those change later in the session;
  * - helpers share the task workspace (`inherit`); `share` and `branch` are refused.
  */
-export const ANTIGRAVITY_SWARM_MODE = "swarm";
+export const ANTIGRAVITY_SWARM_MODE = GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE;
 export const ANTIGRAVITY_CLI_AGENT_NAME = "Antigravity ACP Server";
 export const ANTIGRAVITY_CLI_SESSION_MODE = "auto";
 /** Google's stable endpoint; the CLI's default is the daily one. */
@@ -29,16 +32,78 @@ export type AntigravitySwarmErrorCode =
   | "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED"
   | "ANTIGRAVITY_SWARM_RECEIPT_MISMATCH"
   | "ANTIGRAVITY_SWARM_WORKSPACE_ESCAPE"
-  | "ANTIGRAVITY_SWARM_HELPERS_TIMEOUT";
+  | "ANTIGRAVITY_SWARM_HELPERS_TIMEOUT"
+  /** The swarm turn ended without handing in (no helpers ran, or Paperclip blocked an action). */
+  | "ANTIGRAVITY_SWARM_NO_RESULT";
 
-/** `message` is written for the person who asked for the swarm. */
+const CATEGORY: Record<AntigravitySwarmErrorCode, ProviderFailure["category"]> = {
+  // Each of these needs the person to change something; a plain Retry meets the same refusal.
+  ANTIGRAVITY_SWARM_UNAVAILABLE: "invalid_request",
+  ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED: "authentication",
+  ANTIGRAVITY_SWARM_RECEIPT_MISMATCH: "unknown",
+  ANTIGRAVITY_SWARM_WORKSPACE_ESCAPE: "unknown",
+  ANTIGRAVITY_SWARM_HELPERS_TIMEOUT: "timeout",
+  ANTIGRAVITY_SWARM_NO_RESULT: "unknown",
+};
+
+/**
+ * `message` is written for the person who asked for the swarm. `diagnostic` is
+ * operator evidence (for example the models the CLI offered); it travels as the
+ * sidecar's rejection message, never in the user's provider failure.
+ */
 export class AntigravitySwarmError extends Error {
   readonly retryable = false;
-  constructor(readonly code: AntigravitySwarmErrorCode, message: string) {
+  /** Lets the sidecar hand this plain message to the user instead of a generic open failure. */
+  readonly providerFailure: ProviderFailure | null;
+  readonly diagnostic: string | null;
+  constructor(readonly code: AntigravitySwarmErrorCode, message: string,
+    options: { category?: ProviderFailure["category"]; diagnostic?: string } = {}) {
     super(message);
     this.name = "AntigravitySwarmError";
+    this.diagnostic = options.diagnostic ?? null;
+    // No providerCode: the code travels as the sidecar error code, and people never see it.
+    this.providerFailure = createProviderFailure({ provider: "antigravity", phase: "startup", message,
+      category: options.category ?? CATEGORY[code] });
   }
 }
+
+const LEVEL_NAMES: Record<string, string> = {
+  minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", extra_high: "Extra high", max: "Max",
+};
+
+/** A readable name for a `<family>-<level>` id the CLI did not list (so it has no name of its own). */
+export function antigravitySwarmModelName(id: string): string {
+  const cut = id.lastIndexOf("-");
+  const level = cut > 0 ? LEVEL_NAMES[id.slice(cut + 1)] : undefined;
+  const words: string[] = [];
+  for (const token of (level ? id.slice(0, cut) : id).split("-").filter(Boolean)) {
+    if (/^\d+$/.test(token) && /^\d+(?:\.\d+)*$/.test(words.at(-1) ?? "")) words[words.length - 1] += `.${token}`;
+    else words.push(/^[a-z]/.test(token) ? token[0]!.toUpperCase() + token.slice(1) : token);
+  }
+  const family = words.join(" ");
+  return level ? `${family} (${level})` : family;
+}
+
+/** The models a `session/new` result offers, as `{ id, name }`. */
+function offeredModels(value: Json): Array<{ id: string; name: string }> {
+  const available = record(value.models).availableModels;
+  return Array.isArray(available) ? available.flatMap(entry => {
+    const model = record(entry);
+    return typeof model.modelId === "string" && model.modelId
+      ? [{ id: model.modelId, name: typeof model.name === "string" && model.name.trim() ? model.name.trim() : antigravitySwarmModelName(model.modelId) }] : [];
+  }) : [];
+}
+
+/** The CLI's default family, by its own name, as a suggestion. */
+function defaultFamilyName(value: Json): string | null {
+  const options = record(value).configOptions;
+  const model = Array.isArray(options) ? options.map(record).find(option => option.id === "model") : undefined;
+  const choices = Array.isArray(model?.options) ? model.options.map(record) : [];
+  const current = choices.find(choice => choice.value === model?.currentValue) ?? choices[0];
+  return typeof current?.name === "string" && current.name.trim() ? current.name.trim() : null;
+}
+
+const MAX_DIAGNOSTIC_MODELS = 40;
 
 const mismatch = (detail: string): never => {
   throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_RECEIPT_MISMATCH",
@@ -48,11 +113,14 @@ const mismatch = (detail: string): never => {
 /** What the driver verified in place of the registry server's admission receipt. */
 export interface AntigravitySwarmReceipt {
   agentName: string;
+  /** The pinned CLI version the CLI itself reported in `initialize`. */
   agentVersion: string;
   sessionId: string;
   workspace: string;
-  mode: typeof ANTIGRAVITY_CLI_SESSION_MODE;
+  mode: typeof ANTIGRAVITY_CLI_SESSION_MODE | "default";
   model: string;
+  /** The CLI's own name for the confirmed model, for people. */
+  modelName: string;
   modelFamily: string;
   thoughtLevel: string | null;
   instructionDigest: string;
@@ -61,8 +129,12 @@ export interface AntigravitySwarmReceipt {
 
 export interface AntigravitySwarmGuardOptions {
   model: string;
+  /** The Google channel the CLI was launched on; a refusal on `stable` names the fix. */
+  channel?: GeneratedAntigravitySwarmChannel;
   instructions: string;
   workspace: string;
+  /** Cloud/sandbox runs launched with `--dangerously-skip-permissions` may run in `default` mode when the OS lacks user namespaces for `auto`. */
+  allowSkipPermissionsDefaultMode?: boolean;
 }
 
 type Json = Record<string, unknown>;
@@ -92,7 +164,8 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
   const instructionDigest = antigravitySwarmInstructionDigest(options.instructions);
   const state = {
     agentName: "", agentVersion: "", sessionId: "", modeBound: false, modelBound: false,
-    selections: new Map<string, string>(), commands: null as string[] | null, mcpServers: [] as string[],
+    expectedMode: ANTIGRAVITY_CLI_SESSION_MODE as typeof ANTIGRAVITY_CLI_SESSION_MODE | "default",
+    selections: new Map<string, string>(), commands: null as string[] | null, mcpServers: [] as string[], modelName: "",
   };
   const assertStable = (next: Map<string, string>) => {
     for (const [id, value] of next) {
@@ -134,14 +207,30 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
       const value = record(result);
       if (typeof value.sessionId !== "string" || !value.sessionId || value.sessionId.length > 256) mismatch("the provider did not open a session");
       const modes = record(value.modes).availableModes;
-      if (!Array.isArray(modes) || !modes.some(mode => record(mode).id === ANTIGRAVITY_CLI_SESSION_MODE)) {
+      const modeIds = Array.isArray(modes) ? modes.map(mode => record(mode).id).filter((id): id is string => typeof id === "string") : [];
+      if (modeIds.includes(ANTIGRAVITY_CLI_SESSION_MODE)) {
+        state.expectedMode = ANTIGRAVITY_CLI_SESSION_MODE;
+      } else if (options.allowSkipPermissionsDefaultMode === true && modeIds.includes("default")) {
+        state.expectedMode = "default";
+      } else {
         throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE",
           "Swarm is not available with this Google connection: helpers can only change files in Antigravity's auto mode, which this sign-in does not offer.");
       }
-      const available = record(value.models).availableModels;
-      if (!Array.isArray(available) || !available.some(entry => record(entry).modelId === model)) {
-        mismatch(`the model ${model} is not offered to this sign-in`);
+      const offered = offeredModels(value);
+      const selected = offered.find(entry => entry.id === model);
+      if (!selected) {
+        // The CLI lists each model as `<family>-<level>`, the same spelling as the agent's
+        // model, so a missing entry means the CLI does not serve it (seen live: Google's
+        // stable endpoint, which this route uses, offers no Gemini 4 Neon).
+        const suggestion = defaultFamilyName(value);
+        const another = `choose another model for this agent${suggestion ? `, such as ${suggestion},` : ""} and send /swarm again`;
+        throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE", options.channel === "stable"
+          ? `Swarm is not available with ${antigravitySwarmModelName(model)} on Google's stable channel, so nothing was changed: an admin can switch swarms to Google's default channel, or ${another}.`
+          : `Swarm is not available with ${antigravitySwarmModelName(model)} yet, so nothing was changed: ${another}.`,
+          { category: "model_unavailable",
+            diagnostic: `The Antigravity CLI offered ${offered.length} models and not ${model}: ${offered.slice(0, MAX_DIAGNOSTIC_MODELS).map(entry => entry.id).join(", ") || "none"}` });
       }
+      state.modelName = selected.name;
       state.sessionId = value.sessionId as string;
       assertStable(antigravitySelections(value));
       return state.sessionId;
@@ -160,9 +249,12 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
         state.commands = update.availableCommands.map(command => String(record(command).name));
       }
     },
-    /** After `session/set_mode auto`: the read-back must say `auto`. */
+    targetMode(): typeof ANTIGRAVITY_CLI_SESSION_MODE | "default" {
+      return state.expectedMode;
+    },
+    /** After `session/set_mode`: the read-back must match the expected mode (`auto`, or `default` under `--dangerously-skip-permissions`). */
     bindMode(): void {
-      if (state.selections.get("mode") !== ANTIGRAVITY_CLI_SESSION_MODE) mismatch("the provider did not confirm auto mode");
+      if (state.selections.get("mode") !== state.expectedMode) mismatch(`the provider did not confirm ${state.expectedMode} mode`);
       state.modeBound = true;
     },
     /** After `session/set_model <concrete>`: family plus thinking level must read back as that model. */
@@ -183,7 +275,7 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
       const family = state.selections.get("model")!;
       return {
         agentName: state.agentName, agentVersion: state.agentVersion, sessionId: state.sessionId,
-        workspace: options.workspace, mode: ANTIGRAVITY_CLI_SESSION_MODE, model, modelFamily: family,
+        workspace: options.workspace, mode: state.expectedMode, model, modelName: state.modelName, modelFamily: family,
         thoughtLevel: family === model ? null : state.selections.get("thought_level") ?? null,
         instructionDigest, mcpServers: [...state.mcpServers],
       };
@@ -206,25 +298,104 @@ export interface AntigravityRefusal {
   kind: "quota_exhausted" | "rate_limit" | "authentication";
   httpStatus?: number;
   status?: string;
+  retryAfterSeconds?: number;
   message: string;
+}
+
+const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
+const MAX_WARNING_LINE_CHARS = 1_000;
+const RESET_IN_DURATION_RE = /\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)\s*)+)/i;
+const DURATION_PART_RE = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/gi;
+
+function parseAntigravityResetInSeconds(text: string): { seconds: number; display: string } | null {
+  const match = RESET_IN_DURATION_RE.exec(text);
+  if (!match) return null;
+  const display = match[1]!.trim();
+  const units: Record<string, number> = { ms: 0.001, s: 1, m: 60, h: 3_600, d: 86_400 };
+  let total = 0;
+  for (const part of display.matchAll(DURATION_PART_RE)) {
+    const amount = Number.parseFloat(part[1] ?? "");
+    const unit = (part[2] ?? "").toLowerCase();
+    if (!Number.isFinite(amount) || !(unit in units)) return null;
+    total += amount * units[unit]!;
+  }
+  if (!(total > 0)) return null;
+  return {
+    seconds: Math.min(Math.ceil(total), MAX_REFUSAL_RETRY_AFTER_SECONDS),
+    display,
+  };
+}
+
+function trailingAntigravityWarning(text: string): string | null {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return null;
+  const lastLine = trimmed.slice(trimmed.lastIndexOf("\n") + 1).trim();
+  if (!lastLine.startsWith("⚠") || lastLine.length > MAX_WARNING_LINE_CHARS) return null;
+  return lastLine;
 }
 
 /**
  * The CLI reports some provider refusals as assistant text and then ends the
- * turn normally (seen live with 402 credits and 429 quota). These are failures.
+ * turn normally (seen live with 402 credits, 429 quota, individual quota
+ * reached, low AI credits, verification required, and missing license
+ * warnings). These are failures.
  */
 export function classifyAntigravityRefusalText(text: string): AntigravityRefusal | null {
-  const sample = text.slice(0, 4_000);
-  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(sample)) {
-    return { kind: "quota_exhausted", httpStatus: 402, status: "RESOURCE_EXHAUSTED",
-      message: "Google refused the swarm: this account has no credits left." };
+  const warning = trailingAntigravityWarning(text);
+  if (!warning) return null;
+  const reset = parseAntigravityResetInSeconds(warning);
+  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      httpStatus: 402,
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: "Google refused the swarm: this account has no credits left.",
+    };
   }
-  if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(sample)) {
-    return { kind: "rate_limit", httpStatus: 429, status: "RESOURCE_EXHAUSTED",
-      message: "Google refused the swarm: this account is out of quota for now. Try again later." };
+  if (/(?:ai\s+)?credits?\s+balance\s+is\s+too\s+low|insufficient\s+(?:ai\s+)?credits/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: "Google Antigravity account AI credits balance is too low to continue.",
+    };
   }
-  if (/⚠.*Authentication required/i.test(sample)) {
+  if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(warning)) {
+    return {
+      kind: "rate_limit",
+      httpStatus: 429,
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: reset
+        ? `Google Antigravity is out of quota for now. Resets in ${reset.display}.`
+        : "Google refused the swarm: this account is out of quota for now. Try again later.",
+    };
+  }
+  if (/(?:individual\s+)?quota\s+(?:reached|exceeded|exhausted)/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: reset
+        ? `Google Antigravity reached its quota limit. Resets in ${reset.display}.`
+        : "Google Antigravity reached its quota limit.",
+    };
+  }
+  if (/⚠.*Authentication required/i.test(warning)) {
     return { kind: "authentication", message: "The Antigravity CLI on this computer is not signed in to Google." };
+  }
+  if (/^⚠\uFE0F?\s*(?:verification\s+required(?:\s*[.!]?$|\s*[:\-–—]\s*.*\b(?:google|account)\b)|account\s+verification\s+required\b|VALIDATION_REQUIRED\b)/i.test(warning)) {
+    return {
+      kind: "authentication",
+      status: "VALIDATION_REQUIRED",
+      message: "Google Antigravity requires account verification before continuing. Complete Google account verification and try again.",
+    };
+  }
+  if (/^⚠\uFE0F?\s*(?:agent\s+executor\s+error:\s*(?:error\s+\d+[:\s]+)?)?you\s+do\s+not\s+have\s+a\s+valid\s+license\s+of\s+this\s+product\b/i.test(warning)) {
+    return {
+      kind: "authentication",
+      message: "This Google account does not have a valid Google Antigravity license. Reconnect with a licensed Google account and try again.",
+    };
   }
   return null;
 }

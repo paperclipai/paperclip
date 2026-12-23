@@ -7,12 +7,20 @@ import { queryKeys } from "@/lib/queryKeys";
  * CloudAccessGate owns the fetch; disabling this observer's query function
  * prevents consumers from adding another health request when they mount.
  */
-export function useCloudInstance() {
+export function useCloudInstanceStatus() {
   const healthQuery = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
     enabled: false,
   });
 
-  return healthQuery.data?.cloud ?? null;
+  return {
+    cloud: healthQuery.data?.cloud ?? null,
+    isReady: healthQuery.data !== undefined && !healthQuery.isError,
+    isError: healthQuery.isError,
+  };
+}
+
+export function useCloudInstance() {
+  return useCloudInstanceStatus().cloud;
 }

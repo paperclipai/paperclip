@@ -391,6 +391,7 @@ export function ProposalsTab({
     queryKey: queryKeys.secrets.proposals(companyId, "pending"),
     queryFn: () => secretsApi.listProposals(companyId, "pending"),
     enabled: Boolean(companyId),
+    staleTime: 30_000,
   });
   const decidedQueries = useQueries({
     queries: DECIDED_STATUSES.map((status) => ({
@@ -399,6 +400,7 @@ export function ProposalsTab({
       // in the page even when the request itself is old.
       queryFn: () => secretsApi.listProposals(companyId, status, { order: "resolved", limit: DECIDED_LIMIT }),
       enabled: Boolean(companyId),
+      staleTime: 30_000,
     })),
   });
 
@@ -461,7 +463,7 @@ export function ProposalsTab({
 
   if (pending.length === 0 && decided.length === 0 && !decidedFailed) {
     return (
-      <EmptyState
+      <EmptyState placement="upper"
         icon={Inbox}
         title="Nothing to review"
         message="When an agent asks to save a secret or to use one, the request appears here."
