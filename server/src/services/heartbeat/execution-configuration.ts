@@ -46,13 +46,14 @@ import { collectRunFailureSecretValues } from "../run-failure-diagnostics.js";
 import { skillVersionSelectionMap } from "../runtime-skill-selections.js";
 import { environmentSkillConfig } from "../environment-skills.js";
 import type { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { heartbeatExternalProvider } from "./external-provider.js";
 import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
 import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, resolveExecutionRunAdapterConfig,
-  resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
+  resolveRunScopedMentionedSkills, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
 } from "./run-preparation.js";
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
@@ -72,6 +73,7 @@ import {
   resolveWarmPrepareCacheStoreSkipReason,
   type WarmTurnObservabilityCacheMode,
   type WarmTurnPrepareCache,
+  type WarmTurnEarlyFingerprintPrefetch,
   type WarmTurnPrepareCacheKey,
 } from "./warm-turn-prepare-cache.js";
 
@@ -135,6 +137,7 @@ export interface HeartbeatExecutionConfigurationInput {
   onCloudTrialRuntimeCleanup?: (cleanup: () => Promise<void>) => void;
   onIdentityRedactorPrepared: (redactor: ReturnType<typeof createAgentIdentityRedactor>) => void;
   prefetchedWarm?: WarmPrepareSpeculation | null;
+  earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
 }
 
 export function buildHeartbeatWorkspaceConfiguration(
@@ -205,13 +208,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // A plugin Runner-task environment runs only managed AI connections or Cloud
   // starter-trial inference. Refuse a new admission before secrets, leases, or
   // provider calls. Resumed native input keeps the contract it was admitted under.
-  if (requiresPluginRunnerAiConnection({
+  if (!persistedNativeExecutionInput && heartbeatExternalProvider({ run, agent }) === null && requiresPluginRunnerAiConnection({
     adapterType: agent.adapterType,
     preconfiguredHome,
     hasAiBinding: Boolean(input.config.aiBinding),
     runtimeConfig: agent.runtimeConfig,
-  }) && !persistedNativeExecutionInput
-    && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
+  }) && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,
         ...(preconfiguredHome ? { homeMode: "preconfigured" } : {}) },
@@ -273,7 +275,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
     policy: input.policy,
     environment: input.environment,
   });
-  if (!warmEligible && warmCacheKey) {
+  const hasInheritedUserAuthorizedSkills =
+    Object.prototype.hasOwnProperty.call(context, "userAuthorizedSkillIds") ||
+    (run.contextSnapshot !== null &&
+      typeof run.contextSnapshot === "object" &&
+      Object.prototype.hasOwnProperty.call(run.contextSnapshot, "userAuthorizedSkillIds"));
+  const effectiveWarmEligible = warmEligible && !hasInheritedUserAuthorizedSkills;
+  if (!effectiveWarmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
     if (
       warmIneligibilityReason === "force_fresh_session" ||
@@ -285,7 +293,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     }
   }
   const reusablePrefetch =
-    warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
+    effectiveWarmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
       ? input.prefetchedWarm
       : null;
   if (input.prefetchedWarm && !reusablePrefetch) {
@@ -305,11 +313,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
       });
   };
   const warmCacheSpans: NativeRunHistoricalSpan[] = [];
-  if (!warmEligible) {
+  if (!effectiveWarmEligible) {
     const nowMs = Date.now();
     warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
-      startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}`,
+      startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss",
+      reason: hasInheritedUserAuthorizedSkills ? "ineligible:inherited_user_authorized_skills" : `ineligible:${warmIneligibilityReason}`,
     }));
   } else if (warmCacheKey && !isSyntheticPrewarm) {
     const speculation = reusablePrefetch ?? startWarmPrepareSpeculation({
@@ -332,6 +341,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       pluginWorkerManager: input.services.pluginWorkerManager,
       unsupportedObservability,
       time,
+      earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
     })!;
     setActiveSpeculation(speculation);
     const {
@@ -349,7 +359,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
       changedFields: lookup.hit ? undefined : lookup.changedFields,
       detail: lookup.hit ? undefined : lookup.detail,
     }));
-    if (lookup.hit) {
+    if (lookup.hit && lookup.snapshot.runScopedMentionedSkillKeys.length > 0) {
+      await speculation.dispose();
+    } else if (lookup.hit) {
       const cached = lookup.snapshot;
       const identityRedactor = createAgentIdentityRedactor();
       identityRedactor.values.push(...cached.identityRedactorValues);
@@ -364,17 +376,53 @@ async function prepareHeartbeatExecutionConfigurationInner(
         : Promise.resolve(null));
       if (aiBinding) {
         try {
-          managedAiRuntime = await (prefetchedAiPromise ?? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
-            companyId: agent.companyId,
-            agentId: agent.id,
-            responsibleUserId,
-            adapterType: agent.adapterType,
-            binding: aiBinding,
-            pluginWorkerManager: input.services.pluginWorkerManager,
-            config: { ...cached.resolvedConfig },
-          })));
-          onManagedAiRuntimeAcquired(managedAiRuntime);
-          speculation.transferAiRuntimeOwnership();
+          const isRemoteTarget = Boolean(
+            selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local",
+          );
+          if (prefetchedAiPromise) {
+            const prefetchedAi = await prefetchedAiPromise;
+            if (
+              Boolean(prefetchedAi.preparedForRemoteTarget) !== isRemoteTarget ||
+              (isRemoteTarget && prefetchedAi.boundRunId !== run.id)
+            ) {
+              speculation.transferAiRuntimeOwnership();
+              await prefetchedAi.cleanup();
+              managedAiRuntime = await time("configuration_ai_runtime", () =>
+                prepareManagedAiRuntime(db, {
+                  companyId: agent.companyId,
+                  agentId: agent.id,
+                  responsibleUserId,
+                  adapterType: agent.adapterType,
+                  binding: aiBinding,
+                  pluginWorkerManager: input.services.pluginWorkerManager,
+                  runId: run.id,
+                  isRemoteTarget,
+                  config: { ...cached.resolvedConfig },
+                }),
+              );
+              onManagedAiRuntimeAcquired(managedAiRuntime);
+            } else {
+              managedAiRuntime = prefetchedAi;
+              onManagedAiRuntimeAcquired(managedAiRuntime);
+              speculation.transferAiRuntimeOwnership();
+            }
+          } else {
+            managedAiRuntime = await time("configuration_ai_runtime", () =>
+              prepareManagedAiRuntime(db, {
+                companyId: agent.companyId,
+                agentId: agent.id,
+                responsibleUserId,
+                adapterType: agent.adapterType,
+                binding: aiBinding,
+                pluginWorkerManager: input.services.pluginWorkerManager,
+                runId: run.id,
+                isRemoteTarget,
+                config: { ...cached.resolvedConfig },
+              }),
+            );
+            onManagedAiRuntimeAcquired(managedAiRuntime);
+            speculation.transferAiRuntimeOwnership();
+          }
         } catch (error) {
           if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
             const authorizedNonAssigneeWake =
@@ -508,7 +556,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const [observabilityResult, mentionedSkills, githubIdentity, warmBeforeFingerprintResult] = await Promise.allSettled([
     agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
       .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid")),
-    preconfiguredHome || pinnedSkillTest ? Promise.resolve([]) : time("configuration_mentions", () => resolveRunScopedMentionedSkillKeys({
+    preconfiguredHome || pinnedSkillTest
+      ? Promise.resolve({ skillKeys: [] as string[], userAuthorizedSkillIds: [] as string[] })
+      : time("configuration_mentions", () => resolveRunScopedMentionedSkills({
       db,
       companyId: agent.companyId,
       issueId,
@@ -518,7 +568,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     time("configuration_github_identity", () => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
-    warmEligible && warmCacheKey
+    effectiveWarmEligible && warmCacheKey
       ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
           ...warmCacheKey,
           selectedEnvironmentId,
@@ -542,7 +592,26 @@ async function prepareHeartbeatExecutionConfigurationInner(
   onFailureSecretsResolved(() => []);
   if (mentionedSkills.status === "rejected") throw mentionedSkills.reason;
   if (githubIdentity.status === "rejected") throw githubIdentity.reason;
-  const runScopedMentionedSkillKeys = mentionedSkills.value;
+  const { skillKeys: runScopedMentionedSkillKeys, userAuthorizedSkillIds } = mentionedSkills.value;
+  if (userAuthorizedSkillIds.length > 0) {
+    context.userAuthorizedSkillIds = userAuthorizedSkillIds;
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ userAuthorizedSkillIds })}::jsonb`,
+        updatedAt: new Date(),
+      })
+      .where(eq(heartbeatRuns.id, run.id));
+  } else if (hasInheritedUserAuthorizedSkills) {
+    delete context.userAuthorizedSkillIds;
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'userAuthorizedSkillIds'`,
+        updatedAt: new Date(),
+      })
+      .where(eq(heartbeatRuns.id, run.id));
+  }
   const runScopedSkillKeys =
     !pinnedSkillTest && acceptedPlanContinuationWake &&
     !acceptedPlanWakeRoutingDecision?.suppressAcceptedContinuation
@@ -706,6 +775,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
           adapterType: agent.adapterType,
           binding: aiBinding,
           pluginWorkerManager: input.services.pluginWorkerManager,
+          runId: run.id,
+          isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
           config: { ...resolvedConfig },
         })).then(runtime => {
           onManagedAiRuntimeAcquired(runtime);
@@ -1054,6 +1125,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       const agentSnapshotEligible = Boolean(
         agentSnapshotKey &&
         runScopedMentionedSkillKeys.length === 0 &&
+        userAuthorizedSkillIds.length === 0 &&
         !fp.issueSnapshotOverrides.hasAny &&
         fp.fingerprint.mcpAppViewsRev === "0:" &&
         (!isSyntheticPrewarm || !needsManagedAgentIdentity || Boolean(agentIdentity)),

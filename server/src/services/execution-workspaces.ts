@@ -2496,39 +2496,41 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     sweepOwned?: boolean;
     write: (context: { tx: DbTransaction; fresh: FenceableWorkspaceRow }) => Promise<T>;
   }): Promise<T> {
-    return withExecutionWorkspaceLifecycleLock(db, input.workspaceId, async (tx) => {
-      const row = await tx
-        .select({ status: executionWorkspaces.status, metadata: executionWorkspaces.metadata })
-        .from(executionWorkspaces)
-        .where(eq(executionWorkspaces.id, input.workspaceId))
-        .then((rows) => rows[0] ?? null);
-      const fresh: FenceableWorkspaceRow | null = row
-        ? { status: row.status, metadata: row.metadata as Record<string, unknown> | null }
-        : null;
-      const currentGeneration = fresh ? readExecutionWorkspaceLifecycleGeneration(fresh.metadata) : null;
-      if (
-        !fresh
-        || currentGeneration !== input.expectedGeneration
-        || !input.isWriteTarget(fresh)
-      ) {
-        if (input.skipLog) {
-          logger.info(
-            {
-              event: input.skipLog.event,
-              reason: "reopened",
-              executionWorkspaceId: input.workspaceId,
-              capturedGeneration: input.expectedGeneration,
-              currentGeneration,
-              currentStatus: fresh?.status ?? null,
-            },
-            input.skipLog.message,
-          );
+    return withExecutionWorkspaceLifecycleLock(db, input.workspaceId, (lock) =>
+      lock.transaction(async (tx) => {
+        const row = await tx
+          .select({ status: executionWorkspaces.status, metadata: executionWorkspaces.metadata })
+          .from(executionWorkspaces)
+          .where(eq(executionWorkspaces.id, input.workspaceId))
+          .then((rows) => rows[0] ?? null);
+        const fresh: FenceableWorkspaceRow | null = row
+          ? { status: row.status, metadata: row.metadata as Record<string, unknown> | null }
+          : null;
+        const currentGeneration = fresh ? readExecutionWorkspaceLifecycleGeneration(fresh.metadata) : null;
+        if (
+          !fresh
+          || currentGeneration !== input.expectedGeneration
+          || !input.isWriteTarget(fresh)
+        ) {
+          if (input.skipLog) {
+            logger.info(
+              {
+                event: input.skipLog.event,
+                reason: "reopened",
+                executionWorkspaceId: input.workspaceId,
+                capturedGeneration: input.expectedGeneration,
+                currentGeneration,
+                currentStatus: fresh?.status ?? null,
+              },
+              input.skipLog.message,
+            );
+          }
+          return input.onSkip();
         }
-        return input.onSkip();
-      }
-      if (!input.sweepOwned) await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.workspaceId}`));
-      return input.write({ tx, fresh });
-    });
+        if (!input.sweepOwned) await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.workspaceId}`));
+        return input.write({ tx, fresh });
+      }),
+    );
   }
 
   // Clear the reopen-pending flag through the lifecycle gateway. Every caller
@@ -4795,22 +4797,24 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         return { ok: false, code: "not_reopenable", message: "Execution workspace source changed during reopen" };
       }
       if (readRemoteWorkspaceAuthority(freshSnapshot.metadata)) {
-        return withExecutionWorkspaceLifecycleLock(db, freshSnapshot.id, async tx => {
-          const [row] = await tx.select().from(executionWorkspaces).where(and(
-            eq(executionWorkspaces.companyId, issue.companyId), eq(executionWorkspaces.id, freshSnapshot.id)));
-          if (!row || row.sourceIssueId !== sourceIssueId) return { ok: false, code: "not_reopenable", message: "Workspace source changed" };
-          await assertTaskWorkspaceExecutionAccess(tx, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: row.id });
-          const persistence = await inspectRemoteWorkspacePersistence(tx, row);
-          if (!persistence.ready) return { ok: false, code: "rebuild_failed", message: persistence.reason ?? "Saved workspace is unavailable" };
-          const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata);
-          if (!isClosedExecutionWorkspaceStatus(row.status)) return { ok: true, reopened: false, workspace: toExecutionWorkspace(row), generation };
-          const [active] = await tx.update(executionWorkspaces).set({ status: "active", closedAt: null,
-            cleanupReason: null, cleanupEligibleAt: null, lastUsedAt: now(), updatedAt: now(),
-            metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(row.metadata), now()),
-          }).where(eq(executionWorkspaces.id, row.id)).returning();
-          await notifyTerminalWorkspaceWork(tx, `workspace:${row.id}`);
-          return { ok: true, reopened: true, workspace: toExecutionWorkspace(active!), generation: generation + 1 };
-        });
+        return withExecutionWorkspaceLifecycleLock(db, freshSnapshot.id, (lock) =>
+          lock.transaction(async (tx) => {
+            const [row] = await tx.select().from(executionWorkspaces).where(and(
+              eq(executionWorkspaces.companyId, issue.companyId), eq(executionWorkspaces.id, freshSnapshot.id)));
+            if (!row || row.sourceIssueId !== sourceIssueId) return { ok: false, code: "not_reopenable", message: "Workspace source changed" };
+            await assertTaskWorkspaceExecutionAccess(tx, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: row.id });
+            const persistence = await inspectRemoteWorkspacePersistence(tx, row);
+            if (!persistence.ready) return { ok: false, code: "rebuild_failed", message: persistence.reason ?? "Saved workspace is unavailable" };
+            const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata);
+            if (!isClosedExecutionWorkspaceStatus(row.status)) return { ok: true, reopened: false, workspace: toExecutionWorkspace(row), generation };
+            const [active] = await tx.update(executionWorkspaces).set({ status: "active", closedAt: null,
+              cleanupReason: null, cleanupEligibleAt: null, lastUsedAt: now(), updatedAt: now(),
+              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(row.metadata), now()),
+            }).where(eq(executionWorkspaces.id, row.id)).returning();
+            await notifyTerminalWorkspaceWork(tx, `workspace:${row.id}`);
+            return { ok: true, reopened: true, workspace: toExecutionWorkspace(active!), generation: generation + 1 };
+          }),
+        );
       }
       const reopenSource = async (): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
       const snapshot = freshSnapshot.providerType === "plugin" ? freshSnapshot : await rehomeExpiredIsolatedRestoration(db, freshSnapshot);
@@ -4825,49 +4829,53 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           try {
             const restored = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
             if (restored.kind === "detached") {
-              const [boundTask] = await tx.select({
-                id: issues.id,
-                executionWorkspaceId: issues.executionWorkspaceId,
-                workspaceSelection: issues.workspaceSelection,
-                workspacePendingSelection: issues.workspacePendingSelection,
-                workspaceBindingRevision: issues.workspaceBindingRevision,
-              }).from(issues).where(and(
-                eq(issues.id, issue.id),
-                eq(issues.companyId, issue.companyId),
-              )).for("update");
-              if (boundTask && boundTask.executionWorkspaceId === row.id) {
-                const selection = boundTask.workspaceSelection;
-                const pendingSelection = boundTask.workspacePendingSelection;
-                await tx.update(issues).set({
-                  executionWorkspaceId: null,
-                  executionWorkspacePreference: null,
-                  ...(selection?.selection.kind === "existing" && selection.selection.workspaceId === row.id
-                    ? { workspaceSelection: null }
-                    : {}),
-                  ...(pendingSelection?.intent.selection.kind === "existing" && pendingSelection.intent.selection.workspaceId === row.id
-                    ? { workspacePendingSelection: null }
-                    : {}),
-                  workspaceBindingRevision: boundTask.workspaceBindingRevision + 1,
-                  updatedAt: now(),
-                }).where(and(
+              return await tx.transaction(async (commitTx) => {
+                const [boundTask] = await commitTx.select({
+                  id: issues.id,
+                  executionWorkspaceId: issues.executionWorkspaceId,
+                  workspaceSelection: issues.workspaceSelection,
+                  workspacePendingSelection: issues.workspacePendingSelection,
+                  workspaceBindingRevision: issues.workspaceBindingRevision,
+                }).from(issues).where(and(
                   eq(issues.id, issue.id),
                   eq(issues.companyId, issue.companyId),
-                  eq(issues.executionWorkspaceId, row.id),
-                ));
-                await notifyStatusCardIssueChange(tx, issue.companyId);
-              }
-              const [currentRow] = await tx.select().from(executionWorkspaces).where(and(
-                eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, issue.companyId)));
-              return { ok: true, reopened: false, detached: true, workspace: toExecutionWorkspace(currentRow ?? row), generation };
+                )).for("update");
+                if (boundTask && boundTask.executionWorkspaceId === row.id) {
+                  const selection = boundTask.workspaceSelection;
+                  const pendingSelection = boundTask.workspacePendingSelection;
+                  await commitTx.update(issues).set({
+                    executionWorkspaceId: null,
+                    executionWorkspacePreference: null,
+                    ...(selection?.selection.kind === "existing" && selection.selection.workspaceId === row.id
+                      ? { workspaceSelection: null }
+                      : {}),
+                    ...(pendingSelection?.intent.selection.kind === "existing" && pendingSelection.intent.selection.workspaceId === row.id
+                      ? { workspacePendingSelection: null }
+                      : {}),
+                    workspaceBindingRevision: boundTask.workspaceBindingRevision + 1,
+                    updatedAt: now(),
+                  }).where(and(
+                    eq(issues.id, issue.id),
+                    eq(issues.companyId, issue.companyId),
+                    eq(issues.executionWorkspaceId, row.id),
+                  ));
+                  await notifyStatusCardIssueChange(commitTx, issue.companyId);
+                }
+                const [currentRow] = await commitTx.select().from(executionWorkspaces).where(and(
+                  eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, issue.companyId)));
+                return { ok: true, reopened: false, detached: true, workspace: toExecutionWorkspace(currentRow ?? row), generation };
+              });
             }
             const nextMetadata = restored.metadata;
-            const [active] = await tx.update(executionWorkspaces).set({ status: "active", closedAt: null,
-              ...(restored.kind === "restored" ? { providerRef: restored.metadata.workspaceProvider.workspaceRef } : {}),
-              cleanupReason: null, cleanupEligibleAt: null, lastUsedAt: now(), updatedAt: now(),
-              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(nextMetadata), now()),
-            }).where(eq(executionWorkspaces.id, row.id)).returning();
-            await notifyTerminalWorkspaceWork(tx, `workspace:${row.id}`);
-            return { ok: true, reopened: true, workspace: toExecutionWorkspace(active!), generation: generation + 1 };
+            return await tx.transaction(async (commitTx) => {
+              const [active] = await commitTx.update(executionWorkspaces).set({ status: "active", closedAt: null,
+                ...(restored.kind === "restored" ? { providerRef: restored.metadata.workspaceProvider.workspaceRef } : {}),
+                cleanupReason: null, cleanupEligibleAt: null, lastUsedAt: now(), updatedAt: now(),
+                metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(nextMetadata), now()),
+              }).where(eq(executionWorkspaces.id, row.id)).returning();
+              await notifyTerminalWorkspaceWork(commitTx, `workspace:${row.id}`);
+              return { ok: true, reopened: true, workspace: toExecutionWorkspace(active!), generation: generation + 1 };
+            });
           } catch (error) {
             logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: row.id,
               issueId: issue.id, companyId: issue.companyId, error: error instanceof Error ? error.message : String(error) },
@@ -5449,61 +5457,63 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const [identity] = await db.select({ companyId: executionWorkspaces.companyId }).from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, input.id));
       if (!identity) return null;
-      return withExecutionWorkspaceLifecycleLock(db, input.id, async (tx) => {
-        const fresh = await measureRunPhase("workspace.row_lock", () => tx
-          .select()
-          .from(executionWorkspaces)
-          .where(and(eq(executionWorkspaces.id, input.id), eq(executionWorkspaces.companyId, identity.companyId)))
-          .for("no key update")
-          .then((rows) => rows[0] ?? null));
-        if (!fresh || isClosedExecutionWorkspaceStatus(fresh.status)) {
-          // The row is missing or already closed by a concurrent path. Do not
-          // archive again.
-          return null;
-        }
-        if (metadataHasReopenPendingConsumption(fresh.metadata as Record<string, unknown> | null)) {
-          // A reopen published this row as active while its source issue is still
-          // terminal. A caller will consume the rebuilt worktree. Refuse the
-          // archive and keep the flag, so the destructive path never removes the
-          // rebuilt worktree. The route maps this to HTTP 409.
-          return { outcome: "reopen_pending" };
-        }
-        const nextPatch = preserveWorkspaceMetadataForPatch(fresh, input.patch);
-        const baseMetadata =
-          (nextPatch.metadata as Record<string, unknown> | null | undefined)
-          ?? (fresh.metadata as Record<string, unknown> | null);
-        const archiveMetadata = clearMetadataReopenPendingConsumption(
-          bumpExecutionWorkspaceLifecycleGeneration(baseMetadata),
-        );
-        await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.id}`));
-        const archived = await tx
-          .update(executionWorkspaces)
-          .set({
-            ...nextPatch,
-            status: "archived",
-            closedAt: input.closedAt,
-            cleanupReason: null,
-            metadata: archiveMetadata,
-            updatedAt: new Date(),
-          })
-          .where(and(
-            eq(executionWorkspaces.id, input.id),
-            eq(executionWorkspaces.companyId, fresh.companyId),
-            // Defense in depth: never archive a reopen-pending row even if the
-            // flag appears between the read above and this write. The lifecycle
-            // lock already serializes reopen and archive, so this predicate only
-            // adds a second, authoritative guard at the write.
-            sql<boolean>`(${executionWorkspaces.metadata} ->> ${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
-          ))
-          .returning()
-          .then((rows) => rows[0] ?? null);
-        if (!archived) return null;
-        return {
-          outcome: "archived",
-          workspace: toExecutionWorkspace(archived),
-          capturedGeneration: readExecutionWorkspaceLifecycleGeneration(archiveMetadata),
-        };
-      });
+      return withExecutionWorkspaceLifecycleLock(db, input.id, (lock) =>
+        lock.transaction(async (tx) => {
+          const fresh = await measureRunPhase("workspace.row_lock", () => tx
+            .select()
+            .from(executionWorkspaces)
+            .where(and(eq(executionWorkspaces.id, input.id), eq(executionWorkspaces.companyId, identity.companyId)))
+            .for("no key update")
+            .then((rows) => rows[0] ?? null));
+          if (!fresh || isClosedExecutionWorkspaceStatus(fresh.status)) {
+            // The row is missing or already closed by a concurrent path. Do not
+            // archive again.
+            return null;
+          }
+          if (metadataHasReopenPendingConsumption(fresh.metadata as Record<string, unknown> | null)) {
+            // A reopen published this row as active while its source issue is still
+            // terminal. A caller will consume the rebuilt worktree. Refuse the
+            // archive and keep the flag, so the destructive path never removes the
+            // rebuilt worktree. The route maps this to HTTP 409.
+            return { outcome: "reopen_pending" };
+          }
+          const nextPatch = preserveWorkspaceMetadataForPatch(fresh, input.patch);
+          const baseMetadata =
+            (nextPatch.metadata as Record<string, unknown> | null | undefined)
+            ?? (fresh.metadata as Record<string, unknown> | null);
+          const archiveMetadata = clearMetadataReopenPendingConsumption(
+            bumpExecutionWorkspaceLifecycleGeneration(baseMetadata),
+          );
+          await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.id}`));
+          const archived = await tx
+            .update(executionWorkspaces)
+            .set({
+              ...nextPatch,
+              status: "archived",
+              closedAt: input.closedAt,
+              cleanupReason: null,
+              metadata: archiveMetadata,
+              updatedAt: new Date(),
+            })
+            .where(and(
+              eq(executionWorkspaces.id, input.id),
+              eq(executionWorkspaces.companyId, fresh.companyId),
+              // Defense in depth: never archive a reopen-pending row even if the
+              // flag appears between the read above and this write. The lifecycle
+              // lock already serializes reopen and archive, so this predicate only
+              // adds a second, authoritative guard at the write.
+              sql<boolean>`(${executionWorkspaces.metadata} ->> ${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
+            ))
+            .returning()
+            .then((rows) => rows[0] ?? null);
+          if (!archived) return null;
+          return {
+            outcome: "archived",
+            workspace: toExecutionWorkspace(archived),
+            capturedGeneration: readExecutionWorkspaceLifecycleGeneration(archiveMetadata),
+          };
+        }),
+      );
     },
 
     // Apply the terminal cleanup outcome to a workspace row through the lifecycle

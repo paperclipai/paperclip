@@ -347,11 +347,14 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
 
   it.each([
     { name: "a run without a managed AI connection", managed: false, homeMode: undefined, persisted: false, supportsTasks: true, refused: true },
+    { name: "workspace configuration that disagrees with the saved provider", workspaceProvider: "openai_dot",
+      managed: false, homeMode: undefined, persisted: false, supportsTasks: true, refused: true },
     { name: "a preconfigured home that drops the managed AI connection", managed: true, homeMode: "preconfigured", persisted: false, supportsTasks: true, refused: true },
     { name: "a run with a managed AI connection", managed: true, homeMode: undefined, persisted: false, supportsTasks: true, refused: false },
     { name: "resumed native input admitted before the rule", managed: false, homeMode: undefined, persisted: true, supportsTasks: true, refused: false },
     { name: "a plugin environment without Runner tasks", managed: false, homeMode: undefined, persisted: false, supportsTasks: false, refused: false },
-  ] as const)("plugin Runner-task environments require a managed AI connection: $name", async ({ managed, homeMode, persisted, supportsTasks, refused }) => {
+  ] as const)("plugin Runner-task environments require a managed AI connection: $name", async scenario => {
+    const { managed, homeMode, persisted, supportsTasks, refused } = scenario;
     const f = await seed(managed);
     const environment = await runnerTaskEnvironment(supportsTasks);
     const config = { provider: "codex", model: "gpt-6.1-sol", ...(homeMode ? { homeMode } : {}) };
@@ -366,7 +369,10 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       run, agent, task: { issueId: f.issueId, context: {}, responsibleUserId: f.userId,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null, taskProjectContext: null,
         routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
-      config: { sourceWorkspaceConfig: config, aiBinding: managed ? aiConnectionBindingSchema.parse(agent.runtimeConfig!.aiConnection) : undefined },
+      config: {
+        sourceWorkspaceConfig: "workspaceProvider" in scenario ? { ...config, provider: scenario.workspaceProvider } : config,
+        aiBinding: managed ? aiConnectionBindingSchema.parse(agent.runtimeConfig!.aiConnection) : undefined,
+      },
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false, explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: environment.id, selectedEnvironmentForConfig: environment,

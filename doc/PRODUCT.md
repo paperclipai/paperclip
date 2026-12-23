@@ -200,6 +200,12 @@ The composer assignee picker shows up to five recent choices for the company,
 most recent first. Remaining agents appear before the remaining people. Use
 **No assignee** at the end of the list or find it with search.
 
+In chat, task replies and new tasks, type `@` to see recent tasks or search
+by task ID or title. The current task is omitted from the suggestions.
+Press Enter or Tab to insert the highlighted result. While a task search has
+no results yet, both keys leave the draft unchanged. Hover over a task chip
+to see its title, status and assignee.
+
 Task reply and new-task composers submit with Enter by default; Shift+Enter
 adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
 restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter

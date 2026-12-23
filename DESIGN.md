@@ -42,6 +42,8 @@ The frontmatter and `.impeccable/design.json` describe the light defaults for de
 
 ## Colors
 
+The account menu’s **Appearance** submenu offers Light mode, Dark mode and System. Check the saved preference even when System resolves to the same colors as a manual choice. System follows device changes and clears the browser’s theme override.
+
 Use `--background` for the work area, `--sidebar` for the rail and `--border` for shared edges. In dark mode the rail is deeper than the work area. Keep the current sidebar destination on a neutral `--sidebar-accent`.
 
 **Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.
@@ -1104,8 +1106,18 @@ status picker with its monospaced task ID, project and people. The title remains
 editable and the existing task-actions menu stays at the upper right. Typography
 and spacing use the shared tokens; toggling off restores the ordinary header.
 
-Task breadcrumbs link the immediate parent before the current task. Each task
-title displays at most 48 Unicode code points, including an ellipsis; saved
+In the refreshed desktop Tasks view, the collection heading keeps its position
+and typography when it becomes the link back to the list. A fresh selection
+opens at the editable title. Message links and restored reading positions take
+precedence. As the thread scrolls, the title scales into the bar, the status
+picker moves to its left, and the ID and any Live badge appear on the right.
+The compact title uses the available width. Titles that cannot fit on one
+line switch in place. Opening a task uses the slow pane reveal and returning
+to the list uses the base duration. Reduced motion skips both transitions
+and switches the title in place.
+
+Task breadcrumbs link the immediate parent before the current task. Other task
+titles display at most 48 Unicode code points, including an ellipsis; saved
 titles, hover text and accessible names retain the full title. The parent uses
 at most 40% of the breadcrumb row, and both titles truncate when space runs out.
 Parent breadcrumbs show only the task title, with no identifier, at every width.

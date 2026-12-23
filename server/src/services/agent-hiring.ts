@@ -31,9 +31,13 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? { adapterType: data.adapterType ?? "process", adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {} }
     : await resolveNewAgentRunnerForCompany(db, companyId, {
         ...data, adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {}, runner,
+        defaultEnvironmentId: data.defaultEnvironmentId ?? undefined,
       });
   data.adapterType = selection.adapterType;
   data.adapterConfig = selection.adapterConfig;
+  if ("defaultEnvironmentId" in selection && (typeof selection.defaultEnvironmentId === "string" || selection.defaultEnvironmentId === null)) {
+    data.defaultEnvironmentId = selection.defaultEnvironmentId;
+  }
   const { ensureManager, assertBuiltInAgentMetadataMutationAllowed } = agentRecordQueries(db);
   if (data.appearance?.customAvatarAssetId) throw unprocessable("Create the agent before uploading its avatar");
   assertBuiltInAgentMetadataMutationAllowed(null, data.metadata, options);
@@ -60,7 +64,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   const profile = { adapterType, adapterConfig };
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
   const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });
-  if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral());
+  if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral(), providerApi.provider);
   const taskDriver = !providerApiDraft && !providerApi && adapterType === "paperclip_runner" && !["openai_dot", "grok_bot", "muse"].includes(String(adapterConfig.provider))
     ? await resolveAgentRunnerTaskDriverForCompany(db, companyId, data.defaultEnvironmentId) : undefined;
   const runtimeConfig = normalizeRuntimeConfigForNewAgent(data.runtimeConfig, taskDriver?.defaultMaxConcurrentRuns);

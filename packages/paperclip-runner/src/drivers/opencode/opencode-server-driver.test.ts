@@ -18,6 +18,7 @@ import { execFile, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { promisify } from "node:util";
 import { getCACertificates } from "node:tls";
+import { OpenCodeFailedToolResult } from "./stopped-tool-result.js";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -254,6 +255,8 @@ describe("OpenCodeServerDriver", () => {
     if (!address || typeof address === "string") throw new Error("collector did not bind");
     const root = await mkdtemp(join(tmpdir(), "paperclip-argument-diagnostics-")); roots.push(root);
     const calls: unknown[] = [];
+    const failure = { type: "inputText", text: "run_tool_unavailable" };
+    let returnFailure = false;
     const driver = new OpenCodeServerDriver({ model: "openrouter/test-model", command: fixture, runtimeDirectory: root,
       environment: { PATH: process.env.PATH, PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
         OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
@@ -263,6 +266,7 @@ describe("OpenCodeServerDriver", () => {
       dynamicToolHandler: async call => {
         calls.push(call.arguments);
         if (typeof (call.arguments as { name?: unknown }).name !== "string") throw new Error("name must be a string");
+        if (returnFailure) return new OpenCodeFailedToolResult(failure);
         return { receipt: "benign-receipt" };
       },
     });
@@ -270,6 +274,7 @@ describe("OpenCodeServerDriver", () => {
     try {
       session = await driver.openSession({ runId: "first", normalizedSessionId: "diagnostics", workingDirectory: root });
       for (const runId of ["first", "second"]) {
+        returnFailure = runId === "second";
         if (runId === "second") session.attachRun!({ runId });
         await session.startTurn({ message: { role: "user", text: JSON.stringify({ message: "argument-diagnostics", completionContract: createCodexTaskEnvelope({ objective: "argument-diagnostics" }).completionContract }) } });
         const events = await collectTurnEvents(session.events());
@@ -278,7 +283,13 @@ describe("OpenCodeServerDriver", () => {
         const receipts = JSON.parse(await readFile(join(root, "fake-diagnostic-receipts.json"), "utf8"));
         expect(receipts[0].result.isError).toBe(true);
         expect(receipts[1].result.isError).toBe(true);
-        expect(receipts[2].result.content[0].text).toContain("benign-receipt");
+        if (returnFailure) {
+          expect(receipts[2].result.content[0].text).toBe(JSON.stringify(failure));
+          expect(events).toContainEqual(expect.objectContaining({
+            eventType: "item.completed",
+            payload: expect.objectContaining({ item: expect.objectContaining({ result: failure, is_error: true }) }),
+          }));
+        } else expect(receipts[2].result.content[0].text).toContain("benign-receipt");
       }
       await session.close({ reason: "test" }); session = undefined;
       expect(calls).toHaveLength(4);
@@ -294,7 +305,7 @@ describe("OpenCodeServerDriver", () => {
         expect(attrs(native[0])).not.toHaveProperty("braintrust.input");
         expect(attrs(tools[0])["paperclip.tool.source"]).toBe("dispatch");
 
-        expect(tools.map((span: any) => span.status.code)).toEqual([2, 2, 1]);
+        expect(tools.map((span: any) => span.status.code)).toEqual([2, 2, index === 0 ? 1 : 2]);
         expect(attrs(tools[0])["paperclip.run.id"]).toBe(index === 0 ? "first" : "second");
         if (capture === "1") {
           expect(JSON.parse(attrs(tools[0])["braintrust.input"])).toMatchObject({ argumentType: "array", fields: {} });
@@ -3665,7 +3676,7 @@ describe("OpenCodeServerDriver", () => {
     });
     const session = await driver.openSession({ runId: "assigned-name", normalizedSessionId: "assigned-name", workingDirectory: workspace });
     try {
-      await session.startTurn({ message: { role: "user", text: "Discover assigned tools." } });
+      await session.startTurn({ message: { role: "user", text: "Discover assigned tools via model registry." } });
       const events = await collectTurnEvents(session.events());
       expect(calls).toEqual([operation]);
       expect(events.some(event => event.eventType === "item.completed" && (event.payload as { item?: { is_error?: boolean } }).item?.is_error)).toBe(false);

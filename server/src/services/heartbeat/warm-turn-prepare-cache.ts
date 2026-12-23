@@ -262,6 +262,23 @@ export type WarmTurnPrepareCacheLookupResult =
       detail?: string;
     };
 
+export interface WarmTurnEarlyFingerprintPrefetch {
+  readonly key: WarmTurnPrepareCacheKey;
+  readonly selectedEnvironmentId: string | null;
+  readonly wakeCommentIdsKey: string;
+  readonly entryVersion: number;
+  readonly scope: "issue" | "agent";
+  readonly startedAtMs: number;
+  readonly validationPromise: Promise<WarmTurnFingerprintReadResult>;
+  readonly availablePromise: Promise<boolean[]>;
+  readonly drain: () => Promise<void>;
+}
+
+export function canonicalWakeCommentIdsKey(wakeCommentIds?: readonly string[]): string {
+  if (!wakeCommentIds || wakeCommentIds.length === 0) return "";
+  return [...new Set(wakeCommentIds)].sort().join(",");
+}
+
 export class WarmTurnPrepareCache {
   private readonly entries = new Map<string, CacheEntry>();
   private readonly agentEntries = new Map<string, AgentSnapshotCacheEntry>();
@@ -424,6 +441,97 @@ export class WarmTurnPrepareCache {
     }
   }
 
+  /**
+   * Starts a read-only fingerprint + local skill-bundle availability validation
+   * before `issue_checkout` / `run_identity` / `task_context` run, only when a
+   * fresh issue or agent-snapshot candidate already exists in memory (zero DB
+   * work on cold misses). Consumers validate exact parameter equality before
+   * reusing the result and fall back fail-closed on any mismatch.
+   */
+  startEarlyFingerprintPrefetch(
+    db: Db,
+    params: {
+      key: WarmTurnPrepareCacheKey;
+      selectedEnvironmentId: string | null;
+      wakeCommentIds?: readonly string[];
+    },
+  ): WarmTurnEarlyFingerprintPrefetch | null {
+    const nowMs = this.now();
+    const formatted = formatWarmTurnPrepareCacheKey(params.key);
+    let candidate: CacheEntry | undefined = this.entries.get(formatted);
+    let scope: "issue" | "agent" = "issue";
+    if (candidate && nowMs - candidate.cachedAtMs > this.ttlMs) {
+      candidate = undefined;
+    }
+    if (!candidate) {
+      scope = "agent";
+      // Iterate in insertion order (LRU); pick the most recent fresh agent snapshot.
+      for (const entry of this.agentEntries.values()) {
+        if (
+          entry.companyId === params.key.companyId &&
+          entry.agentId === params.key.agentId &&
+          nowMs - entry.cachedAtMs <= this.ttlMs
+        ) {
+          candidate = entry;
+        }
+      }
+    }
+    if (!candidate) return null;
+    const selectedEnvironmentId = params.selectedEnvironmentId ?? null;
+    const wakeCommentIdsKey = canonicalWakeCommentIdsKey(params.wakeCommentIds);
+    const startedAtMs = Date.now();
+    const validationPromise = readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      ...params.key,
+      selectedEnvironmentId,
+      wakeCommentIds: params.wakeCommentIds,
+      prior: candidate.watermarks
+        ? { fingerprint: candidate.fingerprint, watermarks: candidate.watermarks }
+        : undefined,
+    }).catch((error: unknown): WarmTurnFingerprintReadResult => ({
+      ok: false,
+      reason: "sql_error",
+      errorMessage: error instanceof Error ? error.message : String(error),
+    }));
+    const availablePromise = Promise.all(
+      candidate.snapshot.runtimeSkillEntries.map(preparedSkillAvailable),
+    ).catch(() => [] as boolean[]);
+    return {
+      key: { ...params.key },
+      selectedEnvironmentId,
+      wakeCommentIdsKey,
+      entryVersion: candidate.entryVersion,
+      scope,
+      startedAtMs,
+      validationPromise,
+      availablePromise,
+      drain: async () => {
+        await Promise.allSettled([validationPromise, availablePromise]);
+      },
+    };
+  }
+
+  private matchesEarlyFingerprintPrefetch(
+    prefetch: WarmTurnEarlyFingerprintPrefetch | null | undefined,
+    expected: {
+      scope: "issue" | "agent";
+      key: WarmTurnPrepareCacheKey;
+      entryVersion: number;
+      selectedEnvironmentId: string | null | undefined;
+      wakeCommentIds: readonly string[] | undefined;
+    },
+  ): prefetch is WarmTurnEarlyFingerprintPrefetch {
+    return (
+      prefetch != null &&
+      prefetch.scope === expected.scope &&
+      prefetch.entryVersion === expected.entryVersion &&
+      prefetch.key.companyId === expected.key.companyId &&
+      prefetch.key.agentId === expected.key.agentId &&
+      prefetch.key.issueId === expected.key.issueId &&
+      prefetch.selectedEnvironmentId === (expected.selectedEnvironmentId ?? null) &&
+      prefetch.wakeCommentIdsKey === canonicalWakeCommentIdsKey(expected.wakeCommentIds)
+    );
+  }
+
   async getValidatedDetailed(
     db: Db,
     key: WarmTurnPrepareCacheKey,
@@ -434,6 +542,7 @@ export class WarmTurnPrepareCache {
       storedSkillVersions?: Record<string, string | null> | null;
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
       agentKey?: WarmTurnAgentSnapshotKey;
+      earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
     },
   ): Promise<WarmTurnPrepareCacheLookupResult> {
     const formatted = formatWarmTurnPrepareCacheKey(key);
@@ -447,14 +556,29 @@ export class WarmTurnPrepareCache {
       this.entries.delete(formatted);
       return { hit: false, reason: preconditionMiss };
     }
-    const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
-      ...key,
+    // Reuse a matching checkout-overlapped early prefetch if available; otherwise
+    // overlap local skill-bundle availability checks with the DB fingerprint round-trip.
+    const reuseEarly = this.matchesEarlyFingerprintPrefetch(options?.earlyFingerprintPrefetch, {
+      scope: "issue",
+      key,
+      entryVersion: entry.entryVersion,
       selectedEnvironmentId: options?.selectedEnvironmentId,
       wakeCommentIds: options?.wakeCommentIds,
-      prior: entry.watermarks
-        ? { fingerprint: entry.fingerprint, watermarks: entry.watermarks }
-        : undefined,
     });
+    const availablePromise = reuseEarly
+      ? options!.earlyFingerprintPrefetch!.availablePromise
+      : Promise.all(entry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable))
+          .catch(() => [] as boolean[]);
+    const validation = reuseEarly
+      ? await options!.earlyFingerprintPrefetch!.validationPromise
+      : await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+          ...key,
+          selectedEnvironmentId: options?.selectedEnvironmentId,
+          wakeCommentIds: options?.wakeCommentIds,
+          prior: entry.watermarks
+            ? { fingerprint: entry.fingerprint, watermarks: entry.watermarks }
+            : undefined,
+        });
     if (!validation.ok) {
       this.entries.delete(formatted);
       return {
@@ -482,8 +606,8 @@ export class WarmTurnPrepareCache {
     }
     // A cached configuration outlives a single preparation. A lost or
     // damaged bundle must go through authorized selection and publication again.
-    const available = await Promise.all(entry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable));
-    if (available.includes(false)) {
+    const available = await availablePromise;
+    if (available.length !== entry.snapshot.runtimeSkillEntries.length || available.includes(false)) {
       this.entries.delete(formatted);
       return { hit: false, reason: "skill_versions_changed" };
     }
@@ -503,6 +627,7 @@ export class WarmTurnPrepareCache {
       selectedEnvironmentId?: string | null;
       storedSkillVersions?: Record<string, string | null> | null;
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+      earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
     },
   ): Promise<WarmTurnPrepareCacheLookupResult> {
     if (!this.isMatchingAgentKey(key, agentKey)) {
@@ -518,14 +643,29 @@ export class WarmTurnPrepareCache {
       }
       return { hit: false, reason: preconditionMiss };
     }
-    const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
-      ...key,
+    // Reuse a matching checkout-overlapped early prefetch if available; otherwise
+    // overlap local skill-bundle availability checks with the DB fingerprint round-trip.
+    const reuseEarly = this.matchesEarlyFingerprintPrefetch(options?.earlyFingerprintPrefetch, {
+      scope: "agent",
+      key,
+      entryVersion: agentEntry.entryVersion,
       selectedEnvironmentId: options?.selectedEnvironmentId,
       wakeCommentIds: options?.wakeCommentIds,
-      prior: agentEntry.watermarks
-        ? { fingerprint: agentEntry.fingerprint, watermarks: agentEntry.watermarks }
-        : undefined,
     });
+    const availablePromise = reuseEarly
+      ? options!.earlyFingerprintPrefetch!.availablePromise
+      : Promise.all(agentEntry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable))
+          .catch(() => [] as boolean[]);
+    const validation = reuseEarly
+      ? await options!.earlyFingerprintPrefetch!.validationPromise
+      : await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+          ...key,
+          selectedEnvironmentId: options?.selectedEnvironmentId,
+          wakeCommentIds: options?.wakeCommentIds,
+          prior: agentEntry.watermarks
+            ? { fingerprint: agentEntry.fingerprint, watermarks: agentEntry.watermarks }
+            : undefined,
+        });
     if (!validation.ok) {
       return {
         hit: false,
@@ -573,8 +713,8 @@ export class WarmTurnPrepareCache {
     if (agentEntry.agentScopedIssueConfigRev !== overrides.agentScopedIssueConfigRev) {
       return { hit: false, reason: "agent_snapshot_issue_override", detail: "issue_scope_mismatch" };
     }
-    const available = await Promise.all(agentEntry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable));
-    if (available.includes(false)) {
+    const available = await availablePromise;
+    if (available.length !== agentEntry.snapshot.runtimeSkillEntries.length || available.includes(false)) {
       this.agentEntries.delete(formattedAgentKey);
       return { hit: false, reason: "skill_versions_changed" };
     }
@@ -587,13 +727,16 @@ export class WarmTurnPrepareCache {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey !== undefined) this.entries.delete(oldestKey);
     }
+    // `agentEntry.snapshot` is immutable once stored, and `getValidatedDetailed`
+    // always clones on return, so promotion shares the immutable reference and
+    // clones only once for the caller.
     this.entries.set(formattedIssueKey, {
       key: formattedIssueKey,
       entryVersion: agentEntry.entryVersion,
       inputDigest,
       fingerprint: { ...validation.fingerprint },
       watermarks: { ...validation.watermarks },
-      snapshot: cloneWarmTurnExecutionConfigurationSnapshot(agentEntry.snapshot),
+      snapshot: agentEntry.snapshot,
       cachedAtMs: this.now(),
     });
     return {

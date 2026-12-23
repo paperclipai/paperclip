@@ -3478,7 +3478,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const columns = selectCompanySkillListColumns();
     const wantLastEditor = Boolean(query.include?.includes("lastEditor"));
     const filteredQuery = Boolean(q || query.folderId || query.scope || query.categories?.length);
-    const [allSkillRows, folderViews, agentRows, visibleSourceIds, preloadedLastEditors] = await Promise.all([
+    const [allSkillRows, folderViews, agentRows, visibleSourceIds, runAuthorizedSkillIds, preloadedLastEditors] = await Promise.all([
       db.select(slim ? selectCompanySkillSlimListColumns(columns, { fullDescription: Boolean(q) }) : columns)
         .from(companySkills)
         .where(eq(companySkills.companyId, companyId))
@@ -3491,6 +3491,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         .from(agentsTable)
         .where(and(eq(agentsTable.companyId, companyId), ne(agentsTable.status, "terminated"))),
       visibility().visibleSourceIds(companyId),
+      visibility().runAuthorizedSkillIds(companyId),
       wantLastEditor && !filteredQuery
         ? listLastEditorsBySkillId(db, companyId)
         : Promise.resolve(null),
@@ -3501,9 +3502,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (!company) throw notFound("Company not found");
     }
     const allowedSourceIdSet = visibleSourceIds === null ? null : new Set(visibleSourceIds);
+    const runAuthorizedSkillIdSet = new Set(runAuthorizedSkillIds);
     const visibleDbRows = (allowedSourceIdSet === null
       ? allSkillRows
-      : allSkillRows.filter((row) => row.accessSourceId === null || allowedSourceIdSet.has(row.accessSourceId))
+      : allSkillRows.filter(
+          (row) => row.accessSourceId === null || allowedSourceIdSet.has(row.accessSourceId) || runAuthorizedSkillIdSet.has(row.id),
+        )
     ).map((entry) => toCompanySkillListRow(entry));
 
     const folderPaths = new Map(folderViews.map((folder) => [folder.id, folder.path]));

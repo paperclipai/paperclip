@@ -49,6 +49,32 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
       tier: "managed", cloudDefault: true, selfHostedDefault: false,
     });
   });
+  it("keeps Decision Prioritization a managed rollout disabled by default on Cloud and self-hosted instances", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableDecisionPrioritization).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableDecisionPrioritization).toEqual({
+      tier: "managed",
+    });
+  });
+  it("keeps Azure Foundry a managed rollout disabled by default on Cloud and self-hosted instances", async () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableAzureFoundry).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableAzureFoundry).toEqual({
+      tier: "managed",
+    });
+    const { getConnectableAppDefinition } = await import("./app-definitions.js");
+    const { isConnectorFeatureEnabled } = await import("./connector-availability.js");
+    const foundryApp = getConnectableAppDefinition("microsoft-foundry");
+    expect(foundryApp?.experimentalFeatureKey).toBe("enableAzureFoundry");
+    expect(isConnectorFeatureEnabled(foundryApp, instanceExperimentalSettingsSchema.parse({}))).toBe(false);
+    expect(isConnectorFeatureEnabled(foundryApp, { enableAzureFoundry: true })).toBe(true);
+  });
   it("covers exactly the boolean flag keys of the experimental settings schema", () => {
     expect([...INSTANCE_FEATURE_KEYS]).toEqual(schemaBooleanFlagKeys());
   });

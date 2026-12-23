@@ -10,6 +10,11 @@ Apply this rule to CSS, generated utilities and code that changes classes,
 attributes or inherited values across a shared layout. Review the dependency
 from both ends.
 
+Check beyond the diff. For a new or changed recurring DOM update, inspect
+existing styles on shared ancestors. For a new or broader styling dependency,
+inspect recurring updates in scope. If work may scale with unrelated content,
+identify both ends and require the local comparison below before approval.
+
 - What changes, how often, and which elements need a different appearance?
 - Can typing, focus, live rows or a sidebar animation trigger work in another
   region even when the layout state stays the same?

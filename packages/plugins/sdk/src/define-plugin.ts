@@ -25,6 +25,16 @@ import type {
   OAuthBrokerRevokeTokenParams,
   OAuthBrokerRevokeTokenResult,
 } from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -729,6 +739,38 @@ export interface PluginDefinition {
   onRunChannelBrokerOperation?(
     params: PluginChannelBrokerOperationParams,
   ): Promise<unknown>;
+
+  /**
+   * Return current MCP broker instance identity and non-secret credential
+   * generation. Requires `mcp.broker.provide` and operator trust.
+   */
+  onGetMcpBrokerIdentity?(
+    params: McpBrokerIdentityParams,
+  ): Promise<McpBrokerIdentityResult>;
+
+  /**
+   * Publish an MCP client mirror page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain `deviceKey`).
+   */
+  onSyncMcpClientMirror?(
+    params: McpBrokerSyncClientMirrorParams,
+  ): Promise<McpBrokerSyncClientMirrorResult>;
+
+  /**
+   * Publish an MCP revocation index page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain HMAC `key`).
+   */
+  onSyncMcpRevocationIndex?(
+    params: McpBrokerSyncRevocationIndexParams,
+  ): Promise<McpBrokerSyncRevocationIndexResult>;
+
+  /**
+   * Verify a hosted MCP subscription authority proof through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (contains bearer proof).
+   */
+  onVerifyMcpSubscriptionAuthority?(
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+  ): Promise<McpBrokerVerifySubscriptionAuthorityResult>;
 }
 
 // ---------------------------------------------------------------------------

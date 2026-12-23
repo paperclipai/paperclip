@@ -89,6 +89,7 @@ export {
   encodeChannelBytes,
   decodeChannelBytes,
   oauthBrokerErrorData,
+  mcpBrokerErrorData,
   _resetIdCounter,
 } from "./protocol.js";
 
@@ -266,6 +267,15 @@ export type {
   OAuthBrokerRevokeTokenParams,
   OAuthBrokerRevokeTokenResult,
   OAuthBrokerErrorData,
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+  McpBrokerErrorData,
 } from "./protocol.js";
 
 // Plugin context and all client interfaces

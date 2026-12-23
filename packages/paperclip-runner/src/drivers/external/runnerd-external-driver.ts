@@ -235,7 +235,7 @@ class RunnerdExternalSession implements HarnessSession {
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.
     this.#events = core.store.state.committedEvents.map(e => e.envelope.payload as unknown as PrpEvent);
-    const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity) : null;
+    const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity, signal) : null;
     this.#release = registration?.release ?? null;
     if (!registration) await core.start();
     signal?.throwIfAborted();
@@ -251,6 +251,7 @@ class RunnerdExternalSession implements HarnessSession {
         // A managed controller rollout can outlast a minute. Task authority
         // remains gated by the current controller lease throughout the gap.
         maxRuntimeMs: 0, reconnectGraceMs: o.runnerReconnectGraceMs ?? (o.runnerProcessLauncher ? 300_000 : 60_000),
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
         // No agent, OAuth, ChatGPT or provider API credentials are inherited.
         environment: { PATH: process.env.PATH },
       });
@@ -286,7 +287,7 @@ class RunnerdExternalSession implements HarnessSession {
       || checkpoint.turnId !== o.identity.turnId)) throw new Error("dot_runner_checkpoint_authority_mismatch");
     this.#detachPort = await o.port.attach(async operation => {
       await this.#command("external_provider.operation", { ...operation }, `${this.codec.commandPrefix}_operation_${operation.requestId}`);
-    }, () => this.interrupt(), !!checkpoint);
+    }, () => this.interrupt(), !!checkpoint, () => !this.#closed && !this.#failure && core.activeRunnerConnectionCount() > 0);
     await this.#command("run.prepare", {
       provider: { kind: this.codec.provider, ...o.execution.provider.binding,
         instructions: `${nativeSystemInstructions(o.execution)}\n\nAccept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with ${this.codec.completionGuidance}. Keep request IDs stable across retries.` },
