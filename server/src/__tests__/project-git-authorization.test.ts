@@ -421,10 +421,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         .rejects.toThrow("Active task run is unavailable");
       await expect(f.service.resolve(f.request, preparation)).resolves.toBe("test-token-A");
     });
-    it("lends a Runner task's run credential for a project it mentions, only after rechecking the run and the reference", async () => {
+    it("lends a Runner task's run credential for any of its admitted projects, only after rechecking the run", async () => {
       const f = await projectAuthorizationFixture();
       const [taskProject] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Task project" }).returning();
-      const [other] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Unmentioned project" }).returning();
+      const [other] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Other admitted project" }).returning();
       const [otherWorkspace] = await db.insert(projectWorkspaces).values({ companyId: f.input.companyId, projectId: other.id,
         name: "Other repository", repoUrl: f.workspace.repoUrl }).returning();
       await db.update(issues).set({ projectId: taskProject.id, projectWorkspaceId: null,
@@ -432,8 +432,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const task = { projectIds: [taskProject.id, f.project.id, other.id], runId: f.input.runId, agentId: f.input.agentId };
       vault.resolveUserSecretValue.mockClear();
       expect(await f.service.resolve(f.request, undefined, task)).toMatch(/^test-token-/);
-      await expect(f.service.resolve({ ...f.request, projectId: other.id, workspaceId: otherWorkspace.id }, undefined, task))
-        .rejects.toThrow("Project is not referenced by this task");
+      expect(await f.service.resolve({ ...f.request, projectId: other.id, workspaceId: otherWorkspace.id }, undefined, task)).toMatch(/^test-token-/);
       await expect(f.service.resolve(f.request, undefined, { ...task, projectIds: [taskProject.id] })).rejects.toThrow();
       await expect(f.service.resolve({ ...f.request, workspaceId: otherWorkspace.id }, undefined, task)).rejects.toThrow();
       await expect(f.service.resolve(f.request, undefined, { ...task, agentId: randomUUID() })).rejects.toThrow("Active task run is unavailable");

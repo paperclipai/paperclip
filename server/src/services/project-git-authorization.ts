@@ -15,7 +15,6 @@ import type { ProjectGitAuthorization } from "@paperclipai/shared";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { issueService } from "./issues.js";
 import { assertSelectedWorkspaceTrust } from "./task-repository-acquisition.js";
 import { forbidden, HttpError, notFound } from "../errors.js";
 import { isGitHubHttpsRemoteUrl, resolveManagedGitHubCredential } from "./git-credentials.js";
@@ -77,9 +76,6 @@ export function projectGitAuthorizationService(db: Db) {
           .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)))
       : [];
     if (!run || run.status !== "running" || !issue || typeof issueId !== "string") throw forbidden("Active task run is unavailable");
-    if (issue.projectId !== row.id &&
-        !(await issueService(db).findMentionedProjectIds(issueId, { includeCommentBodies: true })).includes(row.id))
-      throw forbidden("Project is not referenced by this task");
     const actor: AuthorizationActor = {
       type: "agent", source: "agent_jwt", companyId: input.companyId, agentId: task.agentId, runId: task.runId,
       onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId,
