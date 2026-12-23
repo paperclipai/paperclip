@@ -371,6 +371,7 @@ export function createCloudTrialProxy(
     let upstreamApiKey: string;
     let currentAllowedModel: string;
     let extraUpstreamHeaders: Record<string, string> | undefined;
+    let activePluginKey: string | undefined;
     let usingPluginUpstream = false;
 
     const pluginResolution = await pluginProxy.resolveProxyUpstreamForRequest(
@@ -421,6 +422,7 @@ export function createCloudTrialProxy(
       upstreamApiKey = pluginResolution.upstream.apiKey;
       currentAllowedModel = stripOpenRouterPrefix(pluginResolution.upstream.model);
       extraUpstreamHeaders = pluginResolution.upstream.headers;
+      activePluginKey = pluginResolution.upstream.pluginKey;
       usingPluginUpstream = true;
     } else {
       const state = keyStore.getCached() ?? (await keyStore.fetchKeyFromCloudOrLocal(false));
@@ -598,6 +600,7 @@ export function createCloudTrialProxy(
               runId: tokenRecord.runId,
               reason: `openrouter_http_${upstream.status}`,
               statusCode: upstream.status,
+              pluginKey: activePluginKey,
               fallbackMarkExhausted: tokenRecord.pluginMarkExhausted,
             });
           } else {

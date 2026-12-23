@@ -148,6 +148,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       if (!db) return false;
       const client = await resolveTrialInferencePluginClient(db, {
         companyId: params.companyId,
+        pluginKey: params.pluginKey,
         method: "markTrialInferenceExhausted",
         workerManager: opts.workerManager,
         env: pluginEnv,

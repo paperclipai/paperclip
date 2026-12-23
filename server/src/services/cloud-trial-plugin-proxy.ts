@@ -62,6 +62,7 @@ export interface CloudTrialProxyPluginHooks {
       statusCode?: number;
       agentId?: string;
       runId?: string;
+      pluginKey?: string;
     },
   ): Promise<boolean>;
 }
@@ -73,8 +74,9 @@ export interface PluginProxyTokenContext {
   runId: string;
   allowedModel: string;
   pluginUpstream?: CloudTrialProxyPluginUpstream;
-  checkPluginAuthorized?: (requestDb?: Db) => Promise<boolean>;
-  pluginMarkExhausted?: (reason: string, statusCode?: number) => Promise<void>;
+  checkPluginAuthorized?: (pluginKey: string, requestDb?: Db) => Promise<boolean>;
+  refreshPluginCredentials?: (requestDb?: Db) => Promise<CloudTrialProxyPluginUpstream | null>;
+  pluginMarkExhausted?: (reason: string, statusCode?: number, pluginKey?: string) => Promise<void>;
 }
 
 export type ResolvedPluginProxyUpstream =
@@ -131,14 +133,15 @@ export function createCloudTrialPluginProxyHelper(
       statusCode?: number;
       agentId?: string;
       runId?: string;
-      fallbackMarkExhausted?: (reason: string, statusCode?: number) => Promise<void>;
+      pluginKey?: string;
+      fallbackMarkExhausted?: (reason: string, statusCode?: number, pluginKey?: string) => Promise<void>;
     },
   ): Promise<void> {
     pluginExhaustedCompanies.add(params.companyId);
     pluginFastResponseModels.delete(params.companyId);
     callbacks.clearCompanyTokens(params.companyId);
     if (params.fallbackMarkExhausted) {
-      await params.fallbackMarkExhausted(params.reason, params.statusCode).catch(() => undefined);
+      await params.fallbackMarkExhausted(params.reason, params.statusCode, params.pluginKey).catch(() => undefined);
     } else if (pluginHooks) {
       await pluginHooks.markPluginExhausted(db, {
         companyId: params.companyId,
@@ -146,6 +149,7 @@ export function createCloudTrialPluginProxyHelper(
         statusCode: params.statusCode,
         agentId: params.agentId,
         runId: params.runId,
+        pluginKey: params.pluginKey,
       }).catch(() => false);
     }
     const heldIssues = keyStore.getHeldIssues(params.companyId);
@@ -265,20 +269,28 @@ export function createCloudTrialPluginProxyHelper(
         runId: input.runId,
         allowedModel,
         pluginUpstream: creds,
-        checkPluginAuthorized: (requestDb?: Db) =>
+        checkPluginAuthorized: (pluginKey: string, requestDb?: Db) =>
           pluginHooks.isIssuingPluginAuthorized(
             requestDb ?? db,
             input.companyId,
-            creds.pluginKey,
+            pluginKey,
             "resolveTrialInferenceCredentials",
           ),
-        pluginMarkExhausted: async (reason, statusCode) => {
+        refreshPluginCredentials: (requestDb?: Db) =>
+          pluginHooks.resolvePluginCredentials(requestDb ?? db, {
+            companyId: input.companyId,
+            agentId: input.agentId,
+            runId: input.runId,
+            purpose: "runtime",
+          }),
+        pluginMarkExhausted: async (reason, statusCode, pluginKey) => {
           await pluginHooks.markPluginExhausted(db, {
             companyId: input.companyId,
             agentId: input.agentId,
             runId: input.runId,
             reason,
             statusCode,
+            pluginKey,
           });
         },
       });
@@ -303,17 +315,19 @@ export function createCloudTrialPluginProxyHelper(
     onEvictToken: () => void,
   ): Promise<ResolvedPluginProxyUpstream> {
     if (tokenRecord.pluginUpstream) {
-      // Fail-closed: always re-verify the issuing plugin is still authorized and
+      // Fail-closed: always re-verify the plugin that issued the current cached
+      // credentials (including after credential refresh) is still authorized and
       // enabled for this company before serving cached credentials.
+      const currentPluginKey = tokenRecord.pluginUpstream.pluginKey;
       let stillAuthorized = false;
       try {
         if (tokenRecord.checkPluginAuthorized) {
-          stillAuthorized = await tokenRecord.checkPluginAuthorized(db);
+          stillAuthorized = await tokenRecord.checkPluginAuthorized(currentPluginKey, db);
         } else if (db && pluginHooks) {
           stillAuthorized = await pluginHooks.isIssuingPluginAuthorized(
             db,
             tokenRecord.companyId,
-            tokenRecord.pluginUpstream.pluginKey,
+            currentPluginKey,
             "resolveTrialInferenceCredentials",
           );
         }
@@ -335,15 +349,17 @@ export function createCloudTrialPluginProxyHelper(
         return { kind: "upstream", upstream: tokenRecord.pluginUpstream };
       }
 
-      if (db && pluginHooks) {
+      if (tokenRecord.refreshPluginCredentials || (db && pluginHooks)) {
         let refreshed: CloudTrialProxyPluginUpstream | null = null;
         try {
-          refreshed = await pluginHooks.resolvePluginCredentials(db, {
-            companyId: tokenRecord.companyId,
-            agentId: tokenRecord.agentId,
-            runId: tokenRecord.runId,
-            purpose: "runtime",
-          });
+          refreshed = tokenRecord.refreshPluginCredentials
+            ? await tokenRecord.refreshPluginCredentials(db)
+            : await pluginHooks!.resolvePluginCredentials(db!, {
+                companyId: tokenRecord.companyId,
+                agentId: tokenRecord.agentId,
+                runId: tokenRecord.runId,
+                purpose: "runtime",
+              });
         } catch {
           refreshed = null;
         }

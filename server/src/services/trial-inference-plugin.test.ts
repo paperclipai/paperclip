@@ -838,6 +838,203 @@ describe("trial-inference-plugin", () => {
       expect(upstreamHits).toBe(1);
     });
 
+    it("re-checks authorization against the refreshed credential's issuing plugin rather than the original plugin", async () => {
+      const seenAuthHeaders: string[] = [];
+      const mockUpstream = express();
+      mockUpstream.use(express.json());
+      mockUpstream.post("/api/v1/chat/completions", (req, res) => {
+        seenAuthHeaders.push(String(req.headers.authorization ?? ""));
+        res.status(200).json({
+          id: `chatcmpl-${seenAuthHeaders.length}`,
+          choices: [{ message: { role: "assistant", content: "ok" } }],
+        });
+      });
+      const upstream = await listenExpress(mockUpstream);
+      closers.push(upstream.close);
+
+      // Install two operator-managed plugins: alpha (initial) and beta (refresh).
+      const alphaKey = "alpha-trial-provider";
+      const alphaPluginKey = "example.alpha-trial-provider";
+      const betaKey = "beta-trial-provider";
+      const betaPluginKey = "example.beta-trial-provider";
+
+      const writeBundle = async (dirKey: string) => {
+        const dir = path.join(root, "distribution", dirKey);
+        await mkdir(path.join(dir, "dist"), { recursive: true });
+        await writeFile(
+          path.join(dir, "package.json"),
+          JSON.stringify({
+            version: "0.2.0",
+            paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" },
+          }),
+        );
+        await writeFile(path.join(dir, "dist/manifest.js"), "export default {};");
+        await writeFile(path.join(dir, "dist/worker.js"), "export {};");
+        return distributionBundleDigest(dir);
+      };
+      const alphaDigest = await writeBundle(alphaKey);
+      const betaDigest = await writeBundle(betaKey);
+      await writeFile(
+        path.join(root, "distribution/catalog.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          plugins: [
+            { key: alphaKey, pluginKey: alphaPluginKey, version: "0.2.0", directory: alphaKey, digest: alphaDigest },
+            { key: betaKey, pluginKey: betaPluginKey, version: "0.2.0", directory: betaKey, digest: betaDigest },
+          ],
+        }),
+      );
+
+      const env: NodeJS.ProcessEnv = {
+        [BUNDLED_CATALOG_ROOT_ENV_VAR]: root,
+        [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: { autoInstall: [alphaKey, betaKey] },
+        }),
+        PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+      };
+
+      const companySettingRows: FakeCompanySettingRow[] = [];
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-alpha",
+            pluginKey: alphaPluginKey,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+          {
+            id: "plugin-beta",
+            pluginKey: betaPluginKey,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        companySettingRows,
+      });
+
+      let fakeNow = Date.parse("2026-12-22T00:00:00.000Z");
+      const alphaExpiresAt = new Date(fakeNow + 1_000).toISOString();
+      const running = new Set(["plugin-alpha", "plugin-beta"]);
+      const workerManager = {
+        isRunning: vi.fn((pluginId: string) => running.has(pluginId)),
+        getWorker: vi.fn((pluginId: string) =>
+          running.has(pluginId)
+            ? {
+                processToken: Symbol(pluginId),
+                supportedMethods: [
+                  "getTrialInferenceStatus",
+                  "resolveTrialInferenceCredentials",
+                  "markTrialInferenceExhausted",
+                ],
+              }
+            : undefined,
+        ),
+        call: vi.fn(async (pluginId: string, method: string) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            if (pluginId === "plugin-alpha") {
+              return {
+                baseUrl: `${upstream.baseUrl}/api/v1`,
+                apiKey: "sk-or-v1-alpha-short-lived",
+                model: "openrouter/openai/gpt-6-luna",
+                expiresAt: alphaExpiresAt,
+              };
+            }
+            return {
+              baseUrl: `${upstream.baseUrl}/api/v1`,
+              apiKey: "sk-or-v1-beta-refreshed",
+              model: "openrouter/openai/gpt-6-luna",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            };
+          }
+          return null;
+        }),
+      } as unknown as PluginWorkerManager;
+
+      const controller = createCloudTrialInferenceController({
+        env,
+        workerManager,
+        now: () => fakeNow,
+      });
+
+      // 1. plugin-alpha issues an expiring credential.
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-refresh",
+        agentId: "agent-1",
+        runId: "run-refresh",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const req1 = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(req1.status).toBe(200);
+      expect(seenAuthHeaders).toEqual(["Bearer sk-or-v1-alpha-short-lived"]);
+
+      // 2. Alpha's credential expires; allow pre-refresh auth check for alpha to pass,
+      //    then stop alpha so refresh fails over to beta.
+      fakeNow += 5_000;
+      let allowAlphaPreRefreshAuthCheck = true;
+      const origIsRunning = workerManager.isRunning as ReturnType<typeof vi.fn>;
+      origIsRunning.mockImplementation((pluginId: string) => {
+        if (pluginId === "plugin-alpha" && allowAlphaPreRefreshAuthCheck) {
+          allowAlphaPreRefreshAuthCheck = false;
+          return true;
+        }
+        return running.has(pluginId);
+      });
+      running.delete("plugin-alpha");
+
+      const req2 = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(req2.status).toBe(200);
+      expect(seenAuthHeaders).toEqual([
+        "Bearer sk-or-v1-alpha-short-lived",
+        "Bearer sk-or-v1-beta-refreshed",
+      ]);
+
+      // 3. Re-enable plugin-alpha and disable plugin-beta for the company.
+      //    Because the cached credential belongs to plugin-beta, the next request MUST fail closed (403)
+      //    instead of falsely passing authorization against stale plugin-alpha!
+      running.add("plugin-alpha");
+      companySettingRows.push({
+        pluginId: "plugin-beta",
+        companyId: "comp-refresh",
+        enabled: false,
+      });
+
+      const req3 = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(req3.status).toBe(403);
+      expect(((await req3.json()) as { error: { code: string } }).error.code).toBe("cloud_trial_disabled");
+      // Upstream MUST NOT be hit a third time with beta's disabled credential!
+      expect(seenAuthHeaders).toHaveLength(2);
+    });
+
     it("keeps fast-response model selection, preparation, and admission checks aligned when plugin selects a non-default model", async () => {
       const mockUpstream = express();
       mockUpstream.use(express.json());
