@@ -83,6 +83,25 @@ describe("applyManagedExperimentalOverlay", () => {
     // input is not mutated
     expect(stored.enableApps).toBe(true);
   });
+
+  it("ignores retired enableStreamlinedUi in managed overlays", () => {
+    const config = {
+      v: 1 as const,
+      mode: "cloud" as const,
+      catalogVersion: "2026.720.0",
+      features: { enableStreamlinedUi: false, enableRecords: true },
+      plugins: { autoInstall: [] },
+      environments: [],
+      pluginEnvironments: [],
+    };
+    const stored = normalizeExperimentalSettings({ enableStreamlinedUi: false });
+    const { experimental, managedKeys } = applyManagedExperimentalOverlay(stored, config);
+
+    expect(experimental.enableStreamlinedUi).toBe(true);
+    expect(managedKeys).toEqual({
+      enableRecords: { managed: true, managedBy: "paperclip-cloud" },
+    });
+  });
 });
 
 describe("instanceSettingsService managed overlay", () => {
