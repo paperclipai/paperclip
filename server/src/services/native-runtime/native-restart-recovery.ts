@@ -17,6 +17,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { hasProvenNoNativeProviderWork, settleUnclaimedNativeCoordinatorRow, UNCLAIMED_PRE_DISPATCH_FAILURE_CODE } from "./unclaimed-coordinator.js";
+import { nativeRunNeverLaunchedRunner, settleUnchangedNativeWorkspace } from "../environment-lease-release-deferral.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
   nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
@@ -1215,11 +1216,30 @@ async function retireRetryableNativeRun(
     );
 
   if (updatedRun) {
-    await preserveNativeFailedWorkspace(
-      tx,
-      updatedRun,
-      outcome.kind === "cancelled" ? { allowPreterminal: true, requireCancelledStop: true } : {},
-    );
+    // Task cancellation settles the parked retry without a per-run Stop
+    // acknowledgement (`nativeCancellation`). An unlaunched sync-only run leaves
+    // no files to preserve; any launched run or remote workspace must settle its
+    // prepared workspace so the sandbox lease is not held indefinitely.
+    const taskCancelledWithoutStop =
+      outcome.kind === "cancelled" && !hasAcknowledgedNativeRunStopRequest(updatedRun);
+    if (
+      taskCancelledWithoutStop &&
+      updatedRun.runnerProfileJson?.remoteWorkspace == null &&
+      (await nativeRunNeverLaunchedRunner(tx, updatedRun.id, updatedRun.companyId))
+    ) {
+      await settleUnchangedNativeWorkspace(tx, updatedRun.id, updatedRun.companyId);
+    } else {
+      await preserveNativeFailedWorkspace(
+        tx,
+        updatedRun,
+        outcome.kind === "cancelled"
+          ? {
+              allowPreterminal: true,
+              ...(taskCancelledWithoutStop ? {} : { requireCancelledStop: true }),
+            }
+          : {},
+      );
+    }
   }
   return { kind: "blocked", runId: run.id, reason: dispositionReason } as const;
 }

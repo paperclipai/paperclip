@@ -26,6 +26,7 @@ import {
   completionContracts,
   environmentLeases,
   environments,
+  executionWorkspaces,
   createDb,
   closeLivenessDb,
   checkpointDb,
@@ -102,6 +103,11 @@ vi.mock("../../sentry.js", async () => {
     captureRunFailure: mockCaptureRunFailure,
   };
 });
+import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { hasStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
+import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
+import { preserveOrphanedNativeWorkspace } from "./native-failed-workspace-recovery.js";
+import { nativeWorkspaceExportPendingForLease } from "./native-workspace-finalization-state.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity, NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS, NATIVE_NO_PROGRESS_RESTART_LIMIT, NATIVE_PROGRESS_CREDIT_GENERATION_LIMIT, NATIVE_RESTART_RECOVERY_FAILED, nextNativeProviderAttempt, type NativeControllerIdentity } from "./native-restart-recovery.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
@@ -4182,6 +4188,166 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(await fixture.db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
     expect(mockCaptureRunFailure.mock.calls.slice(captureCallsBefore)).toHaveLength(0);
+  });
+
+  async function attachPreparedSyncLease(fixture: Awaited<ReturnType<typeof seedUnlaunchedRemoteClaim>>) {
+    const [seeded] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const environmentId = randomUUID();
+    const workspaceId = randomUUID();
+    const leaseId = randomUUID();
+    const providerLeaseId = `sandbox-${leaseId}`;
+    const remoteCwd = "/workspace";
+    await fixture.db.insert(environments).values({
+      id: environmentId, name: `Cancelled Lease ${fixture.issueId}`, driver: "sandbox", status: "active",
+      config: { provider: "daytona" },
+    });
+    await fixture.db.insert(executionWorkspaces).values({
+      id: workspaceId, companyId, sourceIssueId: fixture.issueId, mode: "isolated_workspace",
+      strategyType: "git_worktree", name: "Cancelled sync workspace", status: "active", providerType: "cloud_sandbox",
+    });
+    await fixture.db.insert(environmentLeases).values({
+      id: leaseId, companyId, environmentId, issueId: fixture.issueId, heartbeatRunId: fixture.runId,
+      executionWorkspaceId: workspaceId, status: "active", leasePolicy: "ephemeral",
+      provider: "daytona", providerLeaseId, metadata: { driver: "sandbox", remoteCwd },
+    });
+    await fixture.db.update(heartbeatRuns).set({
+      runnerProfileJson: {
+        ...seeded.runnerProfileJson,
+        nativeWorkspaceSync: {
+          schema: "paperclip.native-workspace-sync/v3",
+          state: "prepared",
+          descriptorSha256: "a".repeat(64),
+          baselineSha256: "b".repeat(64),
+          finalHostSha256: null,
+          workspaceId,
+          leaseId,
+          providerLeaseId,
+          remoteCwd,
+          resourceDisposition: "destroy",
+        },
+      },
+    }).where(eq(heartbeatRuns.id, fixture.runId));
+    return { leaseId };
+  }
+
+  it("settles the prepared workspace and sandbox lease for a cancelled task's launched bootstrap retry", async () => {
+    const fixture = await seedExitedRemoteRunner("CANCELLED-TASK-LAUNCHED-LEASE");
+    const { leaseId } = await attachPreparedSyncLease(fixture);
+    await fixture.db.update(issues).set({
+      status: "cancelled", cancelledAt: new Date(), executionRunId: null, checkoutRunId: null,
+    }).where(eq(issues.id, fixture.issueId));
+
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
+    })).toEqual([{ kind: "blocked", runId: fixture.runId, reason: "native_retry_cancelled" }]);
+
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run).toMatchObject({ status: "cancelled", error: null });
+    expect(run.resultJson ?? {}).not.toHaveProperty("nativeCancellation");
+    expect(hasRequiredWorkspaceRecovery(run.resultJson)).toBe(true);
+
+    const [lease] = await fixture.db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(lease).toMatchObject({ status: "pending_cleanup", leasePolicy: "retain_on_failure" });
+    expect(hasStopOnlyCleanup(lease)).toBe(true);
+    expect(await preserveOrphanedNativeWorkspace(fixture.db, lease)).toBe(false);
+    expect(await fixture.db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(1);
+  });
+
+  it("releases an unchanged remote workspace writer for a cancelled task's launched bootstrap retry so lease cleanup is unblocked", async () => {
+    const fixture = await seedExitedRemoteRunner("CANCELLED-TASK-REMOTE-WS-LEASE");
+    const [seeded] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const { nativeWorkspaceSync: _sync, ...restProfile } = seeded.runnerProfileJson as Record<string, unknown>;
+    const environmentId = randomUUID();
+    const workspaceId = randomUUID();
+    const leaseId = randomUUID();
+    const snapshotId = randomUUID();
+    const providerLeaseId = `sandbox-${leaseId}`;
+    const remoteCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${leaseId}`;
+    await fixture.db.insert(environments).values({
+      id: environmentId, name: `Cancelled Remote WS ${fixture.issueId}`, driver: "sandbox", status: "active",
+      config: { provider: "daytona" },
+    });
+    await fixture.db.insert(executionWorkspaces).values({
+      id: workspaceId, companyId, sourceIssueId: fixture.issueId, mode: "isolated_workspace",
+      strategyType: "git_worktree", name: "Cancelled task workspace", status: "active", providerType: "cloud_sandbox",
+      metadata: {
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId,
+          source: { kind: "git", repoUrl: "https://github.com/paperclipai/paperclip", ref: null },
+          location: { environmentId, leaseId, providerLeaseId, remoteCwd },
+          writerRunId: fixture.runId, dirty: true,
+        },
+        remoteWorkspaceUnchangedBaseline: {
+          schema: "paperclip.remote-workspace-unchanged-baseline.v1", epoch: 1, runId: fixture.runId, snapshotId,
+        },
+      },
+    });
+    await fixture.db.insert(environmentLeases).values({
+      id: leaseId, companyId, environmentId, issueId: fixture.issueId, heartbeatRunId: fixture.runId,
+      executionWorkspaceId: workspaceId, status: "active", leasePolicy: "ephemeral",
+      provider: "daytona", providerLeaseId, metadata: { driver: "sandbox", remoteCwd },
+    });
+    await fixture.db.update(heartbeatRuns).set({
+      runnerProfileJson: {
+        ...restProfile,
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace-run.v1", state: "prepared", workspaceId,
+          epoch: 1, leaseId, providerLeaseId, remoteCwd, snapshotId,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.update(nativeRunFinalizations).set({
+      failureCode: "runner_ingress_acquisition_failed",
+      failureDetail: {
+        message: "Runner connection endpoint could not be acquired (HTTP 502).",
+        runnerIngressFailure: { phase: "private_preview", httpStatus: 502 },
+        originalFailureCode: "runner_ingress_acquisition_failed",
+        recoverable: true,
+        recoveryMode: "bootstrap_retry",
+        providerSessionEstablished: false,
+        providerEventsExist: false,
+        checkpointExists: false,
+      },
+    }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+    await fixture.db.update(issues).set({
+      status: "cancelled", cancelledAt: new Date(), executionRunId: null, checkoutRunId: null,
+    }).where(eq(issues.id, fixture.issueId));
+
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
+    })).toEqual([{ kind: "blocked", runId: fixture.runId, reason: "native_retry_cancelled" }]);
+
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run).toMatchObject({ status: "cancelled", error: null });
+    expect(run.resultJson ?? {}).not.toHaveProperty("nativeCancellation");
+    expect((run.runnerProfileJson as Record<string, unknown>)?.remoteWorkspace).toMatchObject({ state: "saved" });
+    const [workspace] = await fixture.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+    expect(readRemoteWorkspaceAuthority(workspace?.metadata)).toMatchObject({ dirty: false, writerRunId: null });
+    const [lease] = await fixture.db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(await nativeWorkspaceExportPendingForLease(fixture.db, lease)).toBe(false);
+    expect(await fixture.db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
+  });
+
+  it("does not create a workspace restore hold when a cancelled task's bootstrap retry never launched a runner", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("CANCELLED-TASK-UNLAUNCHED-LEASE", { bootstrapRetry: true });
+    const { leaseId } = await attachPreparedSyncLease(fixture);
+    await fixture.db.update(issues).set({
+      status: "cancelled", cancelledAt: new Date(), executionRunId: null, checkoutRunId: null,
+    }).where(eq(issues.id, fixture.issueId));
+
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
+    })).toEqual([{ kind: "blocked", runId: fixture.runId, reason: "native_retry_cancelled" }]);
+
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run).toMatchObject({ status: "cancelled", error: null });
+    expect(hasRequiredWorkspaceRecovery(run.resultJson)).toBe(false);
+    const [lease] = await fixture.db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(await nativeWorkspaceExportPendingForLease(fixture.db, lease)).toBe(false);
+    expect(await fixture.db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
   });
 
   it("does not settle a cancelled task's retry as cancelled when its failure recorded a provider session", async () => {
