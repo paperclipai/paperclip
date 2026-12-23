@@ -3538,6 +3538,8 @@ export function parseGitHubSourceUrl(rawUrl: string) {
 }
 
 
+const ADMIN_ONLY_AGENT_GRANT_KEYS: ReadonlySet<string> = new Set(["agents:configure_host_commands"]);
+
 export function companyPortabilityService(db: Db, storage?: StorageService) {
   const companies = companyService(db);
   const agents = agentService(db);
@@ -3560,9 +3562,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     permissionGrants: PortableAgentPermissionGrant[],
     grantedByUserId: string | null,
   ) {
-    if (permissionGrants.length === 0) return;
+    const importable = permissionGrants.filter((grant) => !ADMIN_ONLY_AGENT_GRANT_KEYS.has(grant.permissionKey));
+    if (importable.length === 0) return;
     await access.ensureMembership(companyId, "agent", agentId, "member", "active");
-    for (const grant of permissionGrants) {
+    for (const grant of importable) {
       await access.setPrincipalPermission(
         companyId,
         "agent",

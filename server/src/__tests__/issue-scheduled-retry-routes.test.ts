@@ -38,6 +38,7 @@ import {
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { runningProcesses } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -1022,6 +1023,47 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
       const res = await retry(f);
       expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(await retryRunStatus(f)).toBe("scheduled_retry");
+    });
+
+    it("lets an agent press Retry once a board user turns on canRetryTasks, and refuses it once turned off", async () => {
+      const f = await seedIssueWithRetry();
+      await db.update(heartbeatRuns).set({ createdAt: new Date("2026-05-06T18:00:01.000Z") })
+        .where(eq(heartbeatRuns.id, f.retryRunId));
+      const boardApp = express();
+      boardApp.use(express.json());
+      boardApp.use((req, _res, next) => {
+        req.actor = { ...boardActor(f.companyId), isInstanceAdmin: true };
+        next();
+      });
+      boardApp.use("/api", agentRoutes(db));
+      boardApp.use(errorHandler);
+      const setRetryGrant = (canRetryTasks: boolean) => request(boardApp)
+        .patch(`/api/agents/${f.agentId}/permissions`)
+        .send({ canCreateAgents: false, canCreateSkills: true, canAssignTasks: true, canRetryTasks });
+
+      const off = await retry(f);
+      expect(off.status, JSON.stringify(off.body)).toBe(403);
+
+      const granted = await setRetryGrant(true);
+      expect(granted.status, JSON.stringify(granted.body)).toBe(200);
+      expect(granted.body.access.canRetryTasks).toBe(true);
+      const [row] = await db.select().from(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.principalId, f.agentId), eq(principalPermissionGrants.permissionKey, "tasks:retry")));
+      expect(row).toMatchObject({ grantedByUserId: "board-user", scope: null });
+      const { agentTaskRetryActor } = await import("../services/agent-task-retry.js");
+      expect(await agentTaskRetryActor(db, { companyId: f.companyId, agentId: f.agentId }))
+        .toMatchObject({ type: "board", userId: "board-user", companyIds: [f.companyId] });
+
+      const res = await retry(f);
+      expect(res.status, JSON.stringify(res.body)).toBe(202);
+      expect(await retryRunStatus(f)).toBe("queued");
+
+      const revoked = await setRetryGrant(false);
+      expect(revoked.status, JSON.stringify(revoked.body)).toBe(200);
+      expect(revoked.body.access.canRetryTasks).toBe(false);
+      expect(await agentTaskRetryActor(db, { companyId: f.companyId, agentId: f.agentId })).toBeNull();
+      const again = await retry(f);
+      expect(again.status, JSON.stringify(again.body)).toBe(403);
     });
 
     it("refuses a grant that no board user saved", async () => {

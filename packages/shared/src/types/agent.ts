@@ -79,6 +79,8 @@ export interface AgentInstructionsBundle {
 export interface AgentAccessState {
   canAssignTasks: boolean;
   taskAssignSource: "simple_default" | "explicit_grant" | "agent_creator" | "ceo_role" | "none";
+  canConfigureAgentHostCommands?: boolean;
+  canRetryTasks?: boolean;
   membership: CompanyMembership | null;
   grants: PrincipalPermissionGrant[];
 }

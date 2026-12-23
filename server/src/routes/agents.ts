@@ -36,6 +36,11 @@ import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
+import {
+  AGENT_HOST_COMMAND_GRANT_KEY,
+  AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG,
+  agentHostCommandGrantApplies,
+} from "../services/agent-host-command-grant.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { assertCloudTrialInferenceEligible } from "../services/cloud-trial-inference.js";
@@ -1417,11 +1422,23 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ]);
     const grants = membership ? rawGrants : [];
     const hasExplicitTaskAssignGrant = grants.some((grant) => grant.permissionKey === "tasks:assign");
+    const hostCommandGrant = grants.find((grant) => grant.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY);
+    const canConfigureAgentHostCommands = hostCommandGrant
+      ? await access.isInstanceAdmin(hostCommandGrant.grantedByUserId)
+      : false;
+    const retryGrant = grants.find((grant) => grant.permissionKey === "tasks:retry"
+      && (!grant.scope || Object.keys(grant.scope).length === 0));
+    const retryGrantor = retryGrant?.grantedByUserId
+      ? await access.getMembership(agent.companyId, "user", retryGrant.grantedByUserId)
+      : null;
+    const canRetryTasks = retryGrantor?.status === "active";
 
     if (agent.role === "ceo") {
       return {
         canAssignTasks: true,
         taskAssignSource: "ceo_role" as const,
+        canConfigureAgentHostCommands,
+        canRetryTasks,
         membership,
         grants,
       };
@@ -1431,6 +1448,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return {
         canAssignTasks: true,
         taskAssignSource: "agent_creator" as const,
+        canConfigureAgentHostCommands,
+        canRetryTasks,
         membership,
         grants,
       };
@@ -1440,6 +1459,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return {
         canAssignTasks: true,
         taskAssignSource: "explicit_grant" as const,
+        canConfigureAgentHostCommands,
+        canRetryTasks,
         membership,
         grants,
       };
@@ -1449,6 +1470,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return {
         canAssignTasks: true,
         taskAssignSource: "simple_default" as const,
+        canConfigureAgentHostCommands,
+        canRetryTasks,
         membership,
         grants,
       };
@@ -1457,6 +1480,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return {
       canAssignTasks: false,
       taskAssignSource: "none" as const,
+      canConfigureAgentHostCommands,
+      canRetryTasks,
       membership,
       grants,
     };
@@ -1947,7 +1972,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     throw forbidden(`User access required: only a user can terminate an agent. Ask a person with user access to open ${profile} and choose Terminate from its actions menu.`);
   }
 
-  async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
+  async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }, agentPatch = false) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
     }
@@ -1956,6 +1981,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       actor: req.actor,
       action: "agent_config:update",
       resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
+      ...(agentPatch && req.actor.type === "agent" ? { scope: { [AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG]: true } } : {}),
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
@@ -1963,13 +1989,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   async function assertCanConfigureAgentSetup(req: Request, targetAgent: {
     id: string; companyId: string; createdByUserId?: string | null; lifecycleState?: string; pauseReason?: string | null;
-  }, allowCompleted = false) {
+  }, allowCompleted = false, agentPatch = false) {
     if (req.actor.type === "board" && req.actor.userId && targetAgent.createdByUserId === req.actor.userId
       && (allowCompleted || isAgentSetupDraft(targetAgent))) {
       await assertCanCreateAgentsForCompany(req, targetAgent.companyId);
       return;
     }
-    await assertCanUpdateAgent(req, targetAgent);
+    await assertCanUpdateAgent(req, targetAgent, agentPatch);
   }
 
   router.post("/agents/:id/qualify-runner", validate(qualifyAgentRunnerSchema), async (req, res) => {
@@ -2988,16 +3014,30 @@ function inlineAgentFileMimeType(filename: string): string | null {
     req: Request,
     adapterConfig: Record<string, unknown>,
     path = "adapterConfig",
+    allowHostCommands = false,
   ) {
     if (req.actor.type === "agent" && hasOwn(adapterConfig, "homeMode"))
       throw forbidden("Only an operator can configure Runner homeMode.");
     if (req.actor.type === "agent" && ["dotAttachmentAccess", "dotWorkspaceAccess", "dotBindingId", "externalBindingId", "museBindingId", "museGeneration", "museConnection"].some(key => hasOwn(adapterConfig, key)))
       throw forbidden("Only an operator can configure external-agent pairing, attachment access, or workspace access.");
     assertNoAgentInstructionsConfigMutation(req, adapterConfig, path);
+    if (allowHostCommands) return;
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       collectAgentAdapterWorkspaceCommandPaths(adapterConfig, path),
     );
+  }
+
+  async function agentMayConfigureHostCommands(req: Request, companyId: string): Promise<boolean> {
+    if (req.actor.type !== "agent") return false;
+    const { agentId } = req.actor;
+    if (!agentId || req.actor.companyId !== companyId) return false;
+    const grants = await access.listPrincipalGrants(companyId, "agent", agentId);
+    return agentHostCommandGrantApplies({
+      actor: req.actor,
+      grant: grants.find((item) => item.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY),
+      isInstanceAdmin: (userId) => access.isInstanceAdmin(userId),
+    });
   }
 
   function assertNoAgentProcessAdapterMutation(req: Request, adapterType: string, mutatesConfiguration: boolean) {
@@ -3056,7 +3096,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     adapterConfig: Record<string, unknown>,
     allowPlainCredentials = false,
     harnessConfig = adapterConfig,
+    allowHostCommands = false,
   ) {
+    if (allowHostCommands) return;
     if (req.actor.type !== "agent" || (!adapterType.endsWith("_local") && adapterType !== "paperclip_runner")) return;
     const harness = agentHarnessType(adapterType, harnessConfig);
     const changedKeys = LOCAL_ADAPTER_HOST_COMMAND_KEYS.filter((key) =>
@@ -5714,6 +5756,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
 
+    if (typeof req.body.canConfigureAgentHostCommands === "boolean") assertInstanceAdmin(req);
+    if (typeof req.body.canRetryTasks === "boolean") assertInstanceAdmin(req);
+
     if (req.actor.type === "agent") {
       const actorAgent = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
       if (!actorAgent || actorAgent.companyId !== existing.companyId) {
@@ -5745,7 +5790,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
           at: new Date().toISOString(),
         } }
       : req.body;
-    const agent = await svc.updatePermissions(id, permissionsPatch, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const { canConfigureAgentHostCommands, canRetryTasks, ...storedPermissionsPatch } = permissionsPatch as typeof permissionsPatch & {
+      canConfigureAgentHostCommands?: boolean;
+      canRetryTasks?: boolean;
+    };
+    const agent = await svc.updatePermissions(id, storedPermissionsPatch, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -5768,6 +5817,28 @@ function inlineAgentFileMimeType(filename: string): string | null {
       req.actor.type === "board" ? (req.actor.userId ?? null) : null,
     );
 
+    if (typeof canConfigureAgentHostCommands === "boolean") {
+      await access.setPrincipalPermission(
+        agent.companyId,
+        "agent",
+        agent.id,
+        AGENT_HOST_COMMAND_GRANT_KEY,
+        canConfigureAgentHostCommands,
+        req.actor.type === "board" ? (req.actor.userId ?? null) : null,
+      );
+    }
+
+    if (typeof canRetryTasks === "boolean") {
+      await access.setPrincipalPermission(
+        agent.companyId,
+        "agent",
+        agent.id,
+        "tasks:retry",
+        canRetryTasks,
+        req.actor.type === "board" ? (req.actor.userId ?? null) : null,
+      );
+    }
+
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: agent.companyId,
@@ -5783,6 +5854,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         canCreateAgents: agent.permissions?.canCreateAgents ?? false,
         canCreateSkills: agent.permissions?.canCreateSkills ?? true,
         canAssignTasks: effectiveCanAssignTasks,
+        ...(typeof canConfigureAgentHostCommands === "boolean" ? { canConfigureAgentHostCommands } : {}),
+        ...(typeof canRetryTasks === "boolean" ? { canRetryTasks } : {}),
         trustPreset: agent.permissions?.trustPreset ?? "standard",
       },
     });
@@ -6245,7 +6318,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     const runtimeSettings = req.body.runtimeSettings;
-    if (runtimeSettings) await assertCanConfigureAgentSetup(req, existing);
+    if (runtimeSettings) await assertCanConfigureAgentSetup(req, existing, false, true);
     const patchData = runtimeSettings
       ? prepareRuntimeSettingsPatch(existing, req.body)
       : { ...(req.body as Record<string, unknown>) };
@@ -6257,7 +6330,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw conflict("Agent configuration changed while you were editing. Reload the saved configuration and apply your changes again.");
     }
     if (expectedConfigurationRevision) {
-      await assertCanConfigureAgentSetup(req, existing);
+      await assertCanConfigureAgentSetup(req, existing, false, true);
       const displayed = redactAgentConfiguration(existing)!;
       for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
         if (hasOwn(patchData, key)) {
@@ -6285,13 +6358,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // from the patch so it never reaches the update values.
     const applyStoredClaudeLogin = patchData.applyStoredClaudeLogin === true;
     delete patchData.applyStoredClaudeLogin;
+    const hostCommandsAllowed = (hasOwn(patchData, "adapterConfig") || hasOwn(patchData, "adapterType"))
+      && await agentMayConfigureHostCommands(req, existing.companyId);
     if (hasOwn(patchData, "adapterConfig")) {
       const adapterConfig = asRecord(patchData.adapterConfig);
       if (!adapterConfig) {
         res.status(422).json({ error: "adapterConfig must be an object" });
         return;
       }
-      assertNoAgentAdapterConfigMutation(req, adapterConfig);
+      assertNoAgentAdapterConfigMutation(req, adapterConfig, "adapterConfig", hostCommandsAllowed);
       const changingInstructionsConfig = adapterConfigTouchesInstructionsConfig(adapterConfig);
       if (changingInstructionsConfig) {
         await assertCanManageInstructionsPath(req, existing);
@@ -6350,7 +6425,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       hasOwn(patchData, "adapterType") &&
       targetHarnessBeforeRunner !== existingHarness;
     if (runner !== undefined || convertingPi || convertingGrok) {
-      await assertCanConfigureAgentSetup(req, existing);
+      await assertCanConfigureAgentSetup(req, existing, false, true);
       const baseConfig = replaceAdapterConfig || changingHarness
         ? (inheritExistingAcpxProvider ? { provider: "acpx" } : {})
         : existing.adapterConfig;
@@ -6461,6 +6536,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           changingAdapterOrHarness ? rawEffectiveAdapterConfig : (requestedAdapterConfig ?? {}),
           false,
           rawEffectiveAdapterConfig,
+          hostCommandsAllowed,
         );
       }
       const existingRunnerProvider =
@@ -6532,7 +6608,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     const nextAiBinding = aiRuntimeConnectionBindingSchema.safeParse(requestedRuntimeConfig ? requestedRuntimeConfig.aiConnection : existing.runtimeConfig.aiConnection).data;
     if (nextAiBinding) {
-      await assertCanConfigureAgentSetup(req, existing);
+      await assertCanConfigureAgentSetup(req, existing, false, true);
       const changed = !isDeepStrictEqual(nextAiBinding, existing.runtimeConfig.aiConnection);
       if (changed && req.actor.type === "agent") {
         await connectionManagementService(db).authorize(req.actor, "connections:profiles", {
@@ -6606,7 +6682,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (profileOnlyChange) {
       await assertCanApplyAgentProfileChange(req, existing);
     } else {
-      await assertCanConfigureAgentSetup(req, existing);
+      await assertCanConfigureAgentSetup(req, existing, false, true);
     }
 
     const actor = getActorInfo(req);

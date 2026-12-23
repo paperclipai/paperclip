@@ -17,6 +17,8 @@ const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(),
   decide: vi.fn(),
   hasPermission: vi.fn(),
+  listPrincipalGrants: vi.fn(),
+  isInstanceAdmin: vi.fn(),
 }));
 
 const mockCompanySkillService = vi.hoisted(() => ({
@@ -714,6 +716,8 @@ describe("company skill mutation permissions", () => {
     mockAccessService.canUser.mockResolvedValue(true);
     mockAccessService.decide.mockResolvedValue(allowSkillChangeDecision());
     mockAccessService.hasPermission.mockResolvedValue(false);
+    mockAccessService.listPrincipalGrants.mockResolvedValue([]);
+    mockAccessService.isInstanceAdmin.mockResolvedValue(false);
     mockCompanySkillPolicyService.resolveAgentPrincipal.mockImplementation(async (_companyId, agentId) => ({
       type: "agent",
       id: agentId,
@@ -1640,6 +1644,87 @@ describe("company skill mutation permissions", () => {
       entityType: "company_skill_version",
       entityId: "version-1",
     }));
+  });
+
+  describe("skill file save with the agents:configure_host_commands grant", () => {
+    const agentId = "55555555-5555-4555-8555-555555555555";
+
+    function denyByPolicy(reason: "policy_default" | "explicit_rule") {
+      mockCompanySkillPolicyService.evaluate.mockImplementation(async (input) => ({
+        allowed: false,
+        action: input.action,
+        reason,
+        policyRevision: 1,
+        matchedRuleId: reason === "explicit_rule" ? "deny-edit" : null,
+        remediation: "Contact a company administrator to change the skill policy.",
+      }));
+    }
+
+    function holdGrant(grantedByUserId: string) {
+      mockAccessService.listPrincipalGrants.mockResolvedValue([
+        { permissionKey: "agents:configure_host_commands", grantedByUserId, scope: null },
+      ]);
+    }
+
+    function saveSkillFile(actor: Record<string, unknown> = { ...assignedAgentActor(), keyScope: { kind: "standard" } }) {
+      return request(createApp(actor))
+        .patch("/api/companies/company-1/skills/skill-1/files")
+        .send({ path: "SKILL.md", content: "# Updated" });
+    }
+
+    beforeEach(() => {
+      mockAccessService.decide.mockResolvedValue(denySkillChangeDecision());
+      mockAccessService.isInstanceAdmin.mockImplementation(async (userId: string) => userId === "admin-user");
+      mockCompanySkillService.getById.mockResolvedValue({ id: "skill-1", companyId: "company-1", sourceType: "local_path" });
+      denyByPolicy("policy_default");
+    });
+
+    it("lets a grantee without skills:create save a skill file", async () => {
+      holdGrant("admin-user");
+      const res = await saveSkillFile();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAccessService.listPrincipalGrants).toHaveBeenCalledWith("company-1", "agent", agentId);
+      expect(mockCompanySkillService.updateFile).toHaveBeenCalledWith(
+        "company-1", "skill-1", "SKILL.md", "# Updated", expect.anything(), expect.anything(),
+      );
+    });
+
+    it("refuses the same save from an agent without the grant", async () => {
+      const res = await saveSkillFile();
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockCompanySkillService.updateFile).not.toHaveBeenCalled();
+    });
+
+    it("refuses a grant saved by a user who is not an instance admin", async () => {
+      holdGrant("plain-user");
+      const res = await saveSkillFile();
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockCompanySkillService.updateFile).not.toHaveBeenCalled();
+    });
+
+    it.each(["skill_test", "task_bridge"])("refuses a %s key", async (kind) => {
+      holdGrant("admin-user");
+      const res = await saveSkillFile({ ...assignedAgentActor(), keyId: "key-1", keyScope: { kind } });
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockCompanySkillService.updateFile).not.toHaveBeenCalled();
+    });
+
+    it("keeps an explicit policy deny rule in force", async () => {
+      holdGrant("admin-user");
+      denyByPolicy("explicit_rule");
+      const res = await saveSkillFile();
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockCompanySkillService.updateFile).not.toHaveBeenCalled();
+    });
+
+    it("does not widen other skill routes", async () => {
+      holdGrant("admin-user");
+      const res = await request(createApp(assignedAgentActor()))
+        .delete("/api/companies/company-1/skills/skill-1/files")
+        .send({ path: "SKILL.md", target: "file" });
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockCompanySkillService.deleteFile).not.toHaveBeenCalled();
+    });
   });
 
   it("deletes skill files and logs the mutation", async () => {
