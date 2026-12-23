@@ -3,6 +3,7 @@ import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } f
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -196,7 +197,10 @@ export function projectRoutes(db: Db) {
     if (actor.type === "board" && actor.userId) {
       if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
       if (actor.userId === project.privacyOwnerUserId || actor.userId === project.personalOwnerUserId) return true;
-      const instanceAdmin = actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
+      const instanceAdmin = actor.source !== "cloud_tenant"
+        && !actor.ignoreInstanceAdmin
+        && actor.isInstanceAdmin !== false
+        && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
         .where(and(eq(instanceUserRoles.userId, actor.userId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
       if (instanceAdmin) return true;
       const membership = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
@@ -477,6 +481,14 @@ export function projectRoutes(db: Db) {
     const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
       ? await projectToolContext(db, req.actor, true) : null;
     await assertProjectDecisionOwner(req, companyId, projectData.decisionOwnerUserId);
+    if (req.actor.type === "agent") {
+      if (projectData.env !== undefined) {
+        throw forbidden("Agents cannot configure project environment variables");
+      }
+      if (projectData.executionWorkspacePolicy?.authorizationPolicy !== undefined) {
+        throw forbidden("Agents cannot configure project workspace authorization policies");
+      }
+    }
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       [
@@ -605,6 +617,29 @@ export function projectRoutes(db: Db) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing))) return;
     }
     if (body.visibility === "private") await addActorAsPrivateProjectPrincipal(req, existing);
+    if (req.actor.type === "agent") {
+      if (body.env !== undefined) {
+        throw forbidden("Agents cannot configure project environment variables");
+      }
+      if (body.executionWorkspacePolicy !== undefined) {
+        const nextPolicy =
+          body.executionWorkspacePolicy && typeof body.executionWorkspacePolicy === "object" && !Array.isArray(body.executionWorkspacePolicy)
+            ? (body.executionWorkspacePolicy as unknown as Record<string, unknown>)
+            : null;
+        const existingPolicy =
+          existing.executionWorkspacePolicy && typeof existing.executionWorkspacePolicy === "object" && !Array.isArray(existing.executionWorkspacePolicy)
+            ? (existing.executionWorkspacePolicy as unknown as Record<string, unknown>)
+            : null;
+        const nextAuth = nextPolicy?.authorizationPolicy;
+        const existingAuth = existingPolicy?.authorizationPolicy;
+        const mutatesAuthPolicy = nextAuth !== undefined
+          ? !isDeepStrictEqual(nextAuth, existingAuth)
+          : existingAuth !== undefined && existingAuth !== null;
+        if (mutatesAuthPolicy) {
+          throw forbidden("Agents cannot configure project workspace authorization policies");
+        }
+      }
+    }
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       collectProjectExecutionWorkspaceCommandPaths(body.executionWorkspacePolicy),
@@ -621,10 +656,13 @@ export function projectRoutes(db: Db) {
     }
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
+    const updateOpts = req.actor.type === "agent" ? { preserveAuthorizationPolicy: true } : undefined;
     const project = body.env === undefined
-      ? await svc.update(id, body)
+      ? (updateOpts ? await svc.update(id, body, updateOpts) : await svc.update(id, body))
       : await db.transaction(async (tx) => {
-        const updated = await projectService(tx as unknown as Db).update(id, body);
+        const updated = updateOpts
+          ? await projectService(tx as unknown as Db).update(id, body, updateOpts)
+          : await projectService(tx as unknown as Db).update(id, body);
         if (updated) await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
         );
