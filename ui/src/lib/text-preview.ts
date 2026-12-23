@@ -8,8 +8,8 @@ export function textExceedsPreviewByteLimit(
   maxBytes = TEXT_PREVIEW_MAX_BYTES,
   byteSize?: number | null,
 ) {
-  if (typeof byteSize === "number" && Number.isFinite(byteSize) && byteSize >= 0) {
-    return byteSize > maxBytes;
+  if (typeof byteSize === "number" && Number.isFinite(byteSize) && byteSize > maxBytes) {
+    return true;
   }
   if (text.length > maxBytes) return true;
   if (text.length * 3 <= maxBytes) return false;

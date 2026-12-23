@@ -40,6 +40,8 @@ describe("text-preview limits", () => {
   it("accurately checks byte limits from byteSize or UTF-8 string content", () => {
     expect(textExceedsPreviewByteLimit("tiny", TEXT_PREVIEW_MAX_BYTES, TEXT_PREVIEW_MAX_BYTES)).toBe(false);
     expect(textExceedsPreviewByteLimit("tiny", TEXT_PREVIEW_MAX_BYTES, TEXT_PREVIEW_MAX_BYTES + 1)).toBe(true);
+    // Stale/smaller metadata byteSize must not bypass the actual loaded text length check.
+    expect(textExceedsPreviewByteLimit("a".repeat(TEXT_PREVIEW_MAX_BYTES + 1), TEXT_PREVIEW_MAX_BYTES, 128)).toBe(true);
     expect(textExceedsPreviewByteLimit("a".repeat(TEXT_PREVIEW_MAX_BYTES))).toBe(false);
     expect(textExceedsPreviewByteLimit("a".repeat(TEXT_PREVIEW_MAX_BYTES + 1))).toBe(true);
     // 3-byte UTF-8 character ("€") crosses the byte limit before text.length does.

@@ -180,7 +180,34 @@ describe("HTML preview size limits and raw-source guard", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("keeps FileContentViewer on rendered HTML when byteSize exceeds 512 KiB even if raw mode is requested", async () => {
+  it("prioritizes HTML over CSV when an .html attachment has contentType text/csv", async () => {
+    const htmlWithCsvMime = `<h1>Report</h1><!-- ${"x".repeat(TEXT_PREVIEW_MAX_BYTES + 128)} -->`;
+    vi.spyOn(issuesApi, "listAttachments").mockResolvedValue([
+      makeAttachment({
+        originalFilename: "report.html",
+        contentType: "text/csv",
+        byteSize: htmlWithCsvMime.length,
+      }),
+    ]);
+    vi.stubGlobal("fetch", vi.fn(async () => makeHtmlResponse(htmlWithCsvMime)));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TaskAttachmentPanel issueId="issue-1" attachmentId="att-1" />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector("iframe")).not.toBeNull();
+    expect(container.querySelector("table")).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="Raw"]')?.disabled).toBe(true);
+  });
+
+  it("keeps FileContentViewer on rendered HTML when byteSize exceeds 512 KiB and announces load", async () => {
+    const onLoaded = vi.fn();
     const content: WorkspaceFileContent = {
       resource: {
         kind: "file",
@@ -210,11 +237,13 @@ describe("HTML preview size limits and raw-source guard", () => {
           content={content}
           highlightedLine={null}
           previewMode="raw"
+          onLoaded={onLoaded}
         />,
       );
     });
 
     expect(container.querySelector("iframe")).not.toBeNull();
     expect(container.querySelector("pre")).toBeNull();
+    expect(onLoaded).toHaveBeenCalledWith("HTML preview loaded.");
   });
 });

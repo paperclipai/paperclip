@@ -41,8 +41,8 @@ export function TextAttachmentPreview({ title, text, byteSize, markdown, html = 
   useEffect(() => setMode("rendered"), [title]);
   const rawDisabled = html && textExceedsPreviewByteLimit(text, TEXT_PREVIEW_MAX_BYTES, byteSize);
   const effectiveMode: FilePreviewMode = rawDisabled ? "rendered" : mode;
-  const renderCsv = csv && effectiveMode === "rendered" && text.length > 0;
   const renderHtml = html && effectiveMode === "rendered" && text.length > 0;
+  const renderCsv = csv && !renderHtml && effectiveMode === "rendered" && text.length > 0;
   return (
     <div className="flex h-full min-h-0 min-w-0 max-w-full flex-col">
       <header className="flex min-w-0 items-center gap-2 border-b border-border px-3 py-2">
@@ -62,8 +62,8 @@ export function TextAttachmentPreview({ title, text, byteSize, markdown, html = 
       </header>
       <div className={cn(renderHtml || renderCsv ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "min-h-0 min-w-0 flex-1 overflow-auto p-4", ANALYTICS_WORK_CONTENT_CLASS)}>
         {text.length === 0 ? <p className="text-sm text-muted-foreground">File is empty.</p>
-          : renderCsv ? <CsvPreview text={text} title={title} />
           : renderHtml ? <HtmlArtifactPreview html={text} title={title} />
+          : renderCsv ? <CsvPreview text={text} title={title} />
           : markdown && effectiveMode === "rendered" ? <MarkdownBody mediaMode="reference" replayContent="work">{text}</MarkdownBody>
           : patch ? <pre className={cn("paperclip-patch-source m-0 min-w-0 whitespace-pre-wrap wrap-anywhere font-mono text-sm", ANALYTICS_WORK_CONTENT_CLASS)} aria-label={`${title} patch`}><code><PatchLines text={text} /></code></pre>
           : <pre className={cn("whitespace-pre-wrap wrap-anywhere font-mono text-sm", ANALYTICS_WORK_CONTENT_CLASS)} aria-label={`${title} raw text`}>{text}</pre>}

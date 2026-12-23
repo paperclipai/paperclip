@@ -286,9 +286,13 @@ export function FileContentViewer({ content, highlightedLine, onLoaded, previewM
   }, [isMarkdown, isCsv, resource.displayPath, resource.title, resource.contentType]);
 
   useEffect(() => {
+    if (renderHtml) {
+      onLoaded?.("HTML preview loaded.");
+      return;
+    }
     if (!lines) return;
     onLoaded?.(`File loaded, ${lines.length} ${lines.length === 1 ? "line" : "lines"}.`);
-  }, [lines, onLoaded]);
+  }, [lines, onLoaded, renderHtml]);
 
   useEffect(() => {
     if (markdownMode !== "raw") return;
