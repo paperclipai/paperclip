@@ -2252,17 +2252,12 @@ export function PromptsTab({
     currentEntryFile === bundle.entryFile &&
     currentRootPath === persistedRootPath,
   );
-  // Key the file list on the draft's path, not the draft object. Each
-  // keystroke replaces the draft; a new list would rerun the expanded-folder
-  // effect below, and its setState per keystroke exceeds React's nested
-  // update limit during fast typing (PAPERCLIP-FRONTEND-30).
   const draftPath = draft?.path ?? null;
-  const visibleFilePaths = useMemo(
-    () => bundleMatchesDraft
-      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
-      : [...new Set([currentEntryFile, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])],
-    [bundleMatchesDraft, currentEntryFile, draftPath, fileOptions, pendingFiles],
-  );
+  const visibleFilePathsKey = (bundleMatchesDraft
+    ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+    : [...new Set([currentEntryFile, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+  ).join("\0");
+  const visibleFilePaths = useMemo(() => visibleFilePathsKey.split("\0"), [visibleFilePathsKey]);
   const fileTree = useMemo(
     () => buildFileTree(Object.fromEntries(visibleFilePaths.map((filePath) => [filePath, ""]))),
     [visibleFilePaths],

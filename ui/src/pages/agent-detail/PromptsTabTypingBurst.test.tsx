@@ -43,51 +43,65 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+async function openSourceEditor() {
+  const bundle = makeBundle("AGENTS.md", ["AGENTS.md", "docs/notes.md"]);
+  instructionsBundleMock.mockResolvedValue(bundle);
+  instructionsFileMock.mockImplementation(async (_id: string, filePath: string) =>
+    makeFileDetail(filePath, "# Agents\n", filePath === bundle.entryFile),
+  );
+
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+  await act(async () => {
+    root!.render(
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider>
+          <TooltipProvider>
+            <PromptsTab
+              agent={agent}
+              companyId="company-1"
+              onDirtyChange={() => {}}
+              onSaveActionChange={() => {}}
+              onCancelActionChange={() => {}}
+              onSavingChange={() => {}}
+            />
+          </TooltipProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+  });
+
+  await waitForCondition(() => {
+    expect(container!.querySelector('button[aria-label="Edit source for AGENTS.md"]')).toBeTruthy();
+  });
+  await act(async () => {
+    container!.querySelector<HTMLButtonElement>('button[aria-label="Edit source for AGENTS.md"]')!.click();
+  });
+  await waitForCondition(() => {
+    expect(container!.querySelector('[data-testid="instructions-text-editor"]')).toBeTruthy();
+  });
+  return container!.querySelector<HTMLTextAreaElement>('[data-testid="instructions-text-editor"]')!;
+}
+
+function typeEachCharacter(editor: HTMLTextAreaElement, from: string, to: string) {
+  const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  for (let length = from.length + 1; length <= to.length; length += 1) {
+    setValue.call(editor, to.slice(0, length));
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+
+function docsFolderRow() {
+  return container!.querySelector<HTMLElement>('[data-file-tree-path="docs"]');
+}
+
 describe("PromptsTab source editor typing", () => {
   it("accepts a long burst of keystrokes without exceeding React's update depth", async () => {
-    const bundle = makeBundle("AGENTS.md", ["AGENTS.md", "docs/notes.md"]);
-    instructionsBundleMock.mockResolvedValue(bundle);
-    instructionsFileMock.mockImplementation(async (_id: string, filePath: string) =>
-      makeFileDetail(filePath, "# Agents\n", filePath === bundle.entryFile),
-    );
+    const editor = await openSourceEditor();
 
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    await act(async () => {
-      root!.render(
-        <QueryClientProvider client={queryClient}>
-          <ThemeProvider>
-            <TooltipProvider>
-              <PromptsTab
-                agent={agent}
-                companyId="company-1"
-                onDirtyChange={() => {}}
-                onSaveActionChange={() => {}}
-                onCancelActionChange={() => {}}
-                onSavingChange={() => {}}
-              />
-            </TooltipProvider>
-          </ThemeProvider>
-        </QueryClientProvider>,
-      );
-    });
-
-    await waitForCondition(() => {
-      expect(container!.querySelector('button[aria-label="Edit source for AGENTS.md"]')).toBeTruthy();
-    });
-    await act(async () => {
-      container!.querySelector<HTMLButtonElement>('button[aria-label="Edit source for AGENTS.md"]')!.click();
-    });
-    await waitForCondition(() => {
-      expect(container!.querySelector('[data-testid="instructions-text-editor"]')).toBeTruthy();
-    });
-    const editor = container!.querySelector<HTMLTextAreaElement>('[data-testid="instructions-text-editor"]')!;
-
-    // Deliver keystrokes back to back, like fast typing, key repeat or a
-    // paste-by-character tool, with no idle time for React to settle.
     globalWithAct.IS_REACT_ACT_ENVIRONMENT = false;
     const reported: unknown[] = [];
     onWindowError = (event: ErrorEvent) => {
@@ -95,15 +109,24 @@ describe("PromptsTab source editor typing", () => {
       event.preventDefault();
     };
     window.addEventListener("error", onWindowError);
-    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
     const typed = "# Agents\n".padEnd(120, "x");
-    for (let length = "# Agents\n".length + 1; length <= typed.length; length += 1) {
-      setValue.call(editor, typed.slice(0, length));
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    }
+    typeEachCharacter(editor, "# Agents\n", typed);
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     expect(reported.map(String)).toEqual([]);
     expect(container!.querySelector<HTMLTextAreaElement>('[data-testid="instructions-text-editor"]')?.value).toBe(typed);
   }, 20_000);
+
+  it("keeps a folder the user collapsed closed while they type", async () => {
+    const editor = await openSourceEditor();
+    await waitForCondition(() => expect(docsFolderRow()?.getAttribute("aria-expanded")).toBe("true"));
+
+    await act(async () => docsFolderRow()!.click());
+    expect(docsFolderRow()?.getAttribute("aria-expanded")).toBe("false");
+
+    await act(async () => typeEachCharacter(editor, "# Agents\n", "# Agents\nmore"));
+
+    expect(editor.value).toBe("# Agents\nmore");
+    expect(docsFolderRow()?.getAttribute("aria-expanded")).toBe("false");
+  });
 });
