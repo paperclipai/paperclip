@@ -2226,11 +2226,7 @@ mod tests {
         let dir = TestDirectory::new();
         let mut muse = prepared_codec(dir.path(), ExternalProviderCodec::Muse);
         accept(&mut muse);
-        let operation = operation(
-            "accept-once",
-            "progress",
-            json!({"text":"Muse is working"}),
-        );
+        let operation = operation("accept-once", "progress", json!({"text":"Muse is working"}));
         let first = call(&mut muse, "external_provider.operation", operation.clone());
         let checkpoint = dir.path().join(MUSE_PROVIDER_STATE_FILE);
         let checkpoint_inode = fs::metadata(&checkpoint).unwrap().ino();
