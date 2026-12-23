@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, symlinkSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, symlinkSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -139,4 +139,25 @@ it("persists the compatible installation selected at launch, then pins it on rea
   const attached = resolveRemoteProviderPackAuthority({ ...input, reattach: true });
   expect(attached.manifest).toEqual(installed);
   expect(() => attached.select(manifest("c"))).toThrow("cannot replace an attached pack authority");
+});
+
+it("discards a stale receipt when a fresh launch selects the expected manifest", () => {
+  const { input, path } = fixture();
+  input.current.mockReturnValue(manifest("b"));
+  resolveRemoteProviderPackAuthority(input).verified();
+  input.current.mockReturnValue(manifest("a"));
+  const fresh = resolveRemoteProviderPackAuthority(input);
+  fresh.select(fresh.manifest);
+  expect(existsSync(path)).toBe(false);
+  fresh.verified();
+  expect(JSON.parse(readFileSync(path, "utf8")).manifest).toEqual(manifest("a"));
+});
+
+it("keeps a matching receipt when a fresh launch selects the expected manifest", () => {
+  const { input, path } = fixture();
+  resolveRemoteProviderPackAuthority(input).verified();
+  const fresh = resolveRemoteProviderPackAuthority(input);
+  fresh.select(fresh.manifest);
+  expect(existsSync(path)).toBe(true);
+  expect(JSON.parse(readFileSync(path, "utf8")).manifest).toEqual(manifest("a"));
 });

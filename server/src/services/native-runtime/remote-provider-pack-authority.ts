@@ -76,12 +76,37 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
     return receipt;
   };
   let receipt = serialize(selected);
+  const discardSupersededAuthority = (manifest: T) => {
+    let savedMatches = false;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const stat = fstatSync(fd);
+      if (stat.isFile() && stat.size <= maximumBytes) {
+        const saved = JSON.parse(readFileSync(fd, "utf8"));
+        savedMatches = saved.schema === schema
+          && canonicalProviderPackJson(saved.binding) === canonicalProviderPackJson(input.binding)
+          && canonicalProviderPackJson(saved.manifest) === canonicalProviderPackJson(manifest);
+      }
+    } catch {
+      savedMatches = false;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    if (savedMatches) return;
+    try {
+      rmSync(path, { force: true });
+    } catch (error) {
+      throw new Error("runner_remote_provider_artifact_incompatible: could not discard superseded provider pack authority", { cause: error });
+    }
+  };
   return {
     get manifest() { return selected; },
     select: (manifest: T) => {
       if (input.reattach || input.retainProviderPack) throw new Error("runner_remote_provider_artifact_incompatible: cannot replace an attached pack authority");
       assertManifest(manifest);
       const next = structuredClone(manifest);
+      discardSupersededAuthority(next);
       receipt = serialize(next);
       selected = next;
     },

@@ -22958,6 +22958,8 @@ async function createRunnerdBackendWithinSessionClaim(
       if (prepared.manifest.digest !== expectedProviderPackManifest.digest) {
         providerPackAuthority!.select(prepared.manifest);
         expectedProviderPackManifest = prepared.manifest;
+      } else if (!retainProviderPack) {
+        providerPackAuthority?.select(prepared.manifest);
       }
       activeRemoteProviderPackRoot = prepared.root;
       providerPackVerified = true;
