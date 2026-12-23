@@ -17,7 +17,6 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableExperimentalFileViewer",
   "enableExternalObjects",
   "enableFastResponses",
-  "enableFirstTaskPlanProposal",
   "enableCloudTrialInference",
   "enableGoogleWorkspaceConnector",
   "enableGoogleWorkspaceSelfManagedConnector",

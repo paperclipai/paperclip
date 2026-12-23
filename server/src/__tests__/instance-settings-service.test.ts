@@ -190,7 +190,6 @@ describe("instance settings service", () => {
       enableServerInfoDebugView: true,
       enablePaperclipDeveloperMode: true,
       enableSimplifiedEnglishInteractions: false,
-      enableFirstTaskPlanProposal: false,
       autoRestartDevServerWhenIdle: true,
       enableWorkspaceBranchReconcileForward: true,
       enableWorkspaceDirtyQuarantineRepair: false,
@@ -228,6 +227,15 @@ describe("instance settings service", () => {
       normalizeExperimentalSettings({ enableRunnerPreviewIngress: true })
         .enableRunnerPreviewIngress,
     ).toBe(true);
+  });
+
+  it("strips the removed enableFirstTaskPlanProposal key from stored settings", () => {
+    const normalized = normalizeExperimentalSettings({
+      enableFirstTaskPlanProposal: true,
+      enablePaperclipDeveloperMode: true,
+    });
+    expect(normalized).not.toHaveProperty("enableFirstTaskPlanProposal");
+    expect(normalized.enablePaperclipDeveloperMode).toBe(true);
   });
 
   it("defaults enableConferenceRoomChat to false for empty and legacy stored settings", () => {

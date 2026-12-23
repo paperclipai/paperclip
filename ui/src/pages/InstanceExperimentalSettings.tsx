@@ -291,8 +291,6 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
   const enableSimplifiedEnglishInteractions =
     experimentalQuery.data?.enableSimplifiedEnglishInteractions === true;
-  const enableFirstTaskPlanProposal =
-    experimentalQuery.data?.enableFirstTaskPlanProposal === true;
   const enableCloudTrialInference =
     experimentalQuery.data?.enableCloudTrialInference === true;
   const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
@@ -525,19 +523,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableExperimentalFileViewer"
           managed={managedKeys.enableExperimentalFileViewer}
           ariaLabel="Toggle experimental file viewer setting"
-        />
-
-        <ExperimentalToggleCard
-          title="First task: propose with a plan document"
-          description="When the user's first request is a single task, the chief of staff writes a short plan document and a checkbox card instead of a one-card confirmation. Applies to organizations created after the toggle is flipped."
-          checked={enableFirstTaskPlanProposal}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableFirstTaskPlanProposal: checked })
-          }
-          disabled={toggleMutation.isPending}
-          settingKey="enableFirstTaskPlanProposal"
-          managed={managedKeys.enableFirstTaskPlanProposal}
-          ariaLabel="Toggle first task plan proposal experimental setting"
         />
 
         <ExperimentalToggleCard

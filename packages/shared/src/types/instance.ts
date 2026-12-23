@@ -135,13 +135,6 @@ export interface InstanceExperimentalSettings {
    */
   enableSimplifiedEnglishInteractions: boolean;
   /**
-   * When the user's first onboarding request is a single task, the chief of
-   * staff proposes with a short plan document and a checkbox card instead of a
-   * one-card confirmation. Read once, when the onboarding first task is created;
-   * flipping it later does not change an existing first task.
-   */
-  enableFirstTaskPlanProposal: boolean;
-  /**
    * Experimental Paperclip Cloud onboarding starter inference: provides a
    * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
    * the tenant server proxy so the user's first agent works out of the box,
