@@ -340,6 +340,18 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           if (nextLogoAsset.companyId !== existing.id) {
             throw unprocessable("Logo asset must belong to the same company");
           }
+          const normalizedLogoContentType = (nextLogoAsset.contentType || "").split(";")[0]!.trim().toLowerCase();
+          const allowedLogoTypes = new Set([
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/webp",
+            "image/gif",
+            "image/svg+xml",
+          ]);
+          if (!allowedLogoTypes.has(normalizedLogoContentType)) {
+            throw unprocessable(`Unsupported logo image content type: ${normalizedLogoContentType || "unknown"}`);
+          }
         }
 
         const renamedPrefix = await resolveRenamedIssuePrefix(tx, id, companyPatch);
