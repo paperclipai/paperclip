@@ -6430,7 +6430,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
 
-  #resolveCloseBudget(closeStartedAt = Date.now()): {
+  #resolveCloseBudget(
+    closeStartedAt = Date.now(),
+    priorBudget?: { graceMs: number; drainCapMs: number },
+  ): {
     graceMs: number;
     preparationDeadline: number;
     closeDeadline: number;
@@ -6440,7 +6443,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   } {
     const adoptedRunner = this.options.adoptExistingRunner;
     const protocolIntegrityFailed = this.#failure instanceof NativeSessionProtocolIntegrityError;
-    const hasConnectedRunner = this.#core !== null && this.#core.activeRunnerConnectionCount() > 0;
+    const hasConnectedRunner =
+      typeof this.#core?.activeRunnerConnectionCount === "function" &&
+      this.#core.activeRunnerConnectionCount() > 0;
     const liveSuspensionTarget =
       this.#core !== null &&
       !protocolIntegrityFailed &&
@@ -6453,18 +6458,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const configuredGraceMs = runnerCloseGraceMs(this.options);
     // Failed or aborted pre-startup sessions with no live connected/adopted
     // runner never need remote suspension proof; keep cleanup within 10 s.
-    const graceMs =
+    // Once close grants a larger budget, keep it monotonic across startup wait.
+    const computedGraceMs =
       this.options.closeGraceMs !== undefined ||
       this.#startupComplete ||
       (this.options.provider === "acpx" && this.options.acpxAgent === "pi") ||
       liveSuspensionTarget
         ? configuredGraceMs
         : Math.min(configuredGraceMs, 10_000);
+    const graceMs = Math.max(priorBudget?.graceMs ?? 0, computedGraceMs);
     const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, graceMs);
-    const drainCapMs =
+    const computedDrainCapMs =
       hasRemoteRunnerCloseOptions(this.options) && (this.#startupComplete || liveSuspensionTarget)
         ? 15_000
         : 5_000;
+    const drainCapMs = Math.max(priorBudget?.drainCapMs ?? 0, computedDrainCapMs);
     return {
       graceMs,
       preparationDeadline,
@@ -6535,7 +6543,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       closeDeadline,
       preStartupConnectedFailure,
       drainCapMs,
-    } = this.#resolveCloseBudget(closeStartedAt);
+    } = this.#resolveCloseBudget(closeStartedAt, initialBudget);
     onCloseDeadline?.(closeDeadline);
     this.#turnStartAdmission?.resolve(false);
     const adoptedRunner = this.options.adoptExistingRunner;
