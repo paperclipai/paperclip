@@ -450,6 +450,9 @@ interface IssuesListProps {
   issueLinkState?: unknown;
   initialAssignees?: string[];
   initialWorkspaces?: string[];
+  participantAgentId?: string | null;
+  onParticipantAgentIdChange?: (agentId: string | null) => void;
+  onAssigneesChange?: (assignees: string[]) => void;
   routineTasksOnly?: boolean;
   onRoutineTasksOnlyChange?: (checked: boolean) => void;
   /** URL sorting overrides the saved collection preference when supplied. */
@@ -683,6 +686,9 @@ export function IssuesList({
   issueLinkState,
   initialAssignees,
   initialWorkspaces,
+  participantAgentId,
+  onParticipantAgentIdChange,
+  onAssigneesChange,
   routineTasksOnly,
   onRoutineTasksOnlyChange,
   sort,
@@ -771,9 +777,13 @@ export function IssuesList({
   const viewState = useMemo(() => ({
     ...savedViewState,
     ...sort,
+    ...(participantAgentId === undefined ? {} : { participantAgentId }),
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
     ...updatedFilter,
-  }), [savedViewState, sort, routineTasksOnly, updatedFilter]);
+  }), [savedViewState, sort, participantAgentId, routineTasksOnly, updatedFilter]);
+  useEffect(() => {
+    onAssigneesChange?.(viewState.assignees);
+  }, [onAssigneesChange, viewState.assignees]);
   const updatedBefore = issueUpdatedServerBefore(viewState);
   useEffect(() => {
     onUpdatedBeforeChange?.(updatedBefore);
@@ -818,6 +828,7 @@ export function IssuesList({
   }, [scopedKey]);
 
   const updateView = useCallback((patch: Partial<IssueViewState>) => {
+    if (patch.participantAgentId !== undefined) onParticipantAgentIdChange?.(patch.participantAgentId);
     if (patch.routineTasksOnly !== undefined) onRoutineTasksOnlyChange?.(patch.routineTasksOnly);
     if (patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined) {
       onUpdatedFilterChange?.({
