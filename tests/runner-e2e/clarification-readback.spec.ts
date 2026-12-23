@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { waitForClarificationDocument } from "./product-journeys/clarification-flow.js";
+import { reloadClarificationDocument, waitForClarificationDocument } from "./product-journeys/clarification-flow.js";
 
 const answer = "Use AMBERreadback.";
 const selector = '[id="document-welcome-note"]:visible, [id="side-panel-content-document:welcome-note"]:visible';
@@ -32,3 +32,14 @@ for (const invalid of ["duplicate", "wrong-reference", "wrong-choice"] as const)
     await expect(waitForClarificationDocument(page.locator(selector), answer, Date.now() + 250)).rejects.toThrow();
   });
 }
+
+test("reload keeps the linked document open when Artifacts is a separate tab", async ({ page }) => {
+  await page.route("https://board.test/QA/issues/QA-1*", route => route.fulfill({ contentType: "text/html", body: `
+    <button role="tab" onclick="document.querySelector('section').remove()">Artifacts</button>
+    <section id="side-panel-content-document:welcome_note">Afternoon meetup. ${answer}</section>
+  ` }));
+  const panel = await reloadClarificationDocument(page, new URL("https://board.test/QA/issues/QA-1"),
+    "welcome_note", "AMBERreadback", Date.now() + 10_000);
+  await expect(page).toHaveURL("https://board.test/QA/issues/QA-1#document-welcome_note");
+  await expect(panel).toHaveText(`Afternoon meetup. ${answer}`);
+});
