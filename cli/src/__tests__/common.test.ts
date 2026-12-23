@@ -4,7 +4,13 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeContext } from "../client/context.js";
 import { setStoredBoardCredential } from "../client/board-auth.js";
-import { apiPath, inferContentTypeFromPath, resolveApiBase, resolveCommandContext } from "../commands/client/common.js";
+import {
+  apiPath,
+  inferApiBaseFromConfig,
+  inferContentTypeFromPath,
+  resolveApiBase,
+  resolveCommandContext,
+} from "../commands/client/common.js";
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -183,6 +189,35 @@ describe("inferContentTypeFromPath", () => {
     expect(inferContentTypeFromPath("/abs/Path/IMAGE.PNG")).toBe("image/png");
     expect(inferContentTypeFromPath("archive.unknownext")).toBeUndefined();
     expect(inferContentTypeFromPath("noextension")).toBeUndefined();
+  });
+});
+
+describe("inferApiBaseFromConfig", () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    delete process.env.PAPERCLIP_SERVER_HOST;
+    delete process.env.PAPERCLIP_SERVER_PORT;
+  });
+
+  afterEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+  });
+
+  it("uses localhost and the port from the environment by default", () => {
+    process.env.PAPERCLIP_SERVER_PORT = "3120";
+    expect(inferApiBaseFromConfig()).toBe("http://localhost:3120");
+  });
+
+  it("brackets an IPv6 literal host from PAPERCLIP_SERVER_HOST", () => {
+    process.env.PAPERCLIP_SERVER_HOST = "fd7a:115c:a1e0::1";
+    process.env.PAPERCLIP_SERVER_PORT = "3100";
+    expect(inferApiBaseFromConfig()).toBe("http://[fd7a:115c:a1e0::1]:3100");
+  });
+
+  it("keeps an already bracketed IPv6 host unchanged", () => {
+    process.env.PAPERCLIP_SERVER_HOST = "[::1]";
+    process.env.PAPERCLIP_SERVER_PORT = "3100";
+    expect(inferApiBaseFromConfig()).toBe("http://[::1]:3100");
   });
 });
 

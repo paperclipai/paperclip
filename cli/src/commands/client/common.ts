@@ -277,7 +277,8 @@ export function inferApiBaseFromConfig(configPath?: string): string {
     port = 3100;
   }
 
-  return `http://${envHost}:${port}`;
+  const urlHost = envHost.includes(":") && !envHost.startsWith("[") ? `[${envHost}]` : envHost;
+  return `http://${urlHost}:${port}`;
 }
 
 function readKeyFromProfileEnv(profile: ClientContextProfile): string | undefined {
