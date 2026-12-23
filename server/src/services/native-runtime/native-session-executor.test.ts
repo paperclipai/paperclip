@@ -157,7 +157,7 @@ import * as nativeSessionResume from "./native-session-resume.js";
 import * as nativeLeaseRenewal from "./native-execution-lease.js";
 import * as retainedPackSource from "./retained-provider-pack-source.js";
 import { buildNativeHeartbeatPreparationSpans, createNativeRunTrace } from "./native-run-trace.js";
-import { NativeRunnerOwnershipUnverifiedError } from "./native-runner-ownership.js";
+import { NativeRunnerOwnershipUnverifiedError, isNativeRunnerOwnershipHeld, NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE } from "./native-runner-ownership.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { acknowledgedNativeStopExecutionHasStopped, isAcknowledgedNativeStop } from "../acknowledged-native-stop.js";
@@ -9254,9 +9254,15 @@ describe("stopped native conversation physical cleanup", () => {
             await expect(cancelNativeSession(run.id, "Operator stop", { db: fixture.db })).resolves.toMatchObject({ dispatched: false });
             expect(fixture.getResultJson().nativeCancellation).toMatchObject({ dispatchState: "acknowledged",
               stoppedOwnerEvidence: { runId: run.id, stateFingerprint: expect.any(String) }, acknowledgementAuditId: expect.any(String) });
+            // The proven-dead hold is released with the acknowledgement, so the
+            // caller's terminal write (ownership not held) can settle the run.
+            expect(isNativeRunnerOwnershipHeld(fixture.getRun())).toBe(false);
+            expect(fixture.getRun().errorCode).toBe(NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE);
           } else {
             await expect(cancelNativeSession(run.id, "Operator stop", { db: fixture.db })).rejects.toBeInstanceOf(NativeRunnerOwnershipUnverifiedError);
             expect((fixture.getResultJson().nativeCancellation as any)?.dispatchState).not.toBe("acknowledged");
+            // Live, unknown, remote and changed owners keep their hold.
+            expect(isNativeRunnerOwnershipHeld(fixture.getRun())).toBe(true);
           }
           return;
         }
@@ -10310,6 +10316,10 @@ function cancellationDb(options?: {
       where: () => {
         updates.push({ table, values });
         if (table === nativeRunFinalizations && coordinator) Object.assign(coordinator, values);
+        // Persist hold columns so callers observe the run row the next
+        // terminal write would actually evaluate.
+        if (table === heartbeatRuns) for (const key of ["errorCode", "nativePhase"] as const)
+          if (key in values) (initialRun as Record<string, unknown>)[key] = values[key];
         const updatesResultJson = "resultJson" in values;
         if (updatesResultJson) resultJsonUpdateCount += 1;
         const shouldFail =
@@ -10341,6 +10351,7 @@ function cancellationDb(options?: {
     updates,
     getForUpdateCount: () => forUpdateCount,
     getResultJson: () => currentResultJson,
+    getRun: () => initialRun as unknown as typeof heartbeatRuns.$inferSelect,
     getResultJsonUpdateCount: () => resultJsonUpdateCount,
     tx,
   };

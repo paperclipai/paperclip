@@ -495,6 +495,7 @@ import {
   nativeManualAdmissionHoldMatches,
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
   NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
+  nativeStoppedOwnerHoldRelease,
 } from "./native-runner-ownership.js";
 import {
   currentNativeControllerIdentity,
@@ -13225,6 +13226,23 @@ async function performNativeCancellation(
           await notifyNativeResultCommit(tx, { companyId: cancellationContext.companyId, runId });
           await fenceRetryCancellation();
         }
+        // An acknowledged Stop whose hold survived (its terminal write was
+        // interrupted) completes the proven-dead release on retry, under the
+        // same locks and freshly revalidated proof as the first attempt.
+        if (stoppedOwnerProof && existing.dispatchState === "acknowledged") {
+          if (!stoppedOwnerProof.revalidate()) throw new NativeRunnerOwnershipUnverifiedError();
+          await tx
+            .update(heartbeatRuns)
+            .set({ ...nativeStoppedOwnerHoldRelease(), updatedAt: new Date() })
+            .where(
+              and(
+                eq(heartbeatRuns.id, runId),
+                eq(heartbeatRuns.companyId, cancellationContext.companyId),
+                eq(heartbeatRuns.agentId, cancellationContext.agentId),
+                eq(heartbeatRuns.nativeIssueId, cancellationContext.issueId),
+              ),
+            );
+        }
         return {
           intentId: existingIntentId,
           auditId: existingAuditId,
@@ -13565,6 +13583,11 @@ async function performNativeCancellation(
                 ...(beforeProviderTurn ? { beforeProviderTurn: true } : {}),
               },
             },
+            // The proof was revalidated under these locks just above. Release
+            // the hold atomically with the acknowledgement so the caller's
+            // terminal write (which requires no held owner) settles the run
+            // and its agent. Unproven, live and remote holds never reach here.
+            ...(stoppedOwnerProof && isNativeRunnerOwnershipHeld(lockedRun) ? nativeStoppedOwnerHoldRelease() : {}),
             updatedAt: new Date(),
           })
           .where(
