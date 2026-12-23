@@ -28,9 +28,13 @@ function realDirectoryExists(path: string, message: string): boolean {
 }
 
 const ANTIGRAVITY_PROVIDER_PACK_ENV = "PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH";
+const ANTIGRAVITY_PROVIDER_PACK_ROOT_ENV = "PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT";
 
 export function antigravityProviderPackRoot(environment: NodeJS.ProcessEnv = process.env): string | undefined {
-  const configured = environment[ANTIGRAVITY_PROVIDER_PACK_ENV]?.trim();
+  const raw = environment[ANTIGRAVITY_PROVIDER_PACK_ENV] !== undefined
+    ? environment[ANTIGRAVITY_PROVIDER_PACK_ENV]
+    : environment[ANTIGRAVITY_PROVIDER_PACK_ROOT_ENV];
+  const configured = raw?.trim();
   if (!configured) return undefined;
   const root = configured.replace(/\/+$/, "") || "/";
   if (!isAbsolute(root) || root.includes("\0") || resolve(root) !== root) throw new Error("Antigravity provider pack root must be a normalized absolute path");

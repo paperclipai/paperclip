@@ -3893,6 +3893,37 @@ it("preserves the controller-selected ACPX provider package root", () => {
   expect(launches[0]!.environment.NODE_PATH).toBeUndefined();
 });
 
+it("forwards explicit PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH without ambient inheritance", () => {
+  const launches: RunnerProcessLaunchSpec[] = [];
+  vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", "/ambient/must-not-inherit");
+  try {
+    const launch = (environment?: NodeJS.ProcessEnv) => spawnRunner({
+      connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+      stateDirectory: "/tmp/paperclip-runner-test",
+      identity,
+      ticket: "bootstrap-ticket",
+      maxOutboxBytes: 256 * 1024,
+      p0ReserveBytes: 64 * 1024,
+      runnerVersion: expectedRunnerVersion,
+      runnerDigest: expectedRunnerDigest,
+      ...(environment === undefined ? {} : { environment }),
+      processLauncher: (spec) => {
+        launches.push(spec);
+        return {
+          child: { pid: 42, exitCode: null, signalCode: null, kill: () => true },
+          completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }),
+        };
+      },
+    });
+    launch({ PATH: "/bin", PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: "/opt/paperclip-runner/provider-pack" });
+    launch(undefined);
+    expect(launches[0]!.environment.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBe("/opt/paperclip-runner/provider-pack");
+    expect(launches[1]!.environment.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it.each([
   ["pi", "OPENROUTER_API_KEY"],
   ["pi", "AWS_BEARER_TOKEN_BEDROCK"],

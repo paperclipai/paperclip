@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -247,6 +248,36 @@ fn pi_credential_environment_keys(binding: Option<&str>) -> Result<Vec<String>, 
     Ok(value.names)
 }
 
+fn validate_antigravity_provider_pack_path(value: &OsStr) -> Result<bool, LocalRunnerError> {
+    let invalid = || {
+        LocalRunnerError::invalid(
+            "Antigravity provider pack root must be a normalized absolute path",
+        )
+    };
+    let text = value.to_str().ok_or_else(invalid)?;
+    if text.contains('\0') {
+        return Err(invalid());
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    let root = if stripped.is_empty() { "/" } else { stripped };
+    if !root.starts_with('/') {
+        return Err(invalid());
+    }
+    if root != "/"
+        && root
+            .split('/')
+            .skip(1)
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
 impl AcpxSidecarTransport {
     pub fn start(config: &AcpxSidecarTransportConfig) -> Result<Self, LocalRunnerError> {
         Self::start_with_environment_keys(config, &[])
@@ -310,6 +341,13 @@ impl AcpxSidecarTransport {
             // Credential values alone are not proof of an explicit task binding.
             // The sidecar checks this controller-minted provider/session marker.
             keys.push("PAPERCLIP_ACPX_CREDENTIAL_BINDING");
+        }
+        if agent == "antigravity" {
+            if let Some(value) = std::env::var_os("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH") {
+                if validate_antigravity_provider_pack_path(&value)? {
+                    keys.push("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH");
+                }
+            }
         }
         if agent == "claude" {
             if std::env::var("PAPERCLIP_GITHUB_LAUNCHER_DIR")
@@ -1913,6 +1951,101 @@ mod tests {
             response_error_classification(&error("VIOLET_CIRCUIT", "violet-circuit-4821")),
             "unclassified"
         );
+    }
+
+    #[test]
+    fn antigravity_provider_pack_path_validator_accepts_only_normalized_absolute_paths() {
+        for valid in [
+            "/opt/paperclip-runner/provider-pack",
+            " /opt/paperclip-runner/provider-pack/ ",
+            "/",
+        ] {
+            assert_eq!(
+                validate_antigravity_provider_pack_path(OsStr::new(valid)).unwrap(),
+                true
+            );
+        }
+        for empty in ["", "   "] {
+            assert_eq!(
+                validate_antigravity_provider_pack_path(OsStr::new(empty)).unwrap(),
+                false
+            );
+        }
+        for invalid in [
+            "provider-pack",
+            "./provider-pack",
+            "/opt/paperclip-runner/../etc",
+            "/opt/paperclip-runner/./pack",
+            "/opt//paperclip-runner/pack",
+            "/opt/pack\0evil",
+        ] {
+            assert!(
+                validate_antigravity_provider_pack_path(OsStr::new(invalid)).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn start_for_agent_propagates_validated_provider_pack_path_only_to_antigravity() {
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        struct EnvGuard {
+            previous: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.previous {
+                    Some(value) => {
+                        std::env::set_var("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", value);
+                    }
+                    None => std::env::remove_var("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH"),
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = EnvGuard {
+            previous: std::env::var_os("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH"),
+        };
+        let version = serde_json::to_string(&GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION).unwrap();
+        let script = format!(
+            r#"read req; printf '{{"protocolVersion":{version},"id":1,"ok":true,"result":{{"pack":"%s"}}}}\n' "$PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH""#,
+        );
+        let config = AcpxSidecarTransportConfig {
+            command: "/bin/sh".into(),
+            args: vec!["-c".to_owned(), script],
+            verified_launch: None,
+            request_timeout: Duration::from_secs(5),
+            shutdown_grace: Duration::from_millis(100),
+        };
+
+        std::env::set_var(
+            "PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH",
+            "/opt/paperclip-runner/provider-pack",
+        );
+        let mut agy = AcpxSidecarTransport::start_for_agent(&config, "antigravity").unwrap();
+        let agy_reply = agy
+            .request(GeneratedAcpxSidecarCommand::Initialize, json!({}))
+            .unwrap();
+        assert_eq!(agy_reply["pack"], "/opt/paperclip-runner/provider-pack");
+        agy.shutdown().unwrap();
+
+        let mut codex = AcpxSidecarTransport::start_for_agent(&config, "codex").unwrap();
+        let codex_reply = codex
+            .request(GeneratedAcpxSidecarCommand::Initialize, json!({}))
+            .unwrap();
+        assert_eq!(codex_reply["pack"], "");
+        codex.shutdown().unwrap();
+
+        std::env::set_var(
+            "PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH",
+            "/opt/paperclip-runner/../etc",
+        );
+        let rejected = AcpxSidecarTransport::start_for_agent(&config, "antigravity");
+        assert!(rejected.is_err());
     }
 }
 

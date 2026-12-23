@@ -152,7 +152,7 @@ import { dotRunnerBroker } from "../dot-runner-broker.js";
 import { CURSOR_DISTRIBUTION_PINS, KIMI_DISTRIBUTION_CLOSURE_SHA256, QUALIFIED_ACPX_PROFILES, QUALIFIED_ACPX_VERSION } from "../../vendor/paperclip-runner/index.js";
 import { isProviderMode } from "../../vendor/paperclip-runner/index.js";
 import { codexUsageBaselineForNextRun } from "../../vendor/paperclip-runner/index.js";
-import { PROVIDER_PACK_COMPATIBILITY, bundledRemoteProviderPackManifestPath, runnerBinaryTarget } from "../../vendor/paperclip-runner/index.js";
+import { PROVIDER_PACK_COMPATIBILITY, antigravityProviderPackRoot, bundledRemoteProviderPackManifestPath, runnerBinaryTarget } from "../../vendor/paperclip-runner/index.js";
 import { nativeRetryCancellationEligible, rethrowNativeCancellationLockConflict, assertCancellationRequest, cancellationIntentId as callerCancellationIntentId, cancellationRequestId } from "./native-cancellation-request.js";
 import { readNativePlanWait } from "./native-plan-wait.js";
 import { nativeProviderLifecycle } from "./provider-lifecycle.js";
@@ -24230,6 +24230,18 @@ async function createRunnerdBackendWithinSessionClaim(
   delete effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_HOME_MODE;
   delete effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME;
   delete effectiveRunnerEnvironmentBase.PAPERCLIP_ACPX_AUTH_JSON_FILE;
+  delete effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH;
+  delete effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT;
+  if (isAntigravity && !remoteTarget) {
+    const localAntigravityPackRoot = antigravityProviderPackRoot(
+      input.runnerRemoteProviderPackPath?.trim()
+        ? { PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: input.runnerRemoteProviderPackPath }
+        : process.env,
+    );
+    if (localAntigravityPackRoot !== undefined) {
+      effectiveRunnerEnvironmentBase.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH = localAntigravityPackRoot;
+    }
+  }
   if (preconfiguredHome) {
     if (remoteCommandRunner) {
       const home = await readRemoteUserHome(remoteCommandRunner);

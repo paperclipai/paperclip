@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { NativeEnvironmentProbeCleanupError, QUALIFIED_ACPX_PROFILES, probeNativeRunnerEnvironment, resolveAcpxRuntimeRoot } from "../vendor/paperclip-runner/index.js";
+import { NativeEnvironmentProbeCleanupError, QUALIFIED_ACPX_PROFILES, antigravityProviderPackRoot, probeNativeRunnerEnvironment, resolveAcpxRuntimeRoot } from "../vendor/paperclip-runner/index.js";
 import { logger } from "../middleware/logger.js";
 import { antigravityRemoteCandidateAdmitted, resolveAntigravityCandidateAdmission } from "./native-runtime/acpx-qualification.js";
 import { antigravityCredentialTurn, prepareAntigravityRunnerCredentials } from "./native-runtime/antigravity-runner-credentials.js";
@@ -14,9 +14,30 @@ import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, antigravityProviderPackEntryRefusal
 import { resolvePaperclipRunnerBinary } from "./native-runtime/native-codex-runner.js";
 import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
 
-const TRANSPORT_KEYS = ["PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"];
+const TRANSPORT_KEYS = ["PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH"];
+const PROVIDER_PACK_KEYS = new Set(["PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", "PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT"]);
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+
+function antigravityInstallationFailureReason(message: unknown): string | undefined {
+  if (typeof message !== "string" || message.length === 0 || message.length > 2_048) return undefined;
+  if (/\bENOENT\b/.test(message)) {
+    if (message.includes("provider-assets/antigravity")) return "provider_pack_closure_missing";
+    if (message.includes(".paperclip/runtimes/antigravity")) return "runtime_cache_closure_missing";
+    return "runtime_closure_missing";
+  }
+  if (/\b(?:EACCES|EPERM)\b/.test(message)) return "runtime_permission_denied";
+  if (/Antigravity provider pack root must be a normalized absolute path/.test(message)) return "provider_pack_path_invalid";
+  if (/Antigravity provider pack(?: runtime)? must be a real directory/.test(message)) return "provider_pack_not_real_directory";
+  if (/Antigravity packaged runtime must be a real directory/.test(message)) return "packaged_runtime_not_real_directory";
+  if (/Antigravity runtime cache must contain real directories/.test(message)) return "runtime_cache_not_real_directory";
+  if (/Antigravity has no admitted complete runtime closure for /.test(message)) return "platform_unsupported";
+  if (/Antigravity installation requires its exact pinned profile/.test(message)) return "profile_mismatch";
+  if (/Native ACPX closure manifest digest mismatch|Verified ACPX installation does not match its profile/.test(message)) return "closure_digest_mismatch";
+  if (/Native ACPX (?:closure|manifest|launch|executable)/.test(message)) return "closure_integrity_invalid";
+  if (/Runner provider (?:manifest|asset directory|package authority)|Runner server vendor|Vendored runner directory|Provider factory is outside/.test(message)) return "provider_package_authority_invalid";
+  return undefined;
+}
 
 /** Project only closed Rust admission categories from the private authenticated
  * command result. Provider output and the outer serialized Error stay private.
@@ -29,18 +50,39 @@ export function antigravityConnectionProbeFailure(companyId: string, error: unkn
     ? /^failed to start ACPX provider: ACPX sidecar command (?:initialize|session\.open) was rejected \(retryable=(true|false), classification=(admission_(?:binding|installation|sandbox|credential|configuration|skills|command|tool_bridge|runtime|identity|instructions))\)$/.exec(result.message)
     : null;
   const installation = admission?.[2] === "admission_installation";
+  const sidecarRejection = installation ? asRecord(result?.sidecarRejection) : null;
+  const sidecarCode = sidecarRejection?.code === "ACPX_ADMISSION_INSTALLATION"
+    && (sidecarRejection.command === "initialize" || sidecarRejection.command === "session.open")
+    ? "ACPX_ADMISSION_INSTALLATION"
+    : undefined;
+  const installationReason = sidecarCode ? antigravityInstallationFailureReason(sidecarRejection?.message) : undefined;
+  const providerPackConfigured = sidecarCode
+    ? Boolean(process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH?.trim() || process.env.PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT?.trim())
+    : undefined;
+  const detail = sidecarCode
+    ? [
+        "classification=admission_installation",
+        `sidecarCode=${sidecarCode}`,
+        ...(installationReason ? [`reason=${installationReason}`] : []),
+        `providerPackConfigured=${String(providerPackConfigured)}`,
+      ].join(", ")
+    : undefined;
   const code = installation ? "antigravity_installation_check_failed" : "antigravity_admission_failed";
   const errorClass = error instanceof Error && ["Error", "TypeError", "RangeError", "AggregateError"].includes(error.name) ? error.name : "Error";
   logger.warn({ companyId, code, errorClass,
     commandCode: admission ? "command_execution_failed" : "unclassified",
     classification: admission?.[2] ?? "unclassified",
     ...(admission ? { retryable: admission[1] === "true" } : {}),
+    ...(sidecarCode ? { sidecarCode } : {}),
+    ...(installationReason ? { installationReason } : {}),
+    ...(providerPackConfigured !== undefined ? { providerPackConfigured } : {}),
   }, installation ? "Antigravity installation check failed before account verification" : "Antigravity runtime admission check failed");
   return { adapterType: "paperclip_runner", status: "fail", testedAt: new Date().toISOString(), checks: [{ code, level: "error",
     message: installation ? "Paperclip could not complete the local Google Antigravity installation check."
       : "Google Antigravity could not complete its runtime check.",
     hint: installation ? "The instance operator needs to repair this runtime before Test can verify your Google connection."
       : "Retry Test. If it still fails, ask your Paperclip operator to inspect the runtime check.",
+    ...(detail ? { detail } : {}),
   }] };
 }
 
@@ -134,10 +176,12 @@ export async function testAntigravityConnection(context: AdapterEnvironmentTestC
   const admission = pending ? resolveAntigravityCandidateAdmission({ companyId: context.companyId, model,
     target: { platform: process.platform, architecture: process.arch } }) : undefined;
   if (pending && !admission) throw new Error("Google Antigravity is not available for this company.");
+  const providerPackRoot = antigravityProviderPackRoot(process.env);
   const environment = Object.fromEntries([
-    ...TRANSPORT_KEYS.flatMap(key => typeof process.env[key] === "string" ? [[key, process.env[key]!]] : []),
+    ...TRANSPORT_KEYS.flatMap(key => !PROVIDER_PACK_KEYS.has(key) && typeof process.env[key] === "string" ? [[key, process.env[key]!]] : []),
     ...Object.entries(configured && typeof configured === "object" && !Array.isArray(configured) ? configured : {})
-      .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string" && !PROVIDER_PACK_KEYS.has(entry[0])),
+    ...(providerPackRoot === undefined ? [] : [["PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", providerPackRoot] as const]),
   ]);
   const credentials = await prepareAntigravityRunnerCredentials({ environment, remote: false,
     managedHome: context.managedAiCredentialHome, lifecycleMode: "per_turn" });
