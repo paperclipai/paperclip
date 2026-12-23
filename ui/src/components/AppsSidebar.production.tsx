@@ -6,7 +6,6 @@ import { Link } from "@/lib/router";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { DEVELOPER_TABS, advancedTabHref, isExperimentalToolTab } from "@/pages/tools/tool-tabs";
-import { useSmokeLabEnabled } from "@/hooks/useSmokeLabEnabled";
 import { SidebarNavItem } from "./SidebarNavItem.production";
 
 /**
@@ -31,9 +30,8 @@ export function AppsSidebar() {
   const { selectedCompany } = useCompany();
   const { isMobile, setSidebarOpen } = useSidebar();
 
-  const { enabled: smokeLabEnabled } = useSmokeLabEnabled();
   const developerTabs = DEVELOPER_TABS.filter(
-    (tab) => !isExperimentalToolTab(tab.key) || smokeLabEnabled,
+    (tab) => !isExperimentalToolTab(tab.key),
   );
 
   if (pathname.endsWith("/apps/chat/connect")) return <ChatSetupSidebar NavItem={SidebarNavItem} />;

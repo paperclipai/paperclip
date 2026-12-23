@@ -89,7 +89,11 @@ describe("Sentry dynamic import provenance", () => {
     expect(flags).toContain("--inspect");
     expect(flags).not.toContain("--max-old-space-size");
     expect(flags).not.toContain("--require");
-    expect(JSON.stringify(event)).not.toMatch(/0\.0\.0\.0|9229|private|4096/);
+    const { pid, ppid, uptimeSeconds, ...flagFields } = event.contexts?.dynamic_import_provenance ?? {};
+    expect({ pid, ppid }).toEqual({ pid: process.pid, ppid: process.ppid });
+    expect(uptimeSeconds).toEqual(expect.any(Number));
+    const scanned = { ...event, contexts: { ...event.contexts, dynamic_import_provenance: flagFields } };
+    expect(JSON.stringify(scanned)).not.toMatch(/0\.0\.0\.0|9229|private|4096/);
   });
 
   it("leaves every other event unchanged", async () => {

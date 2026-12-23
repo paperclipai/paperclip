@@ -8,10 +8,13 @@ vi.mock("./qualified-profiles.js", async importOriginal => {
 });
 
 describe("Antigravity capability claims at the qualification flip", () => {
-  it("exposes form questions and interactive permissions once released", async () => {
+  it("exposes form questions, interactive permissions, session-load recovery, and tool refresh once released", async () => {
     const { ACPX_CAPABILITY_PROFILES } = await import("./capability-profiles.js");
-    expect(ACPX_CAPABILITY_PROFILES.antigravity).toMatchObject({ questions: "form", permissions: "interactive" });
-    // Recovery stays unverified until a live cell proves a cross-process load.
-    expect(ACPX_CAPABILITY_PROFILES.antigravity.recovery).toBe("unverified");
+    expect(ACPX_CAPABILITY_PROFILES.antigravity).toMatchObject({
+      questions: "form",
+      permissions: "interactive",
+      recovery: "session-load",
+      toolRefreshOnResume: true,
+    });
   });
 });

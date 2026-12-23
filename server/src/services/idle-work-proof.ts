@@ -1,4 +1,5 @@
 import { verifiedResourceCleanup } from "./cleanup-verification-proof.js";
+import { inactiveIssueInteractionSql } from "./issue-question-context.js";
 
 /** Fixed SQL aliases only. These predicates do not accept request input. */
 export function finishedIdleRun(alias: string): string {
@@ -67,6 +68,7 @@ export function connectionDeliveryWaitingForResponse(delivery: string): string {
 function passiveResponse(alias: string, issue: string): string {
   return `${alias}.company_id = ${issue}.company_id
     AND ${alias}.status = 'pending' AND ${alias}.resolved_at IS NULL
+    AND (${inactiveIssueInteractionSql(alias)}) IS NOT TRUE
     AND (${alias}.kind IN ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'suggest_tasks')
       OR (${alias}.kind = 'connection_intent' AND ${alias}.effective_resolver_policy = 'human_only'
         AND ${alias}.addressee_user_id IS NOT NULL AND ${issue}.assignee_user_id IS NULL
@@ -97,7 +99,9 @@ export function responseDrivenIssueWait(issue: string): string {
   return `EXISTS (SELECT 1 FROM issue_thread_interactions response_wait
       WHERE response_wait.issue_id = ${issue}.id AND ${passiveResponse('response_wait', issue)})
     AND NOT EXISTS (SELECT 1 FROM issue_thread_interactions other_wait
-      WHERE other_wait.issue_id = ${issue}.id AND other_wait.status = 'pending'
+      WHERE other_wait.issue_id = ${issue}.id AND other_wait.company_id = ${issue}.company_id
+        AND other_wait.status = 'pending'
+        AND (${inactiveIssueInteractionSql('other_wait')}) IS NOT TRUE
         AND (${passiveResponse('other_wait', issue)}) IS NOT TRUE)`;
 }
 

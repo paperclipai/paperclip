@@ -209,25 +209,6 @@ export function resolveGrantedOauthScopes(input: {
   };
 }
 
-export function isSmokeLabOAuthFixture(
-  connection: Pick<OAuthConnectionSettings, "config">,
-) {
-  const config = asRecord(connection.config);
-  const oauth = oauthConfig(connection);
-  return (
-    config.smokeLabFixture === "oauth-http" && oauth.smokeLabFixture === true
-  );
-}
-
-export function isSmokeLabOAuthUrl(value: string | null | undefined) {
-  if (!value) return false;
-  try {
-    return /\/smoke-lab\/oauth(?:\/|$)/.test(new URL(value).pathname);
-  } catch {
-    return false;
-  }
-}
-
 export function oauthProviderForConnection(
   connection: Pick<OAuthConnectionSettings, "config">,
   metadataUrl?: string | null,

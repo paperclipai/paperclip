@@ -1,7 +1,6 @@
 import { createContext } from "react";
 
-/** Opt-in for synthetic streaming previews; settled/ordinary Markdown stays
- * unchanged. New word elements animate once; existing DOM words are retained. */
+/** Opt-in for streaming Markdown. Each newly mounted word fades in once. */
 export const MarkdownWordStreaming = createContext(false);
 
 type WordNode = {

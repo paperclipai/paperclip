@@ -29,6 +29,26 @@ describe("plugin Runner selected credentials", () => {
     expect(transfer.writeback).toBeUndefined();
     expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
   });
+  it("throws typed codex_auth_required without leaking host paths when codex auth.json is missing", async () => {
+    const emptyHome = await mkdtemp(join(tmpdir(), "plugin-runner-codex-empty-"));
+    homes.push(emptyHome);
+    const result = preparePluginRunnerCredentials({
+      provider: "codex",
+      identity: "revision",
+      accountIdentity: "account",
+      home: emptyHome,
+      environment: { OPENROUTER_API_KEY: "fixture-openrouter" },
+    });
+    await expect(result).rejects.toMatchObject({
+      status: 422,
+      details: { code: "codex_auth_required" },
+    });
+    await result.catch((error: Error) => {
+      expect(error.message).not.toContain("/proc/self/fd");
+      expect(error.message).not.toContain(emptyHome);
+      expect(error.message).not.toContain("ENOENT");
+    });
+  });
   it("transfers only the selected Claude authentication variable", async () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "claude", identity: "revision", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth", HOME: "/controller/private", OTHER_SECRET: "fixture-unrelated" } });
     expect(transfer.credential).toEqual({ type: "claude-env", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth" } });
@@ -79,6 +99,16 @@ describe("plugin Runner Google Antigravity credentials", () => {
     expect(delivered).not.toContain("alice@example.test");
     expect(transfer.onCredentials).toBeUndefined();
   });
+  it("embeds usePaidCredits=false in the Antigravity auth-file when disabled in antigravity-acp/settings.json", async () => {
+    const saved = signIn();
+    const directory = await googleHome(saved);
+    await writeFile(join(directory, "antigravity-acp", "settings.json"), JSON.stringify({ auth: { type: "oauth-personal" }, usePaidCredits: false }), { mode: 0o600 });
+    const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", accountIdentity: "account",
+      home: directory, environment: blankManagedEnvironment });
+    expect(transfer.credential?.type).toBe("auth-file");
+    const delivered = transfer.credential?.type === "auth-file" ? JSON.parse(transfer.credential.content) : null;
+    expect(delivered).toEqual({ ...JSON.parse(saved), paperclip: { usePaidCredits: false } });
+  });
   it("prefers a selected Gemini API key over a managed home", async () => {
     const directory = await googleHome(signIn());
     const transfer = await preparePluginRunnerCredentials({ provider: "antigravity", identity: "revision", home: directory,
@@ -123,7 +153,16 @@ describe("plugin Runner provider environment credentials", () => {
     ["grok", { XAI_API_KEY: "fixture-xai" }],
     ["copilot", { COPILOT_GITHUB_TOKEN: "fixture-copilot" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini" }],
+    ["opencode", { GOOGLE_GENERATIVE_AI_API_KEY: "fixture-google-genai" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini", GOOGLE_GENERATIVE_AI_API_KEY: "fixture-gemini" }],
+    ["opencode", { OPENAI_API_KEY: "fixture-openai" }],
+    ["opencode", { ANTHROPIC_API_KEY: "fixture-anthropic" }],
+    ["opencode", { XAI_API_KEY: "fixture-xai" }],
+    ["opencode", { GROQ_API_KEY: "fixture-groq" }],
+    ["opencode", { OPENCODE_API_KEY: "fixture-opencode" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
   ] as const)("transfers only the selected %s variables", async (provider, environment) => {
     const transfer = await preparePluginRunnerCredentials({ provider, identity: "revision", accountIdentity: "account",
       environment: { ...blanks, ...environment, OPENCODE_CONFIG_CONTENT: "{\"provider\":{}}" } });
@@ -165,11 +204,38 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { GEMINI_API_KEY: "fixture-gemini", OPENAI_API_KEY: "fixture-openai" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1" }],
+    ["opencode", { PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
+    ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture\0value" }],
   ] as const)("fails closed for an incomplete or ambiguous %s credential", async (provider, environment) => {
     const result = preparePluginRunnerCredentials({ provider, identity: "revision", environment: { ...blanks, ...environment } });
     await expect(result).rejects.toThrow("Plugin Runner selected credential unavailable");
     await result.catch((error: Error) => expect(error.message).not.toContain("fixture"));
+  });
+  it("transfers Cloud starter-trial OpenRouter proxy credentials for OpenCode even without a managed AI connection identity", async () => {
+    const transfer = await preparePluginRunnerCredentials({
+      provider: "opencode",
+      environment: {
+        ...blanks,
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture_token",
+      },
+    });
+    expect(transfer).toEqual({
+      accountIdentity: "cloud-trial",
+      credential: {
+        type: "provider-env",
+        provider: "opencode",
+        environment: {
+          PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+          PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture_token",
+        },
+      },
+    });
+    expect(transfer.writeback).toBeUndefined();
   });
 });
 

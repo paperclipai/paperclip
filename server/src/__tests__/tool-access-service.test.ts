@@ -1,3 +1,4 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE } from "../services/tool-access/catalog/failures.js";
 import { repairUnsupportedVoiceConnectionHealth } from "../services/tool-access/catalog/health.js";
@@ -1015,6 +1016,72 @@ describeEmbeddedPostgres("tool access service", () => {
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
+  });
+
+  it("finishes a resumed URL draft without authorizing every company agent", async () => {
+    const company = await createCompany(db);
+    const companyAgents = await db.insert(agents).values(
+      Array.from({ length: 1100 }, (_, index) => ({
+        companyId: company.id, name: `Company agent ${index}`, role: "engineer",
+        status: "idle", adapterType: "process",
+      })),
+    ).returning({ id: agents.id });
+    const service = createTestToolAccessService(db);
+    mockToolsList([readTool("list_pages", "Read pages")]);
+    const draft = await service.createConnection(company.id, connectionInput({
+      name: "Saved URL draft", transport: "mcp_remote", status: "draft", enabled: false,
+      config: { url: "https://secure.example/mcp" },
+    }));
+    const connected = await service.connectGalleryApp(company.id, {
+      reconnectConnectionId: draft.id, link: "https://secure.example/mcp", name: draft.name,
+      credentialValues: { "headers.Authorization": "Bearer fixture-token" },
+    }, { actorType: "user", actorId: "board" });
+    expect(connected.connection).toMatchObject({ id: draft.id, status: "draft", enabled: false });
+    const bindingsBeforeFinish = await db.select().from(toolProfileBindings)
+      .where(eq(toolProfileBindings.companyId, company.id));
+
+    const userId = `draft-owner-${randomUUID()}`;
+    await grantBoardUser(db, company.id, userId, ["agents:configure"], "owner");
+    const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId));
+    const catalogEntryIds = connected.catalog.map(entry => entry.id);
+    const clientOptions = db.$client.options;
+    const previousDebug = clientOptions.debug;
+    let queryCount = 0;
+    clientOptions.debug = () => { queryCount += 1; };
+    try {
+      const result = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/${draft.id}/finish`)
+        .send({ enabledCatalogEntryIds: catalogEntryIds, askFirstCatalogEntryIds: catalogEntryIds,
+          access: { agentIds: [companyAgents[0].id] } });
+      expect(result.status, JSON.stringify(result.body)).toBe(200);
+      expect(result.body.profileBindings).toEqual([
+        expect.objectContaining({ targetType: "agent", targetId: companyAgents[0].id }),
+      ]);
+      expect(result.body.policies).toEqual([
+        expect.objectContaining({ enabled: true, policyType: "require_approval" }),
+      ]);
+    } finally { clientOptions.debug = previousDebug; }
+    expect(bindingsBeforeFinish).toEqual([]);
+    expect(queryCount).toBeLessThan(200);
+    await expect(service.listConnectionInstalls(draft.id, company.id)).resolves.toEqual([
+      expect.objectContaining({ targetType: "agent", targetId: companyAgents[0].id }),
+    ]);
+  }, 30_000);
+
+  it("keeps a resumed gallery API-key draft unbound until its access is saved", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    mockToolsList([readTool("list_pages", "Read pages")]);
+    await withGalleryServerUrl("zapier", PUBLIC_MCP_FIXTURE_URL, async () => {
+      const input = { galleryKey: "zapier", name: "Saved gallery draft",
+        credentialValues: { "credentials.authorization": "fixture-token" } };
+      const first = await service.connectGalleryApp(company.id, input, { actorType: "user", actorId: "board" });
+      const resumed = await service.connectGalleryApp(company.id, { ...input, resumeConnectionId: first.connectionId },
+        { actorType: "user", actorId: "board" });
+      expect(resumed.connection).toMatchObject({ id: first.connectionId, status: "draft", enabled: false });
+      await expect(db.select().from(toolProfiles).where(eq(toolProfiles.companyId, company.id))).resolves.toEqual([]);
+      await expect(db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, company.id))).resolves.toEqual([]);
+    });
   });
 
   async function waitForBlockedMembershipUpdate() {
@@ -6916,6 +6983,10 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(completed.connection).toMatchObject({
       status: "active",
       credentialSource: "vercel_connect",
+      config: expect.objectContaining({
+        sourceTemplateKey: "notion",
+        oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
+      }),
     });
     expect(getToken).toHaveBeenCalledWith(expect.any(Object), {
       forceRefresh: true,
@@ -8063,7 +8134,13 @@ describeEmbeddedPostgres("tool access service", () => {
       const completed = await service.completePaperclipCloudConnectorCallback({
         state: new URL(started.authorizationUrl).searchParams.get("state")!, claimId: `${profile}-claim`, actor,
       });
-      expect(completed.connection).toMatchObject({ status: "active", credentialPolicy: "per_user" });
+      expect(completed.connection).toMatchObject({
+        status: "active",
+        credentialPolicy: "per_user",
+        config: expect.objectContaining({
+          oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
+        }),
+      });
       expect(JSON.stringify(getConnectableAppDefinition(slug))).toBe(definitionBefore);
   });
 
@@ -8719,6 +8796,122 @@ describeEmbeddedPostgres("tool access service", () => {
     },
   );
 
+  it.each(["agent-install", "no-agent"])(
+    "resumes an unfinished dedicated GitHub connection without naming its agent (%s)",
+    async (resumeCase) => {
+      const company = await createCompany(db);
+      const userId = `github-resume-${randomUUID()}`;
+      await grantBoardUser(db, company.id, userId, [], "owner");
+      const agent = await createAgent(db, company.id);
+      const connector = fakeGitHubConnector(company.id, `agent:${agent.id}`);
+      const service = createTestToolAccessService(db, {
+        paperclipCloudConnector: connector,
+      });
+      const actor = { actorType: "user" as const, actorId: userId };
+      const githubDefinition = getConnectableAppDefinition("github")!;
+      const previousOwnershipAvailability =
+        githubDefinition.ownershipAvailability;
+      githubDefinition.ownershipAvailability = {
+        ...previousOwnershipAvailability,
+        platform_shared: true,
+      };
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        const href = String(url);
+        if (href === "https://api.github.com/user") {
+          return mcpHttpResponse({ id: 42, login: "octocat" });
+        }
+        if (href.includes("https://api.github.com/user/installations?")) {
+          return mcpHttpResponse({
+            installations: [
+              {
+                id: 101,
+                repository_selection: "selected",
+                html_url: "https://github.com/settings/installations/101",
+                account: { login: "paperclipai" },
+              },
+            ],
+          });
+        }
+        if (href.includes("https://api.github.com/user/installations/101/repositories?")) {
+          return mcpHttpResponse({
+            total_count: 1,
+            repositories: [{ id: 1, full_name: "paperclipai/repo-1" }],
+          });
+        }
+        if (href === GITHUB_CONNECTOR_PROFILES["github.code"].serverUrl) {
+          return mcpHttpResponse(catalogResponse([
+            { name: "get_pull_request", annotations: { readOnlyHint: true } },
+          ]));
+        }
+        throw new Error(`unexpected fetch ${href}`);
+      });
+
+      try {
+        const connected = await service.connectGalleryApp(
+          company.id,
+          {
+            galleryKey: "github",
+            connectionMethodKey: "managed",
+            grantKind: "agent",
+            subjectAgentId: agent.id,
+            name: "Agent GitHub",
+          },
+          actor,
+        );
+        if (resumeCase === "agent-install") {
+          await db.insert(toolConnectionInstalls).values({
+            companyId: company.id,
+            connectionId: connected.connectionId,
+            targetType: "agent",
+            targetId: agent.id,
+            createdByUserId: userId,
+          });
+        }
+        const resume = () => service.startOAuth(company.id, connected.connectionId, {
+          redirectUri: "https://paperclip.example/api/tools/oauth/cloud-connector/callback",
+          actor,
+        });
+        if (resumeCase === "no-agent") {
+          await expect(resume()).rejects.toMatchObject({
+            status: 409,
+            details: { code: "connection_subject_agent_required" },
+          });
+          expect(connector.startAuthorization).not.toHaveBeenCalled();
+          return;
+        }
+        const started = await resume();
+        const state = new URL(started.authorizationUrl).searchParams.get("state")!;
+        const [stateRow] = await db
+          .select()
+          .from(toolOauthStates)
+          .where(eq(toolOauthStates.state, state));
+        expect(stateRow).toMatchObject({ subjectAgentId: agent.id, subjectUserId: null });
+        expect(connector.startAuthorization).toHaveBeenCalledWith(
+          expect.objectContaining({ subject: `agent:${agent.id}` }),
+        );
+        await service.completePaperclipCloudConnectorCallback({
+          state,
+          claimId: "github-agent-resume",
+          actor,
+        });
+        await expect(
+          db
+            .select()
+            .from(connectionGrants)
+            .where(
+              and(
+                eq(connectionGrants.connectionId, connected.connectionId),
+                eq(connectionGrants.kind, "agent"),
+                eq(connectionGrants.subjectAgentId, agent.id),
+              ),
+            ),
+        ).resolves.toHaveLength(1);
+      } finally {
+        githubDefinition.ownershipAvailability = previousOwnershipAvailability;
+      }
+    },
+  );
+
   it("replaces an archived dedicated GitHub identity with an explicitly selected personal identity", async () => {
     const company = await createCompany(db);
     const userId = `github-personal-revival-${randomUUID()}`;
@@ -8821,11 +9014,18 @@ describeEmbeddedPostgres("tool access service", () => {
         },
         actor,
       );
-      expect(personal.connectionId).toBe(dedicated.connectionId);
+      expect(personal.connectionId).not.toBe(dedicated.connectionId);
       expect(personal.connection).toMatchObject({
         status: "draft",
         credentialPolicy: "per_user",
       });
+      // The removed dedicated identity stays archived with its revoked grant.
+      await expect(service.getConnection(dedicated.connectionId, company.id))
+        .resolves.toMatchObject({ status: "archived", credentialPolicy: "per_agent" });
+      await expect(service.listConnectionGrants(dedicated.connectionId, company.id))
+        .resolves.toMatchObject({
+          grants: [expect.objectContaining({ kind: "agent", subjectAgentId: agent.id, status: "revoked" })],
+        });
 
       const personalStart = await service.startOAuth(
         company.id,
@@ -8852,23 +9052,13 @@ describeEmbeddedPostgres("tool access service", () => {
         personal.connectionId,
         company.id,
       );
-      expect(grants.grants).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            kind: "agent",
-            subjectAgentId: agent.id,
-            status: "revoked",
-          }),
-          expect.objectContaining({
-            kind: "user",
-            subjectUserId: userId,
-            status: "active",
-          }),
-        ]),
-      );
-      expect(grants.grants.some((grant) => grant.kind === "organization")).toBe(
-        false,
-      );
+      expect(grants.grants).toEqual([
+        expect.objectContaining({
+          kind: "user",
+          subjectUserId: userId,
+          status: "active",
+        }),
+      ]);
     } finally {
       githubDefinition.ownershipAvailability = previousOwnershipAvailability;
     }
@@ -10306,27 +10496,27 @@ describeEmbeddedPostgres("tool access service", () => {
       const providerCalled = new Promise<void>(resolve => { refreshing = resolve; });
       const mayRefresh = new Promise<void>(resolve => { allowRefresh = resolve; });
       vi.mocked(connector.refresh).mockImplementation(async () => { refreshing(); await mayRefresh; return credentials; });
-      const [backend] = await refreshDb.execute(sql`SELECT pg_backend_pid() AS pid`);
       const refresh = createTestToolAccessService(refreshDb, { paperclipCloudConnector: connector }).refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
       const refreshResult = Promise.allSettled([refresh]);
       await providerCalled;
       let locked!: () => void;
       const held = new Promise<void>(resolve => { locked = resolve; });
       const mayReconnect = new Promise<void>(resolve => { allowReconnect = resolve; });
-      const callback = db.transaction(async tx => {
-        await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-        await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
-        locked(); await mayReconnect;
-        return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
-      });
+      const callback = withAccountHomeSecretMutationLock(undefined, company.id, () =>
+        db.transaction(async tx => {
+          await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
+          await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
+          locked(); await mayReconnect;
+          return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
+        }),
+      );
       const callbackResult = Promise.allSettled([callback]);
       await held;
       allowRefresh();
       try {
-        await vi.waitFor(async () => {
-          const [row] = await db.execute(sql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${Number(backend.pid)}`);
-          expect(row.wait_event_type).toBe("Lock");
-        }, { timeout: 5000 });
+        // Give refresh time to queue behind the company secret mutation lock while callback holds it.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect((await db.select().from(companySecrets).where(eq(companySecrets.id, accessId)))[0].latestVersion).toBe(before.latestVersion);
       } finally { allowReconnect(); }
       const [completion] = await callbackResult;
       if (completion.status === "rejected") throw completion.reason;
@@ -12019,6 +12209,73 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(
       versions.filter((version) => version.status === "current"),
     ).toHaveLength(2);
+  });
+
+  it("answers a health check with 422 when the OAuth client a grant needs to refresh is no longer configured", async () => {
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "slack-client-id");
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_SECRET", "slack-client-secret");
+    const company = await createCompany(db);
+    const userId = `oauth-client-missing-${randomUUID()}`;
+    await grantBoardUser(db, company.id, userId, [], "owner");
+    const service = createTestToolAccessService(db);
+    const actor = { actorType: "user" as const, actorId: userId };
+    const connected = await service.connectGalleryApp(
+      company.id,
+      { galleryKey: "slack", name: "OAuth client removed", grantKind: "user" },
+      actor,
+    );
+    const started = await service.startOAuth(company.id, connected.connectionId, {
+      redirectUri: "https://paperclip.example/api/tools/oauth/callback",
+      actor,
+      subjectUserId: userId,
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const href = String(url);
+      if (href === "https://slack.com/api/oauth.v2.user.access") {
+        return mcpHttpResponse(oauthToken("personal-access-token", "personal-refresh-token"));
+      }
+      if (href === "https://mcp.slack.com/mcp") {
+        return mcpHttpResponse(catalogResponse([{ name: "search_messages", annotations: { readOnlyHint: true } }]));
+      }
+      throw new Error(`unexpected fetch ${href}`);
+    });
+    await service.completeOAuthCallback({
+      state: new URL(started.authorizationUrl).searchParams.get("state")!,
+      code: "personal-code",
+      redirectUri: "https://paperclip.example/api/tools/oauth/callback",
+      actor,
+    });
+    const [grant] = await db
+      .select()
+      .from(connectionGrants)
+      .where(and(eq(connectionGrants.connectionId, connected.connectionId), eq(connectionGrants.subjectUserId, userId)));
+    await db
+      .update(connectionGrants)
+      .set({
+        providerTenant: {
+          ...(grant.providerTenant ?? {}),
+          oauth: { ...(grant.providerTenant?.oauth ?? {}), accessTokenExpiresAt: "2000-01-01T00:00:00.000Z" },
+        },
+      })
+      .where(eq(connectionGrants.id, grant.id));
+    // The server no longer has the sign-in app the grant was issued with.
+    vi.unstubAllEnvs();
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", undefined);
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_CLIENT_ID", undefined);
+    fetchMock.mockClear();
+
+    await expect(service.checkHealth(connected.connectionId, { actorType: "system", actorId: "health-check" }))
+      .rejects.toMatchObject({
+        status: 422,
+        message: "OAuth client id is not configured for slack",
+        details: { code: "oauth_client_not_configured" },
+      });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+    expect(connection).toMatchObject({
+      healthStatus: "error",
+      healthMessage: "OAuth client id is not configured for slack",
+    });
   });
 
   // A refresh has no fresh authorization request, so the standing grant is the baseline the
@@ -14136,7 +14393,7 @@ describeEmbeddedPostgres("tool access service", () => {
           expect(new Headers(init?.headers).get("authorization")).toBe(
             "Bearer miro-access-token",
           );
-          return mcpHttpResponse(catalogResponse([{ name: "whoami", annotations: { readOnlyHint: true } }]));
+          return mcpHttpResponse(catalogResponse([{ name: "board_get_space", annotations: { readOnlyHint: true } }]));
         }
         throw new Error(`unexpected fetch ${href}`);
       });
@@ -14159,7 +14416,7 @@ describeEmbeddedPostgres("tool access service", () => {
       });
 
       expect(completed.actions.readOnly).toEqual([
-        expect.objectContaining({ toolName: "whoami", riskLevel: "read" }),
+        expect.objectContaining({ toolName: "board_get_space", riskLevel: "read" }),
       ]);
       const [connection] = await db
         .select()
@@ -14848,6 +15105,35 @@ describeEmbeddedPostgres("tool access service", () => {
       galleryKey: "mem0", credentialValues: { "credentials.authorization": "invalid-key" },
     })).rejects.toMatchObject({ status: 422, details: { code: "memory_api_key_rejected" } });
     expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id))).toHaveLength(0);
+  });
+
+  it("answers a REST connector token the provider refuses with 422, so it is not reported as a server crash", async () => {
+    for (const upstreamStatus of [401, 403]) {
+      const company = await createCompany(db);
+      const service = createTestToolAccessService(db);
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: upstreamStatus }));
+      await expect(service.connectGalleryApp(company.id, {
+        galleryKey: "vercel",
+        credentialValues: { "credentials.authorization": "vercel-rejected-token" },
+        configValues: { teamId: "team_fixture" },
+      })).rejects.toMatchObject({
+        status: 422,
+        message: "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect.",
+        details: { code: "connector_credential_rejected" },
+      });
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("keeps a REST connector provider outage as a gateway failure", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 503 }));
+    await expect(service.connectGalleryApp(company.id, {
+      galleryKey: "vercel",
+      credentialValues: { "credentials.authorization": "vercel-fixture-token" },
+      configValues: { teamId: "team_fixture" },
+    })).rejects.toMatchObject({ status: 502 });
   });
 
   it("vaults Cognee environment credentials and verifies Cloud access before exposing its reviewed tools", async () => {
@@ -16410,7 +16696,7 @@ describeEmbeddedPostgres("tool access service", () => {
     });
   });
 
-  it("reuses and revives an existing application when connecting with applicationId", async () => {
+  it("reuses an archived application with a new connection when connecting with applicationId", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     mockToolsList([
@@ -16448,10 +16734,14 @@ describeEmbeddedPostgres("tool access service", () => {
     );
 
     expect(second.application.id).toBe(applicationId);
-    // The archived connection is revived in place, not duplicated.
-    expect(second.connectionId).toBe(first.connectionId);
+    // The app is revived, but the removed connection stays archived: adding a
+    // connection never inherits a removed connection's identity or history.
+    expect(second.connectionId).not.toBe(first.connectionId);
+    expect(second.connection.name).toBe("Reusable app");
     await expect(db.select().from(toolApplications)).resolves.toHaveLength(1);
-    await expect(db.select().from(toolConnections)).resolves.toHaveLength(1);
+    await expect(db.select().from(toolConnections)).resolves.toHaveLength(2);
+    await expect(service.getConnection(first.connectionId, company.id))
+      .resolves.toMatchObject({ status: "archived" });
     const [revived] = await db
       .select()
       .from(toolApplications)
@@ -16469,6 +16759,50 @@ describeEmbeddedPostgres("tool access service", () => {
         { actorType: "user", actorId: "board" },
       ),
     ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("creates a fresh Google Workspace connection after another member removed the previous one", async () => {
+    const company = await createCompany(db);
+    const ownerId = `workspace-owner-${randomUUID()}`;
+    const memberId = `workspace-member-${randomUUID()}`;
+    await grantBoardUser(db, company.id, ownerId, [], "owner");
+    await grantBoardUser(db, company.id, memberId, [], "member");
+    const owner = { actorType: "user" as const, actorId: ownerId };
+    const member = { actorType: "user" as const, actorId: memberId };
+    const service = createTestToolAccessService(db, {
+      paperclipCloudConnector: fakeGoogleWorkspaceConnector(company.id, ownerId, "workspace.all"),
+    });
+
+    const first = await service.connectGalleryApp(company.id, {
+      galleryKey: "google-workspace", connectionMethodKey: "paperclip-workspace", grantKind: "organization",
+    }, owner);
+    await service.archiveConnection(first.connectionId, company.id, owner);
+    await db.insert(toolConnectionContentDeletions).values({
+      companyId: company.id,
+      connectionId: first.connectionId,
+      status: "completed",
+      reason: "requested",
+      requestedByActorType: "user",
+      requestedByActorId: ownerId,
+      completedAt: new Date(Date.now() - 10 * 24 * 60 * 60_000),
+    });
+
+    const second = await service.connectGalleryApp(company.id, {
+      galleryKey: "google-workspace", connectionMethodKey: "paperclip-workspace", grantKind: "organization",
+    }, member);
+
+    expect(second.connectionId).not.toBe(first.connectionId);
+    expect(second.connection).toMatchObject({ status: "draft", name: first.connection.name });
+    const [fresh] = await db.select().from(toolConnections).where(eq(toolConnections.id, second.connectionId));
+    expect(fresh.createdByUserId).toBe(memberId);
+    await expect(db.select().from(toolConnectionContentDeletions)
+      .where(eq(toolConnectionContentDeletions.connectionId, second.connectionId))).resolves.toEqual([]);
+    // The removed connection keeps its creator and its deletion history.
+    const [removed] = await db.select().from(toolConnections).where(eq(toolConnections.id, first.connectionId));
+    expect(removed).toMatchObject({ status: "archived", createdByUserId: ownerId });
+    await expect(db.select().from(toolConnectionContentDeletions)
+      .where(eq(toolConnectionContentDeletions.connectionId, first.connectionId)))
+      .resolves.toEqual(expect.arrayContaining([expect.objectContaining({ status: "completed", requestedByActorId: ownerId })]));
   });
 
   it("creates a separate gallery app for the omitted organization default after personal removal", async () => {
@@ -16518,7 +16852,7 @@ describeEmbeddedPostgres("tool access service", () => {
     await expect(db.select().from(toolConnections)).resolves.toHaveLength(2);
   });
 
-  it("restores grants and credential policy when an identity-changing revival fails", async () => {
+  it("restores grants and credential policy when a reconnect revival fails", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16560,10 +16894,11 @@ describeEmbeddedPostgres("tool access service", () => {
         {
           galleryKey: "github",
           connectionMethodKey: "mcp-key",
-          grantKind: "user",
+          reconnectConnectionId: first.connectionId,
+          grantKind: "organization",
           name: "GitHub rollback",
           credentialValues: {
-            "credentials.authorization": "new-personal-token",
+            "credentials.authorization": "new-organization-token",
           },
         },
         actor,
@@ -16584,7 +16919,7 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(afterGrants.grants).toEqual(beforeGrants.grants);
   });
 
-  it("preserves a concurrent grant change when an identity-changing revival fails", async () => {
+  it("preserves a concurrent grant change when a reconnect revival fails", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16610,20 +16945,11 @@ describeEmbeddedPostgres("tool access service", () => {
       actor,
     );
     await service.archiveConnection(first.connectionId, company.id, actor);
+    const archived = await service.listConnectionGrants(first.connectionId, company.id);
+    let changedGrantId: string | undefined;
     fetchMock.mockImplementation(async () => {
-      const [personalGrant] = await db
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.connectionId, first.connectionId),
-            eq(connectionGrants.kind, "user"),
-          ),
-        )
-        .limit(1);
-      expect(personalGrant).toBeTruthy();
       const concurrentUpdateAt = new Date(Date.now() + 2_000);
-      await db
+      const [changed] = await db
         .update(connectionGrants)
         .set({
           status: "revoked",
@@ -16631,7 +16957,13 @@ describeEmbeddedPostgres("tool access service", () => {
           revokedAt: concurrentUpdateAt,
           updatedAt: concurrentUpdateAt,
         })
-        .where(eq(connectionGrants.id, personalGrant!.id));
+        .where(and(
+          eq(connectionGrants.connectionId, first.connectionId),
+          eq(connectionGrants.kind, "organization"),
+          eq(connectionGrants.status, "active"),
+        ))
+        .returning({ id: connectionGrants.id });
+      if (changed) changedGrantId = changed.id;
       throw new Error("provider unavailable");
     });
 
@@ -16641,10 +16973,11 @@ describeEmbeddedPostgres("tool access service", () => {
         {
           galleryKey: "github",
           connectionMethodKey: "mcp-key",
-          grantKind: "user",
+          reconnectConnectionId: first.connectionId,
+          grantKind: "organization",
           name: "GitHub concurrent rollback",
           credentialValues: {
-            "credentials.authorization": "new-personal-token",
+            "credentials.authorization": "new-organization-token",
           },
         },
         actor,
@@ -16661,19 +16994,19 @@ describeEmbeddedPostgres("tool access service", () => {
       first.connectionId,
       company.id,
     );
-    expect(afterGrants.grants).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ kind: "organization", status: "revoked" }),
-        expect.objectContaining({
-          kind: "user",
-          status: "revoked",
-          credentialSecretRefs: [],
-        }),
-      ]),
-    );
+    expect(changedGrantId).toBeDefined();
+    expect(afterGrants.grants).toEqual([
+      expect.objectContaining({
+        id: changedGrantId,
+        kind: "organization",
+        status: "revoked",
+        credentialSecretRefs: [],
+      }),
+      ...archived.grants,
+    ]);
   });
 
-  it("preserves a concurrent connection update when an identity-changing revival fails", async () => {
+  it("preserves a concurrent connection update when a reconnect revival fails", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16727,43 +17060,43 @@ describeEmbeddedPostgres("tool access service", () => {
         {
           galleryKey: "github",
           connectionMethodKey: "mcp-key",
-          grantKind: "user",
+          reconnectConnectionId: first.connectionId,
+          grantKind: "organization",
           name: "GitHub concurrent connection rollback",
           credentialValues: {
-            "credentials.authorization": "new-personal-token",
+            "credentials.authorization": "new-organization-token",
           },
         },
         actor,
       ),
     ).rejects.toMatchObject({ status: 502 });
 
-    await expect(
-      service.getConnection(first.connectionId, company.id),
-    ).resolves.toMatchObject({
+    const preserved = await service.getConnection(first.connectionId, company.id);
+    expect(preserved).toMatchObject({
       status: "active",
       enabled: true,
-      credentialPolicy: "per_user",
+      credentialPolicy: "shared",
       config: expect.objectContaining({ concurrentOAuthCompletion: true }),
     });
     const afterGrants = await service.listConnectionGrants(
       first.connectionId,
       company.id,
     );
-    const personalGrant = afterGrants.grants.find(
-      (grant) => grant.kind === "user",
+    const organizationGrant = afterGrants.grants.find(
+      (grant) => grant.kind === "organization",
     );
-    expect(personalGrant).toMatchObject({ status: "active" });
-    expect(personalGrant?.credentialSecretRefs).toHaveLength(1);
+    expect(organizationGrant).toMatchObject({ status: "active" });
+    expect(organizationGrant?.credentialSecretRefs).toHaveLength(1);
     const [preservedSecret] = await db
       .select()
       .from(companySecrets)
       .where(
-        eq(companySecrets.id, personalGrant!.credentialSecretRefs[0]!.secretId),
+        eq(companySecrets.id, organizationGrant!.credentialSecretRefs[0]!.secretId),
       );
     expect(preservedSecret.deletedAt).toBeNull();
   });
 
-  it("fails closed when an identity-changing revival cannot roll back", async () => {
+  it("fails closed when a reconnect revival cannot roll back", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     const actor = {
@@ -16793,7 +17126,7 @@ describeEmbeddedPostgres("tool access service", () => {
     await db.execute(sql`create function tool_health_rollback_failure() returns trigger language plpgsql as $$
       begin raise exception 'rollback unavailable'; end $$`);
     await db.execute(sql.raw(`create trigger tool_health_rollback_failure before update on tool_connections
-      for each row when (old.id = '${first.connectionId}'::uuid and old.credential_policy = 'per_user' and new.credential_policy = 'shared')
+      for each row when (old.id = '${first.connectionId}'::uuid and old.status = 'draft' and new.status = 'archived')
       execute function tool_health_rollback_failure()`));
     try {
 
@@ -16803,10 +17136,11 @@ describeEmbeddedPostgres("tool access service", () => {
           {
             galleryKey: "github",
             connectionMethodKey: "mcp-key",
-            grantKind: "user",
+            reconnectConnectionId: first.connectionId,
+            grantKind: "organization",
             name: "GitHub rollback failure",
             credentialValues: {
-              "credentials.authorization": "new-personal-token",
+              "credentials.authorization": "new-organization-token",
             },
           },
           actor,
@@ -17619,202 +17953,6 @@ describeEmbeddedPostgres("tool access service", () => {
     });
   });
 
-  it("blocks Smoke Lab OAuth issuer URLs from the normal tool OAuth secret pipeline", async () => {
-    const company = await createCompany(db);
-    const service = createTestToolAccessService(db);
-    const smokeAuthorizeUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/authorize`;
-    const smokeTokenUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/token`;
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: `smoke-oauth-masquerade-${randomUUID()}`,
-        name: "Smoke OAuth masquerade",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke OAuth masquerade connection",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: false,
-        healthStatus: "unchecked",
-        config: {
-          url: "http://127.0.0.1:3100/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            authorizationUrl: smokeAuthorizeUrl,
-            tokenUrl: smokeTokenUrl,
-            scopes: ["repo", "user:email", "offline_access"],
-          },
-        },
-        transportConfig: { url: "http://127.0.0.1:3100/mcp" },
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    await expect(
-      service.startOAuth(company.id, connection!.id, {
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(0);
-
-    await db.insert(toolOauthStates).values({
-      state: "legacy-smoke-state",
-      companyId: company.id,
-      connectionId: connection!.id,
-      codeVerifier: "legacy-smoke-code-verifier",
-      createdByActorType: "user",
-      createdByActorId: "board",
-      createdBySessionId: null,
-      expiresAt: new Date(Date.now() + 60_000),
-    });
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockRejectedValue(
-        new Error("smoke OAuth token endpoint must not be called"),
-      );
-
-    await expect(
-      service.completeOAuthCallback({
-        state: "legacy-smoke-state",
-        code: "smoke-code",
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection!.credentialSecretRefs).toEqual([]);
-    await expect(db.select().from(companySecretBindings)).resolves.toHaveLength(
-      0,
-    );
-    await expect(db.select().from(companySecrets)).resolves.toHaveLength(0);
-  });
-
-  it("starts OAuth only for the marked Smoke Lab HTTP fixture", async () => {
-    const company = await createCompany(db);
-    await grantBoardUser(db, company.id, "board", ["tools:manage_connections"]);
-    const service = createTestToolAccessService(db);
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: "paperclip.smoke-lab.http-fixture",
-        name: "Smoke Lab HTTP MCP fixture",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke Lab HTTP MCP fixture",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: true,
-        healthStatus: "ok",
-        config: {
-          smokeLabFixture: "oauth-http",
-          url: "http://smoke-fixture.test/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            smokeLabFixture: true,
-            scopes: ["smoke:openid", "smoke:profile", "smoke:email"],
-          },
-        },
-        transportConfig: {},
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    const result = await service.startOAuth(company.id, connection!.id, {
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    const authorizationUrl = new URL(result.authorizationUrl);
-    expect(`${authorizationUrl.origin}${authorizationUrl.pathname}`).toBe(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/authorize`,
-    );
-    expect(authorizationUrl.searchParams.get("client_id")).toBe(
-      "paperclip-smoke-lab",
-    );
-    expect(authorizationUrl.searchParams.get("scope")).toBe(
-      "smoke:openid smoke:profile smoke:email",
-    );
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(1);
-
-    const state = authorizationUrl.searchParams.get("state");
-    expect(state).toBeTruthy();
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (url) => {
-        if (String(url).endsWith("/smoke-lab/oauth/token")) {
-          return {
-            ok: true,
-            json: async () => ({
-              access_token: "smoke-access-token",
-              refresh_token: "smoke-refresh-token",
-              token_type: "Bearer",
-              scope: "smoke:openid smoke:profile smoke:email",
-            }),
-          } as Response;
-        }
-        if (String(url) === "http://smoke-fixture.test/mcp") {
-          return mcpHttpResponse(catalogResponse([
-                { name: "todo.list", annotations: { readOnlyHint: true } },
-              ]));
-        }
-        throw new Error(`unexpected fetch ${String(url)}`);
-      });
-
-    await service.completeOAuthCallback({
-      state: state!,
-      code: "smoke-code",
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/token`,
-    );
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      "http://smoke-fixture.test/mcp",
-    );
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection).toMatchObject({ enabled: true });
-    expect(updatedConnection!.config).toMatchObject({
-      oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
-    });
-  });
-
   it("discovers GitHub Actions tools during PAT setup and legacy catalog refresh", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
@@ -18358,6 +18496,7 @@ describeEmbeddedPostgres("tool access service", () => {
           company.id,
           {
             galleryKey: "zapier",
+            reconnectConnectionId: first.connectionId,
             name: "Zapier reconnect defaults",
             credentialValues: { "credentials.authorization": "second-secret" },
           },
@@ -20524,7 +20663,7 @@ describeEmbeddedPostgres("tool access service", () => {
       added: 2,
       removed: 0,
     });
-    expect(byType.disconnected?.actorDisplayName).toBe("The board");
+    expect(byType.disconnected?.actorDisplayName).toBe("User");
     expect(byType.actions_quarantined?.details).toMatchObject({ count: 3 });
   });
 
@@ -21608,8 +21747,10 @@ describe("classifyRisk", () => {
   it("classifies Fireflies reads and mutations without changing action defaults", () => {
     for (const name of ["fireflies_get_transcripts", "fireflies_get_transcript", "fireflies_get_summary"])
       expect(classifyRisk({ name }, "fireflies")).toBe("read");
-    for (const name of ["fireflies_share_meeting", "fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_create_soundbite", "fireflies_update_meeting_title"])
+    for (const name of ["fireflies_share_meeting", "fireflies_create_soundbite"])
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("write");
+    for (const name of ["fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_update_meeting_title", "fireflies_update_meeting_privacy"])
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("destructive");
     expect(classifyRisk({ name: "fireflies_share_meeting", annotations: { destructiveHint: true } }, "fireflies")).toBe("destructive");
   });
 
@@ -21754,6 +21895,8 @@ describe("classifyRisk", () => {
       "notion-create-view",
       "notion-update-view",
       "notion-create-comment",
+      "notion-create-attachment",
+      "notion-create-file-upload",
     ];
 
     for (const toolName of readTools) expect(notionRisk(toolName)).toBe("read");

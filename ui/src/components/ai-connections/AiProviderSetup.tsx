@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Network, Monitor } from "lucide-react";
+import { Network, Monitor, Sparkles } from "lucide-react";
 import {
   aiConnectionCatalogSlug,
   aiProviderRoutingSchema,
@@ -11,11 +11,14 @@ import {
   type AiManagedConnectionSummary,
 } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { queryKeys } from "@/lib/queryKeys";
 import { agentsApi } from "@/api/agents";
-import { describeError } from "@/api/errors";
+import { describeError, errorCodes, errorDetail } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ConnectionChoiceList } from "@/features/connections/ConnectionChoiceList";
 import { ConnectionAccessDefaults, connectionDefaultSummarySentence } from "@/features/connections/ConnectionSetupFlow";
+import { AccountProviderTiles } from "../onboarding/ModelSourceTiles";
 import { PluginTile } from "@/pages/apps/PluginMarketplace";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { Button } from "@/components/ui/button";
@@ -28,8 +31,115 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
+import {
+  buildMicrosoftFoundryConfig,
+  initialMicrosoftFoundryFormState,
+  MicrosoftFoundryFields,
+  type MicrosoftFoundryFormState,
+} from "./MicrosoftFoundryFields";
+import { isHiddenFromProviderPicker } from "./managed-harness";
+import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+
+const BOUNDLESS_API_KEYS_URL = "https://inference.boundless.network/settings/api-keys";
+const BOUNDLESS_BILLING_URL = "https://inference.boundless.network/billing";
+
+const BOUNDLESS_BILLING_HEADINGS: Record<string, string> = {
+  boundless_key_budget_exhausted: "This Boundless key has reached its spending limit",
+  boundless_credits_exhausted: "This Boundless key has no remaining credit",
+  boundless_team_credits_empty: "This Boundless key has no available budget",
+};
+
+function BoundlessGuidanceLinks() {
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+      <a
+        href={BOUNDLESS_API_KEYS_URL}
+        target="_blank"
+        rel="noreferrer"
+        className="font-medium text-foreground underline underline-offset-4 hover:text-foreground/80"
+      >
+        Open Boundless API keys
+      </a>
+      <a
+        href={BOUNDLESS_BILLING_URL}
+        target="_blank"
+        rel="noreferrer"
+        className="font-medium text-foreground underline underline-offset-4 hover:text-foreground/80"
+      >
+        Open Boundless Billing
+      </a>
+    </div>
+  );
+}
+
+function AiProviderSaveFeedback({
+  error,
+  provider,
+}: {
+  error: unknown;
+  provider: ProviderChoice | undefined;
+}) {
+  if (error instanceof Error && error.name === "ZodError") {
+    return (
+      <p role="alert" className="text-sm text-destructive">
+        Check the URL, API format, and authentication fields.
+      </p>
+    );
+  }
+
+  const codes = errorCodes(error);
+  const reason = errorDetail(error, "reason");
+  const isBoundless = provider === "boundless";
+  const body = describeError(error).body;
+
+  if (codes.includes("ai_connection_billing_required")) {
+    if (isBoundless) {
+      const heading =
+        (reason && BOUNDLESS_BILLING_HEADINGS[reason]) ??
+        BOUNDLESS_BILLING_HEADINGS.boundless_team_credits_empty;
+      return (
+        <div role="alert" className="rounded-lg border border-border bg-muted/40 p-3 space-y-2">
+          <p className="text-sm font-medium text-foreground">{heading}</p>
+          <p className="text-xs text-muted-foreground">{body}</p>
+          <BoundlessGuidanceLinks />
+        </div>
+      );
+    }
+
+    return (
+      <div role="alert" className="rounded-lg border border-border bg-muted/40 p-3 space-y-1.5">
+        <p className="text-sm font-medium text-foreground">This API key has no available credit</p>
+        <p className="text-xs text-muted-foreground">{body}</p>
+      </div>
+    );
+  }
+
+  if (isBoundless && codes.includes("ai_connection_api_key_rejected")) {
+    return (
+      <div className="space-y-2">
+        <p role="alert" className="text-sm text-destructive">
+          {body}
+        </p>
+        <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-2">
+          <p className="text-xs font-medium text-foreground">Using a Boundless Team key?</p>
+          <p className="text-xs text-muted-foreground">
+            Team keys are blocked when Team credits are $0 and won’t draw from a personal seat plan.
+            Check your key and region (US vs. EU), add Team credits in Billing, or create a Member key to use your seat plan.
+          </p>
+          <BoundlessGuidanceLinks />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <p role="alert" className="text-sm text-destructive">
+      {body}
+    </p>
+  );
+}
 
 const providers = [
   {
@@ -51,9 +161,27 @@ const providers = [
     advanced: true,
   },
   {
+    id: "youcom-inference",
+    name: "You.com Inference Router",
+    description: "Use models available to your You.com API key",
+    advanced: true,
+  },
+  {
+    id: "boundless",
+    name: "Boundless",
+    description: "Open and frontier models with Zero Data Retention",
+    advanced: true,
+  },
+  {
     id: "bedrock",
     name: "Amazon Bedrock",
     description: "Bedrock API key and AWS region",
+    advanced: true,
+  },
+  {
+    id: "microsoft-foundry",
+    name: "Microsoft Foundry",
+    description: "Azure Foundry models, hosted sandboxes, and deployed agents",
     advanced: true,
   },
   {
@@ -74,10 +202,13 @@ type ProviderChoice = (typeof providers)[number]["id"] | "github";
 export function AiProviderSetup({
   companyId,
   agentId,
+  initialAgentIds,
   environmentId,
   initialProvider,
   initialProtocol,
+  initialPluginKey,
   providerLabel,
+  allowYouCom = true,
   advancedOnly = false,
   providerGrid = false,
   hideCancel = false,
@@ -89,10 +220,13 @@ export function AiProviderSetup({
 }: {
   companyId: string;
   agentId?: string;
+  initialAgentIds?: string[];
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
+  initialPluginKey?: string;
   providerLabel?: string;
+  allowYouCom?: boolean;
   advancedOnly?: boolean;
   providerGrid?: boolean;
   hideCancel?: boolean;
@@ -104,21 +238,31 @@ export function AiProviderSetup({
     binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>,
   ) => void;
 }) {
+  const [pluginKey, setPluginKey] = useState<string | undefined>(
+    reconnect?.routing?.kind === "plugin" ? reconnect.routing.pluginKey : initialPluginKey,
+  );
   const [provider, setProvider] = useState<ProviderChoice | undefined>(
     reconnect
       ? reconnect.routing?.kind === "gateway" ||
         reconnect.routing?.kind === "local" ||
-        reconnect.routing?.kind === "bedrock"
+        reconnect.routing?.kind === "bedrock" ||
+        reconnect.routing?.kind === "youcom-inference" ||
+        reconnect.routing?.kind === "boundless" ||
+        reconnect.routing?.kind === "microsoft-foundry"
         ? reconnect.routing.kind
-        : reconnect.provider
+        : reconnect.routing?.kind === "plugin"
+          ? undefined
+          : reconnect.provider
       : initialProvider,
   );
   const [step, setStep] = useState(
-    reconnect || initialProvider ? "connect" : "provider",
+    reconnect || initialProvider || initialPluginKey ? "connect" : "provider",
   );
   const [ownershipChoice, setOwnership] = useState<"personal" | "shared">();
   const [allAgentsChoice, setAllAgents] = useState<boolean>();
-  const [agentIds, setAgentIds] = useState(new Set(agentId ? [agentId] : []));
+  const [agentIds, setAgentIds] = useState(
+    new Set(initialAgentIds?.length ? initialAgentIds : agentId ? [agentId] : []),
+  );
   const [protocol, setProtocol] = useState<AiProviderRouting["protocol"]>(
     reconnect?.routing?.protocol ?? initialProtocol ?? "responses",
   );
@@ -127,36 +271,57 @@ export function AiProviderSetup({
   );
   const [baseUrl, setBaseUrl] = useState(reconnect?.routing?.baseUrl ?? "");
   const [region, setRegion] = useState(
-    reconnect?.routing?.region ?? "us-east-1",
+    reconnect?.routing?.region ?? (initialProvider === "boundless" ? "us" : "us-east-1"),
   );
   const [models, setModels] = useState(
     reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
   );
+  const [foundryState, setFoundryState] = useState<MicrosoftFoundryFormState>(() =>
+    initialMicrosoftFoundryFormState(reconnect?.routing?.foundry),
+  );
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
-  const accounts = useQuery({
-    queryKey: ["ai-connections", companyId, agentId],
-    queryFn: () => aiConnectionsApi.list(companyId, agentId),
-  });
+  const azureFoundry = useAzureFoundryEnabled();
+  const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
+  const hasPreselectedAgents = Boolean(agentId || initialAgentIds?.length);
   const ownership = reconnect?.ownership ?? ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal");
-  const allAgents = allAgentsChoice ?? (!agentId && canManageConnections);
+  const allAgents = allAgentsChoice ?? (!hasPreselectedAgents && canManageConnections);
   const agents = useQuery({
     queryKey: ["agents", companyId, "provider-access"],
     queryFn: () => agentsApi.list(companyId),
   });
   const agentsView = useQueryView(agents);
-  const label = providerLabel ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
-  const advanced = reconnect ? Boolean(reconnect.routing) : ["openrouter", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const pluginProviders = accounts.data?.pluginProviders ?? [];
+  const selectedPlugin = pluginKey ? pluginProviders.find((p) => p.pluginKey === pluginKey) : undefined;
+  const isPluginProvider = Boolean(pluginKey);
+  const label = providerLabel ?? selectedPlugin?.name ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
+  const youCom = provider === "youcom-inference";
+  const isMicrosoftFoundry = provider === "microsoft-foundry";
+  const advanced = reconnect
+    ? Boolean(reconnect.routing)
+    : isPluginProvider ||
+      youCom ||
+      isMicrosoftFoundry ||
+      ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(
+        provider ?? "",
+      );
+  const effectiveProtocol = selectedPlugin?.protocol ?? (reconnect?.routing?.kind === "plugin" ? reconnect.routing.protocol : protocol);
   const nativeProvider: AiProvider =
-    provider === "bedrock"
-      ? "anthropic"
-      : provider === "gateway" || provider === "local"
-        ? protocol === "messages"
-          ? "anthropic"
-          : "openai"
-        : (provider ?? "openai");
+    isPluginProvider
+      ? effectiveProtocol === "messages"
+        ? "anthropic"
+        : "openai"
+      : provider === "bedrock"
+        ? "anthropic"
+        : youCom || provider === "boundless" || isMicrosoftFoundry
+          ? "openai"
+          : provider === "gateway" || provider === "local"
+            ? protocol === "messages"
+              ? "anthropic"
+              : "openai"
+            : (provider ?? "openai");
   const name =
     reconnect?.name ??
     `${ownership === "personal" ? "My" : "Company"} ${
@@ -175,7 +340,7 @@ export function AiProviderSetup({
     grantId: string;
     method?: "api_key" | "subscription";
   }) => {
-    void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+    void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
     void client.invalidateQueries({ queryKey: ["tools"] });
     onComplete({
       provider: nativeProvider,
@@ -186,23 +351,49 @@ export function AiProviderSetup({
   };
   const save = useMutation({
     mutationFn: () => {
-      const routing =
-        reconnect?.routing ??
-        aiProviderRoutingSchema.parse({
-          kind: provider,
-          protocol: provider === "bedrock" ? "bedrock" : protocol,
-          auth: provider === "openrouter" ? "bearer" : auth,
-          ...(provider === "bedrock"
-            ? { region }
-            : provider === "gateway" || provider === "local"
-              ? { baseUrl }
-              : {}),
-          models: models
-            .split(",")
-            .map((id) => id.trim())
-            .filter(Boolean)
-            .map((id) => ({ id })),
-        });
+      const explicitModels = models
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean)
+        .map((id) => ({ id }));
+      const parsedModels =
+        isMicrosoftFoundry && explicitModels.length === 0 && foundryState.defaultModel.trim()
+          ? [{ id: foundryState.defaultModel.trim() }]
+          : explicitModels;
+      const routing = isPluginProvider
+        ? aiProviderRoutingSchema.parse({
+            kind: "plugin",
+            pluginKey,
+            protocol: effectiveProtocol,
+            auth: "bearer",
+            ...(selectedPlugin?.harnesses ? { harnesses: selectedPlugin.harnesses } : reconnect?.routing?.harnesses ? { harnesses: reconnect.routing.harnesses } : {}),
+            models: (selectedPlugin?.models ?? reconnect?.routing?.models ?? []).map((m) => ({
+              id: m.id,
+              ...(m.label ? { label: m.label } : {}),
+            })),
+          })
+        : isMicrosoftFoundry
+          ? aiProviderRoutingSchema.parse({
+              kind: "microsoft-foundry",
+              protocol: "responses",
+              auth: "bearer",
+              foundry: buildMicrosoftFoundryConfig(foundryState),
+              models: parsedModels,
+            })
+          : reconnect?.routing ??
+            aiProviderRoutingSchema.parse({
+              kind: provider,
+              protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" ? "chat" : protocol,
+              auth: provider === "openrouter" || youCom || provider === "boundless" ? "bearer" : auth,
+              ...(provider === "bedrock"
+                ? { region }
+                : provider === "boundless"
+                  ? { region: region === "eu" ? "eu" : "us" }
+                  : provider === "gateway" || provider === "local"
+                    ? { baseUrl }
+                    : {}),
+              models: parsedModels,
+            });
       return aiConnectionsApi.create(
         companyId,
         createAiConnectionSchema.parse({
@@ -214,7 +405,7 @@ export function AiProviderSetup({
           agentIds: [...agentIds],
           connectionId: reconnect?.id,
           routing,
-          ...(auth !== "none" ? { apiKey } : {}),
+          ...(!isPluginProvider && auth !== "none" ? { apiKey } : {}),
         }),
       );
     },
@@ -224,23 +415,60 @@ export function AiProviderSetup({
     },
   });
   function selectProvider(id: string) {
-    setProvider(id as ProviderChoice);
+    if (id.startsWith("plugin:")) {
+      const nextPluginKey = id.slice("plugin:".length);
+      const nextPlugin = pluginProviders.find((p) => p.pluginKey === nextPluginKey);
+      setPluginKey(nextPluginKey);
+      setProvider(undefined);
+      if (nextPlugin) setProtocol(nextPlugin.protocol);
+    } else {
+      setPluginKey(undefined);
+      setProvider(id as ProviderChoice);
+      if (id === "boundless") setRegion("us");
+      else if (id === "bedrock") setRegion("us-east-1");
+      else if (id === "microsoft-foundry") setFoundryState(initialMicrosoftFoundryFormState());
+    }
     setStep("connect");
     setApiKey("");
     setAuth("bearer");
     save.reset();
   }
   function choices(advancedFilter?: boolean) {
-    const options = providers
-      .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
-      .map(p => ({
-        ...p,
-        icon: p.id === "gateway" || p.id === "local" ? (
-          <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
-            {p.id === "gateway" ? <Network className="size-5" /> : <Monitor className="size-5" />}
-          </span>
-        ) : <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />,
-      }));
+    const pluginOptions = advancedFilter === true
+      ? []
+      : pluginProviders
+          .filter((p) => p.available && !isHiddenFromProviderPicker(p))
+          .map((p) => ({
+            id: `plugin:${p.pluginKey}`,
+            name: p.name,
+            description: p.description,
+            icon: p.logoUrl ? (
+              <AppLogo
+                name={p.name}
+                brandKey={p.slug}
+                logoUrl={p.logoUrl}
+                darkLogoUrl={p.darkLogoUrl}
+              />
+            ) : (
+              <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
+                <Sparkles className="size-5" />
+              </span>
+            ),
+          }));
+    const options = [
+      ...pluginOptions,
+      ...providers
+        .filter(p => (allowYouCom || p.id !== "youcom-inference") && (azureFoundry.enabled || p.id !== "microsoft-foundry"))
+        .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
+        .map(p => ({
+          ...p,
+          icon: p.id === "gateway" || p.id === "local" ? (
+            <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
+              {p.id === "gateway" ? <Network className="size-5" /> : <Monitor className="size-5" />}
+            </span>
+          ) : <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />,
+        })),
+    ];
     if (providerGrid) return (
       <div role="list" aria-label="Model providers" className="grid gap-2 sm:grid-cols-2">
         {options.map(p => <PluginTile key={p.id} slug={p.id} name={p.name}
@@ -267,12 +495,13 @@ export function AiProviderSetup({
   );
   const accessDefaults = !reconnect ? (
     <ConnectionAccessDefaults
+      flat={providerGrid}
       companyId={companyId}
-      extra={advanced ? modelSettings : undefined}
+      extra={advanced && !isPluginProvider && !youCom ? modelSettings : undefined}
       agents={agents.data ?? []}
-      sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
+      sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: isPluginProvider || auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
-      authKind={auth === "none" ? "none" : "api_key"}
+      authKind={isPluginProvider || auth === "none" ? "none" : "api_key"}
       grantKind={ownership === "shared" ? "organization" : "user"}
       grantKinds={["user", "organization"]}
       setGrantKind={kind => setOwnership(kind === "organization" ? "shared" : "personal")}
@@ -284,12 +513,12 @@ export function AiProviderSetup({
       notice={!canManageConnections ? ["Only a connection manager can share this credential with everyone or give every agent access."] : undefined}
     />
   ) : undefined;
-  const cancel = () => reconnect || initialProvider ? onCancel() : setStep("provider");
+  const cancel = () => reconnect || initialProvider || initialPluginKey ? onCancel() : setStep("provider");
   if (!reconnect && (accounts.isPending || accountsView.kind === "reconnecting")) return <p role="status">Loading connection permissions…</p>;
   if (!reconnect && accountsView.kind === "error") return <QueryErrorState error={accounts.error} action="load connection permissions" onRetry={accountsView.retry} retrying={accountsView.isFetching} />;
   return (
     <div className="mx-auto w-full max-w-2xl space-y-6" onSubmit={(event) => event.stopPropagation()}>
-      {!(step === "provider" && hideProviderHeading) && (
+      {!(hideProviderHeading && (providerGrid || step === "provider")) && (
         <div className="space-y-2">
           <h2 className="text-xl font-semibold">
             {step === "provider"
@@ -316,8 +545,23 @@ export function AiProviderSetup({
             </Button>
           )}
         </>
+      ) : isMicrosoftFoundry && !reconnect && !azureFoundry.enabled ? (
+        <div className="space-y-3">
+          <p role="status" className="text-sm text-muted-foreground">
+            {!azureFoundry.loaded
+              ? "Loading connection settings…"
+              : "Microsoft Foundry is not available on this instance."}
+          </p>
+          {!hideCancel && (
+            <Button type="button" variant="ghost" onClick={onCancel}>
+              Cancel
+            </Button>
+          )}
+        </div>
       ) : !advanced ? (
         <AiConnectionCredentialStep
+          providerDialog={providerGrid}
+          onOtherModels={providerGrid ? cancel : undefined}
           companyId={companyId}
           provider={nativeProvider}
           connectionId={reconnect?.id}
@@ -342,6 +586,58 @@ export function AiProviderSetup({
             save.mutate();
           }}
         >
+          {providerGrid && (provider || isPluginProvider) && (
+            <AccountProviderTiles
+              source={{
+                id: isPluginProvider ? `plugin:${pluginKey}` : provider!,
+                label,
+                icon: isPluginProvider ? (
+                  selectedPlugin?.logoUrl ? (
+                    <AppLogo
+                      name={selectedPlugin.name}
+                      brandKey={selectedPlugin.slug}
+                      logoUrl={selectedPlugin.logoUrl}
+                      darkLogoUrl={selectedPlugin.darkLogoUrl}
+                    />
+                  ) : (
+                    <Sparkles />
+                  )
+                ) : provider === "gateway" ? (
+                  <Network />
+                ) : provider === "local" ? (
+                  <Monitor />
+                ) : (
+                  <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider!)} />
+                ),
+              }}
+              mode={isPluginProvider || provider === "gateway" || provider === "local" ? "advanced" : "api"}
+              onOtherModels={cancel}
+            />
+          )}
+          {isPluginProvider && (
+            <div className="space-y-3 rounded-lg border border-border/70 bg-muted/30 p-4 text-sm">
+              <p className="text-muted-foreground">
+                {selectedPlugin?.description || "Managed credentials are supplied automatically by this AI provider plugin."}
+              </p>
+              {selectedPlugin && !selectedPlugin.available && (
+                <p role="alert" className="text-destructive">
+                  {selectedPlugin.reason || "This provider is currently unavailable."}
+                </p>
+              )}
+              {(selectedPlugin?.models ?? reconnect?.routing?.models ?? []).length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-muted-foreground">Available models</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(selectedPlugin?.models ?? reconnect?.routing?.models ?? []).map((model) => (
+                      <span key={model.id} className="rounded-md border border-border bg-background px-2 py-0.5 text-xs">
+                        {model.label || model.id}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           {(provider === "gateway" || provider === "local") && (
             <>
               <label className="block space-y-2 text-xs text-muted-foreground">
@@ -398,7 +694,51 @@ export function AiProviderSetup({
               />
             </label>
           )}
-          {provider !== "openrouter" && (
+          {youCom && (
+            <p className="text-xs text-muted-foreground">
+              Get an API key at <a className="underline" href="https://you.com/platform" target="_blank" rel="noreferrer">you.com/platform</a>.
+              {" "}Reconnect to refresh the available models.
+            </p>
+          )}
+          {provider === "boundless" && (
+            <label className="block space-y-2 text-xs text-muted-foreground">
+              Region
+              <Select
+                value={region === "eu" ? "eu" : "us"}
+                onValueChange={(v) => setRegion(v)}
+                disabled={Boolean(reconnect)}
+              >
+                <SelectTrigger aria-label="Region" className={cn("w-full", ANALYTICS_MASK_CLASS)}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className={ANALYTICS_MASK_CLASS}>
+                  <SelectItem value="us">
+                    US · api.inference.boundless.network
+                  </SelectItem>
+                  <SelectItem value="eu">
+                    EU · api.eu.inference.boundless.network
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+          )}
+          {isMicrosoftFoundry && (
+            <MicrosoftFoundryFields
+              companyId={companyId}
+              state={foundryState}
+              credential={apiKey}
+              reconnect={Boolean(reconnect)}
+              disabled={save.isPending}
+              onChange={setFoundryState}
+              onCredentialChange={setApiKey}
+              onPreflightModels={(discovered) => {
+                if (discovered.length > 0) {
+                  setModels(discovered.map((m) => m.id).join(", "));
+                }
+              }}
+            />
+          )}
+          {!isPluginProvider && !isMicrosoftFoundry && provider !== "openrouter" && provider !== "boundless" && !youCom && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -430,7 +770,7 @@ export function AiProviderSetup({
             </label>
           )}
           {
-            auth !== "none" && (
+            !isPluginProvider && !isMicrosoftFoundry && auth !== "none" && (
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API key
                 <Input
@@ -443,34 +783,38 @@ export function AiProviderSetup({
               </label>
             )
           }
-          {reconnect && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
+          {reconnect && !isPluginProvider && !youCom && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
           <p className="text-xs text-muted-foreground">
             Test the connection with your chosen model in the agent’s execution
             environment after connecting.
           </p>
           {save.error && (
-            <p role="alert" className="text-sm text-destructive">
-              {save.error instanceof Error && save.error.name === "ZodError"
-                ? "Check the URL, API format, and authentication fields."
-                : describeError(save.error).body}
-            </p>
+            <AiProviderSaveFeedback error={save.error} provider={provider} />
           )}
           {accessDefaults}
-          <div className="flex items-center justify-between gap-3">
-            <Button
+          <div className={cn("flex items-center gap-3", providerGrid ? "justify-end" : "justify-between")}>
+            {!providerGrid && <Button
               type="button"
               variant="ghost"
               onClick={cancel}
               disabled={save.isPending}
             >
               Back
-            </Button>
+            </Button>}
             <Button
               type="submit"
               disabled={
                 save.isPending || accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
                 (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0) ||
-                (auth !== "none" && !apiKey.trim())
+                (isPluginProvider
+                  ? Boolean(selectedPlugin && !selectedPlugin.available)
+                  : isMicrosoftFoundry
+                    ? !foundryState.projectEndpoint.trim() ||
+                      !apiKey.trim() ||
+                      (foundryState.authMode === "entra_service_principal" &&
+                        (!foundryState.tenantId.trim() ||
+                          !foundryState.clientId.trim()))
+                    : auth !== "none" && !apiKey.trim())
               }
             >
               {save.isPending

@@ -7,6 +7,7 @@ import type {
 import { resourceMembershipsApi } from "../api/resourceMemberships";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 
 type MutationVariables = {
   resourceType: JoinableResourceType;
@@ -137,10 +138,13 @@ export function starredResourceIds(
 }
 
 export function useResourceMemberships(companyId: string | null | undefined) {
+  const chatChromeReady = useChatInitialLoadSettled();
   return useQuery({
     queryKey: queryKeys.resourceMemberships.mine(companyId ?? "__none__"),
     queryFn: () => resourceMembershipsApi.listMine(companyId!),
-    enabled: !!companyId,
+    enabled: !!companyId && chatChromeReady,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 }
 

@@ -97,7 +97,7 @@ testing an existing agent; interactive account login additionally requires a
 board user and owner-bound session. An agent's right to hire is not login or
 instance-environment administration authority.
 
-First-agent onboarding limits the provider picker to Claude and Codex. Other
+First-agent onboarding limits the provider picker to Claude, Codex, and Grok. Other
 providers remain available through normal agent creation; this UI choice does
 not change adapter APIs or hiring permissions.
 

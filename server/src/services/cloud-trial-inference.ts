@@ -16,6 +16,7 @@ import {
 } from "./cloud-trial-migration.js";
 import {
   createCloudTrialProxy,
+  type PreparedCloudTrialFastResponse,
   type PreparedCloudTrialRuntime,
 } from "./cloud-trial-proxy.js";
 import {
@@ -37,6 +38,7 @@ export {
   isCloudTrialGateError,
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
+  type PreparedCloudTrialFastResponse,
   type PreparedCloudTrialRuntime,
 };
 
@@ -56,6 +58,9 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
 
   return {
     prepareCloudTrialRuntime: proxy.prepareCloudTrialRuntime,
+    isCloudTrialFastResponseEligible: proxy.isCloudTrialFastResponseEligible,
+    prepareCloudTrialFastResponse: proxy.prepareCloudTrialFastResponse,
+    getFastResponseModel: proxy.getFastResponseModel,
     proxyOpenRouterRequest: proxy.proxyOpenRouterRequest,
     resolveOnboardingConfig: (db: Db, options: { forceRefresh?: boolean } = {}) =>
       resolveEffectiveOnboardingConfig(db, keyStore, options),
@@ -80,12 +85,20 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       companyId: string,
       options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
     ) => getCompanyCloudTrialStatus(db, companyId, keyStore, options),
-    migrateTrialAgents: (
+    migrateTrialAgents: async (
       db: Db,
       companyId: string,
       input: MigrateCloudTrialAgentsInput,
       actor: CloudTrialMigrationActor,
-    ) => migrateCloudTrialAgents(db, companyId, input, actor, keyStore),
+    ) => {
+      const result = await migrateCloudTrialAgents(db, companyId, input, actor, keyStore);
+      const migratedAgentIds = result.agents.map((a) => a.agentId);
+      if (migratedAgentIds.length > 0) {
+        proxy.revokeAgentTokens(companyId, migratedAgentIds);
+      }
+      return result;
+    },
+    revokeAgentTokens: proxy.revokeAgentTokens,
     markExhausted: keyStore.markExhausted,
     probeOpenRouterUsage: keyStore.probeOpenRouterUsage,
     _resetForTests: () => {

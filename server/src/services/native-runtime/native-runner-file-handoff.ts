@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 import {
@@ -36,7 +36,12 @@ import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { issueService } from "../issues.js";
+import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-staged-attachment-diagnostics.js";
 
 export type RemoteWorkspaceFileReader = (input: Pick<NativeRunnerFileHandoffInput, "contentRef" | "byteSize" | "sha256">) => Promise<Buffer>;
 
@@ -90,6 +95,8 @@ export interface NativeRunnerStagedAttachment {
   readonly workspaceRelativePath: string | null;
   readonly runnerLocalPath?: string;
   readonly unavailableReason: string | null;
+  /** Attached to the task itself rather than to a wake comment. */
+  readonly taskAttachment?: true;
 }
 
 export interface NativeRunnerAttachmentStage {
@@ -104,7 +111,8 @@ export type NativeRunnerAttachmentStager = (input: { body: Buffer; contentType?:
 
 export type NativeRunnerAttachmentSource = {
   attachmentId: string;
-  sourceCommentId: string;
+  /** Null only for a wake-staged attachment on the task description. */
+  sourceCommentId: string | null;
   kind: "wake" | "history";
   contentType: string;
   byteSize: number;
@@ -317,6 +325,19 @@ function sameFileIdentity(left: Stats, right: Stats): boolean {
   );
 }
 
+/**
+ * Execution hosts report refused or failed reads in their own words, which
+ * the agent never sees. Give every such failure a stable code it can act on.
+ * Hosts may refuse paths through hidden directories, the common failure.
+ */
+function remoteReadFailure(error: unknown, contentRef: string): Error {
+  if (error instanceof Error && /^paperclip_runner_file_handoff_[a-z_]+(?::|$)/u.test(error.message)) return error;
+  if (path.posix.normalize(contentRef).split("/").some(segment => segment.length > 1 && segment.startsWith(".") && segment !== "..")) {
+    return new Error("paperclip_runner_file_handoff_hidden_path_unreadable: The execution host could not read this file. Its path includes a hidden directory or file name starting with '.'. Copy the file to a visible workspace directory, for example deliverables/, and retry with that contentRef.", { cause: error });
+  }
+  return new Error("paperclip_runner_file_handoff_remote_read_failed: The execution host could not read this file. Check that contentRef names an existing regular file in the task workspace, then retry.", { cause: error });
+}
+
 export async function readVerifiedWorkspaceFile(
   binding: NativeRunnerFileHandoffBinding,
   input: NativeRunnerFileHandoffInput,
@@ -355,7 +376,8 @@ export async function readVerifiedWorkspaceFile(
       || path.posix.normalize(contentRef).startsWith("../")) {
       throw new Error("paperclip_runner_file_handoff_path_denied");
     }
-    const body = await readFile({ contentRef, byteSize: input.byteSize, sha256: expectedSha256 });
+    const body = await readFile({ contentRef, byteSize: input.byteSize, sha256: expectedSha256 })
+      .catch((error: unknown) => { throw remoteReadFailure(error, contentRef); });
     if (body.length !== input.byteSize) throw new Error("paperclip_runner_file_handoff_size_denied");
     if (createHash("sha256").update(body).digest("hex") !== expectedSha256) throw new Error("paperclip_runner_file_handoff_hash_mismatch");
     return { body, contentType, filename, sha256: expectedSha256, title };
@@ -481,6 +503,10 @@ function wakeAttachmentSelections(value: unknown): Array<{
     }
   }
   return selected;
+}
+
+function taskAttachmentMarker(row: { issueCommentId: string | null }) {
+  return row.issueCommentId === null ? { taskAttachment: true as const } : {};
 }
 
 async function ensurePrivateStagingDirectory(
@@ -835,6 +861,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       contextSnapshot: heartbeatRuns.contextSnapshot,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
+      issueSourceTrust: issues.sourceTrust,
     })
     .from(heartbeatRuns)
     .innerJoin(
@@ -873,7 +900,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       run.agentStatus,
     )
   ) {
-    throw new Error("paperclip_runner_attachment_staging_not_authorized");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED);
   }
   const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
   const nativeReview = reviewContext
@@ -885,11 +912,53 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       })
     : null;
   if (run.assigneeAgentId !== input.binding.agentId && !nativeReview) {
-    throw new Error("paperclip_runner_attachment_staging_not_authorized");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED);
   }
-  const selections = wakeAttachmentSelections(run.contextSnapshot);
+  const selections: Array<{ readonly id: string; readonly commentId: string | null }> =
+    wakeAttachmentSelections(run.contextSnapshot);
   if (selections.length > MAX_NATIVE_STAGED_ATTACHMENTS) {
-    throw new Error("paperclip_runner_attachment_staging_count_denied");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED);
+  }
+  // Files a person attached to the task itself (usually description
+  // screenshots) are part of every turn's assignment, but no wake comment
+  // carries them. Stage them after the current wake's files, within the same
+  // per-run limit. Unbound comment-composer uploads and system files also have
+  // no comment, so a row qualifies only when it is marked issue-level or the
+  // saved description links to it (files saved before the marker existed).
+  // Only files a person uploaded qualify: an agent, including a low-trust one,
+  // can mark or link its own upload, and agent files carry no per-file trust.
+  const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
+  if (remaining > 0 && !isLowTrustQuarantined(run.issueSourceTrust)) {
+    const taskAttachments = await input.db
+      .select({ id: issueAttachments.id })
+      .from(issueAttachments)
+      .innerJoin(
+        issues,
+        and(eq(issues.id, issueAttachments.issueId), eq(issues.companyId, issueAttachments.companyId)),
+      )
+      .innerJoin(
+        assets,
+        and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, issueAttachments.companyId)),
+      )
+      .where(
+        and(
+          eq(issueAttachments.companyId, input.binding.companyId),
+          eq(issueAttachments.issueId, input.binding.issueId),
+          isNull(issueAttachments.issueCommentId),
+          isNotNull(assets.createdByUserId),
+          isNull(assets.createdByAgentId),
+          or(
+            eq(issueAttachments.issueLevel, true),
+            sql`strpos(coalesce(${issues.description}, ''), '/api/attachments/' || ${issueAttachments.id}::text || '/content') > 0`,
+            sql`strpos(coalesce(${issues.description}, ''), '/api/assets/' || ${issueAttachments.assetId}::text || '/content') > 0`,
+          ),
+        ),
+      )
+      .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id))
+      .limit(remaining);
+    for (const attachment of taskAttachments) {
+      selections.push({ id: attachment.id, commentId: null });
+    }
   }
   return selections;
 }
@@ -1013,6 +1082,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row?.byteSize ?? 0,
           workspaceRelativePath: null,
           unavailableReason: "remote_workspace_staging_unsupported",
+          ...taskAttachmentMarker({ issueCommentId: selection.commentId }),
         };
       }),
       cleanup: async () => undefined,
@@ -1036,6 +1106,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: 0,
           workspaceRelativePath: null,
           unavailableReason: "attachment_binding_unavailable",
+          ...taskAttachmentMarker({ issueCommentId: selection.commentId }),
         });
         continue;
       }
@@ -1053,6 +1124,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
             id: row.id, filename: row.filename?.trim() || "attachment",
             contentType: row.contentType, byteSize: row.byteSize,
             workspaceRelativePath: null, runnerLocalPath, unavailableReason: null,
+            ...taskAttachmentMarker(row),
           });
           continue;
         }
@@ -1075,6 +1147,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row.byteSize,
           workspaceRelativePath: written.relativePath,
           unavailableReason: null,
+          ...taskAttachmentMarker(row),
         });
       } catch {
         staged.push({
@@ -1084,6 +1157,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           byteSize: row.byteSize,
           workspaceRelativePath: null,
           unavailableReason: "attachment_staging_failed",
+          ...taskAttachmentMarker(row),
         });
       }
     }
@@ -1130,6 +1204,7 @@ export function renderNativeRunnerStagedAttachmentPrompt(
         workspaceRelativePath: attachment.workspaceRelativePath,
         runnerLocalPath: attachment.runnerLocalPath,
         unavailableReason: attachment.unavailableReason,
+        taskAttachment: attachment.taskAttachment,
       })}`,
     );
   }

@@ -11,6 +11,10 @@ export const chatVoicePhoneLines = pgTable("chat_voice_phone_lines", {
   enabled: boolean("enabled").notNull().default(false),
   guestIntake: boolean("guest_intake").notNull().default(false),
   lowTrustEnvironmentId: uuid("low_trust_environment_id").references(() => environments.id),
+  callerAllowlistEnabled: boolean("caller_allowlist_enabled").notNull().default(true),
+  allowedCallerNumbers: text("allowed_caller_numbers").array().notNull().default(sql`'{}'::text[]`),
+  configuredByUserId: text("configured_by_user_id"),
+  configuredByAuthority: text("configured_by_authority").$type<"member" | "instance_admin" | "local_board">(),
   updatedAt: timestamp("updated_at", {withTimezone: true}).notNull().defaultNow(),
 }, t => [
   unique("chat_voice_phone_lines_number_uq").on(t.providerNumberId),

@@ -54,16 +54,33 @@ export async function assertChatTaskCreationAccess(
   if (!decision.allowed) throw forbidden(decision.explanation);
 }
 
+export function normalizeChatExecutionDefaultsForProvider(
+  provider: string,
+  defaults: ChatExecutionDefaults | null | undefined,
+): ChatExecutionDefaults | null {
+  if (defaults == null) return null;
+  const normalized: ChatExecutionDefaults = {
+    ...(defaults.projectId !== undefined ? { projectId: defaults.projectId } : {}),
+    ...(provider !== "github" && defaults.workspace !== undefined ? { workspace: defaults.workspace } : {}),
+  };
+  return Object.keys(normalized).length > 0 ? normalized : null;
+}
+
 export function resolveChatExecutionDefaults(
+  provider: string,
   endpoint: ChatExecutionDefaults | null | undefined,
   resource: ChatExecutionDefaults | null | undefined,
 ): ChatExecutionDefaults {
   const base = chatExecutionDefaultsSchema.parse(endpoint ?? {});
   const override = chatExecutionDefaultsSchema.parse(resource ?? {});
-  return {
+  const resolved: ChatExecutionDefaults = {
     ...(base.projectId !== undefined ? { projectId: base.projectId } : {}),
     ...(base.workspace !== undefined ? { workspace: base.workspace } : {}),
     ...(override.projectId !== undefined ? { projectId: override.projectId } : {}),
     ...(override.workspace !== undefined ? { workspace: override.workspace } : {}),
   };
+  if (provider === "github") {
+    delete resolved.workspace;
+  }
+  return resolved;
 }

@@ -17,11 +17,12 @@ use sha2::{Digest, Sha256};
 
 use crate::acpx_provider_capabilities::{run_attachment_policy, RunAttachmentPolicy};
 use crate::acpx_provider_session::{
-    goal_is_dormant, AcpxPermissionMode, AcpxProviderRuntimePolicy, AcpxProviderSession,
-    AcpxProviderSessionConfig, AcpxProviderSessionIdentity, AcpxTurnControlCapabilities,
+    goal_is_dormant, validate_session_open_frame_budget, AcpxPermissionMode,
+    AcpxProviderRuntimePolicy, AcpxProviderSession, AcpxProviderSessionConfig,
+    AcpxProviderSessionIdentity, AcpxSessionOpenFrameParams, AcpxTurnControlCapabilities,
     PiThinkingLevel,
 };
-use crate::acpx_sidecar_transport::AcpxSidecarTransportConfig;
+use crate::acpx_sidecar_transport::{AcpxSidecarTransport, AcpxSidecarTransportConfig};
 use crate::acpx_turn_dispatch::{read_turn_dispatch_journal, TurnDispatchEvidence};
 #[cfg(test)]
 use crate::durable::QualifiedLaunchArtifact;
@@ -68,7 +69,7 @@ fn bounded_turn_timing(response: &Value, elapsed: Duration) -> Value {
     Value::Object(receipt)
 }
 
-fn is_reserved_terminal_operation_id(operation_id: &str) -> bool {
+pub(crate) fn is_reserved_terminal_operation_id(operation_id: &str) -> bool {
     matches!(operation_id, "paperclip_finish" | "paperclip_block")
 }
 use crate::stable_identity::{is_stable_id, DURABLE_STABLE_ID_CHARS};
@@ -80,6 +81,7 @@ const MAX_PENDING_EVENTS: usize = 8_320;
 // Matches the bounded number of pending ACPX tool calls.
 const MAX_OPEN_SEMANTIC_CALLS: usize = 4_096;
 const MAX_EVENTS_PER_POLL: usize = 128;
+const LIVE_REQUEST_SNAPSHOT_TIME_LIMIT: Duration = Duration::from_secs(5);
 const PROVIDER_LIFETIME_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVIDER_LIFETIME_CONFIRMATION_RETRY: Duration = Duration::from_millis(10);
 
@@ -328,8 +330,10 @@ impl AcpxProviderDescriptor {
     }
 
     fn supports_host_parking(&self) -> bool {
-        matches!(self.agent.as_str(), "codex" | "claude")
-            && self.names_qualified_release()
+        matches!(
+            self.agent.as_str(),
+            "codex" | "claude" | "antigravity" | "grok"
+        ) && self.names_qualified_release()
             && crate::acpx_candidate_admission::release_profile(&self.agent)
                 .is_some_and(|profile| !profile.qualification_pending)
     }
@@ -421,11 +425,86 @@ impl AcpxProviderDescriptor {
         Ok(())
     }
 
+    fn provider_tool_set(
+        tool_set: &AuthorizedToolSet,
+    ) -> Result<AuthorizedToolSet, DurableRunnerError> {
+        // Keep the controller's full authority catalog durable so terminal
+        // semantic results can be correlated through the reserved bridge.
+        // The ACPX provider session receives only dynamic operations: its
+        // reserved finish/block contract is runner-owned and validated by
+        // AcpxProviderSession itself.
+        let provider_operations = tool_set
+            .operations
+            .iter()
+            .filter(|tool| !is_reserved_terminal_operation_id(&tool.operation_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(AuthorizedToolSet {
+            schema: tool_set.schema.clone(),
+            schema_version: tool_set.schema_version,
+            catalog_digest: authorized_tool_catalog_digest(&provider_operations).map_err(
+                |error| {
+                    DurableRunnerError::invalid(format!(
+                        "ACPX provider tool catalog is invalid: {error}"
+                    ))
+                },
+            )?,
+            operations: provider_operations,
+        })
+    }
+
+    fn validate_session_open_frame_budget(
+        &self,
+        tool_set: &AuthorizedToolSet,
+        expected_identity: Option<&AcpxProviderSessionIdentity>,
+        candidate_admission: Option<&crate::acpx_candidate_admission::AcpxCandidateAdmission>,
+    ) -> Result<(), DurableRunnerError> {
+        let provider_tool_set = Self::provider_tool_set(tool_set)?;
+        let system_instructions = crate::task_memory::instructions_with_memory_note(
+            &self.instructions,
+            crate::acpx_provider_session::MAX_SYSTEM_INSTRUCTIONS_BYTES,
+        );
+        validate_session_open_frame_budget(&AcpxSessionOpenFrameParams {
+            runtime_directory: &self.runtime_directory,
+            harness_state_directory: self.harness_state_directory.as_deref(),
+            normalized_session_id: &self.normalized_session_id,
+            working_directory: Path::new(&self.cwd),
+            agent: &self.agent,
+            model: &self.model,
+            permission_mode: self.permission_mode,
+            permission_mode_pinned: self.permission_mode_pinned,
+            provider_policy: self.provider_policy.as_ref(),
+            system_instructions: system_instructions.as_ref(),
+            runtime_context: &self.runtime_context,
+            tool_set: &provider_tool_set,
+            expected_identity,
+            candidate_admission,
+            claude_effort: self.claude_effort.as_deref(),
+            grok_effort: self.grok_effort.as_deref(),
+            grok_disable_web_search: self.grok_disable_web_search,
+            pi_thinking_level: self.pi_thinking_level,
+            mode: self.mode.as_deref(),
+        })
+        .map(|_| ())
+        .map_err(|error| DurableRunnerError::invalid(error.to_string()))
+    }
+
     fn session_config(
         &self,
         tool_set: AuthorizedToolSet,
         expected_identity: Option<AcpxProviderSessionIdentity>,
         launch_profile: Option<&AcpxLaunchProfile>,
+    ) -> Result<AcpxProviderSessionConfig, DurableRunnerError> {
+        let transport = self.verified_transport(launch_profile)?;
+        self.session_config_with_transport(tool_set, expected_identity, launch_profile, transport)
+    }
+
+    fn session_config_with_transport(
+        &self,
+        tool_set: AuthorizedToolSet,
+        expected_identity: Option<AcpxProviderSessionIdentity>,
+        launch_profile: Option<&AcpxLaunchProfile>,
+        transport: AcpxSidecarTransportConfig,
     ) -> Result<AcpxProviderSessionConfig, DurableRunnerError> {
         let candidate_admission =
             launch_profile.and_then(|profile| profile.candidate_admission.clone());
@@ -440,29 +519,7 @@ impl AcpxProviderDescriptor {
                 .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
         }
         secure_directory(&self.runtime_directory, "ACPX runtime")?;
-        let transport = self.verified_transport(launch_profile)?;
-        // Keep the controller's full authority catalog durable so terminal
-        // semantic results can be correlated through the reserved bridge.
-        // The ACPX provider session receives only dynamic operations: its
-        // reserved finish/block contract is runner-owned and validated by
-        // AcpxProviderSession itself.
-        let provider_operations = tool_set
-            .operations
-            .into_iter()
-            .filter(|tool| !is_reserved_terminal_operation_id(&tool.operation_id))
-            .collect::<Vec<_>>();
-        let provider_tool_set = AuthorizedToolSet {
-            schema: tool_set.schema.clone(),
-            schema_version: tool_set.schema_version,
-            catalog_digest: authorized_tool_catalog_digest(&provider_operations).map_err(
-                |error| {
-                    DurableRunnerError::invalid(format!(
-                        "ACPX provider tool catalog is invalid: {error}"
-                    ))
-                },
-            )?,
-            operations: provider_operations,
-        };
+        let provider_tool_set = Self::provider_tool_set(&tool_set)?;
         Ok(AcpxProviderSessionConfig {
             candidate_admission,
             transport,
@@ -1044,11 +1101,19 @@ fn attested_pending_runtime_requests(
         .collect()
 }
 
+struct PrefetchedSidecar {
+    agent: String,
+    launch_profile_digest: String,
+    transport_config: AcpxSidecarTransportConfig,
+    transport: AcpxSidecarTransport,
+}
+
 pub struct AcpxCommandExecutor {
     state_dir: PathBuf,
     context: AcpxEventProjectionContext,
     state: Option<AcpxDurableState>,
     session: Option<AcpxProviderSession>,
+    prefetched_sidecar: Option<PrefetchedSidecar>,
     restore_checked: bool,
     restore_error: Option<DurableRunnerError>,
     persistence_error: Option<DurableRunnerError>,
@@ -1104,6 +1169,7 @@ impl AcpxCommandExecutor {
             },
             state: None,
             session: None,
+            prefetched_sidecar: None,
             restore_checked: false,
             recovery_pending_effects: None,
             parked_relaunch: false,
@@ -1618,26 +1684,86 @@ impl AcpxCommandExecutor {
         Ok(true)
     }
 
-    fn start_session(&self, recovering: bool) -> Result<AcpxProviderSession, DurableRunnerError> {
+    fn discard_prefetched_sidecar(&mut self) {
+        if let Some(mut prefetched) = self.prefetched_sidecar.take() {
+            let _ = prefetched.transport.shutdown();
+        }
+    }
+
+    fn take_prefetched_sidecar(
+        &mut self,
+        agent: &str,
+        launch_profile_digest: &str,
+        recovering: bool,
+    ) -> Option<(AcpxSidecarTransportConfig, AcpxSidecarTransport)> {
+        let mut prefetched = self.prefetched_sidecar.take()?;
+        if !recovering
+            && prefetched.agent == agent
+            && prefetched.launch_profile_digest == launch_profile_digest
+        {
+            return Some((prefetched.transport_config, prefetched.transport));
+        }
+        let _ = prefetched.transport.shutdown();
+        None
+    }
+
+    fn start_session(
+        &mut self,
+        recovering: bool,
+    ) -> Result<AcpxProviderSession, DurableRunnerError> {
+        let (agent, launch_profile_digest) = {
+            let state = self.state.as_ref().ok_or_else(|| {
+                DurableRunnerError::invalid("ACPX provider has not been prepared")
+            })?;
+            (
+                state.descriptor.agent.clone(),
+                state.launch_profile_digest.clone(),
+            )
+        };
+        let prefetched = self.take_prefetched_sidecar(&agent, &launch_profile_digest, recovering);
         let state = self
             .state
             .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("ACPX provider has not been prepared"))?;
-        self.start_session_from(state, recovering)
+        self.start_session_from(state, recovering, prefetched)
     }
 
     fn start_session_from(
         &self,
         state: &AcpxDurableState,
         recovering: bool,
+        prefetched: Option<(AcpxSidecarTransportConfig, AcpxSidecarTransport)>,
     ) -> Result<AcpxProviderSession, DurableRunnerError> {
         let expected = recovering.then(|| state.identity.clone()).flatten();
-        let config = state.descriptor.session_config(
-            state.tool_set.clone(),
-            expected,
-            self.launch_profile.as_ref(),
-        )?;
-        let mut session = AcpxProviderSession::start(&config).map_err(|error| {
+        let (config, prefetched_transport) = match prefetched {
+            Some((transport_config, mut transport)) => {
+                match state.descriptor.session_config_with_transport(
+                    state.tool_set.clone(),
+                    expected,
+                    self.launch_profile.as_ref(),
+                    transport_config,
+                ) {
+                    Ok(config) => (config, Some(transport)),
+                    Err(error) => {
+                        let _ = transport.shutdown();
+                        return Err(error);
+                    }
+                }
+            }
+            None => (
+                state.descriptor.session_config(
+                    state.tool_set.clone(),
+                    expected,
+                    self.launch_profile.as_ref(),
+                )?,
+                None,
+            ),
+        };
+        let started = match prefetched_transport {
+            Some(transport) => AcpxProviderSession::start_with_transport(&config, transport),
+            None => AcpxProviderSession::start(&config),
+        };
+        let mut session = started.map_err(|error| {
             let incompatible = recovering && saved_state_reload_refused(&error);
             let failure =
                 DurableRunnerError::invalid(format!("failed to start ACPX provider: {error}"))
@@ -1800,6 +1926,11 @@ impl AcpxCommandExecutor {
                 .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
         }
         let tool_set = authorized_tool_set(payload)?;
+        descriptor.validate_session_open_frame_budget(
+            &tool_set,
+            None,
+            self.candidate_admission(),
+        )?;
         let launch_profile_digest = self.launch_profile_digest()?;
         if let Some(state) = self.state.as_ref() {
             if state.descriptor != descriptor || state.tool_set != tool_set {
@@ -1813,12 +1944,39 @@ impl AcpxCommandExecutor {
                 ));
             }
         } else {
+            let prefetch_agent = descriptor.agent.clone();
+            let prefetch_transport_config =
+                if self.session.is_none() && self.prefetched_sidecar.is_none() {
+                    descriptor
+                        .verified_transport(self.launch_profile.as_ref())
+                        .ok()
+                } else {
+                    None
+                };
             self.state = Some(AcpxDurableState::new(
                 descriptor,
                 tool_set,
-                launch_profile_digest,
+                launch_profile_digest.clone(),
             ));
-            self.save_state()?;
+            // Overlap non-blocking Node.js sidecar cold boot with durable state
+            // persistence and the run.prepare reply round-trip. Any prefetch
+            // failure stays silent so session.open surfaces canonical errors.
+            if let Some(transport_config) = prefetch_transport_config {
+                if let Ok(transport) =
+                    AcpxSidecarTransport::start_for_agent(&transport_config, &prefetch_agent)
+                {
+                    self.prefetched_sidecar = Some(PrefetchedSidecar {
+                        agent: prefetch_agent,
+                        launch_profile_digest,
+                        transport_config,
+                        transport,
+                    });
+                }
+            }
+            if let Err(error) = self.save_state() {
+                self.discard_prefetched_sidecar();
+                return Err(error);
+            }
         }
         Ok(CommandExecution::result(json!({
             "status": "prepared",
@@ -1828,6 +1986,7 @@ impl AcpxCommandExecutor {
     }
 
     fn attach_run(&mut self, payload: &Value) -> Result<(), DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if self
             .candidate_admission()
             .is_some_and(|admission| admission.agent == "antigravity")
@@ -1933,6 +2092,13 @@ impl AcpxCommandExecutor {
             .state
             .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("ACPX provider has not been prepared"))?;
+        descriptor.validate_session_open_frame_budget(
+            &tool_set,
+            state.identity.as_ref(),
+            next_candidate
+                .as_ref()
+                .or_else(|| self.candidate_admission()),
+        )?;
         // The controller attaches with the payload it saved before an upgrade
         // moved the install. A launch of the same shape names the same files;
         // the runner-owned qualified profile says where they live now.
@@ -1986,12 +2152,22 @@ impl AcpxCommandExecutor {
             durable_descriptor.instructions = previous_descriptor.instructions.clone();
             durable_descriptor.runtime_context = previous_descriptor.runtime_context.clone();
         }
-        if !settled_checkpoint_blockers(state).is_empty()
-            || durable_descriptor != previous_descriptor
-        {
+        if !settled_checkpoint_blockers(state).is_empty() {
             return Err(DurableRunnerError::invalid(
                 "run.attach requires the same settled ACPX provider profile and session",
             ));
+        }
+        if durable_descriptor != previous_descriptor {
+            // The saved conversation is settled: no turn, provider exit or
+            // event is in flight. Its provider profile differs from this
+            // attachment's (a deploy or a configuration change), so this
+            // build cannot resume it, and retrying refuses the same way.
+            // Name the class so the controller can continue the task in a
+            // fresh provider session instead of leaving it for a person.
+            return Err(DurableRunnerError::invalid(
+                "run.attach requires the same settled ACPX provider profile and session",
+            )
+            .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let different_run = state.descriptor.run_id != attachment_context.run_id;
         if !self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some()) {
@@ -2040,7 +2216,7 @@ impl AcpxCommandExecutor {
             state.turn_end_restart_failed_run = None;
         }
         let saved = if self.parked_relaunch {
-            let session = self.start_session_from(&state, true)?;
+            let session = self.start_session_from(&state, true, None)?;
             self.commit_staged_state(state)?;
             self.session = Some(session);
             Ok(())
@@ -2113,8 +2289,19 @@ impl AcpxCommandExecutor {
         state.turn_controls = turn_controls;
         let payload =
             session_event_payload(&state.descriptor, &identity, process_id, turn_controls);
-        let goal = self.goal_control("session.goal.get", &json!({}))?;
-        self.save_state()?;
+        // Reuse the goal projection returned inline by session.open when
+        // available to avoid an extra sidecar IPC round-trip. Both paths call
+        // accept_goal_projection, which persists the updated durable state once.
+        let initial_goal = self
+            .session
+            .as_mut()
+            .and_then(AcpxProviderSession::take_initial_goal);
+        let goal = match initial_goal {
+            Some(projection) => {
+                self.accept_goal_projection("session.goal.get", &json!({}), projection)?
+            }
+            None => self.goal_control("session.goal.get", &json!({}))?,
+        };
         let mut result = json!({
             "status": if resumed { "resumed" } else { "started" },
             "provider": "acpx",
@@ -2696,6 +2883,8 @@ impl AcpxCommandExecutor {
             .as_mut()
             .expect("ACPX state remains available after provider termination");
         state.provider_exit_unconfirmed = false;
+        let open = std::mem::take(&mut state.open_semantic_calls);
+        state.retired_semantic_calls.extend(open);
         if let Err(error) = self.save_state() {
             self.state
                 .as_mut()
@@ -2849,11 +3038,25 @@ impl AcpxCommandExecutor {
     }
 
     fn snapshot_live_requests(&mut self) -> Result<CommandExecution, DurableRunnerError> {
-        let session = self.session.as_mut().ok_or_else(|| {
+        let deadline = Instant::now() + LIVE_REQUEST_SNAPSHOT_TIME_LIMIT;
+        let live_requests = loop {
+            let session = self.session.as_mut().ok_or_else(|| {
+                DurableRunnerError::invalid("ACPX request snapshot requires the surviving provider")
+            })?;
+            let live_requests = session.read_live_request_snapshot().map_err(|error| {
+                DurableRunnerError::invalid(format!("ACPX live request snapshot failed: {error}"))
+            })?;
+            if let Some(live_requests) = live_requests {
+                break live_requests;
+            }
+            if Instant::now() >= deadline || !self.retain_buffered_provider_events()? {
+                return Err(DurableRunnerError::invalid(
+                    "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
+                ));
+            }
+        };
+        let session = self.session.as_ref().ok_or_else(|| {
             DurableRunnerError::invalid("ACPX request snapshot requires the surviving provider")
-        })?;
-        let live_requests = session.verify_live_request_snapshot().map_err(|error| {
-            DurableRunnerError::invalid(format!("ACPX live request snapshot failed: {error}"))
         })?;
         let state = self
             .state
@@ -2883,6 +3086,7 @@ impl AcpxCommandExecutor {
     }
 
     fn close_session(&mut self, reason: &str) -> Result<CommandExecution, DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if let Some(session) = self.session.as_mut() {
             session.shutdown(reason).map_err(|error| {
                 DurableRunnerError::invalid(format!("failed to stop ACPX provider: {error}"))
@@ -2913,6 +3117,7 @@ impl AcpxCommandExecutor {
     }
 
     fn suspend(&mut self) -> Result<CommandExecution, DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if self
             .candidate_admission()
             .is_some_and(|admission| admission.agent == "antigravity")
@@ -2978,28 +3183,30 @@ impl AcpxCommandExecutor {
         self.poll_provider_events(MAX_EVENTS_PER_POLL, disconnected)
     }
 
-    fn retain_buffered_provider_events(&mut self) -> Result<(), DurableRunnerError> {
+    fn retain_buffered_provider_events(&mut self) -> Result<bool, DurableRunnerError> {
         if self
             .session
             .as_ref()
             .is_some_and(AcpxProviderSession::awaits_next_turn)
         {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(session) = self.session.as_mut() {
             session.settle_park_observation().map_err(|error| {
                 DurableRunnerError::invalid(format!("ACPX observation settlement failed: {error}"))
             })?;
         }
+        let mut processed = false;
         loop {
             let count = self
                 .session
                 .as_ref()
                 .map_or(0, AcpxProviderSession::buffered_event_count);
             if count == 0 {
-                return Ok(());
+                return Ok(processed);
             }
             self.poll_provider_events(count.min(MAX_EVENTS_PER_POLL), false)?;
+            processed = true;
         }
     }
 
@@ -3292,6 +3499,12 @@ fn goal_terminal_disposition<'a>(
     }
 }
 
+impl Drop for AcpxCommandExecutor {
+    fn drop(&mut self) {
+        self.discard_prefetched_sidecar();
+    }
+}
+
 impl CommandExecutor for AcpxCommandExecutor {
     /// A restored session keeps durable receipts for the lost turn's calls.
     /// Acknowledging one is idempotent and never reaches the provider or the
@@ -3310,16 +3523,8 @@ impl CommandExecutor for AcpxCommandExecutor {
         let Some(state) = self.state.as_ref() else {
             return Ok(false);
         };
-        if !state.descriptor.supports_host_parking()
+        if !self.host_parkable_settled_state(state)
             || self.session.is_none()
-            || state.lifecycle != "session_open"
-            || state.provider_exit_unconfirmed
-            || state.descriptor.run_id != self.context.run_id
-            || state.identity.is_none()
-            || state.active_turn_id.is_some()
-            || !state.pending_events.is_empty()
-            || !state.pending_runtime_requests.is_empty()
-            || (!state.goal_projection.is_null() && !goal_is_dormant(&state.goal_projection))
             || state.provider_turn_wait.is_some()
             || self.candidate_admission().is_some()
         {
@@ -3538,6 +3743,7 @@ impl CommandExecutor for AcpxCommandExecutor {
     }
 
     fn shutdown(&mut self) -> Result<(), DurableRunnerError> {
+        self.discard_prefetched_sidecar();
         if let Some(error) = self.persistence_error.clone() {
             // Reap our owned process even when durable cleanup is uncertain,
             // but do not overwrite the last atomic snapshot or claim success.
@@ -3699,12 +3905,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn temporary_directory(label: &str) -> PathBuf {
+        static NEXT_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory = std::env::temp_dir().join(format!(
-            "paperclip-acpx-backend-{label}-{}-{nonce}",
+            "paperclip-acpx-backend-{label}-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&directory).unwrap();
@@ -4303,6 +4511,52 @@ mod tests {
     }
 
     #[test]
+    fn prepare_rejects_session_open_payload_exceeding_frame_limit() {
+        let directory = temporary_directory("acpx-prepare-frame-budget");
+        let profile = AcpxLaunchProfile {
+            candidate_admission: None,
+            authority_digest: format!("sha256:{}", "a".repeat(64)),
+            command: PathBuf::from("/qualified/node"),
+            args: vec!["/qualified/acpx-sidecar.js".to_owned()],
+            artifacts: Vec::new(),
+        };
+        let config = test_config(&directory, Some(profile));
+        let mut executor = AcpxCommandExecutor::with_runner_config(&directory, &config);
+        let mut provider = descriptor("claude");
+        provider["instructions"] = json!("x".repeat(950 * 1024));
+        let skills = (0..300)
+            .map(|index| {
+                json!({
+                    "key": format!("company/skill-{index:03}"),
+                    "slug": format!("skill-{index:03}"),
+                    "runtimeName": format!("skill-{index:03}"),
+                    "bundle": {
+                        "rootPath": format!("/var/lib/paperclip/runtime-assets/bundles/{index:064x}"),
+                        "entryPath": "SKILL.md",
+                        "digest": format!("sha256:{index:064x}"),
+                        "fileCount": 4,
+                        "byteSize": 2048
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        provider["runtimeContext"] = json!({
+            "schema": "paperclip.native-runtime-context.v1",
+            "skills": skills,
+        });
+        let error = executor
+            .prepare(&json!({ "provider": provider }))
+            .expect_err("run.prepare must reject payloads whose session.open frame exceeds 1 MiB")
+            .to_string();
+        assert!(
+            error.contains("frame limit"),
+            "expected frame limit error, got: {error}"
+        );
+        assert!(!executor.state_path().exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn authoritative_clear_fences_queued_and_unsequenced_goal_notifications() {
         assert!(!goal_notification_is_newer(Some(3), Some(4)));
         assert!(!goal_notification_is_newer(Some(4), Some(4)));
@@ -4514,7 +4768,7 @@ mod tests {
         value["agentServerPackage"] = json!("pi-acp");
         value["agentServerVersion"] = json!("0.0.33");
         value["agentRuntimePackage"] = json!("@earendil-works/pi-coding-agent");
-        value["agentRuntimeVersion"] = json!("1.0.0");
+        value["agentRuntimeVersion"] = json!("1.7.0");
         value["piThinkingLevel"] = json!("low");
         value["providerPolicy"] = json!({"readOnly": true});
         value["commandDigest"] = json!(current_digest);
@@ -4523,7 +4777,7 @@ mod tests {
 
         // The last source-bound Pi identity is refused.
         value["commandDigest"] =
-            json!("sha256:faafb66c09c1efc7eb4eda6baaa5813c975e8a992f9cd333687695aa5522d7dc");
+            json!("sha256:42e186b921f36accf3087cf64986a88346dcdb0bdf78c2ef44a2c4f8abd3453a");
         let rejected: AcpxProviderDescriptor = serde_json::from_value(value).unwrap();
         assert!(rejected.validate(&context()).is_err());
     }
@@ -5242,6 +5496,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn antigravity_attachment_rotates_only_authenticated_asset_paths() {
+        authenticated_run_grant_attachment("antigravity");
+    }
+
+    #[cfg(unix)]
     fn authenticated_run_grant_attachment(agent: &str) {
         let directory = temporary_directory(&format!("{agent}-cross-run-attach"));
         let runtime = directory.join("runtime");
@@ -5290,7 +5550,7 @@ mod tests {
             "mcp": {"assignmentSetId": "assignment-1", "digest": "e".repeat(64), "bindingId": "old-run-binding"},
             "futurePolicy": {"companyId": "company-1"},
         });
-        if matches!(agent, "claude" | "grok" | "codex") {
+        if matches!(agent, "claude" | "grok" | "codex" | "antigravity") {
             descriptor_value["instructions"] = json!(format!(
                 "Pinned prompt. Custom entry mentioning /old-bundle.\n\n{}",
                 registered_asset_suffix(&descriptor_value["runtimeContext"]).unwrap()
@@ -5427,7 +5687,7 @@ mod tests {
             json!("/new-bundle");
         descriptor_value["runtimeContext"]["skills"][0]["bundle"]["rootPath"] = json!("/new-skill");
         descriptor_value["runtimeContext"]["mcp"]["bindingId"] = json!("new-run-binding");
-        if matches!(agent, "claude" | "grok" | "codex") {
+        if matches!(agent, "claude" | "grok" | "codex" | "antigravity") {
             descriptor_value["instructions"] = json!(format!(
                 "Pinned prompt. Custom entry mentioning /old-bundle.\n\n{}",
                 registered_asset_suffix(&descriptor_value["runtimeContext"]).unwrap()
@@ -6163,6 +6423,9 @@ mod tests {
         assert!(attach_error
             .to_string()
             .contains("requires the same settled ACPX provider profile and session"));
+        // An unconfirmed provider exit may still own work; the controller must
+        // not replace this conversation automatically.
+        assert_eq!(attach_error.classification(), None);
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
         let cleanup = std::thread::spawn(move || {
@@ -7571,7 +7834,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    // The previous release bundled Agent SDK 0.3.286 and Codex 0.160.0 behind
+    // The previous release bundled Agent SDK 0.3.328 and Codex 0.160.0 behind
     // the same bridge command digests. A runner that bundles a newer runtime
     // cannot restore a session that runtime saved, whether the session was
     // settled or a deploy landed mid-turn. Restore refuses it by name, opens no
@@ -7581,14 +7844,14 @@ mod tests {
     #[test]
     fn a_session_saved_by_the_previous_agent_runtime_is_refused_by_name() {
         let mut cases = Vec::new();
-        for (agent, runtime) in [("claude", "0.3.286"), ("codex", "0.160.0")] {
+        for (agent, runtime) in [("claude", "0.3.328"), ("codex", "0.160.0")] {
             let (directory, config, _, _) =
                 settled_session_after_runner_upgrade(&format!("previous-runtime-{agent}"), agent);
             cases.push((agent, runtime, directory, config));
         }
         let (directory, config, _) =
             interrupted_turn_after_runner_upgrade("previous-runtime-mid-turn");
-        cases.push(("claude mid-turn", "0.3.286", directory, config));
+        cases.push(("claude mid-turn", "0.3.328", directory, config));
         for (label, runtime, directory, config) in cases {
             let state_path = directory.join(ACPX_PROVIDER_STATE_FILE);
             let mut prior: AcpxDurableState =
