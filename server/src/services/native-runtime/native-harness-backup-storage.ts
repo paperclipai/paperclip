@@ -28,6 +28,7 @@ import type { SettledControllerArchiveOwner } from "./native-controller-archive-
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { attachNativeHarnessRestoreProgress, type NativeHarnessRestoreProgress } from "./native-harness-restore-diagnostics.js";
+import type { ArtifactRestoreScope } from "./native-provider-artifact-restore.js";
 
 const SCHEMA = "paperclip.native-harness-object.v1";
 type Binding = { companyId: string; scopeDigest: string; id: string };
@@ -430,7 +431,17 @@ export async function restoreDurableNativeHarnessBackup(input: {
     return await withDownloadProgressDeadline(input, (storage, signal) => {
       if (signal?.aborted) atAbort = { ...progress };
       else signal?.addEventListener("abort", () => { atAbort = { ...progress }; }, { once: true });
-      return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
+      const artifactRestoreScope: ArtifactRestoreScope = {
+        storage: input.storage,
+        idleTimeoutMs: input.downloadIdleTimeoutMs,
+        callerCancelled: () => {
+          if (!signal?.aborted) return false;
+          const reason: unknown = signal.reason;
+          return (input.signal?.aborted === true && reason === input.signal.reason)
+            || (reason instanceof Error && reason.message === NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED);
+        },
+      };
+      return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress, artifactRestoreScope });
     });
   } catch (error) {
     attachNativeHarnessRestoreProgress(error, atAbort ?? progress);
@@ -442,6 +453,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
   progress: NativeHarnessRestoreProgress;
+  artifactRestoreScope: ArtifactRestoreScope;
 }): Promise<boolean> {
   const { progress } = input;
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
