@@ -182,7 +182,6 @@ test("saved hire result waits for client navigation before reloading", async ({ 
   const path = "/QA/issues/QA-2";
   await page.route(origin + "/**", route => route.fulfill({
     contentType: "text/html",
-    // Only a reload at the task URL can render the saved title.
     body: new URL(route.request().url()).pathname === path
       ? '<div data-testid="issue-detail-header"><h2>Saved review</h2></div>'
       : `<div id="comment-reply"><a href="${path}" onclick="event.preventDefault();

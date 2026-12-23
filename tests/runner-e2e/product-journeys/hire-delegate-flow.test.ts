@@ -230,6 +230,15 @@ it("waits for reloaded replies and links, then clicks and reloads the exact save
     { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 3000, { companyId: "company", chatId: "chat", runId: "callback" })).toBe(true);
   expect(visibleReads).toBe(4); expect(linkReads).toBe(2); expect(clicks).toBe(1); expect(reloads).toBe(1);
 });
+it("keeps the browser error when a saved hire result click fails", async () => {
+  const cause = new Error("detached link");
+  const link = { evaluateAll: async () => ["/QA/issues/QA-2"], first: () => ({ click: async () => { throw cause; } }) };
+  const page = { locator: () => ({ isVisible: async () => true, locator: () => link }) };
+  const comment = { id: "saved", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" };
+  await expect(openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
+    { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 3000,
+    { companyId: "company", chatId: "chat", runId: "callback" })).rejects.toMatchObject({ code: "hire_result_click_failed", cause });
+});
 it("ends a missing saved result at the original deadline without a click or replay", async () => {
   const page = { locator() { return { async isVisible() { return false; } }; } };
   expect(await openSavedHireResult(page as any, "https://qa.example.test", "QA", [{ id: "saved", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" }], "lead",

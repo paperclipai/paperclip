@@ -298,12 +298,10 @@ export async function openSavedHireResult(page: Page, origin: string, issuePrefi
       const href = links.find(href => hireResultLinkMatches({ origin, issuePrefix }, task, href));
       if (!href) continue;
       const timeout = () => Math.max(1, deadlineAt - Date.now());
-      const atTask = (url: URL) => url.origin === origin
-        && [task.id, task.identifier].some(id => url.pathname === `/${issuePrefix}/issues/${id}`);
+      const atTask = (url: URL) => hireResultLinkMatches({ origin, issuePrefix }, task, url.href);
       let failure = "hire_result_click_failed";
       try {
         await reply.locator(`a[href=${JSON.stringify(href)}]`).first().click({ timeout: timeout() });
-        // A client-side route can commit after click returns. Reloading chat cancels it.
         failure = "hire_result_navigation_failed";
         await expect(page).toHaveURL(atTask, { timeout: timeout() });
         failure = "hire_result_reload_failed";
@@ -312,8 +310,10 @@ export async function openSavedHireResult(page: Page, origin: string, issuePrefi
         failure = "hire_result_title_missing";
         await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: task.title, exact: true }))
           .toBeVisible({ timeout: timeout() });
-      } catch {
-        throw new JourneyError("failed", failure);
+      } catch (cause) {
+        const error = new JourneyError("failed", failure);
+        error.cause = cause;
+        throw error;
       }
       return true;
     }
