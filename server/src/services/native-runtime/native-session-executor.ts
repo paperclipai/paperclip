@@ -9987,11 +9987,15 @@ async function restoreWarmRunnerdController(input: {
   }
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
   if (!idleWarmNativeSessionOwnerRunId(input)) {
-    if (!identity && reference?.runId === input.execution.binding.runId) {
+    if (!identity && reference?.runId === input.execution.binding.runId
+      && durableIdentityMatchesSession(reference, input.execution)) {
       const referenceBytes = readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
         NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "native_runner_checkpoint_invalid").toString("utf8");
       const checkpoint = await loadNativeRunnerCheckpoint(input.db, input.execution.binding);
       if (!checkpoint) throw new Error("native_runner_checkpoint_missing");
+      if (checkpoint.recoveryEvidence.normalizedSessionId !== nativeSessionKey(input.execution)) {
+        throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
+      }
       const scratch = mkdtempSync(join(tmpdir(), "paperclip-current-warm-controller-"));
       try {
         checkpoint.restoreSessionDirectory(scratch);
@@ -10062,12 +10066,45 @@ async function restoreWarmRunnerdController(input: {
       } else if (identity && durableIdentityMatchesSession(identity, input.execution)
         && identity.runId !== input.execution.binding.runId) {
         const digest = createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24);
-        const epochDir = resolve(root, "authority-epochs", `epoch-${digest}-${randomUUID()}`);
+        const epochDir = resolve(root, "authority-epochs", `epoch-${digest}`);
         mkdirSync(epochDir, { recursive: true, mode: 0o700 });
+        const archiveOverflow = (sourcePath: string, name: string) => {
+          const archivedAt = Date.now();
+          noteNativeRunnerEvidence(archivedAt);
+          const breakRoot = resolve(root, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
+          mkdirSync(breakRoot, { recursive: true, mode: 0o700 });
+          renameSync(sourcePath, resolve(breakRoot, name));
+        };
         const liveControlPlane = resolve(root, "control-plane");
-        if (existsSync(liveControlPlane)) renameSync(liveControlPlane, resolve(epochDir, "control-plane"));
+        const epochControlPlane = resolve(epochDir, "control-plane");
+        if (existsSync(liveControlPlane)) {
+          const liveControlState = resolve(liveControlPlane, "control-plane-state.json");
+          const epochControlState = resolve(epochControlPlane, "control-plane-state.json");
+          if (!existsSync(epochControlPlane)) {
+            renameSync(liveControlPlane, epochControlPlane);
+          } else if (existsSync(epochControlState) && existsSync(liveControlState)
+            && readFileSync(epochControlState, "utf8") === readFileSync(liveControlState, "utf8")) {
+            rmSync(liveControlPlane, { recursive: true, force: true });
+          } else {
+            archiveOverflow(liveControlPlane, "control-plane");
+          }
+        }
         if (readPluginRunnerReceiptRunId(root) === identity.runId) {
-          renameSync(resolve(root, "plugin-runner-state.json"), resolve(epochDir, "plugin-runner-state.json"));
+          const pluginReceiptPath = resolve(root, "plugin-runner-state.json");
+          const epochRunnerState = resolve(epochDir, "runner-state.json");
+          if (typeof identity.runnerInstanceId === "string"
+            && typeof identity.environmentLeaseId === "string"
+            && pluginRunnerdAuthorityLifecycle(root, identity as RunnerdDurableIdentity) === "suspended") {
+            if (!existsSync(epochRunnerState)) {
+              renameSync(pluginReceiptPath, epochRunnerState);
+            } else if (readFileSync(epochRunnerState, "utf8") === readFileSync(pluginReceiptPath, "utf8")) {
+              rmSync(pluginReceiptPath, { force: true });
+            } else {
+              archiveOverflow(pluginReceiptPath, "plugin-runner-state.json");
+            }
+          } else {
+            archiveOverflow(pluginReceiptPath, "plugin-runner-state.json");
+          }
         }
       }
       ownCheckpoint.restoreSessionDirectory(root);
