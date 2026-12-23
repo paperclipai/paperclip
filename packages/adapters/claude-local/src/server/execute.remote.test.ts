@@ -875,4 +875,48 @@ describe("claude remote execution", () => {
     expect(retry.split("Append the same ledger entry.")).toHaveLength(3);
   });
 
+  it("keeps the host authToken out of remote CLI setup commands and hands Claude only the bridge token", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-remote-token-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const hostSecret = "pcp_host_jwt_super_secret_token";
+
+    await execute({
+      runId: "run-remote-token-isolation",
+      agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude" },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      authToken: hostSecret,
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/remote/workspace",
+          remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(startAdapterExecutionTargetPaperclipBridge).toHaveBeenCalledWith(
+      expect.objectContaining({ hostApiToken: hostSecret }),
+    );
+    for (const sshCall of runSshCommand.mock.calls) {
+      expect(JSON.stringify(sshCall)).not.toContain(hostSecret);
+    }
+    for (const childCall of runChildProcess.mock.calls) {
+      expect(JSON.stringify(childCall)).not.toContain(hostSecret);
+    }
+    const mainCall = runChildProcess.mock.calls.find(call => !call[2].includes("--version")) as unknown as
+      | [string, string, string[], { env: Record<string, string> }]
+      | undefined;
+    expect(mainCall?.[3].env.PAPERCLIP_API_KEY).toBe("bridge-token");
+  });
+
 });

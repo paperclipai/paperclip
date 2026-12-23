@@ -31,11 +31,11 @@ import { instanceSettingsService } from "./instance-settings.js";
 import {
   getResolvedCloudTrialInferenceEnabled,
   getResolvedOnboardingVariant,
+  resolveOnboardingVariant,
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
-} from "./cloud-posthog-cohort.js";
+} from "./cloud-onboarding-state.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
-import { resolveOnboardingVariant } from "./cloud-posthog-config.js";
 import { publishLiveEvent } from "./live-events.js";
 import { trackCloudPostHogEvent } from "../telemetry.js";
 import {

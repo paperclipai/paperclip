@@ -2365,11 +2365,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // stays with its creation record and the cleanup reconciler.
     const environmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
+    const restoreIsNonRetryable = Boolean(remoteWorkspaceRestoreFailure && !remoteWorkspaceRestoreFailure.retryable);
     const transientEnvironmentRpcUnavailable = !providerDispatchStarted && !environmentProviderUnavailable
+      && !restoreIsNonRetryable
       && !(outerErr instanceof EnvironmentRunError && outerErr.code === "lease_acquire_failed")
       ? findTransientEnvironmentRpcUnavailableError(outerErr)
       : null;
-    const resolvedEnvironmentProviderUnavailable = environmentProviderUnavailable ?? transientEnvironmentRpcUnavailable;
+    const resolvedEnvironmentProviderUnavailable = restoreIsNonRetryable
+      ? null
+      : (environmentProviderUnavailable ?? transientEnvironmentRpcUnavailable);
     const effectiveProviderFailure = providerFailure ?? transientEnvironmentRpcUnavailable?.providerFailure ?? null;
     const pluginTaskError = readPluginTaskError(outerErr);
     const pluginTaskFailureCode =
@@ -2416,12 +2420,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
       reusableSandboxResumeFailure?.code ??
+      (restoreIsNonRetryable ? remoteWorkspaceRestoreFailure?.code : null) ??
+      resolvedEnvironmentProviderUnavailable?.code ??
       remoteWorkspaceRestoreFailure?.code ??
       pluginWorkerUnavailableFailure?.code ??
       pluginRunnerTaskCleanupPending?.code ??
       workspaceStorageRetryCode ??
       permanentWorkspaceProviderCode ??
-      resolvedEnvironmentProviderUnavailable?.code ??
       repositoryCatalogUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
       projectAuthCheckUnavailable?.code ??
@@ -2458,6 +2463,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const pluginTaskCleanupRetry = setupFailureErrorCode === pluginRunnerTaskCleanupPending?.code;
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
+    const environmentProviderRetry = setupFailureErrorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+    const remoteWorkspaceRestoreRetry = setupFailureErrorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE
+      && Boolean(remoteWorkspaceRestoreFailure?.retryable);
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
     const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
     // A wrapped query error hides its driver cause (for example
@@ -2565,6 +2573,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(projectAuthCheckRetry ? { projectAuthCheckRetry: "pending" as const } : {}),
       ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
+      ...(environmentProviderRetry ? { environmentProviderRetry: "pending" as const } : {}),
+      ...(remoteWorkspaceRestoreRetry ? { remoteWorkspaceRestoreRetry: "pending" as const } : {}),
     }, { setupFailure: true, deferLiveStatusBroadcast: true }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
@@ -2721,7 +2731,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     // This path owned the failed-status write, which deferred the report.
     const deferredReportRun = (reviewedChatBindingNotReady || sandboxResumeOutage || workspaceStorageRetry || repositoryCatalogRetry
-      || runnerRevisionRetry || projectAuthCheckRetry || pluginTaskCleanupRetry) && setupFailureWrite.updated ? failedRun ?? setupFailureWrite.run : null;
+      || runnerRevisionRetry || projectAuthCheckRetry || pluginTaskCleanupRetry || environmentProviderRetry
+      || remoteWorkspaceRestoreRetry) && setupFailureWrite.updated ? failedRun ?? setupFailureWrite.run : null;
     if (deferredReportRun) {
       const retryDecision = setupRetryScheduled ? "scheduled" as const : "not_scheduled" as const;
       void reportRunFailure(db, deferredReportRun, { error: outerErr, phase: "setup", secretValues: readFailureReportSecrets(),
@@ -2730,8 +2741,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : repositoryCatalogRetry ? { repositoryCatalogRetry: retryDecision }
               : runnerRevisionRetry ? { runnerRevisionRetry: retryDecision }
                 : projectAuthCheckRetry ? { projectAuthCheckRetry: retryDecision }
-                : pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: retryDecision }
-                : { sandboxResumeRetry: retryDecision }) });
+                  : pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: retryDecision }
+                    : environmentProviderRetry ? { environmentProviderRetry: retryDecision }
+                      : remoteWorkspaceRestoreRetry ? { remoteWorkspaceRestoreRetry: retryDecision }
+                        : { sandboxResumeRetry: retryDecision }) });
     }
     // Ensure the agent is not left stuck in "running" if the setup-failure
     // path owned the terminal transition. If another path already finalized

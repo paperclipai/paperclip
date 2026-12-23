@@ -323,7 +323,9 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? serverEnv.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? serverEnv.ANTHROPIC_CUSTOM_HEADERS);
   }
-  if (authToken) {
+  const remoteUsesPaperclipBridge =
+    executionTargetIsRemote && adapterExecutionTargetUsesPaperclipBridge(executionTarget);
+  if (authToken && !remoteUsesPaperclipBridge) {
     env.PAPERCLIP_API_KEY = authToken;
   }
 
@@ -788,7 +790,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         runtimeRootDir: preparedExecutionTargetRuntime?.runtimeRootDir,
         adapterKey: "claude",
         timeoutSec,
-        hostApiToken: env.PAPERCLIP_API_KEY,
+        hostApiToken: authToken ?? env.PAPERCLIP_API_KEY,
         onLog,
       });
       if (paperclipBridge) {

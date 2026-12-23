@@ -68,6 +68,18 @@ export interface RunFailureReportOptions {
   projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
   pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
+   * The bounded retry decision for a transient pre-dispatch environment
+   * provider failure (`environment_provider_unavailable`), with the same
+   * `pending` handshake.
+   */
+  environmentProviderRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a retryable pre-dispatch remote workspace
+   * restore failure (`remote_workspace_restore_failed`), with the same
+   * `pending` handshake.
+   */
+  remoteWorkspaceRestoreRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
    * (the remote Runner host is still updating), from setup or a pre-turn native
    * failure, with the same `pending` handshake.
