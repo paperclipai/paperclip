@@ -61,6 +61,23 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
   const [search, setSearch] = useState(initialSearch);
   const searchRef = useRef<HTMLInputElement>(null);
   const headingId = useId();
+  const { activeAgents, terminatedAgentIds } = useMemo(() => {
+    const active: Agent[] = [];
+    let terminated: Set<string> | null = null;
+    for (const agent of agents) {
+      if (agent.status === "terminated") {
+        terminated ??= new Set();
+        terminated.add(agent.id);
+      } else {
+        active.push(agent);
+      }
+    }
+    return { activeAgents: active, terminatedAgentIds: terminated };
+  }, [agents]);
+  const activeAvailableAgents = useMemo(
+    () => (availableAgents === agents ? activeAgents : availableAgents.filter((agent) => agent.status !== "terminated")),
+    [activeAgents, agents, availableAgents],
+  );
   const unreadIds = useMemo(() => new Set(unreadAgentIds), [unreadAgentIds]);
   const pinnedIds = useMemo(() => new Set(pinnedAgentIds), [pinnedAgentIds]);
   const activeAgent = useMemo(() => {
@@ -72,10 +89,10 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
     if (!mobileSwitcher || !unreadMessageCounts) return 0;
     let total = 0;
     for (const [id, count] of unreadMessageCounts) {
-      if (id !== activeId && count > 0) total += count;
+      if (id !== activeId && count > 0 && !terminatedAgentIds?.has(id)) total += count;
     }
     return total;
-  }, [activeId, mobileSwitcher, unreadMessageCounts]);
+  }, [activeId, mobileSwitcher, terminatedAgentIds, unreadMessageCounts]);
   const pickerTrigger = compact ? (
     <Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label="Browse chats" title="Browse chats">
       <PanelLeftOpen className="size-4" aria-hidden />
@@ -109,10 +126,10 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       </span>
     </Button>
   ) : undefined;
-  const picker = <AgentChatPicker agents={compact || mobileSwitcher ? agents : availableAgents} open={pickerOpen} onOpenChange={setPickerOpen}
+  const picker = <AgentChatPicker agents={compact || mobileSwitcher ? activeAgents : activeAvailableAgents} open={pickerOpen} onOpenChange={setPickerOpen}
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
-    existingChatAgentIds={existingChatAgentIds ?? agents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
+    existingChatAgentIds={existingChatAgentIds ?? activeAgents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
     renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}
     onSelect={async (agent, signal) => {
       if (onAddChat) await onAddChat(agent, signal);
@@ -139,7 +156,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
     );
   }
   const query = search.trim().toLocaleLowerCase();
-  const matching = agents.filter(agent => `${agent.name} ${agent.title ?? ""} ${agent.role}`.toLocaleLowerCase().includes(query));
+  const matching = activeAgents.filter(agent => `${agent.name} ${agent.title ?? ""} ${agent.role}`.toLocaleLowerCase().includes(query));
   const byId = new Map(matching.map(agent => [agent.id, agent]));
   const pins = pinnedAgentIds.flatMap(id => {
     const agent = byId.get(id);
@@ -255,11 +272,11 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
           </SortablePinnedRow>;
         })}
         </SortablePinnedList>
-      </nav> : !agents.length && (historyLoading || historyError) ? null : <div className="flex flex-col items-start gap-2 px-2 py-6">
-        <p className="text-sm font-medium">{agents.length ? "No agents found" : "No chats yet"}</p>
-        <p className="text-xs leading-relaxed text-muted-foreground">{agents.length ? "Try another name or role." : "Choose an agent to start a conversation."}</p>
-        {!agents.length && <Button variant="outline" size="sm" onClick={() => setPickerOpen(true)}>Choose an agent</Button>}
-        {agents.length > 0 && <Button variant="outline" size="sm" onClick={focusSearch}>Clear search</Button>}
+      </nav> : !activeAgents.length && (historyLoading || historyError) ? null : <div className="flex flex-col items-start gap-2 px-2 py-6">
+        <p className="text-sm font-medium">{activeAgents.length ? "No agents found" : "No chats yet"}</p>
+        <p className="text-xs leading-relaxed text-muted-foreground">{activeAgents.length ? "Try another name or role." : "Choose an agent to start a conversation."}</p>
+        {!activeAgents.length && <Button variant="outline" size="sm" onClick={() => setPickerOpen(true)}>Choose an agent</Button>}
+        {activeAgents.length > 0 && <Button variant="outline" size="sm" onClick={focusSearch}>Clear search</Button>}
       </div>}
       {onCreateAgent && !loading && !error && <button type="button" onClick={onCreateAgent}
         className="flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">

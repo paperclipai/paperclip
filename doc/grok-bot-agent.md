@@ -120,11 +120,18 @@ admission and a new assignment wake.
 If a tool returns pending, poll `paperclip_grok_operation_status` with the same
 assignment and request IDs for its durable outcome. Do not repeat it under a new
 ID or perform dependent work first. An unknown outcome requires reconciliation.
-Use the context supplied with the assignment. Drain `paperclip_grok_inbox` at
-safe boundaries and before reporting completion. Use `get_task_history` when
-you need more context for the current task or the inbox contains unread
-`follow_up` feedback for this assignment. Incorporate that feedback before
-finishing.
+For a short self-contained reply, check `paperclip_grok_inbox` once just before
+reporting. For longer work, also check after substantial steps where feedback
+can change your next action. Resume from the last processed `nextCursor` for
+the current binding and generation, or zero initially. Continue paging only
+when the page contains 50 items and the cursor advances. Stop work for any
+fenced assignment. Use `get_task_history` when you need more context or find
+unread `follow_up` feedback for the current assignment. Incorporate that
+feedback before finishing.
+
+Follow the current assignment's instructions if an older routine gives
+different inbox or completion steps. **Copy routine instructions** in Runtime
+can refresh the Bot's existing routine with the same connection and webhook.
 
 In a Grok conversation, use the task UUID from authorized results to read
 another task's posted comments. When the assignment offers `search_api` and

@@ -2060,6 +2060,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
           "OpenAI Dot is experimental and disabled on this instance.",
           { code: "paperclip_runner_dot_disabled" },
         );
+      } else if (asRecord(config)?.provider === "azure_foundry") {
+        if (experimental.enableAzureFoundry !== true) throw unprocessable(
+          "Azure Foundry is experimental and disabled on this instance.",
+          { code: "paperclip_runner_azure_foundry_disabled" },
+        );
       } else if (asRecord(config)?.provider === "muse") {
         if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
       } else if (asRecord(config)?.provider === "grok_bot" && (experimental.enableGrokBot !== true || experimental.enableNativeRunner !== true)) {
@@ -3502,11 +3507,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.json(metadata.models);
       return;
     }
-    if (type === "opencode_local" && provider === "openrouter") {
+    if ((type === "opencode_local" || type === "paperclip_runner") && provider === "openrouter") {
       res.json(await listOpenRouterModels(refresh));
       return;
     }
-    if (type === "opencode_local" && provider === "boundless") {
+    if ((type === "opencode_local" || type === "paperclip_runner") && provider === "boundless") {
       res.json(await listBoundlessModels(refresh));
       return;
     }
@@ -6462,11 +6467,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
         existing.adapterType === "paperclip_runner"
           ? existingAdapterConfig.provider
           : undefined;
-      // Moving between the standalone Dot choice and general Runner is a new
+      // Moving between standalone external/managed providers and general Runner is a new
       // selection. Preserve historical edits within the general Runner rollout.
       if (!changingAdapterType && requestedAdapterType === "paperclip_runner"
         && rawEffectiveAdapterConfig.provider !== existingRunnerProvider
-        && (["openai_dot", "muse"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse"].includes(String(existingRunnerProvider)))) {
+        && (["openai_dot", "muse", "azure_foundry"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry"].includes(String(existingRunnerProvider)))) {
         await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
       }
       if (!isAgentSetupDraft(existing) && (
@@ -7273,6 +7278,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     mode: z.enum(["memory_only", "full"]).optional(),
     previousAgentId: z.string().uuid().optional(),
     projectId: z.string().uuid().nullable().optional(),
+    issueId: z.string().uuid().nullable().optional(),
     mentionedSkillKeys: z
       .array(z.string().trim().min(1).max(PREWARM_MAX_SKILL_KEY_LENGTH).regex(/^[^\x00-\x1f\x7f]+$/))
       .max(PREWARM_MAX_MENTIONED_SKILL_KEYS)
@@ -7312,6 +7318,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
 
+    let requestedIssueId = parsedBody.data.issueId ?? null;
+    if (requestedIssueId) {
+      const readCondition = await issueReadSqlCondition(db, req.actor);
+      const [issue] = await db
+        .select({ id: issuesTable.id })
+        .from(issuesTable)
+        .where(and(eq(issuesTable.id, requestedIssueId), eq(issuesTable.companyId, agent.companyId), readCondition))
+        .limit(1);
+      if (!issue) {
+        res.status(404).json({ error: "Issue not found" });
+        return;
+      }
+      requestedIssueId = issue.id;
+    }
+
     if (!isAgentPrewarmEligibleStatus(agent.status)) {
       const previousAgentId = parsedBody.data.previousAgentId;
       const cancelledPreviousAgentId =
@@ -7337,6 +7358,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       mode: parsedBody.data.mode,
       previousAgentId: parsedBody.data.previousAgentId,
       projectId: requestedProjectId,
+      issueId: requestedIssueId,
       mentionedSkillKeys: parsedBody.data.mentionedSkillKeys,
     });
     res.status(202).json(result);

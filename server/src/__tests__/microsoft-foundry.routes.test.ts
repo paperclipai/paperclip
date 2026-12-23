@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companyMemberships,
+  instanceSettings,
   toolConnectionInstalls,
   toolConnections,
   type Db,
@@ -44,7 +45,11 @@ const CLIENT_ID = "22222222-2222-4222-8222-222222222222";
 const PROJECT_ENDPOINT =
   "https://contoso-ai.services.ai.azure.com/api/projects/prod-project";
 
-function createRouteGuardDb(actor: Express.Request["actor"]): Db {
+function createRouteGuardDb(
+  actor: Express.Request["actor"],
+  options: { enableAzureFoundry?: boolean } = {},
+): Db {
+  const enableAzureFoundry = options.enableAzureFoundry ?? true;
   const boardMemberships =
     actor.type === "board"
       ? (actor.memberships ?? [])
@@ -124,6 +129,18 @@ function createRouteGuardDb(actor: Express.Request["actor"]): Db {
           if (table === toolConnectionInstalls) {
             return withQueryChain([]);
           }
+          if (table === instanceSettings) {
+            return withQueryChain([
+              {
+                id: "inst-1",
+                singletonKey: "default",
+                general: {},
+                experimental: { enableAzureFoundry },
+                createdAt: new Date(0),
+                updatedAt: new Date(0),
+              },
+            ]);
+          }
           return withQueryChain([]);
         },
       }),
@@ -134,6 +151,7 @@ function createRouteGuardDb(actor: Express.Request["actor"]): Db {
 function buildApp(
   actor: Express.Request["actor"],
   fetchImpl?: typeof fetch,
+  options: { enableAzureFoundry?: boolean } = {},
 ) {
   const app = express();
   app.use(express.json());
@@ -143,7 +161,7 @@ function buildApp(
   });
   app.use(
     "/api",
-    microsoftFoundryRoutes(createRouteGuardDb(actor), {
+    microsoftFoundryRoutes(createRouteGuardDb(actor, options), {
       ...(fetchImpl ? { fetch: fetchImpl } : {}),
       tokenCache: new EntraTokenCache({ fetch: fetchImpl }),
     }),
@@ -485,5 +503,45 @@ describe("microsoftFoundryRoutes", () => {
 
     expect(listConnectionsMock).not.toHaveBeenCalled();
     expect(resolveConnectionMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects all Microsoft Foundry routes with 422 microsoft_foundry_disabled when enableAzureFoundry is false", async () => {
+    const fakeFetch = vi.fn() as unknown as typeof fetch;
+    const app = buildApp(boardActor([COMPANY_A], "admin"), fakeFetch, {
+      enableAzureFoundry: false,
+    });
+
+    const listRes = await request(app).get(
+      `/api/companies/${COMPANY_A}/microsoft-foundry/connections`,
+    );
+    expect(listRes.status).toBe(422);
+    expect(listRes.body.details?.code ?? listRes.body.code).toBe(
+      "microsoft_foundry_disabled",
+    );
+
+    const modelsRes = await request(app).get(
+      `/api/companies/${COMPANY_A}/microsoft-foundry/connections/${CONN_ID}/models`,
+    );
+    expect(modelsRes.status).toBe(422);
+
+    const agentsRes = await request(app).get(
+      `/api/companies/${COMPANY_A}/microsoft-foundry/connections/${CONN_ID}/agents`,
+    );
+    expect(agentsRes.status).toBe(422);
+
+    const preflightRes = await request(app)
+      .post(`/api/companies/${COMPANY_A}/microsoft-foundry/connections/preflight`)
+      .send({
+        config: {
+          projectEndpoint: PROJECT_ENDPOINT,
+          authMode: "api_key",
+        },
+        credential: "key",
+      });
+    expect(preflightRes.status).toBe(422);
+
+    expect(listConnectionsMock).not.toHaveBeenCalled();
+    expect(resolveConnectionMock).not.toHaveBeenCalled();
+    expect(fakeFetch).not.toHaveBeenCalled();
   });
 });

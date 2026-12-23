@@ -4376,4 +4376,160 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(fSetup.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
     },
   );
+
+  it("preserves platform error codes instead of flattening pre-execution native failures to adapter_failed", async () => {
+    const interruption = {
+      at: "2099-01-01T00:00:00.000Z",
+      disposition: "retryable_failure",
+      reason: "native_session_interrupted",
+      providerAttempt: 1,
+      stderrTail: "runnerd exited unexpectedly",
+      providerSessionEstablished: true,
+      checkpointExists: true,
+    };
+    const cases = [
+      {
+        name: "runner_remote_process_identity_unavailable",
+        err: new Error("runner_remote_process_identity_unavailable"),
+        expectedCode: "runner_remote_process_identity_unavailable",
+        withExactResume: false,
+      },
+      {
+        name: "native_log_source_coverage_unproven",
+        err: new Error("native_log_source_coverage_unproven"),
+        expectedCode: "native_log_source_coverage_unproven",
+        withExactResume: true,
+      },
+      {
+        name: "runner_state_identity_mismatch: prior_attach_failed",
+        err: new Error("runner_state_identity_mismatch: prior_attach_failed: unknown"),
+        expectedCode: "runner_harness_state_mismatch",
+        withExactResume: true,
+      },
+    ] as const;
+
+    for (const scenario of cases) {
+      const f = await fixture({ runtimeMode: "native" }, `PF${randomUUID().slice(0, 4)}`);
+      const [issue] = await db.insert(issues).values({
+        companyId: f.run.companyId,
+        title: `Platform failure ${scenario.name}`,
+        assigneeAgentId: f.agent.id,
+        status: "in_progress",
+      }).returning();
+      await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunFinalizations).values({
+        runId: f.run.id,
+        companyId: f.run.companyId,
+        issueId: issue!.id,
+        phase: "observed",
+        attempt: 1,
+        leaseOwner: `runner:${randomUUID()}`,
+        leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+        recoveryHistory: scenario.withExactResume ? [interruption] : [],
+      });
+
+      await f.completion.failRun(f.failure(scenario.err));
+      const failed = await read(f.run.id);
+      expect(failed, scenario.name).toMatchObject({ status: "failed", errorCode: scenario.expectedCode });
+      expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null }), scenario.name)
+        .toBe("platform_error");
+      if (scenario.withExactResume) {
+        expect(failed!.resultJson, scenario.name).toHaveProperty("nativeExactResumeRefusal");
+      }
+    }
+
+    // Ordinary queued-request identity mismatches keep adapter_failed for failed-run-retry compatibility.
+    const ordinary = await fixture({ runtimeMode: "native" }, `OR${randomUUID().slice(0, 4)}`);
+    await ordinary.completion.failRun(ordinary.failure(new Error("runner_state_identity_mismatch: prior_owner_active")));
+    expect(await read(ordinary.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+  });
+
+  it("records successorRunId on the native coordinator when runner_revision_wait is scheduled", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Runner update wait",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+    });
+    const [successor] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      status: "scheduled_retry",
+      retryOfRunId: f.run.id,
+      scheduledRetryReason: "runner_revision_wait",
+    }).returning();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: successor!,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator?.failureDetail).toMatchObject({ successorRunId: successor!.id });
+  });
+
+  it.each(["run", "setup"] as const)(
+    "stops promising automatic runner checks once runner_revision_wait retries are exhausted or not scheduled (%s)",
+    async (phase) => {
+      for (const [outcome, expectedPhrase] of [
+        ["retry_exhausted", /exhausted|stopped|Retry/i],
+        ["not_scheduled", /not retrying automatically|Retry/i],
+      ] as const) {
+        const f = await fixture({ runtimeMode: "native" }, `RV${randomUUID().slice(0, 4)}`);
+        const mismatch = Object.assign(
+          new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+          {
+            data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+            pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+          },
+        );
+        f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(
+          outcome === "retry_exhausted"
+            ? { outcome: "retry_exhausted", attempt: 11, maxAttempts: 10 }
+            : { outcome: "not_scheduled", reason: "unsupported" } as never,
+        );
+        if (phase === "setup") {
+          await f.completion.failRunSetup(f.setup(mismatch));
+        } else {
+          await f.completion.failRun(f.failure(mismatch));
+        }
+        const failed = await read(f.run.id);
+        expect(failed, `${phase}/${outcome}`).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
+        expect(failed?.error, `${phase}/${outcome}`).not.toContain("Paperclip will check again automatically.");
+        expect(failed?.error, `${phase}/${outcome}`).toMatch(expectedPhrase);
+
+        const errorEvents = await db
+          .select({ message: heartbeatRunEvents.message })
+          .from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.runId, f.run.id), eq(heartbeatRunEvents.eventType, "error")));
+        expect(errorEvents.length).toBeGreaterThan(0);
+        for (const event of errorEvents) {
+          expect(event.message, `${phase}/${outcome} event`).not.toContain("Paperclip will check again automatically.");
+          expect(event.message, `${phase}/${outcome} event`).toMatch(expectedPhrase);
+        }
+      }
+    },
+  );
 });
