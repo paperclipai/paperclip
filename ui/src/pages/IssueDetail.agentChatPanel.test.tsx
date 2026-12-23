@@ -107,6 +107,7 @@ const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
   agent: null as Agent | null,
   coordinator: false,
+  isMobile: false,
   liveRuns: [] as Array<Record<string, unknown>>,
   cancelledRunIds: [] as string[],
   postCommentDelay: null as (() => Promise<void>) | null,
@@ -114,7 +115,7 @@ const testState = vi.hoisted(() => ({
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: false,
+    isMobile: testState.isMobile,
     sidebarOpen: false,
     setSidebarOpen: vi.fn(),
     toggleSidebar: vi.fn(),
@@ -336,6 +337,7 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.issue = BASE_ISSUE;
     testState.agent = null;
     testState.coordinator = false;
+    testState.isMobile = false;
     testState.liveRuns = [];
     testState.cancelledRunIds = [];
     testState.postCommentDelay = null;
@@ -487,6 +489,17 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(locationHash()).toBe("#document-notes");
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+    expect(locationHash()).toBe("");
+  });
+
+  it("drops the document hash when the user closes the mobile sheet a document link opened", async () => {
+    testState.isMobile = true;
+    testState.issue = CHAT_ISSUE;
+    await renderChat(CHAT_ISSUE, "/PAP/chats/chief-of-staff#document-notes");
+    expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
+    expect(locationHash()).toBe("#document-notes");
+    await clickToggle();
+    expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).toBeNull();
     expect(locationHash()).toBe("");
   });
 

@@ -32,17 +32,9 @@ export function resolveIssueDocumentDeepLink(hash: string): IssueDocumentDeepLin
 
 export type TaskSidePanelCloseState = {
   open: boolean;
-  /** Layout, account and issue the panel belongs to; null when the chat shell is off. */
   scope: string | null;
 };
 
-/**
- * True when the user closed a task side panel that a document hash opened.
- * A change of layout, account or issue is not a close. Callers pass the
- * visibility preference, not the plan-deferral gate, because the gate hides
- * the panel without a user close. In the chat shell every resolved document
- * hash, the continuation summary included, opens in the panel.
- */
 export function shouldDropDocumentHashOnPanelClose(
   previous: TaskSidePanelCloseState,
   current: TaskSidePanelCloseState,

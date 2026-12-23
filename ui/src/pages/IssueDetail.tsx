@@ -7377,12 +7377,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     clearPanelMaximizeRequest,
   ]);
 
-  // Closing the side panel ends a document deep link too. Drop its hash so a
-  // reload does not reopen the panel the user just closed. The desktop panel
-  // closes from several places (breadcrumb toggle, pane header, `]`), so watch
-  // the visibility preference they all write rather than each handler. The
-  // account scope changes when the panel switches to the coordinator's
-  // visibility, which is not a close.
   const taskSidePanelOpen = isMobile ? mobilePropsOpen : panelVisible;
   const taskSidePanelScope = taskInterfaceSettingsLoaded && taskChatShellEnabled
     ? `${isMobile ? "mobile" : "desktop"}:${taskPanelAccountScope}:${issue?.id ?? ""}`
