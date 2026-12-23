@@ -3003,6 +3003,92 @@ export async function bundledConnectorMarkdown(name: string) {
   return skillFileBytes(markdown).toString("utf8");
 }
 
+async function readBundledSkillReleaseRegistry(): Promise<{
+  entries: Array<BundledSkillReleaseManifestEntry & { releaseDir: string }>;
+  hadTransientReadError: boolean;
+}> {
+  let hadTransientReadError = false;
+  for (const registryRoot of resolveBundledSkillReleasesRoot()) {
+    const manifestPath = path.join(registryRoot, "releases.json");
+    let manifestText: string | null = null;
+    try {
+      manifestText = await fs.readFile(manifestPath, "utf8");
+    } catch (error) {
+      if (!isMissingPathError(error)) hadTransientReadError = true;
+      continue;
+    }
+    if (!manifestText) continue;
+    const parsed = JSON.parse(manifestText) as unknown;
+    if (!Array.isArray(parsed)) throw new Error(`Invalid bundled skill release manifest: ${manifestPath}`);
+    return {
+      entries: parsed.map((entry): BundledSkillReleaseManifestEntry & { releaseDir: string } => {
+        if (!isPlainRecord(entry)) throw new Error(`Invalid bundled skill release entry: ${manifestPath}`);
+        const id = asString(entry.id);
+        const releaseName = asString(entry.releaseName);
+        const releasedAt = asString(entry.releasedAt);
+        const notes = asString(entry.notes);
+        const dir = asString(entry.dir);
+        if (!id || !releaseName || !releasedAt || !notes || !dir) {
+          throw new Error(`Incomplete bundled skill release entry: ${manifestPath}`);
+        }
+        const releaseDir = path.resolve(registryRoot, dir);
+        const relativeReleaseDir = path.relative(registryRoot, releaseDir);
+        if (relativeReleaseDir.startsWith("..") || path.isAbsolute(relativeReleaseDir)) {
+          throw new Error(`Bundled skill release directory escapes registry root: ${dir}`);
+        }
+        return { id, releaseName, releasedAt, notes, dir, releaseDir };
+      }),
+      hadTransientReadError: false,
+    };
+  }
+  return { entries: [], hadTransientReadError };
+}
+
+async function readBundledSkillReleaseSnapshots(): Promise<BundledSkillReleaseSnapshot[]> {
+  const cacheKey = process.cwd();
+  const cached = bundledSkillReleaseSnapshotsCache.get(cacheKey);
+  if (cached) return cached;
+  const inFlight = bundledSkillReleaseSnapshotsInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+  const promise = (async () => {
+    const { entries, hadTransientReadError } = await readBundledSkillReleaseRegistry();
+    const snapshots = await Promise.all(entries.map(async (release) => {
+      const fileInventory = serializeVersionFileInventory(
+        await captureLocalSkill({ directory: release.releaseDir, project: null }, "full"),
+      );
+      return {
+        ...release,
+        fileInventory,
+        registryHash: bundledSkillReleaseInventoryHash(fileInventory),
+      };
+    }));
+    if (!hadTransientReadError) {
+      bundledSkillReleaseSnapshotsCache.set(cacheKey, snapshots);
+    }
+    return snapshots;
+  })();
+  bundledSkillReleaseSnapshotsInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    if (bundledSkillReleaseSnapshotsInFlight.get(cacheKey) === promise) {
+      bundledSkillReleaseSnapshotsInFlight.delete(cacheKey);
+    }
+  }
+}
+
+/**
+ * Loads the immutable bundled skill distribution and its release snapshots
+ * into this process's caches. Company creation reads both before its first
+ * skill write, so a server that will create its first company on a
+ * latency-sensitive request (a Cloud warm-standby claim) can do this file
+ * scanning and hashing while idle instead. Safe to call repeatedly; a failed
+ * load is not cached and is retried by the next caller.
+ */
+export async function prewarmBundledSkills(): Promise<void> {
+  await Promise.all([bundledDistribution(), readBundledSkillReleaseSnapshots()]);
+}
+
 // New companies are not visible to a separate uploader until commit. Seed
 // authoritative inline versions in the creating transaction. The existing
 // package worker promotes them without changing IDs after the commit.
@@ -3148,80 +3234,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }).where(and(eq(companySkills.companyId, companyId), inArray(companySkills.id, retired.map(skill => skill.id)),
       sql`${companySkills.metadata}->>'sourceKind' = 'paperclip_bundled'`));
     invalidateSkillRequestCache(db, companyId);
-  }
-
-  async function readBundledSkillReleaseRegistry(): Promise<{
-    entries: Array<BundledSkillReleaseManifestEntry & { releaseDir: string }>;
-    hadTransientReadError: boolean;
-  }> {
-    let hadTransientReadError = false;
-    for (const registryRoot of resolveBundledSkillReleasesRoot()) {
-      const manifestPath = path.join(registryRoot, "releases.json");
-      let manifestText: string | null = null;
-      try {
-        manifestText = await fs.readFile(manifestPath, "utf8");
-      } catch (error) {
-        if (!isMissingPathError(error)) hadTransientReadError = true;
-        continue;
-      }
-      if (!manifestText) continue;
-      const parsed = JSON.parse(manifestText) as unknown;
-      if (!Array.isArray(parsed)) throw new Error(`Invalid bundled skill release manifest: ${manifestPath}`);
-      return {
-        entries: parsed.map((entry): BundledSkillReleaseManifestEntry & { releaseDir: string } => {
-          if (!isPlainRecord(entry)) throw new Error(`Invalid bundled skill release entry: ${manifestPath}`);
-          const id = asString(entry.id);
-          const releaseName = asString(entry.releaseName);
-          const releasedAt = asString(entry.releasedAt);
-          const notes = asString(entry.notes);
-          const dir = asString(entry.dir);
-          if (!id || !releaseName || !releasedAt || !notes || !dir) {
-            throw new Error(`Incomplete bundled skill release entry: ${manifestPath}`);
-          }
-          const releaseDir = path.resolve(registryRoot, dir);
-          const relativeReleaseDir = path.relative(registryRoot, releaseDir);
-          if (relativeReleaseDir.startsWith("..") || path.isAbsolute(relativeReleaseDir)) {
-            throw new Error(`Bundled skill release directory escapes registry root: ${dir}`);
-          }
-          return { id, releaseName, releasedAt, notes, dir, releaseDir };
-        }),
-        hadTransientReadError: false,
-      };
-    }
-    return { entries: [], hadTransientReadError };
-  }
-
-  async function readBundledSkillReleaseSnapshots(): Promise<BundledSkillReleaseSnapshot[]> {
-    const cacheKey = process.cwd();
-    const cached = bundledSkillReleaseSnapshotsCache.get(cacheKey);
-    if (cached) return cached;
-    const inFlight = bundledSkillReleaseSnapshotsInFlight.get(cacheKey);
-    if (inFlight) return inFlight;
-    const promise = (async () => {
-      const { entries, hadTransientReadError } = await readBundledSkillReleaseRegistry();
-      const snapshots = await Promise.all(entries.map(async (release) => {
-        const fileInventory = serializeVersionFileInventory(
-          await captureLocalSkill({ directory: release.releaseDir, project: null }, "full"),
-        );
-        return {
-          ...release,
-          fileInventory,
-          registryHash: bundledSkillReleaseInventoryHash(fileInventory),
-        };
-      }));
-      if (!hadTransientReadError) {
-        bundledSkillReleaseSnapshotsCache.set(cacheKey, snapshots);
-      }
-      return snapshots;
-    })();
-    bundledSkillReleaseSnapshotsInFlight.set(cacheKey, promise);
-    try {
-      return await promise;
-    } finally {
-      if (bundledSkillReleaseSnapshotsInFlight.get(cacheKey) === promise) {
-        bundledSkillReleaseSnapshotsInFlight.delete(cacheKey);
-      }
-    }
   }
 
   async function ensureBundledSkillReleases(

@@ -5,7 +5,9 @@ import {
   beginCloudBootstrapBackgroundHold,
   createCloudWarmStandby,
   isCloudBootstrapBackgroundHeld,
+  prewarmCloudClaimWork,
 } from "./cloud-warm-standby.js";
+import { prewarmBundledSkills } from "./company-skills.js";
 
 const env = {
   PAPERCLIP_CLOUD_WARM_STANDBY: "1",
@@ -90,5 +92,33 @@ describe("Cloud warm standby", () => {
     // Extra release after timeout expiry must not underflow.
     releaseSecond();
     expect(isCloudBootstrapBackgroundHeld()).toBe(false);
+  });
+});
+
+describe("Cloud warm-standby claim prewarm", () => {
+  it("leaves an ordinary instance's startup untouched", () => {
+    const load = vi.fn().mockResolvedValue(undefined);
+    expect(prewarmCloudClaimWork(() => false, vi.fn(), load)).toBeUndefined();
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it("loads the claim's cold work once while the instance stands by", async () => {
+    const load = vi.fn().mockResolvedValue(undefined);
+    const onError = vi.fn();
+    await prewarmCloudClaimWork(() => true, onError, load);
+    expect(load).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed prewarm without failing startup", async () => {
+    const failure = new Error("bundled skills unavailable");
+    const onError = vi.fn();
+    await expect(prewarmCloudClaimWork(() => true, onError, () => Promise.reject(failure))).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledWith(failure);
+  });
+
+  it("loads the shipped bundled skill distribution and is safe to repeat", async () => {
+    await expect(prewarmBundledSkills()).resolves.toBeUndefined();
+    await expect(prewarmBundledSkills()).resolves.toBeUndefined();
   });
 });

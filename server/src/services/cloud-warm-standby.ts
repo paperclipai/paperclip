@@ -72,3 +72,20 @@ export async function createCloudWarmStandby(
     return standby;
   };
 }
+
+/**
+ * Starts loading what an empty instance's first company creation reads cold.
+ * A warm standby's first company is created by the signed claim request,
+ * which a waiting signup is timing; the bundled skill distribution it reads
+ * is immutable for the process lifetime, so loading it now, while the instance
+ * idles, keeps that file scanning and hashing out of the claim. Ordinary
+ * instances are untouched. Never throws, and nothing waits on it.
+ */
+export function prewarmCloudClaimWork(
+  isWarmStandby: CloudWarmStandby,
+  onError: (error: unknown) => void,
+  load: () => Promise<void> = async () => (await import("./company-skills.js")).prewarmBundledSkills(),
+): Promise<void> | undefined {
+  if (!isWarmStandby()) return undefined;
+  return load().catch(onError);
+}

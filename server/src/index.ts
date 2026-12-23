@@ -88,7 +88,7 @@ import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
-import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld } from "./services/cloud-warm-standby.js";
+import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld, prewarmCloudClaimWork } from "./services/cloud-warm-standby.js";
 import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
@@ -842,6 +842,8 @@ async function startServerWithDatabaseTeardown(
   startupTimeline.mark("volume_free_data_gate");
 
   const isHttpWarmStandby = await createCloudWarmStandby(db as any);
+  void prewarmCloudClaimWork(isHttpWarmStandby, (error) =>
+    logger.warn({ err: error }, "Could not prewarm bundled skills for the warm-standby claim; the claim will load them"));
   // HTTP/WebSocket admission opens as soon as identity commits, while
   // background pollers stay held until the signed bootstrap response finishes.
   const isWarmStandby = () => isHttpWarmStandby() || isCloudBootstrapBackgroundHeld();
