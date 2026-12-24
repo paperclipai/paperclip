@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import path from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
@@ -1215,15 +1215,52 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
       sourceTrust: quarantinedTrust,
     });
 
-    const migrationPath = path.resolve(
-      process.cwd(),
-      "../packages/db/src/migrations/0582_quarantined_artifacts_issues_to_private.sql",
+    // 5. company_open record database containing a quarantined record (and a clean company_open DB)
+    const [quarantinedDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId: fixture.companyId,
+        path: "triage/legacy-open-quarantined",
+        name: "Legacy Open Quarantined DB",
+        accessMode: "company_open",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+    await db.insert(records).values({
+      companyId: fixture.companyId,
+      databaseId: quarantinedDb!.id,
+      title: "Quarantined legacy record",
+      createdByAgentId: fixture.lowTrustA.id,
+      sourceTrust: quarantinedTrust,
+    });
+    const [cleanOpenDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId: fixture.companyId,
+        path: "triage/clean-open-db",
+        name: "Clean Open DB",
+        accessMode: "company_open",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+
+    const migrationPath = fileURLToPath(
+      new URL(
+        "../../../packages/db/src/migrations/0582_quarantined_artifacts_issues_to_private.sql",
+        import.meta.url,
+      ),
     );
-    const migrationSql = readFileSync(migrationPath, "utf8");
+    const migrationStatements = readFileSync(migrationPath, "utf8")
+      .split(/-->\s*statement-breakpoint/g)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
 
     // Execute migration twice to prove idempotency
-    await db.execute(sql.raw(migrationSql));
-    await db.execute(sql.raw(migrationSql));
+    for (let run = 0; run < 2; run += 1) {
+      for (const stmt of migrationStatements) {
+        await db.execute(sql.raw(stmt));
+      }
+    }
 
     const fetchIssue = async (id: string) =>
       (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
@@ -1269,6 +1306,40 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
           subjectType: "agent",
           subjectId: fixture.lowTrustA.id,
           source: "explicit",
+        }),
+      ]),
+    );
+
+    // Record DB with quarantined record is converted to restricted with human & low-trust agent permissions
+    const [migratedDb] = await db
+      .select()
+      .from(recordDatabases)
+      .where(eq(recordDatabases.id, quarantinedDb!.id));
+    const [untouchedDb] = await db
+      .select()
+      .from(recordDatabases)
+      .where(eq(recordDatabases.id, cleanOpenDb!.id));
+    expect(migratedDb?.accessMode).toBe("restricted");
+    expect(untouchedDb?.accessMode).toBe("company_open");
+
+    const dbPerms = await db
+      .select()
+      .from(recordDatabasePermissions)
+      .where(eq(recordDatabasePermissions.databaseId, quarantinedDb!.id));
+    expect(dbPerms).toHaveLength(4);
+    expect(dbPerms).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ principalType: "role", principalId: "owner", canRead: true, canManageSchema: true }),
+        expect.objectContaining({ principalType: "role", principalId: "admin", canRead: true, canManageSchema: true }),
+        expect.objectContaining({ principalType: "user", principalId: fixture.ownerId, canRead: true, canManageSchema: true }),
+        expect.objectContaining({
+          principalType: "agent",
+          principalId: fixture.lowTrustA.id,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: false,
+          canManageSchema: false,
         }),
       ]),
     );

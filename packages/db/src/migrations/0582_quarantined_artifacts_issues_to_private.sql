@@ -1,8 +1,9 @@
--- paperclip:migration-compat online_compatible: Previous release already supports visibility='private', privacy_root_issue_id/privacy_parent_issue_id, and issue_access_grants without dropping source_trust; UPDATE/INSERT only touches the sparse subset of open tasks containing quarantined artifacts and their open descendants with short row locks and is idempotent.
+-- paperclip:migration-compat online_compatible: Previous release already supports visibility='private', privacy_root_issue_id/privacy_parent_issue_id, issue_access_grants, record_databases.access_mode='restricted', and record_database_permissions without dropping source_trust; UPDATE/INSERT only touches the sparse subset of open tasks and company_open record databases containing quarantined artifacts with short row locks and is idempotent.
 -- Phase 2 (PAP-14483): Idempotently convert open tasks that contain any legacy
 -- quarantined comment, document, document annotation comment, or work product
 -- (plus their open descendants) to private tasks before read-redaction is removed,
--- and backfill active issue_access_grants for their agent creators and assignees.
+-- backfill active issue_access_grants for their agent creators and assignees, and
+-- convert company_open record databases containing quarantined records to restricted.
 WITH RECURSIVE "quarantined_artifact_tree" AS (
   SELECT
     i."id",
@@ -139,3 +140,90 @@ WHERE NOT EXISTS (
     AND existing."subject_id" = gc."subject_id"
     AND existing."revoked_at" IS NULL
 );
+--> statement-breakpoint
+WITH "updated_databases" AS (
+  UPDATE "record_databases" db
+  SET "access_mode" = 'restricted'
+  WHERE db."access_mode" = 'company_open'
+    AND EXISTS (
+      SELECT 1
+      FROM "records" r
+      WHERE r."company_id" = db."company_id"
+        AND r."database_id" = db."id"
+        AND r."source_trust"->>'disposition' = 'quarantined'
+    )
+  RETURNING db."id", db."company_id", db."created_by_user_id"
+),
+"db_perm_candidates" AS (
+  SELECT
+    u."company_id",
+    u."id" AS "database_id",
+    'role'::text AS "principal_type",
+    r."role_id" AS "principal_id",
+    true AS "can_read",
+    true AS "can_create",
+    true AS "can_update",
+    true AS "can_delete",
+    true AS "can_manage_schema"
+  FROM "updated_databases" u
+  CROSS JOIN (VALUES ('owner'), ('admin')) AS r("role_id")
+  UNION ALL
+  SELECT
+    u."company_id",
+    u."id" AS "database_id",
+    'user'::text AS "principal_type",
+    u."created_by_user_id" AS "principal_id",
+    true AS "can_read",
+    true AS "can_create",
+    true AS "can_update",
+    true AS "can_delete",
+    true AS "can_manage_schema"
+  FROM "updated_databases" u
+  WHERE u."created_by_user_id" IS NOT NULL
+  UNION ALL
+  SELECT DISTINCT
+    u."company_id",
+    u."id" AS "database_id",
+    'agent'::text AS "principal_type",
+    rec."created_by_agent_id"::text AS "principal_id",
+    true AS "can_read",
+    true AS "can_create",
+    true AS "can_update",
+    false AS "can_delete",
+    false AS "can_manage_schema"
+  FROM "updated_databases" u
+  INNER JOIN "records" rec
+    ON rec."company_id" = u."company_id"
+    AND rec."database_id" = u."id"
+    AND rec."source_trust"->>'disposition' = 'quarantined'
+    AND rec."created_by_agent_id" IS NOT NULL
+  INNER JOIN "agents" a
+    ON a."id" = rec."created_by_agent_id"
+    AND a."company_id" = u."company_id"
+  WHERE a."permissions"->>'trustPreset' = 'low_trust_review'
+     OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+     OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+)
+INSERT INTO "record_database_permissions" (
+  "company_id",
+  "database_id",
+  "principal_type",
+  "principal_id",
+  "can_read",
+  "can_create",
+  "can_update",
+  "can_delete",
+  "can_manage_schema"
+)
+SELECT
+  "company_id",
+  "database_id",
+  "principal_type",
+  "principal_id",
+  "can_read",
+  "can_create",
+  "can_update",
+  "can_delete",
+  "can_manage_schema"
+FROM "db_perm_candidates"
+ON CONFLICT ("database_id", "principal_type", "principal_id") DO NOTHING;

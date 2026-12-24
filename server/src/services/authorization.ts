@@ -33,6 +33,8 @@ import {
   chatDeliveries,
   chatEndpoints,
   chatIdentityLinks,
+  recordDatabasePermissions,
+  recordDatabases,
   heartbeatRuns,
   executionWorkspaces,
   instanceUserRoles,
@@ -4362,7 +4364,130 @@ export async function approvalReadSqlCondition(
     or ${approvals.payload}->>'scopeId' is null
     or ${teamBudgetAllowed}
   )`;
-  return sql<boolean>`${teamBudgetGate} and not exists (
+  const recordDatabaseIdExpr = canonicalExecutionUuid(sql`${approvals.payload}->>'databaseId'`);
+  let recordDatabaseReadAllowed: SQL<boolean>;
+  const isBoardAdminBypass =
+    actor.type === "board" &&
+    (actor.source === "local_implicit" ||
+      Boolean(actor.isInstanceAdmin) ||
+      (!actor.ignoreInstanceAdmin &&
+        actor.source !== "cloud_tenant" &&
+        Boolean(actor.userId) &&
+        (await readOncePerRequest(`admin:${actor.userId}`, () => readInstanceAdmin(db, actor.userId!)))));
+  if (isBoardAdminBypass) {
+    recordDatabaseReadAllowed = sql<boolean>`true`;
+  } else if (!principal) {
+    recordDatabaseReadAllowed = sql<boolean>`false`;
+  } else if (principal.type === "agent") {
+    recordDatabaseReadAllowed = sql<boolean>`exists (
+      select 1 from ${recordDatabases} rdb
+      where rdb.id = ${recordDatabaseIdExpr}
+        and rdb.company_id = ${approvals.companyId}
+        and (
+          rdb.access_mode = 'company_open'
+          or exists (
+            select 1 from ${recordDatabasePermissions} rdp
+            where rdp.company_id = rdb.company_id
+              and rdp.database_id = rdb.id
+              and rdp.can_read = true
+              and (
+                (rdp.principal_type = 'agent' and rdp.principal_id = ${principal.id})
+                or (
+                  rdp.principal_type = 'team'
+                  and exists (
+                    select 1 from ${teamMembers} tm
+                    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                    where tm.company_id = rdb.company_id
+                      and tm.team_id::text = rdp.principal_id
+                      and tm.subject_type = 'agent'
+                      and tm.subject_id = ${principal.id}
+                      and t.archived_at is null
+                  )
+                )
+              )
+          )
+          or (
+            rdb.owner_team_id is not null
+            and exists (
+              select 1 from ${teamMembers} tm
+              join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+              where tm.company_id = rdb.company_id
+                and tm.team_id = rdb.owner_team_id
+                and tm.subject_type = 'agent'
+                and tm.subject_id = ${principal.id}
+                and t.archived_at is null
+            )
+          )
+        )
+    )`;
+  } else {
+    recordDatabaseReadAllowed = sql<boolean>`exists (
+      select 1 from ${recordDatabases} rdb
+      where rdb.id = ${recordDatabaseIdExpr}
+        and rdb.company_id = ${approvals.companyId}
+        and (
+          rdb.access_mode = 'company_open'
+          or rdb.created_by_user_id = ${principal.id}
+          or exists (
+            select 1 from ${companyMemberships} cm
+            where cm.company_id = rdb.company_id
+              and cm.principal_type = 'user'
+              and cm.principal_id = ${principal.id}
+              and cm.status = 'active'
+              and cm.membership_role in ('owner', 'admin')
+          )
+          or exists (
+            select 1 from ${recordDatabasePermissions} rdp
+            where rdp.company_id = rdb.company_id
+              and rdp.database_id = rdb.id
+              and rdp.can_read = true
+              and (
+                (rdp.principal_type = 'user' and rdp.principal_id = ${principal.id})
+                or (
+                  rdp.principal_type = 'role'
+                  and exists (
+                    select 1 from ${companyMemberships} cm
+                    where cm.company_id = rdb.company_id
+                      and cm.principal_type = 'user'
+                      and cm.principal_id = ${principal.id}
+                      and cm.status = 'active'
+                      and lower(cm.membership_role) = lower(rdp.principal_id)
+                  )
+                )
+                or (
+                  rdp.principal_type = 'team'
+                  and exists (
+                    select 1 from ${teamMembers} tm
+                    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                    where tm.company_id = rdb.company_id
+                      and tm.team_id::text = rdp.principal_id
+                      and tm.subject_type = 'user'
+                      and tm.subject_id = ${principal.id}
+                      and t.archived_at is null
+                  )
+                )
+              )
+          )
+          or (
+            rdb.owner_team_id is not null
+            and exists (
+              select 1 from ${teamMembers} tm
+              join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+              where tm.company_id = rdb.company_id
+                and tm.team_id = rdb.owner_team_id
+                and tm.subject_type = 'user'
+                and tm.subject_id = ${principal.id}
+                and t.archived_at is null
+            )
+          )
+        )
+    )`;
+  }
+  const recordDatabaseGate = sql<boolean>`(
+    ${approvals.payload}->>'databaseId' is null
+    or ${recordDatabaseReadAllowed}
+  )`;
+  return sql<boolean>`${teamBudgetGate} and ${recordDatabaseGate} and not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
         select 1 from ${issues}
@@ -4413,12 +4538,36 @@ export async function canPublishIssueToChatAudience(
         privacyIssue.privacyParentIssueId === null &&
         resolveCoreTrustPreset({ companyId: privacyIssue.companyId, issue: privacyIssue }).kind === "low_trust_review"
       ) {
-        const [endpointRow] = await tx
-          .select({ ownerTeamId: chatEndpoints.ownerTeamId })
-          .from(chatEndpoints)
-          .where(and(eq(chatEndpoints.id, publication.endpointId), eq(chatEndpoints.companyId, publication.companyId)))
-          .limit(1);
-        if (endpointRow && !endpointRow.ownerTeamId) {
+        const [endpointRow, projectRow, channelRow] = await Promise.all([
+          tx
+            .select({ ownerTeamId: chatEndpoints.ownerTeamId })
+            .from(chatEndpoints)
+            .where(and(eq(chatEndpoints.id, publication.endpointId), eq(chatEndpoints.companyId, publication.companyId)))
+            .limit(1)
+            .then((rows) => rows[0] ?? null),
+          privacyIssue.projectId
+            ? tx
+                .select({ visibility: projects.visibility })
+                .from(projects)
+                .where(and(eq(projects.id, privacyIssue.projectId), eq(projects.companyId, publication.companyId)))
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          privacyIssue.channelId
+            ? tx
+                .select({ visibility: channels.visibility })
+                .from(channels)
+                .where(and(eq(channels.id, privacyIssue.channelId), eq(channels.companyId, publication.companyId)))
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+        ]);
+        if (
+          endpointRow &&
+          !endpointRow.ownerTeamId &&
+          projectRow?.visibility !== "private" &&
+          channelRow?.visibility !== "private"
+        ) {
           return true;
         }
       }

@@ -317,20 +317,38 @@ export async function findStandardTrustAgentReadersForIssue(
     ]),
   ];
 
-  const [grantRows, projectMemberRows, privateChannelRows, channelMemberRows] = await Promise.all([
+  const [grantRows, privateProjectRows, projectMemberRows, privateChannelRows, channelMemberRows] = await Promise.all([
     db
-      .select({ subjectId: issueAccessGrants.subjectId })
+      .select({
+        subjectType: issueAccessGrants.subjectType,
+        subjectId: issueAccessGrants.subjectId,
+      })
       .from(issueAccessGrants)
       .where(
         and(
           inUuidArray(issueAccessGrants.issueId, ancestryIssueIds),
-          eq(issueAccessGrants.subjectType, "agent"),
+          inArray(issueAccessGrants.subjectType, ["agent", "team"]),
           isNull(issueAccessGrants.revokedAt),
         ),
       ),
     privateProjectIds.length > 0
       ? db
-          .select({ subjectId: projectAccessMembers.subjectId })
+          .select({ ownerTeamId: projects.ownerTeamId })
+          .from(projects)
+          .where(
+            and(
+              eq(projects.companyId, companyId),
+              inUuidArray(projects.id, privateProjectIds),
+              eq(projects.visibility, "private"),
+            ),
+          )
+      : Promise.resolve([]),
+    privateProjectIds.length > 0
+      ? db
+          .select({
+            subjectType: projectAccessMembers.subjectType,
+            subjectId: projectAccessMembers.subjectId,
+          })
           .from(projectAccessMembers)
           .innerJoin(
             projects,
@@ -344,13 +362,16 @@ export async function findStandardTrustAgentReadersForIssue(
             and(
               eq(projectAccessMembers.companyId, companyId),
               inUuidArray(projectAccessMembers.projectId, privateProjectIds),
-              eq(projectAccessMembers.subjectType, "agent"),
+              inArray(projectAccessMembers.subjectType, ["agent", "team"]),
             ),
           )
       : Promise.resolve([]),
     privateChannelIds.length > 0
       ? db
-          .select({ createdByAgentId: channels.createdByAgentId })
+          .select({
+            createdByAgentId: channels.createdByAgentId,
+            ownerTeamId: channels.ownerTeamId,
+          })
           .from(channels)
           .where(
             and(
@@ -362,7 +383,10 @@ export async function findStandardTrustAgentReadersForIssue(
       : Promise.resolve([]),
     privateChannelIds.length > 0
       ? db
-          .select({ subjectId: channelAccessMembers.subjectId })
+          .select({
+            subjectType: channelAccessMembers.subjectType,
+            subjectId: channelAccessMembers.subjectId,
+          })
           .from(channelAccessMembers)
           .innerJoin(
             channels,
@@ -376,18 +400,50 @@ export async function findStandardTrustAgentReadersForIssue(
             and(
               eq(channelAccessMembers.companyId, companyId),
               inUuidArray(channelAccessMembers.channelId, privateChannelIds),
-              eq(channelAccessMembers.subjectType, "agent"),
+              inArray(channelAccessMembers.subjectType, ["agent", "team"]),
             ),
           )
       : Promise.resolve([]),
   ]);
 
-  for (const row of grantRows) candidateAgentIds.add(row.subjectId);
-  for (const row of projectMemberRows) candidateAgentIds.add(row.subjectId);
+  const candidateTeamIds = new Set<string>();
+  for (const row of grantRows) {
+    if (row.subjectType === "team") candidateTeamIds.add(row.subjectId);
+    else candidateAgentIds.add(row.subjectId);
+  }
+  for (const row of privateProjectRows) {
+    if (row.ownerTeamId) candidateTeamIds.add(row.ownerTeamId);
+  }
+  for (const row of projectMemberRows) {
+    if (row.subjectType === "team") candidateTeamIds.add(row.subjectId);
+    else candidateAgentIds.add(row.subjectId);
+  }
   for (const row of privateChannelRows) {
     if (row.createdByAgentId) candidateAgentIds.add(row.createdByAgentId);
+    if (row.ownerTeamId) candidateTeamIds.add(row.ownerTeamId);
   }
-  for (const row of channelMemberRows) candidateAgentIds.add(row.subjectId);
+  for (const row of channelMemberRows) {
+    if (row.subjectType === "team") candidateTeamIds.add(row.subjectId);
+    else candidateAgentIds.add(row.subjectId);
+  }
+  if (candidateTeamIds.size > 0) {
+    const teamAgentRows = await db
+      .select({ subjectId: teamMembers.subjectId })
+      .from(teamMembers)
+      .innerJoin(
+        teams,
+        and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+      )
+      .where(
+        and(
+          eq(teamMembers.companyId, companyId),
+          inUuidArray(teamMembers.teamId, [...candidateTeamIds]),
+          eq(teamMembers.subjectType, "agent"),
+          isNull(teams.archivedAt),
+        ),
+      );
+    for (const row of teamAgentRows) candidateAgentIds.add(row.subjectId);
+  }
   if (options?.excludeAgentId) {
     candidateAgentIds.delete(options.excludeAgentId);
   }
@@ -405,7 +461,7 @@ export async function findStandardTrustAgentMembersForPrivateProject(
   projectId: string,
 ): Promise<string[]> {
   const [project] = await db
-    .select({ id: projects.id, visibility: projects.visibility })
+    .select({ id: projects.id, visibility: projects.visibility, ownerTeamId: projects.ownerTeamId })
     .from(projects)
     .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
     .limit(1);
@@ -413,19 +469,47 @@ export async function findStandardTrustAgentMembersForPrivateProject(
   if (!project || project.visibility !== "private") return [];
 
   const memberRows = await db
-    .select({ subjectId: projectAccessMembers.subjectId })
+    .select({
+      subjectType: projectAccessMembers.subjectType,
+      subjectId: projectAccessMembers.subjectId,
+    })
     .from(projectAccessMembers)
     .where(
       and(
         eq(projectAccessMembers.companyId, companyId),
         eq(projectAccessMembers.projectId, project.id),
-        eq(projectAccessMembers.subjectType, "agent"),
+        inArray(projectAccessMembers.subjectType, ["agent", "team"]),
       ),
     );
 
-  if (memberRows.length === 0) return [];
+  const agentIdsSet = new Set<string>();
+  const teamIdsSet = new Set<string>(project.ownerTeamId ? [project.ownerTeamId] : []);
+  for (const row of memberRows) {
+    if (row.subjectType === "team") teamIdsSet.add(row.subjectId);
+    else agentIdsSet.add(row.subjectId);
+  }
+  if (teamIdsSet.size > 0) {
+    const teamAgentRows = await db
+      .select({ subjectId: teamMembers.subjectId })
+      .from(teamMembers)
+      .innerJoin(
+        teams,
+        and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+      )
+      .where(
+        and(
+          eq(teamMembers.companyId, companyId),
+          inUuidArray(teamMembers.teamId, [...teamIdsSet]),
+          eq(teamMembers.subjectType, "agent"),
+          isNull(teams.archivedAt),
+        ),
+      );
+    for (const row of teamAgentRows) agentIdsSet.add(row.subjectId);
+  }
 
-  const agentIds = [...new Set(memberRows.map((row) => row.subjectId))];
+  if (agentIdsSet.size === 0) return [];
+
+  const agentIds = [...agentIdsSet];
   const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, agentIds);
   return agentIds.filter((agentId) => !lowTrustMap.get(agentId));
 }
@@ -440,6 +524,7 @@ export async function findStandardTrustAgentMembersForPrivateChannel(
       id: channels.id,
       visibility: channels.visibility,
       createdByAgentId: channels.createdByAgentId,
+      ownerTeamId: channels.ownerTeamId,
     })
     .from(channels)
     .where(and(eq(channels.id, channelId), eq(channels.companyId, companyId)))
@@ -448,24 +533,46 @@ export async function findStandardTrustAgentMembersForPrivateChannel(
   if (!channel || channel.visibility !== "private") return [];
 
   const memberRows = await db
-    .select({ subjectId: channelAccessMembers.subjectId })
+    .select({
+      subjectType: channelAccessMembers.subjectType,
+      subjectId: channelAccessMembers.subjectId,
+    })
     .from(channelAccessMembers)
     .where(
       and(
         eq(channelAccessMembers.companyId, companyId),
         eq(channelAccessMembers.channelId, channel.id),
-        eq(channelAccessMembers.subjectType, "agent"),
+        inArray(channelAccessMembers.subjectType, ["agent", "team"]),
       ),
     );
 
-  const agentIds = [
-    ...new Set([
-      ...(channel.createdByAgentId ? [channel.createdByAgentId] : []),
-      ...memberRows.map((row) => row.subjectId),
-    ]),
-  ];
-  if (agentIds.length === 0) return [];
+  const agentIdsSet = new Set<string>(channel.createdByAgentId ? [channel.createdByAgentId] : []);
+  const teamIdsSet = new Set<string>(channel.ownerTeamId ? [channel.ownerTeamId] : []);
+  for (const row of memberRows) {
+    if (row.subjectType === "team") teamIdsSet.add(row.subjectId);
+    else agentIdsSet.add(row.subjectId);
+  }
+  if (teamIdsSet.size > 0) {
+    const teamAgentRows = await db
+      .select({ subjectId: teamMembers.subjectId })
+      .from(teamMembers)
+      .innerJoin(
+        teams,
+        and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+      )
+      .where(
+        and(
+          eq(teamMembers.companyId, companyId),
+          inUuidArray(teamMembers.teamId, [...teamIdsSet]),
+          eq(teamMembers.subjectType, "agent"),
+          isNull(teams.archivedAt),
+        ),
+      );
+    for (const row of teamAgentRows) agentIdsSet.add(row.subjectId);
+  }
+  if (agentIdsSet.size === 0) return [];
 
+  const agentIds = [...agentIdsSet];
   const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, agentIds);
   return agentIds.filter((agentId) => !lowTrustMap.get(agentId));
 }
