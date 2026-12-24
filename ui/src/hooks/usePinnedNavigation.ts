@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isSidebarPinKeyForCompany, type SidebarPinnedNavigationPreference } from "@paperclipai/shared";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
+import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 export { projectPinKey } from "@/lib/navigation-pin-keys";
@@ -129,11 +130,12 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     save(list.map(entry => visible.has(entry) ? ordered[index++]! : entry));
   }, [current, enabled, save]);
 
-  const { refetch } = query;
-  const retry = useCallback(() => { void refetch(); }, [refetch]);
+  // While the server is unreachable the app's connection banner explains it,
+  // so a failed read only shows here when nothing else does.
+  const view = useQueryView(query);
   const saveError = failure?.scope === scopeId ? failure.message : null;
   const readError = !enabled ? null
-    : query.data === undefined && query.isError ? LOAD_FAILED
+    : query.data === undefined && view.kind === "error" ? LOAD_FAILED
       : query.data?.unsaved ? MIGRATION_FAILED
         : null;
 
@@ -145,6 +147,6 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     canPin,
     error: saveError ?? readError,
     /** Reads the pins again (and retries saving this browser's pins). Null when there is nothing to retry. */
-    retry: saveError === null && readError !== null ? retry : null,
+    retry: saveError === null && readError !== null ? view.retry : null,
   };
 }
