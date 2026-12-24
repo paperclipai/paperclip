@@ -234,12 +234,7 @@ export function hardenTelegramAdapter<T extends TelegramAdapter>(
   options?: { requireHooks?: boolean },
 ): T {
   const internal = adapter as unknown as InternalTelegramAdapter;
-  const enforceHooks =
-    options?.requireHooks ??
-    (Boolean(adapter) &&
-      typeof adapter === "object" &&
-      adapter.constructor?.name === "TelegramAdapter");
-  if (enforceHooks) {
+  if (options?.requireHooks) {
     const missingHooks: string[] = REQUIRED_TELEGRAM_ADAPTER_HOOKS.filter(
       (hook) => typeof internal[hook] !== "function",
     );
@@ -255,15 +250,20 @@ export function hardenTelegramAdapter<T extends TelegramAdapter>(
   if (typeof internal.handleWebhook === "function") {
     const origHandleWebhook = internal.handleWebhook.bind(adapter);
     internal.handleWebhook = async (request, webhookOptions) => {
-      const validatedRequest = request.clone();
-      Object.defineProperty(validatedRequest, "json", {
-        configurable: true,
-        value: async () => {
-          const parsed: unknown = await Request.prototype.json.call(validatedRequest);
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            throw new InvalidTelegramWebhookPayloadError();
+      const origJson = request.json.bind(request);
+      const validatedRequest = new Proxy(request, {
+        get(target, prop) {
+          if (prop === "json") {
+            return async () => {
+              const parsed: unknown = await origJson();
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                throw new InvalidTelegramWebhookPayloadError();
+              }
+              return parsed;
+            };
           }
-          return parsed;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
         },
       });
       try {

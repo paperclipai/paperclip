@@ -131,10 +131,7 @@ import {
   TelegramPollingLoop,
   type TelegramPolledUpdate,
 } from "./chat-channels/telegram/polling.js";
-import {
-  canonicalizeInboundGeneralForumTopic,
-  hardenTelegramAdapter,
-} from "./chat-channels/telegram/adapter-hardening.js";
+import { hardenTelegramAdapter } from "./chat-channels/telegram/adapter-hardening.js";
 import {
   createPaperclipChatSdkState,
   type ChatSdkStatePersistence,
@@ -1631,7 +1628,9 @@ function createProviderAdapter(
         nativeStreaming: true,
         userName: config.userName,
       };
-      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig));
+      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig), {
+        requireHooks: true,
+      });
       const parser = adapter as unknown as {
         extractAttachments(raw: TelegramRawMessage): Attachment[];
         parseTelegramMessage(
@@ -2329,7 +2328,6 @@ export class ChatSdkEndpointRuntime {
         // The pinned webhook verifier calls processUpdate only after checking
         // the secret. No parser-normalized chat:0 input may enter ordinary work.
         if (hasTelegramEphemeralInput(update)) return;
-        canonicalizeInboundGeneralForumTopic(update);
         const attempt = this.webhookIngress.getStore();
         if (isRecord(update) && "stopped_message_generation" in update) {
           // This wrapper is reached only after the pinned webhook secret check.

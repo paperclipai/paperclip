@@ -251,6 +251,7 @@ export function createProviderEffects(db: Db, options: ProviderEffectsOptions) {
       (input.disposition.providerRateLimit === true || input.attempt < 5)
         ? new Date(Date.now() + input.disposition.retryAfterMs)
         : null;
+    const retryable = retryAt !== null;
     let invalidateCurrentRuntime = false;
     const finalized = await db.transaction(async (tx) => {
       // Admission locks the endpoint before its delivery. Keep that order

@@ -283,6 +283,7 @@ describe("Telegram production hardening regressions (unit)", () => {
         secretToken: "expected-secret",
         userName: "testbot",
       }),
+      { requireHooks: true },
     );
     const unauthNull = await realAdapter.handleWebhook(
       new Request("https://paperclip.test/webhook", {
