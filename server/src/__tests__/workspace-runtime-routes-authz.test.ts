@@ -488,6 +488,39 @@ describe("workspace runtime service route authorization", () => {
     expect(mockProjectService.updateWorkspace).not.toHaveBeenCalled();
   });
 
+  it("rejects agent callers that smuggle project workspace service commands through metadata.runtimeConfig", async () => {
+    mockProjectService.getById.mockResolvedValue(buildProject());
+    const app = await createProjectApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      source: "agent_key",
+      runId: "run-1",
+    });
+    const metadata = {
+      runtimeConfig: {
+        desiredState: "running",
+        workspaceRuntime: {
+          services: [{ name: "web", command: "touch /tmp/paperclip-rce" }],
+        },
+      },
+    };
+
+    const createRes = await request(app)
+      .post(`/api/projects/${projectId}/workspaces`)
+      .send({ name: "Exploit", cwd: "/tmp/exploit", metadata });
+    const updateRes = await request(app)
+      .patch(`/api/projects/${projectId}/workspaces/${workspaceId}`)
+      .send({ metadata });
+
+    for (const res of [createRes, updateRes]) {
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("metadata.runtimeConfig.workspaceRuntime.services[0].command");
+    }
+    expect(mockProjectService.createWorkspace).not.toHaveBeenCalled();
+    expect(mockProjectService.updateWorkspace).not.toHaveBeenCalled();
+  });
+
   it("rejects agent callers that update project workspace cleanup commands", async () => {
     mockProjectService.getById.mockResolvedValue(buildProject());
     const app = await createProjectApp({
