@@ -85,6 +85,7 @@ import { traceparentFromContextToken } from "../instrumentation.js";
 const FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS = 2_000;
 
 const BOUNDED_LOOKUP_RECOVERY_METHODS = new Set<HostToWorkerMethodName>([
+  "agents.scope.resolve",
   "resolveFastResponseRuntime",
   "getTrialInferenceStatus",
   "resolveTrialInferenceCredentials",
