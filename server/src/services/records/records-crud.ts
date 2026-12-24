@@ -121,6 +121,21 @@ export async function findRecordWithDatabaseByIdOrThrow(
     .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
     .where(and(...conditions));
 
+  if (opts?.forUpdate) {
+    // Always lock record_databases (FOR SHARE) before locking records (FOR UPDATE)
+    // so concurrent database/permission updates (which lock record_databases FOR UPDATE
+    // then records) can never deadlock with record writes.
+    const [prelim] = await tx
+      .select({ databaseId: records.databaseId })
+      .from(records)
+      .where(and(...conditions))
+      .limit(1);
+    if (!prelim) {
+      throw notFound("Record not found");
+    }
+    await lockDatabaseForRecordWriteInTx(tx, companyId, prelim.databaseId, opts);
+  }
+
   const [found] = opts?.forUpdate
     ? await baseQuery.for("update", { of: records }).limit(1)
     : await baseQuery.limit(1);
