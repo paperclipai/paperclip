@@ -9241,7 +9241,7 @@ export function issueRoutes(
       redactLowTrust?: boolean;
     },
   ) {
-    const [documentPayload, workProducts, channelPath] = await Promise.all([
+    const [documentPayload, workProducts, channelPath, standardTrust] = await Promise.all([
       preloaded?.documentPayload !== undefined
         ? Promise.resolve(preloaded.documentPayload)
         : time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
@@ -9251,6 +9251,7 @@ export function issueRoutes(
       preloaded && "channelPath" in preloaded
         ? Promise.resolve(preloaded.channelPath ?? null)
         : resolveVisibleChannelPathForIssue(req, issue),
+      isStandardTrustRequest(db, req, issue.companyId),
     ]);
     const hasQuarantinedArtifact =
       isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
@@ -9272,7 +9273,6 @@ export function issueRoutes(
     const visibleWorkProducts = redactLowTrust
       ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
       : workProducts;
-    const standardTrust = await isStandardTrustRequest(db, req, issue.companyId);
     return {
       ...stripIssueClaimTokenHash(issue),
       ...(standardTrust ? {} : { goalId: null }),
@@ -9981,13 +9981,17 @@ export function issueRoutes(
       throw error;
     }
     let result: typeof visibleRows;
+    let standardTrust: boolean;
     try {
-      result = await time("redact_edges", () => redactIssueRelationEdgesOnRows(req, companyId, visibleRows));
+      [result, standardTrust] = await Promise.all([
+        time("redact_edges", () => redactIssueRelationEdgesOnRows(req, companyId, visibleRows)),
+        isStandardTrustRequest(db, req, companyId),
+      ]);
     } catch (error) {
       overlappedDownstream.promise?.catch(() => {});
       throw error;
     }
-    if (!(await isStandardTrustRequest(db, req, companyId))) {
+    if (!standardTrust) {
       result = result.map((row) => ({ ...row, goalId: null }));
     }
     if (view === "index") {
@@ -11637,10 +11641,12 @@ export function issueRoutes(
       isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
       (documentPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
       (workProducts ?? []).some((wp) => isLowTrustQuarantined(wp.sourceTrust));
-    const redactDocumentPayload =
+    const [redactDocumentPayload, standardTrust] = await Promise.all([
       hasQuarantinedArtifactInPayload && req.actor.type === "agent"
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
+        ? shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : Promise.resolve(false),
+      isStandardTrustRequest(db, req, issue.companyId),
+    ]);
     const visibleDocumentPayload = redactDocumentPayload
       ? {
           ...documentPayload,
@@ -11653,7 +11659,6 @@ export function issueRoutes(
     const visibleWorkProducts = redactDocumentPayload
       ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
       : workProducts;
-    const standardTrust = await isStandardTrustRequest(db, req, issue.companyId);
     const visibleGoal = standardTrust ? goal : null;
     const visibleAncestors = standardTrust
       ? ancestors

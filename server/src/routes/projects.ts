@@ -481,9 +481,11 @@ export function projectRoutes(db: Db) {
       res.json(await filterProjectsForActor(req, listedProjects));
       return;
     }
-    const result = await svc.list(companyId, { includeArchived });
+    const [result, standardTrust] = await Promise.all([
+      svc.list(companyId, { includeArchived }),
+      isStandardTrustRequest(db, req, companyId),
+    ]);
     const visible = await filterProjectsForActor(req, result);
-    const standardTrust = await isStandardTrustRequest(db, req, companyId);
     res.json(
       standardTrust
         ? visible
@@ -495,8 +497,11 @@ export function projectRoutes(db: Db) {
     const id = req.params.id as string;
     const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!project) return;
-    if (!(await assertProjectReadAllowed(req, res, project))) return;
-    const standardTrust = await isStandardTrustRequest(db, req, project.companyId);
+    const [readAllowed, standardTrust] = await Promise.all([
+      assertProjectReadAllowed(req, res, project),
+      isStandardTrustRequest(db, req, project.companyId),
+    ]);
+    if (!readAllowed) return;
     res.json(
       standardTrust
         ? project

@@ -660,14 +660,25 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         folderId: firstQueryString(req.query.folderId),
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
-      const standardTrust = await isStandardTrustRequest(db, req, companyId);
-      if (!standardTrust && parsedQuery.folderId) {
+      const [standardTrust, rawResult] = parsedQuery.folderId
+        ? await (async () => {
+            const isStandard = await isStandardTrustRequest(db, req, companyId);
+            if (!isStandard) return [false, null] as const;
+            const rows = view === "list"
+              ? await svc.list(companyId, parsedQuery, { slim: true })
+              : await svc.list(companyId, parsedQuery);
+            return [true, rows] as const;
+          })()
+        : await Promise.all([
+            isStandardTrustRequest(db, req, companyId),
+            view === "list"
+              ? svc.list(companyId, parsedQuery, { slim: true })
+              : svc.list(companyId, parsedQuery),
+          ]);
+      if (rawResult === null) {
         sendList([]);
         return;
       }
-      const rawResult = view === "list"
-        ? await svc.list(companyId, parsedQuery, { slim: true })
-        : await svc.list(companyId, parsedQuery);
       const result = standardTrust
         ? rawResult
         : rawResult.map((skill) => ({ ...skill, folderId: null, folderPath: null }));
@@ -695,12 +706,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     const skillId = req.params.skillId as string;
     assertCompanyAccess(req, companyId);
-    const result = await svc.detail(companyId, skillId, skillActor(req));
+    const [result, standardTrust] = await Promise.all([
+      svc.detail(companyId, skillId, skillActor(req)),
+      isStandardTrustRequest(db, req, companyId),
+    ]);
     if (!result) {
       res.status(404).json({ error: "Skill not found" });
       return;
     }
-    const standardTrust = await isStandardTrustRequest(db, req, companyId);
     res.json(standardTrust ? result : { ...result, folderId: null, folderPath: null });
   });
 
