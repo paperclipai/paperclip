@@ -13,7 +13,7 @@ import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { activityLog, agents, heartbeatRuns, projects, projectWorkspaces, executionWorkspaceRepositories, executionWorkspaces, issues, type Db } from "@paperclipai/db";
 import { prepareWorkspaceRepositorySchema, type PrepareWorkspaceRepository, type ProjectRepository } from "@paperclipai/shared";
 import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
-import { conflict, forbidden, notFound } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -70,9 +70,14 @@ function withRepositoryPublication<T>(cwd: string, work: () => Promise<T>): Prom
   });
 }
 
-function resolveAcquisitionSource(request: PrepareWorkspaceRepository["repository"], available: ProjectRepository[], anonymousOnly: boolean) {
+type CatalogSnapshot = { repositories: ProjectRepository[]; failedConnectionCount: number };
+const EMPTY_CATALOG: CatalogSnapshot = { repositories: [], failedConnectionCount: 0 };
+
+function resolveAcquisitionSource(request: PrepareWorkspaceRepository["repository"], available: CatalogSnapshot, anonymousOnly: boolean) {
   if (anonymousOnly && request.kind === "catalog") throw forbidden(lowTrustRepositoryMessage);
-  return resolveTaskRepository(request, anonymousOnly ? [] : available);
+  return anonymousOnly
+    ? resolveTaskRepository(request, [])
+    : resolveTaskRepository(request, available.repositories, { failedConnectionCount: available.failedConnectionCount });
 }
 
 /**
@@ -94,9 +99,18 @@ function assertAcquisitionReceipt(row: Pick<RepositoryRow, "catalogRepositoryId"
   if (anonymousOnly && row.catalogRepositoryId) throw forbidden(lowTrustRepositoryMessage);
 }
 
-export function resolveTaskRepository(request: PrepareWorkspaceRepository["repository"], available: ProjectRepository[]) {
+export function resolveTaskRepository(
+  request: PrepareWorkspaceRepository["repository"],
+  available: ProjectRepository[],
+  options?: { failedConnectionCount?: number },
+) {
   const selected = request.kind === "catalog" ? available.find(repo => repo.id === request.id) : null;
-  if (request.kind === "catalog" && !selected) throw forbidden("Repository access is no longer available; refresh the repository catalog");
+  if (request.kind === "catalog" && !selected) {
+    if ((options?.failedConnectionCount ?? 0) > 0) {
+      throw unprocessable("Could not load the repository catalog; check the GitHub connection and try again");
+    }
+    throw forbidden("Repository access is no longer available; refresh the repository catalog");
+  }
   const source = normalizeProjectRepositoryUrl(selected?.url ?? (request.kind === "url" ? request.url : ""));
   const match = selected ?? available.find(repo => normalizeProjectRepositoryUrl(repo.url).url.toLowerCase() === source.url.toLowerCase());
   return { repoUrl: source.url, repositoryIdentity: source.url.toLowerCase(), catalogRepositoryId: match?.id ?? null };
@@ -113,9 +127,11 @@ export function assertRepositoryRetryMatches(row: Pick<RepositoryRow, "repositor
 }
 
 export function executionWorkspaceRepositoryService(db: Db) {
-  async function catalog(companyId: string, userId: string | null, localTrusted: boolean, requiredRepositoryIds: string[] = []) {
-    return measureRunPhase("workspace.repository.catalog", async () =>
-      (await toolAccessService(db).listProjectRepositories(companyId, userId, localTrusted, { requiredRepositoryIds })).repositories);
+  async function catalog(companyId: string, userId: string | null, localTrusted: boolean, requiredRepositoryIds: string[] = []): Promise<CatalogSnapshot> {
+    return measureRunPhase("workspace.repository.catalog", async () => {
+      const result = await toolAccessService(db).listProjectRepositories(companyId, userId, localTrusted, { requiredRepositoryIds });
+      return { repositories: result.repositories, failedConnectionCount: result.failedConnectionCount ?? 0 };
+    });
   }
   async function requiresAnonymousAcquisition(reader: Db | DbTransaction, input: {
     issue: typeof issues.$inferSelect; workspace: Pick<typeof executionWorkspaces.$inferSelect, "projectId"> | null;
@@ -431,7 +447,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
     }
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       if (!input.remoteTarget || !input.remoteLease) throw conflict("Remote repository preparation requires its bound sandbox");
-      const available = acquisitionRestricted ? [] : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board",
+      const available = acquisitionRestricted ? EMPTY_CATALOG : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board",
         rows.flatMap(row => row.catalogRepositoryId ? [row.catalogRepositoryId] : []));
       const resolveAuth = createGitRemoteAuthProvider(db, input.companyId, { issueId: input.issueId, heartbeatRunId: input.runId,
         agentId: input.agentId, responsibleUserId: input.responsibleUserId });
@@ -500,7 +516,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
       return prepared;
     }
     const root = await measureRunPhase("workspace.repository.paths", () => fs.realpath(input.cwd));
-    const available = acquisitionRestricted ? [] : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board",
+    const available = acquisitionRestricted ? EMPTY_CATALOG : await catalog(input.companyId, input.responsibleUserId, input.responsibleUserId === "local-board",
       rows.flatMap(row => row.catalogRepositoryId ? [row.catalogRepositoryId] : []));
     const resolveAuth = createGitRemoteAuthProvider(db, input.companyId, { issueId: input.issueId, heartbeatRunId: input.runId, agentId: input.agentId, responsibleUserId: input.responsibleUserId });
     const sources = rows.map(row => {
