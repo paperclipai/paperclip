@@ -37,7 +37,6 @@ export interface HeartbeatRunOutputInput {
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
-  /** Output secret values that this run's attempts retained, including earlier attempts. */
   retainedOutputSecretValues?: () => Promise<readonly string[]>;
   deferNativeLogRecovery?: boolean;
   signal?: AbortSignal;
@@ -227,7 +226,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         payload: { reason: "object_log_persistence_failed" },
       }).catch(() => undefined);
     };
-    // Set before the native exporter writes its first canonical record.
     let redactRetainedOutputSecrets: (<T>(value: T) => T) | undefined;
     const appendIdentityRedactedLog = async (
       stream: "stdout" | "stderr",
@@ -238,10 +236,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       const sourceCursor = source?.sourceCursor;
       const sanitizedChunk = source?.kind === "canonical_native"
         ? redactCanonicalNativeRunLogChunk(chunk, {
-            redactIdentity: (value) => {
-              const redacted = identityRedactor.redact(value);
-              return redactRetainedOutputSecrets ? redactRetainedOutputSecrets(redacted) : redacted;
-            },
+            redactIdentity: (value) => identityRedactor.redact(
+              redactRetainedOutputSecrets ? redactRetainedOutputSecrets(value) : value),
             currentUser: currentUserRedactionOptions,
           })
         : compactRunLogChunk(redactCurrentUserText(chunk, currentUserRedactionOptions));
@@ -340,9 +336,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         for (const value of new Set(input.runtimeLogSecretValues))
           await registry.register(run.companyId, runId, value);
       }
-      // An earlier attempt published its output redacted with its own secret
-      // environment. This attempt merges those retained values only once it
-      // executes, after this prefix is verified and missing events are replayed.
       const retainedSecrets = await input.retainedOutputSecretValues?.() ?? [];
       const retained = retainedSecrets.length ? createAgentIdentityRedactor(undefined, retainedSecrets) : null;
       redactRetainedOutputSecrets = retained?.redact;

@@ -8,7 +8,9 @@ import {
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import type { RunLogHandle, RunLogReadOptions, RunLogStore } from "../run-log-store.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { canonicalNativeRunLogVerificationForms, redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
+import {
+  canonicalNativeRunLogVerificationForms, redactCanonicalNativeRunLogChunk, withRetainedOutputSecrets,
+} from "../heartbeat/run-log.js";
 import { beginIdleTrackedWork } from "../task-admission.js";
 import { agentIdentityService } from "../agent-identity.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -130,13 +132,10 @@ export async function recoverSettledNativeRunLog(
     for (const value of secrets)
       identityRedactor.values.push(...createAgentIdentityRedactor(value).values);
     identityRedactor.values.sort((left, right) => right.length - left.length);
-    // The run's attempts redacted their output with these secret values; verify
-    // the prefix with them and redact the recovered suffix the same way.
     const retained = outputSecrets.length ? createAgentIdentityRedactor(undefined, outputSecrets) : null;
-    const redactRecovered = <T>(value: T): T => {
-      const redacted = identityRedactor.redact(value);
-      return retained ? retained.redact(redacted) : redacted;
-    };
+    const redactRecovered = retained
+      ? withRetainedOutputSecrets(identityRedactor.redact, retained.redact)
+      : identityRedactor.redact;
     const handle = await store.begin({
       companyId,
       agentId: binding[2]!,

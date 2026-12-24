@@ -302,13 +302,11 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
     }
   });
 
-  // An attempt redacts output with its own secret environment, and the run
-  // retains those values. A later attempt can hold a different (for example
-  // rotated) environment, so it must verify with the retained values too.
-  async function publishWithRotatedSecret() {
+  async function publishWithRotatedSecret(
+    previous = "fixture-rotated-installation-token-previous-0001",
+    current = "fixture-rotated-installation-token-current-0002",
+  ) {
     const f = await fixture();
-    const previous = "fixture-rotated-installation-token-previous-0001";
-    const current = "fixture-rotated-installation-token-current-0002";
     await createRunOutputSecretStore(db).registerAll(f.binding.companyId, f.binding.runId, [previous]);
     const event = toolEvent(f, `remote origin uses ${previous} for fetch`);
     const outage = failPublishedPrefixProof(f);
@@ -324,8 +322,12 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
     return { f, previous, current, ...published };
   }
 
-  it("re-verifies a resumed attempt's prefix that an earlier attempt redacted with a since-rotated secret", async () => {
-    const { f, previous, current, handle, prefix } = await publishWithRotatedSecret();
+  it.each([
+    ["a since-rotated secret", undefined, undefined],
+    ["a secret that contains the current attempt's secret",
+      "fixture-prefix-overlapping-installation-token-0001", "overlapping-installation-token-0001"],
+  ])("re-verifies a resumed attempt's prefix that an earlier attempt redacted with %s", async (_name, earlier, later) => {
+    const { f, previous, current, handle, prefix } = await publishWithRotatedSecret(earlier, later);
     const row = { id: f.binding.runId, companyId: f.binding.companyId, agentId: f.binding.agentId,
       status: "running", runtimeMode: "native", logStore: "s3_segments", logRef: handle.logRef,
       logBytes: null, lastOutputSeq: 1, lastOutputAt: null } as typeof heartbeatRuns.$inferSelect;
@@ -372,7 +374,6 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
     await recoverSettledNativeRunLog(db, cold, handle.logRef, async () => ({ enabled: false }));
     const content = await readAll(cold, handle);
     expect(content.startsWith(prefix)).toBe(true);
-    // The recovered suffix is redacted with the same retained values.
     expect(content).not.toContain(previous);
     expect(content).toContain(current);
     const entries = content.trim().split("\n").map(line => JSON.parse(JSON.parse(line).chunk).event);

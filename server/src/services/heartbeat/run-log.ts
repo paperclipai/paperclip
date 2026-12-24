@@ -172,18 +172,20 @@ export function redactCanonicalNativeRunLogChunk(chunk: string, options: Canonic
     options.redactInvitations !== false)}\n`;
 }
 
-/**
- * Forms that may have published a canonical event. Each attempt redacts output
- * with its own secret environment, and the run retains those values. A later
- * attempt can hold a different (for example rotated) environment, so after the
- * current forms, also try the forms that add the run's retained values.
- */
+export function withRetainedOutputSecrets(redactIdentity: <T>(value: T) => T, retained: <T>(value: T) => T) {
+  return <T>(value: T): T => redactIdentity(retained(value));
+}
+
 export function* canonicalNativeRunLogVerificationForms(chunk: string, options: CanonicalNativeLogRedaction & {
   redactRetainedOutputSecrets?: <T>(value: T) => T;
 }) {
   const { redactRetainedOutputSecrets: retained, ...current } = options;
   yield* canonicalNativeRunLogRedactionForms(chunk, current);
-  if (retained) yield* canonicalNativeRunLogRedactionForms(chunk, {
+  if (!retained) return;
+  yield* canonicalNativeRunLogRedactionForms(chunk, {
+    ...current, redactIdentity: withRetainedOutputSecrets(current.redactIdentity, retained),
+  });
+  yield* canonicalNativeRunLogRedactionForms(chunk, {
     ...current, redactIdentity: (value) => retained(current.redactIdentity(value)),
   });
 }
