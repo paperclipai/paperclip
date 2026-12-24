@@ -148,7 +148,7 @@ test("binds the selected TestOps job to this exact workflow run and standing pla
   assert.equal((await inspectSelection(api, env)).cases.length, 1);
   const manual = { version: "1.0", tests: planned.map(row => ({ ...row, id: String(row.id) })) };
   const manualEnv = await captureManualJobRunContext({ ...env, ALLURE_JOB_RUN_ID: "", RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: "",
-    ALLURE_ENDPOINT: "https://paperclip.testops.cloud", ALLURE_PROJECT_ID: "1" },
+    ALLURE_ENDPOINT: "https://testops.example.test", RUNNER_TESTOPS_EXPECTED_ENDPOINT: "https://testops.example.test", ALLURE_PROJECT_ID: "1" },
   async () => ({ stdout: "ALLURE_JOB_RUN_ID=7\nALLURE_LAUNCH_ID=11\n" }));
   const admittedManual = await inspectSelection(api, manualEnv, manual);
   assert.equal(admittedManual.fullPlan, false);
@@ -169,7 +169,7 @@ test("binds the selected TestOps job to this exact workflow run and standing pla
 
 test("captures only official numeric manual job context without evaluating or exposing its environment", async () => {
   const env = { RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: "", ALLURE_JOB_RUN_ID: "",
-    ALLURE_ENDPOINT: "https://paperclip.testops.cloud", ALLURE_PROJECT_ID: "1" };
+    ALLURE_ENDPOINT: "https://testops.example.test", ALLURE_PROJECT_ID: "1" };
   const captured = await captureManualJobRunContext(env, async (command, args, options) => {
     assert.equal(command, "allurectl");
     assert.deepEqual(args, ["job-run", "env"]);
@@ -189,6 +189,13 @@ test("captures only official numeric manual job context without evaluating or ex
   await assert.rejects(captureManualJobRunContext({ ...env, ALLURE_JOB_RUN_ID: "9" },
     async () => ({ stdout: "ALLURE_JOB_RUN_ID=7\nALLURE_LAUNCH_ID=11\n" })), /bootstrap_context/);
   await assert.rejects(captureManualJobRunContext({ ...env, RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: "7" },
+    async () => { throw new Error("must not execute"); }), /bootstrap_context/);
+  for (const badEndpoint of ["", "http://testops.example.test", "https://user:pass@testops.example.test",
+    "https://testops.example.test/path", "https://testops.example.test?a=1"]) {
+    await assert.rejects(captureManualJobRunContext({ ...env, ALLURE_ENDPOINT: badEndpoint },
+      async () => { throw new Error("must not execute"); }), /bootstrap_context/);
+  }
+  await assert.rejects(captureManualJobRunContext({ ...env, RUNNER_TESTOPS_EXPECTED_ENDPOINT: "https://other.example.test" },
     async () => { throw new Error("must not execute"); }), /bootstrap_context/);
   await assert.rejects(captureManualJobRunContext(env, async () => { throw new Error("PRIVATE-SECRET"); }), /bootstrap_context/);
 });

@@ -31,8 +31,19 @@ export function parseOfficialJobRunContext(stdout) {
   return { jobRunId: values.get("ALLURE_JOB_RUN_ID"), launchId: Number(values.get("ALLURE_LAUNCH_ID")) };
 }
 
+export function isValidTestopsEndpoint(value, expected) {
+  if (typeof value !== "string" || !value) return false;
+  let parsed;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash || value !== parsed.origin) {
+    return false;
+  }
+  if (expected !== undefined && expected !== "") return value === expected;
+  return true;
+}
+
 export async function captureManualJobRunContext(env, exec = officialExec) {
-  if (env.RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID !== "" || env.ALLURE_ENDPOINT !== "https://paperclip.testops.cloud"
+  if (env.RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID !== "" || !isValidTestopsEndpoint(env.ALLURE_ENDPOINT, env.RUNNER_TESTOPS_EXPECTED_ENDPOINT)
     || env.ALLURE_PROJECT_ID !== String(contract.projectId)) fail("bootstrap_context");
   let stdout;
   try {

@@ -287,7 +287,7 @@ jobs:
       - uses: allure-framework/setup-allurectl@2d89ee0b7ba2f59dbe9849b6df5763cab78e14db # v1
         with:
           allurectl-version: 2.23.1
-          allure-endpoint: https://paperclip.testops.cloud
+          allure-endpoint: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
           allure-project-id: '1'
           allure-token: ${{ secrets.ALLURE_TOKEN }}
       - name: Read the standing plan for a one-case registration attempt
@@ -299,7 +299,8 @@ jobs:
         id: selection
         env:
           ALLURE_TOKEN: ${{ secrets.ALLURE_TOKEN }}
-          ALLURE_ENDPOINT: https://paperclip.testops.cloud
+          ALLURE_ENDPOINT: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
+          RUNNER_TESTOPS_EXPECTED_ENDPOINT: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
           ALLURE_PROJECT_ID: '1'
           RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: ${{ inputs.ALLURE_JOB_RUN_ID }}
           ALLURE_JOB_RUN_ID: ${{ inputs.ALLURE_JOB_RUN_ID }}
@@ -1437,7 +1438,7 @@ jobs:
       - uses: allure-framework/setup-allurectl@2d89ee0b7ba2f59dbe9849b6df5763cab78e14db # v1
         with:
           allurectl-version: 2.23.1
-          allure-endpoint: https://paperclip.testops.cloud
+          allure-endpoint: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
           allure-project-id: '1'
           allure-token: ${{ secrets.ALLURE_TOKEN }}
       - name: Upload into the original TestOps job run

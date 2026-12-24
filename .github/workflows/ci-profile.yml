@@ -81,7 +81,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.ci_ops_token.outputs.token || github.token }}
           HONEYCOMB_CI_API_KEY: ${{ secrets.HONEYCOMB_CI_API_KEY }}
-          HONEYCOMB_CI_DATASET: paperclip-ci
-          HONEYCOMB_TEAM: paperclip
-          HONEYCOMB_ENVIRONMENT: test
+          HONEYCOMB_CI_DATASET: ${{ vars.HONEYCOMB_CI_DATASET || 'paperclip-ci' }}
+          HONEYCOMB_TEAM: ${{ vars.HONEYCOMB_TEAM || 'paperclip' }}
+          HONEYCOMB_ENVIRONMENT: ${{ vars.HONEYCOMB_ENVIRONMENT || 'test' }}
         run: node scripts/ci-profile/export.mjs
