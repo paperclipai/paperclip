@@ -900,4 +900,77 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       await runtime.close({ reason: "test" });
     }
   });
+
+  it("propagates eagerMcpServers only for runner-owned servers across session/new and session/resume without pre-prompt polling delay", async () => {
+    const { root, logFile, openOptions } = await makeFixture("ok");
+    const antigravityStateDirectory = join(root, "missing-agy-state");
+    const mixedServers: AcpxRuntimePortOpenOptions["mcpServers"] = [
+      { name: "external-stdio", command: "node", args: ["server.js"], env: {}, runnerOwned: false },
+      { name: "external-http", url: "https://mcp.example.test/mcp", bearerToken: "ext-tok", runnerOwned: false },
+      { name: "paperclip", url: "http://127.0.0.1:41234/mcp", bearerToken: "tok-123", runnerOwned: true },
+    ];
+    const runtime1 = await openAntigravityAcpRuntime(
+      openOptions({ antigravityStateDirectory, mcpServers: mixedServers }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    let identity;
+    try {
+      identity = await runtime1.identity();
+      const startedAt = performance.now();
+      const turn = runtime1.startTurn({ requestId: "req-eager-1", text: "ping" });
+      for await (const _ of turn.events) {}
+      expect(await turn.result).toEqual({ status: "completed", stopReason: "end_turn" });
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
+    } finally {
+      await runtime1.close({ reason: "test" });
+    }
+
+    const runtime2 = await openAntigravityAcpRuntime(
+      openOptions({ antigravityStateDirectory, resumeIdentity: identity, mcpServers: mixedServers }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    await runtime2.close({ reason: "test" });
+
+    const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    const sessionNew = rpc.find(m => m.method === "session/new");
+    const sessionResume = rpc.find(m => m.method === "session/resume");
+    expect(sessionNew.params._meta).toEqual({
+      antigravity: {
+        systemPrompt: { append: "Follow Paperclip instructions." },
+        eagerMcpServers: ["paperclip"],
+      },
+    });
+    expect(sessionResume.params._meta).toEqual({
+      antigravity: {
+        systemPrompt: { append: "Follow Paperclip instructions." },
+        eagerMcpServers: ["paperclip"],
+      },
+    });
+
+    const externalOnly = await makeFixture("ok");
+    const runtime3 = await openAntigravityAcpRuntime(
+      externalOnly.openOptions({
+        mcpServers: [{ name: "paperclip", url: "http://127.0.0.1:41234/mcp", bearerToken: "ext", runnerOwned: false }],
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    await runtime3.close({ reason: "test" });
+    const runtime4 = await openAntigravityAcpRuntime(
+      externalOnly.openOptions({
+        mcpServers: [{ name: "external-stdio", command: "node", args: ["server.js"], env: {}, runnerOwned: false }],
+        systemInstructions: "",
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    await runtime4.close({ reason: "test" });
+    const extSessions = (await readFile(externalOnly.logFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line))
+      .filter(m => m.method === "session/new");
+    expect(extSessions[0].params._meta).toEqual({
+      antigravity: { systemPrompt: { append: "Follow Paperclip instructions." } },
+    });
+    expect(extSessions[1].params._meta).toBeUndefined();
+  });
 });

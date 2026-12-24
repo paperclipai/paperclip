@@ -9,10 +9,6 @@ import {
   addAntigravityUsage, jsonRecord, type Json,
 } from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
-import {
-  waitForAntigravityMcpReadiness,
-  type AntigravityMcpReadinessResult,
-} from "./antigravity-mcp-readiness.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
@@ -42,11 +38,6 @@ export interface AntigravityAcpRuntimeDependencies {
   awaitProviderOwnership?: (child: ChildProcess) => Promise<void>;
   lineageSampleIntervalMs?: number;
   readProcessTable?: () => Promise<ProcessTableRead>;
-  mcpReadinessTimeoutMs?: number;
-  mcpReadinessInitialPollMs?: number;
-  mcpReadinessMaxPollMs?: number;
-  fetchMcpReadiness?: typeof fetch;
-  onMcpReadiness?: (result: AntigravityMcpReadinessResult) => void;
 }
 
 class ProcessLostError extends Error {
@@ -465,27 +456,15 @@ export async function openAntigravityAcpRuntime(
   };
   let active: { cancel(reason?: string): Promise<void>; result: Promise<AcpRuntimeTurnResult> } | null = null;
   let closed = false;
-  let mcpReadinessChecked = false;
-  const configuredMcpServerNames = [...new Set(options.mcpServers.map(server => server.name).filter(name => name.length > 0))];
 
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
-    let promptDispatched = false;
-    let readinessAbort: AbortController | null = null;
     let wake: (() => void) | null = null;
-    active!.cancel = async () => {
-      cancelled = true;
-      readinessAbort?.abort();
-      if (promptDispatched) connection.notify("session/cancel", { sessionId });
-      wake?.();
-    };
+    active!.cancel = async () => { cancelled = true; connection.notify("session/cancel", { sessionId }); wake?.(); };
     status.lastRequestId = input.requestId;
     let transcript = "";
     let streamedUsage: Json | null = null;
-    onModeDrift = () => {
-      readinessAbort?.abort();
-      wake?.();
-    };
+    onModeDrift = () => { wake?.(); };
 
     updateListener = params => {
       if (params.sessionId !== sessionId) return;
@@ -568,47 +547,7 @@ export async function openAntigravityAcpRuntime(
     let retireFailure: unknown;
     try {
       if (modeDriftError) throw modeDriftError;
-      if (cancelled || input.signal?.aborted) {
-        return { status: "cancelled", stopReason: "cancelled" };
-      }
-      if (connection.lost) throw connection.lost;
-      if (!mcpReadinessChecked && options.antigravityStateDirectory && configuredMcpServerNames.length > 0) {
-        mcpReadinessChecked = true;
-        readinessAbort = new AbortController();
-        const abortReadiness = () => readinessAbort?.abort();
-        const onProcessLost = () => {
-          if (connection.lost) readinessAbort?.abort();
-        };
-        if (input.signal?.aborted || cancelled || connection.lost) {
-          readinessAbort.abort();
-        } else {
-          input.signal?.addEventListener("abort", abortReadiness, { once: true });
-          selectionWaiters.add(onProcessLost);
-        }
-        try {
-          const readiness = await waitForAntigravityMcpReadiness({
-            stateDirectory: options.antigravityStateDirectory,
-            expectedServerNames: configuredMcpServerNames,
-            signal: readinessAbort.signal,
-            timeoutMs: dependencies.mcpReadinessTimeoutMs,
-            initialPollMs: dependencies.mcpReadinessInitialPollMs,
-            maxPollMs: dependencies.mcpReadinessMaxPollMs,
-            fetchImpl: dependencies.fetchMcpReadiness,
-          });
-          dependencies.onMcpReadiness?.(readiness);
-        } finally {
-          input.signal?.removeEventListener("abort", abortReadiness);
-          selectionWaiters.delete(onProcessLost);
-          readinessAbort = null;
-        }
-        if (modeDriftError) throw modeDriftError;
-        if (cancelled || input.signal?.aborted) {
-          return { status: "cancelled", stopReason: "cancelled" };
-        }
-        if (connection.lost) throw connection.lost;
-      }
       dispatch?.markDispatched();
-      promptDispatched = true;
       const promptText = neutralizeOrdinaryAntigravityPrompt(input.text);
       const response = connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] }, null);
       started();
