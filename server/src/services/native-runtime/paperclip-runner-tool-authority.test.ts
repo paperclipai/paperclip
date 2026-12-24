@@ -3279,6 +3279,8 @@ describe("PaperclipRunnerToolAuthority", () => {
         projectId,
         title: "Routine check",
         status: "in_progress",
+        visibility: "private",
+        privacyRootIssueId: taskIssueId,
         assigneeAgentId: agentId,
       },
       {

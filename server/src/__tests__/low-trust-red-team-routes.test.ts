@@ -28,6 +28,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueAttachments,
+  issueAccessGrants,
   issueApprovals,
   issueComments,
   issueDocuments,
@@ -960,7 +961,7 @@ describeEmbeddedPostgres(
         .where(eq(agents.id, fixture.agents.lowTrust.id));
       const board = createApp(db, boardActor(fixture));
       const created = await request(board).post(`/api/companies/${fixture.company.id}/issues`)
-        .send({ title: "Human assigned outside intake", status: "todo", assigneeAgentId: fixture.agents.lowTrust.id });
+        .send({ title: "Human assigned outside intake", status: "todo", visibility: "private", assigneeAgentId: fixture.agents.lowTrust.id });
       expect(created.status, JSON.stringify(created.body)).toBe(201);
       const queued = () => db.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, fixture.company.id),
@@ -1062,6 +1063,13 @@ describeEmbeddedPostgres(
 
     it("allows bounded same-issue reads and writes while quarantining low-trust output", async () => {
       const fixture = await seedLowTrustFixture(db);
+      await db
+        .update(issues)
+        .set({
+          visibility: "private",
+          privacyRootIssueId: fixture.issues.assignedReview.id,
+        })
+        .where(eq(issues.id, fixture.issues.assignedReview.id));
       const app = createApp(db, agentActor(fixture));
 
       const issueRead = await request(app).get(
@@ -1342,23 +1350,34 @@ describeEmbeddedPostgres(
 
     it("allows mentioned low-trust agents to comment on out-of-bound assigned issues", async () => {
       const fixture = await seedLowTrustFixture(db);
+      const targetIssueId = randomUUID();
       const [targetIssue] = await db
         .insert(issues)
         .values({
+          id: targetIssueId,
           companyId: fixture.company.id,
           projectId: fixture.projects.outOfScope.id,
           title: "Coach-owned mention target",
           status: "in_progress",
           priority: "medium",
-          assigneeAgentId: fixture.agents.standard.id,
+          visibility: "private",
+          privacyRootIssueId: targetIssueId,
+          assigneeUserId: "board-user",
           responsibleUserId: "board-user",
         })
         .returning();
+      await db.insert(issueAccessGrants).values({
+        issueId: targetIssue!.id,
+        subjectType: "agent",
+        subjectId: fixture.agents.lowTrust.id,
+        source: "explicit",
+        grantedByUserId: "board-user",
+      });
       await db.insert(issueComments).values({
         companyId: fixture.company.id,
         issueId: targetIssue!.id,
-        authorAgentId: fixture.agents.standard.id,
-        authorType: "agent",
+        authorUserId: "board-user",
+        authorType: "user",
         body: `[@Low Trust Reviewer](agent://${fixture.agents.lowTrust.id}) please verify this issue.`,
       });
 
@@ -2021,6 +2040,13 @@ describeEmbeddedPostgres(
       });
 
       try {
+        await db
+          .update(issues)
+          .set({
+            visibility: "private",
+            privacyRootIssueId: fixture.issues.assignedReview.id,
+          })
+          .where(eq(issues.id, fixture.issues.assignedReview.id));
         const comment = await request(lowTrustApp)
           .post(`/api/issues/${fixture.issues.assignedReview.id}/comments`)
           .send({
