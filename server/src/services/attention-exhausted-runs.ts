@@ -108,6 +108,7 @@ export function listAttentionExhaustedRuns(
         "latest_exhaustion"."message" as "exhaustion_message",
         ${resolvedIssueText} as "issue_key",
         ${heartbeatRuns.agentId} as "agent_id",
+        ${heartbeatRuns.createdAt} as "created_at",
         count(*) over (partition by ${resolvedIssueText}, ${heartbeatRuns.agentId}) as "attempt_count"
       from ${heartbeatRuns}
       left join "latest_exhaustion"
@@ -121,8 +122,10 @@ export function listAttentionExhaustedRuns(
         and ${heartbeatRuns.status} in ('failed', 'timed_out')
         ${closedIssuesPredicate}
     )
-    select "run_id", "agent_name", "event_id", "exhaustion_message", "issue_key", "agent_id", "attempt_count"
+    select distinct on ("issue_key", "agent_id")
+      "run_id", "agent_name", "event_id", "exhaustion_message", "issue_key", "agent_id", "attempt_count"
     from "candidate_runs"
+    order by "issue_key" asc, "agent_id" asc, "created_at" desc, "run_id" desc
   ) as "candidate_runs"`;
 
   const contextSnapshotSql = options.compact || options.excludeClosedIssues
@@ -196,8 +199,7 @@ export function listAttentionExhaustedRuns(
   });
 
   return db
-    .selectDistinctOn(
-      [sql`"run_rows"."issue_key"`, sql`"run_rows"."agent_id"`],
+    .select(
       {
       id: sql<string>`"run_rows"."id"`,
       companyId: sql<string>`"run_rows"."company_id"`,
