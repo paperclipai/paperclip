@@ -106,12 +106,34 @@ interface AuthorizedBrokerPlugin {
   initialStatus: NormalizedBrokerStatus | null;
 }
 
-const inFlightConfirmedRemovals = new WeakMap<Db, Map<string, Promise<void>>>();
-const completedConfirmedRemovals = new WeakMap<Db, Set<string>>();
+interface ConfirmedRemovalState {
+  /** Monotonic generation incremented whenever the broker is observed active. */
+  generation: number;
+  /** The generation whose confirmed-removal cleanup finished cleanly, or null. */
+  completedGeneration: number | null;
+  /** Currently running cleanup task and the generation it was started for. */
+  inFlight: { generation: number; promise: Promise<void> } | null;
+}
+
+const confirmedRemovalStates = new WeakMap<Db, Map<string, ConfirmedRemovalState>>();
 
 function confirmedRemovalScopeKey(pluginKey: string, companyId?: string): string {
   const brokerId = pluginOAuthBrokerId(pluginKey);
   return `${brokerId}:${companyId ?? "*"}`;
+}
+
+function getConfirmedRemovalState(db: Db, scopeKey: string): ConfirmedRemovalState {
+  let byScope = confirmedRemovalStates.get(db);
+  if (!byScope) {
+    byScope = new Map();
+    confirmedRemovalStates.set(db, byScope);
+  }
+  let state = byScope.get(scopeKey);
+  if (!state) {
+    state = { generation: 0, completedGeneration: null, inFlight: null };
+    byScope.set(scopeKey, state);
+  }
+  return state;
 }
 
 async function handleBrokerStatusObservation(
@@ -127,18 +149,12 @@ async function handleBrokerStatusObservation(
   const scopeKey = confirmedRemovalScopeKey(pluginKey, companyId);
 
   if (status.status === "active") {
-    completedConfirmedRemovals.get(db)?.delete(scopeKey);
+    const state = getConfirmedRemovalState(db, scopeKey);
+    state.generation += 1;
+    state.completedGeneration = null;
     return;
   }
   if (status.status !== "removed" || !status.confirmed) {
-    return;
-  }
-  if (completedConfirmedRemovals.get(db)?.has(scopeKey)) {
-    return;
-  }
-  const existing = inFlightConfirmedRemovals.get(db)?.get(scopeKey);
-  if (existing) {
-    await existing;
     return;
   }
   if (typeof db.transaction !== "function") {
@@ -146,6 +162,28 @@ async function handleBrokerStatusObservation(
   }
   if (!managed && !companyId) {
     return;
+  }
+
+  const state = getConfirmedRemovalState(db, scopeKey);
+  const observedGeneration = state.generation;
+
+  while (true) {
+    if (state.generation !== observedGeneration) {
+      // A newer "active" observation superseded this removal observation.
+      return;
+    }
+    if (state.completedGeneration === observedGeneration) {
+      return;
+    }
+    const existing = state.inFlight;
+    if (existing) {
+      await existing.promise;
+      if (existing.generation === observedGeneration) {
+        return;
+      }
+      continue;
+    }
+    break;
   }
 
   const brokerId = pluginOAuthBrokerId(pluginKey);
@@ -156,11 +194,11 @@ async function handleBrokerStatusObservation(
       : ([brokerId] as const),
   };
 
-  let dbInFlight = inFlightConfirmedRemovals.get(db);
-  if (!dbInFlight) {
-    dbInFlight = new Map();
-    inFlightConfirmedRemovals.set(db, dbInFlight);
-  }
+  const entry = {
+    generation: observedGeneration,
+    promise: Promise.resolve(),
+  };
+  state.inFlight = entry;
   const work = (async () => {
     try {
       const result = await revokeGoogleAccessForRemovedInstanceDetailed(
@@ -179,12 +217,9 @@ async function handleBrokerStatusObservation(
         );
         return;
       }
-      let completed = completedConfirmedRemovals.get(db);
-      if (!completed) {
-        completed = new Set();
-        completedConfirmedRemovals.set(db, completed);
+      if (state.generation === observedGeneration) {
+        state.completedGeneration = observedGeneration;
       }
-      completed.add(scopeKey);
     } catch (error) {
       logger.warn(
         {
@@ -195,10 +230,12 @@ async function handleBrokerStatusObservation(
         "Could not queue ending Google access after OAuth broker plugin confirmed instance removal",
       );
     } finally {
-      inFlightConfirmedRemovals.get(db)?.delete(scopeKey);
+      if (state.inFlight === entry) {
+        state.inFlight = null;
+      }
     }
   })();
-  dbInFlight.set(scopeKey, work);
+  entry.promise = work;
   await work;
 }
 

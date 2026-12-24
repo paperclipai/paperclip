@@ -310,44 +310,69 @@ export async function queueCompanyGoogleRevocations(
 ) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.googlePendingRevocation);
   const connections = await tx.select().from(toolConnections)
-    .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.authKind, "oauth")));
-  const queued: Array<{ secretId: string; version: number }> = [];
-  const seen = new Set<string>();
+    .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.authKind, "oauth")))
+    .orderBy(asc(toolConnections.id));
+  const targetsByConnectionId = new Map<string, {
+    connection: typeof toolConnections.$inferSelect;
+    target: GoogleConnectionRevocationTarget;
+    oauth: Record<string, unknown>;
+  }>();
   for (const connection of connections) {
     const target = await resolveGoogleConnectionRevocationTarget(tx, connection);
     if (!target) continue;
     if (reason === "instance_removed" && target.mode !== "managed") continue;
-    const oauth = oauthConfig(connection);
-    const grants = await tx.select().from(connectionGrants)
-      .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connection.id)));
-    for (const grant of grants) {
-      const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
-      const brokerId = target.mode === "managed"
-        ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
-        : undefined;
-      if (
-        reason === "instance_removed"
-        && options.brokerIds
-        && (!brokerId || !options.brokerIds.includes(brokerId))
-      ) {
-        continue;
-      }
-      const tokenRef = selectGoogleGrantRevocationSecretRef(grant, target.mode);
-      if (!tokenRef) continue;
-      const secretId = tokenRef.secretId;
-      const subject = resolveGoogleGrantRevocationSubject(grant, oauth, companyId, target.mode);
-      if (!subject) continue;
-      const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion }).from(companySecrets)
-        .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId), isNull(companySecrets.deletedAt), ne(companySecrets.status, "deleted")));
-      if (!secret) continue;
-      const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
-      if (seen.has(`${secretId}:${version}`)) continue;
-      seen.add(`${secretId}:${version}`);
-      const id = await insertFromSecret(tx, {
-        companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
-        secretId, version, reason, ...(brokerId ? { brokerId } : {}), nextAttemptAt: now, now,
-      });
-      if (id && !queued.some((entry) => entry.secretId === secretId)) queued.push({ secretId, version: secret.latestVersion });
+    targetsByConnectionId.set(connection.id, { connection, target, oauth: oauthConfig(connection) });
+  }
+  const queued: Array<{ secretId: string; version: number }> = [];
+  if (targetsByConnectionId.size === 0) return queued;
+  const seen = new Set<string>();
+  // Lock matching grant rows FOR SHARE in deterministic id order before reading
+  // broker bindings and secret versions. Reconnect (cloud-callback) and token
+  // refresh (grant-refresh) take FOR UPDATE on the grant row before rotating the
+  // refresh secret and updating providerTenant.oauth.brokerId, so holding FOR
+  // SHARE on the grant (and then FOR SHARE on company_secrets) prevents cleanup
+  // for a removed broker from capturing or deleting a token rotated for another
+  // broker between those reads.
+  const grants = await tx.select().from(connectionGrants)
+    .where(and(
+      eq(connectionGrants.companyId, companyId),
+      inUuidArray(connectionGrants.connectionId, [...targetsByConnectionId.keys()]),
+    ))
+    .orderBy(asc(connectionGrants.id))
+    .for("share");
+  for (const grant of grants) {
+    const entry = targetsByConnectionId.get(grant.connectionId);
+    if (!entry) continue;
+    const { connection, target, oauth } = entry;
+    const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+    const brokerId = target.mode === "managed"
+      ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
+      : undefined;
+    if (
+      reason === "instance_removed"
+      && options.brokerIds
+      && (!brokerId || !options.brokerIds.includes(brokerId))
+    ) {
+      continue;
+    }
+    const tokenRef = selectGoogleGrantRevocationSecretRef(grant, target.mode);
+    if (!tokenRef) continue;
+    const secretId = tokenRef.secretId;
+    const subject = resolveGoogleGrantRevocationSubject(grant, oauth, companyId, target.mode);
+    if (!subject) continue;
+    const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion }).from(companySecrets)
+      .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId), isNull(companySecrets.deletedAt), ne(companySecrets.status, "deleted")))
+      .for("share");
+    if (!secret) continue;
+    const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
+    if (seen.has(`${secretId}:${version}`)) continue;
+    seen.add(`${secretId}:${version}`);
+    const id = await insertFromSecret(tx, {
+      companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
+      secretId, version, reason, ...(brokerId ? { brokerId } : {}), nextAttemptAt: now, now,
+    });
+    if (id && !queued.some((queuedEntry) => queuedEntry.secretId === secretId)) {
+      queued.push({ secretId, version: secret.latestVersion });
     }
   }
   return queued;
@@ -621,7 +646,8 @@ export async function revokeGoogleAccessForRemovedInstanceDetailed(
       ? and(eq(toolConnections.authKind, "oauth"), eq(toolConnections.companyId, scope.companyId))
       : eq(toolConnections.authKind, "oauth");
     const owners = await tx.selectDistinct({ companyId: toolConnections.companyId }).from(toolConnections)
-      .where(connectionWhere);
+      .where(connectionWhere)
+      .orderBy(asc(toolConnections.companyId));
     const all: Array<{ companyId: string; secretId: string; version: number }> = [];
     for (const { companyId } of owners) {
       for (const entry of await queueCompanyGoogleRevocations(
@@ -636,7 +662,8 @@ export async function revokeGoogleAccessForRemovedInstanceDetailed(
     }
     const connections = await tx.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
       .from(toolConnections)
-      .where(connectionWhere);
+      .where(connectionWhere)
+      .orderBy(asc(toolConnections.companyId), asc(toolConnections.id));
     const managedConnections = connections.filter((connection) =>
       isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy),
     );
@@ -664,7 +691,9 @@ export async function revokeGoogleAccessForRemovedInstanceDetailed(
                 inUuidArray(connectionGrants.connectionId, connectionIds),
               )
             : inUuidArray(connectionGrants.connectionId, connectionIds),
-        );
+        )
+        .orderBy(asc(connectionGrants.id))
+        .for("share");
       for (const row of grantRows) {
         const key = `${row.companyId}:${row.connectionId}`;
         let list = grantsByConnection.get(key);
