@@ -209,4 +209,21 @@ describe("describeInteractionResolutionFailure", () => {
       interactionResolutionErrorMessage(denial(403, "interaction_human_only", "Agents cannot resolve this."), null),
     ).toBe("Agents cannot resolve this.");
   });
+
+  it("includes Zod validation field details for rejected interaction responses", () => {
+    const body = {
+      error: "Validation error",
+      details: [{ path: ["answers"], message: "Too big: expected array to have <=20 items" }],
+    };
+    expect(interactionResolutionErrorMessage(new ApiError("Validation error", 400, body), null))
+      .toBe("Validation error: answers: Too big: expected array to have <=20 items. Try again.");
+  });
+
+  it("does not leak a raw code when array details are present on a raw error", () => {
+    const error = new ApiError("internal_error", 500, {
+      error: "internal_error",
+      details: [{ path: ["answers"], message: "Invalid input" }],
+    });
+    expect(interactionResolutionErrorMessage(error, null)).toBe("Couldn't submit. Try again.");
+  });
 });
