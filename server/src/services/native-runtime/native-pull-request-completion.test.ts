@@ -239,4 +239,47 @@ describe("native PR completion GitHub authorization", () => {
     expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
     expect(vault.getByName).not.toHaveBeenCalled();
   });
+
+  it("verifies more than 20 merged PR deliverables on a long-running task in bounded batches", async () => {
+    const binding = await seed();
+    await fixture.grant(binding, "A");
+    const count = 25;
+    await db.insert(issueWorkProducts).values(
+      Array.from({ length: count }, (_, idx) => ({
+        companyId: binding.companyId,
+        issueId: binding.issueId,
+        type: "pull_request",
+        provider: "github",
+        title: `Wave PR #${100 + idx}`,
+        status: "merged",
+        url: `https://github.com/example/private-repo/pull/${100 + idx}`,
+      })),
+    );
+    const fetcher = vi.spyOn(githubFetch, "ghFetch").mockImplementation(async () =>
+      Response.json({ state: "closed", merged: true }),
+    );
+    const verified = await verifyNativePullRequestCompletion(db, binding, {});
+    expect(verified.size).toBe(count);
+    expect(fetcher).toHaveBeenCalledTimes(count);
+    expect(vault.resolveUserSecretValue).toHaveBeenCalledTimes(1);
+  });
+
+  it("still rejects tasks exceeding the bounded 100-PR verification cap", async () => {
+    const binding = await seed();
+    await fixture.grant(binding, "A");
+    await db.insert(issueWorkProducts).values(
+      Array.from({ length: 101 }, (_, idx) => ({
+        companyId: binding.companyId,
+        issueId: binding.issueId,
+        type: "pull_request",
+        provider: "github",
+        title: `Overflow PR #${200 + idx}`,
+        status: "merged",
+        url: `https://github.com/example/private-repo/pull/${200 + idx}`,
+      })),
+    );
+    const fetcher = vi.spyOn(githubFetch, "ghFetch");
+    await expect(verifyNativePullRequestCompletion(db, binding, {})).rejects.toThrow("Too many pull request deliverables to verify");
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });

@@ -725,6 +725,37 @@ describe("native final-response feedback", () => {
     expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, value.issueId)))).toHaveLength(0);
   });
 
+  it("rejects performative human completion-review and unsaved human_input needs_review reports", async () => {
+    const value = await fixture();
+    // Finished work asking a human to review/confirm completion on a task without a review stage
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Review the 83 closures and confirm completion or next track." }],
+    })).rejects.toThrow(/report done|request_human_input/i);
+
+    // Asking a human for input/choices via needs_review without saving request_human_input
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
+      attentionRequests: [{ kind: "human_input", ownerClass: "human", summary: "Confirm whether to iterate on UI or split PRs." }],
+    })).rejects.toThrow("request_human_input");
+
+    // Explicit human approval and unfinished early review remain allowed
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "approval", ownerClass: "human", summary: "Approve production publish." }],
+    })).resolves.toContain("Completion report accepted");
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
+      attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Review the draft layout before I build the remaining pages." }],
+    })).resolves.toContain("Completion report accepted");
+  });
+
   it("gates completion on resultSchemaRef across summary, report_progress, description, agentMessage, and persisted final comments", async () => {
     const value = await fixture();
     await db.insert(companySchemas).values({

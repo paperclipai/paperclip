@@ -454,6 +454,29 @@ export async function nativeCompletionFeedback(
       "needs_review requires a concrete decision and a named reviewer in attentionRequests. Continue unfinished work or checks; report done when complete. Paperclip will not create an automatic completion approval.",
     );
   }
+  if (result.reportedWorkDisposition === "needs_review") {
+    if (
+      signals.actionableAttentionRequests.some(
+        (request) => request.ownerClass === "human" && request.kind === "human_input",
+      )
+    ) {
+      throw new Error(
+        "Do not use needs_review to ask a human for input or next-step choices. Call request_human_input with the exact question or choices (continuationPolicy:wake_assignee), cite interaction:<id> in evidence, and wait for the answer; otherwise continue the remaining authorized work or report done when complete.",
+      );
+    }
+    if (
+      !isConversation(issue) &&
+      !reviewStage &&
+      workFinished &&
+      signals.actionableAttentionRequests.every(
+        (request) => request.ownerClass === "human" && request.kind === "review",
+      )
+    ) {
+      throw new Error(
+        "Do not use needs_review to ask a human to confirm completed work or choose a next track. If the task is complete, report done. If you genuinely need a human choice before continuing unfinished work, call request_human_input first; otherwise continue the remaining authorized work.",
+      );
+    }
+  }
   for (const request of signals.actionableAttentionRequests) {
     if (request.ownerClass !== "agent") continue;
     if (request.targetAgentId === run.agentId) {
