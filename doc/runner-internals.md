@@ -20,15 +20,19 @@ the managed runner default, consistent with execution's template selection.
 
 ## Local Linux runner qualification
 
-Before serving requests, the server reads `getconf GNU_LIBC_VERSION` once with
-an asynchronous subprocess, a one-second timeout, and a 1 KiB output limit.
-Runner discovery reuses those immutable platform facts. This check does not
-generate a Node diagnostic report or resolve socket hostnames.
+On the first local Linux target lookup, the server reads
+`getconf GNU_LIBC_VERSION` synchronously with a one-second timeout, a 1 KiB
+output limit, and `SIGKILL` on timeout, ignoring stdin and stderr. Running it
+synchronously avoids false timeouts when startup work briefly blocks the Node
+event loop. Once a valid GNU libc version is detected, runner discovery caches
+and reuses those immutable platform facts for the lifetime of the process. This
+check does not generate a Node diagnostic report or resolve socket hostnames.
 
 If `getconf` is missing, fails, times out, or returns an unrecognized version,
-the local libc remains unknown and automatic GNU/Linux runner selection stays
-disabled. Qualified Linux targets still require GNU libc 2.39 or newer. Existing
-saved execution choices remain unchanged.
+the server logs a warning (without logging raw stdout), keeps the local libc
+unknown so automatic GNU/Linux runner selection stays disabled, and retries
+after 60 seconds on a subsequent lookup. Qualified Linux targets still require
+GNU libc 2.39 or newer. Existing saved execution choices remain unchanged.
 
 ## OpenCode native runtime
 
