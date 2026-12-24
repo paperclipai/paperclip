@@ -949,7 +949,7 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     await interactions.answerQuestions(
       issue!,
       q01.id,
-      { answers: [{ questionId: "note", otherText: "Already answered in UI" }] },
+      { answers: [{ questionId: "note", optionIds: [], otherText: "Already answered in UI" }] },
       { userId: "owner-user" },
     );
 

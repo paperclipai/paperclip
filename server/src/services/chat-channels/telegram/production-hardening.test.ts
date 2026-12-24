@@ -31,6 +31,20 @@ import type {
   ChatSdkStateRecord,
 } from "../../chat-sdk-state.js";
 
+function isWellFormedUtf16(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function createMemoryPersistence(): ChatSdkStatePersistence {
   const store = new Map<string, ChatSdkStateRecord>();
   const keyOf = (companyId: string, endpointId: string, key: string) =>
@@ -105,7 +119,7 @@ describe("Telegram production hardening regressions (unit)", () => {
       reply_markup: { inline_keyboard: Array<Array<{ text: string }>> };
       rich_message: { text: string };
     };
-    expect(jsonPayload.text.isWellFormed()).toBe(true);
+    expect(isWellFormedUtf16(jsonPayload.text)).toBe(true);
     expect(jsonPayload.text).toBe("hello  world  end");
     expect(jsonPayload.reply_markup.inline_keyboard[0]![0]!.text).toBe("btn  ok");
     expect(jsonPayload.rich_message.text).toBe("rich  text");
@@ -127,17 +141,17 @@ describe("Telegram production hardening regressions (unit)", () => {
       form,
     );
     const sentForm = sentPayloads[1]!.body as FormData;
-    expect(String(sentForm.get("caption")).isWellFormed()).toBe(true);
+    expect(isWellFormedUtf16(String(sentForm.get("caption")))).toBe(true);
     const parsedMedia = JSON.parse(String(sentForm.get("media"))) as Array<{
       caption: string;
     }>;
     expect(parsedMedia[0]!.caption).toBe("med  text");
-    expect(parsedMedia[0]!.caption.isWellFormed()).toBe(true);
+    expect(isWellFormedUtf16(parsedMedia[0]!.caption)).toBe(true);
     const parsedMarkup = JSON.parse(String(sentForm.get("reply_markup"))) as {
       inline_keyboard: Array<Array<{ text: string }>>;
     };
     expect(parsedMarkup.inline_keyboard[0]![0]!.text).toBe("btn  ok");
-    expect(parsedMarkup.inline_keyboard[0]![0]!.text.isWellFormed()).toBe(true);
+    expect(isWellFormedUtf16(parsedMarkup.inline_keyboard[0]![0]!.text)).toBe(true);
   });
 
   it("preserves HTTP providerStatus on Telegram ValidationError so attachment failure fallback triggers", () => {
@@ -210,6 +224,8 @@ describe("Telegram production hardening regressions (unit)", () => {
         },
       },
       async handleWebhook(req: Request) {
+        expect(req).toBeInstanceOf(Request);
+        expect(req.constructor).toBe(Request);
         const parsed = (await req.json()) as { message?: unknown };
         void parsed.message;
         (fakeAdapter.processUpdate as (u: unknown) => void)(parsed);
@@ -253,6 +269,26 @@ describe("Telegram production hardening regressions (unit)", () => {
     const arrayRes = await (fakeAdapter.handleWebhook as (r: Request) => Promise<Response>)(arrayReq);
     expect(arrayRes.status).toBe(400);
     expect(receivedUpdates).toHaveLength(0);
+
+    const rewrapAdapter: Record<string, unknown> = {
+      name: "telegram",
+      async handleWebhook(req: Request) {
+        expect(req).toBeInstanceOf(Request);
+        expect(req.constructor).toBe(Request);
+        const rewrapped = new Request(req);
+        expect(await rewrapped.text()).toBe("{}");
+        return new Response("ok", { status: 200 });
+      },
+    };
+    hardenTelegramAdapter(rewrapAdapter as never);
+    const rewrapReq = new Request("https://paperclip.test/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    const rewrapRes = await (rewrapAdapter.handleWebhook as (r: Request) => Promise<Response>)(rewrapReq);
+    expect(rewrapRes.status).toBe(200);
+    expect(Object.getOwnPropertyDescriptor(rewrapReq, "json")).toBeUndefined();
 
     const buggyAdapter: Record<string, unknown> = {
       name: "telegram",
@@ -630,7 +666,7 @@ describe("Telegram production hardening regressions (unit)", () => {
       (child) => child && typeof child === "object" && "type" in child && child.type === "actions",
     ) as { children: Array<{ label: string }> } | undefined;
     const label = actionsChild?.children[0]?.label ?? "";
-    expect(label.isWellFormed()).toBe(true);
+    expect(isWellFormedUtf16(label)).toBe(true);
     expect(label).toContain("🚀");
 
     await cardState.syncCardMessage({
