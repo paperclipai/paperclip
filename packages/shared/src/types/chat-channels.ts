@@ -346,6 +346,7 @@ export interface ChatEndpoint {
   assignedAgentId: string;
   assignedAgentName?: string | null;
   sponsorUserId?: string | null;
+  ownerTeamId?: string | null;
   providerAccountId?: string | null;
   providerAccountLabel?: string | null;
   botExternalId?: string | null;
@@ -607,6 +608,7 @@ export interface CreateChatEndpointInput {
   assignedAgentId: string;
   applicationId?: string;
   name?: string;
+  ownerTeamId?: string | null;
   slackApp?: SlackAppConfiguration;
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
   teamsApp?: MicrosoftTeamsAppConfiguration;
@@ -614,6 +616,7 @@ export interface CreateChatEndpointInput {
 
 export interface UpdateChatEndpointInput {
   executionDefaults?: ChatExecutionDefaults | null;
+  ownerTeamId?: string | null;
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
   slackApp?: SlackAppConfiguration;
   teamsApp?: MicrosoftTeamsAppConfiguration;

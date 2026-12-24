@@ -12,7 +12,11 @@ import { inUuidArray } from "../database-id-filter.js";
 import { forbidden } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
-import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import {
+  isAgentLowTrustPreset,
+  loadTeamDerivedLowTrustBoundary,
+  resolveCoreTrustPreset,
+} from "./trust-preset-resolver.js";
 
 const sourceTrustAgentStatement = preparedStatement((db: Db) =>
   db
@@ -379,6 +383,13 @@ export async function resolveActorSourceTrustStateForIssue(input: {
 
   const runContext = readObject(run?.contextSnapshot);
   const runExecutionPolicy = readObject(runContext?.executionPolicy);
+  const teamBoundary =
+    agent && isAgentLowTrustPreset(input.issue.companyId, agent.permissions)
+      ? await loadTeamDerivedLowTrustBoundary(input.db, {
+          companyId: input.issue.companyId,
+          agentId: input.actor.agentId,
+        })
+      : null;
 
   const resolution = resolveCoreTrustPreset({
     companyId: input.issue.companyId,
@@ -394,6 +405,7 @@ export async function resolveActorSourceTrustStateForIssue(input: {
           executionPolicy: runExecutionPolicy,
         }
       : null,
+    teamBoundary,
   });
 
   if (resolution.kind === "denied") {
@@ -555,6 +567,10 @@ export async function redactQuarantinedActivityRowsForAgent<
   const runSnapshot = readObject(runRow?.contextSnapshot);
   const runExecutionPolicy = readObject(runSnapshot?.executionPolicy);
   const projectsById = new Map(projectRows.map((project) => [project.id, project]));
+  const teamBoundary =
+    actorAgentId && agentRow && isAgentLowTrustPreset(companyId, agentRow.permissions)
+      ? await loadTeamDerivedLowTrustBoundary(db, { companyId, agentId: actorAgentId })
+      : null;
 
   const redactByProjectKey = new Map<string, boolean>();
   for (const projectId of allProjectIds) {
@@ -569,6 +585,7 @@ export async function redactQuarantinedActivityRowsForAgent<
       agent: agentRow,
       project: projectRow,
       run: runRow ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy } : null,
+      teamBoundary,
     });
     redactByProjectKey.set(key, resolution.kind !== "low_trust_review");
   }

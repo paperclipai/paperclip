@@ -142,7 +142,7 @@ describe.skipIf(!enabled)('configured assembled sleep qualification (explicit ow
         const activeSignals = observeConfiguredSignals(collectorRequests);
         expect(activeSignals.qualificationSpans).toBeGreaterThan(0);
         expect(activeSignals.telemetryRequests).toBeGreaterThan(0);
-        const before = await server.snapshot(), queries = server.proxy.queries.length, transport = server.proxy.transport;
+        const before = await server.snapshot(), queries = server.proxy.queries.length, transport = server.proxy.transport, brokerRequestsBefore = broker.requests.length;
         const wallStart = performance.now(), quietStartedAt = new Date().toISOString();
         phase('first-real-ninety-second-quiet-window');
         await delay(quietMs);
@@ -154,6 +154,7 @@ describe.skipIf(!enabled)('configured assembled sleep qualification (explicit ow
           connectionsRemaining: finalTransport.connectionsOpened - finalTransport.connectionsClosed,
           nonDatabaseRequests: after.outgoingHttpRequests - before.outgoingHttpRequests,
           nonDatabaseBytes: after.network.nonDatabaseBytesWritten - before.network.nonDatabaseBytesWritten,
+          brokerRequests: broker.requests.length - brokerRequestsBefore,
           observerRequests: observeIncomingHttpWindow(before.incomingHttp, after.incomingHttp) };
         await writeFile(path.join(server.directory, 'sleep-first-frozen-quiet.json'), JSON.stringify({ quiet, announcementBefore: before.announcement, announcementAfter: after.announcement }, null, 2));
         const signalObservation = observeConfiguredSignals(collectorRequests);
@@ -168,6 +169,7 @@ describe.skipIf(!enabled)('configured assembled sleep qualification (explicit ow
         expect(quiet.connectionsRemaining).toBe(0);
         expect(quiet.nonDatabaseRequests).toBe(0);
         expect(quiet.nonDatabaseBytes).toBe(0);
+        expect(quiet.brokerRequests).toBe(0);
         // The installed listener must have observed the actual setup HTTP traffic.
         expect(quiet.observerRequests.before.requests).toBeGreaterThan(0);
         expect(observedNoIncomingHttp(quiet.observerRequests, quiet)).toBe(true);
@@ -231,7 +233,7 @@ describe.skipIf(!enabled)('configured assembled sleep qualification (explicit ow
         phase('reactivation-real-ten-minute-api-cooldown');
         await delay(apiCooldownMs + 100);
         await server.settled();
-        const resumed = await server.snapshot(), resumedQueries = server.proxy.queries.length, resumedTransport = server.proxy.transport;
+        const resumed = await server.snapshot(), resumedQueries = server.proxy.queries.length, resumedTransport = server.proxy.transport, resumedBrokerRequestsBefore = broker.requests.length;
         const resumedStart = performance.now(), resumedStartedAt = new Date().toISOString();
         phase('reactivation-real-ninety-second-quiet-window');
         await delay(quietMs);
@@ -244,6 +246,7 @@ describe.skipIf(!enabled)('configured assembled sleep qualification (explicit ow
           connectionsRemaining: resumedFinalTransport.connectionsOpened - resumedFinalTransport.connectionsClosed,
           nonDatabaseRequests: resumedEnd.outgoingHttpRequests - resumed.outgoingHttpRequests,
           nonDatabaseBytes: resumedEnd.network.nonDatabaseBytesWritten - resumed.network.nonDatabaseBytesWritten,
+          brokerRequests: broker.requests.length - resumedBrokerRequestsBefore,
           observerRequests: observeIncomingHttpWindow(resumed.incomingHttp, resumedEnd.incomingHttp) };
         await writeFile(path.join(server.directory, 'sleep-resumed-frozen-quiet.json'), JSON.stringify({ quiet: resumedQuiet, announcementBefore: resumed.announcement, announcementAfter: resumedEnd.announcement }, null, 2));
         const resumedSignals = observeConfiguredSignals(collectorRequests);
@@ -258,6 +261,7 @@ describe.skipIf(!enabled)('configured assembled sleep qualification (explicit ow
         expect(resumedQuiet.connectionsRemaining).toBe(0);
         expect(resumedQuiet.nonDatabaseRequests).toBe(0);
         expect(resumedQuiet.nonDatabaseBytes).toBe(0);
+        expect(resumedQuiet.brokerRequests).toBe(0);
         expect(resumedQuiet.observerRequests.before.requests).toBeGreaterThan(0);
         expect(observedNoIncomingHttp(resumedQuiet.observerRequests, resumedQuiet)).toBe(true);
         expect(resumedEnd.announcement).toEqual(resumed.announcement);

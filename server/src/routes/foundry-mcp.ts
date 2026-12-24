@@ -27,6 +27,7 @@ import {
   FOUNDRY_INFERENCE_TOKEN_SCOPE,
   hasForbiddenRawPathEncoding,
   hashSecretForTokenCache,
+  isLoopbackFoundryEndpointAllowedForTest,
   MicrosoftFoundryClientError,
   resolveCompanyMicrosoftFoundryConnection,
   resolveValidatedUpstreamTargetUrl,
@@ -267,9 +268,7 @@ async function handleStatelessRemoteFoundryInferenceProxy(
   const parsedEndpoint = parseMicrosoftFoundryProjectEndpoint(
     routing.foundry.projectEndpoint,
     {
-      allowLoopbackHttpForTest:
-        process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-        process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true",
+      allowLoopbackHttpForTest: isLoopbackFoundryEndpointAllowedForTest(),
     },
   );
   if (!parsedEndpoint) {

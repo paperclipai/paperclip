@@ -28,11 +28,8 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import {
-  createPaperclipCloudConnector,
   PaperclipCloudConnectorError,
-  paperclipCloudConnectorConfigFromEnv,
-  type PaperclipCloudConnector,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import {
@@ -93,7 +90,7 @@ export type GitHubConnectionEventPollResult = {
 export function githubConnectionEventService(
   db: Db,
   options: {
-    connector?: PaperclipCloudConnector;
+    connector?: EventBrokerConnector;
     pluginWorkerManager?: PluginWorkerManager;
     env?: NodeJS.ProcessEnv;
     now?: () => Date;
@@ -123,20 +120,6 @@ export function githubConnectionEventService(
     workerManager: PluginWorkerManager;
     connector: WebhookBrokerConnector;
   }>();
-  let configuredConnector: {
-    config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>;
-    connector: PaperclipCloudConnector;
-  } | undefined;
-  function currentLegacyConnector(): PaperclipCloudConnector | null {
-    // Enrollment and identity replacement can happen after this owner starts.
-    // Read only on an admitted pass; preserve negotiated delivery while unchanged.
-    const config = paperclipCloudConnectorConfigFromEnv(options.env);
-    if (!config) { configuredConnector = undefined; return null; }
-    if (!configuredConnector || !isDeepStrictEqual(configuredConnector.config, config)) {
-      configuredConnector = { config, connector: createPaperclipCloudConnector({ config }) };
-    }
-    return configuredConnector.connector;
-  }
   function currentConnector(): EventBrokerConnector | null {
     if (options.connector) return options.connector;
     for (const entry of activeManagedConnectors.values()) {
@@ -144,7 +127,7 @@ export function githubConnectionEventService(
         return entry.connector;
       }
     }
-    return currentLegacyConnector();
+    return null;
   }
   async function resolveManagedPluginConnectors() {
     const managedPlugins = await listManagedWebhookBrokerPlugins(db, {
@@ -253,7 +236,7 @@ export function githubConnectionEventService(
     }));
     return buildManagedAndLegacyDrainTargets(db, {
       managedConnectors,
-      legacyConnector: currentLegacyConnector(),
+      legacyConnector: null,
       companyDrains: secondary,
       thirdPartyCompanyIds,
       env: options.env ?? process.env,
@@ -285,7 +268,6 @@ export function githubConnectionEventService(
     isPluginCapable: () => !options.connector && hasRegisteredWebhookBrokerManager(db, options.pluginWorkerManager),
     explicitConnector: options.connector,
     currentConnector,
-    currentLegacyConnector,
     getCachedCompanyConnector: (companyId, channel) => {
       const cached = activeCompanyConnectors.get(companyId);
       if (!cached || !cached.workerManager.isRunning(cached.pluginId)) return null;
@@ -771,7 +753,7 @@ export function githubConnectionEventService(
       }
       const first = identity;
       pass.activeLeaseDrains.add(drain);
-      let lease: Awaited<ReturnType<PaperclipCloudConnector["leaseEvents"]>>;
+      let lease: Awaited<ReturnType<EventBrokerConnector["leaseEvents"]>>;
       try {
         lease = await connector.leaseEvents({
           subject: first.subject,

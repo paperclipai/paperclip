@@ -94,7 +94,7 @@ export type RecordSortDirection = (typeof RECORD_SORT_DIRECTIONS)[number];
 export const RECORD_DATABASE_ACCESS_MODES = ["company_open", "restricted"] as const;
 export type RecordDatabaseAccessMode = (typeof RECORD_DATABASE_ACCESS_MODES)[number];
 
-export const RECORD_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "role"] as const;
+export const RECORD_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "role", "team"] as const;
 export type RecordPermissionPrincipalType = (typeof RECORD_PERMISSION_PRINCIPAL_TYPES)[number];
 
 export const RECORD_PERMISSION_ACTIONS = [
@@ -286,6 +286,7 @@ export interface RecordDatabase {
   useTitleInNaturalKey: boolean;
   naturalKeyColumnIds: string[];
   accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
   schemaVersion: number;
   createdByUserId: string | null;
   createdByAgentId: string | null;
@@ -556,6 +557,7 @@ export interface RecordDatabaseLowTrustWriteLockWarning {
 export interface RecordDatabasePermissionsResponse {
   databaseId: string;
   accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
   permissions: RecordDatabasePermission[];
   effectivePermissions?: Record<RecordPermissionAction, boolean>;
   lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;

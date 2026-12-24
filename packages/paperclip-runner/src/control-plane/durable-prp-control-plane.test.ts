@@ -1185,6 +1185,39 @@ it("requires the external checkpoint instead of accepting a stale local controll
   }
 });
 
+it("keeps a prepared launch's policy with its configuration binding through checkpoint restore", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-launch-policy-"));
+  const options = { stateDirectory: resolve(root, "control-plane"), identity, expectedRunnerVersion, expectedRunnerDigest };
+  const policy = { approvalPolicy: "never", readOnly: false, preparedConversation: true, includeCollaborationModeInstructions: true } as const;
+  const first = new DurablePrpControlPlane(options);
+  let checkpoint!: DurablePrpCheckpoint;
+  first.setCheckpointPersistence(async saved => { checkpoint = saved; });
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    expect(() => first.persistPreparedLaunchConfiguration(identity, "configuration",
+      { ...policy, approvalPolicy: "always" } as never)).toThrow("runner_prepared_launch_configuration_invalid");
+    // A binding saved before the policy was kept has none, and gains it from the same configuration.
+    first.persistPreparedLaunchConfiguration(identity, "configuration");
+    expect(first.preparedLaunchPolicy(identity)).toBeUndefined();
+    first.persistPreparedLaunchConfiguration(identity, "configuration", policy);
+    expect(first.preparedLaunchPolicy(identity)).toEqual(policy);
+    expect(() => first.persistPreparedLaunchConfiguration(identity, "configuration", { ...policy, preparedConversation: false }))
+      .toThrow("runner_prepared_launch_configuration_changed");
+    await first.flushCheckpoint();
+    await first.stop();
+    rmSync(options.stateDirectory, { recursive: true });
+    decodeDurablePrpCheckpoint(new Map(checkpoint.records)).restoreSessionDirectory(root);
+    restored = new DurablePrpControlPlane(options);
+    expect(restored.preparedLaunchConfigurationId(identity)).toBe("configuration");
+    expect(restored.preparedLaunchPolicy(identity)).toEqual(policy);
+    expect(restored.preparedLaunchPolicy({ ...identity, runId: "unrelated" })).toBeUndefined();
+  } finally {
+    await first.stop();
+    await restored?.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("restores authentication and commands from opaque checkpoint records", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-codec-"));
   const options = { stateDirectory: resolve(root, "control-plane"), identity, expectedRunnerVersion, expectedRunnerDigest };
