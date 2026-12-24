@@ -191,6 +191,12 @@ export interface InstanceExperimentalSettings {
    */
   enableCodeMode: boolean;
   /**
+   * Show the experimental Teams management UI (/company/settings/teams) and
+   * unified Person, Agent, or Team sharing controls across private resources.
+   * Core Teams APIs and security boundary enforcement remain active when hidden.
+   */
+  enableTeams: boolean;
+  /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.
    */
