@@ -70,6 +70,7 @@ import {
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   normalizeAgentUrlKey,
+  parseFrontmatterMarkdown,
   PERMISSION_KEYS,
 } from "@paperclipai/shared";
 import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
@@ -689,11 +690,6 @@ type ResolvedSource = {
   manifest: CompanyPortabilityManifest;
   files: Record<string, CompanyPortabilityFileEntry>;
   warnings: string[];
-};
-
-type MarkdownDoc = {
-  frontmatter: Record<string, unknown>;
-  body: string;
 };
 
 type CompanyPackageIncludeEntry = {
@@ -2840,23 +2836,6 @@ function buildYamlFile(value: Record<string, unknown>, opts?: { preserveEmptyStr
   const cleaned = stripEmptyValues(value, opts);
   if (!isPlainRecord(cleaned)) return "{}\n";
   return renderYamlBlock(cleaned, 0).join("\n") + "\n";
-}
-
-function parseFrontmatterMarkdown(raw: string): MarkdownDoc {
-  const normalized = raw.replace(/\r\n/g, "\n");
-  if (!normalized.startsWith("---\n")) {
-    return { frontmatter: {}, body: normalized.trim() };
-  }
-  const closing = normalized.indexOf("\n---\n", 4);
-  if (closing < 0) {
-    return { frontmatter: {}, body: normalized.trim() };
-  }
-  const frontmatterRaw = normalized.slice(4, closing).trim();
-  const body = normalized.slice(closing + 5).trim();
-  return {
-    frontmatter: parseYamlFrontmatter(frontmatterRaw),
-    body,
-  };
 }
 
 async function fetchText(url: string) {
