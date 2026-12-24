@@ -369,6 +369,66 @@ function createRequestSignal(timeoutMs: number, outerSignal?: AbortSignal): { si
   };
 }
 
+type BoundedResponseReadResult =
+  | { kind: "ok"; text: string }
+  | { kind: "too_large" }
+  | { kind: "invalid_utf8" };
+
+async function readBoundedUtf8Response(
+  response: Response,
+  maxBytes: number,
+): Promise<BoundedResponseReadResult> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    if (typeof response.arrayBuffer === "function") {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > maxBytes) {
+        return { kind: "too_large" };
+      }
+      try {
+        return { kind: "ok", text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+      } catch {
+        return { kind: "invalid_utf8" };
+      }
+    }
+    const rawText = await response.text();
+    if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+      return { kind: "too_large" };
+    }
+    return { kind: "ok", text: rawText };
+  }
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { kind: "too_large" };
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+
+  try {
+    return {
+      kind: "ok",
+      text: new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, totalBytes)),
+    };
+  } catch {
+    return { kind: "invalid_utf8" };
+  }
+}
+
 export async function waitForAntigravityMcpReadiness(
   options: AntigravityMcpReadinessOptions,
 ): Promise<AntigravityMcpReadinessResult> {
@@ -507,13 +567,15 @@ export async function waitForAntigravityMcpReadiness(
             await response.body?.cancel().catch(() => undefined);
             lastReason = "response_too_large";
           } else {
-            const rawText = await response.text();
-            if (rawText.length > MAX_RESPONSE_BYTES) {
+            const bodyRead = await readBoundedUtf8Response(response, MAX_RESPONSE_BYTES);
+            if (bodyRead.kind === "too_large") {
               lastReason = "response_too_large";
+            } else if (bodyRead.kind === "invalid_utf8") {
+              lastReason = "invalid_json";
             } else {
               let parsed: unknown;
               try {
-                parsed = JSON.parse(rawText);
+                parsed = JSON.parse(bodyRead.text);
               } catch {
                 parsed = null;
                 lastReason = "invalid_json";

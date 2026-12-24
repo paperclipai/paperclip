@@ -627,6 +627,110 @@ describe("waitForAntigravityMcpReadiness", () => {
     expect(rootSymlinkRes.outcome).toBe("rejected");
     expect(httpRequests).toBe(0);
   });
+
+  it("cancels chunked responses without Content-Length as soon as streamed bytes exceed the limit", async () => {
+    const stateDir = await makeTempDir();
+    await writeFile(join(stateDir, "cli.log"), cliLogWithPorts(43210, 43211));
+    const chunkSize = 256 * 1024;
+    const totalChunks = 10;
+    const streams: Array<{ pulledChunks: number; cancelled: boolean }> = [];
+
+    const result = await waitForAntigravityMcpReadiness({
+      stateDirectory: stateDir,
+      expectedServerNames: ["paperclip"],
+      timeoutMs: 80,
+      initialPollMs: 100,
+      maxPollMs: 100,
+      fetchImpl: async () => {
+        const tracker = { pulledChunks: 0, cancelled: false };
+        streams.push(tracker);
+        const stream = new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              if (tracker.pulledChunks >= totalChunks) {
+                controller.close();
+                return;
+              }
+              tracker.pulledChunks += 1;
+              controller.enqueue(new Uint8Array(chunkSize).fill(0x61));
+            },
+            cancel() {
+              tracker.cancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    expect(result.outcome).toBe("timeout");
+    expect(result.reason).toBe("response_too_large");
+    expect(streams.length).toBeGreaterThanOrEqual(1);
+    for (const stream of streams) {
+      expect(stream.cancelled).toBe(true);
+      expect(stream.pulledChunks).toBe(5);
+    }
+  });
+
+  it("rejects multi-byte UTF-8 responses whose UTF-16 length is below the byte limit", async () => {
+    const stateDir = await makeTempDir();
+    await writeFile(join(stateDir, "cli.log"), cliLogWithPorts(43212, 43213));
+    const payload = JSON.stringify({ note: "€".repeat(400_000) });
+    expect(payload.length).toBeLessThan(1024 * 1024);
+    expect(Buffer.byteLength(payload, "utf8")).toBeGreaterThan(1024 * 1024);
+
+    const streamedResult = await waitForAntigravityMcpReadiness({
+      stateDirectory: stateDir,
+      expectedServerNames: ["paperclip"],
+      timeoutMs: 80,
+      initialPollMs: 100,
+      maxPollMs: 100,
+      fetchImpl: async () =>
+        new Response(Buffer.from(payload, "utf8"), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    expect(streamedResult.outcome).toBe("timeout");
+    expect(streamedResult.reason).toBe("response_too_large");
+
+    const fallbackResult = await waitForAntigravityMcpReadiness({
+      stateDirectory: stateDir,
+      expectedServerNames: ["paperclip"],
+      timeoutMs: 80,
+      initialPollMs: 100,
+      maxPollMs: 100,
+      fetchImpl: async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Type": "application/json" }),
+          body: null,
+          text: async () => payload,
+        }) as unknown as Response,
+    });
+    expect(fallbackResult.outcome).toBe("timeout");
+    expect(fallbackResult.reason).toBe("response_too_large");
+
+    const invalidUtf8Result = await waitForAntigravityMcpReadiness({
+      stateDirectory: stateDir,
+      expectedServerNames: ["paperclip"],
+      timeoutMs: 80,
+      initialPollMs: 100,
+      maxPollMs: 100,
+      fetchImpl: async () =>
+        new Response(new Uint8Array([0xff, 0xfe]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    expect(invalidUtf8Result.outcome).toBe("timeout");
+    expect(invalidUtf8Result.reason).toBe("invalid_json");
+  });
 });
 
 describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", () => {
@@ -642,7 +746,7 @@ describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", (
       { awaitProviderOwnership: async () => undefined },
     );
     const identity = await runtime1.identity();
-    await runtime1.close();
+    await runtime1.close({ reason: "test" });
 
     const runtime2 = await openAntigravityAcpRuntime(
       fx.openOptions({
@@ -654,7 +758,7 @@ describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", (
       }),
       { awaitProviderOwnership: async () => undefined },
     );
-    await runtime2.close();
+    await runtime2.close({ reason: "test" });
 
     const log = await fx.readRpcLog();
     const sessionNew = log.find(entry => entry.method === "session/new") as { params?: { _meta?: unknown } } | undefined;
@@ -679,7 +783,7 @@ describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", (
       }),
       { awaitProviderOwnership: async () => undefined },
     );
-    await runtime3.close();
+    await runtime3.close({ reason: "test" });
 
     const logNoRunner = await fxNoRunner.readRpcLog();
     const newNoRunner = logNoRunner.find(entry => entry.method === "session/new") as { params?: { _meta?: unknown } } | undefined;
@@ -741,7 +845,7 @@ describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", (
       const firstPrompt = log.find(entry => entry.method === "session/prompt") as { at?: number } | undefined;
       expect(firstPrompt?.at).toBeGreaterThanOrEqual(readyAt);
     } finally {
-      await runtime.close();
+      await runtime.close({ reason: "test" });
     }
   });
 
@@ -767,7 +871,7 @@ describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", (
       expect(observedReadiness).toHaveLength(1);
       expect(observedReadiness[0]?.outcome).toBe("timeout");
     } finally {
-      await runtime.close();
+      await runtime.close({ reason: "test" });
     }
   });
 
@@ -796,7 +900,7 @@ describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", (
       const log = await cancelFx.readRpcLog();
       expect(log.some(entry => entry.method === "session/prompt")).toBe(false);
     } finally {
-      await cancelRuntime.close();
+      await cancelRuntime.close({ reason: "test" });
     }
 
     const lostServer = await startLocalServer((_req, _res) => undefined);
@@ -821,7 +925,7 @@ describe("openAntigravityAcpRuntime eagerMcpServers and pre-prompt readiness", (
       const log = await lostFx.readRpcLog();
       expect(log.some(entry => entry.method === "session/prompt")).toBe(false);
     } finally {
-      await lostRuntime.close();
+      await lostRuntime.close({ reason: "test" });
     }
   });
 });
