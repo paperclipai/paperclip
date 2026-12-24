@@ -132,10 +132,13 @@ Use the Hermes `API_SERVER_KEY` here and store it through Paperclip secret
 reference. It is the gateway key, not the model provider key. The model key
 stays in Hermes configuration, so Paperclip does not need the provider
 credential. Use a base URL without `/v1`: the adapter appends `/v1/runs` and the
-related run paths. For a gateway on another host, use a URL reachable from the
-Paperclip server and protect it with HTTPS or a private network. Loopback HTTP
-is appropriate only when the gateway is reachable in that same host or network
-namespace.
+related run paths. Loopback HTTP (for example `http://localhost` or
+`http://127.0.0.1`) is allowed. For any non-loopback gateway, including another
+Compose service or a LAN host, use an `https://` URL reachable from the
+Paperclip server. The adapter and its environment test reject non-loopback plain
+HTTP with `hermes_gateway_plain_http_remote_denied`. The unsafe,
+development-only `dangerouslyAllowInsecureRemoteHttp` option bypasses this
+check; do not enable it for a gateway that carries real credentials.
 
 The following version and configuration details come from the reporter's
 installation and were validated on 2026-11-10. Verify them against your Hermes
