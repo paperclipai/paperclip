@@ -6,6 +6,7 @@ import { telegramDeliveryHasZeroMessageId } from "../telegram/messages.js";
 import { fastResponseTurnQueued } from "../../fast-responses.js";
 import { fastResponseRequests } from "@paperclipai/db";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
+import { resolveCoreTrustPreset } from "../../trust-preset-resolver.js";
 import { and, eq, sql } from "drizzle-orm";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "../../prepared-statements.js";
 import type { Db } from "@paperclipai/db";
@@ -286,7 +287,14 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       if (automatic.kind === "denied") throw deny("automatic_policy");
       if (automatic.kind === "allowed") authorization.userId = automatic.userId;
     }
-    if (!(await canActorReadIssuePrivacy(tx, authorization.userId
+    const isSelfContainedChatTask =
+      !endpoint.ownerTeamId &&
+      issue.originKind === "chat_channel" &&
+      issue.originId === `${endpoint.id}:${conversation.externalThreadId}:${conversation.sessionGeneration}` &&
+      issue.visibility === "private" &&
+      issue.privacyParentIssueId === null &&
+      resolveCoreTrustPreset({ companyId: issue.companyId, issue }).kind === "low_trust_review";
+    if (!isSelfContainedChatTask && !(await canActorReadIssuePrivacy(tx, authorization.userId
       ? { type: "board", userId: authorization.userId }
       : { type: "none" }, issue))) throw deny("task_privacy");
     const expectedUserId =

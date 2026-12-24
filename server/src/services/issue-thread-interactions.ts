@@ -6464,7 +6464,6 @@ export function issueThreadInteractionService(
                 {
                   type: "agent",
                   agentId: proposerAgentId,
-                  companyId: issue.companyId,
                   runId: interaction.sourceRunId ?? undefined,
                 },
               );

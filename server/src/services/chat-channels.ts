@@ -2508,6 +2508,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           const sessionGeneration = isLinear
             ? (latestConversation?.sessionGeneration ?? 0) + 1
             : 1;
+          const createRequiresReviewContainment =
+            !taskUserId ||
+            ((githubAutomatic || githubIssue) && !principalResolution.userId) ||
+            (taskEndpoint.provider === "github" &&
+              (await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint)));
           const issue = await issuesSvc.create(
             taskEndpoint.companyId,
             {
@@ -2524,7 +2529,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               originKind: "chat_channel",
               originId: `${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
               idempotencyKey: `chat:${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
-              ...(taskEndpoint.ownerTeamId ? { visibility: "private" as const } : {}),
+              ...(taskEndpoint.ownerTeamId || createRequiresReviewContainment
+                ? { visibility: "private" as const }
+                : {}),
               ...(executionDefaults.projectId !== undefined ? { projectId: executionDefaults.projectId } : {}),
               ...(executionDefaults.workspace ? { workspaceSelection: executionDefaults.workspace, workspaceSelectionSource: "channel" as const } : {}),
             },
@@ -2689,13 +2696,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 },
               ],
             },
-            sourceTrust: taskUserId
-              ? null
-              : {
-                  preset: LOW_TRUST_REVIEW_PRESET,
-                  disposition: "quarantined",
-                  sourceIssueId: conversation!.issueId,
-                },
           },
           taskTx,
         );

@@ -346,7 +346,6 @@ export async function refreshIssueContinuationSummary(input: {
           {
             type: "agent",
             agentId: agent.id,
-            companyId: issue.companyId,
             runId: run.id,
           },
           { lockForUpdate: true },

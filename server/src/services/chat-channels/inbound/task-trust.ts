@@ -16,11 +16,7 @@ export async function applyChatTaskReviewContainment(taskTx: DbOrTransaction, en
   await taskTx
     .update(issues)
     .set({
-      sourceTrust: {
-        preset: LOW_TRUST_REVIEW_PRESET,
-        disposition: "quarantined",
-        sourceIssueId: issue.id,
-      },
+      visibility: "private",
       executionPolicy: {
         mode: "normal",
         commentRequired: true,

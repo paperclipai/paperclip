@@ -31,6 +31,7 @@ import {
   companyMemberships,
   chatConversations,
   chatDeliveries,
+  chatEndpoints,
   chatIdentityLinks,
   heartbeatRuns,
   executionWorkspaces,
@@ -4379,9 +4380,29 @@ export async function canPublishIssueToChatAudience(
       const [conversation] = await tx.select().from(chatConversations).where(and(
         eq(chatConversations.id, publication.conversationId), eq(chatConversations.companyId, publication.companyId),
         eq(chatConversations.endpointId, publication.endpointId)));
+      if (!conversation) return false;
+      // An external-chat task that was born private solely for low_trust_review
+      // agent containment (not a private team endpoint or human-private task)
+      // may still reply back to the exact originating chat conversation.
+      if (
+        privacyIssue.originKind === "chat_channel" &&
+        privacyIssue.originId === `${publication.endpointId}:${conversation.externalThreadId}:${conversation.sessionGeneration}` &&
+        privacyIssue.visibility === "private" &&
+        privacyIssue.privacyParentIssueId === null &&
+        resolveCoreTrustPreset({ companyId: privacyIssue.companyId, issue: privacyIssue }).kind === "low_trust_review"
+      ) {
+        const [endpointRow] = await tx
+          .select({ ownerTeamId: chatEndpoints.ownerTeamId })
+          .from(chatEndpoints)
+          .where(and(eq(chatEndpoints.id, publication.endpointId), eq(chatEndpoints.companyId, publication.companyId)))
+          .limit(1);
+        if (endpointRow && !endpointRow.ownerTeamId) {
+          return true;
+        }
+      }
       // Shared channels have no bounded, authenticated recipient set. Private
       // output may leave only through a DM whose known recipients still qualify.
-      if (!conversation?.isDirectMessage) return false;
+      if (!conversation.isDirectMessage) return false;
       const recipients = await tx.selectDistinct({ principalId: chatDeliveries.principalId }).from(chatDeliveries)
         .where(and(eq(chatDeliveries.conversationId, conversation.id), eq(chatDeliveries.companyId, publication.companyId),
           inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"])));

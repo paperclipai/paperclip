@@ -184,7 +184,7 @@ export async function steerGitHubInboundWake(
         boundRunIssueId(run) !== request.issueId || run.contextSnapshot.chatConversationId !== current.conversation.id) return null;
     const [comment] = await tx.select().from(issueComments).where(and(eq(issueComments.id, request.commentId),
       eq(issueComments.companyId, request.companyId), eq(issueComments.issueId, request.issueId), isNull(issueComments.deletedAt)));
-    const [origin] = await tx.select({ sourceTrust: issueComments.sourceTrust }).from(issueComments).where(and(
+    const [origin] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.id, String(run.contextSnapshot.wakeCommentId)), eq(issueComments.companyId, request.companyId), eq(issueComments.issueId, request.issueId),
     ));
     const [attachment] = await tx.select({ id: issueAttachments.id }).from(issueAttachments)

@@ -16063,7 +16063,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           {
             type: "agent",
             agentId: actor.agentId,
-            companyId: issue.companyId,
             runId: actor.runId ?? undefined,
           },
         );
