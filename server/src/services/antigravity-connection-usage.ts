@@ -134,6 +134,12 @@ export function parseAntigravityUsageReport(body: unknown): Observation {
 
       const usedPercent = remainingFraction === null ? null : roundPercent((1 - remainingFraction) * 100);
       const remainingPercent = remainingFraction === null ? null : roundPercent(remainingFraction * 100);
+      const unit =
+        remainingAmount !== null
+          ? asString(bucket.unit)
+          : remainingFraction !== null
+            ? "percent"
+            : null;
       const limitReached =
         remainingFraction !== null
           ? remainingFraction <= 0
@@ -153,7 +159,7 @@ export function parseAntigravityUsageReport(body: unknown): Observation {
         used: null,
         limit: null,
         remaining: remainingAmount,
-        unit: remainingFraction !== null ? "percent" : null,
+        unit,
         limitReached,
         allowed: null,
       });

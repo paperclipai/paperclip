@@ -21,6 +21,9 @@ import type { NativeAcpxDistributionInput } from "./native-distribution-integrit
 
 const USAGE_TIMEOUT_MS = 20_000;
 const USAGE_MAX_BYTES = 1_000_000;
+const AUTH_PROMPT_TAIL_CHARS = 4_096;
+const AUTH_REQUIRED_PATTERN =
+  /Authentication required|Waiting for authentication|Please sign in to view account usage/i;
 const USAGE_SUBCOMMAND_MIN = [1, 5, 22] as const;
 const USAGE_SLASH_COMMAND_MIN = [1, 5, 16] as const;
 
@@ -224,6 +227,12 @@ export async function readAntigravityUsage(
 
     const outcome = await new Promise<{ code: number | null; stdout: Buffer }>((resolve, reject) => {
       const chunks: Buffer[] = [];
+      const stdoutDecoder = new TextDecoder("utf-8");
+      const stderrDecoder = new TextDecoder("utf-8");
+      let stdoutTail = "";
+      let stderrTail = "";
+      let stdoutSeenNonWhitespace = false;
+      let stdoutStartsWithJson = false;
       let stdoutBytes = 0;
       let stderrBytes = 0;
       let settled = false;
@@ -243,17 +252,38 @@ export async function readAntigravityUsage(
       signal.addEventListener("abort", onAbort, { once: true });
 
       peer.stdout.on("data", (chunk: Buffer) => {
+        if (settled) return;
         stdoutBytes += chunk.length;
         if (stdoutBytes > USAGE_MAX_BYTES) {
           fail("invalid_response");
           return;
         }
         chunks.push(chunk);
+        const decoded = stdoutDecoder.decode(chunk, { stream: true });
+        if (!stdoutSeenNonWhitespace) {
+          const trimmed = decoded.trimStart();
+          if (trimmed.length > 0) {
+            stdoutSeenNonWhitespace = true;
+            stdoutStartsWithJson = trimmed.startsWith("{");
+          }
+        }
+        if (!stdoutStartsWithJson) {
+          stdoutTail = (stdoutTail + decoded).slice(-AUTH_PROMPT_TAIL_CHARS);
+          if (AUTH_REQUIRED_PATTERN.test(stdoutTail)) {
+            fail("authentication_required");
+          }
+        }
       });
       peer.stderr.on("data", (chunk: Buffer) => {
+        if (settled) return;
         stderrBytes += chunk.length;
         if (stderrBytes > USAGE_MAX_BYTES) {
           fail("provider_unavailable");
+          return;
+        }
+        stderrTail = (stderrTail + stderrDecoder.decode(chunk, { stream: true })).slice(-AUTH_PROMPT_TAIL_CHARS);
+        if (AUTH_REQUIRED_PATTERN.test(stderrTail)) {
+          fail("authentication_required");
         }
       });
       peer.once("error", () => fail("provider_unavailable"));

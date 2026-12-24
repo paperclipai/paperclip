@@ -1,10 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { access, chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { antigravityNativeDistributionSpec } from "./antigravity-installation.js";
 import { AntigravityRuntimeUnavailableError } from "./antigravity-runtime-unavailable.js";
 import { AntigravityUsageError, antigravityUsageArgs, readAntigravityUsage } from "./antigravity-usage.js";
+import { verifyNativeAcpxInstallation } from "./installation-integrity.js";
 
 const VALID_CREDENTIAL = JSON.stringify({
   client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
@@ -117,6 +119,13 @@ if (mode === "invalid_json") {
 if (mode === "overflow") {
   process.stdout.write("x".repeat(1_000_050));
   process.exit(0);
+}
+if (mode === "oauth_prompt_hang") {
+  process.stderr.write("Authentication ");
+  setTimeout(() => {
+    process.stderr.write("required. Please visit the URL to log in: https://accounts.google.com/o/oauth2/auth\\nWaiting for authentication (timeout 60s)...\\n");
+  }, 20);
+  setInterval(() => {}, 1000);
 }
 if (mode === "hang") {
   process.on("SIGTERM", () => {});
@@ -309,5 +318,61 @@ describe("readAntigravityUsage", () => {
       code: "unsupported",
     });
     expect(openCommand).not.toHaveBeenCalled();
+  });
+
+  it("fails fast with authentication_required and retires the process when agy prompts for interactive OAuth", async () => {
+    const captureDir = await realpath(await mkdtemp(join(tmpdir(), "paperclip-agy-capture-")));
+    tempDirs.push(captureDir);
+    const captureFile = join(captureDir, "capture.json");
+    const scriptPath = await createFakeAgyScript("oauth_prompt_hang", captureFile);
+    const { openCommand, close } = fakeOpenCommand(scriptPath);
+
+    const startedAt = Date.now();
+    const err = await readAntigravityUsage(VALID_CREDENTIAL, { openCommand, timeoutMs: 10_000 }).catch(error => error);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(err).toBeInstanceOf(AntigravityUsageError);
+    expect((err as AntigravityUsageError).code).toBe("authentication_required");
+    expect(elapsedMs).toBeLessThan(5_000);
+    expect(close).toHaveBeenCalledTimes(1);
+
+    const captured = JSON.parse(await readFile(captureFile, "utf8")) as Record<string, unknown>;
+    const pid = Number(captured.pid);
+    expect(() => process.kill(pid, 0)).toThrow();
+    await expect(access(dirname(String(captured.home)))).rejects.toThrow();
+  });
+
+  it("exercises the real pinned agy binary and fails fast with authentication_required on rejected OAuth credentials", async ctx => {
+    let available = false;
+    try {
+      const spec = antigravityNativeDistributionSpec(process.platform, process.arch, []);
+      await verifyNativeAcpxInstallation(spec);
+      available = true;
+    } catch {
+      available = false;
+    }
+    if (!available) {
+      ctx.skip();
+    }
+
+    const realTmp = await realpath(tmpdir());
+    const beforeDirs = new Set(
+      (await readdir(realTmp)).filter(entry => entry.startsWith("paperclip-antigravity-usage-")),
+    );
+
+    const startedAt = Date.now();
+    const err = await readAntigravityUsage(VALID_CREDENTIAL, { timeoutMs: 10_000 }).catch(error => error);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(err).toBeInstanceOf(AntigravityUsageError);
+    expect((err as AntigravityUsageError).code).not.toBe("unsupported");
+    expect((err as AntigravityUsageError).code).toBe("authentication_required");
+    expect(elapsedMs).toBeLessThan(8_000);
+    expect(String((err as Error).message)).not.toContain("secret-antigravity-refresh-token");
+
+    const leftoverDirs = (await readdir(realTmp)).filter(
+      entry => entry.startsWith("paperclip-antigravity-usage-") && !beforeDirs.has(entry),
+    );
+    expect(leftoverDirs).toEqual([]);
   });
 });

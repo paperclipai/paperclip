@@ -142,6 +142,13 @@ describe("parseAntigravityUsageReport", () => {
                   remaining_fraction: 0.863,
                   remaining_amount: 0,
                 },
+                {
+                  id: "credit-pool",
+                  window: "daily",
+                  remaining_fraction: 0.5,
+                  remaining_amount: 25,
+                  unit: "credits",
+                },
               ],
             },
           ],
@@ -150,12 +157,14 @@ describe("parseAntigravityUsageReport", () => {
     });
 
     expect(observation.planType).toBe("ai_pro");
-    expect(observation.limits).toHaveLength(3);
+    expect(observation.limits).toHaveLength(4);
     expect(observation.limits[0]).toMatchObject({
       id: "gemini-5h",
       scope: "Gemini Models",
       usedPercent: 100,
       remainingPercent: 0,
+      remaining: null,
+      unit: "percent",
       resetsAt: null,
       limitReached: true,
     });
@@ -167,6 +176,7 @@ describe("parseAntigravityUsageReport", () => {
       usedPercent: null,
       remainingPercent: null,
       remaining: 42,
+      unit: null,
       limitReached: false,
     });
     expect(observation.limits[2]).toMatchObject({
@@ -177,6 +187,18 @@ describe("parseAntigravityUsageReport", () => {
       usedPercent: 13.7,
       remainingPercent: 86.3,
       remaining: 0,
+      unit: null,
+      limitReached: false,
+    });
+    expect(observation.limits[3]).toMatchObject({
+      id: "credit-pool",
+      scope: "Other Models",
+      windowDurationSeconds: 86400,
+      resetInterval: "daily",
+      usedPercent: 50,
+      remainingPercent: 50,
+      remaining: 25,
+      unit: "credits",
       limitReached: false,
     });
   });
@@ -200,6 +222,7 @@ describe("parseAntigravityUsageReport", () => {
       id: "credits-daily",
       usedPercent: null,
       remaining: 0,
+      unit: null,
       limitReached: true,
     });
   });
