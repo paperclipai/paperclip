@@ -2440,9 +2440,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // stays with its creation record and the cleanup reconciler.
     const environmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
+    const pluginRecoverySetupErrorCode = classifyPluginRecoverySetupErrorCode(outerErr);
     const restoreIsNonRetryable = Boolean(remoteWorkspaceRestoreFailure && !remoteWorkspaceRestoreFailure.retryable);
     const transientEnvironmentRpcUnavailable = !providerDispatchStarted && !environmentProviderUnavailable
       && !restoreIsNonRetryable
+      && !pluginRecoverySetupErrorCode
       && !(outerErr instanceof EnvironmentRunError && outerErr.code === "lease_acquire_failed")
       ? findTransientEnvironmentRpcUnavailableError(outerErr)
       : null;
@@ -2496,6 +2498,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       remoteWorkspacePreparationTimeout?.code ??
       reusableSandboxResumeFailure?.code ??
       (restoreIsNonRetryable ? remoteWorkspaceRestoreFailure?.code : null) ??
+      pluginRecoverySetupErrorCode ??
       resolvedEnvironmentProviderUnavailable?.code ??
       remoteWorkspaceRestoreFailure?.code ??
       pluginWorkerUnavailableFailure?.code ??
@@ -2521,7 +2524,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (pluginWorkspaceLifecycleChanged ? PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE : null) ??
       (remoteWorkspaceAuthorityChanged ? REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE : null) ??
       (isRemoteRecoveryLeaseMismatchError(outerErr) ? NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH : null) ??
-      classifyPluginRecoverySetupErrorCode(outerErr) ??
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       pendingTaskWorkspaceRecoveryHold?.code ??
       attachmentStagingRefusal ??

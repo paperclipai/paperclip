@@ -219,6 +219,36 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
           ),
       },
       {
+        label: "coded native_plugin_recovery_termination_unconfirmed with RPC timeout cause",
+        runtimeMode: "native" as const,
+        expectedCode: "native_plugin_recovery_termination_unconfirmed",
+        isRestartClass: false,
+        buildErr: () =>
+          Object.assign(
+            new Error("native_plugin_recovery_termination_unconfirmed", {
+              cause: new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "RPC timed out" }),
+            }),
+            { code: "native_plugin_recovery_termination_unconfirmed", groupsUncodedCause: true },
+          ),
+      },
+      {
+        label: "coded native_plugin_recovery_termination_unconfirmed with HTTP 503 cause",
+        runtimeMode: "native" as const,
+        expectedCode: "native_plugin_recovery_termination_unconfirmed",
+        isRestartClass: false,
+        buildErr: () =>
+          Object.assign(
+            new Error("native_plugin_recovery_termination_unconfirmed", {
+              cause: new JsonRpcCallError({
+                code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+                message: "Request failed with status code 503",
+                data: { httpStatus: 503 },
+              }),
+            }),
+            { code: "native_plugin_recovery_termination_unconfirmed", groupsUncodedCause: true },
+          ),
+      },
+      {
         label: "coded native_plugin_recovery_lease_mismatch",
         runtimeMode: "native" as const,
         expectedCode: "native_plugin_recovery_lease_mismatch",
@@ -261,6 +291,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         errorCode: expectedCode,
       });
       expect((failed.resultJson as Record<string, unknown> | null)?.failureCause).toBeUndefined();
+      expect((failed.resultJson as Record<string, unknown> | null)?.providerFailure).toBeUndefined();
       expect(deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
       expect(agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null })).toBe(
         "platform_error",
