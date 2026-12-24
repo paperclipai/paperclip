@@ -3,7 +3,7 @@ import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDe
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { trackIdleWork } from "./task-admission.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
-import { mergeConnectionConfigPatch } from "./connection-config-merge.js";
+import { resolveUpdatedConnectionConfig } from "./connection-config-merge.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
 import { workloadIdentityIssuer, workloadIdentityIssuerOrigin, workloadIdentityService } from "./workload-identity.js";
@@ -5852,10 +5852,12 @@ export function toolAccessService(
       // drop the ones nobody in this request spoke about — the per-call budget
       // declaration (`toolTimeoutMs`) in particular, which no admin form writes.
       // An explicit `null` still deletes, so a key can be removed on purpose.
+      // Scope note (YHF-1177): only the `config` path is key-merged. A request
+      // that carries `transportConfig` without `config` still replaces the
+      // stored block verbatim; closing that same-class gap is tracked
+      // separately, not silently fixed here.
       const config = normalizeGoogleSheetsConnectionConfig(
-        input.config
-          ? mergeConnectionConfigPatch(existing.config, input.config)
-          : (input.transportConfig ?? existing.config),
+        resolveUpdatedConnectionConfig(existing.config, input.config, input.transportConfig),
       );
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
