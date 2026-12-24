@@ -128,6 +128,7 @@ import { folderRoutes } from "./routes/folders.js";
 import { recordRoutes } from "./routes/records.js";
 import { coordinationRoutes } from "./routes/coordination.js";
 import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
+import { teamRoutes } from "./routes/teams.js";
 import { agentRoutes } from "./routes/agents.js";
 import {
   computerFileUploadRoutes,
@@ -259,7 +260,7 @@ import {
 } from "./services/bundled-plugins.js";
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
-import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
+import { distributionSpanCatalog, readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
 import { getHiddenSettings } from "./services/settings-visibility.js";
 import {
   createPluginWorkerManager,
@@ -883,6 +884,7 @@ export async function createApp(
   apiDispatch.use(recordRoutes(db, opts.storageService));
   apiDispatch.use(coordinationRoutes(db, { heartbeat: headlessHeartbeat }));
   apiDispatch.use(teamsCatalogRoutes(db));
+  apiDispatch.use(teamRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
   // session (SR-4).
@@ -1195,6 +1197,7 @@ export async function createApp(
           {
             pluginWorkerManager: workerManager,
             manifest,
+            spanCatalog: distributionSpanCatalog(distributionPlugins, managedAutoInstallKeys, manifest),
           },
         );
         hostServicesDisposers.set(pluginId, () => services.dispose());

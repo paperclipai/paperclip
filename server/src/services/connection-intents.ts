@@ -18,7 +18,10 @@ import {
   aiConnectionCatalogSlug,
   aiConnectionRouterBindingSchema,
   aiConnectionSourceSlug,
+  getCatalogAppStoreDefinition,
   isAgentUsingCloudTrialInference,
+  isChatProviderEnabled,
+  normalizeCatalogAppSlug,
 } from "@paperclipai/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { findLatestHeartbeatRunIdByContextOrNative } from "./heartbeat-run-issue-lookup.js";
@@ -170,10 +173,11 @@ function sourceSlugForConnection(
   connection: ToolConnection,
   applications: ReadonlyMap<string, ToolApplication>,
 ) {
-  const source = aiConnectionSourceSlug(connection)
+  const rawSource = aiConnectionSourceSlug(connection)
     ?? text(connection.config?.sourceTemplateKey)
     ?? text(connection.transportConfig?.sourceTemplateKey)
     ?? sourceSlugForApplication(applications.get(connection.applicationId));
+  const source = normalizeCatalogAppSlug(rawSource);
   return source && getAppStoreDefinition(source) ? source : `connection:${connection.id}`;
 }
 
@@ -574,7 +578,13 @@ function createConnectionIntentService(db: Db) {
     configured?: { connection: ToolConnection; application?: ToolApplication; grants: DiscoveryGrant[] };
   }) {
     if (!service.startsWith("connection:")) {
-      const app = getAppStoreDefinition(purpose === "ai" ? aiConnectionCatalogSlug(service) : service);
+      const catalogSlug =
+        purpose === "ai"
+          ? aiConnectionCatalogSlug(service)
+          : purpose === "channel"
+            ? normalizeCatalogAppSlug(service)
+            : service;
+      const app = getAppStoreDefinition(catalogSlug);
       if (!app) throw notFound("Connection service was not found");
       if (app.experimentalFeatureKey && !isConnectorFeatureEnabled(app, discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
         throw notFound("Connection service was not found");
@@ -606,10 +616,10 @@ function createConnectionIntentService(db: Db) {
       throw notFound("Configured connection was not found");
     }
     const application = configured?.application ?? await access.getApplication(connection.applicationId, companyId);
-    const definition = application.applicationKey != null
-      ? getAppDefinitionForApplicationKey(application.applicationKey)
-      : typeof connection.config?.sourceTemplateKey === "string"
-        ? getAppStoreDefinition(connection.config?.sourceTemplateKey) : null;
+    const definition = (application.applicationKey != null ? getAppDefinitionForApplicationKey(application.applicationKey) : null)
+      ?? getCatalogAppStoreDefinition(sourceSlugForApplication(application))
+      ?? (typeof connection.config?.sourceTemplateKey === "string"
+        ? (getCatalogAppStoreDefinition(connection.config?.sourceTemplateKey) ?? getAppDefinitionForApplicationKey(connection.config?.sourceTemplateKey)) : null);
     if (definition?.experimentalFeatureKey && !isConnectorFeatureEnabled(definition,
       discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
       throw notFound("Configured connection was not found");
@@ -742,7 +752,7 @@ function createConnectionIntentService(db: Db) {
     const yieldingServices = new Set<string>();
     const discoveryMethods = (app: (typeof APP_STORE_DEFINITIONS)[number]) => getAvailableConnectionMethods(app)
       .filter(method => method.purpose !== "channel" || app.slug === "agentmail"
-        || method.provider === "github" || method.provider === "speko" || settings.enableChatConnectors);
+        || isChatProviderEnabled(method.provider, settings));
     const connectionsByService = new Map<string, ToolConnection[]>();
     for (const connection of inventory.connections) {
       if (connection.status === "archived") continue;
@@ -944,9 +954,9 @@ function createConnectionIntentService(db: Db) {
       });
       candidates.push({ score, nameScore, item });
     }
-    if (!settings.enableChatConnectors) for (const app of APP_STORE_DEFINITIONS) {
+    for (const app of APP_STORE_DEFINITIONS) {
       if (!isConnectorFeatureEnabled(app, settings) || discoveryMethods(app).length || findAggregatorService(app.slug) || findAggregatorService(app.name)
-        || !getAvailableConnectionMethods(app).some(method => method.purpose === "channel" && method.provider !== "github")) continue;
+        || !getAvailableConnectionMethods(app).some(method => method.purpose === "channel" && !isChatProviderEnabled(method.provider, settings))) continue;
       const channelMethods = getAvailableConnectionMethods(app).filter(method => method.purpose === "channel");
       const { score, nameScore } = scoreConnectionSearch(preparedQuery, [app.slug, app.name],
         `${app.description ?? ""} ${channelMethods.map(method => `${method.whenToUse} ${method.label ?? ""}`).join(" ")}`);
@@ -1407,7 +1417,7 @@ function createConnectionIntentService(db: Db) {
     if (options.action === "enter_credentials" && !credentialFields.length) throw unprocessable("Credential entry requires a supported verification field");
     const generations = chatCredentialEntryGenerations(endpoint.setup);
     const interaction = await interactions.createConnectionIntent(context.issue, {
-      payload: { version: 1, serviceSlug: endpoint.provider, serviceName: endpoint.provider === "github" ? "GitHub" : endpoint.provider === "slack" ? "Slack" : endpoint.provider,
+      payload: { version: 1, serviceSlug: endpoint.provider, serviceName: endpoint.provider === "github" ? "GitHub" : endpoint.provider === "slack" ? "Slack" : endpoint.provider === "microsoft-teams" ? "Microsoft Teams" : endpoint.provider,
         purpose: "channel", savedSetup: { endpointId: endpoint.id, connectionId: endpoint.connectionId,
           ...(options.action ? { action: options.action } : {}),
           ...(options.action === "enter_credentials" ? { credentialEntry: { previousGenerations: Object.fromEntries(credentialFields.map(field => [field, generations[field]])), requireAll: !!options.credentialFields } } : {}),

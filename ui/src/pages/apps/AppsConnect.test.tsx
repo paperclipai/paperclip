@@ -100,10 +100,6 @@ vi.mock("@/api/tools", () => ({
     listConnections: vi.fn().mockResolvedValue({ connections: [] }),
     connectApp: vi.fn(),
     startOAuth: vi.fn(),
-    getCloudConnectorEnrollment: vi.fn().mockResolvedValue({
-      configured: true,
-      status: "active",
-    }),
   },
 }));
 

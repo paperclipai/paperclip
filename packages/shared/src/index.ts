@@ -13,6 +13,7 @@ export {
 } from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export * from "./slack-app-manifest.js";
+export * from "./microsoft-teams-app-manifest.js";
 export * from "./routine-suggestions.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
@@ -379,13 +380,21 @@ export {
   reviewedToolRisk,
 } from "./plugin-apps.js";
 export {
+  chatProviderExperimentalFeatureKey,
+  isChatProviderEnabled,
   isConnectorFeatureEnabled,
   nativeConnectorRequiresCustomerOAuthApp,
   nativeConnectorYieldsToAggregators,
+  type ExperimentalChatFeatureKey,
   type NativeConnectorYieldOptions,
   type NativeConnectorYieldOverride,
 } from "./connector-availability.js";
-export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
+export {
+  getAppDefinitionForApplicationKey,
+  getCatalogAppStoreDefinition,
+  getCatalogConnectableAppDefinition,
+  normalizeCatalogAppSlug,
+} from "./connector-identity.js";
 export {
   connectionSetupStateForApp,
   connectionSetupStateForMethod,
@@ -1220,6 +1229,10 @@ export type {
   IssueSummary,
   Issue,
   IssueVisibility,
+  IssuePrivacyLowTrustAssignee,
+  IssuePrivacyDescendantLowTrustAssignee,
+  IssuePrivacyReferencedPrivateIssue,
+  IssuePrivacyLinkedRestrictedDatabase,
   IssuePrivacyConstraints,
   IssueAccessGrant,
   IssueAccessGrantAgentVisibility,
@@ -2074,9 +2087,12 @@ export {
   environmentStatusSchema,
   environmentLeaseStatusSchema,
   environmentLeaseCleanupStatusSchema,
+  environmentAccessSubjectTypeSchema,
+  addEnvironmentAccessMemberSchema,
   createEnvironmentSchema,
   updateEnvironmentSchema,
   probeEnvironmentConfigSchema,
+  type AddEnvironmentAccessMember,
   type CreateEnvironment,
   type UpdateEnvironment,
   type ProbeEnvironmentConfig,
@@ -3261,3 +3277,18 @@ export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
+export * from "./types/teams.js";
+export * from "./validators/teams.js";
+export {
+  ENVIRONMENT_ACCESS_SUBJECT_TYPES,
+  type EnvironmentAccessMember,
+  type EnvironmentAccessSubjectType,
+} from "./types/environment.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES } from "./types/project.js";
+export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
+export {
+  TOOL_CONNECTION_INSTALL_TARGET_TYPES,
+  CONNECTION_GRANT_KINDS,
+  CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
+} from "./types/tool-access.js";
+export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";

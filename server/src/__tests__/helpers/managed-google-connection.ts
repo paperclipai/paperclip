@@ -32,7 +32,7 @@ import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES } from "@paperclipai/shared";
 import { toolAccessService } from "../../services/tool-access.js";
 import { toolAccessRoutes } from "../../routes/tool-access.js";
 import { errorHandler } from "../../middleware/index.js";
-import type { PaperclipCloudConnector } from "../../services/paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../services/oauth-broker-types.js";
 
 export const REFRESH_TOKEN = "gmail-refresh-token-do-not-log";
 

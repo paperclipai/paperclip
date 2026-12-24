@@ -38,6 +38,7 @@ import {
   attachDatabaseToResponsibility,
   detachDatabaseFromResponsibility,
 } from "../services/coordination/responsibility-access.js";
+import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { resolveRecordServiceActor } from "../services/index.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { skillAccessService } from "../services/skill-access.js";
@@ -174,7 +175,19 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     await assertCompanyRead(req, row.companyId);
     if (!(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")) {
       const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
-      if (recordsEnabled) {
+      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
+      if (
+        (req.method === "GET" || req.method === "HEAD") &&
+        isBreakGlassRequested(req.query as Record<string, unknown>)
+      ) {
+        await authorizeAndAuditTeamBreakGlass(db, {
+          companyId: row.companyId,
+          teamId: row.ownerTeamId ?? null,
+          actor: req.actor,
+          resourceType: "responsibility",
+          resourceId: row.id,
+        });
+      } else if (recordsEnabled || isTeamOrRestricted) {
         const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
         await assertResponsibilityCoordinationAccessInTx({
           tx: db,
@@ -190,7 +203,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     return row;
   }
 
-  /** Load for a mutation: board users must manage the owner (or hold edit/manage coordination access when Records are enabled); agents pass the company-scope boundary. */
+  /** Load for a mutation: board users must manage the owner (or hold edit/manage coordination access when Records are enabled or team-scoped); agents pass the company-scope boundary. */
   async function loadForWrite(
     req: Request,
     res: Response,
@@ -200,7 +213,8 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     if (!row) return null;
     if (req.actor.type === "board") {
       const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
-      if (recordsEnabled) {
+      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
+      if (recordsEnabled || isTeamOrRestricted) {
         const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
         await assertResponsibilityCoordinationAccessInTx({
           tx: db,
@@ -223,15 +237,16 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     }
   }
 
-  /** A board user who manages the owner (or holds coordination access when Records are enabled), or an agent acting for someone who does (versioned as the agent's change). */
+  /** A board user who manages the owner (or holds coordination access when Records are enabled or team-scoped), or an agent acting for someone who does (versioned as the agent's change). */
   async function assertWriter(
     req: Request,
-    row: { id: string; companyId: string; ownerUserId: string },
+    row: { id: string; companyId: string; ownerUserId: string; ownerTeamId?: string | null; accessMode?: string | null },
     requiredBoardAction: "edit" | "manage" = "edit",
   ) {
     if (req.actor.type === "board") {
       const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
-      if (recordsEnabled) {
+      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
+      if (recordsEnabled || isTeamOrRestricted) {
         const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
         await assertResponsibilityCoordinationAccessInTx({
           tx: db,
@@ -417,7 +432,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const reporting = req.body.metricCurrent !== undefined && Object.keys(req.body).length === 1;
     const row = await loadForRead(req, res, reporting);
     if (!row) return;
-    if (req.actor.type === "board" && (await settings.getExperimental()).enableRecords === true) {
+    if (req.actor.type === "board" && ((await settings.getExperimental()).enableRecords === true || Boolean(row.ownerTeamId) || row.accessMode === "restricted")) {
       const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
       await assertResponsibilityCoordinationAccessInTx({
         tx: db,

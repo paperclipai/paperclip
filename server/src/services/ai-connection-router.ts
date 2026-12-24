@@ -17,6 +17,7 @@ import {
   findSingleAgentStarterPluginKey,
   SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
 } from "./ai-provider-exhaustion-signal.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 
 const usageCache = new Map<string, { expires: number; value: AiConnectionUsage }>();
 const usageInFlight = new Map<string, Promise<AiConnectionUsage | undefined>>();
@@ -245,7 +246,34 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
 
   async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; persisted?: AiConnectionRouterSelection }) {
     const pinWhere = and(eq(aiConnectionTaskPins.companyId, input.companyId), eq(aiConnectionTaskPins.poolId, input.poolId), eq(aiConnectionTaskPins.agentId, input.agentId), eq(aiConnectionTaskPins.taskKey, input.taskKey));
+    const assertPoolInstallAccess = async (client: Db = db) => {
+      const installs = await client
+        .select({ targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
+        .from(toolConnectionInstalls)
+        .where(
+          and(
+            eq(toolConnectionInstalls.companyId, input.companyId),
+            eq(toolConnectionInstalls.connectionId, input.poolId),
+          ),
+        );
+      if (installs.length === 0) return;
+      if (installs.some((i) => i.targetType === "company" && i.targetId === input.companyId)) return;
+      if (installs.some((i) => i.targetType === "agent" && i.targetId === input.agentId)) return;
+      const teamInstalls = installs.filter((i) => i.targetType === "team").map((i) => i.targetId);
+      if (teamInstalls.length > 0) {
+        const [agentTeamIds, userTeamIds] = await Promise.all([
+          getActorTeamIds(client, input.companyId, "agent", input.agentId),
+          input.userId ? getActorTeamIds(client, input.companyId, "user", input.userId) : Promise.resolve<string[] | null>(null),
+        ]);
+        const allowed = teamInstalls.some(
+          (teamId) => agentTeamIds.includes(teamId) && (userTeamIds === null || userTeamIds.includes(teamId)),
+        );
+        if (allowed) return;
+      }
+      throw forbidden("This AI connection pool is not permitted for this agent");
+    };
     const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => {
+      await assertPoolInstallAccess(client);
       const selected = await aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
       if (await findSingleAgentStarterPluginKey(client, selected.connection)) {
         throw unprocessable(

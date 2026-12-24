@@ -1,6 +1,7 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { getActorTeamIds, safeTeamUuidSql } from "./authorization-read-scope.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -11,6 +12,8 @@ import {
   principalPermissionGrants,
   projects,
   routines,
+  teamMembers,
+  teams,
   toolAccessAuditEvents,
   toolActionRequests,
   toolCatalogEntries,
@@ -46,6 +49,11 @@ import type {
 } from "@paperclipai/shared";
 import { toolPolicyConditionsSchema } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
+import {
+  assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies,
+  assertAgentCannotMutateRestrictivePolicy,
+  assertAgentReorderDoesNotRelaxRestrictivePolicies,
+} from "./tool-access/agent-policy-relaxation-guard.js";
 import { isUniqueViolation } from "../db-errors.js";
 import {
   effectiveToolProfileBindings,
@@ -88,6 +96,7 @@ export type ToolAccessContext = {
   actorType: "agent" | "user" | "system" | "plugin";
   actorId: string;
   agentId: string | null;
+  responsibleUserId?: string | null;
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
@@ -237,6 +246,7 @@ type DecisionCacheState = {
   lastRunRows: Array<{
     companyId: string;
     agentId: string;
+    responsibleUserId?: string | null;
     issueId: string | null;
     projectId: string | null;
     routineId: string | null;
@@ -270,6 +280,7 @@ type DecisionCacheState = {
   lastBoundaryValue: ConnectionAccessBoundary | null | undefined;
   lastEffCompanyId: string | null;
   lastEffAgentId: string | null;
+  lastEffResponsibleUserId: string | null;
   lastEffProjectId: string | null;
   lastEffRoutineId: string | null;
   lastEffIssueId: string | null;
@@ -313,6 +324,7 @@ function resetDecisionCacheState(state: DecisionCacheState): void {
   state.lastBoundaryValue = undefined;
   state.lastEffCompanyId = null;
   state.lastEffAgentId = null;
+  state.lastEffResponsibleUserId = null;
   state.lastEffProjectId = null;
   state.lastEffRoutineId = null;
   state.lastEffIssueId = null;
@@ -358,6 +370,7 @@ function getDecisionCacheState(cache: ToolAccessDecisionCache | undefined): Deci
       lastBoundaryValue: undefined,
       lastEffCompanyId: null,
       lastEffAgentId: null,
+      lastEffResponsibleUserId: null,
       lastEffProjectId: null,
       lastEffRoutineId: null,
       lastEffIssueId: null,
@@ -1401,9 +1414,14 @@ export function selectPermittingProfiles(
   return permitting;
 }
 
-function targetMatches(binding: typeof toolProfileBindings.$inferSelect, ctx: ToolAccessContext): boolean {
+function targetMatches(
+  binding: typeof toolProfileBindings.$inferSelect,
+  ctx: ToolAccessContext,
+  agentTeamIds?: ReadonlySet<string>,
+): boolean {
   if (binding.targetType === "company") return binding.targetId === ctx.companyId;
   if (binding.targetType === "agent") return binding.targetId === ctx.agentId;
+  if (binding.targetType === "team") return Boolean(agentTeamIds?.has(binding.targetId));
   if (binding.targetType === "project") return binding.targetId === ctx.projectId;
   if (binding.targetType === "routine") return binding.targetId === ctx.routineId;
   if (binding.targetType === "issue") return binding.targetId === ctx.issueId;
@@ -1629,6 +1647,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .orderBy(asc(toolPolicies.priority), desc(toolPolicies.updatedAt));
   }
 
+  async function lockCompanyToolPolicies(tx: Pick<Db, "execute">, companyId: string) {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`tool_policies:${companyId}`}, 0))`,
+    );
+  }
+
   async function reorderPolicies(companyId: string, body: ReorderToolPolicies, managementContext?: ConnectionManagementContext) {
     const uniquePolicyIds = [...new Set(body.policyIds)];
     if (uniquePolicyIds.length !== body.policyIds.length) {
@@ -1637,6 +1661,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     await managementContext?.reauthorize();
     return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, companyId);
       const rows = await tx
         .select()
         .from(toolPolicies)
@@ -1657,6 +1682,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           receivedPolicyCount: uniquePolicyIds.length,
         });
       }
+      assertAgentReorderDoesNotRelaxRestrictivePolicies(
+        uniquePolicyIds.map((id) => byId.get(id)!),
+        managementContext,
+      );
 
       const now = new Date();
       await tx.execute(sql`UPDATE tool_policies
@@ -1724,26 +1753,38 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ) {
     assertSupportedGenericPolicyShape(body.policyType, body.conditions ?? null, body.config ?? null);
     await managementContext?.reauthorize();
-    const now = new Date();
-    const [policy] = await db
-      .insert(toolPolicies)
-      .values({
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, companyId);
+      await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(tx, {
         companyId,
-        name: body.name,
-        description: body.description ?? null,
         policyType: body.policyType,
-        priority: body.priority ?? 100,
         enabled: body.enabled ?? true,
+        priority: body.priority ?? 100,
         selectors: body.selectors ?? {},
-        conditions: body.conditions ?? null,
-        config: body.config ?? null,
-        createdByAgentId: actor?.agentId ?? null,
-        createdByUserId: actor?.userId ?? null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-    return policy;
+        managementContext,
+        actor,
+      });
+      const now = new Date();
+      const [policy] = await tx
+        .insert(toolPolicies)
+        .values({
+          companyId,
+          name: body.name,
+          description: body.description ?? null,
+          policyType: body.policyType,
+          priority: body.priority ?? 100,
+          enabled: body.enabled ?? true,
+          selectors: body.selectors ?? {},
+          conditions: body.conditions ?? null,
+          config: body.config ?? null,
+          createdByAgentId: actor?.agentId ?? null,
+          createdByUserId: actor?.userId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      return policy;
+    });
   }
 
   async function updatePolicy(input: {
@@ -1752,39 +1793,56 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     body: UpdateToolPolicy;
     managementContext?: ConnectionManagementContext;
   }) {
-    const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
-    const nextPolicyType = input.body.policyType ?? existing.policyType;
-    const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
-    const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
-    assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
     await input.managementContext?.reauthorize();
-    const now = new Date();
-    const [policy] = await db
-      .update(toolPolicies)
-      .set({
-        ...(input.body.name !== undefined ? { name: input.body.name } : {}),
-        ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
-        ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
-        ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
-        ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
-        ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
-        ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
-        ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
-        updatedAt: now,
-      })
-      .where(eq(toolPolicies.id, existing.id))
-      .returning();
-    return policy;
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, input.companyId);
+      const existing = await getGenericPolicyRow(tx as unknown as Db, input.companyId, input.policyId);
+      assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
+      const nextPolicyType = input.body.policyType ?? existing.policyType;
+      const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
+      const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
+      assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
+      await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(tx, {
+        companyId: input.companyId,
+        policyType: nextPolicyType,
+        enabled: input.body.enabled ?? existing.enabled,
+        priority: input.body.priority ?? existing.priority,
+        selectors: input.body.selectors !== undefined ? (input.body.selectors ?? {}) : existing.selectors,
+        excludePolicyId: existing.id,
+        managementContext: input.managementContext,
+      });
+      const now = new Date();
+      const [policy] = await tx
+        .update(toolPolicies)
+        .set({
+          ...(input.body.name !== undefined ? { name: input.body.name } : {}),
+          ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
+          ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
+          ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
+          ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
+          ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
+          ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
+          ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
+          updatedAt: now,
+        })
+        .where(eq(toolPolicies.id, existing.id))
+        .returning();
+      return policy;
+    });
   }
 
   async function deletePolicy(input: { companyId: string; policyId: string; managementContext?: ConnectionManagementContext }) {
-    const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
     await input.managementContext?.reauthorize();
-    const [deleted] = await db
-      .delete(toolPolicies)
-      .where(eq(toolPolicies.id, existing.id))
-      .returning();
-    return deleted;
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, input.companyId);
+      const existing = await getGenericPolicyRow(tx as unknown as Db, input.companyId, input.policyId);
+      assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
+      const [deleted] = await tx
+        .delete(toolPolicies)
+        .where(eq(toolPolicies.id, existing.id))
+        .returning();
+      return deleted;
+    });
   }
 
   async function loadCatalogEntry(
@@ -1885,11 +1943,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
       return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
     }
+    let responsibleUserId: string | null = null;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       let runRows: Array<{
         companyId: string;
         agentId: string;
+        responsibleUserId?: string | null;
         issueId: string | null;
         projectId: string | null;
         routineId: string | null;
@@ -1907,6 +1967,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                 .select({
                   companyId: heartbeatRuns.companyId,
                   agentId: heartbeatRuns.agentId,
+                  responsibleUserId: heartbeatRuns.responsibleUserId,
                   issueId: boundRunIssueIdSql(),
                   projectId: runContextSnapshotString("projectId"),
                   routineId: runContextSnapshotString("routineId"),
@@ -1924,6 +1985,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       agentId = originatingAgentId ? agentId : run.agentId;
+      responsibleUserId = nonBlankString(run.responsibleUserId);
       runExecutionPolicy = run.executionPolicy;
       const runIssueId = nonBlankString(run.issueId);
       const runProjectId = nonBlankString(run.projectId);
@@ -2217,6 +2279,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         actorType: input.actor.actorType,
         actorId: input.actor.actorId,
         agentId,
+        responsibleUserId,
         heartbeatRunId,
         issueId,
         projectId,
@@ -2283,7 +2346,25 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (cachedBindings !== undefined) return Promise.resolve(cachedBindings);
     const targetConditions = [
       and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, ctx.companyId)),
-      ...(ctx.agentId ? [and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, ctx.agentId))] : []),
+      ...(ctx.agentId
+        ? [
+            and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, ctx.agentId)),
+            and(
+              eq(toolProfileBindings.targetType, "team"),
+              sql`exists (
+                select 1 from ${teamMembers}
+                inner join ${teams}
+                  on ${teams.id} = ${teamMembers.teamId}
+                  and ${teams.companyId} = ${ctx.companyId}
+                  and ${teams.archivedAt} is null
+                where ${teamMembers.companyId} = ${ctx.companyId}
+                  and ${teamMembers.subjectType} = 'agent'
+                  and ${teamMembers.subjectId} = ${ctx.agentId}
+                  and ${teamMembers.teamId} = ${safeTeamUuidSql(sql`${toolProfileBindings.targetId}`)}
+              )`,
+            ),
+          ]
+        : []),
       ...(ctx.projectId ? [and(eq(toolProfileBindings.targetType, "project"), eq(toolProfileBindings.targetId, ctx.projectId))] : []),
       ...(ctx.routineId ? [and(eq(toolProfileBindings.targetType, "routine"), eq(toolProfileBindings.targetId, ctx.routineId))] : []),
       ...(ctx.issueId ? [and(eq(toolProfileBindings.targetType, "issue"), eq(toolProfileBindings.targetId, ctx.issueId))] : []),
@@ -2344,6 +2425,33 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                 ))
                 .limit(1)),
     ]);
+    const hasTeamBinding = bindingRows.some((row) => row.binding.targetType === "team");
+    let agentTeamIds: string[] = [];
+    if (hasTeamBinding && ctx.agentId) {
+      const [rawAgentTeamIds, responsibleUserTeamIds] = await Promise.all([
+        cachedRead(
+          cache,
+          cacheState,
+          `agent-team-ids:${ctx.companyId}:${ctx.agentId}`,
+          () => getActorTeamIds(db, ctx.companyId, "agent", ctx.agentId!),
+        ),
+        ctx.responsibleUserId
+          ? cachedRead(
+              cache,
+              cacheState,
+              `user-team-ids:${ctx.companyId}:${ctx.responsibleUserId}`,
+              () => getActorTeamIds(db, ctx.companyId, "user", ctx.responsibleUserId!),
+            )
+          : Promise.resolve<string[] | null>(null),
+      ]);
+      if (responsibleUserTeamIds) {
+        const userTeamSet = new Set(responsibleUserTeamIds);
+        agentTeamIds = rawAgentTeamIds.filter((id) => userTeamSet.has(id));
+      } else {
+        agentTeamIds = rawAgentTeamIds;
+      }
+    }
+    const agentTeamIdSet = new Set(agentTeamIds);
     const matchingBindings: Array<typeof toolProfileBindings.$inferSelect> = [];
     const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
     for (let i = 0; i < bindingRows.length; i += 1) {
@@ -2351,7 +2459,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (!isProfileBindingAllowedForTrust(row.binding.targetType, Boolean(ctx.lowTrust))) {
         continue;
       }
-      if (targetMatches(row.binding, ctx)) {
+      if (targetMatches(row.binding, ctx, agentTeamIdSet)) {
         matchingBindings.push(row.binding);
         if (!profilesById.has(row.profile.id)) {
           profilesById.set(row.profile.id, row.profile);
@@ -2896,6 +3004,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       cacheState
       && cacheState.lastEffCompanyId === ctx.companyId
       && cacheState.lastEffAgentId === ctx.agentId
+      && cacheState.lastEffResponsibleUserId === (ctx.responsibleUserId ?? null)
       && cacheState.lastEffProjectId === ctx.projectId
       && cacheState.lastEffRoutineId === ctx.routineId
       && cacheState.lastEffIssueId === ctx.issueId
@@ -2906,7 +3015,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     ) {
       profileState = cacheState.lastEffState;
     } else if (cacheState) {
-      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}\0${ctx.lowTrust ? "lt" : "std"}`;
+      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.responsibleUserId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}\0${ctx.lowTrust ? "lt" : "std"}`;
       profileState = cacheState.effectiveProfilesResolved.get(effectiveProfileKey);
     }
     const enabledPoliciesKey = `enabled-policies:${ctx.companyId}`;
@@ -2933,6 +3042,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (effectiveProfileKey !== undefined) {
         cacheState.lastEffCompanyId = ctx.companyId;
         cacheState.lastEffAgentId = ctx.agentId;
+        cacheState.lastEffResponsibleUserId = ctx.responsibleUserId ?? null;
         cacheState.lastEffProjectId = ctx.projectId;
         cacheState.lastEffRoutineId = ctx.routineId;
         cacheState.lastEffIssueId = ctx.issueId;

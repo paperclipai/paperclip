@@ -36,8 +36,8 @@ export const ANALYTICS_NO_CAPTURE_CLASS = "ph-no-capture";
  * `chatReplayContent`).
  * Secrets inside it stay masked (`redactReplaySecrets`). Session replay masks
  * all of it unless the page says the active company holds no Google or Slack
- * data (`REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>`, set by
- * `ReplayWorkContentVisibility`). Agents copy connected-account content into
+ * data (`REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>`, managed by the
+ * analytics plugin). Agents copy connected-account content into
  * these surfaces, and our privacy policy and the Google API Limited Use rules
  * say no person may read that content in a replay.
  *
