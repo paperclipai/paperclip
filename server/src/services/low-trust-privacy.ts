@@ -729,6 +729,415 @@ export async function assertLowTrustTaskCreationAllowed(
 }
 
 /**
+ * Validates a batch of already-classified low-trust task creations in O(1)
+ * batched queries (no per-item DB lookups inside a loop).
+ */
+export async function assertLowTrustTaskCreationBatchAllowed(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  items: readonly LowTrustTaskCreationInput[],
+): Promise<void> {
+  if (items.length === 0 || typeof db?.select !== "function") return;
+
+  for (const item of items) {
+    if (item.rawVisibility === "open") {
+      throw forbidden("Low-trust agents cannot create open tasks.", {
+        code: LOW_TRUST_MIXED_TRUST_WRITE_BLOCKED_CODE,
+      });
+    }
+  }
+
+  const uniqueAssigneeIds = [
+    ...new Set(items.map((item) => item.assigneeAgentId).filter((id): id is string => Boolean(id))),
+  ];
+  const uniqueParentIds = [
+    ...new Set(items.map((item) => item.parentId).filter((id): id is string => Boolean(id))),
+  ];
+  const uniqueProjectIds = [
+    ...new Set(items.map((item) => item.projectId).filter((id): id is string => Boolean(id))),
+  ];
+  const uniqueChannelIds = [
+    ...new Set(items.map((item) => item.channelId).filter((id): id is string => Boolean(id))),
+  ];
+
+  // 1. Assignees: all assigned agents must be positively low-trust.
+  if (uniqueAssigneeIds.length > 0) {
+    const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, uniqueAssigneeIds);
+    for (const assigneeId of uniqueAssigneeIds) {
+      if (lowTrustMap.get(assigneeId) !== true) {
+        throw forbidden("Low-trust agents cannot assign tasks to standard-trust agents.", {
+          code: LOW_TRUST_MIXED_TRUST_WRITE_BLOCKED_CODE,
+        });
+      }
+    }
+  }
+
+  // 2. Private parents: load all referenced parents and check private ancestry in one batch.
+  if (uniqueParentIds.length > 0) {
+    const parentRows = await db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+        privacyParentIssueId: issues.privacyParentIssueId,
+        projectId: issues.projectId,
+        channelId: issues.channelId,
+        assigneeAgentId: issues.assigneeAgentId,
+      })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, uniqueParentIds)));
+
+    const privateParents = parentRows.filter(
+      (parent) => parent.visibility === "private" || parent.privacyRootIssueId !== null,
+    );
+    if (privateParents.length > 0) {
+      const privateParentIds = privateParents.map((p) => p.id);
+      const idListSql = sql.join(
+        privateParentIds.map((id) => sql`${id}`),
+        sql`, `,
+      );
+      const ancestry = await db
+        .select({
+          id: issues.id,
+          projectId: issues.projectId,
+          channelId: issues.channelId,
+          assigneeAgentId: issues.assigneeAgentId,
+        })
+        .from(issues)
+        .where(
+          inArray(
+            issues.id,
+            sql`(
+              with recursive ancestry as (
+                select id, company_id, privacy_parent_issue_id
+                from issues
+                where id in (${idListSql}) and company_id = ${companyId}
+                union
+                select p.id, p.company_id, p.privacy_parent_issue_id
+                from issues p
+                join ancestry c
+                  on p.id = c.privacy_parent_issue_id and p.company_id = c.company_id
+                where p.visibility = 'private'
+                   or p.privacy_root_issue_id is not null
+                   or exists (select 1 from projects pp where pp.id = p.project_id and pp.visibility = 'private')
+                   or exists (select 1 from channels ch where ch.id = p.channel_id and ch.company_id = p.company_id and ch.visibility = 'private')
+              )
+              select id from ancestry
+            )`,
+          ),
+        );
+
+      const ancestryIssueIds = [
+        ...new Set([...privateParentIds, ...ancestry.map((row) => row.id)]),
+      ];
+      const candidateAgentIds = new Set<string>();
+      const candidateTeamIds = new Set<string>();
+      for (const parent of privateParents) {
+        if (parent.assigneeAgentId) candidateAgentIds.add(parent.assigneeAgentId);
+      }
+      for (const row of ancestry) {
+        if (row.assigneeAgentId) candidateAgentIds.add(row.assigneeAgentId);
+      }
+
+      const ancestryProjectIds = [
+        ...new Set([
+          ...privateParents.flatMap((p) => (p.projectId ? [p.projectId] : [])),
+          ...ancestry.flatMap((row) => (row.projectId ? [row.projectId] : [])),
+        ]),
+      ];
+      const ancestryChannelIds = [
+        ...new Set([
+          ...privateParents.flatMap((p) => (p.channelId ? [p.channelId] : [])),
+          ...ancestry.flatMap((row) => (row.channelId ? [row.channelId] : [])),
+        ]),
+      ];
+
+      const [grantRows, privateProjRows, projMemberRows, privateChanRows, chanMemberRows] =
+        await Promise.all([
+          db
+            .select({
+              subjectType: issueAccessGrants.subjectType,
+              subjectId: issueAccessGrants.subjectId,
+            })
+            .from(issueAccessGrants)
+            .where(
+              and(
+                inUuidArray(issueAccessGrants.issueId, ancestryIssueIds),
+                inArray(issueAccessGrants.subjectType, ["agent", "team"]),
+                isNull(issueAccessGrants.revokedAt),
+              ),
+            ),
+          ancestryProjectIds.length > 0
+            ? db
+                .select({ id: projects.id, ownerTeamId: projects.ownerTeamId })
+                .from(projects)
+                .where(
+                  and(
+                    eq(projects.companyId, companyId),
+                    inUuidArray(projects.id, ancestryProjectIds),
+                    eq(projects.visibility, "private"),
+                  ),
+                )
+            : Promise.resolve([]),
+          ancestryProjectIds.length > 0
+            ? db
+                .select({
+                  projectId: projectAccessMembers.projectId,
+                  subjectType: projectAccessMembers.subjectType,
+                  subjectId: projectAccessMembers.subjectId,
+                })
+                .from(projectAccessMembers)
+                .innerJoin(
+                  projects,
+                  and(
+                    eq(projects.id, projectAccessMembers.projectId),
+                    eq(projects.companyId, projectAccessMembers.companyId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(projectAccessMembers.companyId, companyId),
+                    inUuidArray(projectAccessMembers.projectId, ancestryProjectIds),
+                    eq(projects.visibility, "private"),
+                    inArray(projectAccessMembers.subjectType, ["agent", "team"]),
+                  ),
+                )
+            : Promise.resolve([]),
+          ancestryChannelIds.length > 0
+            ? db
+                .select({
+                  id: channels.id,
+                  createdByAgentId: channels.createdByAgentId,
+                  ownerTeamId: channels.ownerTeamId,
+                })
+                .from(channels)
+                .where(
+                  and(
+                    eq(channels.companyId, companyId),
+                    inUuidArray(channels.id, ancestryChannelIds),
+                    eq(channels.visibility, "private"),
+                  ),
+                )
+            : Promise.resolve([]),
+          ancestryChannelIds.length > 0
+            ? db
+                .select({
+                  channelId: channelAccessMembers.channelId,
+                  subjectType: channelAccessMembers.subjectType,
+                  subjectId: channelAccessMembers.subjectId,
+                })
+                .from(channelAccessMembers)
+                .innerJoin(
+                  channels,
+                  and(
+                    eq(channels.id, channelAccessMembers.channelId),
+                    eq(channels.companyId, channelAccessMembers.companyId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(channelAccessMembers.companyId, companyId),
+                    inUuidArray(channelAccessMembers.channelId, ancestryChannelIds),
+                    eq(channels.visibility, "private"),
+                    inArray(channelAccessMembers.subjectType, ["agent", "team"]),
+                  ),
+                )
+            : Promise.resolve([]),
+        ]);
+
+      for (const row of grantRows) {
+        if (row.subjectType === "team") candidateTeamIds.add(row.subjectId);
+        else candidateAgentIds.add(row.subjectId);
+      }
+      for (const row of privateProjRows) {
+        if (row.ownerTeamId) candidateTeamIds.add(row.ownerTeamId);
+      }
+      for (const row of projMemberRows) {
+        if (row.subjectType === "team") candidateTeamIds.add(row.subjectId);
+        else candidateAgentIds.add(row.subjectId);
+      }
+      for (const row of privateChanRows) {
+        if (row.createdByAgentId) candidateAgentIds.add(row.createdByAgentId);
+        if (row.ownerTeamId) candidateTeamIds.add(row.ownerTeamId);
+      }
+      for (const row of chanMemberRows) {
+        if (row.subjectType === "team") candidateTeamIds.add(row.subjectId);
+        else candidateAgentIds.add(row.subjectId);
+      }
+
+      if (candidateTeamIds.size > 0) {
+        const teamAgentRows = await db
+          .select({ subjectId: teamMembers.subjectId })
+          .from(teamMembers)
+          .innerJoin(
+            teams,
+            and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+          )
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              inUuidArray(teamMembers.teamId, [...candidateTeamIds]),
+              eq(teamMembers.subjectType, "agent"),
+              isNull(teams.archivedAt),
+            ),
+          );
+        for (const row of teamAgentRows) candidateAgentIds.add(row.subjectId);
+      }
+
+      if (candidateAgentIds.size > 0) {
+        const allCandidates = [...candidateAgentIds];
+        const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, allCandidates);
+        if (allCandidates.some((agentId) => !lowTrustMap.get(agentId))) {
+          throw forbidden(
+            "Low-trust agents cannot create tasks under a private parent readable by standard-trust agents.",
+            { code: LOW_TRUST_MIXED_TRUST_WRITE_BLOCKED_CODE },
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Private projects: check all referenced private projects in one batch.
+  if (uniqueProjectIds.length > 0) {
+    const privateProjects = await db
+      .select({ id: projects.id, ownerTeamId: projects.ownerTeamId })
+      .from(projects)
+      .where(
+        and(
+          eq(projects.companyId, companyId),
+          inUuidArray(projects.id, uniqueProjectIds),
+          eq(projects.visibility, "private"),
+        ),
+      );
+    if (privateProjects.length > 0) {
+      const privateProjectIds = privateProjects.map((p) => p.id);
+      const memberRows = await db
+        .select({
+          subjectType: projectAccessMembers.subjectType,
+          subjectId: projectAccessMembers.subjectId,
+        })
+        .from(projectAccessMembers)
+        .where(
+          and(
+            eq(projectAccessMembers.companyId, companyId),
+            inUuidArray(projectAccessMembers.projectId, privateProjectIds),
+            inArray(projectAccessMembers.subjectType, ["agent", "team"]),
+          ),
+        );
+      const agentIdsSet = new Set<string>();
+      const teamIdsSet = new Set<string>(
+        privateProjects.flatMap((p) => (p.ownerTeamId ? [p.ownerTeamId] : [])),
+      );
+      for (const row of memberRows) {
+        if (row.subjectType === "team") teamIdsSet.add(row.subjectId);
+        else agentIdsSet.add(row.subjectId);
+      }
+      if (teamIdsSet.size > 0) {
+        const teamAgentRows = await db
+          .select({ subjectId: teamMembers.subjectId })
+          .from(teamMembers)
+          .innerJoin(
+            teams,
+            and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+          )
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              inUuidArray(teamMembers.teamId, [...teamIdsSet]),
+              eq(teamMembers.subjectType, "agent"),
+              isNull(teams.archivedAt),
+            ),
+          );
+        for (const row of teamAgentRows) agentIdsSet.add(row.subjectId);
+      }
+      if (agentIdsSet.size > 0) {
+        const agentIds = [...agentIdsSet];
+        const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, agentIds);
+        if (agentIds.some((agentId) => !lowTrustMap.get(agentId))) {
+          throw forbidden(
+            "Low-trust agents cannot create tasks in a private project readable by standard-trust agents.",
+            { code: LOW_TRUST_MIXED_TRUST_WRITE_BLOCKED_CODE },
+          );
+        }
+      }
+    }
+  }
+
+  // 4. Private channels: check all referenced private channels in one batch.
+  if (uniqueChannelIds.length > 0) {
+    const privateChannels = await db
+      .select({
+        id: channels.id,
+        createdByAgentId: channels.createdByAgentId,
+        ownerTeamId: channels.ownerTeamId,
+      })
+      .from(channels)
+      .where(
+        and(
+          eq(channels.companyId, companyId),
+          inUuidArray(channels.id, uniqueChannelIds),
+          eq(channels.visibility, "private"),
+        ),
+      );
+    if (privateChannels.length > 0) {
+      const privateChannelIds = privateChannels.map((c) => c.id);
+      const memberRows = await db
+        .select({
+          subjectType: channelAccessMembers.subjectType,
+          subjectId: channelAccessMembers.subjectId,
+        })
+        .from(channelAccessMembers)
+        .where(
+          and(
+            eq(channelAccessMembers.companyId, companyId),
+            inUuidArray(channelAccessMembers.channelId, privateChannelIds),
+            inArray(channelAccessMembers.subjectType, ["agent", "team"]),
+          ),
+        );
+      const agentIdsSet = new Set<string>(
+        privateChannels.flatMap((c) => (c.createdByAgentId ? [c.createdByAgentId] : [])),
+      );
+      const teamIdsSet = new Set<string>(
+        privateChannels.flatMap((c) => (c.ownerTeamId ? [c.ownerTeamId] : [])),
+      );
+      for (const row of memberRows) {
+        if (row.subjectType === "team") teamIdsSet.add(row.subjectId);
+        else agentIdsSet.add(row.subjectId);
+      }
+      if (teamIdsSet.size > 0) {
+        const teamAgentRows = await db
+          .select({ subjectId: teamMembers.subjectId })
+          .from(teamMembers)
+          .innerJoin(
+            teams,
+            and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+          )
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              inUuidArray(teamMembers.teamId, [...teamIdsSet]),
+              eq(teamMembers.subjectType, "agent"),
+              isNull(teams.archivedAt),
+            ),
+          );
+        for (const row of teamAgentRows) agentIdsSet.add(row.subjectId);
+      }
+      if (agentIdsSet.size > 0) {
+        const agentIds = [...agentIdsSet];
+        const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, agentIds);
+        if (agentIds.some((agentId) => !lowTrustMap.get(agentId))) {
+          throw forbidden(
+            "Low-trust agents cannot create tasks in a private channel readable by standard-trust agents.",
+            { code: LOW_TRUST_MIXED_TRUST_WRITE_BLOCKED_CODE },
+          );
+        }
+      }
+    }
+  }
+}
+
+/**
  * Validates `PATCH /issues/:id` mutations for a `low_trust_review` actor, including
  * live mixed-trust write checks, visibility, reassignment, reparenting, and project moves.
  */

@@ -44,7 +44,7 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
-import { assertLowTrustTaskCreationAllowed } from "../low-trust-privacy.js";
+import { assertLowTrustTaskCreationBatchAllowed, type LowTrustTaskCreationInput } from "../low-trust-privacy.js";
 import { loadCoordinatedTaskTrustContextInTx, resolveCoordinatedTaskCreateTrustFields } from "./task-trust.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
@@ -690,13 +690,34 @@ export async function createCoordinatedTasks(
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
     const taskTrustContext = await loadCoordinatedTaskTrustContextInTx(tx, companyId, actor, input.tasks);
+    const lowTrustCreationBatch: LowTrustTaskCreationInput[] = [];
+    const precomputedTrustFields = input.tasks.map((item) => {
+      const effectiveProjectId =
+        item.projectId ??
+        (item.parentId ? (taskTrustContext?.parentProjectIdByParentId.get(item.parentId) ?? null) : null);
+      const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
+      if (trustCreateFields && actor?.actorType === "agent" && actor.agentId) {
+        lowTrustCreationBatch.push({
+          rawVisibility: "private",
+          assigneeAgentId: item.assigneeAgentId ?? null,
+          parentId: item.parentId ?? null,
+          projectId: effectiveProjectId,
+        });
+      }
+      return { effectiveProjectId, trustCreateFields };
+    });
+    if (lowTrustCreationBatch.length > 0) {
+      await assertLowTrustTaskCreationBatchAllowed(tx as unknown as Db, companyId, lowTrustCreationBatch);
+    }
+
     const results: Array<{
       result: CreatedCoordinatedTaskResult;
       blockedByKeys: string[];
       shouldWake: boolean;
     }> = [];
 
-    for (const item of input.tasks) {
+    for (let itemIndex = 0; itemIndex < input.tasks.length; itemIndex += 1) {
+      const item = input.tasks[itemIndex]!;
       const { effectiveProjectId } = await assertCoordinatedTaskItemAuthorizedInTx({
         tx: tx as unknown as DbOrTx,
         companyId,
@@ -780,20 +801,11 @@ export async function createCoordinatedTasks(
         }
       }
 
-      const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
-      if (trustCreateFields && actor?.actorType === "agent" && actor.agentId) {
-        await assertLowTrustTaskCreationAllowed(
-          tx as unknown as Db,
-          companyId,
-          {
-            visibility: "private",
-            assigneeAgentId: item.assigneeAgentId ?? null,
-            parentId: item.parentId ?? null,
-            projectId: effectiveProjectId,
-          },
-          { type: "agent", agentId: actor.agentId, runId: actor.runId ?? null },
-        );
-      }
+      const precomputed = precomputedTrustFields[itemIndex];
+      const trustCreateFields =
+        precomputed && precomputed.effectiveProjectId === effectiveProjectId
+          ? precomputed.trustCreateFields
+          : resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
       const createdIssue = await issuesSvc.create(
         companyId,
         {

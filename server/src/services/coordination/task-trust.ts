@@ -31,6 +31,7 @@ export interface CoordinatedTaskTrustContext {
   run: { companyId: string; executionPolicy: unknown } | null;
   runBoundIssue: { companyId: string; projectId: string | null; executionPolicy: unknown } | null;
   projectPolicyById: Map<string, ProjectPolicyRow>;
+  parentProjectIdByParentId: Map<string, string | null>;
 }
 
 export interface CoordinatedTaskCreateTrustFields {
@@ -128,7 +129,9 @@ export async function loadCoordinatedTaskTrustContextInTx(
   for (const item of tasks) {
     if (item.projectId) projectIds.add(item.projectId);
   }
+  const parentProjectIdByParentId = new Map<string, string | null>();
   for (const parentRow of parentProjectRows) {
+    parentProjectIdByParentId.set(parentRow.id, parentRow.projectId ?? null);
     if (parentRow.projectId) projectIds.add(parentRow.projectId);
   }
 
@@ -166,6 +169,7 @@ export async function loadCoordinatedTaskTrustContextInTx(
         }
       : null,
     projectPolicyById,
+    parentProjectIdByParentId,
   };
 }
 

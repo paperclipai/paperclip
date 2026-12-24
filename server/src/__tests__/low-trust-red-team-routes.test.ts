@@ -2264,10 +2264,15 @@ describeEmbeddedPostgres(
       expect(createdIssueId).toBeTruthy();
 
       const [createdIssueRow] = await db
-        .select({ sourceTrust: issues.sourceTrust, executionPolicy: issues.executionPolicy })
+        .select({
+          visibility: issues.visibility,
+          privacyRootIssueId: issues.privacyRootIssueId,
+          executionPolicy: issues.executionPolicy,
+        })
         .from(issues)
         .where(eq(issues.id, createdIssueId));
-      expect((createdIssueRow?.sourceTrust as { disposition?: string } | null)?.disposition).toBe("quarantined");
+      expect(createdIssueRow?.visibility).toBe("private");
+      expect(createdIssueRow?.privacyRootIssueId).toBe(createdIssueId);
       expect(
         (createdIssueRow?.executionPolicy as { authorizationPolicy?: { trustPreset?: string } } | null)
           ?.authorizationPolicy?.trustPreset,
@@ -2276,10 +2281,10 @@ describeEmbeddedPostgres(
       const standardReadCoordIssueRes = await request(standardApp).get(`/api/issues/${createdIssueId}`);
       expect([403, 404]).toContain(standardReadCoordIssueRes.status);
 
-      // 1b. Direct createCoordinatedTasks must also preserve low-trust quarantine when the
+      // 1b. Direct createCoordinatedTasks must also preserve low-trust privacy when the
       //     restriction comes ONLY from the caller's run-bound issue (standard agent, standard
-      //     target project, no executionPolicy on the run snapshot), and must fail closed on
-      //     an unverifiable runId.
+      //     target project, no executionPolicy on the run snapshot), must block assigning to
+      //     a standard-trust agent in a batch, and must fail closed on an unverifiable runId.
       const issueTightenedRunId = randomUUID();
       await db.insert(heartbeatRuns).values({
         id: issueTightenedRunId,
@@ -2300,6 +2305,38 @@ describeEmbeddedPostgres(
         issueTightenedAuthActor,
         fixture.company.id,
       );
+      await expect(
+        createCoordinatedTasks(
+          db,
+          fixture.company.id,
+          {
+            tasks: [
+              {
+                title: "Allowed low-trust sibling in mixed batch",
+                description: "Should roll back when another batch item targets a standard-trust agent",
+                projectId: fixture.projects.allowed.id,
+                parentId: fixture.issues.assignedReview.id,
+                assigneeAgentId: fixture.agents.lowTrust.id,
+                priority: "medium",
+                status: "todo",
+                dedupeOnOpenFulfillment: true,
+              },
+              {
+                title: "Escalated via tightened issue",
+                description: "Cannot assign to a standard-trust agent",
+                projectId: fixture.projects.allowed.id,
+                parentId: fixture.issues.assignedReview.id,
+                assigneeAgentId: fixture.agents.standard.id,
+                priority: "medium",
+                status: "todo",
+                dedupeOnOpenFulfillment: true,
+              },
+            ],
+          },
+          issueTightenedRecordActor,
+        ),
+      ).rejects.toThrow(/standard-trust agents/i);
+
       const issueTightenedCoord = await createCoordinatedTasks(
         db,
         fixture.company.id,
@@ -2307,10 +2344,20 @@ describeEmbeddedPostgres(
           tasks: [
             {
               title: "Escalated via tightened issue",
-              description: "Should still be quarantined",
+              description: "Should be private and low-trust",
               projectId: fixture.projects.allowed.id,
               parentId: fixture.issues.assignedReview.id,
-              assigneeAgentId: fixture.agents.standard.id,
+              assigneeAgentId: fixture.agents.lowTrust.id,
+              priority: "medium",
+              status: "todo",
+              dedupeOnOpenFulfillment: true,
+            },
+            {
+              title: "Second batched low-trust task",
+              description: "Batched creation must also be private",
+              projectId: fixture.projects.allowed.id,
+              parentId: fixture.issues.assignedReview.id,
+              assigneeAgentId: fixture.agents.lowTrust.id,
               priority: "medium",
               status: "todo",
               dedupeOnOpenFulfillment: true,
@@ -2321,15 +2368,25 @@ describeEmbeddedPostgres(
       );
       const issueTightenedTaskId = issueTightenedCoord.tasks[0]?.issueId as string;
       expect(issueTightenedTaskId).toBeTruthy();
+      expect(issueTightenedCoord.tasks).toHaveLength(2);
       const [issueTightenedRow] = await db
-        .select({ sourceTrust: issues.sourceTrust, executionPolicy: issues.executionPolicy })
+        .select({
+          visibility: issues.visibility,
+          privacyRootIssueId: issues.privacyRootIssueId,
+          executionPolicy: issues.executionPolicy,
+        })
         .from(issues)
         .where(eq(issues.id, issueTightenedTaskId));
-      expect((issueTightenedRow?.sourceTrust as { disposition?: string } | null)?.disposition).toBe("quarantined");
+      expect(issueTightenedRow?.visibility).toBe("private");
+      expect(issueTightenedRow?.privacyRootIssueId).toBe(issueTightenedTaskId);
       expect(
         (issueTightenedRow?.executionPolicy as { authorizationPolicy?: { trustPreset?: string } } | null)
           ?.authorizationPolicy?.trustPreset,
       ).toBe(LOW_TRUST_REVIEW_PRESET);
+
+      const ctoApp = createApp(db, agentActor(fixture, fixture.agents.cto.id));
+      const otherStandardReadTightenedRes = await request(ctoApp).get(`/api/issues/${issueTightenedTaskId}`);
+      expect([403, 404]).toContain(otherStandardReadTightenedRes.status);
 
       await expect(
         createCoordinatedTasks(
