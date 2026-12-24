@@ -260,6 +260,7 @@ export async function executeMicrosoftTeamsWrite(
   args: TeamsObject,
   invocationId: string | undefined,
   fetchImpl: typeof fetch = fetch,
+  requestedArgs?: TeamsObject,
 ) {
   const tool = MICROSOFT_TEAMS_TOOLS.find((t) => t.name === name)!;
   let authority = await resolveMicrosoftTeamsTaskAuthority(db, binding);
@@ -376,6 +377,7 @@ export async function executeMicrosoftTeamsWrite(
         payload: {
           name,
           args,
+          requestedArgs: requestedArgs ?? args,
           hash,
           binding,
           userId: authority.userId,

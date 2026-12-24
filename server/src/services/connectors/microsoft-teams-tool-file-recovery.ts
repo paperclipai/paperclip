@@ -317,7 +317,8 @@ export async function resolveMicrosoftTeamsToolWriteAction(
     if (input.resolution === "retry_anyway") {
       if (
         !isUpload ||
-        (phase !== "upload_unknown" && phase !== "file_info_unknown") ||
+        phase !== "file_info_unknown" ||
+        resObj.uploadConfirmed !== true ||
         !resObj.sealedUploadCapability
       ) {
         throw conflict(
@@ -325,8 +326,7 @@ export async function resolveMicrosoftTeamsToolWriteAction(
           { code: "chat_action_retry_context_missing" },
         );
       }
-      const nextPhase =
-        phase === "upload_unknown" ? "upload_pending" : "file_info_pending";
+      const nextPhase = "file_info_pending";
       await notifyChatPublicationWork(tx);
       await tx
         .update(chatActions)

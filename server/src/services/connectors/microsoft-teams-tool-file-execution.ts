@@ -33,6 +33,7 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { boundRunIssueId, boundRunIssueIdSql } from "../run-task-binding.js";
 import { secretService } from "../secrets.js";
 import { toolAccessPolicyService } from "../tool-access-policy.js";
+import { toolRequestIdentityHash } from "../tool-content-guards.js";
 import { isMicrosoftTeamsBotEnabled } from "./microsoft-teams-authority.js";
 import {
   createMicrosoftTeamsClient,
@@ -150,21 +151,53 @@ async function hasUploadToolPermissionInTx(
     .limit(1);
   if (!catalog) return false;
 
+  const [invocation] = scopeContext.invocationId
+    ? await tx
+        .select({
+          approvalState: toolInvocations.approvalState,
+          argumentsHash: toolInvocations.argumentsHash,
+          toolName: toolInvocations.toolName,
+          gatewayId: toolInvocations.gatewayId,
+          gatewayPublicId: toolInvocations.gatewayPublicId,
+          gatewayTokenId: toolInvocations.gatewayTokenId,
+          clientSubjectType: toolInvocations.clientSubjectType,
+          clientSubjectId: toolInvocations.clientSubjectId,
+          clientName: toolInvocations.clientName,
+        })
+        .from(toolInvocations)
+        .where(and(
+          eq(toolInvocations.companyId, companyId),
+          eq(toolInvocations.id, scopeContext.invocationId),
+          eq(toolInvocations.agentId, agentId),
+          eq(toolInvocations.issueId, scopeContext.issueId),
+          eq(toolInvocations.connectionId, connection.id),
+          eq(toolInvocations.catalogEntryId, catalog.id),
+          ...(scopeContext.runId ? [eq(toolInvocations.runId, scopeContext.runId)] : []),
+        ))
+        .limit(1)
+    : [];
+  if (scopeContext.invocationId && !invocation) return false;
+  if (invocation?.argumentsHash && invocation.argumentsHash !== toolRequestIdentityHash(scopeContext.arguments)) {
+    return false;
+  }
+
   const decision = await toolAccessPolicyService(tx as unknown as Db).decide({
     companyId,
-    actor: {
-      actorType: "agent",
-      actorId: agentId,
-      agentId,
-    },
+    actor: { actorType: "agent", actorId: agentId, agentId },
     runContext: {
       ...(scopeContext.runId ? { heartbeatRunId: scopeContext.runId } : {}),
       issueId: scopeContext.issueId,
       ...(scopeContext.projectId ? { projectId: scopeContext.projectId } : {}),
       originatingAgentId: agentId,
+      ...(invocation?.gatewayId ? { gatewayId: invocation.gatewayId } : {}),
+      ...(invocation?.gatewayPublicId ? { gatewayPublicId: invocation.gatewayPublicId } : {}),
+      ...(invocation?.gatewayTokenId ? { gatewayTokenId: invocation.gatewayTokenId } : {}),
+      ...(invocation?.clientSubjectType ? { clientSubjectType: invocation.clientSubjectType } : {}),
+      ...(invocation?.clientSubjectId ? { clientSubjectId: invocation.clientSubjectId } : {}),
+      ...(invocation?.clientName ? { clientName: invocation.clientName } : {}),
     },
     request: {
-      toolName: `teams-bot.${endpointId}:teams_upload_file`,
+      toolName: invocation?.toolName ?? `teams-bot.${endpointId}:teams_upload_file`,
       upstreamToolName: "teams_upload_file",
       providerType: "paperclip_microsoft_teams_chat",
       applicationId: catalog.applicationId ?? connection.applicationId,
@@ -173,26 +206,12 @@ async function hasUploadToolPermissionInTx(
       catalogEntryId: catalog.id,
       riskLevel: "write",
       arguments: scopeContext.arguments,
+      sideEffecting: true,
     },
     consumeRateLimit: false,
   });
   if (decision.decision === "allow") return true;
-  if (decision.decision === "require_approval" && scopeContext.invocationId) {
-    const [invocation] = await tx
-      .select({ approvalState: toolInvocations.approvalState })
-      .from(toolInvocations)
-      .where(
-        and(
-          eq(toolInvocations.companyId, companyId),
-          eq(toolInvocations.id, scopeContext.invocationId),
-          eq(toolInvocations.agentId, agentId),
-          eq(toolInvocations.connectionId, connection.id),
-        ),
-      )
-      .limit(1);
-    return invocation?.approvalState === "approved";
-  }
-  return false;
+  return decision.decision === "require_approval" && invocation?.approvalState === "approved";
 }
 
 export interface ToolUploadVerificationScope {
@@ -435,6 +454,7 @@ export async function verifyCurrentToolUploadAuthorityInTx(
       if (latestCtx && latestCtx.responsibleUserId !== snapshot.responsibleUserId) return null;
     }
 
+    const boundIssueExpr = boundRunIssueIdSql();
     const [newerRunForOtherUser] = await tx
       .select({ id: heartbeatRuns.id })
       .from(heartbeatRuns)
@@ -442,12 +462,14 @@ export async function verifyCurrentToolUploadAuthorityInTx(
         and(
           eq(heartbeatRuns.companyId, scope.companyId),
           ne(heartbeatRuns.id, originRun.id),
-          sql`${boundRunIssueIdSql()} = ${snapshot.issueId}`,
+          sql`${boundIssueExpr} is not null`,
+          sql`${boundIssueExpr} = ${snapshot.issueId}`,
           gte(heartbeatRuns.createdAt, originRun.createdAt),
           isNotNull(heartbeatRuns.responsibleUserId),
           ne(heartbeatRuns.responsibleUserId, snapshot.responsibleUserId),
         ),
       )
+      .orderBy(desc(heartbeatRuns.updatedAt))
       .limit(1);
     if (newerRunForOtherUser) return null;
   }
@@ -478,6 +500,12 @@ export async function verifyCurrentToolUploadAuthorityInTx(
   }
 
   const effectiveAgentId = boundAgentId;
+  const effectiveArguments =
+    payload.requestedArgs &&
+    typeof payload.requestedArgs === "object" &&
+    !Array.isArray(payload.requestedArgs)
+      ? (payload.requestedArgs as Record<string, unknown>)
+      : teamsObject(payload.args);
   const policyAllowed = await hasUploadToolPermissionInTx(
     tx,
     scope.companyId,
@@ -488,7 +516,7 @@ export async function verifyCurrentToolUploadAuthorityInTx(
       runId: boundRunId,
       issueId: snapshot.issueId,
       projectId: issue.projectId ?? null,
-      arguments: teamsObject(payload.args),
+      arguments: effectiveArguments,
       invocationId:
         typeof payload.invocationId === "string" &&
         payload.invocationId.length > 0
@@ -605,19 +633,7 @@ export async function executeClaimedToolUploadStages(input: {
     ) => Promise<{ id: string }>;
   };
 }): Promise<"recorded" | "denied"> {
-  const {
-    db,
-    actionId,
-    attemptId,
-    scope,
-    payload,
-    snapshot,
-    binding,
-    upload,
-    connection,
-    objectKey,
-    options,
-  } = input;
+  const { db, actionId, attemptId, scope, payload, snapshot, binding, upload, connection, objectKey, options } = input;
 
   let authorizationRevokedReason: string | null = null;
   let attemptOwnershipLost = false;
@@ -678,6 +694,7 @@ export async function executeClaimedToolUploadStages(input: {
   const settleActionState = async (
     nextPhase: string,
     patch: Record<string, unknown>,
+    opts?: { resealAttemptedUpload?: boolean },
   ): Promise<boolean> => {
     const nextStatus = teamsUploadActionStatusForPhase(nextPhase);
     return db.transaction(async (tx) => {
@@ -692,6 +709,22 @@ export async function executeClaimedToolUploadStages(input: {
       if (curRes.consentAttemptId !== attemptId) {
         return false;
       }
+      const resealedPatch = opts?.resealAttemptedUpload
+        ? {
+            sealedUploadCapability: await sealTeamsFileUpload(
+              buildToolUploadPrivateContext(
+                scope.companyId,
+                scope.endpointId,
+                actionId,
+                typeof curRes.consentAuthorityDigest === "string"
+                  ? curRes.consentAuthorityDigest
+                  : "",
+              ),
+              binding,
+              upload,
+            ),
+          }
+        : {};
       await tx
         .update(chatActions)
         .set({
@@ -699,6 +732,7 @@ export async function executeClaimedToolUploadStages(input: {
           result: {
             ...curRes,
             ...patch,
+            ...resealedPatch,
             consentPhase: nextPhase,
             consentAttemptId: null,
             consentAttemptExpiresAt: null,
@@ -758,10 +792,14 @@ export async function executeClaimedToolUploadStages(input: {
         });
         throw error;
       }
-      await settleActionState("upload_unknown", {
-        code: "teams_delivery_uncertain",
-        consentReason: "upload_outcome_unknown",
-      });
+      await settleActionState(
+        "upload_unknown",
+        {
+          code: "teams_delivery_uncertain",
+          consentReason: "upload_outcome_unknown",
+        },
+        { resealAttemptedUpload: true },
+      );
       throw error;
     }
 
@@ -793,13 +831,17 @@ export async function executeClaimedToolUploadStages(input: {
         });
         throw new Error("Teams OneDrive upload did not start");
       }
-      await settleActionState("upload_unknown", {
-        code: "teams_delivery_uncertain",
-        consentReason:
-          uploadOutcome.kind === "uncertain"
-            ? uploadOutcome.reason
-            : "incomplete_upload",
-      });
+      await settleActionState(
+        "upload_unknown",
+        {
+          code: "teams_delivery_uncertain",
+          consentReason:
+            uploadOutcome.kind === "uncertain"
+              ? uploadOutcome.reason
+              : "incomplete_upload",
+        },
+        { resealAttemptedUpload: true },
+      );
       throw new Error("Teams OneDrive upload outcome is uncertain");
     }
 

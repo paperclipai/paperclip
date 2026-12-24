@@ -1,5 +1,5 @@
 import { chatDeliveries, type Db } from "@paperclipai/db";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { forbidden } from "../../errors.js";
 import { teamsConversationId } from "../chat-control-chronology.js";
@@ -37,6 +37,10 @@ export function toTeamsMessageView(raw: TeamsObject, conversationId: string) {
       replyToId: null,
       createdDateTime:
         typeof raw.createdDateTime === "string" ? raw.createdDateTime : null,
+      lastModifiedDateTime:
+        typeof raw.lastModifiedDateTime === "string"
+          ? raw.lastModifiedDateTime
+          : null,
       deletedDateTime: null,
       user: typeof raw.user === "string" ? raw.user : null,
       displayName: null,
@@ -146,9 +150,297 @@ function decodeDmHistoryCursor(
   }
 }
 
+interface AdmittedDmDeliveryCandidate {
+  id: string;
+  providerEventId: string;
+  conversationId: string | null;
+  normalizedEvent: Record<string, unknown>;
+  receivedAt: Date;
+}
+
+interface DmLifecycleDeliveryRow {
+  id: string;
+  conversationId: string | null;
+  principalId: string | null;
+  eventKind: string;
+  state: string;
+  normalizedEvent: Record<string, unknown>;
+  receivedAt: Date;
+  processedAt: Date | null;
+}
+
+function extractDeliveryBaseTeamsConversationId(
+  normalizedEvent: unknown,
+): string {
+  const event = teamsObject(normalizedEvent);
+  const conv = teamsObject(event.conversation);
+  const externalThread =
+    typeof conv.externalThreadId === "string" ? conv.externalThreadId : "";
+  const externalConv =
+    typeof conv.externalConversationId === "string"
+      ? conv.externalConversationId
+      : "";
+  return normalizeBaseTeamsConversationId(
+    teamsConversationId(externalThread) ??
+      teamsConversationId(externalConv) ??
+      externalConv,
+  );
+}
+
+function runtimeContextsCompatible(
+  origNormalized: unknown,
+  lcNormalized: unknown,
+): boolean {
+  const origRt = teamsObject(teamsObject(origNormalized).runtimeContext);
+  const lcRt = teamsObject(teamsObject(lcNormalized).runtimeContext);
+  if (
+    typeof origRt.generation !== "number" ||
+    typeof origRt.credentialFingerprint !== "string" ||
+    typeof lcRt.generation !== "number" ||
+    typeof lcRt.credentialFingerprint !== "string"
+  ) {
+    return true;
+  }
+  return (
+    origRt.generation === lcRt.generation &&
+    origRt.credentialFingerprint === lcRt.credentialFingerprint
+  );
+}
+
+function lifecycleTimestampMs(row: DmLifecycleDeliveryRow): number {
+  const msg = teamsObject(teamsObject(row.normalizedEvent).message);
+  if (typeof msg.providerSentAt === "string" && msg.providerSentAt.length > 0) {
+    const parsed = Date.parse(msg.providerSentAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return (row.processedAt ?? row.receivedAt).getTime();
+}
+
+function compareLifecycleRowsNewestFirst(
+  a: DmLifecycleDeliveryRow,
+  b: DmLifecycleDeliveryRow,
+): number {
+  const timeDiff = lifecycleTimestampMs(b) - lifecycleTimestampMs(a);
+  if (timeDiff !== 0) return timeDiff;
+  const rank = (kind: string) =>
+    kind === "message_restored" ? 2 : kind === "message_updated" ? 1 : 0;
+  const rankDiff = rank(b.eventKind) - rank(a.eventKind);
+  if (rankDiff !== 0) return rankDiff;
+  const procA = (a.processedAt ?? a.receivedAt).getTime();
+  const procB = (b.processedAt ?? b.receivedAt).getTime();
+  if (procB !== procA) return procB - procA;
+  const recDiff = b.receivedAt.getTime() - a.receivedAt.getTime();
+  if (recDiff !== 0) return recDiff;
+  return b.id.localeCompare(a.id);
+}
+
+function unwrapTeamsLifecycleMessageText(
+  eventKind: string,
+  text: string,
+): string {
+  if (eventKind === "message_updated") {
+    return text.replace(/^An external message was edited:\n\n/, "");
+  }
+  if (eventKind === "message_restored") {
+    return text.replace(/^An external message was restored:\n\n/, "");
+  }
+  return text;
+}
+
+async function resolveAdmittedDmCandidatesWithLifecycle(
+  db: Db,
+  authority: MicrosoftTeamsTaskAuthority,
+  baseId: string,
+  candidates: readonly AdmittedDmDeliveryCandidate[],
+): Promise<Array<{ row: AdmittedDmDeliveryCandidate; message: TeamsObject }>> {
+  const validCandidates = candidates.filter((row) => {
+    if (extractDeliveryBaseTeamsConversationId(row.normalizedEvent) !== baseId) {
+      return false;
+    }
+    const msg = teamsObject(teamsObject(row.normalizedEvent).message);
+    return (
+      typeof msg.providerMessageId === "string" &&
+      msg.providerMessageId.length > 0 &&
+      typeof msg.text === "string"
+    );
+  });
+  if (validCandidates.length === 0) return [];
+
+  const targetProviderEventIds = [
+    ...new Set(validCandidates.map((row) => row.providerEventId)),
+  ];
+  const providerMessageIds = [
+    ...new Set(
+      validCandidates.map((row) =>
+        String(
+          teamsObject(teamsObject(row.normalizedEvent).message)
+            .providerMessageId,
+        ),
+      ),
+    ),
+  ];
+
+  const lifecycleRows: DmLifecycleDeliveryRow[] = await db
+    .select({
+      id: chatDeliveries.id,
+      conversationId: chatDeliveries.conversationId,
+      principalId: chatDeliveries.principalId,
+      eventKind: chatDeliveries.eventKind,
+      state: chatDeliveries.state,
+      normalizedEvent: chatDeliveries.normalizedEvent,
+      receivedAt: chatDeliveries.receivedAt,
+      processedAt: chatDeliveries.processedAt,
+    })
+    .from(chatDeliveries)
+    .where(
+      and(
+        eq(chatDeliveries.companyId, authority.endpoint.companyId),
+        eq(chatDeliveries.endpointId, authority.endpoint.id),
+        ne(chatDeliveries.state, "filtered"),
+        inArray(chatDeliveries.eventKind, [
+          "message_updated",
+          "message_deleted",
+          "message_restored",
+        ]),
+        or(
+          inArray(
+            sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`,
+            targetProviderEventIds,
+          ),
+          inArray(
+            sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'providerMessageId'`,
+            providerMessageIds,
+          ),
+        ),
+      ),
+    );
+
+  const resolved: Array<{
+    row: AdmittedDmDeliveryCandidate;
+    message: TeamsObject;
+  }> = [];
+
+  for (const row of validCandidates) {
+    const origEvent = teamsObject(row.normalizedEvent);
+    const origMsg = teamsObject(origEvent.message);
+    const origMessageId = String(origMsg.providerMessageId);
+
+    const matching = lifecycleRows.filter((lc) => {
+      if (!runtimeContextsCompatible(row.normalizedEvent, lc.normalizedEvent)) {
+        return false;
+      }
+      if (
+        row.conversationId &&
+        lc.conversationId &&
+        row.conversationId !== lc.conversationId
+      ) {
+        return false;
+      }
+      const lcMsg = teamsObject(teamsObject(lc.normalizedEvent).message);
+      const targetId =
+        typeof lcMsg.targetProviderEventId === "string"
+          ? lcMsg.targetProviderEventId
+          : null;
+      if (targetId) {
+        return targetId === row.providerEventId;
+      }
+      return (
+        lcMsg.providerMessageId === origMessageId &&
+        extractDeliveryBaseTeamsConversationId(lc.normalizedEvent) === baseId
+      );
+    });
+
+    const createdAt =
+      typeof origMsg.providerSentAt === "string"
+        ? origMsg.providerSentAt
+        : row.receivedAt.toISOString();
+
+    if (matching.length === 0) {
+      resolved.push({
+        row,
+        message: {
+          id: origMessageId,
+          createdDateTime: createdAt,
+          lastModifiedDateTime: null,
+          user: authority.teamsUserId,
+          text: String(origMsg.text),
+          reactions: [],
+          attachments: Array.isArray(origMsg.attachments)
+            ? origMsg.attachments
+            : [],
+          source: "admitted_paperclip_dm",
+        },
+      });
+      continue;
+    }
+
+    // Fail closed if any lifecycle correction is still pending, retrying, or failed.
+    if (matching.some((lc) => lc.state !== "processed")) {
+      continue;
+    }
+
+    const deleteTransitions = matching
+      .filter(
+        (lc) =>
+          lc.eventKind === "message_deleted" ||
+          lc.eventKind === "message_restored",
+      )
+      .sort(compareLifecycleRowsNewestFirst);
+    if (deleteTransitions[0]?.eventKind === "message_deleted") {
+      continue;
+    }
+
+    const sorted = [...matching].sort(compareLifecycleRowsNewestFirst);
+    const latest = sorted[0]!;
+    if (latest.eventKind === "message_deleted") {
+      continue;
+    }
+
+    const latestEvent = teamsObject(latest.normalizedEvent);
+    const latestFiltering = teamsObject(latestEvent.filtering);
+    if (
+      latestFiltering.contentRetained === false ||
+      latest.principalId !== authority.principalId
+    ) {
+      continue;
+    }
+
+    const latestMsg = teamsObject(latestEvent.message);
+    if (typeof latestMsg.text !== "string") {
+      continue;
+    }
+
+    const lastModifiedDateTime =
+      typeof latestMsg.providerSentAt === "string" &&
+      latestMsg.providerSentAt.length > 0
+        ? latestMsg.providerSentAt
+        : (latest.processedAt ?? latest.receivedAt).toISOString();
+
+    resolved.push({
+      row,
+      message: {
+        id: origMessageId,
+        createdDateTime: createdAt,
+        lastModifiedDateTime,
+        user: authority.teamsUserId,
+        text: unwrapTeamsLifecycleMessageText(latest.eventKind, latestMsg.text),
+        reactions: [],
+        // Edits and restores revoke pre-edit attachments unless explicitly carried on the lifecycle record.
+        attachments: Array.isArray(latestMsg.attachments)
+          ? latestMsg.attachments
+          : [],
+        source: "admitted_paperclip_dm",
+      },
+    });
+  }
+
+  return resolved;
+}
+
 /**
  * Retrieve admitted Paperclip DM transcript messages for a 1:1 personal DM
  * without requiring tenant-wide Graph Chat.Read.All admin consent.
+ * Applies subsequent edit/delete/restore lifecycle deliveries fail-closed.
  */
 export async function readAdmittedTeamsPersonalHistory(
   db: Db,
@@ -170,17 +462,14 @@ export async function readAdmittedTeamsPersonalHistory(
   const encodedBareThread = `teams:${Buffer.from(baseId, "utf8").toString("base64url")}`;
   const maxItems = Math.max(1, Math.min(50, options.limit ?? 50));
 
-  let cursorFilter = sql`true`;
+  let activeCursor: { receivedAt: Date; id: string } | null = null;
   if (typeof options.cursor === "string" && options.cursor.trim().length > 0) {
-    const decoded = decodeDmHistoryCursor(options.cursor.trim());
-    if (!decoded) {
+    activeCursor = decodeDmHistoryCursor(options.cursor.trim());
+    if (!activeCursor) {
       throw forbidden("Invalid Microsoft Teams DM history pagination cursor", {
         code: "teams_invalid_cursor",
       });
     }
-    cursorFilter = sql`(${chatDeliveries.receivedAt} < ${decoded.receivedAt.toISOString()}::timestamptz
-      or (${chatDeliveries.receivedAt} = ${decoded.receivedAt.toISOString()}::timestamptz
-        and ${chatDeliveries.id} < ${decoded.id}::uuid))`;
   }
 
   const oldestDate =
@@ -198,62 +487,78 @@ export async function readAdmittedTeamsPersonalHistory(
     else ${chatDeliveries.receivedAt}
   end`;
 
-  const rows = await db
-    .select({
-      id: chatDeliveries.id,
-      normalizedEvent: chatDeliveries.normalizedEvent,
-      receivedAt: chatDeliveries.receivedAt,
-    })
-    .from(chatDeliveries)
-    .where(
-      and(
-        eq(chatDeliveries.companyId, authority.endpoint.companyId),
-        eq(chatDeliveries.endpointId, authority.endpoint.id),
-        eq(chatDeliveries.principalId, authority.principalId),
-        eq(chatDeliveries.state, "processed"),
-        inArray(chatDeliveries.eventKind, [
-          "direct_message",
-          "mention",
-          "message",
-        ]),
-        sql`(${chatDeliveries.normalizedEvent}->'conversation'->>'externalConversationId' = ${baseId}
-          or ${chatDeliveries.normalizedEvent}->'conversation'->>'externalThreadId' in (${encodedPersonalThread}, ${encodedBareThread}))`,
-        sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'providerMessageId') = 'string'`,
-        sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'text') = 'string'`,
-        oldestDate ? sql`${sentAtExpr} >= ${oldestDate.toISOString()}::timestamptz` : undefined,
-        latestDate ? sql`${sentAtExpr} <= ${latestDate.toISOString()}::timestamptz` : undefined,
-        cursorFilter,
-      ),
-    )
-    .orderBy(desc(chatDeliveries.receivedAt), desc(chatDeliveries.id))
-    .limit(maxItems + 1);
+  const batchSize = maxItems + 1;
+  const collected: Array<{
+    row: AdmittedDmDeliveryCandidate;
+    message: TeamsObject;
+  }> = [];
 
-  const hasMore = rows.length > maxItems;
-  const pageRows = hasMore ? rows.slice(0, maxItems) : rows;
-  const messages: TeamsObject[] = pageRows.map((row) => {
-    const event = teamsObject(row.normalizedEvent);
-    const msg = teamsObject(event.message);
-    const createdAt =
-      typeof msg.providerSentAt === "string"
-        ? msg.providerSentAt
-        : row.receivedAt.toISOString();
-    return {
-      id: String(msg.providerMessageId),
-      createdDateTime: createdAt,
-      user: authority.teamsUserId,
-      text: String(msg.text),
-      reactions: [],
-      attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
-      source: "admitted_paperclip_dm",
-    };
-  });
+  for (let scanRound = 0; scanRound < 20; scanRound += 1) {
+    const cursorFilter = activeCursor
+      ? sql`(${chatDeliveries.receivedAt} < ${activeCursor.receivedAt.toISOString()}::timestamptz
+        or (${chatDeliveries.receivedAt} = ${activeCursor.receivedAt.toISOString()}::timestamptz
+          and ${chatDeliveries.id} < ${activeCursor.id}::uuid))`
+      : sql`true`;
 
-  const lastRow = pageRows.at(-1) ?? null;
+    const rows = await db
+      .select({
+        id: chatDeliveries.id,
+        providerEventId: chatDeliveries.providerEventId,
+        conversationId: chatDeliveries.conversationId,
+        normalizedEvent: chatDeliveries.normalizedEvent,
+        receivedAt: chatDeliveries.receivedAt,
+      })
+      .from(chatDeliveries)
+      .where(
+        and(
+          eq(chatDeliveries.companyId, authority.endpoint.companyId),
+          eq(chatDeliveries.endpointId, authority.endpoint.id),
+          eq(chatDeliveries.principalId, authority.principalId),
+          eq(chatDeliveries.state, "processed"),
+          inArray(chatDeliveries.eventKind, [
+            "direct_message",
+            "mention",
+            "message",
+          ]),
+          sql`(${chatDeliveries.normalizedEvent}->'conversation'->>'externalConversationId' = ${baseId}
+            or ${chatDeliveries.normalizedEvent}->'conversation'->>'externalThreadId' in (${encodedPersonalThread}, ${encodedBareThread}))`,
+          sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'providerMessageId') = 'string'`,
+          sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'text') = 'string'`,
+          oldestDate
+            ? sql`${sentAtExpr} >= ${oldestDate.toISOString()}::timestamptz`
+            : undefined,
+          latestDate
+            ? sql`${sentAtExpr} <= ${latestDate.toISOString()}::timestamptz`
+            : undefined,
+          cursorFilter,
+        ),
+      )
+      .orderBy(desc(chatDeliveries.receivedAt), desc(chatDeliveries.id))
+      .limit(batchSize);
+
+    if (rows.length === 0) break;
+    const live = await resolveAdmittedDmCandidatesWithLifecycle(
+      db,
+      authority,
+      baseId,
+      rows,
+    );
+    collected.push(...live);
+    if (collected.length > maxItems || rows.length < batchSize) {
+      break;
+    }
+    const tail = rows.at(-1)!;
+    activeCursor = { receivedAt: tail.receivedAt, id: tail.id.toLowerCase() };
+  }
+
+  const hasMore = collected.length > maxItems;
+  const pageItems = hasMore ? collected.slice(0, maxItems) : collected;
+  const lastItem = pageItems.at(-1) ?? null;
   return {
-    messages,
+    messages: pageItems.map((entry) => entry.message),
     nextCursor:
-      hasMore && lastRow
-        ? encodeDmHistoryCursor(lastRow.receivedAt, lastRow.id)
+      hasMore && lastItem
+        ? encodeDmHistoryCursor(lastItem.row.receivedAt, lastItem.row.id)
         : "",
     hasMore,
   };
@@ -261,7 +566,7 @@ export async function readAdmittedTeamsPersonalHistory(
 
 /**
  * Look up a single admitted Paperclip 1:1 DM message directly by providerMessageId
- * in one SQL query without walking history pages.
+ * and apply any subsequent edit/delete/restore lifecycle deliveries fail-closed.
  */
 export async function readAdmittedTeamsPersonalMessageById(
   db: Db,
@@ -276,6 +581,8 @@ export async function readAdmittedTeamsPersonalMessageById(
   const [row] = await db
     .select({
       id: chatDeliveries.id,
+      providerEventId: chatDeliveries.providerEventId,
+      conversationId: chatDeliveries.conversationId,
       normalizedEvent: chatDeliveries.normalizedEvent,
       receivedAt: chatDeliveries.receivedAt,
     })
@@ -301,39 +608,11 @@ export async function readAdmittedTeamsPersonalMessageById(
     .limit(1);
 
   if (!row) return null;
-  const event = teamsObject(row.normalizedEvent);
-  const conv = teamsObject(event.conversation);
-  const externalThread =
-    typeof conv.externalThreadId === "string" ? conv.externalThreadId : "";
-  const externalConv =
-    typeof conv.externalConversationId === "string"
-      ? conv.externalConversationId
-      : "";
-  const rowBaseId = normalizeBaseTeamsConversationId(
-    teamsConversationId(externalThread) ??
-      teamsConversationId(externalConv) ??
-      externalConv,
+  const resolved = await resolveAdmittedDmCandidatesWithLifecycle(
+    db,
+    authority,
+    baseId,
+    [row],
   );
-  if (rowBaseId !== baseId) return null;
-
-  const msg = teamsObject(event.message);
-  if (
-    typeof msg.providerMessageId !== "string" ||
-    typeof msg.text !== "string"
-  ) {
-    return null;
-  }
-  const createdAt =
-    typeof msg.providerSentAt === "string"
-      ? msg.providerSentAt
-      : row.receivedAt.toISOString();
-  return {
-    id: msg.providerMessageId,
-    createdDateTime: createdAt,
-    user: authority.teamsUserId,
-    text: msg.text,
-    reactions: [],
-    attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
-    source: "admitted_paperclip_dm",
-  };
+  return resolved[0]?.message ?? null;
 }

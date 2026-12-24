@@ -305,7 +305,8 @@ export async function executeMicrosoftTeamsTool(
 ) {
   const tool = MICROSOFT_TEAMS_TOOLS.find((entry) => entry.name === name);
   if (!tool) throw forbidden("Unknown Microsoft Teams tool");
-  const { endpointId, ...args } = tool.schema.parse(value) as TeamsObject;
+  const rawParsedArgs = tool.schema.parse(value) as TeamsObject;
+  const { endpointId, ...args } = rawParsedArgs;
   if (endpointId !== undefined) {
     if (binding.endpointId && binding.endpointId !== endpointId) {
       throw forbidden(
@@ -326,6 +327,7 @@ export async function executeMicrosoftTeamsTool(
       args,
       invocationId,
       fetchImpl,
+      rawParsedArgs,
     );
   }
 

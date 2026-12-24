@@ -1,16 +1,15 @@
-import { createHash } from "node:crypto";
 import { chatSdkState, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
+  chatSdkCacheStorageKey,
+  decodeChatSdkCacheValue,
+  encodeChatSdkCacheEnvelope,
+} from "../chat-sdk-state.js";
+import {
   teamsConversationRouteStateKey,
-  teamsObject,
   validateTrustedTeamsServiceUrl,
   type DiscoveredTeamsSiblingChannel,
 } from "./microsoft-teams-client.js";
-
-function hashSdkCacheKey(logicalKey: string): string {
-  return `cache:${createHash("sha256").update(logicalKey).digest("hex")}`;
-}
 
 export async function batchPersistDiscoveredTeamsChannels(
   db: Db,
@@ -27,13 +26,13 @@ export async function batchPersistDiscoveredTeamsChannels(
   const now = new Date();
   const rowsByKey = new Map<string, typeof chatSdkState.$inferInsert>();
   const putCacheRow = (logicalKey: string, val: string) => {
-    const stateKey = hashSdkCacheKey(logicalKey);
+    const stateKey = chatSdkCacheStorageKey(logicalKey);
     rowsByKey.set(stateKey, {
       companyId: scope.companyId,
       endpointId: scope.endpointId,
       stateKey,
       version: 1,
-      value: { kind: "cache", schemaVersion: 1, value: val },
+      value: encodeChatSdkCacheEnvelope(val),
       expiresAt,
       updatedAt: now,
     });
@@ -66,8 +65,7 @@ export async function batchPersistDiscoveredTeamsChannels(
         version: sql`${chatSdkState.version} + 1`,
         updatedAt: now,
       },
-    })
-    .catch(() => {});
+    });
 }
 
 export async function batchResolveSeedTeamsServiceUrls(
@@ -86,12 +84,14 @@ export async function batchResolveSeedTeamsServiceUrls(
   ) {
     return result;
   }
-  const defaultKey = hashSdkCacheKey("teams:serviceUrl:default");
+  const defaultKey = chatSdkCacheStorageKey("teams:serviceUrl:default");
   const keyBySeedConv = new Map<string, string>();
   for (const seed of missing) {
     keyBySeedConv.set(
       seed.seedConversationId,
-      hashSdkCacheKey(teamsConversationRouteStateKey(seed.seedConversationId)),
+      chatSdkCacheStorageKey(
+        teamsConversationRouteStateKey(seed.seedConversationId),
+      ),
     );
   }
   const lookupKeys = [...new Set([...keyBySeedConv.values(), defaultKey])];
@@ -99,6 +99,7 @@ export async function batchResolveSeedTeamsServiceUrls(
     .select({
       stateKey: chatSdkState.stateKey,
       value: chatSdkState.value,
+      version: chatSdkState.version,
       expiresAt: chatSdkState.expiresAt,
     })
     .from(chatSdkState)
@@ -108,25 +109,15 @@ export async function batchResolveSeedTeamsServiceUrls(
         eq(chatSdkState.endpointId, scope.endpointId),
         inArray(chatSdkState.stateKey, lookupKeys),
       ),
-    )
-    .catch(() => []);
+    );
   const nowMs = Date.now();
   const trustedByStateKey = new Map<string, string>();
   for (const row of Array.isArray(stateRows) ? stateRows : []) {
     if (row.expiresAt && row.expiresAt.getTime() <= nowMs) continue;
-    const env = teamsObject(row.value);
-    if (
-      env.kind !== "cache" ||
-      env.schemaVersion !== 1 ||
-      typeof env.value !== "string"
-    ) {
-      continue;
-    }
     try {
-      trustedByStateKey.set(
-        row.stateKey,
-        validateTrustedTeamsServiceUrl(env.value),
-      );
+      const cached = decodeChatSdkCacheValue(row);
+      if (typeof cached !== "string") continue;
+      trustedByStateKey.set(row.stateKey, validateTrustedTeamsServiceUrl(cached));
     } catch {
       // Ignore malformed cached route.
     }

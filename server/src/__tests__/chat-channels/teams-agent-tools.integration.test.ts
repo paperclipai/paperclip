@@ -63,7 +63,9 @@ import { unresolvedRecoveryToolInvocation } from "../../services/recovery-effect
 import { initializeRunIdentity } from "../../services/run-identity.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
+import { toolRequestIdentityHash } from "../../services/tool-content-guards.js";
 import {
+  exchangeTeamsFileUpload,
   installTeamsFileConsentHook,
   restoreTeamsFileConsentBinding,
   restoreTeamsFileUpload,
@@ -2674,6 +2676,148 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
       content: "SECOND_FILE_EXACT_CONTENT",
     });
 
+    // 1b. Personal-DM lifecycle edits and soft-deletes apply to teams_history, teams_message, and teams_file!
+    await callbacksA.onMessageUpdated!({
+      endpointId: endpointA.id,
+      provider: "microsoft-teams",
+      thread: dmThread,
+      message: makeMessage({
+        id: "dm-page-2",
+        threadId: dmThreadId,
+        raw: rawTeamsActivity({
+          id: "dm-page-2",
+          text: "Edited middle DM turn",
+          conversationId: dmConvId,
+          conversationType: "personal",
+          tenantId,
+          botAppId,
+          aadObjectId: requesterAad,
+        }),
+        text: "Edited middle DM turn",
+        userId: `29:${requesterAad}`,
+      }),
+    });
+    const editedSingleMsg = (await executeMicrosoftTeamsTool(
+      db,
+      bindingA,
+      "teams_message",
+      { conversation: dmConvId, messageId: "dm-page-2" },
+      teamsMock as unknown as typeof fetch,
+    )) as { message: { id: string; text: string; lastModifiedDateTime: string | null } };
+    expect(editedSingleMsg.message).toMatchObject({
+      id: "dm-page-2",
+      text: "Edited middle DM turn",
+      lastModifiedDateTime: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+    });
+
+    // Editing dm-multi-att overlays updated text and revokes stale pre-edit attachment reads via teams_file!
+    await callbacksA.onMessageUpdated!({
+      endpointId: endpointA.id,
+      provider: "microsoft-teams",
+      thread: dmThread,
+      message: makeMessage({
+        id: "dm-multi-att",
+        threadId: dmThreadId,
+        raw: rawTeamsActivity({
+          id: "dm-multi-att",
+          text: "Compare without old attachments",
+          conversationId: dmConvId,
+          conversationType: "personal",
+          tenantId,
+          botAppId,
+          aadObjectId: requesterAad,
+        }),
+        text: "Compare without old attachments",
+        userId: `29:${requesterAad}`,
+      }),
+    });
+    const editedAttMsg = (await executeMicrosoftTeamsTool(
+      db,
+      bindingA,
+      "teams_message",
+      { conversation: dmConvId, messageId: "dm-multi-att" },
+      teamsMock as unknown as typeof fetch,
+    )) as { message: { text: string; attachments: unknown[] } };
+    expect(editedAttMsg.message).toMatchObject({
+      text: "Compare without old attachments",
+      attachments: [],
+    });
+    await expect(
+      executeMicrosoftTeamsTool(
+        db,
+        bindingA,
+        "teams_file",
+        {
+          conversation: dmConvId,
+          messageId: "dm-multi-att",
+          attachmentId: "dm-attachment-2",
+        },
+        teamsMock as unknown as typeof fetch,
+      ),
+    ).rejects.toMatchObject({
+      details: { code: "teams_attachment_not_found" },
+    });
+
+    // Soft-deleting dm-page-2 and dm-multi-att removes them from teams_history and rejects teams_message & teams_file!
+    for (const deletedId of ["dm-page-2", "dm-multi-att"]) {
+      await callbacksA.onMessageDeleted!({
+        endpointId: endpointA.id,
+        provider: "microsoft-teams",
+        event: {
+          adapter: dmThread.adapter,
+          channelId: dmConvId,
+          platform: "teams",
+          messageId: deletedId,
+          threadId: dmThreadId,
+          deletedAt: new Date("2026-12-23T12:07:00.000Z"),
+          raw: rawTeamsActivity({
+            id: deletedId,
+            text: "",
+            conversationId: dmConvId,
+            conversationType: "personal",
+            tenantId,
+            botAppId,
+            aadObjectId: requesterAad,
+          }),
+        },
+      });
+    }
+    const postDeleteHistory = (await executeMicrosoftTeamsTool(
+      db,
+      bindingA,
+      "teams_history",
+      { conversation: dmConvId, limit: 5 },
+      teamsMock as unknown as typeof fetch,
+    )) as { messages: Array<{ id: string; text: string }>; hasMore: boolean };
+    expect(postDeleteHistory.messages.map((m) => m.id)).toEqual(["dm-page-1"]);
+    expect(postDeleteHistory.hasMore).toBe(false);
+    await expect(
+      executeMicrosoftTeamsTool(
+        db,
+        bindingA,
+        "teams_message",
+        { conversation: dmConvId, messageId: "dm-page-2" },
+        teamsMock as unknown as typeof fetch,
+      ),
+    ).rejects.toMatchObject({
+      details: { code: "teams_personal_history_graph_scope_missing" },
+    });
+    await expect(
+      executeMicrosoftTeamsTool(
+        db,
+        bindingA,
+        "teams_file",
+        {
+          conversation: dmConvId,
+          messageId: "dm-multi-att",
+          attachmentId: "dm-attachment-1",
+        },
+        teamsMock as unknown as typeof fetch,
+      ),
+    ).rejects.toMatchObject({
+      details: { code: "teams_personal_history_graph_scope_missing" },
+    });
+
     // 2. Cross-bot privacy taint: reading privateGroupId via Bot A blocks Bot B writes and publications!
     await executeMicrosoftTeamsTool(
       db,
@@ -3288,7 +3432,7 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
               "https://contoso-my.sharepoint.com/personal/alex/upload-session-2",
             contentUrl:
               "https://contoso-my.sharepoint.com/personal/alex/Documents/Microsoft%20Teams%20Chat%20Files/q4-audit.txt",
-            uniqueId: "01DRIVEITEM00002",
+            uniqueId: "01DRIVEITEM00001",
             fileType: "txt",
           },
         },
@@ -3508,6 +3652,9 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
             url: String(url),
             body: rawBytes.toString("utf8"),
           });
+          if (String(url).includes("fail-504-session")) {
+            return new Response("Gateway Timeout", { status: 504 });
+          }
           return Response.json(
             {
               id: "01DRIVEITEM00001",
@@ -4316,5 +4463,222 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
     expect(bobAccept.status).toBe(200);
     expect(oneDriveUploads).toHaveLength(2);
     expect(oneDriveUploads[1]!.url).toContain("/personal/bob/upload-session-bob");
+
+    // 2f. Promoted trust_rule on teams_upload_file with explicit endpointId matches gateway argumentsHash at consent time!
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "running", finishedAt: null })
+      .where(eq(heartbeatRuns.id, uploadRunId));
+    const [uploadCatalogEntry] = await db
+      .select({ id: toolCatalogEntries.id })
+      .from(toolCatalogEntries)
+      .where(
+        and(
+          eq(toolCatalogEntries.companyId, fixture.companyId),
+          eq(toolCatalogEntries.connectionId, endpoint.connectionId),
+          eq(toolCatalogEntries.toolName, "teams_upload_file"),
+        ),
+      )
+      .limit(1);
+    const trustUploadArgs = {
+      endpointId: endpoint.id,
+      conversation: secondUserDmConvId,
+      attachmentId: roadmapAttachment!.id,
+      title: "roadmap.txt",
+      idempotencyKey: randomUUID(),
+    };
+    const [requireUploadApprovalPolicy] = await db
+      .insert(toolPolicies)
+      .values({
+        companyId: fixture.companyId,
+        name: "Ask First on Upload File",
+        policyType: "require_approval",
+        priority: 10,
+        enabled: true,
+        selectors: {
+          connectionId: endpoint.connectionId,
+          catalogEntryId: uploadCatalogEntry!.id,
+        },
+        conditions: {},
+        config: { action: "require_approval" },
+      })
+      .returning();
+    const [promotedTrustRule] = await db
+      .insert(toolPolicies)
+      .values({
+        companyId: fixture.companyId,
+        name: "Promoted Trust Rule for Exact Upload With EndpointId",
+        policyType: "trust_rule",
+        priority: 1,
+        enabled: true,
+        selectors: {
+          connectionId: endpoint.connectionId,
+          catalogEntryId: uploadCatalogEntry!.id,
+          agentId: fixture.assignedAgentId,
+        },
+        conditions: {},
+        config: {
+          action: "allow",
+          trustRule: {
+            argumentFilters: {
+              exactHash: toolRequestIdentityHash(trustUploadArgs),
+            },
+          },
+        },
+      })
+      .returning();
+
+    const trustGateway = createToolGatewayService(db);
+    const trustSession = await trustGateway.createSession(uploadBinding);
+    const trustUploadRes = (await trustGateway.executeTool({
+      sessionToken: trustSession.token,
+      timeoutMs: 120_000,
+      tool: `teams-bot.${endpoint.id}:teams_upload_file`,
+      parameters: trustUploadArgs,
+      idempotencyKey: trustUploadArgs.idempotencyKey,
+    })) as { result: { data: { actionId: string; messageId: string } } };
+    const trustCard = (
+      teamsMock.sentActivities.at(-1)!.body.attachments as Array<{
+        content: { acceptContext: Record<string, unknown> };
+      }>
+    )[0]!;
+    const trustAccept = await consentHandlers.get("file.consent.accept")!({
+      activity: {
+        type: "invoke",
+        name: "fileConsent/invoke",
+        channelId: "msteams",
+        id: "accept-trust-rule-upload",
+        replyToId: trustUploadRes.result.data.messageId,
+        from: { id: `29:${secondUserAad}`, aadObjectId: secondUserAad },
+        recipient: { id: `28:${botAppId}` },
+        conversation: {
+          id: secondUserDmConvId,
+          conversationType: "personal",
+          tenantId,
+        },
+        channelData: { tenant: { id: tenantId } },
+        value: {
+          type: "fileUpload",
+          action: "accept",
+          context: trustCard.content.acceptContext,
+          uploadInfo: {
+            name: trustUploadArgs.title,
+            uploadUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/upload-session-trust",
+            contentUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/Documents/Microsoft%20Teams%20Chat%20Files/roadmap.txt",
+            uniqueId: "01DRIVEITEM00001",
+            fileType: "txt",
+          },
+        },
+      },
+    });
+    expect(trustAccept.status).toBe(200);
+    expect(oneDriveUploads).toHaveLength(3);
+
+    // 2g. Uncertain OneDrive PUT (upload_unknown) reseals putStarted=true and disallows retry_anyway (409)!
+    const uncertainPutArgs = {
+      conversation: secondUserDmConvId,
+      attachmentId: roadmapAttachment!.id,
+      idempotencyKey: randomUUID(),
+    };
+    await db
+      .delete(toolPolicies)
+      .where(eq(toolPolicies.id, promotedTrustRule!.id));
+    await db
+      .delete(toolPolicies)
+      .where(eq(toolPolicies.id, requireUploadApprovalPolicy!.id));
+    const uncertainPutRes = (await executeConnectorTool(
+      db,
+      uploadBinding,
+      "teams_upload_file",
+      uncertainPutArgs,
+    )) as { result: { data: { actionId: string; messageId: string } } };
+    const uncertainPutCard = (
+      teamsMock.sentActivities.at(-1)!.body.attachments as Array<{
+        content: { acceptContext: Record<string, unknown> };
+      }>
+    )[0]!;
+    const uncertainAccept = await consentHandlers.get("file.consent.accept")!({
+      activity: {
+        type: "invoke",
+        name: "fileConsent/invoke",
+        channelId: "msteams",
+        id: "accept-uncertain-put",
+        replyToId: uncertainPutRes.result.data.messageId,
+        from: { id: `29:${secondUserAad}`, aadObjectId: secondUserAad },
+        recipient: { id: `28:${botAppId}` },
+        conversation: {
+          id: secondUserDmConvId,
+          conversationType: "personal",
+          tenantId,
+        },
+        channelData: { tenant: { id: tenantId } },
+        value: {
+          type: "fileUpload",
+          action: "accept",
+          context: uncertainPutCard.content.acceptContext,
+          uploadInfo: {
+            name: "roadmap.txt",
+            uploadUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/fail-504-session",
+            contentUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/Documents/Microsoft%20Teams%20Chat%20Files/roadmap.txt",
+            uniqueId: "01DRIVEITEM00003",
+            fileType: "txt",
+          },
+        },
+      },
+    });
+    expect(uncertainAccept.status).toBe(503);
+    expect(oneDriveUploads).toHaveLength(4);
+    const [uncertainPutAction] = await db
+      .select()
+      .from(chatActions)
+      .where(eq(chatActions.id, uncertainPutRes.result.data.actionId));
+    expect(uncertainPutAction?.status).toBe("uncertain");
+    const uncertainPutResObj = uncertainPutAction?.result as Record<string, unknown>;
+    expect(uncertainPutResObj?.consentPhase).toBe("upload_unknown");
+    await expect(
+      resolveMicrosoftTeamsToolWriteAction(db, {
+        endpointId: endpoint.id,
+        actionId: uncertainPutRes.result.data.actionId,
+        resolution: "retry_anyway",
+        userId: "second-operator",
+      }),
+    ).rejects.toMatchObject({
+      details: { code: "chat_action_retry_context_missing" },
+    });
+    const uncertainPrivCtx = buildToolUploadPrivateContext(
+      fixture.companyId,
+      endpoint.id,
+      uncertainPutRes.result.data.actionId,
+      String(uncertainPutResObj.consentAuthorityDigest),
+    );
+    const uncertainBinding = await restoreTeamsFileConsentBinding(
+      uncertainPrivCtx,
+      uncertainPutResObj.sealedConsentBinding as TeamsFileCiphertext,
+    );
+    const uncertainUploadCap = await restoreTeamsFileUpload(
+      uncertainPrivCtx,
+      uncertainBinding,
+      uncertainPutResObj.sealedUploadCapability as TeamsFileCiphertext,
+    );
+    const repeatPutOutcome = await exchangeTeamsFileUpload({
+      upload: uncertainUploadCap,
+      binding: uncertainBinding,
+      operation: "put",
+      bytes: Buffer.from("Confidential Q1 roadmap payload", "utf8"),
+      authorize: async () => {},
+      request: (async () => {
+        throw new Error("putStarted=true must block a second PUT before transport!");
+      }) as NonNullable<
+        Parameters<typeof exchangeTeamsFileUpload>[0]["request"]
+      >,
+    });
+    expect(repeatPutOutcome).toEqual({
+      kind: "uncertain",
+      reason: "put_already_attempted",
+    });
   });
 });

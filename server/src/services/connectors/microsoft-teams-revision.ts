@@ -282,7 +282,9 @@ export async function microsoftTeamsAuthorizationRevision(
             enabled: toolPolicies.enabled,
             selectors: toolPolicies.selectors,
             conditions: toolPolicies.conditions,
-            config: toolPolicies.config,
+            config: sql<unknown>`(${toolPolicies.config} #- '{trustRule,hitCount}' #- '{trustRule,lastHitAt}')`.as(
+              "normalized_policy_config",
+            ),
           })
           .from(toolPolicies)
           .where(
