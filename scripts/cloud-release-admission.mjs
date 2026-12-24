@@ -1,13 +1,18 @@
 import { appendFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createActionsReader } from "./github-actions-reader.mjs";
+import { createActionsReader, listAttemptJobs } from "./github-actions-reader.mjs";
 
 const repository = "paperclipai/paperclip";
 const repositoryId = 1170821064;
 const workflows = new Set(["docker.yml", "release.yml", "cloud-readiness.yml", "cloud-migrator-artifacts.yml"]);
 export const sourceAdmissionJob = "Cloud candidate admission v1";
 export const migratorAdmissionJob = "Cloud image candidate admission v1";
+export const dockerMasterAdmitJob = "Admit master image build";
+const pendingDockerRunStatuses = new Set(["in_progress", "queued", "waiting", "requested", "pending"]);
+const pendingAdmitJobStatuses = new Set(["in_progress", "queued", "waiting", "requested", "pending"]);
+export const defaultDockerAdmitWaitMs = 45_000;
+export const defaultDockerAdmitPollMs = 3_000;
 
 function assertSha(sha) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("Admission requires a full source SHA.");
@@ -60,18 +65,110 @@ async function producer(file, sha, api, { status, listingAttempts = 1, sleep = d
 
 // A retry is an explicit request for this exact immutable source. Normal push
 // work starts only for a candidate admitted by an image build or npm canary.
-export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, imageOnly = false, sleep }) {
+// When docker.yml is currently inside its short `Admit master image build`
+// stagger/coalescing window, poll briefly until admission settles so
+// cloud-readiness.yml and cloud-migrator-artifacts.yml do not needlessly defer
+// and require a full workflow rerun seconds later.
+export async function releaseAdmitted(
+  sha,
+  {
+    api,
+    event = "push",
+    attempt = 1,
+    imageOnly = false,
+    sleep = delay,
+    admitWaitMs = defaultDockerAdmitWaitMs,
+    admitPollMs = defaultDockerAdmitPollMs,
+  } = {},
+) {
   assertSha(sha);
   if (!Number.isSafeInteger(attempt) || attempt < 1) throw new Error("Invalid release attempt.");
   if (!["push", "workflow_dispatch"].includes(event)) return false;
   if (event === "workflow_dispatch" || (Number.isSafeInteger(attempt) && attempt > 1)) return true;
-  for (const file of imageOnly ? ["docker.yml"] : ["docker.yml", "release.yml"]) {
-    const { workflow, run } = await producer(file, sha, api, { status: "in_progress", listingAttempts: 3, sleep });
-    if (!run) continue;
-    const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
-    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") return true;
+
+  let remainingWaitMs = Math.max(0, Number.isFinite(admitWaitMs) ? admitWaitMs : 0);
+  const pollStepMs = Number.isFinite(admitPollMs) && admitPollMs > 0 ? admitPollMs : defaultDockerAdmitPollMs;
+
+  for (let poll = 0; ; poll++) {
+    let dockerAdmitPending = false;
+    const listingAttempts = poll === 0 ? 3 : 1;
+
+    const { workflow: dockerWorkflow, run: dockerRun } = await producer("docker.yml", sha, api, {
+      listingAttempts,
+      sleep,
+    });
+    if (dockerRun && pendingDockerRunStatuses.has(dockerRun.status)) {
+      const current = await api(`/repos/${repository}/actions/runs/${dockerRun.id}`);
+      if (
+        current.id === dockerRun.id &&
+        trusted(current, sha, dockerWorkflow) &&
+        current.run_attempt === dockerRun.run_attempt &&
+        pendingDockerRunStatuses.has(current.status)
+      ) {
+        const jobs = await producerJobs(current, api);
+        const currentJobs = jobs.filter(
+          job =>
+            job.run_id === current.id &&
+            job.run_attempt === current.run_attempt &&
+            job.head_sha === sha,
+        );
+        const admitJobs = currentJobs.filter(job => job.name === dockerMasterAdmitJob);
+        if (admitJobs.length > 0) {
+          if (
+            current.status === "in_progress" &&
+            admitJobs.every(job => job.status === "completed" && job.conclusion === "success")
+          ) {
+            return true;
+          }
+          if (
+            admitJobs.some(job => pendingAdmitJobStatuses.has(job.status)) &&
+            admitJobs.every(
+              job =>
+                pendingAdmitJobStatuses.has(job.status) ||
+                (job.status === "completed" && job.conclusion === "success"),
+            )
+          ) {
+            dockerAdmitPending = true;
+          }
+        } else if (
+          current.status === "in_progress" &&
+          currentJobs.some(job => ["in_progress", "completed"].includes(job.status) && job.conclusion !== "skipped")
+        ) {
+          // Backwards compatibility with legacy builds started before the admit
+          // job existed; an empty or queued-only job list fails closed.
+          return true;
+        }
+      }
+    }
+
+    if (!imageOnly) {
+      const { workflow: releaseWorkflow, run: releaseRun } = await producer("release.yml", sha, api, {
+        status: "in_progress",
+        listingAttempts,
+        sleep,
+      });
+      if (releaseRun) {
+        const current = await api(`/repos/${repository}/actions/runs/${releaseRun.id}`);
+        if (
+          current.id === releaseRun.id &&
+          trusted(current, sha, releaseWorkflow) &&
+          current.run_attempt === releaseRun.run_attempt &&
+          current.status === "in_progress"
+        ) {
+          return true;
+        }
+      }
+    }
+
+    if (!dockerAdmitPending || remainingWaitMs <= 0) {
+      return false;
+    }
+
+    const stepMs = Math.min(pollStepMs, remainingWaitMs);
+    const beforeSleep = Date.now();
+    await sleep(stepMs);
+    remainingWaitMs -= Math.max(stepMs, Date.now() - beforeSleep);
   }
-  return false;
 }
 
 // GitHub can attach external Check Runs (such as the observational
@@ -97,18 +194,16 @@ export function deferredProducer(jobs, run, admissionJob) {
 }
 
 async function producerJobs(run, api) {
-  const jobs = [];
-  let total;
-  for (let page = 1; page <= 10; page++) {
-    const batch = await api(`/repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
-    if (!Array.isArray(batch.jobs) || !Number.isSafeInteger(batch.total_count) || batch.total_count < 0) throw new Error("Invalid release producer job list.");
-    if ((total !== undefined && total !== batch.total_count) ||
-        batch.jobs.length !== Math.min(100, Math.max(0, batch.total_count - (page - 1) * 100))) throw new Error("Incomplete release producer job list.");
-    total = batch.total_count;
-    jobs.push(...batch.jobs);
-    if (page * 100 >= total) return jobs.filter(job => isWorkflowJob(job, run));
-  }
-  throw new Error("Incomplete release producer job list.");
+  const jobs = await listAttemptJobs({
+    api,
+    repository,
+    runId: run.id,
+    attempt: run.run_attempt,
+    requireTotal: true,
+    malformedMessage: "Invalid release producer job list.",
+    incompleteMessage: "Incomplete release producer job list.",
+  });
+  return jobs.filter(job => isWorkflowJob(job, run));
 }
 
 /** Admission is not publication. The final image gate requires the exact

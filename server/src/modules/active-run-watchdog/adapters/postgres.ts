@@ -1,5 +1,4 @@
 import { notifyActiveRunSilence, notifyLiveRunRecovery, notifyLiveResourceRecovery } from "../../../services/live-run-recovery-notifications.js";
-import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
@@ -44,7 +43,11 @@ import type {
   WatchdogDecisionRecord,
 } from "../application/types.js";
 
-const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND = RECOVERY_ORIGIN_KINDS.staleActiveRunEvaluation;
+const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND: "stale_active_run_evaluation" =
+  RECOVERY_ORIGIN_KINDS.staleActiveRunEvaluation;
+const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL = sql.raw(
+  `'${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND}'`,
+);
 const RECOVERY_ORIGIN_KIND_VALUES = new Set<string>(Object.values(RECOVERY_ORIGIN_KINDS));
 
 export function singlePassRunOutputSilenceSql(now: Date) {
@@ -74,8 +77,9 @@ export function singlePassRunOutputSilenceSql(now: Date) {
       )
       from ${issues} eval_issue
       where eval_issue.company_id = ${heartbeatRuns.companyId}
-        and eval_issue.origin_kind = ${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND}
+        and eval_issue.origin_kind = ${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL}
         and eval_issue.origin_id = ${heartbeatRuns.id}::text
+        and eval_issue.origin_id is not null
         and eval_issue.hidden_at is null
         and eval_issue.harness_kind is null
         and eval_issue.status not in ('done', 'cancelled')
@@ -308,10 +312,10 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       .where(
         and(
           eq(issues.companyId, companyId),
-          eq(issues.originKind, STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND),
+          sql`${issues.originKind} = ${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL}`,
           inArray(issues.originId, ids),
           visibleIssueCondition(),
-          notInArray(issues.status, ["done", "cancelled"]),
+          sql`${issues.status} not in ('done', 'cancelled')`,
         ),
       )
       .orderBy(issues.originId);
@@ -488,7 +492,6 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
           ));
       }
 
-      await notifyStatusCardIssueChange(tx, companyId);
       await tx
         .update(issues)
         .set({

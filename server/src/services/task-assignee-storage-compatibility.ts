@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { and, asc, eq } from "drizzle-orm";
 import {
   agents,
@@ -119,7 +120,7 @@ async function resolveAssigneeExecutionEnvironment(
     instanceSettingsService(db).get(),
     findLocalEnvironmentReadOnly(reader),
   ]);
-  const managedSandboxOnly = resolvedSettings.experimental.enableManagedSandboxOnly === true;
+  const managedSandboxOnly = managedSandboxRequired(resolvedSettings.experimental);
   if (
     isExecutionForcedToKubernetes({
       executionMode: resolvedSettings.general.executionMode,

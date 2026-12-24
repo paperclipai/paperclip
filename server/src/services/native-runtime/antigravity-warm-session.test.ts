@@ -16,7 +16,7 @@ describe("Antigravity warm session lifecycle and credential-change retirement", 
     lifecycleMode: "warm",
   };
 
-  it("selects warm runnerLifecycleMode on Unikraft-style plugin task environments and reusable remote sandboxes", () => {
+  it("selects warm on Unikraft-style plugin task environments and one turn at a time on reusable remote sandboxes", () => {
     const unikraftEnv = {
       driver: "plugin" as const,
       config: {
@@ -35,7 +35,7 @@ describe("Antigravity warm session lifecycle and credential-change retirement", 
     );
     expect(resolvedPlugin.config).toMatchObject({
       runnerLifecycleMode: "warm",
-      runnerIdleTimeoutMs: 300_000,
+      runnerIdleTimeoutMs: 1_800_000,
     });
     expect(
       resolveHeartbeatNativeLifecyclePolicy({
@@ -68,7 +68,7 @@ describe("Antigravity warm session lifecycle and credential-change retirement", 
         undefined,
         "grant-google:user-1:gen-1",
       ),
-    ).toBe(true);
+    ).toBe(false);
     const resolvedSandbox = resolveRunnerEnvironmentForRun(
       sandboxEnv,
       "paperclip_runner",
@@ -77,7 +77,7 @@ describe("Antigravity warm session lifecycle and credential-change retirement", 
       "grant-google:user-1:gen-1",
       { reusableLeaseSupported: true },
     );
-    expect(resolvedSandbox.config.reuseLease).toBe(true);
+    expect(resolvedSandbox).toBe(sandboxEnv);
     expect(
       resolveWarmRunnerIdleTimeoutMsForRun(
         sandboxEnv,
@@ -86,7 +86,7 @@ describe("Antigravity warm session lifecycle and credential-change retirement", 
         undefined,
         { reusableLeaseSupported: true, managedAiCredentialIdentity: "grant-google:user-1:gen-1" },
       ),
-    ).toBe(300_000);
+    ).toBeUndefined();
   });
 
   it("rebinds a warm Antigravity plugin task on unchanged credentials and refuses rebind + retires on credential rotation", async () => {

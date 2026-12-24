@@ -16,7 +16,7 @@ export function activeFollowupStory(campaignId: string) {
   const reference = `BRIEF${nonce}`, marker = `UPDATED${nonce}`;
   const expectedReply = `Launch Friday. Reference ${reference}. Update ${marker}.`;
   return {
-    first: `Our launch is planned for Monday. Run the bounded command sleep 90 exactly once before answering, so I can send additional context while you work. After the command finishes, briefly acknowledge the launch day and reference ${reference}, then finish this task. No files, projects or child tasks are needed.`,
+    first: `Our launch is planned for Monday. Run the bounded command sleep 90 exactly once before answering, so I can send additional context while you work. After the command finishes, reply immediately with this one line and finish the task: Launch Monday. Reference ${reference}. Use any update you receive instead of the original launch details. Do not poll for updates or call any more tools except paperclip_finish. No files, projects or child tasks are needed.`,
     followup: `Change the launch day to Friday. When ready, reply with exactly this one line and finish: ${expectedReply}`,
     reference, marker, expectedReply,
   };

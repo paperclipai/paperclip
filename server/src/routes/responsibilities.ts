@@ -33,6 +33,13 @@ import {
   issueReferenceService,
   logActivity,
 } from "../services/index.js";
+import {
+  assertResponsibilityCoordinationAccessInTx,
+  attachDatabaseToResponsibility,
+  detachDatabaseFromResponsibility,
+} from "../services/coordination/responsibility-access.js";
+import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
+import { resolveRecordServiceActor } from "../services/index.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { skillAccessService } from "../services/skill-access.js";
 import {
@@ -43,6 +50,7 @@ import {
 import {
   responsibilityService,
   type ResponsibilityLinkTarget,
+  type ResponsibilityLookupTarget,
   type ResponsibilityReadScope,
 } from "../services/responsibilities.js";
 import { AGENT_PERSON_RULE, agentActsForResponsibilityOwner, agentPersonInCompany } from "./agent-person-authz.js";
@@ -58,7 +66,9 @@ const NOT_FOUND = "Responsibility not found";
 
 const AGENT_LINKABLE_STATUSES = new Set(["proposed", "active"]);
 
-function fileTarget(item: { kind: ResponsibilityFileItemKind; id: string }): ResponsibilityLinkTarget {
+function fileTarget(
+  item: { kind: Exclude<ResponsibilityFileItemKind, "record_database">; id: string },
+): ResponsibilityLinkTarget {
   return { kind: item.kind === "task" ? "issue" : item.kind, id: item.id };
 }
 
@@ -66,11 +76,19 @@ function linkTargetType(link: { projectId: string | null; issueId: string | null
   return link.projectId ? "project" : link.issueId ? "issue" : link.routineId ? "routine" : "skill";
 }
 
-function linkTarget(body: LinkResponsibility | ResponsibilityLinkLookupQuery): ResponsibilityLinkTarget {
+function linkTarget(body: LinkResponsibility): ResponsibilityLinkTarget {
   if (body.projectId) return { kind: "project", id: body.projectId };
   if (body.issueId) return { kind: "issue", id: body.issueId };
   if (body.skillId) return { kind: "skill", id: body.skillId };
   return { kind: "routine", id: body.routineId! };
+}
+
+function lookupTarget(query: ResponsibilityLinkLookupQuery): ResponsibilityLookupTarget {
+  if (query.recordDatabaseId) return { kind: "record_database", id: query.recordDatabaseId };
+  if (query.projectId) return { kind: "project", id: query.projectId };
+  if (query.issueId) return { kind: "issue", id: query.issueId };
+  if (query.skillId) return { kind: "skill", id: query.skillId };
+  return { kind: "routine", id: query.routineId! };
 }
 
 export function boardCanManageResponsibilityOwner(req: Request, _companyId: string, ownerUserId: string) {
@@ -92,7 +110,11 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
    * agent proposing one must always send the whole bar.
    */
   async function validateCreateResponsibility(req: Request, _res: Response, next: NextFunction) {
-    const fullCreate = req.actor.type !== "agent" || (await agentPersonInCompany(db, req, req.params.companyId as string)) !== null;
+    const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
+    const fullCreate =
+      recordsEnabled ||
+      req.actor.type !== "agent" ||
+      (await agentPersonInCompany(db, req, req.params.companyId as string)) !== null;
     req.body = (fullCreate ? createResponsibilitySchema : proposeResponsibilitySchema).parse(req.body);
     next();
   }
@@ -151,15 +173,60 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const row = await getAccessibleResource(req, res, svc.getById(req.params.id as string), NOT_FOUND);
     if (!row) return null;
     await assertCompanyRead(req, row.companyId);
-    if (!(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")) await dashboardOwner(db, req, row.companyId, row.ownerUserId);
+    if (!(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")) {
+      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
+      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
+      if (
+        (req.method === "GET" || req.method === "HEAD") &&
+        isBreakGlassRequested(req.query as Record<string, unknown>)
+      ) {
+        await authorizeAndAuditTeamBreakGlass(db, {
+          companyId: row.companyId,
+          teamId: row.ownerTeamId ?? null,
+          actor: req.actor,
+          resourceType: "responsibility",
+          resourceId: row.id,
+        });
+      } else if (recordsEnabled || isTeamOrRestricted) {
+        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+        await assertResponsibilityCoordinationAccessInTx({
+          tx: db,
+          responsibilityId: row.id,
+          companyId: row.companyId,
+          actor: coordActor,
+          action: "read",
+        });
+      } else {
+        await dashboardOwner(db, req, row.companyId, row.ownerUserId);
+      }
+    }
     return row;
   }
 
-  /** Load for a mutation: board users must manage the owner; agents pass the company-scope boundary. */
-  async function loadForWrite(req: Request, res: Response) {
+  /** Load for a mutation: board users must manage the owner (or hold edit/manage coordination access when Records are enabled or team-scoped); agents pass the company-scope boundary. */
+  async function loadForWrite(
+    req: Request,
+    res: Response,
+    requiredBoardAction: "edit" | "manage" = "edit",
+  ) {
     const row = await loadForRead(req, res);
     if (!row) return null;
-    if (req.actor.type === "board") assertBoardCanManage(req, row);
+    if (req.actor.type === "board") {
+      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
+      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
+      if (recordsEnabled || isTeamOrRestricted) {
+        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+        await assertResponsibilityCoordinationAccessInTx({
+          tx: db,
+          responsibilityId: row.id,
+          companyId: row.companyId,
+          actor: coordActor,
+          action: requiredBoardAction,
+        });
+      } else {
+        assertBoardCanManage(req, row);
+      }
+    }
     return row;
   }
 
@@ -170,10 +237,27 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     }
   }
 
-  /** A board user who manages the owner, or an agent acting for someone who does (versioned as the agent's change). */
-  async function assertWriter(req: Request, row: { companyId: string; ownerUserId: string }) {
+  /** A board user who manages the owner (or holds coordination access when Records are enabled or team-scoped), or an agent acting for someone who does (versioned as the agent's change). */
+  async function assertWriter(
+    req: Request,
+    row: { id: string; companyId: string; ownerUserId: string; ownerTeamId?: string | null; accessMode?: string | null },
+    requiredBoardAction: "edit" | "manage" = "edit",
+  ) {
     if (req.actor.type === "board") {
-      assertBoardCanManage(req, row);
+      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
+      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
+      if (recordsEnabled || isTeamOrRestricted) {
+        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+        await assertResponsibilityCoordinationAccessInTx({
+          tx: db,
+          responsibilityId: row.id,
+          companyId: row.companyId,
+          actor: coordActor,
+          action: requiredBoardAction,
+        });
+      } else {
+        assertBoardCanManage(req, row);
+      }
       return null;
     }
     const personUserId = await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId);
@@ -307,6 +391,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     }, async ({ svc: scoped, areas }: ScopedServices) => {
       // The area by title is made in the same transaction, so a refused create leaves no area behind.
       const area = areaTitle ? await areas.create(companyId, ownerUserId, { title: areaTitle }, areaActorFor(req, actsFor)) : null;
+      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
       const result = await scoped.create(
         companyId,
         { ...body, ...(area ? { areaId: area.area.id } : {}) },
@@ -315,7 +400,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
             : { type: "agent", agentId: actor.actorId },
         ownerUserId,
         // An agent's retry, or two of its calls at once, reuse the live one with that title.
-        { reuseLiveTitle: req.actor.type === "agent" },
+        { reuseLiveTitle: req.actor.type === "agent", barOptional: recordsEnabled },
       );
       return { ...result, newArea: area?.created ? area.area : null };
     });
@@ -347,8 +432,46 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const reporting = req.body.metricCurrent !== undefined && Object.keys(req.body).length === 1;
     const row = await loadForRead(req, res, reporting);
     if (!row) return;
+    if (req.actor.type === "board" && ((await settings.getExperimental()).enableRecords === true || Boolean(row.ownerTeamId) || row.accessMode === "restricted")) {
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      await assertResponsibilityCoordinationAccessInTx({
+        tx: db,
+        responsibilityId: row.id,
+        companyId: row.companyId,
+        actor: coordActor,
+        action: "edit",
+      });
+    }
     const scope = await readScope(req, row.companyId);
     const actsFor = req.actor.type === "agent" ? await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId) : null;
+    if (
+      req.actor.type === "agent" &&
+      !actsFor &&
+      !(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")
+    ) {
+      const ownsProposal =
+        row.status === "proposed" &&
+        Boolean(
+          req.actor.agentId &&
+            (row.proposedByAgentId === req.actor.agentId || row.runByAgentId === req.actor.agentId),
+        ) &&
+        agentMayReportFor(req, row.ownerUserId);
+      if (!ownsProposal) {
+        throw forbidden(
+          `Only the person who owns this responsibility can change it, and this agent's run does not act for such a person. ${AGENT_PERSON_RULE}.`,
+        );
+      }
+      if ((await settings.getExperimental()).enableRecords === true) {
+        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+        await assertResponsibilityCoordinationAccessInTx({
+          tx: db,
+          responsibilityId: row.id,
+          companyId: row.companyId,
+          actor: coordActor,
+          action: "edit",
+        });
+      }
+    }
     const { areaTitle, ...patch } = req.body as typeof req.body & { areaTitle?: string };
     if (areaTitle && patch.areaId !== undefined) throw unprocessable("Send areaId or areaTitle, not both");
     const { responsibility: updated, activatedArea, newArea } = await inChange(req, res, {
@@ -393,7 +516,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
   router.delete("/responsibilities/:id", async (req, res) => {
     await assertResponsibilitiesEnabled();
     assertBoardOrAgent(req);
-    const row = await loadForWrite(req, res);
+    const row = await loadForWrite(req, res, "manage");
     if (!row) return;
     let confirmationId: string | null = null;
     if (req.actor.type === "agent") {
@@ -450,8 +573,8 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     await assertResponsibilitiesEnabled();
     const row = await loadForWrite(req, res);
     if (!row) return;
-    await assertAgentMayFileUnder(req, row);
-    const actsFor = req.actor.type === "agent" ? await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId) : null;
+    await assertWriter(req, row);
+    const actsFor = req.actor.type === "agent" ? row.ownerUserId : null;
     const removed = await inChange(req, res, { companyId: row.companyId, ownerUserIds: actsFor ? [row.ownerUserId] : [] },
       ({ svc: scoped }) => scoped.unlink(row, req.params.linkId as string));
     if (!removed) {
@@ -482,11 +605,25 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     if (req.body.moveFrom) await assertWriter(req, row);
     else await assertAgentMayFileUnder(req, row);
     const actsFor = req.actor.type === "agent" ? await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId) : null;
-    const targets = req.body.items.map(fileTarget);
+    const rawItems = req.body.items as Array<{ kind: ResponsibilityFileItemKind; id: string }>;
+    const dbItems = rawItems.filter((item) => item.kind === "record_database");
+    const stdItems = rawItems.filter(
+      (item): item is { kind: Exclude<ResponsibilityFileItemKind, "record_database">; id: string } =>
+        item.kind !== "record_database",
+    );
+    const targets = stdItems.map(fileTarget);
     let moveFromIds: string[] = [];
     const owners = new Set([row.ownerUserId]);
     if (req.body.moveFrom === "all") {
-      moveFromIds = await svc.liveIdsOfOwner(row.companyId, row.ownerUserId, row.id);
+      const candidateIds = await svc.liveIdsOfOwner(row.companyId, row.ownerUserId, row.id);
+      for (const sourceId of candidateIds) {
+        await assertWriter(req, {
+          id: sourceId,
+          companyId: row.companyId,
+          ownerUserId: row.ownerUserId,
+        });
+      }
+      moveFromIds = candidateIds;
     } else if (req.body.moveFrom && req.body.moveFrom !== row.id) {
       const source = await svc.getById(req.body.moveFrom);
       if (!source || source.companyId !== row.companyId || source.ownerUserId !== row.ownerUserId) throw notFound("Responsibility to move from not found");
@@ -495,8 +632,31 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       owners.add(source.ownerUserId);
     }
     const scope = await readScope(req, row.companyId);
-    const result = await inChange(req, res, { companyId: row.companyId, ownerUserIds: req.actor.type === "agent" && !actsFor ? [] : [...owners] },
-      ({ svc: scoped }) => scoped.fileItems(row, targets, scope, { moveFromIds }));
+    const result = targets.length > 0
+      ? await inChange(req, res, { companyId: row.companyId, ownerUserIds: req.actor.type === "agent" && !actsFor ? [] : [...owners] },
+          ({ svc: scoped }) => scoped.fileItems(row, targets, scope, { moveFromIds }))
+      : { filed: [], unfiled: [] };
+    const dbFiled: Array<{ link: unknown; created: boolean }> = [];
+    if (dbItems.length > 0) {
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      for (const dbItem of dbItems) {
+        const attached = await attachDatabaseToResponsibility(db, row.id, dbItem.id, coordActor);
+        if (attached.created) {
+          await logMutation(req, row.companyId, "responsibility.database_linked", row.id, {
+            databaseId: attached.databaseId,
+          });
+        }
+        dbFiled.push({
+          link: {
+            id: `${row.id}:${attached.databaseId}`,
+            companyId: row.companyId,
+            responsibilityId: row.id,
+            databaseId: attached.databaseId,
+          },
+          created: attached.created,
+        });
+      }
+    }
     for (const entry of result.filed.filter((item) => item.created)) {
       await logMutation(req, row.companyId, "responsibility.linked", row.id, {
         linkId: entry.link.id,
@@ -513,7 +673,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       });
     }
     res.json({
-      filed: result.filed.map((entry) => ({ link: entry.link, created: entry.created })),
+      filed: [...result.filed.map((entry) => ({ link: entry.link, created: entry.created })), ...dbFiled],
       unfiled: result.unfiled,
     });
   });
@@ -524,9 +684,30 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const row = await loadForWrite(req, res);
     if (!row) return;
     await assertWriter(req, row);
-    const targets = req.body.items.map(fileTarget);
-    const removed = await inChange(req, res, { companyId: row.companyId, ownerUserIds: [row.ownerUserId] },
-      ({ svc: scoped }) => scoped.unfileItems(row, targets));
+    const rawItems = req.body.items as Array<{ kind: ResponsibilityFileItemKind; id: string }>;
+    const dbItems = rawItems.filter((item) => item.kind === "record_database");
+    const stdItems = rawItems.filter(
+      (item): item is { kind: Exclude<ResponsibilityFileItemKind, "record_database">; id: string } =>
+        item.kind !== "record_database",
+    );
+    const targets = stdItems.map(fileTarget);
+    const removed = targets.length > 0
+      ? await inChange(req, res, { companyId: row.companyId, ownerUserIds: [row.ownerUserId] },
+          ({ svc: scoped }) => scoped.unfileItems(row, targets))
+      : [];
+    if (dbItems.length > 0) {
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      for (const dbItem of dbItems) {
+        const detached = await detachDatabaseFromResponsibility(db, row.id, dbItem.id, coordActor, {
+          directedByUserId: row.ownerUserId,
+        });
+        if (detached) {
+          await logMutation(req, row.companyId, "responsibility.database_unlinked", row.id, {
+            databaseId: dbItem.id,
+          });
+        }
+      }
+    }
     for (const link of removed) {
       await logMutation(req, row.companyId, "responsibility.unlinked", row.id, {
         linkId: link.id,
@@ -605,7 +786,16 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const companyId = req.params.companyId as string;
     await assertCompanyRead(req, companyId);
     const query = responsibilityLinkLookupQuerySchema.parse(req.query);
-    const responsibilities = await svc.lookup(companyId, await dashboardOwner(db, req, companyId), linkTarget(query), await readScope(req, companyId));
+    const recordActor = query.recordDatabaseId
+      ? await resolveRecordServiceActor(db, req, companyId)
+      : undefined;
+    const responsibilities = await svc.lookup(
+      companyId,
+      await dashboardOwner(db, req, companyId),
+      lookupTarget(query),
+      await readScope(req, companyId),
+      { recordActor },
+    );
     res.json({ responsibilities });
   });
 

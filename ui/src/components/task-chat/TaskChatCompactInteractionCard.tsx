@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
@@ -24,6 +25,7 @@ import {
   Plug,
   Repeat,
   LayoutList,
+  Layers,
   Search,
   Target,
   X,
@@ -32,7 +34,9 @@ import {
 import type { IssueDocument } from "@paperclipai/shared";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
+import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
+import { formatBoundedJsonText } from "@/lib/transcriptPresentation";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
@@ -85,6 +89,10 @@ import {
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import {
+  SuggestedTaskDetailDialog,
+  findSuggestedTaskTreeNode,
+} from "@/components/SuggestedTaskDetailDialog";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -128,6 +136,11 @@ const KIND_COPY = {
     fallbackTitle: "Review items",
     label: "Review",
     icon: MessageSquareQuote,
+  },
+  request_decision_view: {
+    fallbackTitle: "Interactive review",
+    label: "Interactive review",
+    icon: Layers,
   },
   connection_intent: {
     fallbackTitle: "Connect service",
@@ -206,7 +219,10 @@ function InteractionShell({
   const Icon = kind.icon;
   const title = (
     <div className="flex min-w-0 items-center gap-2">
-      <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <Icon
+        aria-hidden
+        className={cn("h-4 w-4 shrink-0 text-muted-foreground", interaction.kind === "ask_user_questions" && "tc-question-icon")}
+      />
       <strong className={cn("min-w-0 text-sm font-medium text-foreground", mobile ? "line-clamp-2 break-words" : "truncate")}>
         {interaction.title ?? kind.fallbackTitle}
       </strong>
@@ -524,6 +540,17 @@ function ReceiptDisclosure({
         ) : null}
       </div>
     );
+  } else if (interaction.kind === "request_decision_view") {
+    request = (
+      <div>
+        <p className="text-sm text-foreground">{interaction.payload.prompt}</p>
+        {interaction.result?.summary ? (
+          <p className="mt-1 text-sm font-medium text-foreground">
+            {interaction.result.summary}
+          </p>
+        ) : null}
+      </div>
+    );
   } else if (interaction.kind === "request_item_verdicts") {
     const verdicts = new Map(
       (interaction.result?.items ?? []).map((item) => [item.id, item]),
@@ -646,8 +673,8 @@ function ReceiptDisclosure({
                 {interaction.payload.toolAction.previewMarkdown}
               </MarkdownBody>
             </div>
-            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs", ANALYTICS_MASK_CLASS)}>
-              {interaction.payload.toolAction.argumentsSummaryJson}
+            <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs", ANALYTICS_MASK_CLASS)}>
+              {formatBoundedJsonText(interaction.payload.toolAction.argumentsSummaryJson)}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
           </div>
@@ -879,8 +906,8 @@ function ConfirmationCard({
             <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
               Arguments
             </summary>
-            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
-              {interaction.payload.toolAction.argumentsSummaryJson}
+            <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
+              {formatBoundedJsonText(interaction.payload.toolAction.argumentsSummaryJson)}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
           </details>
@@ -1269,10 +1296,12 @@ function SuggestedTaskRow({
   node,
   selected,
   onToggle,
+  onInspect,
 }: {
   node: SuggestedTaskTreeNode;
   selected: Set<string>;
   onToggle: (node: SuggestedTaskTreeNode) => void;
+  onInspect: (node: SuggestedTaskTreeNode) => void;
 }) {
   if (node.task.hiddenInPreview) return null;
   const hiddenCount = collectSuggestedTaskClientKeys(node).filter(
@@ -1284,13 +1313,18 @@ function SuggestedTaskRow({
   ).length;
   return (
     <li>
-      <label className="flex cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50">
+      <div className="flex items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50">
         <Checkbox
           checked={selected.has(node.task.clientKey)}
           onCheckedChange={() => onToggle(node)}
+          aria-label={`Include ${node.task.title}`}
           className="mt-0.5"
         />
-        <span className="min-w-0 flex-1">
+        <button
+          type="button"
+          onClick={() => onInspect(node)}
+          className="min-w-0 flex-1 cursor-pointer rounded-xs text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
           <span className="block text-sm leading-5 text-foreground">
             {node.task.title}
           </span>
@@ -1299,8 +1333,8 @@ function SuggestedTaskRow({
               + {hiddenCount} hidden follow-up
             </span>
           ) : null}
-        </span>
-      </label>
+        </button>
+      </div>
       {node.children.length > 0 ? (
         <ul className="ml-4 border-l border-border/80 pl-2">
           {node.children.map((child) => (
@@ -1309,6 +1343,7 @@ function SuggestedTaskRow({
               node={child}
               selected={selected}
               onToggle={onToggle}
+              onInspect={onInspect}
             />
           ))}
         </ul>
@@ -1319,6 +1354,10 @@ function SuggestedTaskRow({
 
 function SuggestedTasksCard({
   interaction,
+  agentMap,
+  currentUserId,
+  userLabelMap,
+  externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
   errorMessage,
@@ -1326,6 +1365,10 @@ function SuggestedTasksCard({
   coordinator = false,
 }: {
   interaction: SuggestTasksInteraction;
+  agentMap?: SharedInteractionProps["agentMap"];
+  currentUserId?: SharedInteractionProps["currentUserId"];
+  userLabelMap?: SharedInteractionProps["userLabelMap"];
+  externalReferences?: SharedInteractionProps["externalReferences"];
   onAcceptInteraction?: SharedInteractionProps["onAcceptInteraction"];
   onRejectInteraction?: SharedInteractionProps["onRejectInteraction"];
   errorMessage: (error: unknown) => string;
@@ -1341,6 +1384,16 @@ function SuggestedTasksCard({
       new Map(interaction.payload.tasks.map((task) => [task.clientKey, task])),
     [interaction.payload.tasks],
   );
+  const [inspectedClientKey, setInspectedClientKey] = useState<string | null>(
+    null,
+  );
+  const inspectedNode = useMemo(
+    () => findSuggestedTaskTreeNode(roots, inspectedClientKey),
+    [roots, inspectedClientKey],
+  );
+  const inspectedParentTitle = inspectedNode?.task.parentClientKey
+    ? (taskByKey.get(inspectedNode.task.parentClientKey)?.title ?? null)
+    : null;
   const restored = draftKey
     ? loadStructuredDraft<{ selected: string[]; reason: string }>(draftKey, {
         selected: interaction.payload.tasks.map((task) => task.clientKey),
@@ -1441,9 +1494,27 @@ function SuggestedTasksCard({
             node={node}
             selected={selected}
             onToggle={toggle}
+            onInspect={(target) => setInspectedClientKey(target.task.clientKey)}
           />
         ))}
       </ul>
+      <SuggestedTaskDetailDialog
+        node={inspectedNode}
+        parentTitle={inspectedParentTitle}
+        onOpenChange={(open) => {
+          if (!open) setInspectedClientKey(null);
+        }}
+        onInspectNode={(target) => setInspectedClientKey(target.task.clientKey)}
+        selected={
+          inspectedNode ? selected.has(inspectedNode.task.clientKey) : false
+        }
+        onToggleSelection={(target) => toggle(target)}
+        selectionDisabled={working !== null}
+        agentMap={agentMap}
+        currentUserId={currentUserId}
+        userLabelMap={userLabelMap}
+        externalReferences={externalReferences}
+      />
       {rejecting ? (
         <div className="mt-3 space-y-1.5">
           <label
@@ -1778,8 +1849,8 @@ function ItemVerdictsCard({
                 "min-w-24 justify-center capitalize",
                 verdict === "approve" &&
                   (draft?.verdict === verdict
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                    : "border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"),
+                    ? uiStyle("border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300", "border-success/30 bg-success-surface text-success hover:bg-success/15")
+                    : uiStyle("border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300", "border-success/30 text-success hover:bg-success/15")),
                 verdict === "reject" &&
                   (draft?.verdict === verdict
                     ? "border-destructive/60 bg-destructive/15 text-destructive hover:bg-destructive/20"
@@ -1864,6 +1935,7 @@ export function TaskChatCompactInteractionCard({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   onUploadImage,
   externalReferences,
   presentation = "timeline",
@@ -1913,8 +1985,10 @@ export function TaskChatCompactInteractionCard({
       {interaction.status === "pending" ? <div className="p-4 space-y-3">
         <h3 className="text-sm font-medium text-foreground">Suggested Task</h3>
         {audienceLabel ? <p className="text-xs text-muted-foreground">{audienceLabel}</p> : null}
-        <SuggestedTasksCard interaction={interaction} onAcceptInteraction={onAcceptInteraction}
-          onRejectInteraction={onRejectInteraction} errorMessage={errorMessage} draftKey={draftKey} coordinator />
+        <SuggestedTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
+          userLabelMap={userLabelMap} externalReferences={externalReferences}
+          onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction}
+          errorMessage={errorMessage} draftKey={draftKey} coordinator />
       </div> : <div className="p-4"><ReceiptDisclosure interaction={interaction} externalReferences={externalReferences} compact /></div>}
     </CoordinatorTaskCommitment>;
   }
@@ -1922,8 +1996,19 @@ export function TaskChatCompactInteractionCard({
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
+    && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
     return <CoordinatorInteractionReceipt interaction={interaction} />;
+  }
+
+  if (interaction.kind === "request_decision_view") {
+    return (
+      <DecisionViewCard
+        interaction={interaction}
+        onSubmitDecision={onSubmitInteractionDecision}
+        onCancelDecision={onCancelInteraction}
+      />
+    );
   }
 
   if (interaction.kind === "suggest_routine") {
@@ -2024,6 +2109,10 @@ export function TaskChatCompactInteractionCard({
       ) : interaction.kind === "suggest_tasks" ? (
         <SuggestedTasksCard
           interaction={interaction}
+          agentMap={agentMap}
+          currentUserId={currentUserId}
+          userLabelMap={userLabelMap}
+          externalReferences={externalReferences}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}
           errorMessage={errorMessage}

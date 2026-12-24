@@ -252,6 +252,44 @@ describe("NativeExecutionInputV1", () => {
     expect(model.task.prompt).toContain("latest comment");
   });
 
+  it("omits host workspace paths from the model envelope for azure_foundry provider runs", () => {
+    const digest = "0".repeat(64);
+    const context = {
+      prompt: { revision: PAPERCLIP_EXECUTION_PROMPT_REVISION, text: PAPERCLIP_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest, manifestDigest: digest, rootPath: "/runtime/instructions", fileCount: 1, totalBytes: 1 },
+      },
+      skills: [],
+      mcp: { assignmentSetId: "none", digest, bindingId: null },
+    };
+    const foundryParsed = parseNativeExecutionInput({
+      ...input,
+      schema: NATIVE_EXECUTION_INPUT_SCHEMA,
+      executionMode: "default",
+      planningContext: null,
+      runtimeContext: { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) },
+      session: { ...input.session, driverKind: "azure_foundry_agent_api" },
+      provider: {
+        kind: "azure_foundry",
+        maxEstimatedSessionCostUsd: 5,
+        azureFoundryProfile: {
+          profileId: "foundry-prof-1",
+          connectionId: "11111111-1111-4111-8111-111111111111",
+          projectEndpoint: "https://demo.services.ai.azure.com/api/projects/p1",
+          agentName: "pc-sample-analyst",
+          agentVersion: "6",
+          protocol: "responses",
+          enablePaperclipMcp: true,
+          companyContextInstructions: "",
+        },
+      },
+    });
+    const envelope = buildNativeModelEnvelope(foundryParsed);
+    expect(envelope.workspace).toBeNull();
+    expect(JSON.stringify(envelope)).not.toContain("/safe/workspace");
+  });
+
   it("rejects unknown context or environment escape hatches", () => {
     expect(() => parseNativeExecutionInput({ ...input, context: { secret: "canary" } })).toThrow(
       "unknown field context",
@@ -462,7 +500,7 @@ describe("NativeExecutionInputV1", () => {
       agentServerVersion: "0.73.0",
       agentProfileVersion: 1,
       agentRuntimePackage: "@anthropic-ai/claude-agent-sdk",
-      agentRuntimeVersion: "0.3.328",
+      agentRuntimeVersion: "0.3.354",
     };
     const saved = {
       ...input,
@@ -817,6 +855,44 @@ describe("native task context ownership", () => {
     expect(envelope.completionContract).toEqual(execution.completionContract.contract);
   });
 
+  it("omits duplicate task.description from v3 model envelopes for azure_foundry and bounds oversized envelopes", () => {
+    const execution = currentInput();
+    const foundryProvider = {
+      kind: "azure_foundry" as const,
+      model: null,
+      maxEstimatedSessionCostUsd: 5,
+      azureFoundryProfile: {
+        profileId: "foundry-prof-1",
+        connectionId: "11111111-1111-4111-8111-111111111111",
+        projectEndpoint: "https://demo.services.ai.azure.com/api/projects/proj",
+        agentName: "analyst-agent",
+        protocol: "responses" as const,
+        enablePaperclipMcp: true,
+      },
+    };
+    const withDesc = parseNativeExecutionInput({
+      ...execution,
+      session: {
+        ...execution.session,
+        driverKind: "azure_foundry_agent_api",
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      },
+      provider: foundryProvider,
+      foundryTurnInput: {
+        fresh: "Safe task\n\nLatest instruction",
+        resumed: "Latest instruction",
+      },
+    });
+    const envelope = buildNativeModelEnvelope(withDesc);
+    expect(envelope.task).not.toHaveProperty("description");
+    expect(envelope).toMatchObject({
+      foundryTurnInput: {
+        fresh: "Safe task\n\nLatest instruction",
+        resumed: "Latest instruction",
+      },
+    });
+  });
+
   it("references only verified criterion sources and preserves independent requirements", () => {
     const execution = currentInput();
     const source = { kind: "description", id: execution.binding.issueId, revision: createHash("sha256").update(execution.task.description!).digest("hex") };
@@ -826,6 +902,7 @@ describe("native task context ownership", () => {
     ] };
     const completeInput = parseNativeExecutionInput({
       ...execution,
+      resumedTaskPrompt: "Continue this task.",
       completionContract: { ...execution.completionContract, contract },
       completionSources: { promptSha256: createHash("sha256").update(execution.task.prompt).digest("hex"), contractRevision: contract.revision, criteria: [{ id: "objective", source }] },
     });
@@ -837,6 +914,14 @@ describe("native task context ownership", () => {
       { id: "independent", requirement: "Also report a measured result." },
     ]);
     expect(completeInput.completionContract).toEqual(before);
+    expect(buildNativeModelEnvelope(completeInput, { resumedSession: true })).toMatchObject({
+      task: { prompt: execution.task.prompt },
+      completionContract: envelope.completionContract,
+    });
+    const withoutSources = { ...completeInput, completionSources: undefined };
+    expect(buildNativeModelEnvelope(withoutSources, { resumedSession: true })).toMatchObject({
+      task: { prompt: "Continue this task." },
+    });
     // A different prompt or contract revision invalidates the projection, never the saved contract.
     for (const stale of [
       { ...completeInput, task: { ...completeInput.task, prompt: "Recovery without the original brief" } },
@@ -935,5 +1020,45 @@ describe("Grok effort input v10", () => {
     }
     expect(() => parseNativeExecutionInput({ ...current, provider: { ...current.provider, grokEffort: "ultra" } })).toThrow("Grok effort");
     expect(() => parseNativeExecutionInput({ ...current, provider: { ...current.provider, agent: "codex", profile: QUALIFIED_ACPX_PROFILES.codex, grokEffort: "high" } })).toThrow("Grok effort");
+  });
+
+  it("projects structured foundryTurnInput onto NativeModelEnvelopeV3 only for azure_foundry", () => {
+    const { homeMode: _homeMode, ...historical } = current;
+    const foundryInput = parseNativeExecutionInput({
+      ...historical,
+      schema: NATIVE_EXECUTION_INPUT_SCHEMA,
+      session: { ...current.session, driverKind: "azure_foundry_agent_api" },
+      provider: {
+        kind: "azure_foundry",
+        model: null,
+        azureFoundryProfile: {
+          profileId: "foundry-1",
+          connectionId: "conn-1",
+          projectEndpoint: "https://example.services.ai.azure.com/api/projects/demo",
+          agentName: "analyst",
+          protocol: "responses",
+          enablePaperclipMcp: false,
+        },
+        maxEstimatedSessionCostUsd: 5,
+      },
+      foundryTurnInput: {
+        fresh: "Safe task\n\nPlease use this outline:\n# Findings\nInclude rollout risks.",
+        resumed: "Please use this outline:\n# Findings\nInclude rollout risks.",
+      },
+    });
+    const envelope = buildNativeModelEnvelope(foundryInput);
+    expect(envelope).toMatchObject({
+      schema: "paperclip.native-model-envelope.v3",
+      foundryTurnInput: {
+        fresh: "Safe task\n\nPlease use this outline:\n# Findings\nInclude rollout risks.",
+        resumed: "Please use this outline:\n# Findings\nInclude rollout risks.",
+      },
+    });
+    expect(() =>
+      parseNativeExecutionInput({
+        ...current,
+        foundryTurnInput: { fresh: "a", resumed: "b" },
+      }),
+    ).toThrow("valid only for azure_foundry");
   });
 });

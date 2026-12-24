@@ -8,10 +8,12 @@ import {
   issues,
   projects,
   responsibilities,
+  responsibilityDatabaseLinks,
   responsibilityLinks,
   routineRuns,
   routines,
   routineTriggers,
+  teams,
 } from "@paperclipai/db";
 import {
   COMPANY_ARTIFACTS_MAX_LIMIT,
@@ -86,6 +88,8 @@ import {
 import { issueService } from "./issues.js";
 import { responsibilityAreaService } from "./responsibility-areas.js";
 import { archivePrimaryMirror, recordPrimaryReading, type MetricActor } from "./responsibility-metric-store.js";
+import { assertDatabasePermission, type RecordServiceActor } from "./records/common.js";
+import { resolveDatabaseOrThrow } from "./records/databases.js";
 import { routineService } from "./routines.js";
 
 type ResponsibilityRow = typeof responsibilities.$inferSelect;
@@ -110,6 +114,10 @@ export type ResponsibilityLinkTarget =
   | { kind: "issue"; id: string }
   | { kind: "routine"; id: string }
   | { kind: "skill"; id: string };
+
+export type ResponsibilityLookupTarget =
+  | ResponsibilityLinkTarget
+  | { kind: "record_database"; id: string };
 
 /** The link column that holds a target of this kind. */
 function linkColumn(kind: ResponsibilityLinkTarget["kind"]) {
@@ -1538,7 +1546,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
        * with the same title (any case) instead of making a copy, checked under
        * a lock so concurrent agent retries cannot both create one.
        */
-      opts: { reuseLiveTitle?: boolean } = {},
+      opts: { reuseLiveTitle?: boolean; barOptional?: boolean } = {},
     ): Promise<{ responsibility: ResponsibilityRow; activatedArea: ResponsibilityArea | null; created: boolean }> {
       if (actor.type === "agent") {
         // The route validates agents against `proposeResponsibilitySchema`; this keeps the rule for any other caller.
@@ -1550,10 +1558,18 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           metricTarget: input.metricTarget ?? null,
           metricLow: input.metricLow ?? null,
           metricHigh: input.metricHigh ?? null,
-        });
+        }, { barOptional: opts.barOptional });
       }
       if (input.areaId) await assertAreaUsable(companyId, ownerUserId, input.areaId);
       if (input.runByAgentId) await assertAgentInCompany(companyId, input.runByAgentId);
+      if (input.ownerTeamId) {
+        const [teamRow] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(and(eq(teams.companyId, companyId), eq(teams.id, input.ownerTeamId), isNull(teams.archivedAt)))
+          .limit(1);
+        if (!teamRow) throw unprocessable("Owner team not found in company");
+      }
       const now = new Date();
       // The schema guarantees a metric is either whole or absent; without one
       // every metric column stays empty and the row reads as not measured.
@@ -1570,6 +1586,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       const common = {
         companyId,
         ownerUserId,
+        ownerTeamId: input.ownerTeamId ?? null,
         areaId: input.areaId ?? null,
         title: input.title,
         description: input.description ?? null,
@@ -1686,6 +1703,14 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       }
       if (patch.areaId) await assertAreaUsable(existing.companyId, existing.ownerUserId, patch.areaId);
       if (patch.runByAgentId) await assertAgentInCompany(existing.companyId, patch.runByAgentId);
+      if (patch.ownerTeamId) {
+        const [teamRow] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(and(eq(teams.companyId, existing.companyId), eq(teams.id, patch.ownerTeamId), isNull(teams.archivedAt)))
+          .limit(1);
+        if (!teamRow) throw unprocessable("Owner team not found in company");
+      }
 
       const nextStatus = patch.status ?? existing.status;
       // A person's responsibility may be active with no bar at all (it reads as
@@ -1712,7 +1737,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       const set: Partial<typeof responsibilities.$inferInsert> = { updatedAt: new Date(), ...bar.set };
       for (const key of [
         "title", "description", "standard", "evidence", "sortOrder", "healthOverride", "healthNote", "status",
-        "areaId", "runByAgentId",
+        "areaId", "runByAgentId", "ownerTeamId",
       ] as const) {
         if (patch[key] !== undefined) (set as Record<string, unknown>)[key] = patch[key];
       }
@@ -1903,9 +1928,43 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
     async lookup(
       companyId: string,
       ownerUserId: string,
-      target: ResponsibilityLinkTarget,
+      target: ResponsibilityLookupTarget,
       scope: ResponsibilityReadScope,
+      opts: { recordActor?: RecordServiceActor } = {},
     ): Promise<ResponsibilityLinkLookupEntry[]> {
+      if (target.kind === "record_database") {
+        const dbRow = await resolveDatabaseOrThrow(db, companyId, target.id);
+        await assertDatabasePermission(db, dbRow, opts.recordActor, "read");
+        const rows = await db
+          .select({
+            id: responsibilities.id,
+            title: responsibilities.title,
+            areaId: responsibilities.areaId,
+            ownerUserId: responsibilities.ownerUserId,
+          })
+          .from(responsibilityDatabaseLinks)
+          .innerJoin(
+            responsibilities,
+            eq(responsibilities.id, responsibilityDatabaseLinks.responsibilityId),
+          )
+          .where(
+            and(
+              eq(responsibilityDatabaseLinks.companyId, companyId),
+              eq(responsibilityDatabaseLinks.databaseId, dbRow.id),
+              eq(responsibilities.companyId, companyId),
+              eq(responsibilities.ownerUserId, ownerUserId),
+              inArray(responsibilities.status, [...LIVE_STATUSES]),
+            ),
+          )
+          .orderBy(asc(responsibilities.title), asc(responsibilities.id));
+        return rows.map((row) => ({
+          id: row.id,
+          title: row.title,
+          areaId: row.areaId,
+          ownerUserId: row.ownerUserId,
+          via: "direct" as const,
+        }));
+      }
       const found: { id: string; projectId?: string | null } = await assertTargetInCompany(companyId, target, scope);
       const projectId: string | null = target.kind === "project" ? null : found.projectId ?? null;
       const column = linkColumn(target.kind);

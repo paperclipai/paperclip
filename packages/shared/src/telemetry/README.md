@@ -60,6 +60,13 @@ layer does not get that configuration, so it cannot derive the harness from
 `paperclip_runner`. The emitter sends the resolved value raw. It does not fall
 back to `other`.
 
+For a Paperclip runner agent backed by a hired Microsoft Foundry Hosted Agent
+(`provider: "azure_foundry"`), `agentHarnessType()` resolves the closed literal
+`azure_foundry` on `agent.task_run` and `agent.task_completed`. Foundry project
+endpoints, agent names, conversation identifiers, connection identifiers,
+credentials, and prompt or response content are never emitted in telemetry
+dimensions.
+
 If a dimension is privacy-protected before emission, emit only the protected
 value and its matching public marker as defined by the typed helper or generated
 contract. Do not emit private source material in telemetry dimensions.
@@ -261,82 +268,60 @@ gateways. The server emits all of them through
   `failed` otherwise. A sign-in link for another app in the same request
   never counts.
 
-## Cloud Direct Delivery
+## Telemetry Transport and Plugin Subscribers
 
-Self-hosted installs are unchanged. They post every batch to the collector,
-private references stay hashed by `hashPrivateRef()`, and the collector and
-its loader apply their anonymization. A self-hosted server never loads
-`posthog-node`.
+Core sends first-party open-source telemetry (`server.started` on startup plus
+registered product events) to the configured collector endpoint with private
+references hashed by `hashPrivateRef()`. Collector envelopes never include
+request headers, `company_id`, `user_id`, or `run_id`.
 
-A Paperclip Cloud stack can send telemetry straight to PostHog instead. The
-server turns this on only when the instance is Cloud-managed and
-`PAPERCLIP_POSTHOG_PROJECT_TOKEN`, `PAPERCLIP_CLOUD_STACK_ID`, and
-`PAPERCLIP_POSTHOG_ENVIRONMENT` are set.
-`PAPERCLIP_POSTHOG_DIRECT=0` sends through the collector again. The server owns
-this transport (`server/src/services/posthog-direct/`). This package only
-exposes the `TelemetryTransport` seam on `TelemetryClient`:
+Hosted and custom deployments can subscribe to server telemetry through plugins
+declaring the `telemetry.events.subscribe` capability rather than a built-in
+vendor transport (the legacy `server/src/services/posthog-direct/` sender has
+been retired from Core):
 
-- With a transport, each flushed batch goes to the transport and never to the
-  collector. One batch has exactly one sender.
-- A transport with `hashesPrivateRefs: false` makes the typed helpers emit raw
-  task ids. Private source refs (for example a private repository name) are
-  customer content, not identifiers, so they stay hashed on every path and
-  `source_ref_hashed` stays `true` for them.
-- The transport can capture per-event context at track time. That context is
-  never added to the collector envelope.
-- Background work (heartbeat runs, routine runs, connection invocations, and
-  interactions) has no request. The server emit site wraps the track call in
-  `withTelemetryCompany(companyId, fn)` from
-  `server/src/telemetry-company-scope.ts`, with the company of the entity it
-  reports on. Only the direct transport reads this scope, and it uses it only
-  when no live request supplies a company. The collector envelope and the
-  dimensions do not change.
-- Agent-driven events (`agent.task_run`, `agent.task_completed`, and
-  `agent.first_heartbeat`) also name the person responsible for the work, with
-  `withTelemetryActor({ companyId, person }, fn)` and
-  `resolveTelemetryPerson()` from the same file. The person is the user who
-  created the task, else the task's responsible user (who assigned or
-  delegated it), else the user who owns the run (for `agent.first_heartbeat`,
-  the user who created the agent). The emit site reads these ids from rows it
-  already loads; the transport does no database reads. A signed-in user on a
-  live request always wins over this scope. With no person, the event stays on
-  `workspace:<stackId>` with `$process_person_profile: false`. Every direct
-  event carries `attributed_via`: `request`, `task_creator`, `task_assigner`,
-  `run_owner`, or `none`. The collector path never reads this scope, so the
-  self-hosted envelope does not change.
-- `task_id` and `run_id` are Cloud-only direct properties, like `stack_id` and
-  `stack_url`. They are not in the generated contract as direct context fields.
-  The emit sites for `task.completed`, `task.blocked`, `plan.created`,
-  `artifact.created`, and `interaction.created` put the task's id in the same
-  scope (`withTelemetryActor({ companyId, person, taskId }, fn)`, through
-  `emitAfterCommit` in `server/src/services/product-telemetry.ts`).
-  `emitAgentTaskRun` in `server/src/services/agent-task-run-telemetry.ts` puts
-  the run's id in the same scope (`withTelemetryActor({ companyId, person,
-  runId }, fn)`). `buildPostHogDirectEvent` adds `task_id`, `run_id`, and the
-  stack's canonical origin `stack_url` (kept in sync with Cloud runtime
-  identity claims) so a Cloud event can be linked to its stack, task, and run,
-  and folds scoped `task_id` / `run_id` into the deterministic PostHog uuid.
-  The collector path never reads this scope or `stack_url`, so self-hosted
-  installs send no `run_id`, no `stack_url`, and no extra `task_id`.
-
-Cloud is Paperclip's own service under the Cloud terms, so its events carry
-real identifiers: raw agent, task, and run ids, the stack id and stack URL, and
-the company and acting user ids when known. Event names, dimension names,
-metadata keys, the deterministic event uuid, and enum fallback normalization
-stay the same as the collector path, so existing insights keep working. Request
-headers from the browser SDK only link an event to a browser session. They
-never set identity or grant access. Do not use this path to send fields that
-are not in the generated contract, other than the Cloud-only context properties
-described above (`stack_id`, `stack_url`, `company_id`, `user_id`,
-`attributed_via`, `task_id`, `run_id`).
-
-On each start, a Cloud server with direct delivery also sends one
-`cloud.workspace_started` event and a workspace `$groupidentify`, straight
-through the PostHog client. Neither is in the generated contract, and neither
-goes through `TelemetryClient` or the collector. The event carries
-`install_hash`, the sha256 of the install id, which is the same value the
-collector stores as `install_id`. It lets an offline job join a workspace's
-pre-switch history. No other event carries `install_hash`.
+- **Generic `TelemetryTransport` seam:** This package still exposes the
+  `TelemetryTransport` seam on `TelemetryClient`. When a client is constructed
+  with a transport, each flushed batch goes to `transport.send()` instead of
+  the collector, and `captureEventContext()` can attach per-event context
+  without modifying the collector envelope format.
+- **Core plugin event forwarding (`server/src/telemetry.ts`):** When an active,
+  authorized `telemetry.events.subscribe` plugin subscriber is registered and
+  telemetry is enabled, Core's `getTelemetryClient()` wrapper fans out
+  registered first-party product events (and non-`plugin.*` dynamic events) to
+  the plugin sink alongside onboarding/product server events. Core attaches
+  `distinctId` (signed-in `userId` or `workspace:<stackId>`), optional
+  `companyId`, optional `groups.workspace` (`stackId`), `$insert_id`, and
+  captured context properties (`company_id`, `user_id`, `task_id`, `run_id`,
+  `$session_id`, `$window_id`).
+- **Private reference hashing boundary:** While an active telemetry plugin
+  subscriber is registered, `getTelemetryClient().privateRefsHashed` is `false`
+  so `agent.task_run` and `agent.task_completed` pass raw `task_id` to
+  authorized plugin subscribers; Core re-hashes `task_id` via
+  `hashPrivateRef()` before enqueueing to the open-source collector so the
+  collector never receives raw task ids. Private source refs (for example a
+  private repository name on `company.imported`) are customer content, not
+  identifiers, so they stay hashed on every path and `source_ref_hashed` stays
+  `true`.
+- **Background and request context scoping:** Background work (heartbeat runs,
+  routine runs, connection invocations, and interactions) has no live HTTP
+  request. Emit sites wrap calls in `withTelemetryCompany(companyId, fn)` or
+  `withTelemetryActor({ companyId, person, taskId, runId }, fn)` with
+  `resolveTelemetryPerson()` from `server/src/telemetry-company-scope.ts`
+  (reading ids from rows already loaded; the telemetry layer does no database
+  reads for actor attribution). A signed-in user on a live request
+  (`server/src/telemetry-request-context.ts`) always wins over background
+  scope. Browser session/window tracing headers are read only while a telemetry
+  plugin subscriber is active, and only correlate browser sessions — they never
+  set identity or grant access. The open-source collector never reads this
+  scope.
+- **Deployment-plugin responsibilities:** Core emits only `server.started` on
+  startup and forwards structured `TelemetryPluginEvent` payloads to authorized
+  subscribers (enforcing per-company enablement and fail-closed isolation). Any
+  vendor-specific transport, workspace group identification (`$groupidentify`),
+  startup workspace announcements, or additional deployment metadata (such as
+  `stack_url` or environment labels) belongs in the deployment-managed plugin
+  or its downstream control plane, not in Core.
 
 ### Other Data Paths
 
@@ -440,12 +425,32 @@ no token material or PII, assign it to `operational_enum_count` in
 `EVENT_RETENTION_CLASS`. If no existing class fits, define a new class in
 `RETENTION_DAYS` and document it here.
 
-## GitHub-synced skills
+## Skills Surface Events
 
-The legacy import endpoint retains `skill.imported` with its existing `source_type`.
-For source-managed GitHub skills, `skill_ref` is omitted, including public sources:
-the saved repository may be private and its key contains user-authored names.
-Source discovery, selection, and refresh add no first-party telemetry events.
-Repository URLs, paths, commits, connection IDs, names, and file contents stay out
-of these telemetry dimensions. Review this suppression in privacy review alongside
-changes to the legacy import caller; the event schema and envelope are unchanged.
+`skill.catalog_viewed`, `skill.catalog_installed`, `skill.created`, `skill.updated`,
+`skill.forked`, `skill.deleted`, `skill.searched`, `skill.agent_synced`,
+`skill.studio_action`, `skill.source_action`, and `skill.used` measure usage of
+the Paperclip Skills Store, company skills library, Skills Studio, skill sources,
+and agent runtime skill access. The server emits all of them through
+`server/src/services/skill-telemetry.ts`.
+
+Privacy rules for skills telemetry:
+
+- `catalog_skill_slug` is emitted **only** for verified first-party Paperclip
+  skills: entries whose `sourceType` is `catalog` with a `catalogId` present in
+  `@paperclipai/skills-catalog`, or server-protected bundled runtime skills
+  (`metadata.sourceKind === "paperclip_bundled"` under `paperclipai/paperclip/`).
+  All user-authored, forked, local, GitHub, URL, skills.sh, and MCP skill names
+  omit `catalog_skill_slug` so customer skill names never leave the installation.
+- `skill.searched` records only booleans (`has_query`, `has_category_filter`),
+  the search surface, and the integer `result_count`. Search query strings never
+  leave the process.
+- `skill.studio_action` and `skill.source_action` record only enums and counts.
+  Test input prompts, templates, comment bodies, file paths, repository URLs,
+  branches, and commits never leave the process.
+- The legacy import endpoint retains `skill.imported` with its existing
+  `source_type`. For source-managed GitHub skills and project workspace scans,
+  `skill_ref` is omitted so private repository or local skill names never leave
+  the installation.
+- All 11 new skills events are assigned to `operational_enum_count` (90 days) in
+  `retention.ts`.

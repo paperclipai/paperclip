@@ -3,11 +3,12 @@
 // inputs (ghcr.io/paperclipai/paperclip-runner), or the Runner the build makes
 // itself, inline. See doc/runner-image-contract.md.
 //
-//   inputs --dir <directory>   exports the Runner build context of the
-//            checkout, checks its lockfile and, when that is current, computes
-//            the inputs digest in the build. Needs Docker and pnpm, reads no
-//            credential. Run it on the committed files, before any lockfile
-//            refresh. The directory must be new or empty
+//   inputs --dir <directory>   materializes the Runner build context of the
+//            checkout in Node (honoring .dockerignore), checks its lockfile
+//            and, when that is current, computes the inputs digest directly
+//            without booting Docker Buildx. Needs pnpm, reads no credential.
+//            Run it on the committed files, before any lockfile refresh. The
+//            directory must be new or empty
 //   resolve --dir <directory>  looks up `inputs-<digest>` for the result of
 //            `inputs` and reports `published`, with both variants pinned by
 //            index digest, or `inline`. Runs no build
@@ -17,12 +18,29 @@
 // credentials are those of runner-image-publish.mjs.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { RUNNER_IMAGE_NAME, RUNNER_IMAGE_PLATFORMS } from "./runner-image-identity.mjs";
+import {
+  computeRunnerImageIdentity,
+  RUNNER_IMAGE_CONTEXT_INPUTS,
+  RUNNER_IMAGE_DOCKERFILE,
+  RUNNER_IMAGE_NAME,
+  RUNNER_IMAGE_PLATFORMS,
+} from "./runner-image-identity.mjs";
 import { createActionsReader } from "./github-actions-reader.mjs";
 import {
   environmentCredentials, readRunnerImageManifest, runnerImageTags, runnerLockState, runnerPublicationState,
@@ -47,42 +65,240 @@ const EXPECTS_INPUTS_DIGEST = new RegExp(`^ARG ${RUNNER_EXPECT_INPUTS_DIGEST_ARG
 const message = (error) => (error instanceof Error ? error.message : String(error));
 
 /**
+ * Compile one cleaned `.dockerignore` pattern (anchored at context root, POSIX
+ * `/`-separated) into a RegExp matching BuildKit / `moby/patternmatcher` rules.
+ * @param {string} pattern
+ * @returns {RegExp}
+ */
+export function compileDockerignoreGlob(pattern) {
+  let source = "^";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      if (i + 1 < pattern.length) {
+        i += 1;
+        source += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      } else {
+        source += "\\\\";
+      }
+    } else if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        if (pattern[i + 2] === "/") {
+          source += "(?:.+/)?";
+          i += 2;
+        } else if (i > 0 && pattern[i - 1] === "/" && i + 2 === pattern.length) {
+          // Trailing `/**` in moby/patternmatcher matches the directory itself and all descendants.
+          source = `${source.slice(0, -1)}(?:/.*)?`;
+          i += 1;
+        } else {
+          source += ".*";
+          i += 1;
+        }
+      } else {
+        source += "[^/]*";
+      }
+    } else if (ch === "?") {
+      source += "[^/]";
+    } else if (ch === "[") {
+      let end = i + 1;
+      if (end < pattern.length && (pattern[end] === "!" || pattern[end] === "^")) end += 1;
+      if (end < pattern.length && pattern[end] === "]") end += 1;
+      while (end < pattern.length && pattern[end] !== "]") {
+        if (pattern[end] === "\\" && end + 1 < pattern.length) end += 2;
+        else end += 1;
+      }
+      if (end >= pattern.length) {
+        source += "\\[";
+      } else {
+        const rawClass = pattern.slice(i + 1, end);
+        if (rawClass.startsWith("!") || rawClass.startsWith("^")) {
+          source += `[^/${rawClass.slice(1)}]`;
+        } else {
+          source += `(?!/)[${rawClass}]`;
+        }
+        i = end;
+      }
+    } else if ("+()^$.{}|]".includes(ch)) {
+      source += `\\${ch}`;
+    } else {
+      source += ch;
+    }
+  }
+  source += "$";
+  return new RegExp(source);
+}
+
+/**
+ * Parse `.dockerignore` text into ordered BuildKit ignore/negation rules.
+ * @param {string} text
+ */
+export function parseDockerignoreRules(text) {
+  const rules = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (rawLine.startsWith("#")) continue;
+    let line = rawLine.trim();
+    if (!line) continue;
+    let exclusion = false;
+    if (line.startsWith("!")) {
+      exclusion = true;
+      line = line.slice(1).trim();
+    }
+    const normalized = path.posix.normalize(line.replace(/^\/+/, "")).replace(/\/+$/, "");
+    if (!normalized || normalized === ".") continue;
+    const segments = normalized.split("/");
+    rules.push({
+      exclusion,
+      pattern: normalized,
+      regex: compileDockerignoreGlob(normalized),
+      segments,
+      segmentRegexes: segments.map((segment) => (segment.includes("**") ? null : compileDockerignoreGlob(segment))),
+    });
+  }
+  return rules;
+}
+
+/**
+ * Materialize the `runner-artifacts-context` stage (`RUNNER_IMAGE_CONTEXT_INPUTS`
+ * filtered by `.dockerignore`) directly in Node without starting Docker Buildx.
+ * @param {{ repoRoot: string, destination: string }} input
+ * @returns {string}
+ */
+export function materializeRunnerBuildContext({ repoRoot, destination }) {
+  mkdirSync(destination, { recursive: true });
+  const dockerignorePath = path.join(repoRoot, ".dockerignore");
+  const rules = existsSync(dockerignorePath) ? parseDockerignoreRules(readFileSync(dockerignorePath, "utf8")) : [];
+
+  const canNegationMatchDescendant = (dirPath) => {
+    const dirSegments = dirPath.split("/");
+    return rules.some((rule) => {
+      if (!rule.exclusion) return false;
+      const wildcardIdx = rule.segmentRegexes.indexOf(null);
+      if (wildcardIdx >= 0) {
+        const prefixLen = Math.min(dirSegments.length, wildcardIdx);
+        for (let i = 0; i < prefixLen; i += 1) {
+          if (!rule.segmentRegexes[i].test(dirSegments[i])) return false;
+        }
+        return true;
+      }
+      if (rule.segments.length <= dirSegments.length) return false;
+      for (let i = 0; i < dirSegments.length; i += 1) {
+        if (!rule.segmentRegexes[i].test(dirSegments[i])) return false;
+      }
+      return true;
+    });
+  };
+
+  const evaluateStep = (relPath, parentMatches) => {
+    const matchInfo = new Array(rules.length);
+    let excluded = false;
+    for (let i = 0; i < rules.length; i += 1) {
+      const match = (parentMatches ? parentMatches[i] : false) || rules[i].regex.test(relPath);
+      matchInfo[i] = match;
+      if (match) excluded = !rules[i].exclusion;
+    }
+    return { excluded, matchInfo };
+  };
+
+  const evaluateWithAncestors = (relPath) => {
+    const parts = relPath.split("/");
+    let parentMatches = null;
+    let current = { excluded: false, matchInfo: new Array(rules.length).fill(false) };
+    for (let i = 0; i < parts.length; i += 1) {
+      current = evaluateStep(parts.slice(0, i + 1).join("/"), parentMatches);
+      parentMatches = current.matchInfo;
+    }
+    return current;
+  };
+
+  const copyEntry = (relPath, parentMatches) => {
+    const { excluded, matchInfo } = parentMatches ? evaluateStep(relPath, parentMatches) : evaluateWithAncestors(relPath);
+    const src = path.join(repoRoot, ...relPath.split("/"));
+    const dst = path.join(destination, ...relPath.split("/"));
+    let stat;
+    try {
+      stat = lstatSync(src);
+    } catch {
+      throw new Error(`Runner build context input is missing: ${relPath}`);
+    }
+    if (stat.isDirectory()) {
+      if (excluded && !canNegationMatchDescendant(relPath)) return false;
+      let copiedAny = false;
+      if (!excluded) {
+        mkdirSync(dst, { recursive: true });
+        copiedAny = true;
+      }
+      for (const name of readdirSync(src)) {
+        if (copyEntry(`${relPath}/${name}`, matchInfo)) copiedAny = true;
+      }
+      return copiedAny;
+    }
+    if (excluded) return false;
+    mkdirSync(path.dirname(dst), { recursive: true });
+    if (stat.isSymbolicLink()) {
+      symlinkSync(readlinkSync(src), dst);
+    } else if (stat.isFile()) {
+      copyFileSync(src, dst);
+      chmodSync(dst, stat.mode & 0o777);
+    } else {
+      throw new Error(`Runner build context input is not a file, directory, or symbolic link: ${relPath}`);
+    }
+    return true;
+  };
+
+  for (const input of RUNNER_IMAGE_CONTEXT_INPUTS) {
+    if (!copyEntry(input, null)) {
+      throw new Error(`Runner build context input is excluded by .dockerignore: ${input}`);
+    }
+  }
+  return destination;
+}
+
+/**
  * @param {{
  *   repoRoot: string,
  *   directory: string,
- *   run?: (command: string, args: string[], options: object) => { status: number | null, error?: Error },
+ *   materializeContext?: typeof materializeRunnerBuildContext,
+ *   computeIdentity?: typeof computeRunnerImageIdentity,
  *   lockState?: typeof runnerLockState,
  * }} input
  * @returns {{ consumable: boolean, lock: "current" | "behind" | null, detail: string, inputsDigest: string | null }}
  */
-export function readRunnerInputs({ repoRoot, directory, run = spawnSync, lockState = runnerLockState }) {
+export function readRunnerInputs({
+  repoRoot,
+  directory,
+  materializeContext = materializeRunnerBuildContext,
+  computeIdentity = computeRunnerImageIdentity,
+  lockState = runnerLockState,
+}) {
   assert.ok(!existsSync(directory) || readdirSync(directory).length === 0, `${directory} is not empty`);
   mkdirSync(directory, { recursive: true });
   const write = (inputs) => {
     writeFileSync(path.join(directory, INPUTS_FILE), `${JSON.stringify(inputs, null, 2)}\n`);
     return inputs;
   };
-  if (!EXPECTS_INPUTS_DIGEST.test(readFileSync(path.join(repoRoot, "Dockerfile"), "utf8"))) {
+  const dockerfilePath = path.join(repoRoot, RUNNER_IMAGE_DOCKERFILE);
+  if (!EXPECTS_INPUTS_DIGEST.test(readFileSync(dockerfilePath, "utf8"))) {
     return write({
       consumable: false, lock: null, inputsDigest: null,
       detail: `the Dockerfile declares no ${RUNNER_EXPECT_INPUTS_DIGEST_ARGUMENT} argument, so its build cannot check a Runner it is given`,
     });
   }
-  const build = (target, name) => {
-    const destination = path.join(directory, name);
-    // Build output goes to stderr: stdout carries only this command's result.
-    const result = run("docker", ["buildx", "build", "--target", target, "--output", `type=local,dest=${destination}`, repoRoot],
-      { stdio: ["ignore", 2, 2] });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, `docker buildx build --target ${target} failed (exit ${result.status})`);
-    return destination;
-  };
-  const lock = lockState(build("runner-artifacts-context", "context"));
+  const contextDir = materializeContext({ repoRoot, destination: path.join(directory, "context") });
+  const lock = lockState(contextDir);
   let inputsDigest = null;
   if (lock.state === "current") {
-    const identity = path.join(build("runner-artifacts-identity", "identity"), "runner-image-identity.json");
-    inputsDigest = JSON.parse(readFileSync(identity, "utf8")).digest;
+    const repoLockfile = path.join(repoRoot, "pnpm-lock.yaml");
+    if (existsSync(repoLockfile)) {
+      mkdirSync(contextDir, { recursive: true });
+      copyFileSync(repoLockfile, path.join(contextDir, "pnpm-lock.yaml"));
+    }
+    copyFileSync(dockerfilePath, path.join(contextDir, RUNNER_IMAGE_DOCKERFILE));
+    const identity = computeIdentity(contextDir);
+    inputsDigest = identity?.digest ?? null;
     assert.match(inputsDigest ?? "", HEX_64, "The build computed no inputs digest");
+    const identityDir = path.join(directory, "identity");
+    mkdirSync(identityDir, { recursive: true });
+    writeFileSync(path.join(identityDir, "runner-image-identity.json"), `${JSON.stringify(identity, null, 2)}\n`);
   }
   return write({ consumable: true, lock: lock.state, detail: lock.detail, inputsDigest });
 }

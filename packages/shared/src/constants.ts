@@ -241,18 +241,6 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
 
-export const SUMMARY_SLOT_SCOPE_KINDS = [
-  "project",
-  "workspaces_overview",
-  "project_workspace",
-  "execution_workspace",
-] as const;
-export type SummarySlotScopeKind = (typeof SUMMARY_SLOT_SCOPE_KINDS)[number];
-export const SUMMARY_SLOT_KEYS = ["header"] as const;
-export type SummarySlotKey = (typeof SUMMARY_SLOT_KEYS)[number];
-export const SUMMARY_SLOT_STATUSES = ["idle", "generating", "failed"] as const;
-export type SummarySlotStatus = (typeof SUMMARY_SLOT_STATUSES)[number];
-
 export const ISSUE_COMMENT_AUTHOR_TYPES = ["user", "agent", "system"] as const;
 export type IssueCommentAuthorType = (typeof ISSUE_COMMENT_AUTHOR_TYPES)[number];
 
@@ -286,6 +274,7 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
   "connection_intent",
   // Server-authored offer to repeat a finished task as a routine
   // (experimental `enableResponsibilities`). Not creatable through the generic
@@ -370,6 +359,15 @@ export function legacyIssueThreadInteractionResolverPolicyAlias(
 
 export const REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT = 200;
 export const REQUEST_ITEM_VERDICTS_ITEM_LIMIT = REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT;
+export const REQUEST_DECISION_VIEW_MAX_HTML_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_DATA_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT = 24;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES = 1024 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS = 2000;
+export const REQUEST_DECISION_VIEW_MIN_HEIGHT = 160;
+export const REQUEST_DECISION_VIEW_MAX_HEIGHT = 640;
 
 export const ISSUE_THREAD_INTERACTION_STATUSES = [
   "pending",
@@ -917,7 +915,7 @@ export type SecretProviderConfigHealthStatus =
 export const SECRET_STATUSES = ["active", "disabled", "archived", "deleted"] as const;
 export type SecretStatus = (typeof SECRET_STATUSES)[number];
 
-export const SECRET_SCOPES = ["company", "user", "instance"] as const;
+export const SECRET_SCOPES = ["company", "user", "instance", "team"] as const;
 export type SecretScope = (typeof SECRET_SCOPES)[number];
 
 export const SECRET_MANAGED_MODES = ["paperclip_managed", "external_reference"] as const;
@@ -1057,7 +1055,7 @@ export const FINANCE_UNITS = [
 ] as const;
 export type FinanceUnit = (typeof FINANCE_UNITS)[number];
 
-export const BUDGET_SCOPE_TYPES = ["company", "agent", "project"] as const;
+export const BUDGET_SCOPE_TYPES = ["company", "agent", "project", "team"] as const;
 export type BudgetScopeType = (typeof BUDGET_SCOPE_TYPES)[number];
 
 export const BUDGET_METRICS = ["billed_cents", "attempted_runs"] as const;
@@ -1177,7 +1175,9 @@ export const LIVE_EVENT_TYPES = [
   "plugin.worker.crashed",
   "plugin.worker.restarted",
   "agent_setup_progress.updated",
+  "ai_provider.budget_exhausted",
   "cloud_trial.status.updated",
+  "team.break_glass_read",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
 
@@ -1250,6 +1250,7 @@ export const PERMISSION_KEYS = [
   "tasks:manage_active_checkouts",
   "tasks:retry",
   "joins:approve",
+  "teams:create",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 
@@ -1317,7 +1318,7 @@ export type ToolProfileEntrySelectorType = (typeof TOOL_PROFILE_ENTRY_SELECTOR_T
 export const TOOL_PROFILE_ENTRY_EFFECTS = ["include", "exclude"] as const;
 export type ToolProfileEntryEffect = (typeof TOOL_PROFILE_ENTRY_EFFECTS)[number];
 
-export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway"] as const;
+export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway", "team"] as const;
 export type ToolProfileBindingTargetType = (typeof TOOL_PROFILE_BINDING_TARGET_TYPES)[number];
 
 export const TOOL_MCP_GATEWAY_STATUSES = ["draft", "active", "disabled", "archived"] as const;
@@ -1551,6 +1552,14 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
  */
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
+  "ai.providers.provide",
+  /**
+   * Provide managed starter-trial inference status, ephemeral upstream
+   * credentials, exhaustion notifications, and migration callbacks. Core
+   * validates upstream URLs, enforces model allowlists and per-run proxy
+   * isolation, and restricts selection strictly to operator-trusted plugins.
+   */
+  "ai.trial.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1585,6 +1594,7 @@ export const PLUGIN_CAPABILITIES = [
   "authorization.grants.read",
   "authorization.policies.read",
   "authorization.audit.read",
+  "teams.read",
   "database.namespace.read",
   // Data Write
   "issues.create",
@@ -1617,6 +1627,10 @@ export const PLUGIN_CAPABILITIES = [
   "access.invites.write",
   "authorization.grants.write",
   "authorization.policies.write",
+  "teams.write",
+  "teams.members.write",
+  "teams.grants.write",
+  "teams.policy.provide",
   "agent.sessions.create",
   "agent.sessions.list",
   "agent.sessions.send",
@@ -1624,6 +1638,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1638,15 +1653,32 @@ export const PLUGIN_CAPABILITIES = [
   "events.emit",
   "jobs.schedule",
   "webhooks.receive",
+  /**
+   * Provide an untrusted transport/crypto broker for outbound webhook bindings,
+   * leased event batches, acknowledgements, and channel broker operations.
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  "webhooks.broker.provide",
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
   // Connectors
   "connectors.provide",
+  "oauth.broker.provide",
+  /**
+   * Provide a transport/crypto broker for hosted MCP control-plane operations
+   * (client mirror sync, revocation index sync, subscription authority
+   * verification, and broker instance identity). Core validates all receipts,
+   * digests, and authority bindings locally and restricts selection strictly
+   * to operator-trusted plugins.
+   */
+  "mcp.broker.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1657,6 +1689,15 @@ export const PLUGIN_CAPABILITIES = [
   "ui.action.register",
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** Generic channel identifiers supported by `webhooks.broker.provide` plugins. */
+export const WEBHOOK_BROKER_CHANNELS = [
+  "slack-events",
+  "slack-forms",
+  "github-app",
+  "photon-receiver",
+] as const;
+export type WebhookBrokerChannel = (typeof WEBHOOK_BROKER_CHANNELS)[number];
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;
 export type PluginDatabaseNamespaceMode = (typeof PLUGIN_DATABASE_NAMESPACE_MODES)[number];
@@ -1721,12 +1762,21 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "globalToolbarButton",
   "appShellOverlay",
   "organizationSwitcher",
+  "companyMembersHeaderAction",
+  "sidebarFooterAction",
+  "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
+  "onboardingStepBanner",
+  "trialBlockedBanner",
+  "trialGateOverlay",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
   "commentContextMenuItem",
   "settingsPage",
   "companySettingsPage",
+  "resourceAccessAudience",
 ] as const;
 export type PluginUiSlotType = (typeof PLUGIN_UI_SLOT_TYPES)[number];
 

@@ -117,7 +117,6 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
     "capabilities": "Strategic planning, team management, task delegation",
     "adapterType": "claude_local",
     "adapterConfig": {
-      "cwd": "/path/to/working/directory",
       "model": "sonnet"
     },
     "runtimeConfig": {
@@ -130,7 +129,6 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
 
 Guide the user through:
 - CEO name and icon (show available icons)
-- Working directory (where the CEO will operate)
 - Adapter type (default: `claude_local`)
 - Budget
 
@@ -275,7 +273,6 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
     "capabilities": "What this agent can do",
     "adapterType": "claude_local",
     "adapterConfig": {
-      "cwd": "/path/to/working/directory",
       "model": "sonnet",
       "systemPrompt": "... the full system prompt from the template ..."
     },

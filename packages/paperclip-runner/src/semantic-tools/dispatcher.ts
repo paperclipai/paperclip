@@ -1,5 +1,7 @@
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
+import { withInteractiveDecisionViewRequestHumanInput } from "../protocol-actions/request-human-input.js";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
+import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
   CapabilityCommandOutcome,
   CapabilityJsonValue,
@@ -72,7 +74,11 @@ export class CapabilitySemanticDispatcher {
   ) {
     const ajv = new Ajv2020({ allErrors: true, strict: false });
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
-      this.#validators.set(descriptor.operationId, ajv.compile(descriptor.inputSchema));
+      const effectiveDescriptor =
+        descriptor.operationId === "request_human_input"
+          ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
+          : descriptor;
+      this.#validators.set(descriptor.operationId, ajv.compile(effectiveDescriptor.inputSchema));
     }
   }
 
@@ -86,7 +92,13 @@ export class CapabilitySemanticDispatcher {
         "exposure",
       );
       this.#record(policyContext, decision, null, null, null);
-      if (decision.allowed) definitions.push(toDefinition(descriptor));
+      if (decision.allowed) {
+        const effectiveDescriptor =
+          descriptor.operationId === "request_human_input"
+            ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
+            : descriptor;
+        definitions.push(toDefinition(effectiveDescriptor));
+      }
     }
     return deepFreeze(definitions);
   }
@@ -222,6 +234,10 @@ export class CapabilitySemanticDispatcher {
             "upsert_record" as const,
             "update_record" as const,
             "attach_record_file" as const,
+            "upsert_requirement" as const,
+            "set_record_requirements" as const,
+            "inspect_work_frontier" as const,
+            "create_coordinated_tasks" as const,
           ])],
         },
         this.options.explicitClaims ?? context.capabilities,
@@ -401,9 +417,19 @@ export class CapabilitySemanticDispatcher {
           title: requiredString(input.title),
         };
         break;
-      case "finish_task":
-        command = { kind: "finish_task", taskId, summary: requiredString(input.summary) };
+      case "finish_task": {
+        let structured: ReturnType<typeof normalizeFinishTaskPayload>;
+        try {
+          structured = normalizeFinishTaskPayload(input);
+        } catch (err) {
+          throw new SemanticDispatchFailure(
+            "input_invalid",
+            err instanceof Error ? err.message : "Invalid finish_task structured payload.",
+          );
+        }
+        command = { kind: "finish_task", taskId, summary: requiredString(input.summary), ...structured };
         break;
+      }
       case "block_task":
         command = { kind: "block_task", taskId, reason: requiredString(input.reason), blockedByTaskIds: optionalStringArray(input.blockedByTaskIds) };
         break;

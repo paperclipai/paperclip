@@ -37,6 +37,7 @@ export type {
   LinuxProcessStartOptions,
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
+  NativeAzureFoundryTurnInput,
   NativeCodexApprovalPolicy,
   NativeExecutionInput,
   NativeExecutionInputV4,
@@ -58,6 +59,9 @@ export type {
   NativeRunEvent,
   NativeRunResult,
   NativeRuntimeAssetReference,
+  RuntimeSkillDelivery,
+  RuntimeSkillPackage,
+  NativeRunnerCheckpointErrorCode,
   NativeRuntimeContextSnapshot,
   NativeSession,
   NativeSessionBackend,
@@ -101,6 +105,8 @@ export const DurablePrpControlPlane = runner.DurablePrpControlPlane;
 export const providerFailureFromError = runner.providerFailureFromError;
 export const isPrpAutomaticallyContinuedBlocker = runner.isPrpAutomaticallyContinuedBlocker;
 export const safeErrorCauseCode = runner.safeErrorCauseCode;
+export const nativeRunnerCheckpointError = runner.nativeRunnerCheckpointError;
+export const isNativeRunnerCheckpointOwnershipLossCode = runner.isNativeRunnerCheckpointOwnershipLossCode;
 export const decodeDurablePrpCheckpoint = runner.decodeDurablePrpCheckpoint;
 export const captureLegacyDurablePrpCheckpoint = runner.captureLegacyDurablePrpCheckpoint;
 export const inspectDurablePrpCheckpointHeader = runner.inspectDurablePrpCheckpointHeader;
@@ -108,15 +114,23 @@ export const inspectDurablePrpCheckpointRunner = runner.inspectDurablePrpCheckpo
 export const revertUnattachedRelaunchRotation = runner.revertUnattachedRelaunchRotation;
 export const inspectUnclaimedBootstrapCheckpoint = runner.inspectUnclaimedBootstrapCheckpoint;
 export const inspectUnauthenticatedBootstrapCheckpoint = runner.inspectUnauthenticatedBootstrapCheckpoint;
+export const inspectUnauthenticatedContinuationCheckpoint = runner.inspectUnauthenticatedContinuationCheckpoint;
 export const inspectUnclaimedBootstrapState = runner.inspectUnclaimedBootstrapState;
 export const RUNNER_PRP_PROTOCOL_MIN = runner.RUNNER_PRP_PROTOCOL_MIN;
 export const RUNNER_PRP_PROTOCOL_MAX = runner.RUNNER_PRP_PROTOCOL_MAX;
+export const acpxProfileSupportsHostParking = runner.acpxProfileSupportsHostParking;
+export const runnerHarnessSupportsHostParking = runner.runnerHarnessSupportsHostParking;
+export const runnerProviderSupportsHostParking = runner.runnerProviderSupportsHostParking;
+export type AcpxHostParkingProfileInput = import("@paperclipai/paperclip-runner").AcpxHostParkingProfileInput;
+export const rejectedInitialCatalogCommand = runner.rejectedInitialCatalogCommand;
+export const selectRunnerDirectTools = runner.selectRunnerDirectTools;
 export const runnerCodexDynamicToolsFit = runner.runnerCodexDynamicToolsFit;
 export const nativeRunAttachReservedBytes = runner.nativeRunAttachReservedBytes;
 export const admitToolInputSchema = runner.admitToolInputSchema;
 export const TOOL_INPUT_SCHEMA_MAX_BYTES = runner.TOOL_INPUT_SCHEMA_MAX_BYTES;
 export const canonicalToolInputSchema = runner.canonicalToolInputSchema;
 export const runnerLaunchPreparationDigest = runner.runnerLaunchPreparationDigest;
+export const validatePreparedRunnerLaunch = runner.validatePreparedRunnerLaunch;
 export const runnerLaunchRunDigest = runner.runnerLaunchRunDigest;
 export const inspectWarmRunTransition = runner.inspectWarmRunTransition;
 export const inspectStagedRunAttachment = runner.inspectStagedRunAttachment;
@@ -134,9 +148,11 @@ export const NativeSessionCleanupQuarantinedError =
 export const NativeSessionProtocolIntegrityError =
   runner.NativeSessionProtocolIntegrityError;
 export const NativeEnvironmentProbeCleanupError = runner.NativeEnvironmentProbeCleanupError;
+export const NativeEnvironmentProbeInterruptedError = runner.NativeEnvironmentProbeInterruptedError;
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
+export const interruptedToolCallbackOutcome = runner.interruptedToolCallbackOutcome;
 export const toolCallbackOwnedByThisProcess = runner.toolCallbackOwnedByThisProcess;
 export const toolCallbackRunningInThisProcess = runner.toolCallbackRunningInThisProcess;
 export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
@@ -175,6 +191,7 @@ export const defaultCapabilityRunnerdBinaryAsync =
   runner.defaultCapabilityRunnerdBinaryAsync;
 export const runnerBinaryTarget = runner.runnerBinaryTarget;
 export const coldAdmissionTimeoutMs = runner.coldAdmissionTimeoutMs;
+export const releasedResumeAdmissionTimeoutMs = runner.releasedResumeAdmissionTimeoutMs;
 export const unreadSteeredMessageIds = runner.unreadSteeredMessageIds;
 export const executeNativeSession = runner.executeNativeSession;
 export const applyNativeSessionGoalControl =
@@ -192,6 +209,8 @@ export const parseHarnessRuntimeRequestResolution =
   runner.parseHarnessRuntimeRequestResolution;
 export const parseNativeExecutionInput = runner.parseNativeExecutionInput;
 export const buildNativeModelEnvelope = runner.buildNativeModelEnvelope;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V6 = runner.NATIVE_EXECUTION_INPUT_SCHEMA_V6;
+export const NATIVE_MODEL_ENVELOPE_SCHEMA = runner.NATIVE_MODEL_ENVELOPE_SCHEMA;
 export const isProviderMode = runner.isProviderMode;
 export const codexUsageBaselineForNextRun = runner.codexUsageBaselineForNextRun;
 export const parseNativeRuntimeContext = runner.parseNativeRuntimeContext;
@@ -221,6 +240,7 @@ export const parseProviderPerformanceSpans = runner.parseProviderPerformanceSpan
 export const validatePrpStructuredRunResult =
   runner.validatePrpStructuredRunResult;
 
+export const NativeFinalizationMissingError = runner.NativeFinalizationMissingError;
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
@@ -274,3 +294,6 @@ export const CursorCloudClient = runner.CursorCloudClient;
 export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
+export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;
+export const remoteSkillNameFormatter = runner.remoteSkillNameFormatter;
+export const withInteractiveDecisionViewRequestHumanInput = runner.withInteractiveDecisionViewRequestHumanInput;

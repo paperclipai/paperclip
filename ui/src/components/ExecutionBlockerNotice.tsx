@@ -56,6 +56,13 @@ function SignInActionButton({ preconfiguredHome, agentConfigHref }: { preconfigu
   return <Button variant="outline" size="sm" asChild><Link to="/apps">Sign in to AI account</Link></Button>;
 }
 
+function deriveAgentSkillsHref(agentConfigHref: string | undefined): string | undefined {
+  if (!agentConfigHref) return undefined;
+  const match = agentConfigHref.match(/^((?:\/[^/?#]+)?\/agents\/[^/?#]+)(?:\/[^/?#]+)?(\?.*)?$/);
+  if (match) return `${match[1]}/skills${match[2] ?? ""}`;
+  return agentConfigHref.includes("?") ? `${agentConfigHref}&tab=skills` : `${agentConfigHref}?tab=skills`;
+}
+
 /** One ordinary interruption surface. Technical records remain in diagnostics. */
 export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers }: {
   presentation: TaskInterruptionPresentation | null | undefined;
@@ -84,21 +91,55 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   const seconds = Math.max(0, Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000));
   const retryIn = `Trying again in ${seconds > 60 ? `${Math.ceil(seconds / 60)}m` : `${seconds}s`}…`;
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
+  if (!optimistic && !presentation?.retryWait && presentation?.configurationLimitFailure && presentation.state === "failed") {
+    const skillsHref = presentation.configurationLimitFailure.manageSkills !== false
+      ? deriveAgentSkillsHref(agentConfigHref)
+      : undefined;
+    return (
+      <div className={cn("pt-4", className)}>
+        <div role="status" aria-label="Task status" className="flex items-center justify-between gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground">
+          <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{presentation.configurationLimitFailure.message}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {skillsHref && (
+              <Button variant="outline" size="sm" asChild data-testid="task-execution-manage-skills">
+                <Link to={skillsHref}>Manage agent skills</Link>
+              </Button>
+            )}
+            {canRetry && presentation.canRetry && (
+              <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
   const needsSignIn = presentation?.userAction === "reconnect";
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
+    const retryingAutomatically =
+      presentation.state === "retry_scheduled" &&
+      presentation.responsibility === "system" &&
+      !needsSignIn &&
+      presentation.userAction !== "provider_billing" &&
+      !isBudgetWait(presentation);
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    return <ProviderFailureNotice failure={presentation.providerFailure} className={className}
-      actions={<>
-        {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
-        {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
-        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
-      </>}>
-      {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : "Paperclip will retry automatically."}</p>}
-      {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
-      {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
-      {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}
-    </ProviderFailureNotice>;
+    return (
+      <div className={cn(!retryingAutomatically && "pt-4", className)}>
+        <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
+          retryingAutomatically={retryingAutomatically}
+          actions={<>
+            {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
+            {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
+            {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+          </>}>
+          {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : `Paperclip will retry automatically. ${retryIn}`}</p>}
+          {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
+          {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
+          {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}
+        </ProviderFailureNotice>
+      </div>
+    );
   }
   if (step && presentation?.state === "working") return <div role="status" aria-label="Task status"
     className={cn("text-sm text-muted-foreground", className)}>{`${step}…`}</div>;

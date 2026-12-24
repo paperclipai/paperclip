@@ -90,6 +90,70 @@ describe("registered run secret redaction", () => {
     expect(result.createdAt).toBeInstanceOf(Date);
     expect(result.createdAt.toISOString()).toBe("2026-08-06T12:00:00.000Z");
   });
+
+  it("returns clean objects and arrays by reference without cloning when no secret values apply", () => {
+    const cleanChild = { summary: "ok", tags: ["alpha", "beta"] };
+    const cleanRun = {
+      id: "run-clean",
+      status: "succeeded",
+      createdAt: new Date("2026-08-06T12:00:00.000Z"),
+      usageJson: { inputTokens: 120, outputTokens: 45 },
+      contextSnapshot: { issueId: "issue-1", wakeReason: "issue_assigned" },
+      resultJson: cleanChild,
+    };
+
+    expect(redactRegisteredSecretValues(cleanRun, [])).toBe(cleanRun);
+    expect(redactRegisteredSecretValues(cleanRun, [""], "Unused Connection")).toBe(cleanRun);
+
+    const dirtyInput = {
+      cleanChild,
+      nested: [
+        cleanChild,
+        {
+          keep: "yes",
+          paperclipSecretRedactions: [{ fingerprintSha256: "fp" }],
+          paperclipOutputSecretRedactions: [{ fingerprintSha256: "out-fp" }],
+          nativeControllerRecovery: { token: "internal" },
+          nativeTaskSessionPublication: { token: "internal" },
+          legacyProcessSettlement: { pid: 99 },
+          credentialAccess: { connectionName: "hidden", secret: "raw" },
+        },
+      ],
+    };
+    const snapshotBefore = structuredClone({
+      nestedSecondKeys: Object.keys(dirtyInput.nested[1]!).sort(),
+    });
+    const sanitized = redactRegisteredSecretValues(dirtyInput, [], "Authorized Connection");
+    expect(sanitized).not.toBe(dirtyInput);
+    expect(sanitized.cleanChild).toBe(cleanChild);
+    expect(sanitized.nested[0]).toBe(cleanChild);
+    expect(sanitized.nested[1]).toEqual({
+      keep: "yes",
+      credentialAccess: { connectionName: "Authorized Connection" },
+    });
+    expect(Object.keys(dirtyInput.nested[1]!).sort()).toEqual(snapshotBefore.nestedSecondKeys);
+  });
+
+  it("preserves an own __proto__ JSON key without mutating the prototype when copying", () => {
+    const parsedWithSecret = JSON.parse(
+      `{"before":"ok","__proto__":{"nested":"${secret}"},"legacyProcessSettlement":{"pid":7},"after":"${secret}"}`,
+    ) as Record<string, unknown>;
+    const redacted = redactRegisteredSecretValues(parsedWithSecret, [secret]);
+    expect(Object.getPrototypeOf(redacted)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(redacted, "__proto__")).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(redacted, "legacyProcessSettlement")).toBe(false);
+    expect(redacted["__proto__"]).toEqual({ nested: REDACTED_EVENT_VALUE });
+    expect(redacted.before).toBe("ok");
+    expect(redacted.after).toBe(REDACTED_EVENT_VALUE);
+
+    const protoAfterPrefix = JSON.parse(
+      `{"legacyProcessSettlement":{"pid":7},"__proto__":{"safe":1}}`,
+    ) as Record<string, unknown>;
+    const strippedOnly = redactRegisteredSecretValues(protoAfterPrefix, []);
+    expect(Object.getPrototypeOf(strippedOnly)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(strippedOnly, "__proto__")).toBe(true);
+    expect(strippedOnly["__proto__"]).toEqual({ safe: 1 });
+  });
 });
 
 const { resolveVersion, createSecret } = vi.hoisted(() => ({
@@ -103,8 +167,9 @@ describe("batched run secret redaction", () => {
 
   function fixture(rows: unknown[]) {
     const where = vi.fn(async (_predicate: import("drizzle-orm").SQL | undefined) => rows);
-    const select = vi.fn((_columns: { contextSnapshot: import("drizzle-orm").SQL }) => ({ from: () => ({ where }) }));
-    return { registry: createRunSecretRedactionRegistry({ select } as unknown as Db), select, where };
+    const from = vi.fn((_source: unknown) => ({ where }));
+    const select = vi.fn((_columns: { contextSnapshot: import("drizzle-orm").SQL }) => ({ from }));
+    return { registry: createRunSecretRedactionRegistry({ select } as unknown as Db), select, from, where };
   }
 
   it("reads only registry JSON once for 200 runs and resolves shared secrets once", async () => {
@@ -164,6 +229,51 @@ describe("batched run secret redaction", () => {
     );
     expect(select).toHaveBeenCalledTimes(1);
     expect(fallback).toEqual([{ id: "a", text: REDACTED_EVENT_VALUE }, { id: "b", text: REDACTED_EVENT_VALUE }]);
+  });
+
+  it("batches issue secret redactions in one non-empty-registry SQL query and isolates secrets per issue", async () => {
+    const sharedEntry = { fingerprintSha256: "shared-fp", material: { value: secret } };
+    const onlyBEntry = { fingerprintSha256: "only-b-fp", material: { value: "only-b-secret" } };
+    const dualBoundEntry = { fingerprintSha256: "dual-fp", material: { value: "dual-bound-secret" } };
+    const { registry, select, from } = fixture([
+      { contextIssueId: "issue-a", paperclipIssueId: null, contextSnapshot: { paperclipSecretRedactions: [sharedEntry] } },
+      { contextIssueId: null, paperclipIssueId: "issue-b", contextSnapshot: { paperclipSecretRedactions: [sharedEntry, onlyBEntry] } },
+      { contextIssueId: "issue-a", paperclipIssueId: "issue-c", contextSnapshot: { paperclipSecretRedactions: [dualBoundEntry] } },
+    ]);
+
+    const emptyRedactor = await registry.prepareRedactorForIssues("company-1", []);
+    expect(select).not.toHaveBeenCalled();
+    expect(emptyRedactor("issue-a", { body: secret, paperclipSecretRedactions: ["strip-me"] })).toEqual({ body: secret });
+
+    const redact = await registry.prepareRedactorForIssues("company-1", ["issue-a", "issue-b", "issue-c", "issue-a"]);
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(resolveVersion).toHaveBeenCalledTimes(3);
+
+    const dialect = new PgDialect();
+    const sourceSql = dialect.sqlToQuery(from.mock.calls[0]![0] as import("drizzle-orm").SQL);
+    expect(sourceSql.sql).toContain("jsonb_typeof");
+    expect(sourceSql.sql).toContain("jsonb_array_length");
+    expect(sourceSql.sql.toLowerCase()).toContain("union all");
+
+    expect(redact("issue-a", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${REDACTED_EVENT_VALUE} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
+    });
+    expect(redact("issue-b", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${REDACTED_EVENT_VALUE} and ${REDACTED_EVENT_VALUE} and dual-bound-secret`,
+    });
+    expect(redact("issue-c", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${secret} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
+    });
+  });
+
+  it("filters single-issue valuesForIssue SQL to rows with non-empty paperclipSecretRedactions arrays", async () => {
+    const { registry, from } = fixture([]);
+    expect(await registry.redactionValuesForIssue("company-1", "issue-a")).toEqual([]);
+    const dialect = new PgDialect();
+    const sourceSql = dialect.sqlToQuery(from.mock.calls[0]![0] as import("drizzle-orm").SQL);
+    expect(sourceSql.sql).toContain("jsonb_typeof");
+    expect(sourceSql.sql).toContain("jsonb_array_length");
+    expect(sourceSql.sql.toLowerCase()).toContain("union all");
   });
 });
 

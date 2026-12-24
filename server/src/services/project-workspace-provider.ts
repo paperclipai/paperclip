@@ -1,5 +1,6 @@
 import { and, eq, exists, notInArray, sql, type AnyColumn, type SQL } from "drizzle-orm";
 import { pluginCompanySettings, plugins, projectWorkspaces, type Db } from "@paperclipai/db";
+import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
 import type { Environment, PaperclipPluginManifestV1, ProjectExecutionWorkspacePolicy, ProjectWorkspaceProviderConfiguration } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
@@ -23,28 +24,28 @@ export async function requireWorkspaceProviderWorker(
   /** Before a call, a ready provider whose worker is not running is a retryable refusal: no request is sent. */
   beforeCall = false,
 ) {
-  const [plugin] = await db
-    .select()
+  const [row] = await db
+    .select({ plugin: plugins, enabled: pluginCompanySettings.enabled })
     .from(plugins)
-    .where(eq(plugins.id, pluginId));
-  const [settings] = await db
-    .select()
-    .from(pluginCompanySettings)
-    .where(
+    .leftJoin(
+      pluginCompanySettings,
       and(
-        eq(pluginCompanySettings.pluginId, pluginId),
+        eq(pluginCompanySettings.pluginId, plugins.id),
         eq(pluginCompanySettings.companyId, companyId),
       ),
-    );
+    )
+    .where(eq(plugins.id, pluginId));
+  const plugin = row?.plugin;
+  const enabled = row?.enabled;
   const worker = workers?.getWorker(pluginId);
-  const refusal = beforeCall && workers && plugin?.status === "ready" && settings?.enabled !== false &&
+  const refusal = beforeCall && workers && plugin?.status === "ready" && enabled !== false &&
     isWorkspaceProvider(plugin.manifestJson) ? workspaceWorkerRefusal(pluginId, worker) : null;
   if (refusal) throw refusal;
   if (
     !workers ||
     !plugin ||
     plugin.status !== "ready" ||
-    settings?.enabled === false ||
+    enabled === false ||
     !isWorkspaceProvider(plugin.manifestJson) ||
     !worker?.supportedMethods?.includes("workspaceOperation")
   ) {
@@ -236,6 +237,52 @@ function nonEmptyTrimmedString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+function isMovedProjectlessTaskDirectory(input: {
+  workspace: {
+    id: string;
+    metadata?: Record<string, unknown> | null;
+    sourceIssueId?: string | null;
+    status?: string;
+    projectId?: string | null;
+    projectWorkspaceId?: string | null;
+    repoUrl?: string | null;
+    branchName?: string | null;
+    strategyType?: string | null;
+    cwd?: string | null;
+  };
+  owner: Record<string, unknown>;
+  taskWorkspaceOwner: {
+    agentId: string;
+    environmentId: string;
+    pluginKey: unknown;
+    driverKey: unknown;
+  };
+  agentId: string;
+  canReplaceTaskDirectory?: boolean;
+  issueId?: string | null;
+  issueExecutionWorkspaceId?: string | null;
+}): boolean {
+  const { workspace, owner, taskWorkspaceOwner } = input;
+  if (!input.canReplaceTaskDirectory || !input.issueId) return false;
+  if (owner.agentId !== input.agentId) return false;
+  if (!nonEmptyTrimmedString(owner.environmentId) || owner.environmentId === taskWorkspaceOwner.environmentId) return false;
+  if (!nonEmptyTrimmedString(owner.pluginKey) || !nonEmptyTrimmedString(owner.driverKey) || !nonEmptyTrimmedString(taskWorkspaceOwner.driverKey)) {
+    return false;
+  }
+  if (input.issueExecutionWorkspaceId !== workspace.id || workspace.sourceIssueId !== input.issueId || workspace.status !== "active") {
+    return false;
+  }
+  if (workspace.projectId || workspace.projectWorkspaceId || workspace.repoUrl || workspace.branchName || workspace.strategyType !== "project_primary") {
+    return false;
+  }
+  const rawFresh = workspace.metadata?.runnerTaskFreshWorkspace;
+  if (rawFresh === undefined) {
+    return workspace.cwd === `/workspaces/${input.issueId}`;
+  }
+  const fresh = freshWorkspaceSchema.safeParse(rawFresh);
+  return fresh.success && fresh.data.attemptId === workspace.id && workspace.cwd === `/workspaces/${workspace.id}`;
+}
+
 export function evaluateRetainedPluginTaskWorkspaceOwnership(input: {
   workspace: {
     id: string;
@@ -283,25 +330,15 @@ export function evaluateRetainedPluginTaskWorkspaceOwnership(input: {
       owner.agentId !== input.agentId &&
       owner.environmentId === taskWorkspaceOwner.environmentId &&
       owner.driverKey === taskWorkspaceOwner.driverKey;
-    const movedTaskDirectory =
-      Boolean(input.canReplaceTaskDirectory) &&
-      Boolean(input.issueId) &&
-      owner.agentId === input.agentId &&
-      Boolean(nonEmptyTrimmedString(owner.environmentId)) &&
-      owner.environmentId !== taskWorkspaceOwner.environmentId &&
-      Boolean(nonEmptyTrimmedString(owner.pluginKey)) &&
-      Boolean(nonEmptyTrimmedString(owner.driverKey)) &&
-      Boolean(nonEmptyTrimmedString(taskWorkspaceOwner.driverKey)) &&
-      input.issueExecutionWorkspaceId === workspace.id &&
-      workspace.sourceIssueId === input.issueId &&
-      workspace.status === "active" &&
-      !workspace.metadata?.runnerTaskFreshWorkspace &&
-      !workspace.projectId &&
-      !workspace.projectWorkspaceId &&
-      !workspace.repoUrl &&
-      !workspace.branchName &&
-      workspace.strategyType === "project_primary" &&
-      workspace.cwd === `/workspaces/${input.issueId}`;
+    const movedTaskDirectory = isMovedProjectlessTaskDirectory({
+      workspace,
+      owner,
+      taskWorkspaceOwner,
+      agentId: input.agentId,
+      canReplaceTaskDirectory: input.canReplaceTaskDirectory,
+      issueId: input.issueId,
+      issueExecutionWorkspaceId: input.issueExecutionWorkspaceId,
+    });
     if (reassigned || movedTaskDirectory) {
       return "detach_and_replace";
     }

@@ -1019,11 +1019,15 @@ describe("runner E2E server isolation", () => {
   it("uses absolute repository paths for the Playwright web server", () => {
     const command = runnerE2EWebServerCommand("/workspace/paperclip");
     expect(command).toContain(
-      "'/workspace/paperclip/cli/node_modules/tsx/dist/cli.mjs'",
+      "'--import' '/workspace/paperclip/cli/node_modules/tsx/dist/loader.mjs'",
     );
     expect(command).toContain(
       "'/workspace/paperclip/tests/runner-e2e/server.ts'",
     );
+    expect(command).not.toContain("tsx/dist/cli.mjs");
+    if (process.platform !== "win32") {
+      expect(command.startsWith("exec node ")).toBe(true);
+    }
   });
 
   it("accepts only embedded state paths beneath the temporary root", async () => {

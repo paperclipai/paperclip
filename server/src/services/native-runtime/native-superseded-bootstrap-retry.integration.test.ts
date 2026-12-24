@@ -387,5 +387,69 @@ const support = await getEmbeddedPostgresTestSupport();
         .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
       expect(actions).toHaveLength(0);
     });
+
+    it("does not supersede a retryable native run when the only newer runs were cancelled before provider work", async () => {
+      const f = await seedRemoteRun({
+        runStatus: "failed",
+        errorCode: "native_session_interrupted",
+        error: "Transient transport drop",
+        failureCode: "native_session_interrupted",
+        failureDetail: {
+          message: "Transient transport drop",
+          originalFailureCode: "native_session_interrupted",
+          recoverable: true,
+          recoveryMode: "exact_checkpoint_resume",
+          providerSessionEstablished: true,
+          providerEventsExist: true,
+          checkpointExists: true,
+        },
+        withCheckpointHeader: true,
+        withNewerQueuedRun: false,
+        lockIssueToRun: false,
+      });
+      const [runA] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const busyRunId = randomUUID();
+      const refusedRunId = randomUUID();
+      const tB = new Date(runA!.finishedAt!.getTime() + 5_000);
+      await db.insert(heartbeatRuns).values({
+        id: busyRunId,
+        companyId,
+        agentId,
+        issueId: f.issueId,
+        runtimeMode: "legacy",
+        status: "cancelled",
+        errorCode: "workspace_busy",
+        error: "Workspace is busy",
+        createdAt: tB,
+        startedAt: new Date(tB.getTime() + 500),
+        finishedAt: new Date(tB.getTime() + 1_000),
+        resultJson: { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false } },
+        contextSnapshot: { issueId: f.issueId },
+      });
+      await db.insert(heartbeatRuns).values({
+        id: refusedRunId,
+        companyId,
+        agentId,
+        issueId: f.issueId,
+        runtimeMode: "legacy",
+        status: "cancelled",
+        errorCode: "execution_reconciliation_required",
+        error: "Saved work recovered.",
+        retryOfRunId: busyRunId,
+        scheduledRetryReason: "workspace_busy",
+        createdAt: new Date(tB.getTime() + 2_000),
+        startedAt: null,
+        finishedAt: new Date(tB.getTime() + 3_000),
+        resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
+        contextSnapshot: { issueId: f.issueId },
+      });
+
+      const dispositions = await claimNativeRestartRecoveries({
+        db,
+        restartKind: "hard",
+        runIds: [f.runId],
+      });
+      expect(dispositions[0]).not.toMatchObject({ reason: "native_retry_source_superseded" });
+    });
   },
 );

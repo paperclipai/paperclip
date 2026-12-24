@@ -14,7 +14,7 @@ This is separate from Paperclip's first-party Telemetry and its content-free
 ## Capture and supported runtimes
 
 The qualified versions are Codex 0.177.4 and Claude Code through ACP bridge
-0.73.0 with Agent SDK 0.3.328. Both logs and traces use HTTP/protobuf. Prompts,
+0.73.0 with Agent SDK 0.3.354. Both logs and traces use HTTP/protobuf. Prompts,
 assistant responses and tool content default on. Additional tool details are a
 Claude Code and native OpenCode control; Codex has no equivalent switch. Codex requests up to 64 KiB
 of tool output (or zero when disabled); native event availability, truncation
@@ -35,6 +35,10 @@ capture enabled, Paperclip tool spans include `braintrust.input` diagnostics
 argument JSON type and types for a fixed list of envelope fields. These are
 shape diagnostics, not a copy of the arguments. Arbitrary field names, argument
 values, nested payloads and full model request bodies are not captured.
+The exporter can retain a confirmed review receipt at the tool limit using the
+original dispatch timestamps. If the start time is unavailable, the turn carries
+`paperclip.tool.untimed_receipt` and, with tool content enabled,
+`paperclip.tool.untimed_receipt.output`. This receipt has no tool duration.
 Authenticated schema rejections also produce failed tool spans without invoking
 the controller handler. Conflicting request IDs produce separate failed items,
 so a rejection cannot overwrite a previous dispatch outcome.

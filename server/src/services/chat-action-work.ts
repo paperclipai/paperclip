@@ -4,6 +4,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { CHAT_ACTION_QUEUES, type ScheduledChatAction } from "./chat-work-notifications.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerChatQueueWork } from "./chat-delivery-work.js";
+import { preparedStatements } from "./prepared-statements.js";
 
 export const SLACK_COMMAND_POST_STALE_MS = 60_000;
 export const SLACK_COMMAND_EXPLICIT_RETRY_STALE_MS = 5 * 60_000;
@@ -19,7 +20,7 @@ export function chatActionDeadline(kind: ScheduledChatAction) {
   if (kind === "failed_run_retry") return sql<number>`case
     when ${chatActions.status} = 'issued' then ${retry}
     when ${chatActions.status} = 'processing' then greatest(${updated} + ${FAILED_RUN_RETRY_STALE_MS}, ${retry}) end`;
-  if (kind === "slack_board_message") return sql<number>`case
+  if (kind === "slack_board_message" || kind === "teams_board_message") return sql<number>`case
     when ${chatActions.status} = 'received' and ${chatEndpoints.status} not in ('paused', 'attention') then 0::numeric end`;
   if (kind === "slash_task_start") return sql<number>`case
     when ${chatActions.status} = 'queued' and (${chatEndpoints.id} is null or ${chatEndpoints.status} in ('verifying', 'active', 'archived')) then ${retry}
@@ -44,6 +45,7 @@ const SCHEDULED_CHAT_ACTION_KIND_SQL: Record<ScheduledChatAction, ReturnType<typ
   github_webhook_ingress: sql.raw("'github_webhook_ingress'"),
   slack_session_sync: sql.raw("'slack_session_sync'"),
   slack_board_message: sql.raw("'slack_board_message'"),
+  teams_board_message: sql.raw("'teams_board_message'"),
   slash_task_start: sql.raw("'slash_task_start'"),
   receipt_reaction: sql.raw("'receipt_reaction'"),
   slack_session_stop: sql.raw("'slack_session_stop'"),
@@ -53,7 +55,7 @@ function pendingChatAction(kind: ScheduledChatAction) {
   const kindLiteral = SCHEDULED_CHAT_ACTION_KIND_SQL[kind];
   const status = kind === "failed_run_retry"
     ? sql`${chatActions.status} in ('issued', 'processing')`
-    : kind === "slack_board_message"
+    : kind === "slack_board_message" || kind === "teams_board_message"
       ? sql`${chatActions.status} = 'received'`
       : kind === "slash_task_start"
         ? sql`${chatActions.status} in ('queued', 'provider_confirmed', 'admitting', 'resolving', 'validating')`
@@ -75,11 +77,30 @@ export function dueChatAction(kind: ScheduledChatAction, now = Date.now()) {
   return and(pendingChatAction(kind), lte(chatActionDeadline(kind), now));
 }
 
+const CHAT_ACTION_DEADLINE_NEEDS_ENDPOINT = new Set<ScheduledChatAction>([
+  "slack_board_message",
+  "teams_board_message",
+  "slash_task_start",
+  "slack_session_sync",
+]);
+
+const nextChatActionAtStatements = preparedStatements((db, kind: ScheduledChatAction) => {
+  const base = db
+    .select({ at: sql<string | null>`min(${chatActionDeadline(kind)})` })
+    .from(chatActions);
+  const query = CHAT_ACTION_DEADLINE_NEEDS_ENDPOINT.has(kind)
+    ? base.leftJoin(
+        chatEndpoints,
+        and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)),
+      )
+    : base;
+  return query
+    .where(pendingChatAction(kind))
+    .prepare(`chat_action_next_at_${kind}`);
+});
+
 export async function nextChatActionAt(db: Db, kind: ScheduledChatAction): Promise<number | null> {
-  const [row] = await db.select({ at: sql<string | null>`min(${chatActionDeadline(kind)})` })
-    .from(chatActions)
-    .leftJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
-    .where(pendingChatAction(kind));
+  const [row] = await nextChatActionAtStatements(db, kind).execute();
   return row?.at == null ? null : Number(row.at);
 }
 
@@ -93,6 +114,7 @@ type ChatActionService = {
   processPendingGitHubWebhookIngress(): Promise<unknown>;
   processPendingSlackSessionSyncs(): Promise<unknown>;
   processPendingSlackBoardMessages(): Promise<unknown>;
+  processPendingTeamsBoardMessages?(): Promise<unknown>;
   processPendingSlackTaskStarts(): Promise<unknown>;
   processPendingReceiptReactions(): Promise<unknown>;
   processPendingSlackSessionStops(): Promise<unknown>;
@@ -112,13 +134,28 @@ export function registerChatActionWork(
     { kind: "provider_effect", run: service.processPendingProviderEffects },
     { kind: "github_webhook_ingress", run: service.processPendingGitHubWebhookIngress },
     { kind: "slack_session_sync", run: service.processPendingSlackSessionSyncs },
-    { kind: "slack_board_message", run: service.processPendingSlackBoardMessages },
     { kind: "slash_task_start", run: service.processPendingSlackTaskStarts },
     { kind: "receipt_reaction", run: service.processPendingReceiptReactions },
     { kind: "slack_session_stop", run: service.processPendingSlackSessionStops },
   ] as const;
   const workers = actions.map(({ kind, run }) => registerChatQueueWork(coordinator, {
     queue: CHAT_ACTION_QUEUES[kind], run, next: () => service.nextChatActionAt(kind),
+  }, canRun));
+  workers.push(registerChatQueueWork(coordinator, {
+    queue: DELIVERY_QUEUES.chatBoardMessages,
+    run: async () => {
+      await service.processPendingSlackBoardMessages();
+      await service.processPendingTeamsBoardMessages?.();
+    },
+    next: async () => {
+      const [slackAt, teamsAt] = await Promise.all([
+        service.nextChatActionAt("slack_board_message"),
+        service.nextChatActionAt("teams_board_message"),
+      ]);
+      if (slackAt === null) return teamsAt;
+      if (teamsAt === null) return slackAt;
+      return Math.min(slackAt, teamsAt);
+    },
   }, canRun));
   workers.push(registerChatQueueWork(coordinator, {
     queue: DELIVERY_QUEUES.chatVerification,

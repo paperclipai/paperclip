@@ -20,7 +20,7 @@ import { useToast } from "@/context/ToastContext";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
-import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
+import { useIssueChatBinding } from "./useIssueChatBinding";
 import { issuesApi } from "@/api/issues";
 import { describeError } from "@/api/errors";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
@@ -122,19 +122,7 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
   conflict: "File delivery needs review",
 };
 
-export function useIssueChatBinding(companyId: string, issueId: string) {
-  const { enabled } = useChatConnectorsEnabled();
-  const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
-  const query = useQuery({
-    queryKey: ["issue-chat-binding", companyId, issueId],
-    queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
-    enabled: queryEnabled,
-  });
-  return {
-    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled) ? (query.data ?? null) : null,
-    isLoading: queryEnabled && query.isLoading,
-  };
-}
+export { useIssueChatBinding } from "./useIssueChatBinding";
 
 export type ExternalComposerDraft = {
   storageKey: string;
@@ -151,10 +139,11 @@ type ConnectedTaskProps = {
   issueCacheRefs?: string[];
   assigneeAgentId?: string | null;
   composerDraftRef?: { current: ExternalComposerDraft | null };
+  skipExternalBinding?: boolean;
 };
 
 export function ExternallyConnectedTaskBanner(props: ConnectedTaskProps) {
-  const { binding } = useIssueChatBinding(props.companyId, props.issueId);
+  const { binding } = useIssueChatBinding(props.companyId, props.issueId, props.skipExternalBinding);
   const draftOwner = useDraftOwner();
   return <>
     {draftOwner !== undefined && binding && binding.provider !== "speko" && binding.provider !== "agentmail" && <ConnectedTaskComposer

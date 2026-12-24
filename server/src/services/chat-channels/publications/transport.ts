@@ -1,3 +1,4 @@
+import { teamsPublicationCard } from "../microsoft-teams/cards.js";
 import { slackPublicationCard } from "../slack/cards.js";
 import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
 import { telegramPublicationCard } from "../telegram/interactions.js";
@@ -133,6 +134,7 @@ function safeCardForPublication(
 ) {
   if (provider === "slack") return slackPublicationCard(payload);
   if (provider === "telegram") return telegramPublicationCard(payload);
+  if (provider === "microsoft-teams") return teamsPublicationCard(payload);
   if (!payload.card) return null;
   const children = [];
   if (payload.card.body) children.push(CardText(payload.card.body));

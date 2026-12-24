@@ -1,4 +1,5 @@
 import express from "express";
+import { requestHumanInputExamples } from "../../../packages/paperclip-runner/src/protocol-actions/request-human-input.js";
 import { probeReviewApproval } from "../../../tests/runner-e2e/chat-catalog-domains/external-app-review-probe.js";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +46,7 @@ const mockInteractionService = vi.hoisted(() => ({
   expirePendingInteractionsForTerminalIssue: vi.fn(),
   answerQuestions: vi.fn(),
   submitItemVerdicts: vi.fn(),
+  submitDecisionView: vi.fn(),
   cancelQuestions: vi.fn(),
   skipInteraction: vi.fn(),
   dismissInteraction: vi.fn(),
@@ -52,6 +54,14 @@ const mockInteractionService = vi.hoisted(() => ({
   recordSecretProposalExecutionResult: vi.fn(),
 }));
 
+const mockGetExperimental = vi.hoisted(() =>
+  vi.fn(async () => ({ enableInteractiveDecisionViews: false })),
+);
+vi.mock("../services/instance-settings.js", () => ({
+  instanceSettingsService: () => ({
+    getExperimental: mockGetExperimental,
+  }),
+}));
 const mockSecretProposals = vi.hoisted(() => ({ getById: vi.fn(), approve: vi.fn() }));
 vi.mock("../services/secret-proposals.js", () => ({ createSecretProposalsService: () => mockSecretProposals }));
 
@@ -176,6 +186,14 @@ vi.mock("../services/trust-preset-resolver.js", async (importOriginal) => {
   };
 });
 
+vi.mock("../services/low-trust-privacy.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/low-trust-privacy.js")>();
+  return {
+    ...actual,
+    assertLowTrustTaskWriteAllowed: vi.fn(async () => undefined),
+  };
+});
+
 function registerModuleMocks() {
   vi.doMock("../services/conversation-decision-receipts.js", () => ({
     conversationDecisionReceiptsService: () => mockDecisionReceipts,
@@ -222,6 +240,7 @@ function registerModuleMocks() {
           feedbackDataSharingPreference: "prompt",
         },
       })),
+      getExperimental: mockGetExperimental,
       listCompanyIds: vi.fn(async () => ["company-1"]),
     }),
     issueApprovalService: () => ({}),
@@ -1528,7 +1547,7 @@ describe("issue thread interaction routes", () => {
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       interactionId: "interaction-tool-action",
       actionRequestId: "action-request-1",
-      actor: { agentId: null, userId: "local-board" },
+      actor: { agentId: null, userId: "local-board", canApproveFormalApproval: true },
     });
     const expectedToolAction = {
       toolName: "google_sheets_add_row",
@@ -2386,25 +2405,22 @@ describe("issue thread interaction routes", () => {
     );
   });
 
-  it("delivers generic confirmation rejection feedback as the next turn message", async () => {
+  it("delivers pull request confirmation rejection feedback as the next turn message", async () => {
+    const { prompt, payload, continuationPolicy } = requestHumanInputExamples.pullRequestConfirmation;
     mockInteractionService.rejectInteraction.mockResolvedValueOnce({
       id: "interaction-warm-turn",
       companyId: "company-1",
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       kind: "request_confirmation",
       status: "rejected",
-      continuationPolicy: "wake_assignee",
+      continuationPolicy,
       idempotencyKey: "warm-turn-1",
       sourceCommentId: null,
       sourceRunId: RUN_3,
       payload: {
         version: 1,
-        prompt: "Continue to turn two?",
-        target: {
-          type: "custom",
-          key: "warm_turn_1",
-          revisionId: "turn-1",
-        },
+        prompt,
+        ...payload,
       },
       result: {
         version: 1,
@@ -2755,6 +2771,7 @@ describe("issue thread interaction routes", () => {
         },
         agentId: ASSIGNEE_AGENT_ID,
         runId: RUN_2,
+        source: "agent_key",
         userId: null,
         resolverPolicyRestriction: "anyone",
         suggestedTaskEffectsAuthorized: true,
@@ -4103,6 +4120,96 @@ describe("issue thread interaction routes", () => {
       expect(res.status).toBe(200);
       expect(res.body.status).toBe("accepted");
       expect(mockInteractionService.acceptInteraction).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("request_decision_view interaction creation and submission", () => {
+    const decisionViewBody = {
+      kind: "request_decision_view",
+      title: "Review Wave 1 copy",
+      payload: {
+        version: 1,
+        prompt: "Approve or tweak the Wave 1 deliverables.",
+        html: "<div>Interactive view</div>",
+      },
+    };
+
+    it("allows creating request_decision_view without an experimental flag gate", async () => {
+      mockInteractionService.create.mockResolvedValueOnce({
+        id: "dv-created-1",
+        companyId: "company-1",
+        issueId: ISSUE_ID,
+        kind: "request_decision_view",
+        status: "pending",
+        title: decisionViewBody.title,
+        payload: decisionViewBody.payload,
+        result: null,
+        requestedResolverPolicy: "anyone",
+        effectiveResolverPolicy: "anyone",
+        resolverPolicyProvenance: "inherited",
+        effectiveResolverPolicySource: "requested",
+      });
+
+      const app = await createApp({
+        type: "agent",
+        agentId: CREATED_AGENT_ID,
+        companyId: "company-1",
+        runId: RUN_1,
+      });
+
+      const res = await request(app)
+        .post(`/api/issues/${ISSUE_ID}/interactions`)
+        .send(decisionViewBody);
+
+      expect(res.status).toBe(201);
+      expect(res.body.kind).toBe("request_decision_view");
+      expect(mockInteractionService.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("still allows submitting a decision on an existing request_decision_view when the flag is off", async () => {
+      mockGetExperimental.mockResolvedValue({ enableInteractiveDecisionViews: false });
+      mockInteractionService.getForIssue.mockResolvedValueOnce({
+        id: "dv-existing-1",
+        companyId: "company-1",
+        issueId: ISSUE_ID,
+        kind: "request_decision_view",
+        status: "pending",
+        title: decisionViewBody.title,
+        payload: decisionViewBody.payload,
+        result: null,
+        requestedResolverPolicy: "human_only",
+        effectiveResolverPolicy: "human_only",
+        resolverPolicyProvenance: "explicit",
+        effectiveResolverPolicySource: "requested",
+      });
+      mockInteractionService.submitDecisionView.mockResolvedValueOnce({
+        id: "dv-existing-1",
+        companyId: "company-1",
+        issueId: ISSUE_ID,
+        kind: "request_decision_view",
+        status: "answered",
+        title: decisionViewBody.title,
+        payload: decisionViewBody.payload,
+        result: {
+          version: 1,
+          outcome: "submitted",
+          value: { approved: ["blog"] },
+          summary: "Approve blog",
+        },
+        requestedResolverPolicy: "human_only",
+        effectiveResolverPolicy: "human_only",
+        resolverPolicyProvenance: "explicit",
+        effectiveResolverPolicySource: "requested",
+      });
+
+      const app = await createApp({ type: "board", userId: "local-board", source: "local_implicit" });
+      const res = await request(app)
+        .post(`/api/issues/${ISSUE_ID}/interactions/dv-existing-1/decision`)
+        .send({ value: { approved: ["blog"] }, summary: "Approve blog" });
+
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("answered");
+      expect(mockInteractionService.submitDecisionView).toHaveBeenCalledTimes(1);
     });
   });
 });

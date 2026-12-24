@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { createOpenCodeProxyControllerRequests } from "../../cli/opencode-proxy-controller.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
@@ -82,16 +83,106 @@ it.skipIf(!enabled).each([true, false])("exports the current request through ins
   }
 }, 60_000);
 
-it.skipIf(!enabled)("exports both cancellation spans on the installed OpenCode stop path", async () => {
+it.skipIf(!enabled)("redacts synthetic shell output at the installed OpenCode OTLP boundary", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-observability-shell-"));
+  const canary = "disposable-output-marker";
+  const output = JSON.stringify({ url: "http://127.0.0.1:9876", token: canary });
+  const exports: string[] = [];
+  let requests = 0;
+  const model = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* Consume the model request. */ }
+    const step = requests++;
+    const send = (delta: object, finishReason: string | null = null) => {
+      const chunk = { id: "chatcmpl-shell-" + step, object: "chat.completion.chunk", created: 1,
+        model: "qualification", choices: [{ index: 0, delta, finish_reason: finishReason }] };
+      response.write("data: " + JSON.stringify(chunk) + "\n\n");
+    };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    send({ role: "assistant" });
+    if (step === 0) {
+      send({ tool_calls: [{
+        index: 0, id: "fixture-shell-call", type: "function",
+        function: { name: "bash", arguments: JSON.stringify({
+          command: "printf '%s\\n' '" + output + "'",
+          description: "Print a disposable diagnostic fixture", workdir: root, timeout: 10_000,
+        }) },
+      }] });
+      send({}, "tool_calls");
+    } else {
+      send({ content: "Fixture complete." });
+      send({}, "stop");
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  const receiver = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    exports.push(Buffer.concat(chunks).toString());
+    response.end("{}");
+  });
+  let session: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
+  try {
+    const modelUrl = await listen(model), receiverUrl = await listen(receiver);
+    const driver = new OpenCodeServerDriver({
+      command: process.env.PAPERCLIP_TEST_OPENCODE_BINARY ?? "opencode", model: "paperclip/qualification",
+      runtimeDirectory: root, conversationMode: "prepared", permissionMode: "allow",
+      environment: { PATH: process.env.PATH, PAPERCLIP_AI_PROVIDER_URL: modelUrl + "/v1", PAPERCLIP_AI_PROVIDER_KEY: "local-fixture-only",
+        PAPERCLIP_OBSERVABILITY_OPENCODE: "1", OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: receiverUrl + "/v1/traces",
+        OTEL_LOG_TOOL_DETAILS: "1", OTEL_LOG_TOOL_CONTENT: "1" },
+    });
+    session = await driver.openSession({ runId: "shell-run", normalizedSessionId: "shell-session", workingDirectory: root });
+    await session.startTurn({ message: { role: "user", text: "Run the disposable shell fixture." } });
+    const events: PrpEvent[] = [];
+    for await (const event of session.events()) {
+      events.push(event);
+      if (["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType)) break;
+    }
+    expect(events.at(-1)?.eventType).toBe("turn.completed");
+    expect(events.find(event => event.eventType === "tool.execution.completed")?.payload).toMatchObject({
+      name: "bash", output: expect.stringContaining(output), status: "completed",
+    });
+    await session.close({ reason: "test" });
+    session = undefined;
+    expect(exports).toHaveLength(1);
+    const spans = JSON.parse(exports[0]!).resourceSpans[0].scopeSpans[0].spans;
+    expect(spans).toContainEqual(expect.objectContaining({
+      name: "tool bash", status: { code: 1 },
+      attributes: expect.arrayContaining([{
+        key: "braintrust.output",
+        value: { stringValue: expect.stringContaining(output.replace(canary, "[REDACTED]")) },
+      }]),
+    }));
+    expect(exports[0]).not.toContain(canary);
+  } finally {
+    await session?.close({ reason: "test" });
+    await Promise.all([close(model), close(receiver)]);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it.skipIf(!enabled).each([
+  { outcome: "cancelled", status: 0 },
+  { outcome: "run_tool_reference_invalid", status: 2 },
+  { outcome: "run_tool_unavailable", status: 2 },
+  { outcome: "success", status: 1 },
+])("exports assigned tool outcome $outcome through installed OpenCode", async ({ outcome, status }) => {
   const root = await mkdtemp(join(tmpdir(), "opencode-observability-stop-"));
   const name = "paperclip_call_assigned_tool";
-  const courtesy = { text: "Paperclip stopped the active provider turn", type: "inputText" };
+  const cancelled = outcome === "cancelled";
+  const success = outcome === "success";
+  const content = { type: "inputText", text: cancelled ? "Paperclip stopped the active provider turn"
+    : JSON.stringify({ success, contentItems: [{ type: "inputText", text: outcome }] }) };
   const exports: any[] = [];
   let offerCall = true;
   const model = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    if (!offerCall) return;
+    if (!offerCall) {
+      if (cancelled) return;
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end('data: {"id":"chatcmpl-end","object":"chat.completion.chunk","created":1,"model":"qualification","choices":[{"index":0,"delta":{"role":"assistant","content":"Recovered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      return;
+    }
     offerCall = false;
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const tool = body.tools.find((entry: any) => entry.function.name.endsWith(name));
@@ -141,12 +232,12 @@ it.skipIf(!enabled)("exports both cancellation spans on the installed OpenCode s
     const turn = await session.startTurn({ message: { role: "user", text: "Read the disposable brief." } });
     await expect.poll(() => pendingCall?.method, { timeout: 10_000 }).toBe("item/tool/call");
     expect(controller.respond({
-      id: pendingCall!.id, result: { success: false, outcome: "cancelled", contentItems: [courtesy] },
+      id: pendingCall!.id, result: { success, ...(cancelled ? { outcome } : {}), contentItems: [content] },
     })).toBe(true);
     await expect.poll(() => events.some(event => event.eventType === "tool.execution.completed"
-      && event.payload.name === name && event.payload.output === JSON.stringify(courtesy)), { timeout: 10_000 }).toBe(true);
-    await session.interrupt?.({ turnId: turn.turnId });
-    await expect(collecting).resolves.toBe("turn.cancelled");
+      && event.payload.name === name && event.payload.output === JSON.stringify(content)), { timeout: 10_000 }).toBe(true);
+    if (cancelled) await session.interrupt?.({ turnId: turn.turnId });
+    await expect(collecting).resolves.toBe(cancelled ? "turn.cancelled" : "turn.completed");
     await session.close({ reason: "test" });
     session = undefined;
 
@@ -154,11 +245,11 @@ it.skipIf(!enabled)("exports both cancellation spans on the installed OpenCode s
     const spans = exports[0].resourceSpans[0].scopeSpans[0].spans;
     const tools = spans.filter((span: any) => span.name.endsWith(`tool ${name}`));
     expect(tools.map((span: any) => [span.name, span.status.code]).sort()).toEqual([
-      [`opencode tool ${name}`, 0], [`tool ${name}`, 0],
+      [`opencode tool ${name}`, cancelled ? 0 : 1], [`tool ${name}`, status],
     ]);
     for (const span of tools) {
-      expect(span.attributes).toContainEqual({ key: "paperclip.tool.outcome", value: { stringValue: "cancelled" } });
-      expect(span.attributes).toContainEqual({ key: "braintrust.output", value: { stringValue: JSON.stringify(courtesy) } });
+      if (cancelled) expect(span.attributes).toContainEqual({ key: "paperclip.tool.outcome", value: { stringValue: "cancelled" } });
+      expect(span.attributes).toContainEqual({ key: "braintrust.output", value: { stringValue: JSON.stringify(content) } });
     }
   } finally {
     controller.closeInput(new Error("test cleanup"));
@@ -225,6 +316,7 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
           return { content: JSON.stringify(unmarkedReceipt), data: unmarkedReceipt };
         }
         if (name === review && dispatches === 64) {
+          await delay(125);
           return { content: JSON.stringify(receipt), data: receipt, paperclipRetainToolReceipt: true };
         }
         throw new Error("Unexpected fixture invocation");
@@ -243,13 +335,17 @@ it.skipIf(!enabled)("exports a late review dispatch through installed OpenCode a
     expect(dispatches).toBe(64);
     expect(exports).toHaveLength(1);
     const [turn, ...spans]: Array<{
+      startTimeUnixNano: string;
+      endTimeUnixNano: string;
       attributes: Array<{ key: string; value: { stringValue?: string; boolValue?: boolean } }>;
     }> = exports[0].resourceSpans[0].scopeSpans[0].spans;
     expect(spans).toHaveLength(64);
     expect(turn?.attributes).toContainEqual({ key: "paperclip.observability.truncated", value: { boolValue: true } });
-    expect(spans.find(span => span.attributes.some(attribute =>
+    const retained = spans.find(span => span.attributes.some(attribute =>
       attribute.key === "braintrust.output" && attribute.value.stringValue?.includes(receipt.receipt.summaryUrl),
-    ))).toMatchObject({ name: `tool ${toolName}`, status: { code: 1 } });
+    ));
+    expect(retained).toMatchObject({ name: `tool ${toolName}`, status: { code: 1 } });
+    expect(BigInt(retained!.endTimeUnixNano) - BigInt(retained!.startTimeUnixNano)).toBeGreaterThanOrEqual(100_000_000n);
     expect(JSON.stringify(exports)).not.toContain(unmarkedReceipt.receipt.summaryUrl);
     expect(JSON.stringify(exports)).not.toContain("private-review-body");
   } finally {

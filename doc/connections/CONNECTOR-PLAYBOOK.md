@@ -41,7 +41,7 @@ Then read the vendor's **current official developer documentation and live proto
 
 Present a concise **Connector Brief** (template in [`.agents/skills/create-connector/brief-template.md`](../../.agents/skills/create-connector/brief-template.md)) citing the official docs you read. **Proactively recommend the single best path** given Paperclip's known tracks (A–F) and the vendor's real constraints — including staged rollout options when vendor allowlisting or app review applies — rather than asking the user to pick an architecture cold. Then confirm only the decisions that require human product judgment:
 
-1. **Product & scope disambiguation:** Confirm the exact product (e.g., Paper.design vs. Dropbox Paper) and, for suites (e.g., Microsoft 365), which sub-products are in v1 vs. deferred.
+1. **Product & scope disambiguation:** Confirm the exact product (e.g., Paper.design vs. Dropbox Paper) and, for suites (e.g., Microsoft 365), which sub-products are in v1 vs. deferred. If the vendor mirrors a first-class deep integration (e.g., GitLab or Bitbucket compared to GitHub), decide up front whether a thin Track A/B tool wrapper is acceptable or whether it belongs on a deeper integration track.
 2. **Top 3–5 user jobs:** What should a user be able to ask an agent to do on day one (reads, writes, proactive recall, rich task cards, inbound messages)?
 3. **Track recommendation & capability gaps:** State explicitly whether the vendor's official remote MCP covers those jobs. If it is missing writes, flaky, preview-gated, or desktop-only, recommend the right track (Track B REST adapter, Track C managed OAuth suite, Track D skill/instructions, or Track F defer/aggregator) instead of shipping a weak MCP wrapper.
 4. **Identity, instructions & rollout defaults:**
@@ -95,8 +95,10 @@ Every connector is a **plane P2** resource credential governed by the Paperclip 
 - Preserve company scoping, SSRF / private-IP protections, OAuth state/actor/issuer/redirect/company bindings, and prompt-injection screening for untrusted external content (emails, docs, comments, meeting notes).
 - Connector-agnostic stored-content deletion (`GET/POST /api/tool-connections/:id/stored-content/deletion`, `DELETE /api/tool-connections/:id?deleteStoredContent=true`) covers tool-call summaries, approval previews, delivered results, and settled run transcripts automatically — do not bypass the standard gateway/audit storage paths.
 
-### 5. Official Branding
-Every store-visible connector needs an official, sanitized local mark in `ui/public/brands/apps/` and an entry in `ui/public/brands/apps/manifest.json` before exposure. Follow [CONNECTOR-ICONS.md](./CONNECTOR-ICONS.md) and run `node scripts/check-app-brand-assets.mjs`.
+### 5. Official Branding, Categories & Zero-Dependency Norm
+- Every store-visible connector needs an official, sanitized local mark in `ui/public/brands/apps/` and an entry in `ui/public/brands/apps/manifest.json` before exposure. Follow [CONNECTOR-ICONS.md](./CONNECTOR-ICONS.md) and run `node scripts/check-app-brand-assets.mjs`.
+- Every store-visible `AppDefinition` must declare at least one `/apps` discovery category (`categories`), enforced by `packages/shared/src/app-definitions.test.ts`.
+- Standard Track A and Track B connectors must add **zero new runtime npm dependencies** — use built-in `fetch`, `crypto`, `zod`, and shared connector helpers unless the PR explicitly justifies why an external package is unavoidable.
 
 ---
 
@@ -128,7 +130,9 @@ Deterministic tests and Storybook prove Paperclip logic; every store-ready conne
 
 ### Validation Evidence Matrix (Record in PR)
 
-Mark each row **pass**, **fail**, **not run**, or **not applicable** (with reason) along with commit, environment, method key, and redacted evidence:
+Mark each row **pass**, **fail**, **not run**, or **not applicable** (with reason) along with commit, environment, method key, and redacted evidence.
+
+> **Proof-tier honesty:** Explicitly distinguish **Account-Bound Live Proof** (authenticated login + real, non-simulated tool call against the vendor) from **Protocol-Only Probe** (unauthenticated OAuth RFC 9728/8414/7591 discovery or DCR `200`/`201`). Never report protocol probes or mocked/simulated responses as end-to-end tool execution; if signup is blocked by a human gate (KYC review, SMS verification, paid plan/card), mark post-auth rows `not run` with the exact gate.
 
 | Scenario | Required result |
 | --- | --- |

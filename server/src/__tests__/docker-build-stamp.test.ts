@@ -85,7 +85,7 @@ describe("docker build-stamp wiring", () => {
 describe("Application image Runner", () => {
   it("takes the Runner build and its stamp from runner-artifacts, and checks them before any application build", () => {
     const build = stageBody(dockerfile, "build");
-    expect(build).toContain("FROM base AS build");
+    expect(build).toContain("FROM deps AS build");
     const source = build.search(/^COPY --exclude=docker\/remote-runtimes \. \.$/m);
     const output = build.search(/^COPY --from=runner-artifacts \/runner-package\/dist \/app\/packages\/paperclip-runner\/dist$/m);
     const stamp = build.search(
@@ -163,7 +163,7 @@ describe("Application image Runner", () => {
   it("compiles the Runner only in the runner-artifacts stages", () => {
     const names = [...dockerfile.matchAll(/^FROM \S+ AS (\S+)$/gm)].map((match) => match[1]);
     const application = names.filter((name) => !name.startsWith("runner-artifacts"));
-    expect(application).toEqual(["base", "tailscale-client", "gh-client", "runner-lockfile", "deps", "prod-deps", "build", "runner-provider-pack", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
+    expect(application).toEqual(["base", "tailscale-client", "gh-client", "runner-lockfile", "deps", "prod-deps", "build", "runner-provider-pack", "production-app-verify", "macos-runner-runtime-install", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
     for (const name of application) {
       expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc|gcc)\b/);
     }
@@ -198,18 +198,16 @@ describe("Standard image remote provider pack", () => {
     expect(production.match(/^COPY .*--from=runner-provider-pack .*$/gm)).toEqual([
       "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/",
       "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/",
-      "COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack",
-      "COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/",
+      "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack",
+      "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/",
     ]);
     expect(production).toContain("--from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack");
     expect(production).not.toContain("--chown=node:node --from=runner-provider-pack");
-    // Modes are granted in the layer that writes the pack. A recursive chmod
-    // after the COPY duplicates every changed file into another image layer.
     expect(runner).toMatch(/build-provider-pack\.mjs \/out\/provider-pack;[\s\S]*chmod -R a\+rX \/out;/);
     expect(pack).not.toContain("chmod");
     expect(production).not.toMatch(/chmod -R [^\n]*\/opt\/paperclip-runner\/provider-pack/);
-    expect(production).toContain("gosu 65534:65534 node");
-    expect(production).toContain("Object.values(manifest.payload.artifacts)");
+    expect(pack).toContain("gosu 65534:65534 node");
+    expect(pack).toContain("Object.values(manifest.payload.artifacts)");
     expect(production).toContain("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack");
     expect(workflow).toMatch(/^\s*target: production$/m);
     expect(dockerfile).not.toContain("provision-grok.mjs");

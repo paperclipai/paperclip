@@ -38,7 +38,12 @@ export interface ExternalProviderPort {
   settle(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
   /** Persist the exact answer delivery before acknowledging the Runner event. */
   inputAvailable?(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
-  attach(send: (operation: ExternalProviderOperation) => Promise<void>, revoke?: () => Promise<void>, hasProviderCheckpoint?: boolean): Promise<() => Promise<void>>;
+  attach(
+    send: (operation: ExternalProviderOperation) => Promise<void>,
+    revoke?: () => Promise<void>,
+    hasProviderCheckpoint?: boolean,
+    isRunnerConnected?: () => boolean,
+  ): Promise<() => Promise<void>>;
 }
 export function externalOperationDigest(action: ExternalProviderOperation["action"], input: Record<string, unknown>): string {
   return digestPaperclipSemanticContent({ action, input });

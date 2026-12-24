@@ -10,6 +10,7 @@ import type {
 const DEFAULT_STARTUP_DEADLINE_MS = 60_000;
 const DEFAULT_RECOVERY_GRACE_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+const INITIAL_STARTUP_CONNECT_DELAYS_MS = [40, 80, 150, 250, 500, 1_000] as const;
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 // A runner can legitimately stay silent for many minutes while its provider
 // waits on a long foreground tool call. Protocol pings distinguish that quiet
@@ -38,6 +39,8 @@ export class RunnerIngressConnectionError extends Error {
 export class WsJsonWireConnection implements PrpWireConnection {
   #onJson: ((value: unknown) => void) | null = null;
   #onClose = new Set<(reason: TransportCloseReason) => void>();
+  #onClosing = new Set<() => void>();
+  #closing = false;
   #pendingJson: unknown[] = [];
   #closeReason: TransportCloseReason | null = null;
   #lastInboundAt = Date.now();
@@ -78,6 +81,7 @@ export class WsJsonWireConnection implements PrpWireConnection {
   }
 
   close(code = 1000): void {
+    this.#notifyClosing();
     if (
       this.socket.readyState === WebSocket.OPEN ||
       this.socket.readyState === WebSocket.CONNECTING
@@ -137,7 +141,26 @@ export class WsJsonWireConnection implements PrpWireConnection {
     else this.#onClose.add(listener);
   }
 
+  onClosing(listener: () => void): () => void {
+    if (this.#closing || this.#closeReason || this.socket.readyState !== WebSocket.OPEN) {
+      listener();
+      return () => undefined;
+    }
+    this.#onClosing.add(listener);
+    return () => {
+      this.#onClosing.delete(listener);
+    };
+  }
+
+  #notifyClosing(): void {
+    if (this.#closing) return;
+    this.#closing = true;
+    for (const listener of this.#onClosing) listener();
+    this.#onClosing.clear();
+  }
+
   #notifyClose(reason: TransportCloseReason): void {
+    this.#notifyClosing();
     if (this.#closeReason) return;
     this.#closeReason = reason;
     for (const listener of this.#onClose) listener(reason);
@@ -304,17 +327,46 @@ function socketClosed(wire: WsJsonWireConnection): Promise<void> {
 
 async function waitForPrpReady(input: {
   isAuthenticated: () => boolean;
+  whenAuthenticated?: Promise<void>;
   wire: WsJsonWireConnection;
   deadline: number;
   signal: AbortSignal;
 }): Promise<boolean> {
+  if (input.whenAuthenticated) {
+    if (input.signal.aborted || input.wire.socket.readyState !== WebSocket.OPEN) return false;
+    if (input.isAuthenticated()) return true;
+    const remaining = input.deadline - Date.now();
+    if (remaining <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      let stopClosing: (() => void) | undefined;
+      const done = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (onAbort) input.signal.removeEventListener("abort", onAbort);
+        stopClosing?.();
+        resolve(value);
+      };
+      timer = setTimeout(() => done(false), remaining);
+      onAbort = () => done(false);
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      stopClosing = input.wire.onClosing(() => done(false));
+      void input.whenAuthenticated!.then(() =>
+        done(!input.signal.aborted && input.wire.socket.readyState === WebSocket.OPEN && input.isAuthenticated()),
+      );
+      void socketClosed(input.wire).then(() => done(false));
+    });
+  }
   while (
     !input.signal.aborted &&
     input.wire.socket.readyState === WebSocket.OPEN &&
     Date.now() < input.deadline
   ) {
     if (input.isAuthenticated()) return true;
-    await delay(25, input.signal);
+    await delay(5, input.signal);
   }
   return false;
 }
@@ -397,6 +449,7 @@ export function connectRunnerPrpIngress(input: {
         const attachment = input.authority.attachWireConnection(opened.wire);
         const authenticated = await waitForPrpReady({
           isAuthenticated: attachment.isAuthenticated,
+          whenAuthenticated: attachment.whenAuthenticated,
           wire: opened.wire,
           deadline: recoveryDeadline,
           signal: abort.signal,
@@ -500,9 +553,10 @@ export function connectRunnerPrpIngress(input: {
           failureReject(terminal);
           return;
         }
-        const base = RECONNECT_DELAYS_MS[
-          Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)
-        ]!;
+        const delays = readySettled
+          ? RECONNECT_DELAYS_MS
+          : INITIAL_STARTUP_CONNECT_DELAYS_MS;
+        const base = delays[Math.min(attempt, delays.length - 1)]!;
         attempt += 1;
         await delay(Math.max(1, Math.round(base * (0.75 + random() * 0.5))), abort.signal);
       }

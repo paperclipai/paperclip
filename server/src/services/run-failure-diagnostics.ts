@@ -22,6 +22,9 @@ import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js"
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
+import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
+import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { readNativeHarnessRestoreError } from "./native-runtime/native-harness-restore-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -63,12 +66,32 @@ export interface RunFailureReportOptions {
    * could not finish before dispatch, with the same `pending` handshake.
    */
   projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
+  pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a transient pre-dispatch environment
+   * provider failure (`environment_provider_unavailable`), with the same
+   * `pending` handshake.
+   */
+  environmentProviderRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a retryable pre-dispatch remote workspace
+   * restore failure (`remote_workspace_restore_failed`), with the same
+   * `pending` handshake.
+   */
+  remoteWorkspaceRestoreRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
    * (the remote Runner host is still updating), from setup or a pre-turn native
    * failure, with the same `pending` handshake.
    */
   runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The fresh-sandbox retry decision for a native run that failed only because
+   * its predecessor on a reused sandbox could not be retired
+   * (`native_predecessor_retirement_unproven`), with the same `pending`
+   * handshake. No provider work ran; a scheduled retry owns recovery.
+   */
+  predecessorRetirementRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {
@@ -78,6 +101,12 @@ export interface RunFailureException {
   code?: string;
   status?: number;
   requestId?: string;
+  /**
+   * The error opted in with `groupsUncodedCause: true`: its own code names the
+   * failure when the deepest cause carries no code. Reporting then groups by
+   * this code instead of the cause's bare class name.
+   */
+  groupsUncodedCause?: true;
 }
 
 export interface RunFailureDiagnostics {
@@ -225,9 +254,77 @@ export function redactRunFailureSecretValues<T>(input: T, values: readonly strin
       pattern: `(?<![\\p{L}\\p{N}_])${escape(value)}(?![\\p{L}\\p{N}_])` })),
   ].sort((a, b) => b.value.length - a.value.length);
   if (alternatives.length === 0) return input;
-  const pattern = new RegExp(alternatives.map((entry) => entry.pattern).join("|"), "gu");
+  const MAX_CHUNK_PATTERNS = 40;
+  const MAX_CHUNK_CHARS = 12_000;
+  const MAX_SINGLE_REGEX_CHARS = 4_096;
+  const literalFallbacks: string[] = [];
+  const regexChunks: RegExp[] = [];
+  let currentPatterns: string[] = [];
+  let currentChars = 0;
+  const flushChunk = () => {
+    if (currentPatterns.length === 0) return;
+    regexChunks.push(new RegExp(currentPatterns.join("|"), "gu"));
+    currentPatterns = [];
+    currentChars = 0;
+  };
+  for (const entry of alternatives) {
+    if (entry.pattern.length > MAX_SINGLE_REGEX_CHARS) {
+      literalFallbacks.push(entry.value);
+      continue;
+    }
+    if (
+      currentPatterns.length >= MAX_CHUNK_PATTERNS ||
+      (currentPatterns.length > 0 && currentChars + entry.pattern.length + 1 > MAX_CHUNK_CHARS)
+    ) {
+      flushChunk();
+    }
+    currentPatterns.push(entry.pattern);
+    currentChars += entry.pattern.length + 1;
+  }
+  flushChunk();
+  const redactString = (value: string): string => {
+    const spans: Array<[number, number]> = [];
+    for (const pattern of regexChunks) {
+      pattern.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(value)) !== null) {
+        if (match[0].length === 0) {
+          pattern.lastIndex += 1;
+          continue;
+        }
+        spans.push([match.index, match.index + match[0].length]);
+      }
+    }
+    for (const literal of literalFallbacks) {
+      let fromIndex = 0;
+      while (fromIndex <= value.length - literal.length) {
+        const idx = value.indexOf(literal, fromIndex);
+        if (idx === -1) break;
+        spans.push([idx, idx + literal.length]);
+        fromIndex = idx + literal.length;
+      }
+    }
+    if (spans.length === 0) return value;
+    spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    let out = "";
+    let cursor = 0;
+    let [curStart, curEnd] = spans[0]!;
+    for (let i = 1; i < spans.length; i += 1) {
+      const [nextStart, nextEnd] = spans[i]!;
+      if (nextStart < curEnd) {
+        if (nextEnd > curEnd) curEnd = nextEnd;
+      } else {
+        out += value.slice(cursor, curStart) + REDACTED_EVENT_VALUE;
+        cursor = curEnd;
+        curStart = nextStart;
+        curEnd = nextEnd;
+      }
+    }
+    out += value.slice(cursor, curStart) + REDACTED_EVENT_VALUE + value.slice(curEnd);
+    return out;
+  };
   const redact = (value: unknown): unknown => {
-    if (typeof value === "string") return value.replace(pattern, () => REDACTED_EVENT_VALUE);
+    if (typeof value === "string") return redactString(value);
     if (Array.isArray(value)) return value.map(redact);
     if (value && typeof value === "object") {
       return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redact(entry)]));
@@ -271,6 +368,28 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.remoteRunnerRecoveryReason = remoteRunnerRecovery.reason;
     if (remoteRunnerRecovery.runnerLifecycle) execution.remoteRunnerLifecycle = remoteRunnerRecovery.runnerLifecycle;
     if (remoteRunnerRecovery.runnerSettled !== undefined) execution.remoteRunnerSettled = remoteRunnerRecovery.runnerSettled;
+    const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
+    if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
+  }
+  const supervisorBusy = readNativeSupervisorBusyError(options.error);
+  if (supervisorBusy) {
+    execution.nativeSupervisorBusyStage = supervisorBusy.stage;
+    execution.nativeSupervisorBusyOwner = supervisorBusy.owner;
+    if (supervisorBusy.reasons.length) execution.nativeSupervisorBusyReasons = supervisorBusy.reasons.join(",");
+  }
+  const stagedAttachment = readNativeStagedAttachmentError(options.error) ??
+    readNativeStagedAttachmentError(options.nativeCloseFailure);
+  if (stagedAttachment) {
+    execution.nativeStagedAttachmentCheck = stagedAttachment.check;
+    if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
+  }
+  const harnessRestore = readNativeHarnessRestoreError(options.error) ??
+    readNativeHarnessRestoreError(options.nativeCloseFailure);
+  if (harnessRestore) {
+    execution.nativeHarnessRestoreLimit = harnessRestore.limit;
+    execution.nativeHarnessRestorePhase = harnessRestore.phase;
+    execution.nativeHarnessRestoreReceivedBytes = harnessRestore.receivedBytes;
+    if (harnessRestore.byteSize !== null) execution.nativeHarnessRestoreByteSize = harnessRestore.byteSize;
   }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {
@@ -447,6 +566,7 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;
     const requestId = read(error, "requestId") ?? read(error, "request_id");
     if (typeof requestId === "string") entry.requestId = requestId;
+    if (entry.code !== undefined && read(error, "groupsUncodedCause") === true) entry.groupsUncodedCause = true;
     if (Object.keys(entry).length > 0) exceptions.push(entry);
     else break;
     error = read(error, "cause");
@@ -482,7 +602,7 @@ export function sanitizeRunFailureDiagnostics(raw: RunFailureDiagnostics): RunFa
       typeof value === "string" ? text(value, `${prefix}.${key}`, limits[key] ?? 200) : value,
     ]));
   return {
-    execution: context(raw.execution, "execution"),
+    execution: context(raw.execution, "execution", { remoteRunnerFreshRelaunchRefusedBy: 1024, nativeStagedAttachmentRefusedBy: 1024 }),
     adapter: context(raw.adapter, "adapter", { causeMessage: 2048, stackPreview: 8192 }),
     provider: context(raw.provider, "provider", { title: 4096, details: 12288 }),
     exceptions: raw.exceptions.map((entry, i) => context(entry as Context, `exceptions.${i}`, { message: 2048, stack: 8192 })),

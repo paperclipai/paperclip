@@ -16,7 +16,7 @@ import { authorizeInstructionCommit, authorizeInstructionRead } from "./agent-in
 import { assertInstructionPathSafe, instructionPath, instructionBytes, materializeInstructionBytes, readInstructionBytes, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, type PreparedAgentFileObjects } from "./agent-file-durability.js";
+import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Agent = typeof agents.$inferSelect;
@@ -266,10 +266,21 @@ export function agentFileStore(db: Db) {
     download: async (companyId: string, agentId: string, relative: string, actor: AuthorizationActor) => {
       const opened: { file: Awaited<ReturnType<typeof openAgentFile>> } = { file: null };
       try {
-        const file = await locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
-          opened.file = await openAgentFile(root, instructionPath(relative));
-          return opened.file;
-        });
+        const normalizedRelative = instructionPath(relative);
+        const file = await withSharedAgentFileProjectionRead(
+          db,
+          { companyId, id: agentId },
+          (agent) => (agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null),
+          async (tx, agent, root) => {
+            await authorizeInstructionRead(tx, actor, agent);
+            opened.file = await openAgentFile(root, normalizedRelative);
+            return opened.file;
+          },
+          () => locked(companyId, agentId, actor, false, async (_tx, _agent, root) => {
+            opened.file = await openAgentFile(root, normalizedRelative);
+            return opened.file;
+          }),
+        );
         // Transfer outside the database lock. The open descriptor pins the file
         // across concurrent atomic replacements; end bounds concurrent growth.
         if (!file) return null;
@@ -438,7 +449,7 @@ export function agentFileStore(db: Db) {
         }
         assertDirectorySize(total, finalEntries.size);
         const entryBefore = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
-        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root,
+        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root, checkRepositories: false,
           ...(input.checkpoint ? { snapshots: { source: incoming, current } } : {}) });
         // A run that changed the saved instruction entry saved it: name the entry
         // and its resulting bytes so instruction history can show this save.

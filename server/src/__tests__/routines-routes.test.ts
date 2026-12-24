@@ -99,14 +99,18 @@ const trigger = {
 
 const mockRoutineService = vi.hoisted(() => ({
   list: vi.fn(),
+  listAutocomplete: vi.fn(),
   get: vi.fn(),
   getDetail: vi.fn(),
   getDescriptionDocument: vi.fn(),
   update: vi.fn(),
   create: vi.fn(),
   listRevisions: vi.fn(),
+  listRevisionsForRoutine: vi.fn(),
+  getRevisionDiffForRoutine: vi.fn(),
   restoreRevision: vi.fn(),
   listRuns: vi.fn(),
+  listRunsForRoutine: vi.fn(),
   createTrigger: vi.fn(),
   getTrigger: vi.fn(),
   updateTrigger: vi.fn(),
@@ -143,6 +147,9 @@ function registerModuleMocks() {
       const membership = req.actor.onBehalfOfMemberships?.find((item) => item.companyId === companyId && item.status === "active");
       return membership ? { userId: req.actor.onBehalfOfUserId, role: membership.membershipRole ?? null } : null;
     },
+    resolveAgentRequestTrust: async () => ({ kind: "standard" as const }),
+    isRoutineReadableByRequest: async () => true,
+    assertAgentCanMutateRoutines: async () => undefined,
   }));
 
   vi.doMock("@paperclipai/shared/telemetry", () => ({
@@ -223,11 +230,15 @@ describe("routine routes", () => {
     vi.clearAllMocks();
     mockGetTelemetryClient.mockReturnValue({ track: vi.fn() });
     mockRoutineService.list.mockResolvedValue([routine]);
+    mockRoutineService.listAutocomplete.mockResolvedValue([
+      { id: routine.id, title: routine.title, status: routine.status },
+    ]);
     mockRoutineService.create.mockResolvedValue(routine);
     mockRoutineService.get.mockResolvedValue(routine);
     mockRoutineService.getTrigger.mockResolvedValue(trigger);
     mockRoutineService.update.mockResolvedValue({ ...routine, assigneeAgentId: otherAgentId });
     mockRoutineService.listRevisions.mockResolvedValue([revision]);
+    mockRoutineService.listRevisionsForRoutine.mockResolvedValue([revision]);
     mockRoutineService.restoreRevision.mockResolvedValue({
       routine,
       revision: { ...revision, revisionNumber: 2, restoredFromRevisionId: revision.id },
@@ -364,8 +375,24 @@ describe("routine routes", () => {
     const res = await request(app).get(`/api/routines/${routineId}/revisions`);
 
     expect(res.status).toBe(200);
-    expect(mockRoutineService.listRevisions).toHaveBeenCalledWith(routineId);
+    expect(mockRoutineService.listRevisionsForRoutine).toHaveBeenCalledWith(routine);
     expect(res.body[0]).toMatchObject({ id: revisionId, revisionNumber: 1 });
+  });
+
+  it("forwards routine scope when listing routine runs", async () => {
+    mockRoutineService.listRunsForRoutine.mockResolvedValue([]);
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/routines/${routineId}/runs?limit=15`);
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.listRunsForRoutine).toHaveBeenCalledWith(routine, 15);
   });
 
   it("creates, replies to, and resolves routine description annotation threads", async () => {
@@ -460,6 +487,7 @@ describe("routine routes", () => {
     const res = await request(app).get(`/api/routines/${routineId}/revisions`);
 
     expect(res.status).toBe(404);
+    expect(mockRoutineService.listRevisionsForRoutine).not.toHaveBeenCalled();
     expect(mockRoutineService.listRevisions).not.toHaveBeenCalled();
   });
 
@@ -496,6 +524,7 @@ describe("routine routes", () => {
     const res = await request(app).get(`/api/routines/${routineId}/revisions`);
 
     expect(res.status).toBe(403);
+    expect(mockRoutineService.listRevisionsForRoutine).not.toHaveBeenCalled();
     expect(mockRoutineService.listRevisions).not.toHaveBeenCalled();
   });
 
@@ -514,6 +543,7 @@ describe("routine routes", () => {
       agentId,
       userId: null,
       runId: "88888888-8888-4888-8888-888888888888",
+      requester: expect.objectContaining({ type: "agent", agentId }),
     });
     expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       action: "routine.revision_restored",
@@ -801,5 +831,143 @@ describe("routine routes", () => {
       });
       throw error;
     }
+  });
+
+  it("uses the lightweight autocomplete projection when view=autocomplete is requested", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines?view=autocomplete`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([{ id: routineId, title: "Daily routine", status: "active" }]);
+    expect(mockRoutineService.listAutocomplete).toHaveBeenCalledWith(companyId, { ownerUserId: undefined });
+    expect(mockRoutineService.list).not.toHaveBeenCalled();
+  });
+
+  it("keeps the default full routine list when view is omitted", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines`);
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.list).toHaveBeenCalledWith(companyId, { ownerUserId: undefined });
+    expect(mockRoutineService.listAutocomplete).not.toHaveBeenCalled();
+  });
+
+  it("rejects unknown view values with 400", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines?view=unknown`);
+
+    expect(res.status).toBe(400);
+    expect(mockRoutineService.list).not.toHaveBeenCalled();
+    expect(mockRoutineService.listAutocomplete).not.toHaveBeenCalled();
+  });
+
+  it("enforces company access on view=autocomplete", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["99999999-9999-4999-8999-999999999999"],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines?view=autocomplete`);
+
+    expect(res.status).toBe(403);
+    expect(mockRoutineService.listAutocomplete).not.toHaveBeenCalled();
+  });
+
+  it("returns revision diff with lookups and viewer canRestore on GET /routines/:id/revisions/:revisionId/diff", async () => {
+    const baseRevisionId = "88888888-8888-4888-8888-888888888888";
+    mockRoutineService.getRevisionDiffForRoutine.mockResolvedValue({
+      baseRevision: null,
+      targetRevision: revision,
+      lookups: {
+        agents: { [agentId]: "Codie" },
+        projects: { [projectId]: "Paperclip" },
+        secrets: {},
+      },
+    });
+    mockAccessService.canUser.mockResolvedValue(true);
+
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, status: "active", membershipRole: "member" }],
+    });
+
+    const res = await request(app).get(
+      `/api/routines/${routineId}/revisions/${revisionId}/diff?baseRevisionId=${baseRevisionId}`,
+    );
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.getRevisionDiffForRoutine).toHaveBeenCalledWith(
+      routine,
+      revisionId,
+      baseRevisionId,
+    );
+    expect(res.body.routine).toEqual({
+      id: routineId,
+      companyId,
+      title: "Daily routine",
+      status: "active",
+      latestRevisionId: revisionId,
+      latestRevisionNumber: 1,
+      canRestore: true,
+    });
+    expect(res.body.lookups.agents[agentId]).toBe("Codie");
+  });
+
+  it("conceals revision diff with 404 across company boundaries", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["99999999-9999-4999-8999-999999999999"],
+    });
+
+    const res = await request(app).get(`/api/routines/${routineId}/revisions/${revisionId}/diff`);
+
+    expect(res.status).toBe(404);
+    expect(mockRoutineService.getRevisionDiffForRoutine).not.toHaveBeenCalled();
+  });
+
+  it("forbids unrelated company agents from reading revision diffs", async () => {
+    const app = await createApp({
+      type: "agent",
+      agentId: "77777777-7777-4777-8777-777777777777",
+      companyId,
+      source: "agent_key",
+      runId: "run-other",
+    });
+
+    const res = await request(app).get(`/api/routines/${routineId}/revisions/${revisionId}/diff`);
+
+    expect(res.status).toBe(403);
+    expect(mockRoutineService.getRevisionDiffForRoutine).not.toHaveBeenCalled();
   });
 });

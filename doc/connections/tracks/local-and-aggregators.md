@@ -20,7 +20,8 @@ Paperclip combines native `AppDefinition` entries with public aggregator snapsho
 ### Precedence & Discovery Rules
 - **Native definitions always win** over aggregator routes in both `connections_search` and the Connectors gallery — including native definitions that are temporarily hidden or unavailable on the instance.
 - When adding a **new native connector** for a service that previously appeared via Composio or Arcade:
-  - Confirm the slug and aliases align cleanly so native Connect offers take precedence, while any already-connected imported Composio/Arcade accounts remain visible under the canonical app card as **Via "<saved connection name>"**.
+  - Never advertise a duplicate aggregator card alongside a native connector. Confirm the slug and aliases align in `packages/shared/src/aggregator-app-catalog.ts` so native Connect offers suppress the Composio/Arcade entry (the only standing exception is legacy Google / Google Workspace coexistence), while any already-connected imported Composio/Arcade accounts remain visible under the canonical app card as **Via "<saved connection name>"**.
+  - Run `packages/shared/src/aggregator-app-catalog.test.ts` to verify deduplication.
   - Native onboarding appears under **Paperclip** and **All**; provider filters only include native cards that actually have accounts managed by that provider.
 - When **deferring a native connector** and relying on an aggregator instead:
   - Verify the service in the aggregator's official public catalog before updating `packages/shared/src/connection-routing.ts` (update only that app's verification date and aliases).

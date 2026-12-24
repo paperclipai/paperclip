@@ -1,4 +1,5 @@
 import { publicationTransportOrderKey } from "./order.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import { publicationSummary } from "../activity.js";
 import { fileTransferProjectionColumns } from "../microsoft-teams/file-transfer-projection.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
@@ -16,17 +17,20 @@ import type { EndpointRecord } from "../runtime-types.js";
 import type { createTeamsFileAuthority } from "../microsoft-teams/file-transfer-authority.js";
 import type { createChatPublicationQueue } from "./queue.js";
 import type { createSlackBoardMessages } from "../slack/board-messages.js";
+import type { createTeamsBoardMessages } from "../microsoft-teams/board-messages.js";
 import type { createTeamsBoardSendPreparation } from "../microsoft-teams/board-send-preparation.js";
 import { stageSlackBoardSend } from "../slack/board-send.js";
+import { stageTeamsBoardSend } from "../microsoft-teams/board-send.js";
 type RequestOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
   stageTeamsBoardFileIntent: ReturnType<typeof createTeamsFileAuthority>["stageTeamsBoardFileIntent"];
   processPendingSlackBoardMessages: ReturnType<typeof createSlackBoardMessages>["processPendingSlackBoardMessages"];
+  processPendingTeamsBoardMessages: ReturnType<typeof createTeamsBoardMessages>["processPendingTeamsBoardMessages"];
   processPendingPublications: ReturnType<typeof createChatPublicationQueue>["processPendingPublications"];
   prepareTeamsBoardSend: ReturnType<typeof createTeamsBoardSendPreparation>["prepareTeamsBoardSend"];
 };
 export function createChatPublicationRequests(db: Db, options: RequestOptions) {
-  const { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingPublications, prepareTeamsBoardSend } = options;
+  const { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingPublications, prepareTeamsBoardSend } = options;
   async function getPublicationBatchStatus(
     endpointId: string,
     conversationId: string,
@@ -106,7 +110,7 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
     if (emailBoundary?.endpoint.publicationMode === "explicit")
       throw badRequest("Use an explicit email send action");
     const conversation = await db
-      .select()
+      .select(chatConversationColumnsWithoutGuidance)
       .from(chatConversations)
       .where(
         and(
@@ -334,6 +338,17 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
         return { rejection: rejectionDetails(invalidIds) };
       }
       if (emailBoundary?.endpoint.provider === "slack") { return stageSlackBoardSend(tx, { conversation, comment, idempotencyKey, endpointId, conversationId, attachmentIds }); }
+      if (emailBoundary?.endpoint.provider === "microsoft-teams") {
+        return stageTeamsBoardSend(tx, {
+          conversation,
+          comment,
+          idempotencyKey,
+          endpointId,
+          conversationId,
+          attachmentIds,
+          stageTeamsBoardFileIntent,
+        });
+      }
       const attachedFiles = attachmentIds.length
         ? await tx
           .select({
@@ -436,6 +451,7 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
       );
     }
     if (emailBoundary?.endpoint.provider === "slack") await processPendingSlackBoardMessages();
+    if (emailBoundary?.endpoint.provider === "microsoft-teams") await processPendingTeamsBoardMessages();
     await processPendingPublications();
     const batch = publication.commentId
       ? await db

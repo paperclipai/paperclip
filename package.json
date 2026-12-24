@@ -99,7 +99,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.62.1",
-    "agentmail": "^0.5.31",
+    "agentmail": "^0.5.61",
     "cross-env": "^10.1.0",
     "esbuild": "^0.28.2",
     "oxc-parser": "0.127.0",
@@ -130,7 +130,7 @@
     },
     "overrides": {
       "@agentclientprotocol/codex-acp@1.6.2>@openai/codex": "0.177.4",
-      "@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk": "0.3.328",
+      "@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk": "0.3.354",
       "rollup": ">=4.59.0",
       "react": "^19.2.8",
       "react-dom": "^19.2.8",
@@ -158,7 +158,8 @@
       "qs@>=6.0.0 <6.16.1": "6.17.1",
       "ws@>=8.0.0 <9.0.0": "8.23.1",
       "@azure/msal-node@<7.1.0": "^7.1.0",
-      "form-data@>=4.0.0 <4.0.6": "^4.0.6"
+      "form-data@>=4.0.0 <4.0.6": "^4.0.6",
+      "better-auth>drizzle-kit": "-"
     }
   }
 }

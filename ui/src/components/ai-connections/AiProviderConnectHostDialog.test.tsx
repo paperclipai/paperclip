@@ -1,0 +1,430 @@
+// @vitest-environment jsdom
+import { act, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AiConnectionBinding } from "@paperclipai/shared";
+import {
+  AI_PROVIDER_CONNECT_EVENT,
+  AiProviderConnectHostDialog,
+  type ConnectAiProviderEventDetail,
+} from "./AiProviderConnectHostDialog";
+
+const mockAdaptersList = vi.fn();
+const mockAiConnectionsList = vi.fn();
+const mockAgentsList = vi.fn();
+
+vi.mock("@/api/adapters", () => ({
+  adaptersApi: {
+    list: () => mockAdaptersList(),
+  },
+}));
+
+vi.mock("@/api/ai-connections", () => ({
+  aiConnectionsApi: {
+    list: () => mockAiConnectionsList(),
+  },
+}));
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    list: (...args: unknown[]) => mockAgentsList(...args),
+  },
+}));
+
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => false,
+}));
+
+vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
+  useCloudHarnessPolicy: () => ({
+    isCloudHarnessAllowed: () => true,
+  }),
+}));
+
+let capturedCredentialProps: {
+  companyId?: string;
+  provider?: string;
+  environmentId?: string;
+  loginAgentId?: string;
+  agentIds?: string[];
+  ownership?: string;
+  onOtherModels?: () => void;
+  onComplete?: (result: { connectionId: string; grantId: string; method: "subscription" | "api_key" }) => void;
+} = {};
+
+let capturedGatewayProps: {
+  companyId?: string;
+  agentId?: string;
+  environmentId?: string;
+} = {};
+
+let credentialMountCount = 0;
+
+vi.mock("./AiConnectionCredentialStep", () => ({
+  AiConnectionCredentialStep: (props: typeof capturedCredentialProps) => {
+    capturedCredentialProps = props;
+    const [mountNumber] = useState(() => ++credentialMountCount);
+    return (
+      <div data-testid="mock-credential-step" data-mount-number={String(mountNumber)} data-provider={props.provider}>
+        <button
+          type="button"
+          onClick={() =>
+            props.onComplete?.({
+              connectionId: "conn-new-1",
+              grantId: "grant-new-1",
+              method: "subscription",
+            })
+          }
+        >
+          Complete Auth
+        </button>
+        <button type="button" onClick={() => props.onOtherModels?.()}>
+          Other Models
+        </button>
+      </div>
+    );
+  },
+}));
+
+vi.mock("../onboarding/OnboardingGatewaySetup", () => ({
+  OnboardingCloudProviderSetup: (props: {
+    companyId: string;
+    agentId?: string;
+    environmentId?: string;
+    onComplete: (binding: Exclude<AiConnectionBinding, { mode: "responsible_user" }>) => void;
+  }) => {
+    capturedGatewayProps = props;
+    return (
+      <button
+        type="button"
+        data-testid="mock-gateway-setup"
+        onClick={() =>
+          props.onComplete({
+            provider: "openrouter",
+            method: "api_key",
+            mode: "shared",
+            connectionId: "conn-gw-1",
+            grantId: "grant-gw-1",
+          })
+        }
+      >
+        Use Microsoft Foundry, Bedrock, or another model gateway
+      </button>
+    );
+  },
+}));
+
+vi.mock("./AiProviderSetup", () => ({
+  AiProviderSetup: () => <div data-testid="mock-fallback-provider-setup" />,
+}));
+
+describe("AiProviderConnectHostDialog", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+  let queryClient: QueryClient;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    capturedCredentialProps = {};
+    capturedGatewayProps = {};
+    credentialMountCount = 0;
+    mockAgentsList.mockResolvedValue([
+      {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Ada",
+        defaultEnvironmentId: "env-agent-1",
+      },
+    ]);
+    mockAdaptersList.mockResolvedValue([
+      { type: "claude_local", disabled: false },
+      { type: "codex_local", disabled: false },
+      { type: "grok_local", disabled: false },
+      { type: "antigravity_runtime", disabled: false },
+    ]);
+    mockAiConnectionsList.mockResolvedValue({
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [],
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+    vi.clearAllMocks();
+  });
+
+  async function flushQueries() {
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+  }
+
+  function renderDialog() {
+    return act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AiProviderConnectHostDialog />
+        </QueryClientProvider>,
+      );
+    });
+  }
+
+  it("reuses Step 2 ModelSourceTiles + AiConnectionCredentialStep on paperclip:connect-ai-provider and runs onConnected", async () => {
+    await renderDialog();
+    expect(document.body.querySelector("[role='radiogroup']")).toBeNull();
+
+    const onConnected = vi.fn(async () => ({
+      title: "Model provider connected",
+      description: "Updated Ada to use your new model provider.",
+    }));
+    const onClose = vi.fn();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            title: "Connect a model",
+            description: "Paperclip works with your subscription or API keys.",
+            agentIds: ["agent-1"],
+            onConnected,
+            onClose,
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Connect a model");
+    expect(document.body.textContent).toContain("Claude");
+    expect(document.body.textContent).toContain("OpenAI");
+    expect(document.body.querySelector("[data-testid='mock-gateway-setup']")).not.toBeNull();
+    expect(capturedGatewayProps.agentId).toBe("agent-1");
+    expect(capturedGatewayProps.environmentId).toBe("env-agent-1");
+
+    // Pick Claude tile -> transitions to AiConnectionCredentialStep (ProviderAuthStep).
+    const claudeTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement | undefined;
+    expect(claudeTile).toBeDefined();
+    await act(async () => {
+      claudeTile!.click();
+    });
+
+    expect(document.body.querySelector("[data-testid='mock-credential-step']")).not.toBeNull();
+    expect(capturedCredentialProps.companyId).toBe("company-1");
+    expect(capturedCredentialProps.provider).toBe("anthropic");
+    expect(capturedCredentialProps.environmentId).toBe("env-agent-1");
+    expect(capturedCredentialProps.loginAgentId).toBe("agent-1");
+    expect(capturedCredentialProps.ownership).toBe("shared");
+
+    const completeBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Complete Auth"),
+    );
+    await act(async () => {
+      completeBtn!.click();
+    });
+
+    expect(onConnected).toHaveBeenCalledWith({
+      provider: "anthropic",
+      method: "subscription",
+      mode: "shared",
+      connectionId: "conn-new-1",
+      grantId: "grant-new-1",
+    });
+    expect(document.body.textContent).toContain("Model provider connected");
+    expect(document.body.textContent).toContain("Updated Ada to use your new model provider.");
+
+    const doneBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Done",
+    );
+    await act(async () => {
+      doneBtn!.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector("[role='dialog']")).toBeNull();
+  });
+
+  it("supports connecting via OnboardingCloudProviderSetup and retries onConnected failures", async () => {
+    await renderDialog();
+
+    let attempts = 0;
+    const onConnected = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("Temporary network error");
+      }
+      return { title: "Recovered" };
+    });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            onConnected,
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    const gatewayBtn = document.body.querySelector("[data-testid='mock-gateway-setup']") as HTMLButtonElement;
+    await act(async () => {
+      gatewayBtn.click();
+    });
+
+    expect(document.body.textContent).toContain("Could not finish updating your agent");
+    expect(document.body.textContent).toContain("Temporary network error");
+
+    const retryBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Try again"),
+    );
+    await act(async () => {
+      retryBtn!.click();
+    });
+
+    expect(onConnected).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain("Recovered");
+  });
+
+  it("ignores stale onComplete callbacks from an unmounted or replaced request", async () => {
+    await renderDialog();
+
+    const firstOnConnected = vi.fn(async () => ({ title: "Stale completion" }));
+    const secondOnConnected = vi.fn(async () => ({ title: "Fresh completion" }));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            title: "First request",
+            onConnected: firstOnConnected,
+          },
+        }),
+      );
+    });
+    await flushQueries();
+    const claudeTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      claudeTile.click();
+    });
+    const staleOnComplete = capturedCredentialProps.onComplete;
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-2",
+            title: "Second request",
+            onConnected: secondOnConnected,
+          },
+        }),
+      );
+    });
+
+    await act(async () => {
+      staleOnComplete?.({
+        connectionId: "conn-stale",
+        grantId: "grant-stale",
+        method: "api_key",
+      });
+    });
+
+    expect(firstOnConnected).not.toHaveBeenCalled();
+    expect(secondOnConnected).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Second request");
+  });
+
+  it("waits for connection permissions before rendering Step 2 tiles and retries when loading permissions fails", async () => {
+    let resolveAccounts!: (value: unknown) => void;
+    mockAiConnectionsList.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAccounts = resolve;
+        }),
+    );
+
+    await renderDialog();
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    // Must remain in loading state while accountsQuery is pending so sign-in cannot start with stale personal ownership.
+    expect(document.body.querySelector("[role='status']")).not.toBeNull();
+    expect(document.body.querySelector("button[role='radio']")).toBeNull();
+
+    resolveAccounts({
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [],
+    });
+    await flushQueries();
+
+    const claudeTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement | undefined;
+    expect(claudeTile).toBeDefined();
+    await act(async () => {
+      claudeTile!.click();
+    });
+    expect(capturedCredentialProps.ownership).toBe("shared");
+
+    // Verify error + retry recovery when accountsQuery fails.
+    mockAiConnectionsList
+      .mockRejectedValueOnce(new Error("Permissions endpoint offline"))
+      .mockResolvedValueOnce({
+        canManageConnections: true,
+        connections: [],
+        pluginProviders: [],
+      });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-2",
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Could not load model connection permissions");
+    const retryBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Try again"),
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Claude");
+  });
+});

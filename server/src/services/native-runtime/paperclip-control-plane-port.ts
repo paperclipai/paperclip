@@ -28,6 +28,7 @@ import type {
   ReplayControlPlaneEventsInput,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  nativeRunnerCheckpointError,
   normalizePrpResultSignals,
   validatePrpEvent,
   validatePrpStructuredRunResult,
@@ -50,6 +51,7 @@ import {
   extractRunPlatformDiagnosticsFromEvent,
   recordRunPlatformDiagnostics,
 } from "../run-platform-diagnostics.js";
+import { applyDeferredFoundryMcpCompletion } from "./foundry-mcp-completion.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -130,6 +132,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
+  #eventPersistenceTail: Promise<void> = Promise.resolve();
+  #pendingEventPersistenceCount = 0;
   /**
    * Text deltas commit in batches. A caller may start the next append before
    * a delta's receipt settles; the receipt settles after its batch commits.
@@ -192,31 +196,49 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     options?.signal.throwIfAborted();
   }
 
+  async #waitWhilePending(
+    hasPending: () => boolean,
+    nextBatch: () => Promise<unknown>,
+    abortMessage: string,
+    options?: { signal?: AbortSignal; onStep?: () => void },
+  ): Promise<void> {
+    options?.onStep?.();
+    if (!hasPending()) return;
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    let removeAbort = () => {};
+    const aborted = new Promise<never>((_resolve, reject) => {
+      if (!signal) return;
+      const abort = () => reject(signal.reason ?? new Error(abortMessage));
+      signal.addEventListener("abort", abort, { once: true });
+      removeAbort = () => signal.removeEventListener("abort", abort);
+      if (signal.aborted) abort();
+    });
+    void aborted.catch(() => {});
+    try {
+      while (hasPending()) {
+        await Promise.race([nextBatch(), aborted]);
+        options?.onStep?.();
+      }
+    } finally {
+      removeAbort();
+    }
+    options?.onStep?.();
+  }
+
   async #settleDeferredObservers(options?: { signal: AbortSignal }): Promise<void> {
     const assertActive = () => {
       this.#assertActive(options);
       if (this.#deferredObserverFailure) throw this.#deferredObserverFailure.error;
     };
-    assertActive();
-    if (this.#deferredEventObservers.size === 0) return;
-    const signal = options?.signal;
-    let removeAbort = () => {};
-    const aborted = new Promise<never>((_resolve, reject) => {
-      if (!signal) return;
-      const abort = () => reject(signal.reason ?? new Error("native event observation aborted"));
-      signal.addEventListener("abort", abort, { once: true });
-      removeAbort = () => signal.removeEventListener("abort", abort);
-      if (signal.aborted) abort();
-    });
-    try {
-      // Aborting a checkpoint revokes its writes, not already-owned accounting
-      // or output observation. Each retained promise remains observed below.
-      while (this.#deferredEventObservers.size > 0) {
-        await Promise.race([Promise.all([...this.#deferredEventObservers.values()]), aborted]);
-        assertActive();
-      }
-    } finally { removeAbort(); }
-    assertActive();
+    // Aborting a checkpoint revokes its writes, not already-owned accounting
+    // or output observation. Each retained promise remains observed below.
+    await this.#waitWhilePending(
+      () => this.#deferredEventObservers.size > 0,
+      () => Promise.all([...this.#deferredEventObservers.values()]),
+      "native event observation aborted",
+      { signal: options?.signal, onStep: assertActive },
+    );
   }
 
   #matchesPersistedBinding(run: Pick<typeof heartbeatRuns.$inferSelect,
@@ -365,7 +387,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         .then((rows) => rows[0] ?? null);
       const run = selected?.run;
       this.#assertActive(options);
-      if (owner && !selected) throw new Error("native_runner_checkpoint_owner_lost");
+      if (owner && !selected) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       if (!run || !this.#matchesPersistedBinding(run)) {
         throw new Error("native_session_checkpoint_binding_mismatch");
       }
@@ -519,6 +541,31 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     };
   }
 
+  #enqueueEventPersistence(event: PrpEvent, startedAtMs: number, endedAtMs: number): void {
+    const observer = this.#onEventPersistence;
+    if (!observer) return;
+    this.#pendingEventPersistenceCount += 1;
+    const next = this.#eventPersistenceTail.then(async () => {
+      try {
+        await observer(event, startedAtMs, endedAtMs);
+      } catch {
+      } finally {
+        this.#pendingEventPersistenceCount -= 1;
+      }
+    });
+    this.#eventPersistenceTail = next;
+    void next;
+  }
+
+  async flushEventPersistenceObservers(options?: { signal?: AbortSignal }): Promise<void> {
+    await this.#waitWhilePending(
+      () => this.#pendingEventPersistenceCount > 0,
+      () => this.#eventPersistenceTail,
+      "native event persistence observation aborted",
+      { signal: options?.signal, onStep: () => options?.signal?.throwIfAborted() },
+    );
+  }
+
   async #observePersistedEvent(
     event: PrpEvent,
     persisted: AppendHeartbeatRunEventResult,
@@ -526,7 +573,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     persistenceEndedAt: number,
     committedAtMs: number,
   ): Promise<void> {
-    try { await this.#onEventPersistence?.(event, persistenceStartedAt, persistenceEndedAt); } catch {}
+    this.#enqueueEventPersistence(event, persistenceStartedAt, persistenceEndedAt);
     if (persisted.disposition === "committed") {
       recordRunEventCommitted(event.emittedAt, committedAtMs);
       try {
@@ -709,6 +756,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
+    if (this.#pendingEventPersistenceCount > 0) await this.flushEventPersistenceObservers(options);
     value = redactRunnerApiPayloads(this.#identityRedactor.redact(value));
     if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
     // Capture compatibility diagnostics before canonical validation removes
@@ -722,18 +770,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (validated.result.reportedWorkDisposition !== value.terminal.reportedWorkDisposition) {
       throw new Error("native_result_terminal_disposition_mismatch");
     }
-    const canonical = {
-      binding: this.#binding,
-      result: validated.result,
-      terminal: value.terminal,
-      turnId: value.turnId ?? null,
-    };
-    const canonicalSha256 = nativeSha256(canonical);
-    const serverFingerprint = nativeSha256({
-      runId: this.#binding.runId,
-      completionContractSha256: this.#binding.completionContractSha256,
-      canonicalSha256,
-    });
 
     const insertedResult = await this.#db.transaction(async (tx) => {
       // Status commit and snapshot publication lock coordinator → issue → run.
@@ -757,6 +793,37 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         await validateNativeRunnerCheckpointOwner(tx, recovery.owner, { ...owner, now: clock.now }, false);
       }
 
+      const deferredCompletion = applyDeferredFoundryMcpCompletion(run.resultJson, {
+        result: validated.result,
+        terminal: value.terminal,
+      });
+      let committedResult = validated.result;
+      let committedTerminal = value.terminal;
+      if (deferredCompletion.changed) {
+        const revalidated = validatePrpStructuredRunResult(deferredCompletion.result);
+        if (!revalidated.ok) {
+          throw new Error(`native_result_schema_invalid:${revalidated.issues[0]?.message ?? "unknown"}`);
+        }
+        assertTerminal(deferredCompletion.terminal);
+        if (revalidated.result.reportedWorkDisposition !== deferredCompletion.terminal.reportedWorkDisposition) {
+          throw new Error("native_result_terminal_disposition_mismatch");
+        }
+        committedResult = revalidated.result;
+        committedTerminal = deferredCompletion.terminal;
+      }
+      const canonical = {
+        binding: this.#binding,
+        result: committedResult,
+        terminal: committedTerminal,
+        turnId: value.turnId ?? null,
+      };
+      const canonicalSha256 = nativeSha256(canonical);
+      const serverFingerprint = nativeSha256({
+        runId: this.#binding.runId,
+        completionContractSha256: this.#binding.completionContractSha256,
+        canonicalSha256,
+      });
+
       const callerConditions = [eq(nativeRunResults.serverFingerprint, serverFingerprint)];
       if (value.callerResultId) callerConditions.push(eq(nativeRunResults.callerResultId, value.callerResultId));
       if (value.callerDedupeKey) callerConditions.push(eq(nativeRunResults.callerDedupeKey, value.callerDedupeKey));
@@ -769,14 +836,14 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         return false;
       }
       if (owner?.resultId) throw new Error("structured_result_replay_conflict");
-      const acceptedOutcome = value.terminal.runTerminalState === "failed" && value.terminal.reportedWorkDisposition === "done"
-        ? deriveNativeAcceptedOutcome({ terminal: value.terminal,
-          ...await readPersistedNativeFailureEvidence(tx as unknown as Db, run, value.turnId ?? null, value.terminal) })
+      const acceptedOutcome = committedTerminal.runTerminalState === "failed" && committedTerminal.reportedWorkDisposition === "done"
+        ? deriveNativeAcceptedOutcome({ terminal: committedTerminal,
+          ...await readPersistedNativeFailureEvidence(tx as unknown as Db, run, value.turnId ?? null, committedTerminal) })
         : null;
-      const effectiveTerminal = applyNativeAcceptedOutcome(acceptedOutcome, value.terminal);
+      const effectiveTerminal = applyNativeAcceptedOutcome(acceptedOutcome, committedTerminal);
       const resultJson = {
-        result: validated.result,
-        terminal: value.terminal,
+        result: committedResult,
+        terminal: committedTerminal,
         ...(acceptedOutcome ? { [NATIVE_ACCEPTED_OUTCOME_KEY]: acceptedOutcome } : {}),
         normalizationDiagnostics: {
           ignoredAttentionRequests: normalizationDiagnostics.ignoredAttentionRequests,
@@ -824,10 +891,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           ...record(run.resultJson),
           // Publish the accepted contract with its durable receipt. Recovery
           // may settle this run without the original adapter ever returning.
-          nativeTerminal: value.terminal,
+          nativeTerminal: committedTerminal,
           prpTurnTerminalState: effectiveTerminal.turnTerminalState,
           prpRunTerminalState: effectiveTerminal.runTerminalState,
-          prpReportedWorkDisposition: value.terminal.reportedWorkDisposition,
+          prpReportedWorkDisposition: committedTerminal.reportedWorkDisposition,
         },
         updatedAt: new Date(),
       }).where(eq(heartbeatRuns.id, this.#binding.runId));

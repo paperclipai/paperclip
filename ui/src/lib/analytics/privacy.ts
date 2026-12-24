@@ -36,8 +36,8 @@ export const ANALYTICS_NO_CAPTURE_CLASS = "ph-no-capture";
  * `chatReplayContent`).
  * Secrets inside it stay masked (`redactReplaySecrets`). Session replay masks
  * all of it unless the page says the active company holds no Google or Slack
- * data (`REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>`, set by
- * `ReplayWorkContentVisibility`). Agents copy connected-account content into
+ * data (`REPLAY_WORK_CONTENT_ATTRIBUTE` on `<html>`, managed by the
+ * analytics plugin). Agents copy connected-account content into
  * these surfaces, and our privacy policy and the Google API Limited Use rules
  * say no person may read that content in a replay.
  *
@@ -79,6 +79,22 @@ export function workContentClassForCompany(
   selectedCompanyId: string | null | undefined,
 ): string {
   return contentCompanyId && contentCompanyId === selectedCompanyId ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS;
+}
+
+/**
+ * Shared replay marker for breadcrumb items across both BreadcrumbBar
+ * implementations: masks task titles and Record database/record sub-crumbs as
+ * work content while leaving top-level navigation chrome unmarked.
+ */
+export function breadcrumbWorkContentClass(
+  breadcrumbs: ReadonlyArray<{ href?: string; identifier?: string }>,
+  crumb: { href?: string; identifier?: string },
+  options?: { isTask?: boolean },
+): string | undefined {
+  const isRecordsSubCrumb = breadcrumbs[0]?.href === "/records" && crumb.href !== "/records";
+  return options?.isTask || Boolean(crumb.identifier) || isRecordsSubCrumb
+    ? ANALYTICS_WORK_CONTENT_CLASS
+    : undefined;
 }
 
 /** Markers that always mask, wherever they sit. */

@@ -1,3 +1,4 @@
+import { assertSignInServerUnchanged, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
 import { retryTransientLockContention } from "../../transient-lock-contention.js";
@@ -22,7 +23,8 @@ import { secretService } from "../../secrets.js";
 
 import { type OAuthStateStore } from "./state.js";
 import { decodeOAuthStateCodeVerifier } from "./relay-state.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import type { OAuthCatalogCompletion } from "./catalog-completion.js";
 import type { RefreshConnectionCatalog, CheckConnectionHealth } from "../catalog/contracts.js";
@@ -51,7 +53,7 @@ type Dependencies = {
   ensureDefaultOrganizationGrant: ReturnType<typeof createOrganizationGrantStore>;
   oauthEndpointsForConnection: ReturnType<typeof createOAuthDiscovery>["oauthEndpointsForConnection"];
   exchangeOAuthToken: ReturnType<typeof createOAuthClientProtocol>["exchangeOAuthToken"];
-  currentCloudConnector?: () => PaperclipCloudConnector | null;
+  currentCloudConnector?: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
 };
 
 export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
@@ -96,7 +98,10 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       if (!input.relayClaimId) {
         throw badRequest("OAuth callback is missing a relay claim identifier", { code: "oauth_relay_claim_missing" });
       }
-      const relayClient = currentCloudConnector?.()?.mcpOAuthRelay ?? null;
+      const relayClient = (await currentCloudConnector?.(
+        validatedState.companyId,
+        decodedVerifier.brokerId ?? LEGACY_OAUTH_BROKER_ID,
+      ))?.mcpOAuthRelay ?? null;
       if (!relayClient) {
         throw unprocessable(
           "Paperclip Cloud OAuth callback relay is not available on this instance yet",
@@ -263,6 +268,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
           .for("update");
         await lockConnectionForSignIn(tx, connection);
+        await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
         const subjectCredentialSecretRefs =
           existingUserGrant?.credentialSecretRefs ?? [];
         const accessRef = await createOrRotateOAuthSecret(
@@ -400,6 +406,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             credentialPolicy: connection.credentialPolicy,
             config: nextConfig,
             transportConfig: nextConfig,
+            credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
             // A personal-only connection keeps tokens exclusively on its user
             // grant. Adding a personal identity to an existing shared/fallback
             // connection must not erase that connection's organization token.
@@ -587,6 +594,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
       await lockConnectionForSignIn(tx, connection);
+      await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
       const txSecrets = secretService(tx);
       const txSecretContext = { dbClient: tx, secretClient: txSecrets };
 
@@ -678,6 +686,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           credentialRefs: [
             ...connection.credentialRefs.filter(

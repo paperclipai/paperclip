@@ -1,13 +1,14 @@
-import { dispatchPhotonCloudEvent, readPhotonRetainedConsumer } from "./chat-channels/imessage-photon/external-runtime.js";
+import { dispatchPhotonCloudEvent } from "./chat-channels/imessage-photon/external-runtime.js";
 import { parseSlackFormOperation } from "./chat-channels/slack/cloud-forms.js";
 import { acknowledgeSlackFormDeliveries } from "./chat-channels/slack/form-normal-ack.js";
-import { readSlackFormRetainedConsumer } from "./chat-channels/slack/cloud-consumer.js";
 import { reconcileRegisteredSlackFormWork } from "./chat-channels/slack/form-owner.js";
 import { SlackCloudReceiptError } from "./chat-channels/slack/cloud-event.js";
 import { reconcilePendingSlackCloudEnrollments } from "./chat-channels/slack/cloud-enrollment.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
+import { githubGrantAccessUnchanged } from "./tool-approval-target.js";
 import { dispatchGitHubBotCloudEvent } from "./chat-github-cloud-ingress.js";
 import { dispatchSlackCloudEvent } from "./chat-channels/slack/cloud-ingress.js";
 import { chatEndpoints } from "@paperclipai/db";
@@ -27,24 +28,55 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import {
-  createPaperclipCloudConnector,
   PaperclipCloudConnectorError,
-  paperclipCloudConnectorConfigFromEnv,
-  type PaperclipCloudConnector,
-  type SealedConnectorEvents,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
+import {
+  createWebhookBrokerConnectorFromPlugin,
+  hasRegisteredWebhookBrokerManager,
+  listCompanyScopedWebhookBrokerPlugins,
+  listManagedWebhookBrokerPlugins,
+  workerSupportsMethod,
+  type WebhookBrokerConnector,
+} from "./webhook-broker-plugin.js";
+import { invalidatePluginBrokerIdentityCache } from "./webhook-broker-identity.js";
+import type { WebhookBrokerChannel } from "@paperclipai/shared";
+import {
+  bindingAllowedInDrain,
+  companyAllowedInScope,
+  connectionEventLeaseBackoffMs,
+  createDrainRetryState,
+  createEventWakeNegotiator,
+  createPollOnceCoalescer,
+  drainChannelScope,
+  effectiveDrainDeadline,
+  extractScopedEventCompanyId,
+  githubConnectionEventBindings,
+  githubSnapshotUpdate,
+  normalizeLeasedPayload,
+  recordDrainLeaseFailure,
+  recordDrainLeaseSuccess,
+  resolveDrainConsumerIdentity,
+  singleScopedCompanyId,
+  syncDrainRetryState,
+  type DrainConsumerSnapshot,
+  type DrainRetryState,
+  type DrainTarget,
+  type EventBrokerConnector,
+  type GitHubBinding,
+  type LeasedEvent,
+  type NegotiationPass,
+  type PollWakeInput,
+} from "./github-connection-events-drains.js";
+import { buildManagedAndLegacyDrainTargets } from "./github-connection-events-scopes.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { logger } from "../middleware/logger.js";
 
-type LeasedEvent = SealedConnectorEvents["events"][number];
-type GitHubBinding = {
-  id: string;
-  companyId: string;
-  connectionId: string;
-  grantId: string;
-  subject: string;
-  installationId: string;
-  providerTenant: NonNullable<typeof connectionGrants.$inferSelect.providerTenant>;
+export {
+  connectionEventLeaseBackoffMs,
+  extractScopedEventCompanyId,
+  githubConnectionEventBindings,
 };
 
 export type GitHubConnectionEventPollResult = {
@@ -55,193 +87,11 @@ export type GitHubConnectionEventPollResult = {
   failed: number;
 };
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function positiveInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
-}
-
-function boundedString(value: unknown, maximum: number): string | null {
-  return typeof value === "string" && value.length > 0 && value.length <= maximum ? value : null;
-}
-
-function identifier(value: unknown): string | null {
-  return typeof value === "string" && /^[1-9][0-9]{0,30}$/.test(value) ? value : null;
-}
-
-function isoDate(value: unknown): string | null {
-  const candidate = boundedString(value, 100);
-  if (!candidate || Number.isNaN(Date.parse(candidate))) return null;
-  return new Date(candidate).toISOString();
-}
-
-function commitSha(value: unknown): string | null {
-  return typeof value === "string" && /^[0-9a-f]{40,64}$/i.test(value) ? value.toLowerCase() : null;
-}
-
-function githubUrl(value: unknown): string | null {
-  const candidate = boundedString(value, 2_000);
-  if (!candidate) return null;
-  try {
-    const url = new URL(candidate);
-    return url.protocol === "https:" && url.hostname.toLowerCase() === "github.com" ? url.toString() : null;
-  } catch {
-    return null;
-  }
-}
-
-function compact(values: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== null && value !== undefined));
-}
-
-/**
- * Treat the sealed Cloud batch as an untrusted boundary. Cloud already normalizes
- * GitHub payloads, but the instance independently allowlists and bounds the small
- * reconciliation record that it persists and processes.
- */
-function normalizeLeasedPayload(event: LeasedEvent): Record<string, unknown> {
-  const payload = record(event.payload);
-  const base = {
-    event: boundedString(payload.event, 100),
-    action: boundedString(payload.action, 100),
-    installationId: identifier(payload.installationId),
-    repositoryId: identifier(payload.repositoryId),
-    repository: boundedString(payload.repository, 300),
-    senderId: identifier(payload.senderId),
-    senderLogin: boundedString(payload.senderLogin, 100),
-  };
-  if (event.event === "pull_request") {
-    return compact({
-      ...base,
-      number: positiveInteger(payload.number),
-      url: githubUrl(payload.url),
-      state: boundedString(payload.state, 40),
-      merged: payload.merged === true,
-      mergedAt: isoDate(payload.mergedAt),
-      updatedAt: isoDate(payload.updatedAt),
-      headRef: boundedString(payload.headRef, 300),
-      headSha: commitSha(payload.headSha),
-      baseRef: boundedString(payload.baseRef, 300),
-      baseSha: commitSha(payload.baseSha),
-    });
-  }
-  if (event.event === "installation_repositories") {
-    const repositoryIds = (value: unknown) => Array.isArray(value)
-      ? value.slice(0, 1_000).flatMap((item) => identifier(item) ?? [])
-      : [];
-    return compact({
-      ...base,
-      repositorySelection: boundedString(payload.repositorySelection, 40),
-      repositoriesAdded: repositoryIds(payload.repositoriesAdded),
-      repositoriesRemoved: repositoryIds(payload.repositoriesRemoved),
-    });
-  }
-  if (event.event === "installation") {
-    return compact({
-      ...base,
-      accountId: identifier(payload.accountId),
-      accountLogin: boundedString(payload.accountLogin, 100),
-      repositorySelection: boundedString(payload.repositorySelection, 40),
-    });
-  }
-  return compact(base);
-}
-
-export function githubConnectionEventBindings(rows: Array<{
-  grant: typeof connectionGrants.$inferSelect;
-  connection: typeof toolConnections.$inferSelect;
-}>): GitHubBinding[] {
-  return rows.flatMap(({ grant, connection }) => {
-    const config = record(connection.config);
-    const oauth = record(config.oauth);
-    if (config.sourceTemplateKey !== "github" || oauth.connectorProfile !== "github.code") return [];
-    const github = grant.providerTenant?.github;
-    if (!github || grant.status !== "active") return [];
-    const subject = grant.kind === "agent" && grant.subjectAgentId
-      ? `agent:${grant.subjectAgentId}`
-      : grant.kind === "user" && grant.subjectUserId
-        ? grant.subjectUserId
-        : null;
-    if (!subject) return [];
-    return github.installationIds.map((installationId) => ({
-      id: `${grant.id}_${installationId}`,
-      companyId: grant.companyId,
-      connectionId: connection.id,
-      grantId: grant.id,
-      subject,
-      installationId,
-      providerTenant: grant.providerTenant!,
-    }));
-  });
-}
-
-function githubSnapshotUpdate(payload: Record<string, unknown>) {
-  const repository = stringValue(payload.repository);
-  const number = positiveInteger(payload.number);
-  if (!repository || !number) return null;
-  const state = stringValue(payload.state) ?? "unknown";
-  const merged = payload.merged === true;
-  const [owner, repo, ...extra] = repository.split("/");
-  if (!owner || !repo || extra.length > 0) return null;
-  return {
-    repository,
-    owner,
-    repo,
-    number,
-    externalId: `${repository}#pull/${number}`,
-    state,
-    merged,
-    statusKey: merged ? "merged" : state === "closed" ? "closed" : "open",
-    statusLabel: merged ? "Merged" : state === "closed" ? "Closed" : "Open",
-    statusCategory: merged ? "succeeded" : state === "closed" ? "closed" : "open",
-    statusTone: merged ? "success" : state === "closed" ? "muted" : "info",
-    statusIconKey: merged ? "git-merge" : state === "closed" ? "x-circle" : "git-pull-request",
-    data: {
-      provider: "github",
-      owner,
-      repo,
-      number,
-      state,
-      merged,
-      ...(stringValue(payload.url) ? { url: stringValue(payload.url) } : {}),
-      ...(stringValue(payload.mergedAt) ? { mergedAt: stringValue(payload.mergedAt) } : {}),
-      ...(stringValue(payload.headRef) ? { headRef: stringValue(payload.headRef) } : {}),
-      ...(stringValue(payload.headSha) ? { headSha: stringValue(payload.headSha) } : {}),
-      ...(stringValue(payload.baseRef) ? { baseRef: stringValue(payload.baseRef) } : {}),
-      ...(stringValue(payload.baseSha) ? { baseSha: stringValue(payload.baseSha) } : {}),
-    },
-    remoteVersion: stringValue(payload.updatedAt),
-  } as const;
-}
-
-// Failed lease polls back off exponentially from the delivery worker's 5s
-// retry, with jitter, and never sooner than the broker's Retry-After. Every
-// stack retrying a failed lease on a fixed 5s schedule turns a brief broker
-// slowdown into a fleet-wide retry storm that keeps the broker overloaded.
-// The cap bounds how long a recovered broker waits for this instance.
-const LEASE_FAILURE_BACKOFF_BASE_MS = 5_000;
-const LEASE_FAILURE_BACKOFF_MAX_MS = 60_000;
-
-/** Delay before the next lease poll after `failures` consecutive failures. */
-export function connectionEventLeaseBackoffMs(failures: number, retryAfterMs: number | undefined, random: () => number): number {
-  const ceiling = Math.min(LEASE_FAILURE_BACKOFF_MAX_MS, LEASE_FAILURE_BACKOFF_BASE_MS * 2 ** Math.max(0, Math.min(failures - 1, 16)));
-  // Equal jitter: at least half the step, so instances that failed together spread out.
-  const jittered = Math.round(ceiling / 2 + (ceiling / 2) * Math.min(1, Math.max(0, random())));
-  return Math.max(jittered, Math.min(retryAfterMs ?? 0, LEASE_FAILURE_BACKOFF_MAX_MS * 5));
-}
-
 export function githubConnectionEventService(
   db: Db,
   options: {
-    connector?: PaperclipCloudConnector;
+    connector?: EventBrokerConnector;
+    pluginWorkerManager?: PluginWorkerManager;
     env?: NodeJS.ProcessEnv;
     now?: () => Date;
     random?: () => number;
@@ -249,82 +99,184 @@ export function githubConnectionEventService(
   } = {},
 ) {
   const now = options.now ?? (() => new Date());
-  let nextPollAt = 0;
+  const random = options.random ?? Math.random;
   let nextEnrollmentAt: number | null = null;
   let nextEnrollmentDiagnosticAt = 0;
   const slackDiagnostics = new Map<string, number>();
-  let configuredConnector: {
-    config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>;
-    connector: PaperclipCloudConnector;
-  } | undefined;
-  function currentConnector() {
+  const activeManagedConnectors = new Map<string, {
+    pluginId: string;
+    pluginKey: string;
+    channels?: readonly WebhookBrokerChannel[];
+    supportsSetWebhookBinding: boolean;
+    processToken: symbol | null;
+    workerManager: PluginWorkerManager;
+    connector: WebhookBrokerConnector;
+  }>();
+  const activeCompanyConnectors = new Map<string, {
+    pluginId: string;
+    pluginKey: string;
+    channels?: readonly WebhookBrokerChannel[];
+    processToken: symbol | null;
+    workerManager: PluginWorkerManager;
+    connector: WebhookBrokerConnector;
+  }>();
+  function currentConnector(): EventBrokerConnector | null {
     if (options.connector) return options.connector;
-    // Enrollment and identity replacement can happen after this owner starts.
-    // Read only on an admitted pass; preserve negotiated delivery while unchanged.
-    const config = paperclipCloudConnectorConfigFromEnv(options.env);
-    if (!config) { configuredConnector = undefined; return null; }
-    if (!configuredConnector || !isDeepStrictEqual(configuredConnector.config, config)) {
-      configuredConnector = { config, connector: createPaperclipCloudConnector({ config }) };
+    for (const entry of activeManagedConnectors.values()) {
+      if (entry.workerManager.isRunning(entry.pluginId)) {
+        return entry.connector;
+      }
     }
-    return configuredConnector.connector;
+    return null;
   }
-  const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
-  let emptyPolls = 0;
-  let leaseFailures = 0;
-  let leaseBackoffUntil = 0;
-  let nextSetupPollAt = 0;
-  let inFlight: Promise<GitHubConnectionEventPollResult> | null = null;
+  async function resolveManagedPluginConnectors() {
+    const managedPlugins = await listManagedWebhookBrokerPlugins(db, {
+      method: "leaseBrokerEvents",
+      workerManager: options.pluginWorkerManager,
+      env: options.env,
+    });
+    const activeIds = new Set(managedPlugins.map((plugin) => plugin.pluginId));
+    for (const pluginId of activeManagedConnectors.keys()) {
+      if (!activeIds.has(pluginId)) activeManagedConnectors.delete(pluginId);
+    }
+    const ordered: Array<{
+      pluginId: string;
+      pluginKey: string;
+      channels?: readonly WebhookBrokerChannel[];
+      supportsSetWebhookBinding: boolean;
+      processToken: symbol | null;
+      workerManager: PluginWorkerManager;
+      connector: WebhookBrokerConnector;
+    }> = [];
+    for (const plugin of managedPlugins) {
+      const channels = plugin.manifest.webhookBroker?.channels;
+      const supportsSetWebhookBinding = workerSupportsMethod(
+        plugin.workerManager,
+        plugin.pluginId,
+        "setWebhookBinding",
+      );
+      const cached = activeManagedConnectors.get(plugin.pluginId);
+      if (cached && cached.processToken === plugin.processToken) {
+        cached.channels = channels;
+        cached.supportsSetWebhookBinding = supportsSetWebhookBinding;
+        ordered.push(cached);
+        continue;
+      }
+      const entry = {
+        pluginId: plugin.pluginId,
+        pluginKey: plugin.pluginKey,
+        channels,
+        supportsSetWebhookBinding,
+        processToken: plugin.processToken,
+        workerManager: plugin.workerManager,
+        connector: createWebhookBrokerConnectorFromPlugin(plugin, {
+          env: options.env,
+          now,
+        }),
+      };
+      activeManagedConnectors.set(plugin.pluginId, entry);
+      ordered.push(entry);
+    }
+    return ordered;
+  }
+  async function resolveCompanyConnectors() {
+    if (options.connector || !hasRegisteredWebhookBrokerManager(db, options.pluginWorkerManager)) {
+      activeCompanyConnectors.clear();
+      return [];
+    }
+    const discovered = await listCompanyScopedWebhookBrokerPlugins(db, {
+      method: "leaseBrokerEvents",
+      workerManager: options.pluginWorkerManager,
+      env: options.env,
+    });
+    const activeIds = new Set(discovered.map((entry) => entry.companyId));
+    for (const companyId of activeCompanyConnectors.keys()) if (!activeIds.has(companyId)) activeCompanyConnectors.delete(companyId);
+    const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+    return discovered.map(({ companyId, plugin }) => {
+      const channels = plugin.manifest.webhookBroker?.channels;
+      const cached = activeCompanyConnectors.get(companyId);
+      if (cached && cached.pluginId === plugin.pluginId && cached.processToken === plugin.processToken) {
+        cached.channels = channels;
+        return { companyId, connector: cached.connector, pluginKey: cached.pluginKey, channels };
+      }
+      const connector = createWebhookBrokerConnectorFromPlugin(plugin, {
+        env: options.env,
+        now,
+      });
+      if (workerManager) {
+        activeCompanyConnectors.set(companyId, {
+          pluginId: plugin.pluginId,
+          pluginKey: plugin.pluginKey,
+          channels,
+          processToken: plugin.processToken,
+          workerManager,
+          connector,
+        });
+      }
+      return { companyId, connector, pluginKey: plugin.pluginKey, channels };
+    });
+  }
+  async function resolveDrainPlan(): Promise<{ primary: DrainTarget | null; secondary: DrainTarget[] }> {
+    if (options.connector) {
+      return {
+        primary: { key: "explicit", connector: options.connector, scope: { mode: "all" }, isPrimary: true },
+        secondary: [],
+      };
+    }
+    const managedConnectors = await resolveManagedPluginConnectors();
+    const companyConnectors = await resolveCompanyConnectors();
+    const thirdPartyCompanyIds = new Set(companyConnectors.map((entry) => entry.companyId));
+    const secondary: DrainTarget[] = companyConnectors.map(({ companyId, connector, pluginKey }) => ({
+      key: `company:${companyId}:${connector.pluginId}`,
+      connector,
+      scope: { mode: "only", companyIds: new Set([companyId]) },
+      isPrimary: false,
+      pluginId: connector.pluginId,
+      pluginKey,
+    }));
+    return buildManagedAndLegacyDrainTargets(db, {
+      managedConnectors,
+      legacyConnector: null,
+      companyDrains: secondary,
+      thirdPartyCompanyIds,
+      env: options.env ?? process.env,
+    });
+  }
 
-  type NegotiationPass = { id: number; leasePending: boolean; negotiated: boolean };
-  type Negotiation = { connector: PaperclipCloudConnector; pass: number; promise: Promise<void>;
-    resolve(): void; reject(error: unknown): void; detach(): void };
-  let passSequence = 0, activeNegotiationPass: NegotiationPass | null = null;
-  // At most the active lease and its next pass; waiting endpoints share promises.
-  const negotiations = new Map<number, Negotiation>();
-  const confirmedEnrollment = Promise.resolve();
-  function finishNegotiation(value: Negotiation, error?: unknown) {
-    if (negotiations.get(value.pass) === value) negotiations.delete(value.pass);
-    value.detach();
-    if (error !== undefined) value.reject(error); else value.resolve();
-  }
-  function settleNegotiation(pass: NegotiationPass, connector: PaperclipCloudConnector | null, error?: unknown) {
-    let current: PaperclipCloudConnector | null;
-    try { current = currentConnector(); }
-    catch (cause) {
-      for (const value of [...negotiations.values()]) if (value.pass <= pass.id) finishNegotiation(value, cause);
-      return;
+  const forcePolling = (options.env ?? process.env).PAPERCLIP_GITHUB_EVENT_POLLING === "1";
+  const drainRetryStates = new Map<string, DrainRetryState>();
+  let planRetryAt = 0;
+
+  function retryStateFor(drain: DrainTarget): DrainRetryState {
+    let state = drainRetryStates.get(drain.key);
+    if (!state) {
+      state = createDrainRetryState();
+      drainRetryStates.set(drain.key, state);
     }
-    for (const value of [...negotiations.values()]) {
-      if (value.connector !== current) { finishNegotiation(value, new Error("Connection event connector changed")); continue; }
-      if (value.connector !== connector) continue;
-      const confirmed = error === undefined && connector?.eventWakeVersion?.() === 1;
-      if (confirmed || value.pass <= pass.id)
-        finishNegotiation(value, confirmed ? undefined : error ?? new Error("Cloud did not accept event-wake enrollment"));
+    return state;
+  }
+  function earliestDrainPollAt(): number {
+    let earliest = planRetryAt;
+    for (const state of drainRetryStates.values()) {
+      earliest = Math.min(earliest, effectiveDrainDeadline(state));
     }
+    return earliest;
   }
-  function declineEventWakeEnrollment() {
-    for (const value of [...negotiations.values()])
-      finishNegotiation(value, new Error("Connection event enrollment dispatch is paused"));
-  }
-  function joinEventWakeEnrollment(signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return Promise.reject(signal.reason);
-    const connector = currentConnector();
-    if (!connector || forcePolling) return Promise.reject(new Error("Authenticated push enrollment is unavailable in polling fallback"));
-    if (connector.eventWakeVersion?.() === 1) return confirmedEnrollment;
-    for (const value of [...negotiations.values()])
-      if (value.connector !== connector) finishNegotiation(value, new Error("Connection event connector changed"));
-    // A response already received by an old pass cannot reject a new request
-    // from that pass's later dispatch/finally. An outstanding lease can serve it.
-    const pass = activeNegotiationPass?.leasePending ? activeNegotiationPass.id : passSequence + 1;
-    const existing = negotiations.get(pass); if (existing) return existing.promise;
-    let resolve!: () => void, reject!: (error: unknown) => void;
-    const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
-    const aborted = () => finishNegotiation(value, signal.reason ?? new Error("Connection event owner stopped"));
-    const value: Negotiation = { connector, pass, promise, resolve, reject,
-      detach: () => signal.removeEventListener("abort", aborted) };
-    negotiations.set(pass, value); signal.addEventListener("abort", aborted, { once: true });
-    return promise;
-  }
+
+  const negotiator = createEventWakeNegotiator({
+    forcePolling,
+    isPluginCapable: () => !options.connector && hasRegisteredWebhookBrokerManager(db, options.pluginWorkerManager),
+    explicitConnector: options.connector,
+    currentConnector,
+    getCachedCompanyConnector: (companyId, channel) => {
+      const cached = activeCompanyConnectors.get(companyId);
+      if (!cached || !cached.workerManager.isRunning(cached.pluginId)) return null;
+      if (channel && cached.channels && cached.channels.length > 0 && !cached.channels.includes(channel)) {
+        return null;
+      }
+      return cached.connector;
+    },
+  });
 
   async function activeBindings() {
     const rows = await db.select({ grant: connectionGrants, connection: toolConnections })
@@ -395,14 +347,19 @@ export function githubConnectionEventService(
     if (!github) return;
     // A newly bound instance can receive installation events from before OAuth
     // verified its repository list. Those events must not erase newer access.
-    if (Date.parse(github.lastAccessRefreshAt ?? "") > Date.parse(event.createdAt)) {
-      await database.update(connectionGrants).set({
-        providerTenant: {
-          ...currentProviderTenant,
-          github: { ...github, lastWebhookAt: now().toISOString(), webhookHealth: "healthy" },
-        },
-        updatedAt: now(),
-      }).where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+    // Accepting new App permissions does not change which repositories a bound
+    // installation can reach, so it must not discard the verified list either.
+    const permissionsOnly = event.event === "installation" && event.action === "new_permissions_accepted"
+      && github.installationIds.includes(binding.installationId) && !github.bindingSync;
+    if (permissionsOnly || Date.parse(github.lastAccessRefreshAt ?? "") > Date.parse(event.createdAt)) {
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        database.update(connectionGrants).set({
+          providerTenant: {
+            ...currentProviderTenant,
+            github: { ...github, lastWebhookAt: now().toISOString(), webhookHealth: "healthy" },
+          },
+          updatedAt: now(),
+        }).where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId))));
       return;
     }
     const unavailable = event.event === "installation" && (event.action === "deleted" || event.action === "suspend");
@@ -441,11 +398,25 @@ export function githubConnectionEventService(
       },
     };
     await notifyGitHubCredentialChange(database, { companyId: binding.companyId, config: { sourceTemplateKey: "github" } });
-    await database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
-      .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+    const updateGrant = () =>
+      database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
+        .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+    const accessUnchanged = !unavailable && githubGrantAccessUnchanged(github, providerTenant.github);
+    if (accessUnchanged) {
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
+    } else {
+      await updateGrant();
+    }
     await notifyToolConnectionHealth(database, { companyId: binding.companyId, id: binding.connectionId });
+    const nextHealthStatus = unavailable ? "failed" : "ok";
+    const [currentConnection] = await database
+      .select({ healthStatus: toolConnections.healthStatus })
+      .from(toolConnections)
+      .where(and(eq(toolConnections.id, binding.connectionId), eq(toolConnections.companyId, binding.companyId)))
+      .limit(1);
+    const healthStatusChanged = !currentConnection || currentConnection.healthStatus !== nextHealthStatus;
     await database.update(toolConnections).set({
-      healthStatus: unavailable ? "failed" : "ok",
+      ...(healthStatusChanged ? { healthStatus: nextHealthStatus } : {}),
       healthMessage: unavailable
         ? "GitHub installation access was removed or suspended. Manage repository access on GitHub."
         : "GitHub installation and repository access are available.",
@@ -503,20 +474,21 @@ export function githubConnectionEventService(
           for (const binding of bindings) {
             const github = binding.providerTenant.github;
             if (!github) continue;
-            await database.update(connectionGrants).set({
-              // Update only webhook fields; a concurrent access/token refresh
-              // owns the remaining metadata and must not be replaced here.
-              providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github}',
-                (${connectionGrants.providerTenant}->'github') || ${JSON.stringify({
-                  lastWebhookAt: touchedAt.toISOString(), webhookHealth: "healthy",
-                })}::jsonb)`,
-              updatedAt: touchedAt,
-            }).where(and(
-              eq(connectionGrants.id, binding.grantId),
-              eq(connectionGrants.companyId, companyId),
-              eq(connectionGrants.status, "active"),
-              sql`${connectionGrants.providerTenant}->'github' is not null`,
-            ));
+            await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+              database.update(connectionGrants).set({
+                // Update only webhook fields; a concurrent access/token refresh
+                // owns the remaining metadata and must not be replaced here.
+                providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github}',
+                  (${connectionGrants.providerTenant}->'github') || ${JSON.stringify({
+                    lastWebhookAt: touchedAt.toISOString(), webhookHealth: "healthy",
+                  })}::jsonb)`,
+                updatedAt: touchedAt,
+              }).where(and(
+                eq(connectionGrants.id, binding.grantId),
+                eq(connectionGrants.companyId, companyId),
+                eq(connectionGrants.status, "active"),
+                sql`${connectionGrants.providerTenant}->'github' is not null`,
+              )));
           }
         }
         const finishedAt = now();
@@ -579,35 +551,142 @@ export function githubConnectionEventService(
     return applied ? "processed" as const : "duplicate" as const;
   }
 
-  async function runPoll(): Promise<GitHubConnectionEventPollResult> {
-    const pass: NegotiationPass = { id: ++passSequence, leasePending: false, negotiated: false };
-    activeNegotiationPass = pass;
-    let connector: PaperclipCloudConnector | null;
-    try { connector = currentConnector(); }
-    catch (error) {
-      settleNegotiation(pass, null, error);
-      if (activeNegotiationPass === pass) activeNegotiationPass = null;
+  const mergePollResult = (total: GitHubConnectionEventPollResult, part: GitHubConnectionEventPollResult) => {
+    total.leased += part.leased; total.processed += part.processed; total.duplicate += part.duplicate;
+    total.ignored += part.ignored; total.failed += part.failed;
+  };
+
+  async function runPoll(pollInput: PollWakeInput): Promise<GitHubConnectionEventPollResult> {
+    const pass = negotiator.beginPass();
+    if (pollInput.forConfigRefresh) {
+      const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
+      if (workerManager) invalidatePluginBrokerIdentityCache(workerManager);
+    }
+    let plan: { primary: DrainTarget | null; secondary: DrainTarget[] };
+    try {
+      plan = await resolveDrainPlan();
+    } catch (error) {
+      const prev = Number.isFinite(planRetryAt) ? planRetryAt : 0;
+      planRetryAt = Math.max(prev, now().getTime() + 5_000);
+      negotiator.settlePass(pass.id, error);
+      negotiator.endPass(pass);
       throw error;
     }
-    if (!connector) {
-      settleNegotiation(pass, null, new Error("Connection event connector is unavailable"));
-      if (activeNegotiationPass === pass) activeNegotiationPass = null;
-      nextPollAt = Number.POSITIVE_INFINITY;
+    planRetryAt = Number.POSITIVE_INFINITY;
+    const allDrains = [...(plan.primary ? [plan.primary] : []), ...plan.secondary];
+    const activeDrainKeys = new Set(allDrains.map((drain) => drain.key));
+    for (const key of drainRetryStates.keys()) {
+      if (!activeDrainKeys.has(key)) drainRetryStates.delete(key);
+    }
+    for (const drain of allDrains) {
+      const state = retryStateFor(drain);
+      syncDrainRetryState(drain, state);
+      if (pollInput.forConfigRefresh && drain.pluginId && state.nextPollAt === Number.POSITIVE_INFINITY) {
+        state.nextPollAt = Math.max(0, state.backoffUntil);
+      }
+    }
+    if (allDrains.length === 0) {
+      // No broker connector is currently running (e.g. unconfigured or restarting).
+      // Keeping `nextPollAt = Infinity` avoids idle SQL polling while down;
+      // `registerGitHubConnectionEventWork` wakes this owner via
+      // `workerManager.onWorkerReady` / `onConfigApplied` when a broker recovers.
+      negotiator.settlePass(pass.id, new Error("Connection event connector is unavailable"));
+      negotiator.endPass(pass);
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
+
+    let snapshotPromise: Promise<DrainConsumerSnapshot> | null = null;
+    const loadSnapshot = () => {
+      if (!snapshotPromise) {
+        snapshotPromise = (async () => {
+          const allBindings = await activeBindings();
+          const allGithubBots = await db.select().from(chatEndpoints).where(and(
+            eq(chatEndpoints.provider, "github"),
+            sql`${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null`,
+            sql`${chatEndpoints.status} not in ('archived', 'disabled')`,
+            sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`,
+          ));
+          const allSlackBots = await db.select().from(chatEndpoints).where(and(
+            eq(chatEndpoints.provider, "slack"),
+            sql`${chatEndpoints.setup}->'slackCloudEvents' is not null`,
+            sql`${chatEndpoints.status} in ('active','verifying','attention')`,
+            sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`,
+          ));
+          return { allBindings, allGithubBots, allSlackBots };
+        })();
+      }
+      return snapshotPromise;
+    };
+
+    const shouldRunDrain = (drain: DrainTarget, state: DrainRetryState): boolean => {
+      const time = now().getTime();
+      const hasNeg = negotiator.hasPendingForDrain(drain);
+      if (time < state.backoffUntil && !hasNeg) return false;
+      if (!pollInput.forDelivery && !pollInput.forSetup && !hasNeg && time < state.nextPollAt) return false;
+      return true;
+    };
+
     try {
-      // A failed lease holds the broker call, for wakes and delivery retries
-      // too, until its backoff ends. Slack enrollment and form work below
-      // keep their own deadlines. Pending wake negotiations still lease at once.
-      if (now().getTime() < leaseBackoffUntil && !negotiations.size) return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
-      return await drainConnectorEvents(connector, pass);
-    } catch (error) {
-      if (!pass.negotiated) settleNegotiation(pass, connector, error);
-      throw error;
+      const total: GitHubConnectionEventPollResult = { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
+      let globalError: unknown;
+      let hasGlobalError = false;
+
+      const drainTasks: Promise<void>[] = [];
+      if (plan.primary) {
+        const primaryDrain = plan.primary;
+        const primaryState = retryStateFor(primaryDrain);
+        if (shouldRunDrain(primaryDrain, primaryState)) {
+          drainTasks.push((async () => {
+            try {
+              mergePollResult(total, await drainConnectorEvents(primaryDrain, pass, primaryState, loadSnapshot));
+            } catch (error) {
+              hasGlobalError = true;
+              globalError = error;
+              negotiator.settleForDrain(pass, primaryDrain, error);
+              if (plan.secondary.length > 0) {
+                logger.warn(
+                  { drainKey: primaryDrain.key, pluginId: primaryDrain.pluginId, err: error },
+                  "Global webhook broker drain failed; continuing company-scoped drains",
+                );
+              }
+            }
+          })());
+        }
+      }
+
+      for (const drain of plan.secondary) {
+        const state = retryStateFor(drain);
+        if (!shouldRunDrain(drain, state)) continue;
+        drainTasks.push((async () => {
+          try {
+            mergePollResult(total, await drainConnectorEvents(drain, pass, state, loadSnapshot));
+          } catch (error) {
+            negotiator.settleForDrain(pass, drain, error);
+            logger.warn(
+              { drainKey: drain.key, pluginId: drain.pluginId, err: error },
+              "Scoped webhook broker drain failed",
+            );
+          }
+        })());
+      }
+
+      await Promise.all(drainTasks);
+
+      // Reject any negotiation from this pass whose target has no active drain
+      // (for example, global connector unavailable or a company without a broker).
+      negotiator.settlePass(pass.id, new Error("Connection event connector is unavailable"));
+
+      if (hasGlobalError && plan.secondary.length === 0) {
+        throw globalError;
+      }
+      return total;
     } finally {
-      if (activeNegotiationPass === pass) activeNegotiationPass = null;
+      negotiator.endPass(pass);
       try {
-        nextEnrollmentAt = await reconcilePendingSlackCloudEnrollments(db, now());
+        nextEnrollmentAt = await reconcilePendingSlackCloudEnrollments(db, now(), {
+          workerManager: options.pluginWorkerManager,
+          env: options.env,
+        });
       } catch {
         const time = now().getTime();
         nextEnrollmentAt = time + 5_000;
@@ -624,178 +703,240 @@ export function githubConnectionEventService(
     }
   }
 
-  async function drainConnectorEvents(connector: PaperclipCloudConnector, pass: NegotiationPass): Promise<GitHubConnectionEventPollResult> {
-    const bindings = await activeBindings();
-    const githubBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "github"), sql`${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null`, sql`${chatEndpoints.status} not in ('archived', 'disabled')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
-    const slackBots = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.provider, "slack"), sql`${chatEndpoints.setup}->'slackCloudEvents' is not null`, sql`${chatEndpoints.status} in ('active','verifying','attention')`, sql`exists (select 1 from companies where id = ${chatEndpoints.companyId} and status <> 'archived')`));
-    const bots = [...githubBots, ...slackBots];
-    let identity: { subject: string; companyId: string } | null = bindings[0] ?? (bots[0] ? { subject: "github-bot-events", companyId: bots[0].companyId } : null);
-    let hasConsumer = bindings.length > 0 || bots.length > 0;
-    if (!identity) {
-      try {
-        const retained = await readSlackFormRetainedConsumer(db, connector);
-        identity = retained.owner;
-        hasConsumer ||= retained.owner !== null;
-        const time = now().getTime();
-        if (retained.attention.length && time >= nextEnrollmentDiagnosticAt) {
-          nextEnrollmentDiagnosticAt = time + 300_000;
-          logger.warn({ reason: "form_retained_owner_invalid", count: retained.attention.length }, "Slack form custody requires attention");
+  async function drainConnectorEvents(
+    drain: DrainTarget,
+    pass: NegotiationPass,
+    state: DrainRetryState,
+    loadSnapshot: () => Promise<DrainConsumerSnapshot>,
+  ): Promise<GitHubConnectionEventPollResult> {
+    const { connector, scope } = drain;
+    try {
+      const snapshot = await loadSnapshot();
+      const {
+        identity,
+        hasConsumer,
+        bindings,
+        bots,
+        identityLookupFailed,
+        identityRetryAtMs,
+        identityFailureError,
+      } = await resolveDrainConsumerIdentity(
+        db,
+        drain,
+        snapshot,
+        {
+          nowMs: now().getTime(),
+          getNextDiagnosticAt: () => nextEnrollmentDiagnosticAt,
+          setNextDiagnosticAt: (at) => { nextEnrollmentDiagnosticAt = at; },
+        },
+      );
+      if (!identity) {
+        negotiator.settleForDrain(pass, drain, new Error("Connection event consumer is unavailable"));
+        if (identityLookupFailed) {
+          recordDrainLeaseFailure(
+            state,
+            now().getTime(),
+            identityFailureError ?? new PaperclipCloudConnectorError("Webhook broker identity lookup failed", "CONNECTOR_UNAVAILABLE"),
+            random,
+            connectionEventLeaseBackoffMs,
+          );
+          if (identityRetryAtMs !== undefined && Number.isFinite(identityRetryAtMs)) {
+            state.backoffUntil = Math.max(state.backoffUntil, identityRetryAtMs);
+            state.nextPollAt = Math.max(state.nextPollAt, identityRetryAtMs);
+          }
+        } else {
+          state.failures = 0;
+          state.backoffUntil = 0;
+          state.nextPollAt = Number.POSITIVE_INFINITY;
         }
-      } catch {
-        const time = now().getTime();
-        if (time >= nextEnrollmentDiagnosticAt) {
-          nextEnrollmentDiagnosticAt = time + 300_000;
-          logger.warn({ reason: "form_retained_owner_unavailable" }, "Slack form custody requires attention");
+        return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
+      }
+      const first = identity;
+      pass.activeLeaseDrains.add(drain);
+      let lease: Awaited<ReturnType<EventBrokerConnector["leaseEvents"]>>;
+      try {
+        lease = await connector.leaseEvents({
+          subject: first.subject,
+          companyId: first.companyId,
+          eventWakeVersion: forcePolling ? 0 : 1,
+        });
+      } finally {
+        pass.activeLeaseDrains.delete(drain);
+      }
+      recordDrainLeaseSuccess(state, now().getTime(), {
+        hasConsumer,
+        forcePolling,
+        eventWakeVersion: connector.eventWakeVersion?.(),
+        hasBots: bots.length > 0,
+        hadEvents: Boolean(lease),
+      });
+      // Settle at the signed response BEFORE any event callback can await this
+      // same handoff. The original service still owns all dispatch and ACK work.
+      negotiator.settleForDrain(pass, drain);
+      if (!lease) {
+        return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
+      }
+      const result: GitHubConnectionEventPollResult = {
+        leased: lease.events.length + (lease.failedEventIds?.length ?? 0),
+        processed: 0,
+        duplicate: 0,
+        ignored: 0,
+        failed: lease.failedEventIds?.length ?? 0,
+      };
+      const acknowledge: string[] = [];
+      const formCompanies = new Map<string, string>();
+      const githubAppScope = drainChannelScope(drain, "github-app");
+      const photonScope = drainChannelScope(drain, "photon-receiver");
+      const slackEventsScope = drainChannelScope(drain, "slack-events");
+      const slackFormsScope = drainChannelScope(drain, "slack-forms");
+      const singleBotCompanyId = singleScopedCompanyId(githubAppScope);
+      const botDispatchOptions = githubAppScope.mode === "all"
+        ? undefined
+        : {
+            ...(singleBotCompanyId ? { expectedCompanyId: singleBotCompanyId } : {}),
+            isCompanyAllowed: (companyId: string) => companyAllowedInScope(githubAppScope, companyId),
+          };
+      for (const event of lease.events) {
+        if (event.provider === "imessage-photon") {
+          if (photonScope.mode !== "all") {
+            const eventCompanyId = extractScopedEventCompanyId(event);
+            if (!eventCompanyId || !companyAllowedInScope(photonScope, eventCompanyId)) {
+              logger.warn(
+                { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
+                "Rejected cross-company or out-of-channel webhook event from scoped broker drain",
+              );
+              result.failed += 1;
+              continue;
+            }
+          }
+          try { await dispatchPhotonCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
+          catch { result.failed += 1; }
+          continue;
+        }
+        if (event.provider === "slack") {
+          const slackScope = event.payload.slackFormOpen !== undefined ? slackFormsScope : slackEventsScope;
+          if (slackScope.mode !== "all") {
+            const eventCompanyId = extractScopedEventCompanyId(event);
+            if (!eventCompanyId || !companyAllowedInScope(slackScope, eventCompanyId)) {
+              logger.warn(
+                { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
+                "Rejected cross-company or out-of-channel webhook event from scoped broker drain",
+              );
+              result.failed += 1;
+              continue;
+            }
+          }
+          try {
+            await dispatchSlackCloudEvent(db, event);
+            if (/^slack_form_[a-f0-9]{64}$/.test(event.id)) {
+              const packet = event.payload.slackFormOpen;
+              if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw new SlackCloudReceiptError("form_ack_company_missing", "attention");
+              formCompanies.set(event.id, parseSlackFormOperation(Reflect.get(packet, "operation")).binding.companyId);
+            }
+            acknowledge.push(event.id); result.processed += 1;
+          }
+          catch (error) {
+            const code = error instanceof SlackCloudReceiptError ? error.code : "owner_or_admission_unavailable";
+            const disposition = error instanceof SlackCloudReceiptError ? error.disposition : "retry";
+            const time = now().getTime();
+            if (time - (slackDiagnostics.get(event.id) ?? Number.NEGATIVE_INFINITY) >= 300_000) {
+              if (slackDiagnostics.size >= 1000) slackDiagnostics.delete(slackDiagnostics.keys().next().value!);
+              slackDiagnostics.set(event.id, time);
+              logger.warn({ deliveryId: event.id.slice(0, 200), reason: code, disposition,
+                recoveryExpiresAt: Number.isFinite(Date.parse(event.createdAt)) ? new Date(Date.parse(event.createdAt) + 30 * 24 * 60 * 60_000).toISOString() : null }, "Slack connector receipt requires attention");
+            }
+            if (disposition === "invalid") { acknowledge.push(event.id); result.ignored += 1; }
+            else result.failed += 1;
+          }
+          continue;
+        }
+        if (event.payload.githubApp !== undefined) {
+          try {
+            await dispatchGitHubBotCloudEvent(db, event, botDispatchOptions);
+            acknowledge.push(event.id);
+            result.processed += 1;
+          } catch {
+            result.failed += 1;
+          }
+          continue;
+        }
+        const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));
+        if (matched.length === 0) {
+          const hasOutOfScopeBinding = (scope.mode !== "all" || Boolean(drain.channelScopes) || Boolean(drain.githubBindingsScope))
+            && snapshot.allBindings.some(
+              (binding) => !bindingAllowedInDrain(drain, binding) && event.bindingIds.includes(binding.id),
+            );
+          if (hasOutOfScopeBinding) {
+            logger.warn(
+              { drainKey: drain.key, deliveryId: event.id.slice(0, 200), provider: event.provider },
+              "Rejected cross-company webhook event from scoped broker drain",
+            );
+            result.failed += 1;
+            continue;
+          }
+          result.ignored += 1;
+          acknowledge.push(event.id);
+          continue;
+        }
+        try {
+          const companies = new Map<string, GitHubBinding[]>();
+          for (const binding of matched) companies.set(binding.companyId, [...(companies.get(binding.companyId) ?? []), binding]);
+          for (const [companyId, companyBindings] of companies) {
+            const scopedEvent = scope.mode === "all" && !drain.githubBindingsScope
+              ? event
+              : { ...event, bindingIds: companyBindings.map((binding) => binding.id) };
+            const status = await processForCompany(companyId, companyBindings, scopedEvent);
+            result[status] += 1;
+          }
+          acknowledge.push(event.id);
+        } catch {
+          result.failed += 1;
         }
       }
-    }
-    if (!identity && connector.instanceIdentity) {
-      try {
-        const retained = await readPhotonRetainedConsumer(db, connector.instanceIdentity());
-        identity = retained.owner;
-        hasConsumer ||= retained.owner !== null;
-        if (retained.attention.length) logger.warn({ reason: "photon_retained_owner_invalid", count: retained.attention.length }, "Photon custody requires attention");
-      } catch { logger.warn({ reason: "photon_retained_owner_unavailable" }, "Photon custody requires attention"); }
-    }
-    if (!identity) {
-      const [history] = await db.select({ grant: connectionGrants, connection: toolConnections }).from(connectionGrants)
-        .innerJoin(toolConnections, and(eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.companyId, connectionGrants.companyId)))
-        .where(and(sql`${toolConnections.config}->>'sourceTemplateKey' = 'github'`, sql`${toolConnections.config}->'oauth'->>'connectorProfile' = 'github.code'`)).limit(1);
-      const grant = history?.grant;
-      const subject = grant?.kind === "agent" && grant.subjectAgentId ? `agent:${grant.subjectAgentId}`
-        : grant?.kind === "user" ? grant.subjectUserId : null;
-      if (grant && subject) identity = { subject, companyId: grant.companyId };
-    }
-    if (!identity) {
-      const [history] = await db.select().from(chatEndpoints).where(sql`(${chatEndpoints.provider} = 'github' AND ${chatEndpoints.setup}->'github'->>'cloudRegistrationId' is not null) OR (${chatEndpoints.provider} = 'slack' AND ${chatEndpoints.setup}->'slackCloudEvents' is not null)`).limit(1);
-      if (history) identity = { subject: "github-bot-events", companyId: history.companyId };
-    }
-    if (!identity) {
-      settleNegotiation(pass, connector, new Error("Connection event consumer is unavailable"));
-      nextPollAt = Number.POSITIVE_INFINITY;
-      return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
-    }
-    const first = identity;
-    pass.leasePending = true;
-    let lease: Awaited<ReturnType<PaperclipCloudConnector["leaseEvents"]>>;
-    try { lease = await connector.leaseEvents({ subject: first.subject, companyId: first.companyId, eventWakeVersion: forcePolling ? 0 : 1 }); }
-    catch (error) {
-      leaseFailures += 1;
-      const time = now().getTime();
-      const retryAt = error instanceof PaperclipCloudConnectorError ? error.retryAt : undefined;
-      leaseBackoffUntil = time + connectionEventLeaseBackoffMs(leaseFailures, retryAt === undefined ? undefined : retryAt - time, options.random ?? Math.random);
-      // A failed lease still owes a retry, even for an instance that otherwise
-      // waits for event wakes, so its deadline is the end of the backoff.
-      nextPollAt = leaseBackoffUntil;
+      if (acknowledge.length > 0) {
+        if (formCompanies.size > 0 && connector.ensureIdentity) {
+          await connector.ensureIdentity();
+        }
+        await acknowledgeSlackFormDeliveries(db, { connector,
+          values: { subject: first.subject, companyId: first.companyId, leaseId: lease.leaseId, deliveryIds: acknowledge }, companies: formCompanies });
+      }
+      for (const deliveryId of lease.failedEventIds ?? []) {
+        logger.warn({ deliveryId, reason: "inner_event_authentication_failed" },
+          "GitHub connector event retained for retry");
+      }
+      return result;
+    } catch (error) {
+      // Any drain failure — including acknowledgement failures after a push-wake
+      // lease set `nextPollAt = Infinity` — must record a per-drain retry deadline
+      // (honoring broker `retryAt` when present) before the caller logs or swallows it.
+      recordDrainLeaseFailure(state, now().getTime(), error, random, connectionEventLeaseBackoffMs);
       throw error;
     }
-    finally { pass.leasePending = false; }
-    leaseFailures = 0;
-    leaseBackoffUntil = 0;
-    pass.negotiated = true;
-    // Settle at the signed response BEFORE any event callback can await this
-    // same handoff. The original service still owns all dispatch and ACK work.
-    settleNegotiation(pass, connector);
-    if (!lease) {
-      emptyPolls += 1;
-      nextPollAt = !hasConsumer || (!forcePolling && connector.eventWakeVersion?.() === 1) ? Number.POSITIVE_INFINITY
-        : now().getTime() + Math.min(bots.length ? 15_000 : 5 * 60_000, 5_000 * (2 ** Math.min(emptyPolls, 6)));
-      return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
-    }
-    emptyPolls = 0;
-    nextPollAt = !hasConsumer || (!forcePolling && connector.eventWakeVersion?.() === 1) ? Number.POSITIVE_INFINITY : now().getTime() + 5_000;
-    const result: GitHubConnectionEventPollResult = {
-      leased: lease.events.length + (lease.failedEventIds?.length ?? 0),
-      processed: 0,
-      duplicate: 0,
-      ignored: 0,
-      failed: lease.failedEventIds?.length ?? 0,
-    };
-    const acknowledge: string[] = [];
-    const formCompanies = new Map<string, string>();
-    for (const event of lease.events) {
-      if (event.provider === "imessage-photon") {
-        try { await dispatchPhotonCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
-        catch { result.failed += 1; }
-        continue;
-      }
-      if (event.provider === "slack") {
-        try {
-          await dispatchSlackCloudEvent(db, event);
-          if (/^slack_form_[a-f0-9]{64}$/.test(event.id)) {
-            const packet = event.payload.slackFormOpen;
-            if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw new SlackCloudReceiptError("form_ack_company_missing", "attention");
-            formCompanies.set(event.id, parseSlackFormOperation(Reflect.get(packet, "operation")).binding.companyId);
-          }
-          acknowledge.push(event.id); result.processed += 1;
-        }
-        catch (error) {
-          const code = error instanceof SlackCloudReceiptError ? error.code : "owner_or_admission_unavailable";
-          const disposition = error instanceof SlackCloudReceiptError ? error.disposition : "retry";
-          const time = now().getTime();
-          if (time - (slackDiagnostics.get(event.id) ?? Number.NEGATIVE_INFINITY) >= 300_000) {
-            if (slackDiagnostics.size >= 1000) slackDiagnostics.delete(slackDiagnostics.keys().next().value!);
-            slackDiagnostics.set(event.id, time);
-            logger.warn({ deliveryId: event.id.slice(0, 200), reason: code, disposition,
-              recoveryExpiresAt: Number.isFinite(Date.parse(event.createdAt)) ? new Date(Date.parse(event.createdAt) + 30 * 24 * 60 * 60_000).toISOString() : null }, "Slack connector receipt requires attention");
-          }
-          if (disposition === "invalid") { acknowledge.push(event.id); result.ignored += 1; }
-          else result.failed += 1;
-        }
-        continue;
-      }
-      if (event.payload.githubApp !== undefined) {
-        try { await dispatchGitHubBotCloudEvent(db, event); acknowledge.push(event.id); result.processed += 1; }
-        catch { result.failed += 1; }
-        continue;
-      }
-      const matched = bindings.filter((binding) => event.bindingIds.includes(binding.id));
-      if (matched.length === 0) {
-        result.ignored += 1;
-        acknowledge.push(event.id);
-        continue;
-      }
-      try {
-        const companies = new Map<string, GitHubBinding[]>();
-        for (const binding of matched) companies.set(binding.companyId, [...(companies.get(binding.companyId) ?? []), binding]);
-        for (const [companyId, companyBindings] of companies) {
-          const status = await processForCompany(companyId, companyBindings, event);
-          result[status] += 1;
-        }
-        acknowledge.push(event.id);
-
-      } catch {
-        result.failed += 1;
-      }
-    }
-    if (acknowledge.length > 0) {
-      await acknowledgeSlackFormDeliveries(db, { connector,
-        values: { subject: first.subject, companyId: first.companyId, leaseId: lease.leaseId, deliveryIds: acknowledge }, companies: formCompanies });
-    }
-    for (const deliveryId of lease.failedEventIds ?? []) {
-      logger.warn({ deliveryId, reason: "inner_event_authentication_failed" },
-        "GitHub connector event retained for retry");
-    }
-    return result;
   }
 
+  const coalescer = createPollOnceCoalescer<GitHubConnectionEventPollResult>({
+    now,
+    emptyResult: () => ({ leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 }),
+    nextDueAt: (_input, time) => Math.min(
+      negotiator.hasPending() ? time : Number.POSITIVE_INFINITY,
+      earliestDrainPollAt(),
+      nextEnrollmentAt ?? Number.POSITIVE_INFINITY,
+    ),
+    run: runPoll,
+  });
+
   return {
-    joinEventWakeEnrollment, declineEventWakeEnrollment,
-    nextPollAt: () => { const next = Math.min(negotiations.size ? now().getTime() : Number.POSITIVE_INFINITY, nextPollAt, nextEnrollmentAt ?? Number.POSITIVE_INFINITY); return Number.isFinite(next) ? next : null; },
-    pollOnce(input: { forSetup?: boolean; forDelivery?: boolean } = {}): Promise<GitHubConnectionEventPollResult> {
-      // A manager actively awaiting a dedicated App's signed ping must not
-      // inherit a personal connection's old empty-queue backoff. This is a
-      // bounded readiness probe, not an additional background polling loop.
-      if (inFlight) return inFlight;
-      const time = now().getTime();
-      if (!input.forDelivery && time < (input.forSetup ? nextSetupPollAt : Math.min(nextPollAt, nextEnrollmentAt ?? Number.POSITIVE_INFINITY))) {
-        return Promise.resolve({ leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 });
-      }
-      nextSetupPollAt = time + 5_000;
-      nextPollAt = Math.max(nextPollAt, nextSetupPollAt);
-      const work = runPoll().finally(() => { if (inFlight === work) inFlight = null; });
-      inFlight = work;
-      return work;
+    pluginWorkerManager: options.pluginWorkerManager,
+    joinEventWakeEnrollment: negotiator.join,
+    declineEventWakeEnrollment: negotiator.declineAll,
+    nextPollAt: () => {
+      const next = Math.min(
+        negotiator.hasPending() || coalescer.hasQueuedWake() ? now().getTime() : Number.POSITIVE_INFINITY,
+        earliestDrainPollAt(),
+        nextEnrollmentAt ?? Number.POSITIVE_INFINITY,
+      );
+      return Number.isFinite(next) ? next : null;
     },
+    pollOnce: coalescer.pollOnce,
   };
 }

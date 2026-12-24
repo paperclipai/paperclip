@@ -32,13 +32,12 @@ export const SERIAL_SPECS = [
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
   "classic-workspace.spec.ts",
+  "completed-task-paused-assignee.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
-  "smoke-lab-p1-p4.spec.ts",
-  "smoke-lab-p5-p7.spec.ts",
 ];
 
 export const DEFAULT_PARALLEL_WORKERS = 2;

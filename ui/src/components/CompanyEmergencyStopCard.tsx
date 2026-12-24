@@ -89,7 +89,8 @@ export function CompanyEmergencyStopCard({
   const isStopped = status.emergencyStopped;
   const isOtherNonActive = !status.emergencyStopped && status.admissionBlocked;
   const isVerified = isStopped && status.verifiedStopped;
-  const hasUnconfirmedLeases = isStopped && !isVerified && status.unconfirmedLeases.length > 0 && status.activeRuns === 0;
+  const unconfirmedLeaseCount = status.unconfirmedLeaseCount ?? status.unconfirmedLeases.length;
+  const hasUnconfirmedLeases = isStopped && !isVerified && unconfirmedLeaseCount > 0 && status.activeRuns === 0;
   const isDraining = isStopping || (isStopped && !isVerified && !hasUnconfirmedLeases);
   const queuedTotal = status.queuedRuns + status.scheduledRetryRuns;
   const activeWorkTotal = status.activeRuns + status.activeBrowserSessions;
@@ -123,7 +124,7 @@ export function CompanyEmergencyStopCard({
                   ? "Company stopped — verified zero active runs, leases, and sandboxes"
                   : isDraining
                     ? "Emergency STOP in progress — cancelling runs and terminating sandboxes..."
-                    : `Company stopped — ${status.unconfirmedLeases.length} provider sandbox termination ${status.unconfirmedLeases.length === 1 ? "receipt" : "receipts"} still unconfirmed`}
+                    : `Company stopped — ${unconfirmedLeaseCount} provider sandbox termination ${unconfirmedLeaseCount === 1 ? "receipt" : "receipts"} still unconfirmed`}
               </div>
               <div className="mt-0.5 text-xs text-muted-foreground">
                 Persisted across restarts{stoppedAtFormatted ? ` since ${stoppedAtFormatted}` : ""}
@@ -174,7 +175,7 @@ export function CompanyEmergencyStopCard({
                         ? "Stopping..."
                         : isVerified
                           ? "Verified stopped"
-                          : `Stopped (${status.unconfirmedLeases.length} unconfirmed)`}
+                          : `Stopped (${unconfirmedLeaseCount} unconfirmed)`}
                 </Badge>
               </div>
               <CardTitle className="mt-1 text-base">{companyName}</CardTitle>
@@ -277,15 +278,15 @@ export function CompanyEmergencyStopCard({
               <VerificationRow
                 label="Provider sandboxes (Daytona environment_leases)"
                 value={
-                  status.unconfirmedLeases.length === 0
+                  unconfirmedLeaseCount === 0
                     ? `0 live · ${status.terminationReceipts} termination ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`
                     : hasUnconfirmedLeases
-                      ? `${status.unconfirmedLeases.length} unconfirmed · ${status.terminationReceipts} ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`
+                      ? `${unconfirmedLeaseCount} unconfirmed · ${status.terminationReceipts} ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`
                       : `${status.liveProviderSandboxes} live`
                 }
-                ok={status.unconfirmedLeases.length === 0}
+                ok={unconfirmedLeaseCount === 0}
                 warning={hasUnconfirmedLeases}
-                loading={isDraining && status.unconfirmedLeases.length > 0}
+                loading={isDraining && unconfirmedLeaseCount > 0}
                 neutral={!isStopped}
               />
             </div>

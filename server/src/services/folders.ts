@@ -1,6 +1,6 @@
-import { and, asc, eq, max, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, max, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySkills, folders, routines } from "@paperclipai/db";
+import { companySkills, folders, routines, teams } from "@paperclipai/db";
 import type {
   CreateFolder,
   Folder,
@@ -11,8 +11,13 @@ import type {
   UpdateFolder,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import type { AuthorizationActor } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
+import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
+import { teamService } from "./teams.js";
 
 const MAX_FOLDER_DEPTH = 4;
+const MAX_ANCESTOR_WALK_DEPTH = 64;
 const RESERVED_ROOT_SLUGS = new Set(["bundled", "my", "projects"]);
 const RESERVED_CHILD_ROOT_SYSTEM_KEYS = new Set(["my", "projects"]);
 
@@ -61,6 +66,8 @@ function buildFolderViews(rows: FolderRow[]) {
       parentId: row.parentId ?? null,
       systemKey: row.systemKey ?? null,
       color: row.color ?? null,
+      visibility: (row.visibility === "private" ? "private" : "open"),
+      ownerTeamId: row.ownerTeamId ?? null,
       path: parentView ? `${parentView.path}/${row.slug}` : row.slug,
       depth: (parentView?.depth ?? 0) + 1,
     };
@@ -180,51 +187,95 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return result;
   }
 
-  function bundledCategoriesNeedReconciliation(
-    views: Folder[],
-    usedFolderIds: Set<string>,
-    assignments: Array<{ folderId: string | null; categoryLabel: string }>,
-  ): boolean {
-    const bundledRoot = views.find((folder) => folder.kind === "skill" && folder.systemKey === "bundled") ?? null;
-    const bySystemKey = new Map<string, Folder>();
-    const parentIds = new Set<string>();
-    for (const folder of views) {
-      if (folder.systemKey && !bySystemKey.has(folder.systemKey)) {
-        bySystemKey.set(folder.systemKey, folder);
-      }
-      if (folder.parentId) parentIds.add(folder.parentId);
-    }
-    const retainedSystemKeys = new Set<string>();
-    for (const assignment of assignments) {
-      if (!bundledRoot) return true;
-      const name = normalizeName(assignment.categoryLabel);
-      const systemKey = `bundled:${normalizeFolderSlug(assignment.categoryLabel)}`;
-      retainedSystemKeys.add(systemKey);
-      const target = bySystemKey.get(systemKey);
-      if (!target || target.name !== name || assignment.folderId !== target.id) return true;
-    }
-    if (!bundledRoot) return false;
-    for (const folder of views) {
-      if (
-        folder.parentId === bundledRoot.id
-        && folder.systemKey?.startsWith("bundled:")
-        && !retainedSystemKeys.has(folder.systemKey)
-        && !usedFolderIds.has(folder.id)
-        && !parentIds.has(folder.id)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   async function listViews(companyId: string, kind: FolderKind): Promise<Folder[]> {
     const folderRows = await getRows(companyId, kind);
     const views = buildFolderViews(folderRows);
     return folderRows.map((row) => views.get(row.id)!);
   }
 
-  async function list(companyId: string, kind: FolderKind): Promise<FolderListResult> {
+  async function canActorReadFolder(
+    companyId: string,
+    folder: Pick<Folder, "id" | "visibility" | "ownerTeamId">,
+    actor?: AuthorizationActor,
+    opts?: { breakGlass?: boolean },
+  ): Promise<boolean> {
+    if (!actor || folder.visibility !== "private") return true;
+    if (
+      actor.type === "board" &&
+      (actor.source === "local_implicit" ||
+        (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
+    ) {
+      return true;
+    }
+    if (folder.ownerTeamId) {
+      if (actor.type === "agent" && actor.agentId) {
+        const agentTeams = await getActorTeamIds(db, companyId, "agent", actor.agentId);
+        if (agentTeams.includes(folder.ownerTeamId)) {
+          const responsibleUserIds = [
+            ...new Set(
+              [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+                (id): id is string => Boolean(id),
+              ),
+            ),
+          ];
+          if (responsibleUserIds.length === 0) return true;
+          const respTeamLists = await Promise.all(
+            responsibleUserIds.map((uid) => getActorTeamIds(db, companyId, "user", uid)),
+          );
+          if (respTeamLists.every((list) => list.includes(folder.ownerTeamId!))) {
+            return true;
+          }
+        }
+      } else if (actor.type === "board" && actor.userId) {
+        const userTeams = await getActorTeamIds(db, companyId, "user", actor.userId);
+        if (userTeams.includes(folder.ownerTeamId)) return true;
+      }
+    }
+    if (opts?.breakGlass === true) {
+      await authorizeAndAuditTeamBreakGlass(db, {
+        companyId,
+        teamId: folder.ownerTeamId ?? null,
+        actor,
+        resourceType: "folder",
+        resourceId: folder.id,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  async function getById(
+    companyId: string,
+    folderId: string,
+    actor?: AuthorizationActor,
+    opts?: { breakGlass?: boolean },
+  ): Promise<Folder | null> {
+    const folder = await getFolder(companyId, folderId);
+    if (!folder) return null;
+    if (!actor) return folder;
+    if (!(await canActorReadFolder(companyId, folder, actor, opts))) return null;
+    if (folder.parentId) {
+      const folderRows = await getRows(companyId, folder.kind);
+      const views = buildFolderViews(folderRows);
+      const visited = new Set<string>([folder.id]);
+      let ancestorId: string | null = folder.parentId;
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const ancestor = views.get(ancestorId);
+        if (!ancestor) break;
+        if (!(await canActorReadFolder(companyId, ancestor, actor, opts))) return null;
+        ancestorId = ancestor.parentId;
+      }
+    }
+    return folder;
+  }
+
+  async function list(
+    companyId: string,
+    kind: FolderKind,
+    actor?: AuthorizationActor,
+    opts?: { breakGlass?: boolean },
+  ): Promise<FolderListResult> {
     const [folderRows, countRows] = await Promise.all([
       getRows(companyId, kind),
       kind === "routine" ? routineCounts(companyId) : skillCounts(companyId),
@@ -232,12 +283,41 @@ export function folderService(db: Db, mutationLockHeld = false) {
     const views = buildFolderViews(folderRows);
     const countsByFolderId = new Map<string | null, number>();
     for (const row of countRows) countsByFolderId.set(row.folderId ?? null, Number(row.count ?? 0));
+    const readableCache = new Map<string, boolean>();
+    const isFolderChainReadable = async (folderId: string): Promise<boolean> => {
+      if (!actor) return true;
+      const visited = new Set<string>();
+      let currentId: string | null = folderId;
+      while (currentId && !visited.has(currentId)) {
+        visited.add(currentId);
+        const cached = readableCache.get(currentId);
+        if (cached !== undefined) {
+          if (!cached) return false;
+          const curView = views.get(currentId);
+          currentId = curView?.parentId ?? null;
+          continue;
+        }
+        const curView = views.get(currentId);
+        if (!curView) break;
+        const allowed = await canActorReadFolder(companyId, curView, actor, opts);
+        readableCache.set(currentId, allowed);
+        if (!allowed) return false;
+        currentId = curView.parentId;
+      }
+      return true;
+    };
+    const visibleFolders: Array<Folder & { itemCount: number }> = [];
+    for (const row of folderRows) {
+      const view = views.get(row.id)!;
+      if (actor && !(await isFolderChainReadable(row.id))) continue;
+      visibleFolders.push({
+        ...view,
+        itemCount: countsByFolderId.get(row.id) ?? 0,
+      });
+    }
     return {
       kind,
-      folders: folderRows.map((row) => ({
-        ...views.get(row.id)!,
-        itemCount: countsByFolderId.get(row.id) ?? 0,
-      })),
+      folders: visibleFolders,
       allCount: Array.from(countsByFolderId.values()).reduce((sum, count) => sum + count, 0),
       unfiledCount: countsByFolderId.get(null) ?? 0,
     };
@@ -248,19 +328,50 @@ export function folderService(db: Db, mutationLockHeld = false) {
   }
 
   async function isBundledFolder(companyId: string, folderId: string) {
-    let current = await getFolder(companyId, folderId);
-    const visited = new Set<string>();
-    while (current) {
-      if (current.systemKey === "bundled") return true;
-      if (!current.parentId || visited.has(current.id)) return false;
-      visited.add(current.id);
-      current = await getFolder(companyId, current.parentId);
-    }
-    return false;
+    const [row] = await db.execute<{ isBundled: boolean }>(sql`
+      with recursive ancestors(id, parent_id, system_key, visited, depth) as (
+        select
+          f.id,
+          f.parent_id,
+          f.system_key,
+          array[f.id] as visited,
+          1 as depth
+        from ${folders} f
+        where f.company_id = ${companyId}
+          and f.id = ${folderId}
+        union all
+        select
+          p.id,
+          p.parent_id,
+          p.system_key,
+          a.visited || p.id,
+          a.depth + 1
+        from ancestors a
+        join ${folders} p
+          on p.id = a.parent_id
+          and p.company_id = ${companyId}
+        where a.parent_id is not null
+          and a.system_key is distinct from 'bundled'
+          and a.depth < ${MAX_ANCESTOR_WALK_DEPTH}
+          and not (p.id = any(a.visited))
+      )
+      select exists (
+        select 1
+        from ancestors
+        where system_key = 'bundled'
+      ) as "isBundled"
+    `);
+    return Boolean(row?.isBundled);
+  }
+
+  async function isFolderInBundledTree(companyId: string, folder: Folder) {
+    if (folder.systemKey === "bundled") return true;
+    if (!folder.parentId) return false;
+    return isBundledFolder(companyId, folder.parentId);
   }
 
   async function assertMutableFolder(companyId: string, folder: Folder) {
-    if (folder.systemKey || await isBundledFolder(companyId, folder.id)) {
+    if (folder.systemKey || await isFolderInBundledTree(companyId, folder)) {
       throw forbidden("System-managed folders cannot be changed");
     }
   }
@@ -269,7 +380,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
     if (!parentId) return null;
     const parent = await getFolder(companyId, parentId);
     if (!parent || parent.kind !== kind) throw notFound("Parent folder not found");
-    if (await isBundledFolder(companyId, parent.id)) throw forbidden("Bundled folders are read-only");
+    if (await isFolderInBundledTree(companyId, parent)) throw forbidden("Bundled folders are read-only");
     if (
       parent.kind === "skill"
       && parent.parentId === null
@@ -280,12 +391,15 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return parent;
   }
 
-  async function create(companyId: string, input: CreateFolder): Promise<Folder> {
+  async function create(companyId: string, input: CreateFolder, actor?: AuthorizationActor): Promise<Folder> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).create(companyId, input));
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).create(companyId, input, actor));
     }
     const parentId = input.parentId ?? null;
     const parent = await validateParent(companyId, input.kind, parentId);
+    if (parent && actor && !(await canActorReadFolder(companyId, parent, actor))) {
+      throw notFound("Parent folder not found");
+    }
     if ((parent?.depth ?? 0) + 1 > MAX_FOLDER_DEPTH) {
       throw unprocessable(`Folder depth cannot exceed ${MAX_FOLDER_DEPTH}`);
     }
@@ -296,11 +410,59 @@ export function folderService(db: Db, mutationLockHeld = false) {
     }
     await assertNoSlugConflict(companyId, input.kind, parentId, slug);
     const position = input.position ?? await nextPosition(companyId, input.kind, parentId);
+    const hasPrivateParent = parent?.visibility === "private";
+    if (hasPrivateParent && input.visibility === "open") {
+      throw forbidden("Cannot create an open folder under a private folder");
+    }
+    const ownerTeamId = input.ownerTeamId ?? (hasPrivateParent ? parent?.ownerTeamId ?? null : null);
+    let visibility: "open" | "private" | undefined =
+      hasPrivateParent ? "private" : input.visibility;
+    if (ownerTeamId) {
+      const [ownerTeam] = await db
+        .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (actor) {
+        await teamService(db).assertTeamGrantAllowed({
+          companyId,
+          teamId: ownerTeamId,
+          actor,
+          target: { resourceType: "folder" },
+        });
+      }
+      if (visibility === undefined) {
+        visibility = ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
+      }
+    }
+    const resolvedVisibility = visibility ?? "open";
+    if (resolvedVisibility === "private" && !ownerTeamId) {
+      throw unprocessable("Private folders require an ownerTeamId");
+    }
     let row: FolderRow;
     try {
       row = await db
         .insert(folders)
-        .values({ companyId, kind: input.kind, parentId, name, slug, color: normalizeColor(input.color) ?? null, position })
+        .values({
+          companyId,
+          kind: input.kind,
+          parentId,
+          name,
+          slug,
+          color: normalizeColor(input.color) ?? null,
+          visibility: resolvedVisibility,
+          ownerTeamId,
+          position,
+        })
         .returning()
         .then((rows) => rows[0]!);
     } catch (error) {
@@ -310,12 +472,20 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return (await getFolder(companyId, row.id))!;
   }
 
-  async function update(companyId: string, folderId: string, patch: UpdateFolder): Promise<Folder | null> {
+  async function update(
+    companyId: string,
+    folderId: string,
+    patch: UpdateFolder,
+    actor?: AuthorizationActor,
+  ): Promise<Folder | null> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).update(companyId, folderId, patch));
+      return withCompanyFolderLock(companyId, (lockedDb) =>
+        folderService(lockedDb, true).update(companyId, folderId, patch, actor),
+      );
     }
     const existing = await getFolder(companyId, folderId);
     if (!existing) return null;
+    if (actor && !(await canActorReadFolder(companyId, existing, actor))) return null;
     await assertMutableFolder(companyId, existing);
     const name = patch.name === undefined ? existing.name : normalizeName(patch.name);
     const slug = patch.slug ?? (patch.name === undefined ? existing.slug : normalizeFolderSlug(name));
@@ -323,6 +493,51 @@ export function folderService(db: Db, mutationLockHeld = false) {
       throw forbidden("Reserved skill folders are system-managed");
     }
     await assertNoSlugConflict(companyId, existing.kind, existing.parentId, slug, existing.id);
+    if (patch.ownerTeamId !== undefined && patch.ownerTeamId !== null) {
+      const [ownerTeam] = await db
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, patch.ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+    }
+    const nextVisibility = patch.visibility ?? existing.visibility;
+    const nextOwnerTeamId = patch.ownerTeamId === undefined ? existing.ownerTeamId : patch.ownerTeamId;
+    if (nextVisibility === "open" && existing.parentId) {
+      const parent = await getFolder(companyId, existing.parentId);
+      if (parent?.visibility === "private") {
+        throw forbidden("Cannot expose an open folder under a private folder");
+      }
+    }
+    if (nextVisibility === "private" && !nextOwnerTeamId) {
+      throw unprocessable("Private folders require an ownerTeamId");
+    }
+    if (
+      actor &&
+      (nextVisibility !== existing.visibility || nextOwnerTeamId !== existing.ownerTeamId)
+    ) {
+      const affectedTeamIds = [
+        ...new Set(
+          [existing.ownerTeamId, nextOwnerTeamId].filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      if (affectedTeamIds.length > 0) {
+        await teamService(db).assertTeamGrantsAllowed({
+          companyId,
+          teamIds: affectedTeamIds,
+          actor,
+          target: { resourceType: "folder", folderId },
+        });
+      }
+    }
     try {
       await db
         .update(folders)
@@ -330,6 +545,8 @@ export function folderService(db: Db, mutationLockHeld = false) {
           name,
           slug,
           color: patch.color === undefined ? existing.color : normalizeColor(patch.color),
+          ...(patch.visibility !== undefined ? { visibility: patch.visibility } : {}),
+          ...(patch.ownerTeamId !== undefined ? { ownerTeamId: patch.ownerTeamId } : {}),
           position: patch.position ?? existing.position,
           updatedAt: new Date(),
         })
@@ -365,12 +582,18 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return descendantIdsFromRows(await getRows(companyId, kind), folderId);
   }
 
-  async function moveFolder(companyId: string, folderId: string, input: MoveFolder): Promise<Folder | null> {
+  async function moveFolder(
+    companyId: string,
+    folderId: string,
+    input: MoveFolder,
+    actor?: AuthorizationActor,
+  ): Promise<Folder | null> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).moveFolder(companyId, folderId, input));
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).moveFolder(companyId, folderId, input, actor));
     }
     const existing = await getFolder(companyId, folderId);
     if (!existing) return null;
+    if (actor && !(await canActorReadFolder(companyId, existing, actor))) return null;
     await assertMutableFolder(companyId, existing);
     const parentId = input.parentId === undefined ? existing.parentId : input.parentId;
     if (parentId === existing.id) throw unprocessable("A folder cannot be its own parent");
@@ -378,6 +601,9 @@ export function folderService(db: Db, mutationLockHeld = false) {
     const descendants = descendantIdsFromRows(rows, existing.id);
     if (parentId && descendants.has(parentId)) throw unprocessable("A folder cannot be moved into its own subtree");
     const parent = await validateParent(companyId, existing.kind, parentId);
+    if (parent && actor && !(await canActorReadFolder(companyId, parent, actor))) {
+      throw notFound("Parent folder not found");
+    }
     const views = buildFolderViews(rows);
     const relativeDepth = Math.max(...Array.from(descendants).map((id) => views.get(id)!.depth - existing.depth + 1));
     if ((parent?.depth ?? 0) + relativeDepth > MAX_FOLDER_DEPTH) {
@@ -400,12 +626,17 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return getFolder(companyId, folderId);
   }
 
-  async function deleteFolder(companyId: string, folderId: string): Promise<Folder | null> {
+  async function deleteFolder(
+    companyId: string,
+    folderId: string,
+    actor?: AuthorizationActor,
+  ): Promise<Folder | null> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).deleteFolder(companyId, folderId));
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).deleteFolder(companyId, folderId, actor));
     }
     const existing = await getFolder(companyId, folderId);
     if (!existing) return null;
+    if (actor && !(await canActorReadFolder(companyId, existing, actor))) return null;
     await assertMutableFolder(companyId, existing);
     const child = await db
       .select({ id: folders.id })
@@ -425,20 +656,33 @@ export function folderService(db: Db, mutationLockHeld = false) {
   async function validateSkillFolder(companyId: string, folderId: string, options?: { allowBundled?: boolean }) {
     const folder = await getFolder(companyId, folderId);
     if (!folder || folder.kind !== "skill") throw notFound("Skill folder not found");
-    if (!options?.allowBundled && await isBundledFolder(companyId, folder.id)) {
+    if (!options?.allowBundled && await isFolderInBundledTree(companyId, folder)) {
       throw forbidden("Bundled folders are read-only");
     }
     return folder;
   }
 
-  async function moveItem(companyId: string, input: MoveFolderItem) {
+  async function moveItem(companyId: string, input: MoveFolderItem, actor?: AuthorizationActor) {
     if (input.folderId) {
       const target = await getFolder(companyId, input.folderId);
       if (!target) throw notFound("Folder not found");
+      if (actor && !(await canActorReadFolder(companyId, target, actor))) throw notFound("Folder not found");
       if (target.kind !== input.kind) throw unprocessable("Folder kind must match item kind");
-      if (await isBundledFolder(companyId, target.id)) throw forbidden("Bundled folders are read-only");
+      if (await isFolderInBundledTree(companyId, target)) throw forbidden("Bundled folders are read-only");
     }
     if (input.kind === "routine") {
+      const existingRoutine = await db
+        .select({ id: routines.id, folderId: routines.folderId })
+        .from(routines)
+        .where(and(eq(routines.companyId, companyId), eq(routines.id, input.itemId)))
+        .then((rows) => rows[0] ?? null);
+      if (!existingRoutine) throw notFound("Routine not found");
+      if (actor && existingRoutine.folderId) {
+        const sourceFolder = await getFolder(companyId, existingRoutine.folderId);
+        if (sourceFolder && !(await canActorReadFolder(companyId, sourceFolder, actor))) {
+          throw notFound("Routine not found");
+        }
+      }
       const row = await db
         .update(routines)
         .set({ folderId: input.folderId ?? null, updatedAt: new Date() })
@@ -454,6 +698,12 @@ export function folderService(db: Db, mutationLockHeld = false) {
       .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, input.itemId)))
       .then((rows) => rows[0] ?? null);
     if (!existing) throw notFound("Skill not found");
+    if (actor && existing.folderId) {
+      const sourceFolder = await getFolder(companyId, existing.folderId);
+      if (sourceFolder && !(await canActorReadFolder(companyId, sourceFolder, actor))) {
+        throw notFound("Skill not found");
+      }
+    }
     if (existing.folderId && await isBundledFolder(companyId, existing.folderId)) {
       throw forbidden("Bundled skills cannot be moved");
     }
@@ -687,13 +937,14 @@ export function folderService(db: Db, mutationLockHeld = false) {
     list,
     listViews,
     descendantIdsFromViews,
-    bundledCategoriesNeedReconciliation,
     create,
     update,
     moveFolder,
     deleteFolder,
     moveItem,
     getFolder,
+    getById,
+    canActorReadFolder,
     descendantIds,
     validateSkillFolder,
     ensureMyFolder,

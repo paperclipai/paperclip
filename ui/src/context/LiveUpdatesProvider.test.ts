@@ -16,7 +16,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
-import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
+import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {
@@ -87,11 +87,14 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       ["issue.updated", "chat-1", { chatTaskPanelsUnchanged: true }, false],
       ["issue.updated", "linked-task", {}, true],
       ["issue.status_decision_recorded", "linked-task", {}, true],
+      ["issue.updated", "unrelated-task", {}, false],
       ["issue.status_decision_recorded", "chat-1", {}, true],
       ["issue.updated", "chat-1", {}, true],
       ["issue.conversation_session_started", "chat-1", {}, true],
     ] as const) {
-      keys.forEach(key => client.setQueryData(key, []));
+      client.setQueryData(keys[0]!, { pages: [{ items: [{ id: "linked-task" }], nextCursor: null }], pageParams: [null] });
+      client.setQueryData(keys[1]!, []);
+      client.setQueryData(keys[2]!, []);
       event(action, entityId, hint);
       expect(keys.map(key => client.getQueryState(key)?.isInvalidated)).toEqual(keys.map(() => refreshed));
     }
@@ -112,15 +115,21 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryState(theirs)?.isInvalidated).toBe(false);
     client.clear();
   });
-  it.each(["issue.thread_interaction_accepted", "issue.thread_interaction_answered", "decision.decided", "decision.effect_succeeded", "decision.effect_failed", "issue.conversation_session_started", "inbox.dismissed", "inbox.snoozed", "inbox.restored"])("refreshes canonical attention, history and source-chat projections after %s", action => {
+  it.each(["issue.thread_interaction_accepted", "issue.thread_interaction_answered", "decision.decided", "decision.effect_succeeded", "decision.effect_failed", "inbox.dismissed", "inbox.snoozed", "inbox.restored"])("refreshes canonical attention, history and source-chat projections after %s", action => {
     const client = new QueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
     const cancel = vi.spyOn(client, "cancelQueries");
     __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
       entityType: action.startsWith("decision.") ? "decision" : "issue", entityId: "task-1", action,
     }, { userId: "user-1", agentId: null });
-    for (const queryKey of [queryKeys.attention("company-1"), ["decisions", "company-1"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
-      expect(invalidate).toHaveBeenCalledWith({ queryKey });
+    if (action.startsWith("issue.thread_interaction_")) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+    } else {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") }, { cancelRefetch: false });
+    }
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["decisions", "company-1"] });
+    for (const queryKey of [["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey }, { cancelRefetch: false });
     }
     if (action.startsWith("issue.thread_interaction_")) {
       expect(cancel).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
@@ -318,6 +327,19 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     }, { userId: "user-1", agentId: null });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("issue-1") });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.companySkills.detail("company-1", "skill-1") });
+    client.clear();
+  });
+  it("refreshes the source task activity for signed-in record events using top-level sourceIssueId without details", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("PAP-123"), { id: "issue-1", companyId: "company-1", identifier: "PAP-123" });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      entityType: "record", entityId: "rec-1", action: "record.created",
+      sourceIssueId: "issue-1",
+    }, { userId: "user-1", agentId: null }, { pathname: "/PAP/issues/PAP-123", isForegrounded: true });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("issue-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("PAP-123") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.records.all("company-1") });
     client.clear();
   });
   it.each(["issue.attachment_added", "issue.attachment_removed", "issue.work_product_created", "issue.work_product_updated"])("refreshes visible delivered files for %s", action => {
@@ -706,6 +728,30 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryData(queryKeys.liveRuns("company-1"))).toEqual([
       expect.objectContaining({ startupStage: "restoring_session", startupSessionResumed: false }),
     ]);
+  });
+
+  it("refreshes the task's execution projection when assignment progress changes", () => {
+    const client = new QueryClient();
+    const companyId = "company-1";
+    const issueId = "issue-1";
+    const activeRunKey = queryKeys.issues.activeRun(issueId);
+    const liveRunsKey = queryKeys.issues.liveRuns(issueId);
+    const otherRunKey = queryKeys.issues.activeRun("other-issue");
+    const run = { id: "run-1", status: "running", currentStatusMessage: "Existing activity" };
+    client.setQueryData(activeRunKey, run);
+    client.setQueryData(liveRunsKey, [run]);
+    client.setQueryData(otherRunKey, { id: "other-run", status: "running" });
+
+    __liveUpdatesTestUtils.handleLiveEvent(client, companyId, "/", {
+      id: 1, companyId, type: "heartbeat.run.progress", createdAt: "2026-04-06T12:00:09.000Z",
+      payload: { runId: run.id, issueId, executionProjectionChanged: true },
+    }, () => null, { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() }, { userId: null, agentId: null });
+
+    expect(client.getQueryState(activeRunKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(otherRunKey)?.isInvalidated).toBe(false);
+    expect(client.getQueryData(activeRunKey)).toEqual(run);
+    client.clear();
   });
 
   it("uses the heartbeat event timestamp for run event status patches", () => {
@@ -1368,7 +1414,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("DEM-1") });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") }, { cancelRefetch: false });
     expect(invalidate).toHaveBeenCalledWith(
       expect.objectContaining({
         queryKey: ["issues", "detail"],
@@ -1417,7 +1463,17 @@ describe("LiveUpdatesProvider issue invalidation", () => {
 
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.detail("DEM-1") });
       expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("DEM-1") });
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+      if (action === "board.task.failed") {
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") }, { cancelRefetch: false });
+      } else {
+        expect(invalidate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            queryKey: queryKeys.attention("company-1"),
+            predicate: expect.any(Function),
+          }),
+          { cancelRefetch: false },
+        );
+      }
       expect(invalidate).toHaveBeenCalledWith(
         expect.objectContaining({
           queryKey: ["issues", "detail"],
@@ -1987,6 +2043,51 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
       ).toBeNull();
     }
   });
+
+  it("suppresses error toasts for any failed or timed-out run with an automatic retry scheduled", () => {
+    for (const payload of [
+      {
+        runId: "run-auto-1",
+        agentId: "agent-1",
+        status: "failed",
+        error: "Workspace storage operation timed out",
+        errorCode: "workspace_storage_incomplete",
+        autoRetryScheduled: true,
+      },
+      {
+        runId: "run-auto-2",
+        agentId: "agent-1",
+        status: "failed",
+        autoRetryScheduled: true,
+      },
+      {
+        runId: "run-auto-3",
+        agentId: "agent-1",
+        status: "timed_out",
+        error: "Transient upstream timeout",
+        autoRetryScheduled: true,
+      },
+    ]) {
+      expect(__liveUpdatesTestUtils.buildRunStatusToast(payload, () => "Codie")).toBeNull();
+    }
+
+    expect(
+      __liveUpdatesTestUtils.buildRunStatusToast(
+        {
+          runId: "run-exhausted",
+          agentId: "agent-1",
+          status: "failed",
+          error: "Workspace storage operation timed out",
+          errorCode: "workspace_storage_incomplete",
+          autoRetryScheduled: false,
+        },
+        () => "Codie",
+      ),
+    ).toMatchObject({
+      title: "Codie run failed",
+      tone: "error",
+    });
+  });
 });
 
 describe("applyRunLifecycleToCompanyLiveRuns", () => {
@@ -2079,104 +2180,6 @@ describe("applyRunLifecycleToCompanyLiveRuns", () => {
   });
 });
 
-describe("LiveUpdatesProvider summary slot invalidation", () => {
-  it("invalidates the slot and revisions queries on summary_slot.write", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: {
-          scopeKind: "project",
-          scopeId: "project-1",
-          slotKey: "header",
-          revisionId: "rev-2",
-        },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "project", "header", "project-1"),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "project", "header", "project-1"),
-    });
-  });
-
-  it("maps a null scopeId to a company-scoped slot key", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: { scopeKind: "company", scopeId: null, slotKey: "header" },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "company", "header", null),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "company", "header", null),
-    });
-  });
-
-  it("skips slot invalidation when scope details are missing", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: null,
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(
-      invalidations.some(
-        (entry) =>
-          Array.isArray((entry as { queryKey?: unknown[] }).queryKey) &&
-          (entry as { queryKey: unknown[] }).queryKey[0] === "summary-slots",
-      ),
-    ).toBe(false);
-  });
-});
-
 describe("dispatchLiveEventToSubscribers", () => {
   const baseEvent = {
     id: 1,
@@ -2261,6 +2264,38 @@ describe("task subtree notification context", () => {
   it("suppresses the run shown on its own run detail page", () => {
     expect(__liveUpdatesTestUtils.shouldSuppressRunStatusToastForVisibleIssue(queryClient as never, "/PAP/agents/alex/runs/child-run", { runId: "child-run" }, { isForegrounded: true })).toBe(true);
   });
+  it("does not invalidate visible task run queries when the assignee emits run events on another task", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData([...queryKeys.issues.detail("ACME-42"), "core"], {
+      id: "issue-42",
+      companyId: "company-1",
+      identifier: "ACME-42",
+      assigneeAgentId: "agent-1",
+    });
+    const liveRunsKey = queryKeys.issues.liveRuns("ACME-42");
+    client.setQueryData(liveRunsKey, []);
+
+    expect(
+      __liveUpdatesTestUtils.invalidateVisibleIssueRunQueries(
+        client,
+        "/ACME/issues/ACME-42",
+        { issueId: "unrelated-issue", agentId: "agent-1", runId: "other-run", status: "running" },
+        { isForegrounded: true },
+      ),
+    ).toBe(false);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(false);
+
+    expect(
+      __liveUpdatesTestUtils.invalidateVisibleIssueRunQueries(
+        client,
+        "/ACME/issues/ACME-42",
+        { issueId: "issue-42", agentId: "agent-2", runId: "run-42", status: "running" },
+        { isForegrounded: true },
+      ),
+    ).toBe(true);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
 });
 
 describe("activity toast attribution", () => {
@@ -2276,11 +2311,20 @@ describe("activity toast attribution", () => {
     expect(toast?.body).toBe(body);
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
-  it("shows the commenter as the title and the comment text as the body", () => {
+  it("shows the commenter as the title and preserves comment markdown in the body", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." } }, viewer);
     expect(toast?.title).toBe("Alex Example");
-    expect(toast?.body).toBe("Ready for review See the plan.");
+    expect(toast?.body).toBe("## Ready **for review**\nSee [the plan](/plan).");
+    expect(toast?.bodyFormat).toBe("markdown");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
+
+    const prefix = "a".repeat(100) + " ";
+    const cutoffToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c2", bodySnippet: `${prefix}See [the plan][p] and **bold` } }, viewer);
+    expect(cutoffToast?.body).toBe(`${prefix}See the plan and bold`);
+    expect(cutoffToast?.bodyFormat).toBe("markdown");
+
+    const fallbackToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer);
+    expect(fallbackToast?.bodyFormat).toBeUndefined();
   });
   it("uses a generic task title when the title and identifier are unavailable", () => {
     const toast = build(new QueryClient(), "company", { ...payload, issueTitle: undefined, issueIdentifier: undefined }, viewer);
@@ -2368,6 +2412,58 @@ describe("activity toast attribution", () => {
     expect(toast?.title).toBe("Fix task notifications");
     expect(toast?.body).toBe("System changed status to blocked");
     expect(toast?.actor).toBeUndefined();
+  });
+  it("shows the agent name and top-right avatar for fast-response comments", () => {
+    const appearance = { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" };
+    const toast = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: {
+        commentId: "comment-fr",
+        bodySnippet: "I'll check where the toast screenshots are.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(toast).toMatchObject({
+      title: "Coder",
+      body: "I'll check where the toast screenshots are.",
+      actor: { type: "agent", id: "agent-1", name: "Coder", appearance },
+      actorPosition: "top-right",
+    });
+
+    const regular = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: { commentId: "comment-regular", bodySnippet: "Done." },
+    }, viewer);
+    expect(regular?.actorPosition).toBeUndefined();
+
+    const concierge = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      actorName: undefined,
+      notificationDetails: {
+        commentId: "comment-concierge",
+        bodySnippet: "Concierge acknowledgement.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(concierge).toMatchObject({
+      title: "System",
+      body: "Concierge acknowledgement.",
+    });
+    expect(concierge?.actor).toBeUndefined();
+    expect(concierge?.actorPosition).toBeUndefined();
   });
 });
 
@@ -2584,21 +2680,36 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       queryKeys.access.joinRequests(companyId),
       queryKeys.inboxDismissals(companyId),
       queryKeys.recentTasks.all(companyId),
+      queryKeys.tools.effectiveProfilesForAgent(companyId, "agent-1"),
+      queryKeys.tools.connections(companyId),
+      queryKeys.tools.applications(companyId),
+      queryKeys.tools.connection("conn-1"),
+      queryKeys.tools.gateways(companyId),
+      queryKeys.issues.liveRuns("task-1"),
+      queryKeys.issues.activeRun("task-1"),
+      [...queryKeys.agents.detail("agent-1"), companyId] as const,
+      queryKeys.pluginChatEmbeds.list("task-1"),
+      [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"] as const,
+      [...queryKeys.attention(companyId), "history", "recent", "mine"] as const,
     ]) {
       expect(check(companyId, { queryKey: key, state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: false }), JSON.stringify(key)).toBe(false);
     }
+    expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(true);
+    expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "history", "recent", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "fetching" } }, { now: openAt })).toBe(false);
 
-    // Per-entity queries, restored-only saved reads, stale boot reads (>10s), and on-surface /decisions feed still reconcile.
-    expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "idle" } }, { now: openAt })).toBe(true);
+    // Per-entity detail queries (read-before-subscribe gap), restored-only saved reads, and stale boot reads (>10s) still reconcile on initial healthy open.
+    expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
     expect(check(companyId, { queryKey: [...queryKeys.access.currentBoardAccess, "viewer"], state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.companies.list("viewer"), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.primaryAgent.mine(companyId, "viewer"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.cloudInference.status(companyId), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, "agent-1"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: { data: [], dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
-    expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(true);
-    expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: false })).toBe(false);
+    expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: { data: [], dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(true);
   });
 
   it("classifies attention surfaces, inbox/mine locations, and direct attention live events accurately", () => {
@@ -3120,5 +3231,53 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("marks non-visible preloaded task run caches stale on heartbeat events without triggering background refetches", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData([...queryKeys.issues.detail("ACME-1"), "core"], {
+      id: "issue-1",
+      identifier: "ACME-1",
+      companyId,
+      assigneeAgentId: "agent-1",
+    });
+    client.setQueryData(queryKeys.issues.liveRuns("ACME-1"), []);
+    client.setQueryData([...queryKeys.issues.detail("ACME-2"), "core"], {
+      id: "issue-2",
+      identifier: "ACME-2",
+      companyId,
+      assigneeAgentId: "agent-2",
+    });
+    client.setQueryData(queryKeys.issues.liveRuns("issue-2"), []);
+    client.setQueryData(queryKeys.issues.liveRuns("ACME-2"), []);
+    client.setQueryData(queryKeys.issues.activeRun("ACME-2"), null);
+
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      companyId,
+      "/DEMO/issues/ACME-1",
+      {
+        id: 205,
+        companyId,
+        type: "heartbeat.run.status",
+        createdAt: "2026-11-09T00:00:05.000Z",
+        payload: {
+          runId: "run-2",
+          agentId: "agent-2",
+          issueId: "issue-2",
+          status: "running",
+          recentSubtaskParentIds: [],
+        },
+      } as never,
+      () => null,
+      gate(),
+      actor,
+    );
+
+    expect(client.getQueryState(queryKeys.issues.liveRuns("ACME-1"))?.isInvalidated).toBe(false);
+    expect(client.getQueryState(queryKeys.issues.liveRuns("issue-2"))?.isInvalidated).toBe(true);
+    expect(client.getQueryState(queryKeys.issues.liveRuns("ACME-2"))?.isInvalidated).toBe(true);
+    expect(client.getQueryState(queryKeys.issues.activeRun("ACME-2"))?.isInvalidated).toBe(true);
+    client.clear();
   });
 });

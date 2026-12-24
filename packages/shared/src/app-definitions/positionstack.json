@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "slug": "positionstack",
+  "name": "Positionstack",
+  "description": "Perform forward and reverse geocoding to resolve street addresses, landmarks, and coordinates via Positionstack.",
+  "categories": [
+    "data",
+    "other"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/positionstack.svg"
+  },
+  "urlPatterns": [
+    "https://positionstack.com/*",
+    "https://api.apilayer.net/positionstack/*",
+    "https://app.apilayer.com/api-details/positionstack*"
+  ],
+  "docsUrl": "https://positionstack.com/documentation",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://positionstack.com/documentation",
+    "read": [
+      "positionstack_forward_geocode",
+      "positionstack_reverse_geocode"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "positionstack-default-v1",
+    "version": 1,
+    "text": "Use Positionstack as a read-only geocoding source: supply specific street addresses or city/country context with small result limits to conserve monthly quota, prefer country ISO-2 filters when disambiguating common place names, and treat 401/403 or 429 responses as credential or quota errors rather than retrying blindly."
+  },
+  "methods": [
+    {
+      "key": "positionstack-api-key",
+      "label": "Connect Positionstack",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Positionstack forward and reverse geocoding with a vaulted APILayer Positionstack API access key.",
+      "defaults": {
+        "serverUrl": "https://api.apilayer.net/positionstack/v1"
+      },
+      "guidanceMd": "Copy your Positionstack API access key from the APILayer Dashboard (https://app.apilayer.com/api-details/positionstack). Paperclip stores it in its encrypted vault.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Positionstack API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Positionstack API access key",
+          "secret": true,
+          "helperMd": "Find your Positionstack API access key at https://app.apilayer.com/api-details/positionstack. Paperclip stores it in its encrypted vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.apilayer.com/api-details/positionstack",
+        "docs": "https://positionstack.com/documentation"
+      }
+    }
+  ]
+}

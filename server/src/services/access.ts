@@ -1,5 +1,4 @@
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -31,7 +30,9 @@ import { conflict } from "../errors.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
+import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
+import { queueMemberGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import {
   invalidateInstanceAdminReadCache,
   invalidateMembershipReadCache,
@@ -107,7 +108,11 @@ export function accessService(db: Db) {
     const ownedGrants = await tx.select({
       id: connectionGrants.id,
       connectionId: connectionGrants.connectionId,
+      kind: connectionGrants.kind,
       status: connectionGrants.status,
+      subjectUserId: connectionGrants.subjectUserId,
+      subjectAgentId: connectionGrants.subjectAgentId,
+      providerTenant: connectionGrants.providerTenant,
       credentialSecretRefs: connectionGrants.credentialSecretRefs,
     }).from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId),
@@ -176,6 +181,8 @@ export function accessService(db: Db) {
         )),
         definitionIds.length === 0 ? Promise.resolve([]) : tx.select({
           userSecretDefinitionId: userSecretDeclarations.userSecretDefinitionId,
+          targetType: userSecretDeclarations.targetType,
+          targetId: userSecretDeclarations.targetId,
         }).from(userSecretDeclarations).where(and(
           eq(userSecretDeclarations.companyId, companyId),
           inArray(userSecretDeclarations.userSecretDefinitionId, definitionIds),
@@ -216,7 +223,11 @@ export function accessService(db: Db) {
           retainedSecretIds.add(binding.secretId);
         }
       }
-      const declaredDefinitions = new Set(declarationRefs.map((row) => row.userSecretDefinitionId));
+      const declaredDefinitions = new Set(
+        declarationRefs
+          .filter((row) => row.targetType !== "tool_connection" || !affectedConnections.has(row.targetId))
+          .map((row) => row.userSecretDefinitionId),
+      );
       for (const secret of ownedSecrets) {
         if (secret.userSecretDefinitionId && declaredDefinitions.has(secret.userSecretDefinitionId)) {
           retainedSecretIds.add(secret.id);
@@ -380,6 +391,12 @@ export function accessService(db: Db) {
         ));
       }
       if (secretIdsToDelete.length > 0) {
+        await queueMemberGoogleRevocations(tx as unknown as Db, {
+          companyId,
+          grants: ownedGrants,
+          deletableSecretIds: new Set(secretIdsToDelete),
+          now,
+        });
         await tx.delete(companySecrets).where(and(
           eq(companySecrets.companyId, companyId),
           inArray(companySecrets.id, secretIdsToDelete),
@@ -788,7 +805,6 @@ export function accessService(db: Db) {
       await notifyDeferredExecutionEligibility(tx, { companyId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-      await notifyStatusCardIssueChange(tx, companyId);
       const resetInProgress = await tx
         .update(issues)
         .set({
@@ -1258,13 +1274,13 @@ export function accessService(db: Db) {
       const now = new Date();
       if (
         existing.principalType === "user" &&
-        existing.status !== "suspended" &&
-        nextStatus === "suspended"
+        ((existing.status === "active" && nextStatus !== "active") ||
+          (existing.status !== "suspended" && nextStatus === "suspended"))
       ) {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
 
-      return tx
+      const updated = await tx
         .update(companyMemberships)
         .set({
           membershipRole: nextMembershipRole,
@@ -1274,9 +1290,66 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      const roleRank: Record<string, number> = { viewer: 1, operator: 2, admin: 3, owner: 4 };
+      const orderedRoles = ["viewer", "operator", "admin", "owner"] as const;
+      const prevRole = normalizeHumanRole(existing.membershipRole, "operator");
+      const nextRole = normalizeHumanRole(nextMembershipRole, "operator");
+      if (
+        existing.principalType === "user" &&
+        data.membershipRole !== undefined &&
+        roleRank[nextRole]! < roleRank[prevRole]!
+      ) {
+        const nextAllowedKeys = new Set(grantsForHumanRole(nextRole).map((grant) => grant.permissionKey));
+        if (nextRole === "viewer") {
+          const viewerKeys = [...nextAllowedKeys];
+          await tx
+            .delete(principalPermissionGrants)
+            .where(
+              viewerKeys.length === 0
+                ? and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                  )
+                : and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                    notInArray(principalPermissionGrants.permissionKey, viewerKeys),
+                  ),
+            );
+        } else {
+          const revokedHigherRoleKeys = Array.from(
+            new Set(
+              orderedRoles
+                .filter((role) => roleRank[role]! > roleRank[nextRole]!)
+                .flatMap((role) => grantsForHumanRole(role).map((grant) => grant.permissionKey))
+                .filter((key) => !nextAllowedKeys.has(key)),
+            ),
+          );
+          if (revokedHigherRoleKeys.length > 0) {
+            await tx
+              .delete(principalPermissionGrants)
+              .where(
+                and(
+                  eq(principalPermissionGrants.companyId, companyId),
+                  eq(principalPermissionGrants.principalType, existing.principalType),
+                  eq(principalPermissionGrants.principalId, existing.principalId),
+                  inArray(principalPermissionGrants.permissionKey, revokedHigherRoleKeys),
+                ),
+              );
+          }
+        }
+      }
+      return updated;
     });
     if (result) {
       invalidateMembershipReadCache(db, {
+        companyId,
+        principalType: result.principalType as PrincipalType,
+        principalId: result.principalId,
+      });
+      invalidatePermissionGrantReadCache(db, {
         companyId,
         principalType: result.principalType as PrincipalType,
         principalId: result.principalId,

@@ -1,3 +1,5 @@
+import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "./native-bootstrap-proof.js";
+
 export const REMOTE_RUNNER_RECOVERY_ERROR_CODE = "runner_remote_process_identity_unavailable";
 
 const stages = ["runner_state", "identity_marker", "process_verification"] as const;
@@ -29,6 +31,7 @@ export interface RemoteRunnerRecoveryDiagnostic {
   runnerDiagnostics?: string[];
   /** process_not_running: a redacted tail of the Runner's sandbox-local stderr and exit diagnostic files. */
   runnerExitEvidence?: string;
+  freshRelaunchRefusedBy?: string[];
 }
 
 /** Bounds for the exit evidence a recovery event carries. */
@@ -36,6 +39,7 @@ export const REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS = 4_096;
 const RUNNER_DIAGNOSTIC_MAX_CHARS = 500;
 const RUNNER_DIAGNOSTIC_COUNT = 4;
 const RECOVERABLE_FAILURE_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
+const RELAUNCH_REFUSALS: ReadonlySet<string> = new Set(UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS);
 
 /**
  * Prints a bounded tail of the exited Runner's sandbox-local exit evidence: the
@@ -118,6 +122,10 @@ const transportDiagnostics = new WeakMap<object, RemoteRunnerRecoveryDiagnostic>
 export function attachRemoteRunnerRecoveryDiagnostic(error: unknown, diagnostic: RemoteRunnerRecoveryDiagnostic): unknown {
   if (error && typeof error === "object") {
     transportDiagnostics.set(error, diagnostic);
+    const record = error as Record<string, unknown>;
+    if (record.code === REMOTE_RUNNER_RECOVERY_ERROR_CODE && "remoteRunnerRecovery" in record) {
+      record.remoteRunnerRecovery = diagnostic;
+    }
     return error;
   }
   return new RemoteRunnerRecoveryError(diagnostic);
@@ -135,7 +143,7 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
   if (!value || typeof value !== "object") return null;
   try {
     const { stage, reason, runnerLifecycle, runnerSettled, providerTurnIssued, runnerRecoverableFailure, runnerDiagnostics,
-      runnerExitEvidence } = value as Record<string, unknown>;
+      runnerExitEvidence, freshRelaunchRefusedBy } = value as Record<string, unknown>;
     if (!stages.some(candidate => candidate === stage) || !reasons.some(candidate => candidate === reason)) return null;
     const diagnostics = Array.isArray(runnerDiagnostics)
       ? runnerDiagnostics.filter((entry): entry is string => typeof entry === "string").slice(-RUNNER_DIAGNOSTIC_COUNT)
@@ -151,15 +159,26 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
       ...(diagnostics.length ? { runnerDiagnostics: diagnostics } : {}),
       ...(typeof runnerExitEvidence === "string" && runnerExitEvidence
         ? { runnerExitEvidence: runnerExitEvidence.slice(-REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS) } : {}),
+      ...readRelaunchRefusals(freshRelaunchRefusedBy),
     } as RemoteRunnerRecoveryDiagnostic;
   } catch {
     return null;
   }
 }
 
+function readRelaunchRefusals(value: unknown): Pick<RemoteRunnerRecoveryDiagnostic, "freshRelaunchRefusedBy"> {
+  if (!Array.isArray(value)) return {};
+  const refusals = [...new Set(value.filter((entry): entry is string =>
+    typeof entry === "string" && RELAUNCH_REFUSALS.has(entry)))];
+  return refusals.length ? { freshRelaunchRefusedBy: refusals } : {};
+}
+
 export function readRemoteRunnerRecoveryError(error: unknown): RemoteRunnerRecoveryDiagnostic | null {
   let candidate = error;
-  for (let depth = 0; depth < 4 && candidate && typeof candidate === "object"; depth++) {
+  const seen = new Set<object>();
+  for (let depth = 0; depth < 8 && candidate && typeof candidate === "object"; depth++) {
+    if (seen.has(candidate)) return null;
+    seen.add(candidate);
     const transportDiagnostic = transportDiagnostics.get(candidate);
     if (transportDiagnostic) return transportDiagnostic;
     try {
@@ -398,4 +417,121 @@ export function runnerStateMatchesSettledExitPolicy(
         || runnerStateRequestsFreshBootstrap(state)
       );
   }
+}
+
+export function formatRemoteRunnerRecoveryLabel(diagnostic: RemoteRunnerRecoveryDiagnostic): string {
+  return (
+    `${diagnostic.stage}/${diagnostic.reason}` +
+    `${diagnostic.runnerLifecycle ? `/${diagnostic.runnerLifecycle}` : ""}` +
+    `${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`
+  );
+}
+
+export type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
+
+export interface StoppedPluginTaskStatusSummary {
+  phase: string;
+  exitCode?: number;
+  sessionStateAvailable?: boolean;
+}
+
+export function formatStoppedPluginTaskStatus(
+  status: StoppedPluginTaskStatusSummary,
+  durableState: PluginRunnerExitedStateRead,
+): string {
+  return [
+    "== plugin task status",
+    `phase=${status.phase}`,
+    `exitCode=${status.exitCode ?? "unreported"}`,
+    `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
+    `durableState=${durableState}`,
+  ].join("\n");
+}
+
+export async function readStoppedPluginTaskDiagnostics(input: {
+  status: StoppedPluginTaskStatusSummary;
+  readState: () => Promise<unknown>;
+  parseStateResult: (raw: unknown) => { kind: "state"; state: Record<string, unknown> } | { kind: string } | null;
+  matchesIdentity: (state: Record<string, unknown>) => boolean;
+  redact: (text: string) => string;
+  timeoutMs?: number;
+}): Promise<{
+  durableState: PluginRunnerExitedStateRead;
+  readStateRecord?: Record<string, unknown>;
+  exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
+}> {
+  if (input.status.sessionStateAvailable !== true) {
+    return { durableState: "not_retained", exitedDiagnostics: {} };
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raw = await (input.timeoutMs !== undefined
+      ? Promise.race([
+          input.readState(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("read_state_timeout")), input.timeoutMs);
+            timer.unref?.();
+          }),
+        ])
+      : input.readState());
+    const parsed = input.parseStateResult(raw);
+    if (!parsed || parsed.kind !== "state") {
+      return { durableState: "not_state", exitedDiagnostics: {} };
+    }
+    const stateRecord = (parsed as { kind: "state"; state: Record<string, unknown> }).state;
+    if (!input.matchesIdentity(stateRecord)) {
+      return { durableState: "identity_mismatch", exitedDiagnostics: {} };
+    }
+    return {
+      durableState: "read",
+      readStateRecord: stateRecord,
+      exitedDiagnostics: {
+        ...describeExitedRemoteRunner(stateRecord),
+        ...describeExitedRemoteRunnerReason(stateRecord, input.redact),
+      },
+    };
+  } catch {
+    return { durableState: "read_failed", exitedDiagnostics: {} };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function formatStoppedPluginTaskCompletionDiagnostic(input: {
+  status: StoppedPluginTaskStatusSummary;
+  exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
+  durableState: PluginRunnerExitedStateRead;
+  redact: (text: string) => string;
+}): string {
+  const parts = [
+    `plugin task phase=${input.status.phase}`,
+    `exitCode=${typeof input.status.exitCode === "number" ? String(input.status.exitCode) : "unreported"}`,
+    `sessionStateAvailable=${typeof input.status.sessionStateAvailable === "boolean" ? String(input.status.sessionStateAvailable) : "unknown"}`,
+  ];
+  if (input.durableState !== "not_retained" && input.durableState !== "read") {
+    parts.push(`durableState=${input.durableState}`);
+  }
+  if (input.exitedDiagnostics.runnerLifecycle) parts.push(`lifecycle=${input.exitedDiagnostics.runnerLifecycle}`);
+  if (input.exitedDiagnostics.runnerRecoverableFailure) parts.push(`recoverableFailure=${input.exitedDiagnostics.runnerRecoverableFailure}`);
+  if (input.exitedDiagnostics.runnerDiagnostics?.length) {
+    parts.push(`diagnostics=${input.exitedDiagnostics.runnerDiagnostics.join(" | ")}`);
+  }
+  return input.redact(parts.join(" ")).slice(-1_000);
+}
+
+export async function readStoppedPluginTaskCompletionDiagnostic(
+  input: Omit<Parameters<typeof readStoppedPluginTaskDiagnostics>[0], "timeoutMs"> & {
+    timeoutMs?: number;
+  },
+): Promise<string> {
+  const { durableState, exitedDiagnostics } = await readStoppedPluginTaskDiagnostics({
+    ...input,
+    timeoutMs: input.timeoutMs ?? 1_500,
+  });
+  return formatStoppedPluginTaskCompletionDiagnostic({
+    status: input.status,
+    exitedDiagnostics,
+    durableState,
+    redact: input.redact,
+  });
 }

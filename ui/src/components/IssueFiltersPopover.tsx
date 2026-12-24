@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -31,6 +32,7 @@ import { externalObjectStatusIcon } from "../lib/status-colors";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxApprovalFilter, InboxCategoryFilter } from "../lib/inbox";
 import { cn } from "../lib/utils";
+import { AgentAvatar, type AvatarAgent } from "./AgentAvatar";
 import { IssueFilterPanel } from "./IssueFilterPanel";
 import { IssueUpdatedRangeInputs } from "./IssueUpdatedRangeInputs";
 import { FlyoutAppearanceProvider } from "./ui/flyout";
@@ -38,6 +40,8 @@ import { FlyoutAppearanceProvider } from "./ui/flyout";
 type AgentOption = {
   id: string;
   name: string;
+  appearance?: AvatarAgent["appearance"];
+  avatarUrl?: AvatarAgent["avatarUrl"];
 };
 
 type ProjectOption = {
@@ -151,6 +155,10 @@ export function IssueFiltersPopover({
     () => searchIssueFilterOptions(agents, assigneeSearch, (option) => option.name),
     [agents, assigneeSearch],
   );
+  const participantAgent = useMemo(
+    () => (state.participantAgentId ? agents?.find((agent) => agent.id === state.participantAgentId) : undefined),
+    [agents, state.participantAgentId],
+  );
   const visibleProjects = useMemo(
     () => searchIssueFilterOptions(projects, projectSearch, (option) => option.name),
     [projects, projectSearch],
@@ -199,11 +207,14 @@ export function IssueFiltersPopover({
   const popover = (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant={buttonVariant} size={iconOnly ? "icon" : "sm"} className={`text-xs ${iconOnly ? "relative h-8 w-8 shrink-0" : ""} ${activeFilterCount > 0 ? "text-blue-600 dark:text-blue-400" : ""}`} title={iconOnly ? (activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter") : undefined}>
+        <Button
+          data-active={uiRefresh && activeFilterCount > 0 || undefined}
+          variant={buttonVariant}
+          size={iconOnly ? "icon" : "sm"} className={`text-xs ${iconOnly ? "relative h-8 w-8 shrink-0" : ""} ${activeFilterCount > 0 ? uiStyle("text-blue-600 dark:text-blue-400", "text-info") : ""}`} title={iconOnly ? (activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter") : undefined}>
           <Filter className={iconOnly ? "h-3.5 w-3.5" : "h-3.5 w-3.5 sm:h-3 sm:w-3 sm:mr-1"} />
           {!iconOnly && <span className="hidden sm:inline">{activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}</span>}
-          {!iconOnly && activeFilterCount > 0 ? <span className="ml-0.5 text-(length:--text-nano) font-medium sm:hidden">{activeFilterCount}</span> : null}
-          {iconOnly && activeFilterCount > 0 ? <span className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">{activeFilterCount}</span> : null}
+          {!iconOnly && activeFilterCount > 0 ? <span className="ml-0.5 text-(length:--text-nano) font-medium sm:hidden">{uiRefresh ? <span className="count-badge count-filter count-compact">{activeFilterCount}</span> : activeFilterCount}</span> : null}
+          {iconOnly && activeFilterCount > 0 ? <span className={`absolute -right-1 -top-1 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>{activeFilterCount}</span> : null}
           {!iconOnly && activeFilterCount > 0 ? (
             <X
               className="ml-1 hidden h-3 w-3 sm:block"
@@ -388,6 +399,20 @@ export function IssueFiltersPopover({
             </div>
 
             <div className="min-w-0 space-y-3">
+              {state.participantAgentId ? (
+                <div className="space-y-1" data-filter-options="participant-agent">
+                  <span className="text-xs text-muted-foreground">Agent</span>
+                  <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                    <Checkbox
+                      checked
+                      onCheckedChange={() => onChange({ participantAgentId: null })}
+                    />
+                    {participantAgent ? <AgentAvatar agent={participantAgent} size={16} /> : <Bot className="h-3.5 w-3.5 text-muted-foreground" />}
+                    <span className="truncate text-sm">{participantAgent?.name ?? "Selected agent"}</span>
+                  </label>
+                </div>
+              ) : null}
+
               <div className="space-y-1">
                 <span className="text-xs text-muted-foreground">Responsible</span>
                 {streamlined && (agents?.length ?? 0) + (currentUserId ? 2 : 1) > SEARCHABLE_FILTER_THRESHOLD ? (

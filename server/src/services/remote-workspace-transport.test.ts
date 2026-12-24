@@ -1547,8 +1547,8 @@ return result};`);
         return { exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
           timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
       }
-      // Call 2 is the initial read-only inspect; call 3 is the post-transfer verify inspect.
-      if (call === 3) {
+      // Call 2 is the initial read-only inspect; calls >= 3 are the post-transfer verify inspect attempts.
+      if (call >= 3) {
         return { exitCode: null as unknown as number, stdout: "", stderr: "",
           timedOut: true, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
       }
@@ -1572,8 +1572,8 @@ return result};`);
           return { exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
             timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
         }
-        // Call 3 is the post-transfer verify inspect failing with a rejected provider timeout.
-        if (call === 3) {
+        // Calls >= 3 are the post-transfer verify inspect attempts failing with a rejected provider timeout.
+        if (call >= 3) {
           throw Object.assign(new Error("Daytona connection timed out"), { code: "ETIMEDOUT" });
         }
         return realExecute(input);

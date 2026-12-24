@@ -3,13 +3,14 @@ import type { To } from "react-router-dom";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import panelPlay from "./assets/panel-play.svg";
-import { usePreviewFailure } from "./ArtifactPrint";
+import { useNearViewport, usePreviewFailure } from "./ArtifactPrint";
 import { ROW_PLAY, ROW_PLAY_SMALL } from "./geometry";
 import { displayNameOf, previewSourceOf, rowIconOf, treatmentOf, type ArtifactSubject } from "./kinds";
 import { MiddleTruncate } from "./MiddleTruncate";
 export { splitName } from "./MiddleTruncate";
 import { panelDateLabel } from "./when";
 import { safeNavigableUrl } from "@/lib/safe-url";
+import { withArtifactThumbnailSize } from "../thumbnail-url";
 
 /**
  * One row, from the panel mock (node 2096:87691) and reused in the thread:
@@ -31,18 +32,34 @@ export function ArtifactRowIcon({ subject, small = false }: { subject: ArtifactS
 
 function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small?: boolean }) {
   const [failed, onError] = usePreviewFailure(previewSourceOf(subject));
+  const needsVideoPreview = subject.kind === "video" && !subject.thumbnailUrl;
+  const [thumbRef, videoNear] = useNearViewport<HTMLSpanElement>(needsVideoPreview && !failed);
   if (failed) return <ArtifactRowIcon subject={subject} small={small} />;
   const play = small ? ROW_PLAY_SMALL : ROW_PLAY;
   const thumbnail = (
-    <span className={cn("relative block shrink-0 overflow-hidden rounded-(--sz-4px)", small ? "size-8" : "size-10")}>
-      {subject.kind === "video" && !subject.thumbnailUrl ? (
-        <video src={subject.videoUrl ?? undefined} className="absolute inset-0 h-full w-full object-cover" muted playsInline preload="metadata" onError={onError} />
+    <span ref={thumbRef} className={cn("relative block shrink-0 overflow-hidden rounded-(--sz-4px)", small ? "size-8" : "size-10")}>
+      {needsVideoPreview ? (
+        <video
+          src={videoNear ? (subject.videoUrl ?? undefined) : undefined}
+          className="absolute inset-0 h-full w-full object-cover"
+          muted
+          playsInline
+          preload="none"
+          onError={onError}
+        />
       ) : (
-        <img src={subject.thumbnailUrl ?? undefined} alt="" className="absolute inset-0 h-full w-full object-cover" onError={onError} />
+        <img
+          src={withArtifactThumbnailSize(subject.thumbnailUrl, 96) ?? undefined}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          className="absolute inset-0 h-full w-full object-cover"
+          onError={onError}
+        />
       )}
       {subject.kind === "video" ? (
         <span aria-hidden className="absolute flex items-center justify-center rounded-full" style={{ left: play.inset, top: play.inset, width: play.size, height: play.size, background: "var(--artifact-play-scrim)" }}>
-          <img src={panelPlay} alt="" width={play.icon} height={play.icon} className="block" style={{ marginLeft: 1 }} />
+          <img src={panelPlay} alt="" loading="lazy" decoding="async" width={play.icon} height={play.icon} className="block" style={{ marginLeft: 1 }} />
         </span>
       ) : null}
     </span>

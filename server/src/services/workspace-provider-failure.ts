@@ -141,23 +141,30 @@ export const WORKSPACE_RUNTIME_UPDATING_RETRY = {
   retryReason: RUNTIME_UPDATE_WAIT_RETRY_REASON, wakeReason: "runtime_update_retry", maxAttempts: 30, delayMs: 2 * 60_000,
 } as const;
 
+export const WORKSPACE_RUNTIME_UNAVAILABLE_CODE = "workspace_runtime_unavailable" as const;
+
 export const WORKSPACE_PROVIDER_FAILED_CODE = "workspace_provider_failed" as const;
 
 export const WORKSPACE_STORAGE_RETRY_CODES = new Set<string>([
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
 ]);
 
 export type WorkspaceStorageRetryCode =
   | typeof WORKSPACE_STORAGE_PENDING_CODE
   | typeof WORKSPACE_STORAGE_INCOMPLETE_CODE
-  | typeof WORKSPACE_RUNTIME_UPDATING_CODE;
+  | typeof WORKSPACE_RUNTIME_UPDATING_CODE
+  | typeof WORKSPACE_RUNTIME_UNAVAILABLE_CODE;
 
 const RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE: Partial<Record<PluginWorkspaceOperationFailureReason, WorkspaceStorageRetryCode>> = {
   storage_pending: WORKSPACE_STORAGE_PENDING_CODE,
   remote_incomplete: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  deadline_exceeded: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  context_changed: WORKSPACE_STORAGE_INCOMPLETE_CODE,
   runtime_updating: WORKSPACE_RUNTIME_UPDATING_CODE,
+  runtime_unavailable: WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
 };
 
 /** Bounded provider failure summary for a closed workspace operation reason. */
@@ -187,7 +194,8 @@ export function findRetryableWorkspaceStorageSetupCode(error: unknown): Workspac
   const direct = findWorkspaceProviderFailure(error);
   if (direct?.kind === "timeout") return WORKSPACE_STORAGE_INCOMPLETE_CODE;
   const failure = direct ? direct.summary() : findWorkspaceProviderFailureSummary(error);
-  if (failure?.kind !== "provider" || !failure.reason) return null;
+  if (failure?.kind !== "provider" || !failure.retryable) return null;
+  if (!failure.reason) return WORKSPACE_STORAGE_INCOMPLETE_CODE;
   return RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE[failure.reason] ?? null;
 }
 

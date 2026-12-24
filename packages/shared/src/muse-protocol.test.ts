@@ -70,25 +70,34 @@ describe("Muse progress UTF-8 bounds", () => {
 });
 
 
+it("only adds inline pickup to an explicit mailbox request", () => {
+  const query = { version: 1, query: "mailbox" };
+  expect(museQuerySchema.parse(query)).toEqual({ ...query, after: 0 });
+  expect(museQuerySchema.parse({ ...query, includeOffer: true })).toEqual({ ...query, after: 0, includeOffer: true });
+  for (const extra of [{ includeOffer: "yes" }, { includeOffer: false }, { includeOffer: true, query: "identify" }]) {
+    expect(museQuerySchema.safeParse({ ...query, ...extra }).success).toBe(false);
+  }
+});
+
 it("keeps installed-version declarations finite and backward compatible", () => {
-  expect(MUSE_ASSET_VERSION).toBe(9);
-  expect(MUSE_CLIENT_VERSION).toBe("9");
+  expect(MUSE_ASSET_VERSION).toBe(10);
+  expect(MUSE_CLIENT_VERSION).toBe("10");
   expect(museQuerySchema.parse({ version: 1, query: "identify" })).toEqual({ version: 1, query: "identify" });
-  for (const clientVersion of ["2", "3", "4", "5", "6", "7", "8", "9"]) {
+  for (const clientVersion of ["2", "3", "4", "5", "6", "7", "8", "9", "10"]) {
     expect(museQuerySchema.parse({ version: 1, query: "identify", clientVersion })).toMatchObject({ clientVersion });
     expect(musePairSchema.parse({ version: 1, ticket: "synthetic-unused-ticket", clientVersion })).toMatchObject({ clientVersion });
   }
-  for (const clientVersion of ["1", "10"]) {
+  for (const clientVersion of ["1", "11"]) {
     expect(() => museQuerySchema.parse({ version: 1, query: "identify", clientVersion })).toThrow();
     expect(() => musePairSchema.parse({ version: 1, ticket: "synthetic-unused-ticket", clientVersion })).toThrow();
   }
 });
 
-it("exposes only the exact immutable asset paths for all nine versions", () => {
-  expect(MUSE_PUBLIC_ROUTES).toHaveLength(48);
-  expect(new Set(MUSE_PUBLIC_ROUTES.map(({ method, path }) => `${method} ${path}`)).size).toBe(48);
+it("exposes only the exact immutable asset paths for all ten versions", () => {
+  expect(MUSE_PUBLIC_ROUTES).toHaveLength(52);
+  expect(new Set(MUSE_PUBLIC_ROUTES.map(({ method, path }) => `${method} ${path}`)).size).toBe(52);
   expect(MUSE_PUBLIC_ROUTES.filter(({ path }) => path.includes("/assets/"))).toEqual(
-    [1, 2, 3, 4, 5, 6, 7, 8, 9].flatMap((version) => ["manifest.json", "client.py", "detector.sh", "instructions.md"].map((name) => ({
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].flatMap((version) => ["manifest.json", "client.py", "detector.sh", "instructions.md"].map((name) => ({
       method: "GET", path: `/api/muse/v1/assets/${version}/${name}`,
     }))),
   );

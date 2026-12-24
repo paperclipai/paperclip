@@ -15,13 +15,31 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
 export async function undeliveredLegacyUserCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
 ): Promise<string[]> {
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql());
+}
+
+export async function undeliveredPersonCommentIds(
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+): Promise<string[]> {
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, sql`(${signedInAuthorSql()}
+    or (${issueComments.authorType} = 'system' and exists (select 1 from chat_actions inbound
+      where inbound.company_id = ${companyId} and inbound.kind = 'inbound_wakeup'
+        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`);
+}
+
+function signedInAuthorSql() {
+  return sql`(${issueComments.authorType} = 'user' and nullif(trim(${issueComments.authorUserId}), '') is not null)`;
+}
+
+async function undeliveredCommentIds(
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL,
+): Promise<string[]> {
   if (!commentIds.length) return [];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    inArray(issueComments.id, commentIds), eq(issueComments.authorType, "user"),
+    inArray(issueComments.id, commentIds), author,
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
     sql`nullif(trim(${issueComments.body}), '') is not null`,
-    sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
   ));
   const valid = new Set(comments.map(comment => comment.id));
   if (valid.size === 0) return [];
@@ -141,7 +159,8 @@ function swarmRunDeliversOnlyItsRequest(run: SQL) {
 export function recordedSwarmRequestSql(companyId: string, comment: SQL) {
   return sql`(${comment}.author_user_id is not null and ${comment}.author_agent_id is null
     and exists (select 1 from ${activityLog} swarm_record
-      where swarm_record.company_id = ${companyId} and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
+      where swarm_record.company_id = ${companyId} and swarm_record.entity_type = 'issue'
+        and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
         and swarm_record.entity_id = ${comment}.issue_id::text and swarm_record.actor_type = 'user'
         and swarm_record.actor_id = ${comment}.author_user_id
         and swarm_record.details->>'commentId' = ${comment}.id::text))`;

@@ -580,7 +580,7 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     const config = { ...saved.config };
     if (marker === "missing") delete config.sourceTemplateKey;
     else config.sourceTemplateKey = "fireflies";
-    await f.service.updateConnection(f.connected.connectionId, { config });
+    await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, f.connected.connectionId));
     await f.settings.updateExperimental({ enablePaperclipNotebook: false });
     const calls = f.fixture.requests.length, secretAccess = await db.select().from(secretAccessEvents);
     await expect(f.context("resources/list")).resolves.toEqual({ resources: [] });
@@ -641,7 +641,7 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     const config = { ...saved.config };
     delete config.sourceTemplateKey;
     if (marker === "relabelled") config.sourceTemplateKey = "custom-mcp";
-    await service.updateConnection(connected.connectionId, { config });
+    await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connected.connectionId));
     await settings.updateExperimental({ enablePaperclipNotebook: false });
     await expect(service.completeOAuthCallback({ state: new URL(start.authorizationUrl).searchParams.get("state")!,
       code: fixture.issueAuthorizationCode(start.authorizationUrl), iss: ISSUER, redirectUri: REDIRECT_URI, actor }))
@@ -746,7 +746,7 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
     const saved = await service.getConnection(connected.connectionId, company.id);
     const config = { ...saved.config };
     delete config.sourceTemplateKey;
-    await service.updateConnection(connected.connectionId, { config });
+    await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connected.connectionId));
     const [currentGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant!.id));
     await db.update(connectionGrants).set({ providerTenant: { ...currentGrant!.providerTenant, oauth: {
       ...currentGrant!.providerTenant?.oauth, accessTokenExpiresAt: new Date(0).toISOString(),

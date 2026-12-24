@@ -46,13 +46,14 @@ export function acpxCapabilities(
   };
   return {
     resume: profile.recovery === "session-load",
+    ...(profile.toolCatalog && { toolCatalog: structuredClone(profile.toolCatalog) }),
     toolRefreshOnResume: profile.recovery === "session-load" && profile.toolRefreshOnResume === true,
     typedEvents: true,
     typedEventFamilies: providerFamilyCapabilities({
       plan: profile.plans === "semantic-only" ? "unsupported" : "available",
       tool_execution: "available",
-      // Claude Agent/Task calls map to delegation with nested child tools.
-      ...(agent === "claude" ? { delegation: "available" as const } : {}),
+      // Claude Agent/Task calls, Antigravity invoke_subagent / swarm helpers, and Grok spawn_subagent map to delegation.
+      ...(agent === "claude" || agent === "antigravity" || agent === "grok" ? { delegation: "available" as const } : {}),
       model_identity: "available",
       review: agent === "grok" ? "unsupported" : "available",
       provider_notice: agent === "grok" ? "unsupported" : "available",

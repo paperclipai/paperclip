@@ -80,6 +80,10 @@ export type CapabilitySemanticOperationId =
   | "upsert_record"
   | "update_record"
   | "attach_record_file"
+  | "upsert_requirement"
+  | "set_record_requirements"
+  | "inspect_work_frontier"
+  | "create_coordinated_tasks"
   | "create_task"
   | "request_approval"
   | "decide_approval"
@@ -136,6 +140,7 @@ export interface CapabilitySemanticScenarioPolicy {
   readonly allowOperations?: readonly CapabilitySemanticOperationId[];
   readonly denyOperations?: readonly CapabilitySemanticOperationId[];
   readonly allowedInteractionKinds?: readonly CapabilityInteractionKind[];
+  readonly enableInteractiveDecisionViews?: boolean;
   readonly enableGenericApiRequest?: boolean;
 }
 
@@ -259,6 +264,7 @@ export interface PaperclipSemanticRunContext {
   readonly policy?: {
     readonly deniedOperationIds?: readonly PaperclipSemanticActionId[];
     readonly allowedInteractionKinds?: readonly string[];
+    readonly enableInteractiveDecisionViews?: boolean;
   };
 }
 

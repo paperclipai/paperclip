@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Globe, Lock, Trash2, UserPlus } from "lucide-react";
+import { AlertTriangle, Bot, Globe, Lock, Trash2, UserPlus } from "lucide-react";
 import type {
   RecordDatabase,
   RecordDatabaseAccessMode,
+  RecordDatabaseLowTrustWriteLockWarning,
   RecordDatabasePermission,
   RecordDatabasePermissionGrantDto,
 } from "@paperclipai/shared";
@@ -46,7 +47,10 @@ import {
   agentVisibilityFromPermissions,
   isSharedAgentVisibility,
 } from "@/lib/issuePrivacy";
+import { getTrustPreset } from "@/lib/trust-policy-ui";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export type DatabaseShareLevel = "view" | "edit" | "manage";
 
@@ -112,10 +116,51 @@ export function permissionRowToGrantDto(
   };
 }
 
+const HUMAN_ONLY_ROLE_IDS = new Set(["user", "owner", "admin", "operator", "member", "viewer"]);
+
+function formatLowTrustAgentNames(warning: RecordDatabaseLowTrustWriteLockWarning): string {
+  const list =
+    warning.affectedLowTrustAgentNames.length > 0
+      ? warning.affectedLowTrustAgentNames
+      : warning.affectedLowTrustAgentIds;
+  const unique = [...new Set(list.filter(Boolean))];
+  if (unique.length === 0) return "low-trust agents";
+  if (unique.length === 1) return unique[0]!;
+  if (unique.length === 2) return `${unique[0]} and ${unique[1]}`;
+  return `${unique.slice(0, -1).join(", ")}, and ${unique[unique.length - 1]}`;
+}
+
+function isNonHumanRoleId(roleId: string): boolean {
+  const normalized = roleId.trim().toLowerCase();
+  return normalized === "*" || normalized === "agent" || !HUMAN_ONLY_ROLE_IDS.has(normalized);
+}
+
+function LowTrustWriteLockWarningBanner({
+  warning,
+}: {
+  warning: RecordDatabaseLowTrustWriteLockWarning;
+}) {
+  return (
+    <div
+      role="alert"
+      data-testid="db-low-trust-write-lock-warning"
+      className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning-surface px-3 py-2 text-xs leading-relaxed text-foreground"
+    >
+      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+      <span>
+        Granting a standard-trust agent read access will block{" "}
+        <span className="font-semibold">{formatLowTrustAgentNames(warning)}</span> from writing to
+        this database.
+      </span>
+    </div>
+  );
+}
+
 export interface OpenDatabaseConfirmDialogProps {
   databaseName: string;
   open: boolean;
   pending?: boolean;
+  lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }
@@ -124,12 +169,16 @@ export function OpenDatabaseConfirmDialog({
   databaseName,
   open,
   pending = false,
+  lowTrustWriteLockWarning,
   onOpenChange,
   onConfirm,
 }: OpenDatabaseConfirmDialogProps) {
+  const showLowTrustWarning = Boolean(
+    lowTrustWriteLockWarning && lowTrustWriteLockWarning.affectedLowTrustAgentIds.length > 0,
+  );
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
+      <AlertDialogContent className={ANALYTICS_WORK_CONTENT_CLASS}>
         <AlertDialogHeader>
           <AlertDialogTitle>Open {databaseName} to the company?</AlertDialogTitle>
           <AlertDialogDescription>
@@ -137,6 +186,9 @@ export function OpenDatabaseConfirmDialog({
             records in this database.
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {showLowTrustWarning && lowTrustWriteLockWarning ? (
+          <LowTrustWriteLockWarningBanner warning={lowTrustWriteLockWarning} />
+        ) : null}
         <AlertDialogFooter className="sm:justify-between">
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
           <AlertDialogAction disabled={pending} onClick={onConfirm}>
@@ -296,12 +348,26 @@ export function DatabaseShareDialog({
   const selectedAgent = selection.startsWith("agent:")
     ? agentsById.get(selection.slice("agent:".length)) ?? null
     : null;
+  const selectedRoleId = selection.startsWith("role:")
+    ? selection.slice("role:".length)
+    : null;
   const sharingWithSharedAgent = Boolean(
     isPrivate &&
       selectedAgent &&
       isSharedAgentVisibility(
         agentVisibilityFromPermissions(selectedAgent.permissions),
       ),
+  );
+  const lowTrustWriteLockWarning = permissionsQuery.data?.lowTrustWriteLockWarning;
+  const selectedGrantsStandardTrustRead = Boolean(
+    (selectedAgent && getTrustPreset(selectedAgent.permissions) === "standard") ||
+      (selectedRoleId !== null && isNonHumanRoleId(selectedRoleId)),
+  );
+  const showAddLowTrustWriteLockWarning = Boolean(
+    isPrivate &&
+      lowTrustWriteLockWarning &&
+      lowTrustWriteLockWarning.affectedLowTrustAgentIds.length > 0 &&
+      selectedGrantsStandardTrustRead,
   );
 
   const savePermissionsMutation = useMutation({
@@ -459,7 +525,7 @@ export function DatabaseShareDialog({
           onOpenChange(nextOpen);
         }}
       >
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className={cn("sm:max-w-md", ANALYTICS_WORK_CONTENT_CLASS)}>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               {isPrivate ? (
@@ -573,6 +639,10 @@ export function DatabaseShareDialog({
                       Add
                     </Button>
                   </div>
+                ) : null}
+
+                {showAddLowTrustWriteLockWarning && lowTrustWriteLockWarning ? (
+                  <LowTrustWriteLockWarningBanner warning={lowTrustWriteLockWarning} />
                 ) : null}
 
                 {sharingWithSharedAgent ? (
@@ -719,6 +789,7 @@ export function DatabaseShareDialog({
         databaseName={database.name}
         open={confirmOpenCompany}
         pending={savePermissionsMutation.isPending}
+        lowTrustWriteLockWarning={lowTrustWriteLockWarning}
         onOpenChange={setConfirmOpenCompany}
         onConfirm={handleConfirmOpenCompany}
       />

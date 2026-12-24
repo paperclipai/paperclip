@@ -1,3 +1,4 @@
+import { GROK_CHAT_OFFER_MARKDOWN_KEY, RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -12,13 +13,15 @@ import { getConversationConfirmationContext } from "../conversation-confirmation
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { forbidden } from "../../errors.js";
 import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
 import { loadDashboardConversationGuidance } from "../responsibility-dashboard-guidance.js";
 import { loadStatusRefreshReminder, loadStatusUpdateGuidance } from "../responsibility-status-guidance.js";
+import { loadResponsibilityStandardsForIssueInTx } from "../coordination/responsibility-access.js";
 import { loadStandingCheckGuidance } from "../routine-standing-checks.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
@@ -26,13 +29,17 @@ import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbea
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
+import { heartbeatExternalProvider } from "./external-provider.js";
+import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
 
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecutionContext"]>>>;
 
 export interface HeartbeatTaskContextInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id">;
-  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id"> &
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "runnerProfileJson">>;
+  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> &
+    Partial<Pick<typeof agents.$inferSelect, "adapterConfig">>;
   task: {
     issueRef: Pick<IssueContext,
       "id" | "identifier" | "title" | "status" | "priority" | "workMode" |
@@ -44,7 +51,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -78,72 +85,14 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       : { kind: "standard" };
   }
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
+  const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
+  if (!exposeLowTrustRaw && isLowTrustQuarantined(issueContext?.sourceTrust)) {
+    throw forbidden(
+      "This task is quarantined low-trust output and requires human promotion before a standard agent can run it.",
+    );
+  }
   const wakeCommentId = deriveCommentId(context, null);
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
-  const [summary, ancestors, pinnedSkillTestRead, wakeComments] = await Promise.allSettled([
-    issueRef && !isConversation(issueContext) ? getIssueContinuationSummaryDocument(db, issueRef.id) : Promise.resolve(null),
-    issueRef ? issuesSvc.getAncestors(issueRef.id) : Promise.resolve([]),
-    isSkillTest && issueRef ? getPinnedSkillTestContext(agent.companyId, issueRef.id) : Promise.resolve(null),
-    readHeartbeatWakeComments(db, agent.companyId, readNonEmptyString(context.issueId), commentIds),
-  ]);
-  if (summary.status === "rejected") throw summary.reason;
-  if (ancestors.status === "rejected") throw ancestors.reason;
-  if (pinnedSkillTestRead.status === "rejected") throw pinnedSkillTestRead.reason;
-  if (wakeComments.status === "rejected") throw wakeComments.reason;
-  const wakeCommentRows = wakeComments.value;
-  const selectedWakeComment = issueRef && wakeCommentId ? wakeCommentRows.find(comment => comment.id === wakeCommentId && comment.issueId === issueRef.id) ?? null : null;
-  const wakeCommentContext = selectedWakeComment ? {
-    id: selectedWakeComment.id,
-    body: selectedWakeComment.deletedAt ? "" : selectedWakeComment.body,
-    authorType: selectedWakeComment.authorType,
-    authorAgentId: selectedWakeComment.authorAgentId,
-    authorUserId: selectedWakeComment.authorUserId,
-    presentation: selectedWakeComment.deletedAt ? null : selectedWakeComment.presentation,
-    metadata: selectedWakeComment.deletedAt ? null : selectedWakeComment.metadata,
-    deletedAt: selectedWakeComment.deletedAt,
-    deletedByType: selectedWakeComment.deletedByType,
-    deletedByAgentId: selectedWakeComment.deletedByAgentId,
-    deletedByUserId: selectedWakeComment.deletedByUserId,
-    deletedByRunId: selectedWakeComment.deletedByRunId,
-    sourceTrust: selectedWakeComment.sourceTrust,
-  } : null;
-  const continuationSummary = summary.value;
-  const issueAncestors = ancestors.value;
-  const pinnedSkillTestContext = pinnedSkillTestRead.value;
-  const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
-  const safeContinuationSummary =
-    continuationSummary && !exposeLowTrustRaw
-      ? redactQuarantinedBodyForHigherTrust(continuationSummary)
-      : continuationSummary;
-  const safeWakeCommentContext =
-    wakeCommentContext && !exposeLowTrustRaw
-      ? sanitizeQuarantinedCommentForHigherTrust(wakeCommentContext)
-      : wakeCommentContext;
-  if (continuationSummary) {
-    context.paperclipContinuationSummary = {
-      key: safeContinuationSummary!.key,
-      title: safeContinuationSummary!.title,
-      body: safeContinuationSummary!.body,
-      sourceTrust: safeContinuationSummary!.sourceTrust ?? null,
-      updatedAt: safeContinuationSummary!.updatedAt.toISOString(),
-    };
-  } else {
-    delete context.paperclipContinuationSummary;
-  }
-  if (isSkillTest && !pinnedSkillTestContext) {
-    throw new ConfigurationIncompleteFailure("The skill test's saved version is unavailable.", {
-      configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
-    });
-  }
-  if (pinnedSkillTestContext) {
-    context.paperclipSkillTest = {
-      ...pinnedSkillTestContext,
-      directive:
-        "Use this pinned file inventory as the exact skill revision under test, regardless of synced runtime skills.",
-    };
-  } else {
-    delete context.paperclipSkillTest;
-  }
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
   const interactionId = readNonEmptyString(context.interactionId);
   const acceptedPlan = (() => {
@@ -161,52 +110,129 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           : null,
     };
   })();
+
+  const summaryPromise = issueRef && !isConversation(issueContext)
+    ? getIssueContinuationSummaryDocument(db, issueRef.id)
+    : Promise.resolve(null);
+  // Skip the ancestor lookup query completely when issueContext already proves
+  // parentId is null (all chat conversations and root issues), or pass the known
+  // parentId so getAncestors skips its initial parent_id lookup query.
+  const ancestorsPromise = !issueRef
+    ? Promise.resolve([])
+    : issueContext && issueContext.id === issueRef.id
+      ? issueContext.parentId === null
+        ? Promise.resolve([])
+        : issuesSvc.getAncestors(issueRef.id, { parentId: issueContext.parentId })
+      : issuesSvc.getAncestors(issueRef.id);
+  const pinnedSkillTestPromise = isSkillTest && issueRef
+    ? getPinnedSkillTestContext(agent.companyId, issueRef.id)
+    : Promise.resolve(null);
+  const wakeCommentsPromise = readHeartbeatWakeComments(
+    db,
+    agent.companyId,
+    readNonEmptyString(context.issueId),
+    commentIds,
+  );
+  const issueRedactionValuesPromise = issueRef
+    ? createRunSecretRedactionRegistry(db).redactionValuesForIssue(agent.companyId, issueRef.id)
+    : Promise.resolve<string[]>([]);
+
   const loadContinuationAndWake = async () => {
-    const executionContinuation =
+    const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
+      summaryPromise,
+      wakeCommentsPromise,
+      isSkillTest ? pinnedSkillTestPromise : Promise.resolve(null),
+    ]);
+    if (summaryRead.status === "rejected" || wakeCommentsRead.status === "rejected") {
+      return null;
+    }
+    if (isSkillTest && (pinnedRead.status === "rejected" || !pinnedRead.value)) {
+      return null;
+    }
+    const continuationSummaryValue = summaryRead.value;
+    const safeContinuationSummaryValue =
+      continuationSummaryValue && !exposeLowTrustRaw
+        ? redactQuarantinedBodyForHigherTrust(continuationSummaryValue)
+        : continuationSummaryValue;
+    const continuationContext: Record<string, unknown> = { ...context };
+    if (continuationSummaryValue) {
+      continuationContext.paperclipContinuationSummary = {
+        key: safeContinuationSummaryValue!.key,
+        title: safeContinuationSummaryValue!.title,
+        body: safeContinuationSummaryValue!.body,
+        sourceTrust: safeContinuationSummaryValue!.sourceTrust ?? null,
+        updatedAt: safeContinuationSummaryValue!.updatedAt.toISOString(),
+      };
+    } else {
+      delete continuationContext.paperclipContinuationSummary;
+    }
+    if (isSkillTest && pinnedRead.status === "fulfilled" && pinnedRead.value) {
+      continuationContext.paperclipSkillTest = {
+        ...pinnedRead.value,
+        directive:
+          "Use this pinned file inventory as the exact skill revision under test, regardless of synced runtime skills.",
+      };
+    } else {
+      delete continuationContext.paperclipSkillTest;
+    }
+    const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
-        ? await buildExecutionContinuation({
+        ? buildExecutionContinuation({
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
             agentId: agent.id,
             runId: run.id,
-            context,
+            context: continuationContext,
             previousContextRunId: taskSession?.lastRunId,
-            summary: safeContinuationSummary?.body ?? null,
+            summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
           })
-        : null;
-    context.executionContinuation = executionContinuation;
-    const paperclipWakePayload = await buildPaperclipWakePayload({
-      db,
-      companyId: agent.companyId,
-      agentId: agent.id,
-      runId: run.id,
-      contextSnapshot: context,
-      wakeCommentRows,
-      continuationSummary,
-      issueSummary: issueRef
-        ? {
-            id: issueRef.id,
-            identifier: issueRef.identifier,
-            title: issueRef.title,
-            description: issueContext?.description ?? null,
-            status: issueRef.status,
-            priority: issueRef.priority,
-            workMode: issueRef.workMode,
-            projectId: issueRef.projectId,
-            executionPolicy: issueContext?.executionPolicy ?? null,
-            originKind: issueContext?.originKind ?? null,
-          }
-        : null,
-      exposeLowTrustRaw,
-      simplifiedEnglishInteractions:
-        experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
-        true,
-    });
+        : Promise.resolve(null);
+    const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
+      executionContinuationPromise,
+      buildPaperclipWakePayload({
+        db,
+        companyId: agent.companyId,
+        agentId: agent.id,
+        runId: run.id,
+        contextSnapshot: continuationContext,
+        executionContinuationPromise,
+        wakeCommentRows: wakeCommentsRead.value,
+        continuationSummary: continuationSummaryValue,
+        issueSummary: issueRef
+          ? {
+              id: issueRef.id,
+              identifier: issueRef.identifier,
+              title: issueRef.title,
+              description: issueContext?.description ?? null,
+              status: issueRef.status,
+              priority: issueRef.priority,
+              workMode: issueRef.workMode,
+              projectId: issueRef.projectId,
+              executionPolicy: issueContext?.executionPolicy ?? null,
+              originKind: issueContext?.originKind ?? null,
+            }
+          : null,
+        exposeLowTrustRaw,
+        simplifiedEnglishInteractions:
+          experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
+          true,
+      }),
+    ]);
+    if (executionContinuationRes.status === "rejected") throw executionContinuationRes.reason;
+    if (paperclipWakePayloadRes.status === "rejected") throw paperclipWakePayloadRes.reason;
+    const executionContinuation = executionContinuationRes.value;
+    continuationContext.executionContinuation = executionContinuation;
+    const paperclipWakePayload = paperclipWakePayloadRes.value;
     return { executionContinuation, paperclipWakePayload };
   };
+
   const [
+    summary,
+    ancestors,
+    pinnedSkillTestRead,
+    wakeComments,
     continuationAndWakeResult,
     liveVoiceGuidanceResult,
     conversationOwnerPreferenceResult,
@@ -217,10 +243,16 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     responsibilityStatusUpdateGuidanceResult,
     responsibilityDashboardGuidanceResult,
     responsibilityStatusReminderResult,
+    responsibilityStandardsGuidanceResult,
     conversationConfirmationsResult,
     taskPlanResult,
     standingChecksResult,
+    issueRedactionValuesResult,
   ] = await Promise.allSettled([
+    summaryPromise,
+    ancestorsPromise,
+    pinnedSkillTestPromise,
+    wakeCommentsPromise,
     loadContinuationAndWake(),
     issueContext?.chatAssignedAgentId === agent.id && issueContext.chatProvider === "speko"
       ? liveVoiceExecutionGuidance(db, { companyId: agent.companyId, issueId: issueContext.id, agentId: agent.id })
@@ -302,6 +334,28 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         agentId: agent.id,
       })
       : Promise.resolve(null),
+    experimentalInstanceSettings.enableResponsibilities === true &&
+      issueRef &&
+      issueContext &&
+      !isConversation(issueContext)
+      ? loadResponsibilityStandardsForIssueInTx(db, agent.companyId, issueRef.id, {
+          actorType: "agent",
+          actorId: agent.id,
+          userId: null,
+          agentId: agent.id,
+          isInstanceAdmin: false,
+          isLocalImplicit: false,
+        }).then((items) =>
+          items.length > 0
+            ? items
+                .map(
+                  (item) =>
+                    `<responsibility_standards title=${JSON.stringify(item.title)}>\n${item.standardsMarkdown.trim()}\n</responsibility_standards>`,
+                )
+                .join("\n\n")
+            : null,
+        )
+      : Promise.resolve(null),
     issueRef && isConversation(issueContext)
       ? getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : Promise.resolve(null),
@@ -318,8 +372,67 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       && readNonEmptyString(context.wakeReason) === "heartbeat_timer"
       ? loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
       : Promise.resolve(null),
+    issueRedactionValuesPromise,
   ]);
-  const { executionContinuation, paperclipWakePayload } = unwrapSettled(continuationAndWakeResult);
+  if (summary.status === "rejected") throw summary.reason;
+  if (ancestors.status === "rejected") throw ancestors.reason;
+  if (pinnedSkillTestRead.status === "rejected") throw pinnedSkillTestRead.reason;
+  if (wakeComments.status === "rejected") throw wakeComments.reason;
+  const wakeCommentRows = wakeComments.value;
+  const selectedWakeComment = issueRef && wakeCommentId ? wakeCommentRows.find(comment => comment.id === wakeCommentId && comment.issueId === issueRef.id) ?? null : null;
+  const wakeCommentContext = selectedWakeComment ? {
+    id: selectedWakeComment.id,
+    body: selectedWakeComment.deletedAt ? "" : selectedWakeComment.body,
+    authorType: selectedWakeComment.authorType,
+    authorAgentId: selectedWakeComment.authorAgentId,
+    authorUserId: selectedWakeComment.authorUserId,
+    presentation: selectedWakeComment.deletedAt ? null : selectedWakeComment.presentation,
+    metadata: selectedWakeComment.deletedAt ? null : selectedWakeComment.metadata,
+    deletedAt: selectedWakeComment.deletedAt,
+    deletedByType: selectedWakeComment.deletedByType,
+    deletedByAgentId: selectedWakeComment.deletedByAgentId,
+    deletedByUserId: selectedWakeComment.deletedByUserId,
+    deletedByRunId: selectedWakeComment.deletedByRunId,
+    sourceTrust: selectedWakeComment.sourceTrust,
+  } : null;
+  const continuationSummary = summary.value;
+  const issueAncestors = ancestors.value;
+  const pinnedSkillTestContext = pinnedSkillTestRead.value;
+  const safeContinuationSummary =
+    continuationSummary && !exposeLowTrustRaw
+      ? redactQuarantinedBodyForHigherTrust(continuationSummary)
+      : continuationSummary;
+  const safeWakeCommentContext =
+    wakeCommentContext && !exposeLowTrustRaw
+      ? sanitizeQuarantinedCommentForHigherTrust(wakeCommentContext)
+      : wakeCommentContext;
+  if (continuationSummary) {
+    context.paperclipContinuationSummary = {
+      key: safeContinuationSummary!.key,
+      title: safeContinuationSummary!.title,
+      body: safeContinuationSummary!.body,
+      sourceTrust: safeContinuationSummary!.sourceTrust ?? null,
+      updatedAt: safeContinuationSummary!.updatedAt.toISOString(),
+    };
+  } else {
+    delete context.paperclipContinuationSummary;
+  }
+  if (isSkillTest && !pinnedSkillTestContext) {
+    throw new ConfigurationIncompleteFailure("The skill test's saved version is unavailable.", {
+      configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
+    });
+  }
+  if (pinnedSkillTestContext) {
+    context.paperclipSkillTest = {
+      ...pinnedSkillTestContext,
+      directive:
+        "Use this pinned file inventory as the exact skill revision under test, regardless of synced runtime skills.",
+    };
+  } else {
+    delete context.paperclipSkillTest;
+  }
+  const { executionContinuation, paperclipWakePayload } = unwrapSettled(continuationAndWakeResult)!;
+  context.executionContinuation = executionContinuation;
   const liveVoiceGuidance = unwrapSettled(liveVoiceGuidanceResult);
   const conversationOwnerPreference = unwrapSettled(conversationOwnerPreferenceResult);
   const chatCompany = unwrapSettled(chatCompanyResult);
@@ -329,9 +442,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const responsibilityStatusUpdateGuidance = unwrapSettled(responsibilityStatusUpdateGuidanceResult);
   const responsibilityDashboardGuidance = unwrapSettled(responsibilityDashboardGuidanceResult);
   const responsibilityStatusReminder = unwrapSettled(responsibilityStatusReminderResult);
+  const responsibilityStandardsGuidance = unwrapSettled(responsibilityStandardsGuidanceResult);
   const conversationConfirmations = unwrapSettled(conversationConfirmationsResult);
   const taskPlan = unwrapSettled(taskPlanResult);
   const standingChecks = unwrapSettled(standingChecksResult);
+  const issueRedactionValues = unwrapSettled(issueRedactionValuesResult);
   if (paperclipWakePayload) {
     context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
   } else {
@@ -403,13 +518,30 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : null;
   if (personTimeZone) context.paperclipConversationTimeZone = personTimeZone;
   else delete context.paperclipConversationTimeZone;
+  const isNativeReview = readNativeReviewAssignmentContext(context) !== null;
+  const externalProvider = heartbeatExternalProvider({
+    run: {
+      runtimeMode: run.runtimeMode ?? null,
+      runnerProfileJson: run.runnerProfileJson,
+    },
+    agent: {
+      adapterType: agent.adapterType,
+      adapterConfig: agent.adapterConfig,
+    },
+  });
+  const codeModeToolAvailable =
+    experimentalInstanceSettings.enableCodeMode === true &&
+    agent.adapterType === "paperclip_runner" &&
+    externalProvider !== "muse" &&
+    !isNativeReview;
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
     personTimeZone,
     conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
-    statusCardsEnabled: experimentalInstanceSettings.enableStatusCards === true,
     responsibilitiesEnabled: experimentalInstanceSettings.enableResponsibilities === true,
+    codeModeEnabled: experimentalInstanceSettings.enableCodeMode === true,
+    codeModeToolAvailable,
     // Work a routine created, the onboarding task, bar and automation conversations and status update requests are never offered as routines.
     routineSuggestionsEnabled: experimentalInstanceSettings.enableResponsibilities === true
       && issueContext?.originKind !== "routine_execution"
@@ -428,6 +560,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     responsibilityDashboardGuidance,
     // On other work under a responsibility this agent reports on: a short reminder to refresh its status.
     responsibilityStatusReminder,
+    responsibilityStandardsGuidance,
     conversationConfirmations,
     onboardingChat,
     onboardingStartingPoint: welcome?.startingPoint,
@@ -476,19 +609,29 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // must also reach resumed turns. Rebuild it from server records each wake.
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
+  context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
+  context.paperclipInteractiveDecisionViewsEnabled = true;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
+  const grokChatOffer = externalProvider === "grok_bot" && context.source === "issue.comment" && context.conversationMode === true
+    && issueRef?.workMode === "standard" && isConversation(issueContext) && issueContext?.originKind === "manual"
+    && !liveVoiceGuidance && !paperclipWakePayload?.externalChatProvider;
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean; grokChatOffer?: "full" | "compact" }) =>
     assignmentPrefix
       + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
-  let taskMarkdownAssignment = markdown({ includeWakeComments: false });
+  let taskMarkdownAssignment = markdown({ includeWakeComments: false, ...(grokChatOffer ? { grokChatOffer: "full" } : {}) });
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
+  if (grokChatOffer) {
+    context[GROK_CHAT_OFFER_MARKDOWN_KEY] = markdown({ includeWakeComments: false, grokChatOffer: "compact" });
+  } else {
+    delete context[GROK_CHAT_OFFER_MARKDOWN_KEY];
+  }
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,
@@ -527,38 +670,25 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   context.paperclipTaskCommunicationGuidance = [context.paperclipTaskCommunicationGuidance, FAST_RESPONSE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
   if (issueRef) {
-    const redactedWakeContext = await createRunSecretRedactionRegistry(
-      db,
-    ).redactForIssue(agent.companyId, issueRef.id, {
-      paperclipIssue: context.paperclipIssue,
-      paperclipWakeComment: context.paperclipWakeComment,
-      paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
-      paperclipTaskMarkdown: context.paperclipTaskMarkdown,
-      paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
-      paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
-      paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
-    });
+    const renderedMarkdown: Partial<Record<(typeof RENDERED_TASK_MARKDOWN_KEYS)[number], unknown>> =
+      Object.fromEntries(RENDERED_TASK_MARKDOWN_KEYS.map(key => [key, context[key]]));
+    const redactedWakeContext = redactRegisteredSecretValues(
+      {
+        paperclipIssue: context.paperclipIssue,
+        paperclipWakeComment: context.paperclipWakeComment,
+        paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
+        ...renderedMarkdown,
+      },
+      issueRedactionValues,
+    );
     context.paperclipIssue = redactedWakeContext.paperclipIssue;
     context.paperclipTaskCommunicationGuidance = redactedWakeContext.paperclipTaskCommunicationGuidance;
     if (redactedWakeContext.paperclipWakeComment) {
       context.paperclipWakeComment =
         redactedWakeContext.paperclipWakeComment;
     }
-    if (redactedWakeContext.paperclipTaskMarkdown) {
-      context.paperclipTaskMarkdown =
-        redactedWakeContext.paperclipTaskMarkdown;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownCompact) {
-      context.paperclipTaskMarkdownCompact =
-        redactedWakeContext.paperclipTaskMarkdownCompact;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignment) {
-      context.paperclipTaskMarkdownAssignment =
-        redactedWakeContext.paperclipTaskMarkdownAssignment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignmentCompact) {
-      context.paperclipTaskMarkdownAssignmentCompact =
-        redactedWakeContext.paperclipTaskMarkdownAssignmentCompact;
+    for (const key of RENDERED_TASK_MARKDOWN_KEYS) {
+      if (redactedWakeContext[key]) context[key] = redactedWakeContext[key];
     }
   }
   if (issueRef) {

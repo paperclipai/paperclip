@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createActionsReader, readSourceVerification, runnerChaosEvalsJob, sourceVerificationJob, waitForSourceVerification, SourceVerificationDeferred } from "./cloud-source-verification.mjs";
 
-import { releaseAdmitted, deferredProducer, requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
+import { releaseAdmitted, deferredProducer, requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, dockerMasterAdmitJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
 
 import { cancelImageRun, runnerWaits, watchReleaseSource } from "./watch-release-source.mjs";
 
@@ -30,6 +30,13 @@ function runAdmissionCli({ active = false, imageOnly = false, repositoryName = "
         if (path.endsWith("/workflows/21/runs")) return Response.json({ total_count: active ? 1 : 0, workflow_runs: active ? [run] : [] });
         if (path.endsWith("/workflows/22/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
         if (path.endsWith("/runs/77")) return Response.json(run);
+        if (path.endsWith("/runs/77/attempts/1/jobs")) {
+          return Response.json({
+            total_count: 1,
+            jobs: [{ id: 88, run_id: 77, run_attempt: 1, head_sha: "a".repeat(40),
+              name: "Admit master image build", status: "completed", conclusion: "success" }],
+          });
+        }
         throw new Error("Unexpected admission request path");
       };
     };
@@ -121,8 +128,10 @@ function fixture({ runs = [baseRun], jobs = [baseJob], current = baseRun, total,
     if (path.includes("/workflows/123/runs?")) return { total_count: total ?? runs.length, workflow_runs: runs };
     if (path.includes("/attempts/")) {
       assert.ok(path.includes(`/attempts/${runs.at(-1).run_attempt}/jobs?`));
-      const page = Number(new URL("https://api.github.com" + path).searchParams.get("page"));
-      return { jobs: jobs.slice((page - 1) * 100, page * 100) };
+      const params = new URL("https://api.github.com" + path).searchParams;
+      const page = Number(params.get("page"));
+      const perPage = Number(params.get("per_page") ?? "100");
+      return { jobs: jobs.slice((page - 1) * perPage, page * perPage) };
     }
     if (path.endsWith("/runs/456")) return current;
     throw new Error(`Unexpected API path: ${path}`);
@@ -187,6 +196,32 @@ test("proof may appear after the first page of jobs", async () => {
   const { api, calls } = fixture({ jobs });
   assert.equal((await readSourceVerification(sha, api)).jobId, 789);
   assert.ok(calls.some((path) => path.endsWith("page=2")));
+});
+
+test("large job listings avoid per_page=100 gateway timeouts and step down page size on 502/504", async () => {
+  const jobs = [...Array.from({ length: 74 }, (_, index) => ({ ...baseJob, id: 1000 + index, name: `test ${index}` })), baseJob];
+  const calls = [];
+  const api = async (path) => {
+    calls.push(path);
+    if (path.endsWith("/workflows/cloud-readiness.yml")) return workflow;
+    if (path.includes("/workflows/123/runs?")) return { total_count: 1, workflow_runs: [baseRun] };
+    if (path.includes("/attempts/")) {
+      const params = new URL("https://api.github.com" + path).searchParams;
+      const page = Number(params.get("page") ?? "1");
+      const perPage = Number(params.get("per_page") ?? "100");
+      if (perPage > 10) {
+        throw Object.assign(new Error("GitHub Actions read failed (HTTP 502)."), { status: 502 });
+      }
+      return { total_count: jobs.length, jobs: jobs.slice((page - 1) * perPage, page * perPage) };
+    }
+    if (path.endsWith("/runs/456")) return baseRun;
+    throw new Error(`Unexpected API path: ${path}`);
+  };
+  const proof = await readSourceVerification(sha, api);
+  assert.equal(proof?.jobId, 789);
+  const jobCalls = calls.filter((path) => path.includes("/attempts/"));
+  assert.ok(!jobCalls.some((path) => path.includes("per_page=100")), "should not request per_page=100 for attempt jobs");
+  assert.ok(jobCalls.some((path) => path.includes("per_page=10&page=8")));
 });
 
 test("incomplete discovery and API failures cannot bless a release", async () => {
@@ -412,7 +447,7 @@ describe("image build source monitor", () => {
     assert.equal(f.cancellations.length, 1);
   });
 
-  test("a rerun racing a failed job is retried after the 60s default interval rather than canceling the image", async () => {
+  test("a rerun racing a failed job is retried after the 10s default interval rather than canceling the image", async () => {
     const f = fixture({ jobs: [{ ...proof, name: "General tests", conclusion: "failure" }],
       current: { ...sourceRun, run_attempt: 2 } });
     let time = 0, waits = [];
@@ -420,7 +455,7 @@ describe("image build source monitor", () => {
     f.api = async path => time > 0 ? fixture().api(path) : api(path);
     const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { waits.push(ms); time += ms; } });
     assert.equal(result.jobId, proof.id);
-    assert.deepEqual(waits, [60_000]);
+    assert.deepEqual(waits, [10_000]);
     assert.deepEqual(f.cancellations, []);
   });
 
@@ -474,6 +509,44 @@ describe("image build source monitor", () => {
     assert.ok(f.messages.some(message => message.startsWith("::warning") && message.includes("120s")));
     assert.ok(f.messages.some(message => message.includes("Release runner wait: amd64")));
   });
+
+  test("transient image job snapshot skew during job materialization recovers on the next poll without cancelling", async () => {
+    const f = fixture();
+    let time = 0;
+    const waits = [];
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`) && time < 5_000) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    const result = await watchReleaseSource({
+      ...f,
+      now: () => time,
+      sleep: async ms => { waits.push(ms); time += ms; },
+    });
+    assert.equal(result.jobId, proof.id);
+    assert.deepEqual(f.cancellations, []);
+    assert.ok(waits.includes(10_000));
+  });
+
+  test("persistent incomplete image job listing still fails after bounded poll retries", async () => {
+    const f = fixture();
+    let time = 0;
+    const baseApi = f.api;
+    f.api = async path => {
+      if (path.includes(`/runs/${runId}/attempts/${attempt}/jobs?`)) {
+        return { total_count: 8, jobs: Array.from({ length: 6 }, (_, i) => ({ id: i + 1, status: "completed", labels: [] })) };
+      }
+      return baseApi(path);
+    };
+    await assert.rejects(
+      watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } }),
+      /Incomplete image job listing/,
+    );
+    assert.deepEqual(f.cancellations, []);
+  });
 });
 
 describe("release candidate admission", () => {
@@ -508,8 +581,9 @@ describe("release candidate admission", () => {
       const jobMatch = path.match(/\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/);
       if (jobMatch) {
         const page = Number(url.searchParams.get("page") ?? "1");
+        const perPage = Number(url.searchParams.get("per_page") ?? "100");
         const jobs = f.jobs[Number(jobMatch[1])] ?? [];
-        return { total_count: f.jobTotal ?? jobs.length, jobs: jobs.slice((page - 1) * 100, page * 100) };
+        return { total_count: f.jobTotal ?? jobs.length, jobs: jobs.slice((page - 1) * perPage, page * perPage) };
       }
       const currentMatch = path.match(/\/runs\/(\d+)$/);
       if (currentMatch) return f.current[Number(currentMatch[1])] ?? Object.values(f.runs).flat().find(run => run.id === Number(currentMatch[1]));
@@ -523,7 +597,9 @@ describe("release candidate admission", () => {
     for (const file of ["docker.yml", "release.yml"]) {
       const f = fixture();
       assert.equal(await releaseAdmitted(sha, f), false);
-      f.runs[file] = [run(file)];
+      const active = run(file);
+      f.runs[file] = [active];
+      if (file === "docker.yml") f.jobs[active.id] = [job(active, dockerMasterAdmitJob, "success")];
       assert.equal(await releaseAdmitted(sha, f), true);
       assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), file === "docker.yml");
       for (const status of ["queued", "pending", "completed"]) {
@@ -531,6 +607,81 @@ describe("release candidate admission", () => {
         assert.equal(await releaseAdmitted(sha, f), false, status);
       }
     }
+  });
+
+  test("a docker.yml run waiting in Admit master image build or with no active jobs does not admit downstream release checks yet", async () => {
+    const f = fixture();
+    const dockerRun = run("docker.yml");
+    f.runs["docker.yml"] = [dockerRun];
+
+    // Empty or queued-only job lists fail closed (GitHub can mark a run
+    // in_progress before its admit job appears in the jobs API).
+    f.jobs[dockerRun.id] = [];
+    assert.equal(await releaseAdmitted(sha, f), false, "empty job list");
+    assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), false, "imageOnly empty job list");
+    f.jobs[dockerRun.id] = [{ ...job(dockerRun, "build-and-push", null), status: "queued" }];
+    assert.equal(await releaseAdmitted(sha, f), false, "queued-only legacy job list");
+
+    for (const [status, conclusion] of [
+      ["queued", null],
+      ["in_progress", null],
+      ["completed", "cancelled"],
+      ["completed", "failure"],
+    ]) {
+      f.jobs[dockerRun.id] = [{
+        ...job(dockerRun, dockerMasterAdmitJob, conclusion),
+        status,
+      }];
+      assert.equal(await releaseAdmitted(sha, f), false, `${status}/${conclusion}`);
+      assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), false, `imageOnly ${status}/${conclusion}`);
+    }
+
+    // Once Admit master image build succeeds, downstream release checks are admitted.
+    f.jobs[dockerRun.id] = [job(dockerRun, dockerMasterAdmitJob, "success")];
+    assert.equal(await releaseAdmitted(sha, f), true);
+    assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), true);
+
+    // Backwards compatibility: a legacy in-flight docker.yml run with no admit job still admits.
+    f.jobs[dockerRun.id] = [{ ...job(dockerRun, "build-and-push", null), status: "in_progress" }];
+    assert.equal(await releaseAdmitted(sha, f), true);
+  });
+
+  test("polls briefly while docker.yml Admit master image build is queued or in_progress, admitting on success and stopping immediately on cancellation", async () => {
+    for (const imageOnly of [false, true]) {
+      const f = fixture();
+      const dockerRun = run("docker.yml", { status: "queued" });
+      f.runs["docker.yml"] = [dockerRun];
+      f.jobs[dockerRun.id] = [{ ...job(dockerRun, dockerMasterAdmitJob, null), status: "queued" }];
+
+      let sleeps = 0;
+      f.sleep = async (ms) => {
+        f.waits.push(ms);
+        sleeps += 1;
+        if (sleeps === 1) {
+          dockerRun.status = "in_progress";
+          f.jobs[dockerRun.id] = [{ ...job(dockerRun, dockerMasterAdmitJob, null), status: "in_progress" }];
+        } else if (sleeps === 2) {
+          f.jobs[dockerRun.id] = [job(dockerRun, dockerMasterAdmitJob, "success")];
+        }
+      };
+
+      assert.equal(await releaseAdmitted(sha, { ...f, imageOnly }), true, `imageOnly=${imageOnly}`);
+      assert.deepEqual(f.waits, [3_000, 3_000]);
+    }
+
+    // If a newer push supersedes and cancels Admit master image build while we poll, stop immediately and return false.
+    const cancelledFixture = fixture();
+    const cancelledRun = run("docker.yml", { status: "in_progress" });
+    cancelledFixture.runs["docker.yml"] = [cancelledRun];
+    cancelledFixture.jobs[cancelledRun.id] = [{ ...job(cancelledRun, dockerMasterAdmitJob, null), status: "in_progress" }];
+    cancelledFixture.sleep = async (ms) => {
+      cancelledFixture.waits.push(ms);
+      cancelledRun.status = "completed";
+      cancelledRun.conclusion = "cancelled";
+      cancelledFixture.jobs[cancelledRun.id] = [job(cancelledRun, dockerMasterAdmitJob, "cancelled")];
+    };
+    assert.equal(await releaseAdmitted(sha, cancelledFixture), false);
+    assert.deepEqual(cancelledFixture.waits, [3_000]);
   });
 
   test("manual and retry requests admit exact source without consumer discovery", async () => {
@@ -579,6 +730,7 @@ describe("release candidate admission", () => {
           const f = fixture();
           const active = run(file);
           f.runs[file] = [active];
+          if (file === "docker.yml") f.jobs[active.id] = [job(active, dockerMasterAdmitJob, "success")];
           if (changedAttempt) f.current[active.id] = { ...active, run_attempt: 2 };
           const api = f.api;
           let reads = 0;

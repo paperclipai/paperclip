@@ -1,14 +1,64 @@
 import { isLeasedChatEndpoint, receiverLeaseKey as leaseKeyForProvider } from "./receiver-policy.js";
 import type { EndpointRow, DbTransaction, RuntimeContext, InboundRuntimeContext } from "../runtime-types.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { chatEndpointLeases } from "@paperclipai/db";
 import { conflict } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import type { Db } from "@paperclipai/db";
 import type { ChatRuntime } from "../../chat-runtime.js";
+import { columnPlaceholder, preparedStatement } from "../../prepared-statements.js";
 import type { createChatMessageLifecycle } from "../inbound/lifecycle.js";
 import type { DiscordGatewayOwnership } from "../runtime-types.js";
+
+const insertReceiverLeaseStatement = preparedStatement((db) =>
+  db
+    .insert(chatEndpointLeases)
+    .values({
+      companyId: sql.placeholder("companyId"),
+      endpointId: sql.placeholder("endpointId"),
+      leaseKey: sql.placeholder("leaseKey"),
+      token: sql.placeholder("token"),
+      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
+    })
+    .onConflictDoNothing()
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_receiver_lease_insert"),
+);
+
+const reclaimReceiverLeaseStatement = preparedStatement((db) =>
+  db
+    .update(chatEndpointLeases)
+    .set({
+      token: sql`${sql.placeholder("token")}`,
+      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
+      updatedAt: sql`${columnPlaceholder("now", chatEndpointLeases.updatedAt)}`,
+    })
+    .where(
+      and(
+        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
+        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
+        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
+        lte(chatEndpointLeases.expiresAt, columnPlaceholder("now", chatEndpointLeases.expiresAt)),
+      ),
+    )
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_receiver_lease_reclaim"),
+);
+
+const releaseReceiverLeaseStatement = preparedStatement((db) =>
+  db
+    .delete(chatEndpointLeases)
+    .where(
+      and(
+        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
+        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
+        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
+        eq(chatEndpointLeases.token, sql.placeholder("token")),
+      ),
+    )
+    .prepare("chat_receiver_lease_release"),
+);
 type OwnershipOptions = {
   runtime: Pick<ChatRuntime, "get" | "removeEndpoint">;
   runtimeVersions: Map<string, string>;
@@ -53,16 +103,13 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
   async function releaseDiscordGatewayLeaseRow(
     ownership: DiscordGatewayOwnership,
   ): Promise<void> {
-    await db
-      .delete(chatEndpointLeases)
-      .where(
-        and(
-          eq(chatEndpointLeases.companyId, ownership.companyId),
-          eq(chatEndpointLeases.endpointId, ownership.endpointId),
-          eq(chatEndpointLeases.leaseKey, ownership.leaseKey),
-          eq(chatEndpointLeases.token, ownership.token),
-        ),
-      )
+    await releaseReceiverLeaseStatement(db)
+      .execute({
+        companyId: ownership.companyId,
+        endpointId: ownership.endpointId,
+        leaseKey: ownership.leaseKey,
+        token: ownership.token,
+      })
       .catch((error) => {
         logger.warn(
           {
@@ -95,6 +142,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         if (renewal) await renewal;
       }
       if (
+        !options.isShuttingDown() &&
         stopOptions.removeRuntime !== false &&
         ownership.context.endpointRuntime &&
         runtime.get(ownership.endpointId) === ownership.context.endpointRuntime
@@ -112,11 +160,16 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       }
       // The listener is stopped before the lease is released. A standby can
       // therefore acquire immediately without overlapping Gateway sessions.
-      await releaseDiscordGatewayLeaseRow(ownership);
-      if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
-        discordGatewayOwnerships.delete(ownership.endpointId);
+      // Service shutdown owns releasing lease rows and clearing the map after
+      // runtime.shutdown() finishes so neither an in-flight stop nor an
+      // init-failure stop during shutdown orphans a lease row.
+      if (!options.isShuttingDown()) {
+        await releaseDiscordGatewayLeaseRow(ownership);
+        if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
+          discordGatewayOwnerships.delete(ownership.endpointId);
+        }
+        if (stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
       }
-      if (!options.isShuttingDown() && stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
     })();
     const attempt = ownership.stopPromise;
     discordGatewayStopTasks.add(attempt);
@@ -255,7 +308,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     if (ownership.renewal) return ownership.renewal;
     ownership.renewal = renewDiscordGatewayOwnership(ownership)
       .then((owned) => {
-        if (owned) return;
+        if (owned || options.isShuttingDown()) return;
         logger.warn(
           { endpointId: ownership.endpointId },
           "lost Discord Gateway ownership; stopping the local listener",
@@ -267,6 +320,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         void stopDiscordGatewayOwnership(ownership);
       })
       .catch((error) => {
+        if (options.isShuttingDown()) return;
         logger.warn(
           {
             endpointId: ownership.endpointId,
@@ -358,31 +412,23 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         now.getTime() +
         (options.discordGatewayLeaseTtlMs ?? DISCORD_GATEWAY_LEASE_TTL_MS),
       );
-      const inserted = await db
-        .insert(chatEndpointLeases)
-        .values({
-          companyId: endpoint.companyId,
-          endpointId: endpoint.id,
-          leaseKey: receiverLeaseKey,
-          token,
-          expiresAt,
-        })
-        .onConflictDoNothing()
-        .returning({ id: chatEndpointLeases.id });
+      const inserted = await insertReceiverLeaseStatement(db).execute({
+        companyId: endpoint.companyId,
+        endpointId: endpoint.id,
+        leaseKey: receiverLeaseKey,
+        token,
+        expiresAt,
+      });
       const reclaimed = inserted.length
         ? inserted
-        : await db
-          .update(chatEndpointLeases)
-          .set({ token, expiresAt, updatedAt: now })
-          .where(
-            and(
-              eq(chatEndpointLeases.companyId, endpoint.companyId),
-              eq(chatEndpointLeases.endpointId, endpoint.id),
-              eq(chatEndpointLeases.leaseKey, receiverLeaseKey),
-              lte(chatEndpointLeases.expiresAt, now),
-            ),
-          )
-          .returning({ id: chatEndpointLeases.id });
+        : await reclaimReceiverLeaseStatement(db).execute({
+            companyId: endpoint.companyId,
+            endpointId: endpoint.id,
+            leaseKey: receiverLeaseKey,
+            token,
+            expiresAt,
+            now,
+          });
       if (reclaimed.length) {
         const ownership: DiscordGatewayOwnership = {
           companyId: endpoint.companyId,
