@@ -41,6 +41,7 @@ import {
   resolveRecordStatus,
   toDatabaseRef,
 } from "./record-activity-format";
+import { extractRecordMediaPreview } from "./record-activity-media";
 
 export {
   extractRecordActivityReceipts,
@@ -223,6 +224,7 @@ function buildRecordSummary(
     generation: record.generation,
     updatedAt: formatShortTimestamp(record.updatedAt),
     excerpt: excerptFromBody(record.body ?? record.document?.body),
+    media: extractRecordMediaPreview(record, db),
     properties,
     linkedTasks: record.linkedIssues
       .filter((issue) => Boolean(issue.identifier))
@@ -272,6 +274,7 @@ function selectTableColumns(
 
 function buildTableRow(
   record: CompanyRecordDetail,
+  db: RecordDatabaseDetail | undefined,
   mutation: RecordMutationKind,
   sourceColumns: readonly RecordColumn[],
   statusCol: RecordColumn | undefined,
@@ -319,6 +322,7 @@ function buildTableRow(
     href: recordHref(record.id),
     mutation,
     status,
+    media: extractRecordMediaPreview(record, db),
     cells,
   };
 }
@@ -589,7 +593,7 @@ function buildReadablePresentation(
     const records = pairs.map((p) => p.record);
     const { columns, sourceColumns, statusCol, optionsIndex } = selectTableColumns(db, records);
     const rows = pairs.map(({ entry, record }) =>
-      buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
+      buildTableRow(record, db, entry.mutation, sourceColumns, statusCol, optionsIndex),
     );
     const totalCount = allEntries.length;
     const createdCount = allEntries.filter((e) => e.mutation === "created").length;
@@ -643,7 +647,7 @@ function buildReadablePresentation(
       const records = pairs.map((p) => p.record);
       const { columns, sourceColumns, statusCol, optionsIndex } = selectTableColumns(db, records);
       const rows = pairs.map(({ entry, record }) =>
-        buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
+        buildTableRow(record, db, entry.mutation, sourceColumns, statusCol, optionsIndex),
       );
       const visibleEntries = allEntries.filter(isEntryVisibleInTable);
       const recordIds = visibleEntries

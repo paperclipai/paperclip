@@ -2108,6 +2108,7 @@ export function routineService(
 
   type RoutineListFilters = {
     projectId?: string | null;
+    allowedProjectIds?: string[];
     query?: string;
     status?: string;
     assigneeAgentId?: string;
@@ -2121,6 +2122,7 @@ export function routineService(
   function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
     const conditions: SQL[] = [eq(routines.companyId, companyId)];
     if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+    if (filters?.allowedProjectIds) conditions.push(inArray(routines.projectId, filters.allowedProjectIds));
     if (filters?.query) {
       const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))];
       for (const term of terms) {
