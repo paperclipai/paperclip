@@ -21,6 +21,7 @@ packages:
   - ../../packages/plugins/sandbox-providers/kubernetes
   - ../../packages/plugins/sandbox-providers/modal
   - ../../packages/plugins/sandbox-providers/novita
+  - ../../packages/plugins/sandbox-providers/pcplace
 
 # CreateOS declares tar ^8.0.2. This pin makes the lockfile refresh resolve
 # CreateOS's tar to 8.1.10, a release past the refresh's 3-day release-age gate

@@ -175,6 +175,11 @@
     "publishFromCi": true
   },
   {
+    "dir": "packages/plugins/sandbox-providers/pcplace",
+    "name": "@paperclipai/plugin-pcplace",
+    "publishFromCi": true
+  },
+  {
     "dir": "ui",
     "name": "@paperclipai/ui",
     "publishFromCi": true

@@ -261,6 +261,16 @@ advertise interactive login, template capture or native file sync. Install the
 built package by local path; its optional managed-image catalog key is `boxd`.
 The package README describes configuration and the opt-in live smoke.
 
+### PC Place sandbox provider
+
+The in-repo [`@paperclipai/plugin-pcplace`](../../packages/plugins/sandbox-providers/pcplace/README.md)
+package implements the environment lifecycle hooks on PC Place PCs (Linux VMs
+with a desktop) through PC Place's HTTPS API, and runs commands over SSH. It
+supports reusable leases: a released PC is paused and the next run resumes it
+with its disk, memory and processes. It does not advertise interactive login,
+template capture or native file sync. Install the built package by local path.
+The package README describes configuration and the opt-in live test.
+
 ### Worker APIs
 
 Worker:
