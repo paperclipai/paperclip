@@ -658,12 +658,13 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
     expect(container.querySelector('[data-testid="dashboard-recent-activity-skeleton"]')).not.toBeNull();
     expect(container.textContent).toContain("Recent Activity");
 
-    // Once activity resolves empty, the empty column collapses cleanly.
+    // Once activity resolves empty, the reserved column settles to an empty state instead of disappearing.
     await act(async () => {
       resolveActivity([]);
     });
     await vi.waitFor(() => {
       expect(container.querySelector('[data-testid="dashboard-recent-activity-skeleton"]')).toBeNull();
+      expect(container.textContent).toContain("No recent activity yet.");
     });
   });
 

@@ -727,52 +727,51 @@ export function Dashboard() {
 
           <div className={uiStyle("grid md:grid-cols-2 gap-4", "dashboard-recent-lists grid gap-4")}>
             {/* Recent Activity */}
-            {(
-              (activity === undefined && (activityQuery.isLoading || activityView.kind === "reconnecting" || activityView.kind === "error")) ||
-              recentActivity.length > 0
-            ) && (
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
-                  Recent Activity
-                </h3>
-                {activity === undefined && activityView.kind === "error" ? (
-                  <QueryErrorState
-                    error={activityView.error}
-                    action="load recent activity"
-                    onRetry={activityView.retry}
-                    retrying={activityView.isFetching}
-                  />
-                ) : activity === undefined ? (
-                  <Card
-                    data-testid="dashboard-recent-activity-skeleton"
-                    className="@container block py-0 divide-y divide-border overflow-hidden"
-                  >
-                    {Array.from({ length: 5 }).map((_, index) => (
-                      <div key={index} className="flex items-center gap-3 px-4 py-3">
-                        <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
-                        <Skeleton className="h-4 flex-1" />
-                        <Skeleton className="h-3 w-12 shrink-0" />
-                      </div>
-                    ))}
-                  </Card>
-                ) : (
-                  <Card className="@container block py-0 divide-y divide-border overflow-hidden">
-                    {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
-                      <ActivityRow
-                        key={event.id}
-                        appearance={uiRefresh ? "dashboard" : "default"}
-                        event={event}
-                        agentMap={agentMap}
-                        userProfileMap={userProfileMap}
-                        entityNameMap={entityNameMap}
-                        entityTitleMap={entityTitleMap}
-                        className={animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined}
-                      />
-                    ))}
-                  </Card>
-                )}
-              </div>
-            )}
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+                Recent Activity
+              </h3>
+              {activity === undefined && activityView.kind === "error" ? (
+                <QueryErrorState
+                  error={activityView.error}
+                  action="load recent activity"
+                  onRetry={activityView.retry}
+                  retrying={activityView.isFetching}
+                />
+              ) : activity === undefined && (activityQuery.isLoading || activityView.kind === "reconnecting") ? (
+                <Card
+                  data-testid="dashboard-recent-activity-skeleton"
+                  className="@container block py-0 divide-y divide-border overflow-hidden"
+                >
+                  {Array.from({ length: 5 }).map((_, index) => (
+                    <div key={index} className="flex items-center gap-3 px-4 py-3">
+                      <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
+                      <Skeleton className="h-4 flex-1" />
+                      <Skeleton className="h-3 w-12 shrink-0" />
+                    </div>
+                  ))}
+                </Card>
+              ) : recentActivity.length === 0 ? (
+                <Card className="block p-4">
+                  <p className="text-sm text-muted-foreground">No recent activity yet.</p>
+                </Card>
+              ) : (
+                <Card className="@container block py-0 divide-y divide-border overflow-hidden">
+                  {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
+                    <ActivityRow
+                      key={event.id}
+                      appearance={uiRefresh ? "dashboard" : "default"}
+                      event={event}
+                      agentMap={agentMap}
+                      userProfileMap={userProfileMap}
+                      entityNameMap={entityNameMap}
+                      entityTitleMap={entityTitleMap}
+                      className={animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined}
+                    />
+                  ))}
+                </Card>
+              )}
+            </div>
 
             {/* Recent Tasks */}
             <div className="min-w-0">

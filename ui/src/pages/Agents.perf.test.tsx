@@ -8,6 +8,7 @@ import type { Agent, Environment, InstanceSettings } from "@paperclipai/shared";
 import { experimentalSettingsQueryOptions, liveRunsQueryOptions } from "../api/companies-query";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { queryKeys } from "../lib/queryKeys";
+import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { Agents } from "./Agents";
 import { Agents as ProductionAgents } from "./Agents.production";
 import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
@@ -615,7 +616,8 @@ describe.each([
     expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
   });
 
-  it("holds the list skeleton until environments settle so neither single-env nor multi-env rows shift height", async () => {
+  it("holds the list skeleton and readiness gate until environments settle so neither single-env nor multi-env rows shift height", async () => {
+    resetPageContentGatesForTest();
     let resolveEnvironments!: (value: unknown[]) => void;
     mockEnvironmentsList.mockReturnValue(new Promise((resolve) => { resolveEnvironments = resolve; }));
 
@@ -629,11 +631,12 @@ describe.each([
     });
     await flush();
 
-    // While /environments is pending, rows must not render prematurely with or without environment lines.
+    // While /environments is pending, rows must not render prematurely and page readiness must remain pending.
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
     expect(container.textContent).not.toContain("Loading environment");
     expect(container.textContent).not.toContain("Ada");
 
-    // Once a delayed multi-environment response arrives, rows paint once with their environment details.
+    // Once a delayed multi-environment response arrives, rows paint once with their environment details and readiness clears.
     await act(async () => {
       resolveEnvironments([
         { id: "env-1", name: "Remote Sandbox", driver: "daytona" },
@@ -642,6 +645,9 @@ describe.each([
     });
     await flush();
 
+    await vi.waitFor(() => {
+      expect(readPageContentGates().pendingContentCount).toBe(0);
+    });
     expect(container.textContent).toContain("Ada");
     expect(container.textContent).toContain("Remote Sandbox");
   });

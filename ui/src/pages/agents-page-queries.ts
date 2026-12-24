@@ -102,16 +102,20 @@ export function useAgentsPageReadiness({
   effectiveView,
   agentsView,
   orgTreeView,
+  environmentsView,
 }: {
   selectedCompanyId: string | null;
   requestedTab: string;
   effectiveView: "list" | "org";
   agentsView: { kind: QueryViewKind };
   orgTreeView: { kind: QueryViewKind };
+  environmentsView?: { kind: QueryViewKind };
 }) {
   const orgReady = effectiveView !== "org" || agentsView.kind === "error" || isQueryViewSettled(orgTreeView.kind);
+  const environmentsReady =
+    !environmentsView || agentsView.kind === "error" || isQueryViewSettled(environmentsView.kind);
   usePageContentReady(
-    !selectedCompanyId || (isQueryViewSettled(agentsView.kind) && orgReady),
+    !selectedCompanyId || (isQueryViewSettled(agentsView.kind) && orgReady && environmentsReady),
     null,
     { enabled: Boolean(selectedCompanyId) && requestedTab === "all" },
   );

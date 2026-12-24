@@ -208,7 +208,8 @@ export function ActiveAgentsPanel({
               <div
                 key={index}
                 className={cn(
-                  "dashboard-agent-card flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background/70",
+                  "dashboard-agent-card min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background/70",
+                  index === 0 ? "flex" : index === 1 ? "hidden sm:flex" : "hidden xl:flex",
                   showTranscripts && "h-(--sz-320px)",
                   cardClassName,
                 )}
@@ -235,7 +236,7 @@ export function ActiveAgentsPanel({
           )}
         </>
       ) : runs.length === 0 ? (
-        <div className="rounded-xl border border-border p-4">
+        <div className="flex min-h-36 items-center rounded-xl border border-border p-4">
           <p className="text-sm text-muted-foreground">{emptyMessage}</p>
         </div>
       ) : (

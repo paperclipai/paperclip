@@ -227,7 +227,15 @@ export function Agents() {
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
   const orgTreeView = useQueryView(orgTreeQuery);
-  useAgentsPageReadiness({ selectedCompanyId, requestedTab, effectiveView, agentsView, orgTreeView });
+  const environmentsView = useQueryView(environmentsQuery);
+  useAgentsPageReadiness({
+    selectedCompanyId,
+    requestedTab,
+    effectiveView,
+    agentsView,
+    orgTreeView,
+    environmentsView,
+  });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
