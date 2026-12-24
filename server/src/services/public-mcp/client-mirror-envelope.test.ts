@@ -2,14 +2,14 @@ import { mcpClientMirrorClientPages } from "./client-mirror-pages.js";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { test } from "vitest";
-import { createPaperclipCloudConnector } from "../paperclip-cloud-connector.js";
+import { createCloudStackJwsClient } from "../cloud-stack-jws.js";
 import { mcpClientMirrorRequestSchema } from "./client-mirror-contract.js";
 import { MCP_MIRROR_MAX_BINDING_BYTES, MCP_MIRROR_MAX_ENVELOPE_BYTES } from "./client-mirror-wire.js";
 
 function owner(instanceId="unit-mirror-instance") {
   const signing=generateKeyPairSync("ed25519"),sealing=generateKeyPairSync("x25519");
   const captured:string[]=[];
-  const connector=createPaperclipCloudConnector({config:{baseUrl:"https://my.paperclip.app",instanceId,environment:"production",
+  const connector=createCloudStackJwsClient({config:{baseUrl:"https://my.paperclip.app",instanceId,environment:"production",
     signPrivateKey:signing.privateKey.export({format:"pem",type:"pkcs8"}).toString(),
     sealPrivateKey:sealing.privateKey.export({format:"pem",type:"pkcs8"}).toString()},
     request:async(_url,init)=>{captured.push(String(init?.body));return new Response(JSON.stringify({mcpClientMirror:{complete:false,nextSequence:0,receivedRecords:0}}),{status:200,headers:{"content-type":"application/json"}});}});
