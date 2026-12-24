@@ -25,6 +25,7 @@ import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, 
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService } from "../../services/issues.js";
 import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
+import { assertLowTrustTaskCreationAllowed } from "../../services/low-trust-privacy.js";
 import { normalizeIssueExecutionPolicy } from "../../services/issue-execution-policy.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "./admission.js";
@@ -862,8 +863,10 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           const project=projectId?(await tx.select({companyId:projects.companyId,executionWorkspacePolicy:projects.executionWorkspacePolicy}).from(projects).where(and(eq(projects.id,projectId),eq(projects.companyId,s.companyId))))[0]:null;
           const trust=resolveCoreTrustPreset({companyId:s.companyId,agent,project,issue:parent});
           if(trust.kind==="denied")throw forbidden(trust.detail);
+          const lowTrustCreation=await assertLowTrustTaskCreationAllowed(tx as unknown as Db,s.companyId,{assigneeAgentId:scope.assigneeAgentId,parentId:c.parentId??null,projectId},agentActor(s));
           const issueId=randomUUID();
           const issue=await issueService(tx as unknown as Db).create(s.companyId,{id:issueId,title:c.title,description:c.description,parentId:c.parentId,projectId,status:"todo",assigneeAgentId:scope.assigneeAgentId,createdByAgentId:s.agentId,responsibleUserId:s.authorizingUserId,actorResponsibleUserId:s.authorizingUserId,
+            ...(lowTrustCreation?{visibility:lowTrustCreation.visibility}:trust.kind==="low_trust_review"?{visibility:"private" as const}:{}),
             ...(trust.kind==="low_trust_review"?{executionPolicy:{...normalizeIssueExecutionPolicy({authorizationPolicy:{trustPreset:trust.preset,trustBoundary:trust.boundary}})}}:{}),
           },tx);
           outcome={status:"created",issueId:issue.id,identifier:issue.identifier};

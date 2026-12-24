@@ -495,11 +495,6 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
         operation: "edit",
         issueId: otherIssue!.id,
       });
-      await resolveActorSourceTrustStateForIssue({
-        db,
-        issue: { id: otherIssue!.id, companyId, projectId, executionPolicy: null },
-        actor: { actorType: "agent", actorId: agentId, agentId, runId },
-      });
 
       expect(selectSpy).toHaveBeenCalled();
       selectSpy.mockClear();

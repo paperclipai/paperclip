@@ -1229,118 +1229,6 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     ).then((rows) => rows.length > 0));
 }
 
-const issueNotQuarantinedCondition = sql<boolean>`not coalesce(
-  ${issues.sourceTrust}->>'preset' = ${LOW_TRUST_REVIEW_PRESET}
-  and ${issues.sourceTrust}->>'disposition' = 'quarantined',
-  false
-)`;
-
-function isActorLowTrustFromCoreResolution(resolution: TrustPresetResolution): boolean {
-  return (
-    resolution.kind === "low_trust_review" ||
-    resolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
-    resolution.sourcePresets.run === LOW_TRUST_REVIEW_PRESET
-  );
-}
-
-async function resolveQuarantineSqlFilterForActor(
-  db: Db | DbTransaction,
-  actor: AuthorizationActor,
-): Promise<{ hideQuarantined: boolean; allowedTaskScopedIssueId: string | null }> {
-  if (actor.type !== "agent" || !actor.agentId) {
-    return { hideQuarantined: false, allowedTaskScopedIssueId: null };
-  }
-  const agentId = actor.agentId;
-  const runId = actor.runId ?? null;
-  return readOncePerRequest(`quarantine_higher_trust:${agentId}:${runId ?? ""}`, async () => {
-    const [agent] = await (supportsPreparedStatements(db)
-      ? authorizationLoadAgentStatement(db).execute({ agentId })
-      : db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            role: agents.role,
-            status: agents.status,
-            reportsTo: agents.reportsTo,
-            permissions: agents.permissions,
-          })
-          .from(agents)
-          .where(eq(agents.id, agentId)));
-    if (!agent) return { hideQuarantined: true, allowedTaskScopedIssueId: null };
-    const companyId = actor.companyId ?? agent.companyId;
-    let run: { companyId: string; executionPolicy: unknown } | null = null;
-    let boundRunIssueId: string | null = null;
-    if (runId) {
-      const [runRow] = await (supportsPreparedStatements(db)
-        ? authorizationLoadRunIssueIdStatement(db).execute({ runId })
-        : db
-            .select({
-              issueId: heartbeatRuns.issueId,
-              companyId: heartbeatRuns.companyId,
-              agentId: heartbeatRuns.agentId,
-              contextSnapshot: heartbeatRuns.contextSnapshot,
-            })
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, runId)));
-      if (runRow && runRow.companyId === companyId && runRow.agentId === agent.id) {
-        const snapshot = runRow.contextSnapshot as Record<string, unknown> | null;
-        boundRunIssueId =
-          runRow.issueId ??
-          (typeof snapshot?.issueId === "string" ? snapshot.issueId : null) ??
-          (typeof snapshot?.taskId === "string" ? snapshot.taskId : null);
-      }
-      const [runPolicyRow] = await (supportsPreparedStatements(db)
-        ? authorizationLoadRunPolicyStatement(db).execute({ runId })
-        : db
-            .select({
-              id: heartbeatRuns.id,
-              companyId: heartbeatRuns.companyId,
-              agentId: heartbeatRuns.agentId,
-              contextSnapshot: heartbeatRuns.contextSnapshot,
-            })
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, runId)));
-      if (runPolicyRow && runPolicyRow.companyId === companyId && runPolicyRow.agentId === agent.id) {
-        const snapshot = runPolicyRow.contextSnapshot as Record<string, unknown> | null;
-        run = { companyId: runPolicyRow.companyId, executionPolicy: snapshot?.executionPolicy ?? null };
-      }
-    }
-    const resolution = resolveCoreTrustPreset({
-      companyId,
-      agent,
-      run,
-    });
-    if (isActorLowTrustFromCoreResolution(resolution)) {
-      return { hideQuarantined: false, allowedTaskScopedIssueId: null };
-    }
-    if (boundRunIssueId) {
-      const [boundIssue] = await (supportsPreparedStatements(db)
-        ? authorizationLoadIssueStatement(db).execute({ issueId: boundRunIssueId })
-        : db
-            .select({
-              id: issues.id,
-              companyId: issues.companyId,
-              assigneeAgentId: issues.assigneeAgentId,
-              executionPolicy: issues.executionPolicy,
-            })
-            .from(issues)
-            .where(eq(issues.id, boundRunIssueId)));
-      if (
-        boundIssue &&
-        boundIssue.companyId === companyId &&
-        boundIssue.assigneeAgentId === agent.id &&
-        resolveCoreTrustPreset({
-          companyId,
-          issue: { companyId: boundIssue.companyId, executionPolicy: boundIssue.executionPolicy },
-        }).kind === "low_trust_review"
-      ) {
-        return { hideQuarantined: true, allowedTaskScopedIssueId: boundIssue.id };
-      }
-    }
-    return { hideQuarantined: true, allowedTaskScopedIssueId: null };
-  });
-}
-
 export type BoardIssueReadShape =
   | "board:bypass"
   | "board:bypass:support"
@@ -1378,14 +1266,7 @@ export function boardIssueReadConditionForShape(
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  const personal = dashboardConversationCondition(actor);
-  const { hideQuarantined, allowedTaskScopedIssueId } = await resolveQuarantineSqlFilterForActor(db, actor);
-  const quarantineFilter = hideQuarantined
-    ? allowedTaskScopedIssueId
-      ? sql<boolean>`(${issueNotQuarantinedCondition} or ${issues.id} = ${allowedTaskScopedIssueId})`
-      : issueNotQuarantinedCondition
-    : null;
-  const base = quarantineFilter ? sql<boolean>`(${personal} and ${quarantineFilter})` : personal;
+  const base = dashboardConversationCondition(actor);
   if (actor.authorizingUserId) return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return base;
   if (actor.source === "local_implicit" || actor.isInstanceAdmin) return base;

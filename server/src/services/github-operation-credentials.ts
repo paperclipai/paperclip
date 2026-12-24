@@ -85,7 +85,6 @@ async function loadRunTrustContext(
             companyId: issues.companyId,
             projectId: issues.projectId,
             executionPolicy: issues.executionPolicy,
-            sourceTrust: issues.sourceTrust,
           })
           .from(issues)
           .where(
