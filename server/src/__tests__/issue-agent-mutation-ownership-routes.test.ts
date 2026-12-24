@@ -694,7 +694,7 @@ describe("agent issue mutation checkout ownership", () => {
     mockIssueService.removeAttachment.mockReset();
     mockIssueService.update.mockReset();
     mockIssueService.findMentionedAgents.mockReset();
-    mockLogActivity.mockClear();
+    mockLogActivity.mockReset().mockResolvedValue(undefined);
     mockObserveCrossIssueInfluence.mockReset();
     mockObserveCrossIssueInfluence.mockResolvedValue(null);
     mockDocumentService.upsertIssueDocument.mockReset();
@@ -2186,6 +2186,7 @@ describe("agent issue mutation checkout ownership", () => {
         status: "blocked",
         unblockDescriptor: { owner: "board", action: "Review the blocker" },
       }),
+      expect.anything(),
     );
   });
 
@@ -2255,6 +2256,91 @@ describe("agent issue mutation checkout ownership", () => {
     expect(db.update).toHaveBeenCalledOnce();
   });
 
+  it("records the agent's own block activity inside the update transaction", async () => {
+    const existing = makeIssue({
+      status: "in_progress",
+      assigneeAgentId: ownerAgentId,
+      blockedOwnerNotifiedAt: null,
+    });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...existing,
+      ...patch,
+      blockedTransitionAt: new Date(),
+    }));
+    const db = createRunContextDb();
+    const order: string[] = [];
+    const tx = Object.create(db) as typeof db;
+    db.transaction = async (callback) => {
+      order.push("begin");
+      const result = await callback(tx);
+      order.push("commit");
+      return result;
+    };
+    mockLogActivity.mockImplementation(async (_db, input) => {
+      order.push(`activity:${input.action}`);
+    });
+    mockHeartbeatService.wakeup.mockImplementation(async () => {
+      order.push("wakeup");
+    });
+
+    const res = await request(await createApp(ownerActor(), db)).patch(`/api/issues/${issueId}`).send({
+      status: "blocked",
+      unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Review the blocker" },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const updatedCalls = mockLogActivity.mock.calls.filter(([, input]) => input.action === "issue.updated");
+    expect(updatedCalls).toHaveLength(1);
+    expect(updatedCalls[0]?.[1]).toMatchObject({
+      actorType: "agent",
+      actorId: ownerAgentId,
+      entityId: issueId,
+      details: expect.objectContaining({ status: "blocked" }),
+    });
+    expect(updatedCalls[0]?.[0]).toBe(tx);
+    expect(mockIssueService.update.mock.calls.at(-1)?.[2]).toBe(tx);
+    expect(order.indexOf("activity:issue.updated")).toBeGreaterThan(order.indexOf("begin"));
+    expect(order.indexOf("activity:issue.updated")).toBeLessThan(order.indexOf("commit"));
+    expect(order.indexOf("wakeup")).toBeGreaterThan(order.indexOf("commit"));
+  });
+
+  it("records a board user's block activity inside the update transaction", async () => {
+    const existing = makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...existing,
+      ...patch,
+      blockedTransitionAt: new Date(),
+    }));
+    const db = createRunContextDb();
+    const order: string[] = [];
+    const tx = Object.create(db) as typeof db;
+    db.transaction = async (callback) => {
+      order.push("begin");
+      const result = await callback(tx);
+      order.push("commit");
+      return result;
+    };
+    mockLogActivity.mockImplementation(async (_db, input) => {
+      order.push(`activity:${input.action}`);
+    });
+
+    const res = await request(await createApp(boardActor(), db)).patch(`/api/issues/${issueId}`).send({
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Review the blocker" },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const updatedCalls = mockLogActivity.mock.calls.filter(([, input]) => input.action === "issue.updated");
+    expect(updatedCalls).toHaveLength(1);
+    expect(updatedCalls[0]?.[1]).toMatchObject({ actorType: "user", details: expect.objectContaining({ status: "blocked" }) });
+    expect(updatedCalls[0]?.[0]).toBe(tx);
+    expect(mockIssueService.update.mock.calls.at(-1)?.[2]).toBe(tx);
+    expect(order.indexOf("activity:issue.updated")).toBeGreaterThan(order.indexOf("begin"));
+    expect(order.indexOf("activity:issue.updated")).toBeLessThan(order.indexOf("commit"));
+  });
+
   it.each(["bare blocked update", "human-owned inbox fixture"] as const)(
     "applies the production blocked contract to the %s", async kind => {
       const actor = boardActor();
@@ -2275,7 +2361,7 @@ describe("agent issue mutation checkout ownership", () => {
         expect(res.body).toMatchObject({ status: "blocked", unblockDescriptor: {
           owner: { userId: actor.userId }, action: "Review the QA inbox task before continuing.",
         } });
-        expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining(payload));
+        expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining(payload), expect.anything());
       }
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
     },
@@ -4029,7 +4115,11 @@ describe("agent issue mutation checkout ownership", () => {
       const res = await request(app).patch(`/api/issues/${issueId}`).send({ status });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
-      expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining({ status }));
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status }),
+        ...(status === "blocked" ? [expect.anything()] : []),
+      );
     });
 
     it("lets a watchdog run transition a watched issue to in_review with a live review path", async () => {
