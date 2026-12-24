@@ -31,7 +31,6 @@ import {
   companyMemberships,
   chatConversations,
   chatDeliveries,
-  chatEndpoints,
   chatIdentityLinks,
   recordDatabasePermissions,
   recordDatabases,
@@ -4538,13 +4537,7 @@ export async function canPublishIssueToChatAudience(
         privacyIssue.privacyParentIssueId === null &&
         resolveCoreTrustPreset({ companyId: privacyIssue.companyId, issue: privacyIssue }).kind === "low_trust_review"
       ) {
-        const [endpointRow, projectRow, channelRow] = await Promise.all([
-          tx
-            .select({ ownerTeamId: chatEndpoints.ownerTeamId })
-            .from(chatEndpoints)
-            .where(and(eq(chatEndpoints.id, publication.endpointId), eq(chatEndpoints.companyId, publication.companyId)))
-            .limit(1)
-            .then((rows) => rows[0] ?? null),
+        const [projectRow, channelRow] = await Promise.all([
           privacyIssue.projectId
             ? tx
                 .select({ visibility: projects.visibility })
@@ -4563,8 +4556,6 @@ export async function canPublishIssueToChatAudience(
             : Promise.resolve(null),
         ]);
         if (
-          endpointRow &&
-          !endpointRow.ownerTeamId &&
           projectRow?.visibility !== "private" &&
           channelRow?.visibility !== "private"
         ) {

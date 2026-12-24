@@ -288,7 +288,6 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       if (automatic.kind === "allowed") authorization.userId = automatic.userId;
     }
     let isSelfContainedChatTask =
-      !endpoint.ownerTeamId &&
       issue.originKind === "chat_channel" &&
       (issue.originId === endpoint.id || Boolean(issue.originId?.startsWith(`${endpoint.id}:`))) &&
       issue.visibility === "private" &&
