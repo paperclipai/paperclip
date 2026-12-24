@@ -1725,6 +1725,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (admission?.kind === "lease_lost") {
       const lostOwnership = admission.ownership;
       if (
+        !shuttingDown &&
         lostOwnership &&
         discordGatewayOwnerships.get(endpoint.id) === lostOwnership
       ) {
@@ -4129,14 +4130,20 @@ return {
         // and no standby overlaps Gateway sockets.
         await runtime.shutdown();
         await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
-        for (const ownership of ownedDiscordGateways) {
+        const allOwnedGateways = [
+          ...new Set([
+            ...ownedDiscordGateways,
+            ...discordGatewayOwnerships.values(),
+          ]),
+        ];
+        for (const ownership of allOwnedGateways) {
           ownership.stopping = true;
         }
         discordGatewayOwnerships.clear();
         await Promise.allSettled([...discordGatewayStopTasks]);
         await slackRegistration.close();
         await Promise.all(
-          ownedDiscordGateways.map((ownership) =>
+          allOwnedGateways.map((ownership) =>
             releaseDiscordGatewayLeaseRow(ownership),
           ),
         );

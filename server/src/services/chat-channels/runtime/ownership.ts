@@ -142,6 +142,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         if (renewal) await renewal;
       }
       if (
+        !options.isShuttingDown() &&
         stopOptions.removeRuntime !== false &&
         ownership.context.endpointRuntime &&
         runtime.get(ownership.endpointId) === ownership.context.endpointRuntime
@@ -159,7 +160,11 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       }
       // The listener is stopped before the lease is released. A standby can
       // therefore acquire immediately without overlapping Gateway sessions.
-      await releaseDiscordGatewayLeaseRow(ownership);
+      // Service shutdown owns releasing the lease rows after runtime.shutdown()
+      // finishes so no standby acquires while this replica is still retiring.
+      if (!options.isShuttingDown()) {
+        await releaseDiscordGatewayLeaseRow(ownership);
+      }
       if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
         discordGatewayOwnerships.delete(ownership.endpointId);
       }
@@ -314,6 +319,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         void stopDiscordGatewayOwnership(ownership);
       })
       .catch((error) => {
+        if (options.isShuttingDown()) return;
         logger.warn(
           {
             endpointId: ownership.endpointId,
