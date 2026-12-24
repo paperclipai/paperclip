@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { companyMemberships, companySecretBindings, companySecrets } from "@paperclipai/db";
 import { CLASS3_STATIC_LEASE_ALLOWLIST } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../../../errors.js";
+import { loadAgentGrantedCompanySecretIds } from "../../agent-secret-bindings.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import type { ActorInfo } from "../types.js";
 
@@ -46,6 +47,16 @@ export type AssertSecretRefsOptions = {
   actor?: ActorInfo | null;
   managementContext?: ConnectionManagementContext | null;
   existingSecretIds?: Iterable<string>;
+  stage?: "all" | "company_only" | "caller_only";
+  /**
+   * Set only after `assertSecretsIssuedForAddress` / `destinationsAfterSettingsChange`
+   * has confirmed the secret's destination origin matches the target connection.
+   * Allows a board connection manager to reuse an existing non-system tool-connection
+   * API key at the exact same destination origin without granting access to general
+   * company secrets.
+   */
+  allowExistingToolConnectionReuse?: boolean;
+  db?: Pick<Db, "select">;
 };
 
 export function createConnectionCredentialValidation(db: Db) {
@@ -60,11 +71,15 @@ export function createConnectionCredentialValidation(db: Db) {
     options?: AssertSecretRefsOptions,
   ) {
     if (refs.length === 0) return;
-    for (const ref of refs) {
-      assertClass3ToolCredentialRefAllowed(ref);
+    const stage = options?.stage ?? "all";
+    const queryDb = options?.db ?? db;
+    if (stage !== "caller_only") {
+      for (const ref of refs) {
+        assertClass3ToolCredentialRefAllowed(ref);
+      }
     }
     const secretIds = [...new Set(refs.map((ref) => ref.secretId))];
-    const rows = await db
+    const rows = await queryDb
       .select({
         id: companySecrets.id,
         scope: companySecrets.scope,
@@ -89,6 +104,7 @@ export function createConnectionCredentialValidation(db: Db) {
         );
       }
     }
+    if (stage === "company_only") return;
 
     const existingSet = new Set(options?.existingSecretIds ?? []);
     const newlyReferenced = secretIds
@@ -115,28 +131,31 @@ export function createConnectionCredentialValidation(db: Db) {
       const callerAgentId =
         managementContext?.actor.type === "agent"
           ? managementContext.actor.agentId
-          : (actor?.agentId ?? actor?.actorId ?? null);
+          : (actor?.actorId ?? null);
+      const responsibleUserId =
+        managementContext?.responsibleUserId ?? actor?.responsibleUserId ?? null;
+      const companySecretIds: string[] = [];
       for (const secret of newlyReferenced) {
         if (secret.scope === "user") {
-          throw forbidden("Agents cannot bind user-scoped secrets to tool connections");
+          if (!responsibleUserId || secret.ownerUserId !== responsibleUserId) {
+            throw forbidden(
+              "Agents can only bind personal secrets owned by their responsible user",
+            );
+          }
+          continue;
         }
+        companySecretIds.push(secret.id);
       }
+      if (companySecretIds.length === 0) return;
       if (!callerAgentId) {
         throw forbidden("Agents cannot bind ungranted company secrets to a tool connection");
       }
-      const companySecretIds = newlyReferenced.map((secret) => secret.id);
-      const bindingRows = await db
-        .select({ secretId: companySecretBindings.secretId })
-        .from(companySecretBindings)
-        .where(
-          and(
-            eq(companySecretBindings.companyId, companyId),
-            eq(companySecretBindings.targetType, "agent"),
-            eq(companySecretBindings.targetId, callerAgentId),
-            inArray(companySecretBindings.secretId, companySecretIds),
-          ),
-        );
-      const granted = new Set(bindingRows.map((row) => row.secretId));
+      const granted = await loadAgentGrantedCompanySecretIds(
+        queryDb,
+        companyId,
+        callerAgentId,
+        companySecretIds,
+      );
       if (companySecretIds.some((id) => !granted.has(id))) {
         throw forbidden("Agents cannot bind ungranted company secrets to a tool connection");
       }
@@ -146,12 +165,21 @@ export function createConnectionCredentialValidation(db: Db) {
     const isBoardUser =
       managementContext?.actor.type === "board" ||
       (!managementContext && actor?.actorType === "user");
-    if (!isBoardUser) return;
+    if (!isBoardUser) {
+      if (!managementContext && actor?.actorType === "system") {
+        return;
+      }
+      throw forbidden(
+        "Caller identity is required to bind credential secrets to a tool connection",
+      );
+    }
 
     const boardActor = managementContext?.actor.type === "board" ? managementContext.actor : null;
     const callerUserId = boardActor?.userId ?? (actor?.actorType === "user" ? actor.actorId : null);
     const isPrivilegedBoard = Boolean(
-      boardActor?.source === "local_implicit" || boardActor?.isInstanceAdmin,
+      boardActor?.source === "local_implicit" ||
+      (boardActor?.isInstanceAdmin && !boardActor?.ignoreInstanceAdmin) ||
+      (!boardActor && actor?.actorSource === "local_implicit"),
     );
 
     const userScopedSecrets = newlyReferenced.filter((secret) => secret.scope === "user");
@@ -180,7 +208,7 @@ export function createConnectionCredentialValidation(db: Db) {
       membershipFromActor?.membershipRole === "owner" ||
       membershipFromActor?.membershipRole === "admin";
     if (!membershipFromActor) {
-      const memberships = await db
+      const memberships = await queryDb
         .select({ membershipRole: companyMemberships.membershipRole })
         .from(companyMemberships)
         .where(
@@ -197,6 +225,25 @@ export function createConnectionCredentialValidation(db: Db) {
     }
 
     if (!isCompanyAdmin) {
+      const nonOwnedCompanySecretIds = companyScopedSecrets
+        .filter((secret) => secret.createdByUserId !== callerUserId)
+        .map((secret) => secret.id);
+      if (options?.allowExistingToolConnectionReuse && nonOwnedCompanySecretIds.length > 0) {
+        const connectionBindings = await queryDb
+          .select({ secretId: companySecretBindings.secretId })
+          .from(companySecretBindings)
+          .where(
+            and(
+              eq(companySecretBindings.companyId, companyId),
+              eq(companySecretBindings.targetType, "tool_connection"),
+              inArray(companySecretBindings.secretId, nonOwnedCompanySecretIds),
+            ),
+          );
+        const alreadyBoundToConnection = new Set(connectionBindings.map((row) => row.secretId));
+        if (nonOwnedCompanySecretIds.every((id) => alreadyBoundToConnection.has(id))) {
+          return;
+        }
+      }
       throw forbidden(
         "Only company admins or the secret creator can bind this company secret to a tool connection",
       );
