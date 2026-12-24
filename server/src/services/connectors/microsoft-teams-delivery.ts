@@ -12,7 +12,7 @@ import {
   type MicrosoftTeamsClient,
 } from "./microsoft-teams-client.js";
 import { publicTeamsActionDeliveryState } from "./microsoft-teams-tool-file-consent.js";
-import { reconcileMicrosoftTeamsToolUploadAction } from "./microsoft-teams-tool-file-recovery.js";
+import { reconcileMicrosoftTeamsToolUploadStateReadOnly } from "./microsoft-teams-tool-file-recovery.js";
 import { sanitizePublicTeamsReceipt } from "./microsoft-teams-writes.js";
 
 /**
@@ -139,12 +139,7 @@ export async function microsoftTeamsDelivery(
   }
 
   if (action.payload.name === "teams_upload_file") {
-    action = await reconcileMicrosoftTeamsToolUploadAction(
-      db,
-      authority,
-      client,
-      action,
-    );
+    action = await reconcileMicrosoftTeamsToolUploadStateReadOnly(db, action);
   }
 
   const state = publicTeamsActionDeliveryState(action);

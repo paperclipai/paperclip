@@ -492,6 +492,8 @@ export async function readAdmittedTeamsPersonalHistory(
     row: AdmittedDmDeliveryCandidate;
     message: TeamsObject;
   }> = [];
+  let exhausted = false;
+  let lastScannedRow: AdmittedDmDeliveryCandidate | null = null;
 
   for (let scanRound = 0; scanRound < 20; scanRound += 1) {
     const cursorFilter = activeCursor
@@ -536,7 +538,11 @@ export async function readAdmittedTeamsPersonalHistory(
       .orderBy(desc(chatDeliveries.receivedAt), desc(chatDeliveries.id))
       .limit(batchSize);
 
-    if (rows.length === 0) break;
+    if (rows.length === 0) {
+      exhausted = true;
+      break;
+    }
+    lastScannedRow = rows.at(-1)!;
     const live = await resolveAdmittedDmCandidatesWithLifecycle(
       db,
       authority,
@@ -544,23 +550,45 @@ export async function readAdmittedTeamsPersonalHistory(
       rows,
     );
     collected.push(...live);
-    if (collected.length > maxItems || rows.length < batchSize) {
+    if (rows.length < batchSize) {
+      exhausted = true;
       break;
     }
-    const tail = rows.at(-1)!;
-    activeCursor = { receivedAt: tail.receivedAt, id: tail.id.toLowerCase() };
+    if (collected.length > maxItems) {
+      break;
+    }
+    activeCursor = {
+      receivedAt: lastScannedRow.receivedAt,
+      id: lastScannedRow.id.toLowerCase(),
+    };
   }
 
-  const hasMore = collected.length > maxItems;
-  const pageItems = hasMore ? collected.slice(0, maxItems) : collected;
-  const lastItem = pageItems.at(-1) ?? null;
+  if (collected.length > maxItems) {
+    const pageItems = collected.slice(0, maxItems);
+    const lastItem = pageItems.at(-1)!;
+    return {
+      messages: pageItems.map((entry) => entry.message),
+      nextCursor: encodeDmHistoryCursor(
+        lastItem.row.receivedAt,
+        lastItem.row.id,
+      ),
+      hasMore: true,
+    };
+  }
+  if (!exhausted && lastScannedRow !== null) {
+    return {
+      messages: collected.map((entry) => entry.message),
+      nextCursor: encodeDmHistoryCursor(
+        lastScannedRow.receivedAt,
+        lastScannedRow.id,
+      ),
+      hasMore: true,
+    };
+  }
   return {
-    messages: pageItems.map((entry) => entry.message),
-    nextCursor:
-      hasMore && lastItem
-        ? encodeDmHistoryCursor(lastItem.row.receivedAt, lastItem.row.id)
-        : "",
-    hasMore,
+    messages: collected.map((entry) => entry.message),
+    nextCursor: "",
+    hasMore: false,
   };
 }
 

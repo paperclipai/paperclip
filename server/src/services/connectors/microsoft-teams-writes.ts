@@ -26,6 +26,7 @@ import {
   publicTeamsActionDeliveryState,
   teamsUploadActionStatusForPhase,
 } from "./microsoft-teams-tool-file-consent.js";
+import { reconcileMicrosoftTeamsToolUploadAction } from "./microsoft-teams-tool-file-recovery.js";
 import {
   authorizeMicrosoftTeamsWrite,
   recordTeamsOriginBoundary,
@@ -392,7 +393,7 @@ export async function executeMicrosoftTeamsWrite(
       .returning();
   });
 
-  const action =
+  let action =
     created ??
     (
       await db
@@ -419,6 +420,15 @@ export async function executeMicrosoftTeamsWrite(
     action.status === "processed" ||
     action.status === "awaiting_consent"
   ) {
+    if (name === "teams_upload_file" && action.status === "awaiting_consent") {
+      action = await reconcileMicrosoftTeamsToolUploadAction(
+        db,
+        authority,
+        client,
+        action,
+        { fetchImpl },
+      );
+    }
     return {
       actionId: action.id,
       state: publicTeamsActionDeliveryState(action),
@@ -534,9 +544,17 @@ export async function executeMicrosoftTeamsWrite(
             },
           },
         });
+        const postedMessageId =
+          typeof res.id === "string" ? res.id.trim() : "";
+        if (!postedMessageId) {
+          throw unprocessable(
+            "Microsoft Teams did not return a message ID for the posted message",
+            { code: "teams_invalid_response" },
+          );
+        }
         receipt = {
           conversation: target.id,
-          messageId: typeof res.id === "string" ? res.id : null,
+          messageId: postedMessageId,
           ...(effectiveReplyToId ? { replyToId: effectiveReplyToId } : {}),
         };
       } else if (name === "teams_update_message") {
@@ -696,7 +714,14 @@ export async function executeMicrosoftTeamsWrite(
             },
           },
         });
-        const cardMessageId = typeof res.id === "string" ? res.id : null;
+        const cardMessageId =
+          typeof res.id === "string" ? res.id.trim() : "";
+        if (!cardMessageId) {
+          throw unprocessable(
+            "Microsoft Teams did not return a message ID for the file-consent card",
+            { code: "teams_invalid_response" },
+          );
+        }
         receipt = {
           ...persistedConsentState,
           conversation: target.id,

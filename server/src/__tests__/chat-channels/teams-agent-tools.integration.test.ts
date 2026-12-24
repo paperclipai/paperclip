@@ -9,6 +9,7 @@ import {
   authUsers,
   chatActions,
   chatConversations,
+  chatDeliveries,
   chatEndpointResources,
   chatEndpoints,
   chatExternalPrincipals,
@@ -4680,5 +4681,295 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
       kind: "uncertain",
       reason: "put_already_attempted",
     });
+
+    // 2h. teams_delivery is strictly read-only on pending upload stages (upload_pending / file_info_pending),
+    //     while a governed teams_upload_file write replay resumes pending delivery!
+    const pendingReadOnlyArgs = {
+      conversation: secondUserDmConvId,
+      attachmentId: roadmapAttachment!.id,
+      idempotencyKey: randomUUID(),
+    };
+    const pendingReadOnlyGateway = createToolGatewayService(db);
+    const pendingReadOnlySession = await pendingReadOnlyGateway.createSession(uploadBinding);
+    const pendingReadOnlyExec = (await pendingReadOnlyGateway.executeTool({
+      sessionToken: pendingReadOnlySession.token,
+      timeoutMs: 120_000,
+      tool: `teams-bot.${endpoint.id}:teams_upload_file`,
+      parameters: pendingReadOnlyArgs,
+      idempotencyKey: pendingReadOnlyArgs.idempotencyKey,
+    })) as {
+      invocationId: string;
+      result: { data: { actionId: string; messageId: string } };
+    };
+    const pendingCard = (
+      teamsMock.sentActivities.at(-1)!.body.attachments as Array<{
+        content: { acceptContext: Record<string, unknown> };
+      }>
+    )[0]!;
+    failNextFileInfoSend = true;
+    const failFileInfoForReadOnlyTest = await consentHandlers.get(
+      "file.consent.accept",
+    )!({
+      activity: {
+        type: "invoke",
+        name: "fileConsent/invoke",
+        channelId: "msteams",
+        id: "accept-readonly-check",
+        replyToId: pendingReadOnlyExec.result.data.messageId,
+        from: { id: `29:${secondUserAad}`, aadObjectId: secondUserAad },
+        recipient: { id: `28:${botAppId}` },
+        conversation: {
+          id: secondUserDmConvId,
+          conversationType: "personal",
+          tenantId,
+        },
+        channelData: { tenant: { id: tenantId } },
+        value: {
+          type: "fileUpload",
+          action: "accept",
+          context: pendingCard.content.acceptContext,
+          uploadInfo: {
+            name: "roadmap.txt",
+            uploadUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/upload-session-readonly",
+            contentUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/Documents/Microsoft%20Teams%20Chat%20Files/roadmap.txt",
+            uniqueId: "01DRIVEITEM00001",
+            fileType: "txt",
+          },
+        },
+      },
+    });
+    expect(failFileInfoForReadOnlyTest.status).toBe(503);
+    // Simulate file_info_pending in chat_actions to verify teams_delivery does NOT send FileInfoCard or upload bytes!
+    const [pendingActionBefore] = await db
+      .select()
+      .from(chatActions)
+      .where(eq(chatActions.id, pendingReadOnlyExec.result.data.actionId));
+    await db
+      .update(chatActions)
+      .set({
+        status: "awaiting_consent",
+        result: {
+          ...(pendingActionBefore!.result as Record<string, unknown>),
+          consentPhase: "file_info_pending",
+        },
+      })
+      .where(eq(chatActions.id, pendingReadOnlyExec.result.data.actionId));
+    const sentCountBeforeDeliveryPoll = teamsMock.sentActivities.length;
+    const uploadsBeforeDeliveryPoll = oneDriveUploads.length;
+    const readOnlyPoll = await executeMicrosoftTeamsTool(
+      db,
+      uploadBinding,
+      "teams_delivery",
+      { actionId: pendingReadOnlyExec.result.data.actionId },
+      (async () => {
+        throw new Error("teams_delivery must remain strictly read-only!");
+      }) as unknown as typeof fetch,
+    );
+    expect(readOnlyPoll).toMatchObject({
+      state: "awaiting_consent",
+      receipt: { consentPhase: "file_info_pending" },
+    });
+    expect(teamsMock.sentActivities).toHaveLength(sentCountBeforeDeliveryPoll);
+    expect(oneDriveUploads).toHaveLength(uploadsBeforeDeliveryPoll);
+
+    // Governed write replay resumes file_info_pending and delivers FileInfoCard with zero extra PUT!
+    await db
+      .update(toolInvocations)
+      .set({ status: "executing" })
+      .where(eq(toolInvocations.id, pendingReadOnlyExec.invocationId));
+    const resumedByWrite = await executeMicrosoftTeamsTool(
+      db,
+      uploadBinding,
+      "teams_upload_file",
+      pendingReadOnlyArgs,
+      teamsMock as unknown as typeof fetch,
+      pendingReadOnlyExec.invocationId,
+    );
+    expect(resumedByWrite).toMatchObject({
+      state: "delivered",
+      consentPhase: "delivered",
+      fileInfoMessageId: expect.stringMatching(/^teams-act-/),
+    });
+    expect(oneDriveUploads).toHaveLength(uploadsBeforeDeliveryPoll);
+
+    // 2i. teams_post_message requires a nonempty provider message ID and marks missing-ID responses uncertain (never processed)!
+    const missingReceiptKey = randomUUID();
+    let interceptedMissingIdPost = false;
+    const missingIdFetch: typeof fetch = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (
+        !interceptedMissingIdPost &&
+        (init?.method ?? "GET").toUpperCase() === "POST" &&
+        url.includes("/v3/conversations/") &&
+        url.endsWith("/activities")
+      ) {
+        interceptedMissingIdPost = true;
+        return Response.json({}, { status: 200 });
+      }
+      return teamsMock(input, init);
+    };
+    vi.stubGlobal("fetch", missingIdFetch);
+    await expect(
+      executeConnectorTool(db, uploadBinding, "teams_post_message", {
+        conversation: secondUserDmConvId,
+        text: "Response without provider message ID",
+        idempotencyKey: missingReceiptKey,
+      }),
+    ).rejects.toMatchObject({
+      reasonCode: "teams_invalid_response",
+    });
+    vi.stubGlobal("fetch", teamsMock);
+    const [missingReceiptAction] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, endpoint.id),
+          eq(
+            chatActions.providerActionId,
+            `teams-tool:${uploadIssue!.id}:${missingReceiptKey}`,
+          ),
+        ),
+      );
+    expect(missingReceiptAction?.status).toBe("uncertain");
+    const missingReceiptDelivery = await executeMicrosoftTeamsTool(
+      db,
+      uploadBinding,
+      "teams_delivery",
+      { actionId: missingReceiptAction!.id },
+      teamsMock as unknown as typeof fetch,
+    );
+    expect(missingReceiptDelivery).toMatchObject({
+      actionId: missingReceiptAction!.id,
+      state: "uncertain",
+    });
+
+    // 2j. >20 batches of deleted personal-DM deliveries preserve nextCursor/hasMore so older live messages remain reachable!
+    const encodedSecondDmThread = encodedTeamsThread(
+      secondUserDmConvId,
+      "personal",
+    );
+    const baseTimeMs = Date.parse("2026-12-23T10:00:00.000Z");
+    await db.insert(chatDeliveries).values({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      principalId: secondPrincipal!.id,
+      providerEventId: `${encodedSecondDmThread}:older-live-dm`,
+      deduplicationKey: `dedupe-older-live-${randomUUID()}`,
+      eventKind: "direct_message",
+      state: "processed",
+      receivedAt: new Date(baseTimeMs),
+      processedAt: new Date(baseTimeMs),
+      normalizedEvent: {
+        conversation: {
+          externalConversationId: secondUserDmConvId,
+          externalThreadId: encodedSecondDmThread,
+        },
+        message: {
+          providerMessageId: "older-live-dm",
+          providerSentAt: new Date(baseTimeMs).toISOString(),
+          text: "Older live DM message behind 42 deleted messages",
+        },
+      },
+    });
+    const bulkDeletedOriginals = [];
+    const bulkDeletedLifecycles = [];
+    for (let i = 1; i <= 42; i += 1) {
+      const ts = new Date(baseTimeMs + i * 1000);
+      const msgId = `bulk-del-${i}`;
+      const targetEvId = `${encodedSecondDmThread}:${msgId}`;
+      bulkDeletedOriginals.push({
+        companyId: fixture.companyId,
+        endpointId: endpoint.id,
+        principalId: secondPrincipal!.id,
+        providerEventId: targetEvId,
+        deduplicationKey: `dedupe-orig-${i}-${randomUUID()}`,
+        eventKind: "direct_message" as const,
+        state: "processed" as const,
+        receivedAt: ts,
+        processedAt: ts,
+        normalizedEvent: {
+          conversation: {
+            externalConversationId: secondUserDmConvId,
+            externalThreadId: encodedSecondDmThread,
+          },
+          message: {
+            providerMessageId: msgId,
+            providerSentAt: ts.toISOString(),
+            text: `Deleted message ${i}`,
+          },
+        },
+      });
+      bulkDeletedLifecycles.push({
+        companyId: fixture.companyId,
+        endpointId: endpoint.id,
+        principalId: null,
+        providerEventId: `message_deleted:${targetEvId}`,
+        deduplicationKey: `dedupe-del-${i}-${randomUUID()}`,
+        eventKind: "message_deleted" as const,
+        state: "processed" as const,
+        receivedAt: new Date(ts.getTime() + 100),
+        processedAt: new Date(ts.getTime() + 100),
+        normalizedEvent: {
+          kind: "message_deleted",
+          conversation: { externalThreadId: encodedSecondDmThread },
+          message: {
+            providerMessageId: msgId,
+            targetProviderEventId: targetEvId,
+            providerSentAt: new Date(ts.getTime() + 100).toISOString(),
+            text: "An external message in this conversation was deleted.",
+          },
+        },
+      });
+    }
+    await db.insert(chatDeliveries).values(bulkDeletedOriginals);
+    await db.insert(chatDeliveries).values(bulkDeletedLifecycles);
+
+    // With limit=1 (batchSize=2), 20 scan rounds inspect 40 deleted rows — must return hasMore: true & nextCursor!
+    const scanPage1 = (await executeMicrosoftTeamsTool(
+      db,
+      uploadBinding,
+      "teams_history",
+      { conversation: secondUserDmConvId, limit: 1 },
+      teamsMock as unknown as typeof fetch,
+    )) as { messages: Array<{ id: string }>; hasMore: boolean; nextCursor: string };
+    expect(scanPage1.messages).toEqual([]);
+    expect(scanPage1.hasMore).toBe(true);
+    expect(scanPage1.nextCursor.length).toBeGreaterThan(0);
+
+    // Continuing from scanPage1.nextCursor skips the remaining 2 deleted rows and reaches older-live-dm!
+    const scanPage2 = (await executeMicrosoftTeamsTool(
+      db,
+      uploadBinding,
+      "teams_history",
+      {
+        conversation: secondUserDmConvId,
+        limit: 1,
+        cursor: scanPage1.nextCursor,
+      },
+      teamsMock as unknown as typeof fetch,
+    )) as {
+      messages: Array<{ id: string; text: string }>;
+      hasMore: boolean;
+      nextCursor: string;
+    };
+    expect(scanPage2.messages).toEqual([
+      expect.objectContaining({
+        id: "older-live-dm",
+        text: "Older live DM message behind 42 deleted messages",
+      }),
+    ]);
+    expect(scanPage2.hasMore).toBe(false);
+    expect(scanPage2.nextCursor).toBe("");
   });
 });

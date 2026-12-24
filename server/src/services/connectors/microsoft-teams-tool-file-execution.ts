@@ -30,7 +30,7 @@ import {
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { guardedRemoteHttpFetch } from "../remote-http-fetch.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { boundRunIssueId, boundRunIssueIdSql } from "../run-task-binding.js";
+import { boundRunIssueId } from "../run-task-binding.js";
 import { secretService } from "../secrets.js";
 import { toolAccessPolicyService } from "../tool-access-policy.js";
 import { toolRequestIdentityHash } from "../tool-content-guards.js";
@@ -454,48 +454,41 @@ export async function verifyCurrentToolUploadAuthorityInTx(
       if (latestCtx && latestCtx.responsibleUserId !== snapshot.responsibleUserId) return null;
     }
 
-    const boundIssueExpr = boundRunIssueIdSql();
-    const [newerRunForOtherUser] = await tx
-      .select({ id: heartbeatRuns.id })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, scope.companyId),
-          ne(heartbeatRuns.id, originRun.id),
-          sql`${boundIssueExpr} is not null`,
-          sql`${boundIssueExpr} = ${snapshot.issueId}`,
-          gte(heartbeatRuns.createdAt, originRun.createdAt),
-          isNotNull(heartbeatRuns.responsibleUserId),
-          ne(heartbeatRuns.responsibleUserId, snapshot.responsibleUserId),
-        ),
-      )
-      .orderBy(desc(heartbeatRuns.updatedAt))
-      .limit(1);
-    if (newerRunForOtherUser) return null;
+    const newerCommon = sql`${heartbeatRuns.createdAt} >= ${originRun.createdAt.toISOString()}::timestamptz
+      and ${heartbeatRuns.id} <> ${originRun.id}::uuid
+      and ${heartbeatRuns.responsibleUserId} is not null
+      and ${heartbeatRuns.responsibleUserId} <> ${snapshot.responsibleUserId}`;
+    const newerRunCheck = await tx.execute<{ id: string }>(sql`
+      select id from (
+        select ${heartbeatRuns.id} as id from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is not null
+          and ${heartbeatRuns.nativeIssueId} = ${snapshot.issueId}::uuid and ${newerCommon}
+        union all
+        select ${heartbeatRuns.id} as id from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is null
+          and ${heartbeatRuns.issueId} = ${snapshot.issueId}::uuid and ${newerCommon}
+        union all
+        select ${heartbeatRuns.id} as id from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null
+          and coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${snapshot.issueId} and ${newerCommon}
+      ) as newer_other_user_runs limit 1
+    `);
+    const newerRows = Array.isArray(newerRunCheck)
+      ? newerRunCheck
+      : (newerRunCheck as { rows?: Array<{ id: string }> }).rows ?? [];
+    if (newerRows.length > 0) return null;
   }
 
   const [attachmentRow] = await tx
     .select({ asset: assets })
     .from(issueAttachments)
-    .innerJoin(
-      assets,
-      and(
-        eq(assets.id, issueAttachments.assetId),
-        eq(assets.companyId, scope.companyId),
-      ),
-    )
-    .where(
-      and(
-        eq(issueAttachments.id, snapshot.attachmentId),
-        eq(issueAttachments.companyId, scope.companyId),
-        eq(issueAttachments.issueId, snapshot.issueId),
-      ),
-    );
-  if (
-    !attachmentRow ||
-    attachmentRow.asset.sha256 !== snapshot.sha256 ||
-    attachmentRow.asset.byteSize !== snapshot.byteSize
-  ) {
+    .innerJoin(assets, and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, scope.companyId)))
+    .where(and(
+      eq(issueAttachments.id, snapshot.attachmentId),
+      eq(issueAttachments.companyId, scope.companyId),
+      eq(issueAttachments.issueId, snapshot.issueId),
+    ));
+  if (!attachmentRow || attachmentRow.asset.sha256 !== snapshot.sha256 || attachmentRow.asset.byteSize !== snapshot.byteSize) {
     return null;
   }
 
@@ -932,8 +925,14 @@ export async function executeClaimedToolUploadStages(input: {
         conversationId: binding.conversationId,
         activity: { attachments: [fileInfoCard] },
       });
-      fileInfoMessageId = typeof sent.id === "string" ? sent.id : null;
+      fileInfoMessageId = typeof sent.id === "string" ? sent.id.trim() : "";
     }
+    if (!fileInfoMessageId || !fileInfoMessageId.trim()) {
+      throw new Error(
+        "Microsoft Teams did not return a message ID for the uploaded file card",
+      );
+    }
+    fileInfoMessageId = fileInfoMessageId.trim();
   } catch (error) {
     if (
       (error instanceof UploadAttemptOwnershipLostError ||
