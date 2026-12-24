@@ -29,6 +29,7 @@ export const HUMAN_ONLY_RECORD_ROLES: ReadonlySet<string> = new Set([
   "user",
   "owner",
   "admin",
+  "operator",
   "member",
   "viewer",
 ]);

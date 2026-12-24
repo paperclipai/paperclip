@@ -116,7 +116,7 @@ export function permissionRowToGrantDto(
   };
 }
 
-const HUMAN_ONLY_ROLE_IDS = new Set(["user", "owner", "admin", "member", "viewer"]);
+const HUMAN_ONLY_ROLE_IDS = new Set(["user", "owner", "admin", "operator", "member", "viewer"]);
 
 function formatLowTrustAgentNames(warning: RecordDatabaseLowTrustWriteLockWarning): string {
   const list =

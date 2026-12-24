@@ -3580,6 +3580,18 @@ export class PaperclipRunnerToolAuthority {
       const resolvedChannel = authorizedChannel
         ? await materializeRunnerTaskChannel(tx, this.binding.companyId, channelActor, authorizedChannel)
         : null;
+      if (resolvedChannel) {
+        await assertLowTrustTaskCreationAllowed(
+          tx,
+          this.binding.companyId,
+          {
+            rawVisibility: input.visibility,
+            projectId,
+            channelId: resolvedChannel.id,
+          },
+          { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+        );
+      }
       let deduplicated = false;
       const issueId = randomUUID();
       const createInput = {
