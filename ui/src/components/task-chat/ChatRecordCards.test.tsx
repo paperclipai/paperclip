@@ -874,5 +874,57 @@ describe("ChatRecordCards", () => {
     expect(video?.getAttribute("poster")).toBe("/api/assets/asset-poster/content?size=512");
     expect(video?.getAttribute("preload")).toBe("none");
     expect(video?.hasAttribute("controls")).toBe(true);
+
+    // Expanding a video pauses the inline player before opening the dialog
+    const pauseSpy = vi.spyOn(video!, "pause").mockImplementation(() => {});
+    const expandBtn = vidCard.querySelector<HTMLButtonElement>(
+      'button[aria-label="Expand preview for Slack in Paperclip"]',
+    );
+    expect(expandBtn).not.toBeNull();
+    act(() => {
+      expandBtn!.click();
+    });
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it("defers unresized external HTTPS images until the user opens the preview dialog", () => {
+    const extRows: ChatRecordTableRow[] = [
+      {
+        ...ROWS[0]!,
+        id: "ext-img-row",
+        title: "External Graphic",
+        media: {
+          kind: "image",
+          url: "https://cdn.example.com/huge-banner.png",
+          label: "huge-banner.png",
+        },
+      },
+    ];
+
+    const el = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={extRows}
+        totalCreated={1}
+      />,
+    );
+
+    const desktopThumb = el
+      .querySelector("table")!
+      .querySelector<HTMLButtonElement>('[data-testid="chat-record-row-media-thumb"]')!;
+    // Does not eagerly download unresized external image into the 48px thumbnail
+    expect(desktopThumb.querySelector("img")).toBeNull();
+
+    // Clicking opens the full preview dialog with the external image
+    act(() => {
+      desktopThumb.click();
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.querySelector("img")?.getAttribute("src")).toBe(
+      "https://cdn.example.com/huge-banner.png",
+    );
   });
 });

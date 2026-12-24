@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Film, Image as ImageIcon, Maximize2, Play } from "lucide-react";
 import type { RecordHydratedAttachment } from "@paperclipai/shared";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
@@ -8,6 +8,24 @@ import type { ChatRecordMediaPreview } from "./chat-record-card-types";
 
 const ROW_THUMBNAIL_PX = 96;
 const SPOTLIGHT_THUMBNAIL_PX = 512;
+const LOCAL_CONTENT_THUMBNAIL_PATTERN =
+  /^\/api\/(?:assets|attachments)\/[^/?#]+\/content(?:[?#].*)?$/;
+
+/**
+ * Only return an inline thumbnail URL when the source supports server-side
+ * `?size=` resizing (local Paperclip asset/attachment content paths). External
+ * HTTPS URLs are deferred until the user explicitly opens the preview dialog so
+ * compact cards never download full-resolution remote images eagerly.
+ */
+function getSizedLocalThumbnailUrl(
+  url: string | undefined,
+  px: number,
+): string | undefined {
+  if (!url || !LOCAL_CONTENT_THUMBNAIL_PATTERN.test(url.trim())) {
+    return undefined;
+  }
+  return withArtifactThumbnailSize(url, px) ?? undefined;
+}
 
 function toPreviewAttachments(
   media: ChatRecordMediaPreview,
@@ -48,9 +66,7 @@ export function ChatRecordRowThumbnail({
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
   const imageUrl = media.kind === "image" ? media.url : media.posterUrl;
-  const sizedImageUrl = imageUrl
-    ? (withArtifactThumbnailSize(imageUrl, ROW_THUMBNAIL_PX) ?? imageUrl)
-    : undefined;
+  const sizedImageUrl = getSizedLocalThumbnailUrl(imageUrl, ROW_THUMBNAIL_PX);
   const imageError = sizedImageUrl != null && failedUrl === sizedImageUrl;
   const dialogAttachments = useMemo(
     () => toPreviewAttachments(media, recordTitle),
@@ -136,6 +152,7 @@ export function ChatRecordMediaSpotlight({
 }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const inlineVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const extraCount = Math.max(0, (media.attachments?.length ?? 1) - 1);
   const dialogAttachments = useMemo(
@@ -144,10 +161,10 @@ export function ChatRecordMediaSpotlight({
   );
 
   if (media.kind === "video") {
-    const posterUrl = media.posterUrl
-      ? (withArtifactThumbnailSize(media.posterUrl, SPOTLIGHT_THUMBNAIL_PX) ??
-        media.posterUrl)
-      : undefined;
+    const posterUrl = getSizedLocalThumbnailUrl(
+      media.posterUrl,
+      SPOTLIGHT_THUMBNAIL_PX,
+    );
 
     return (
       <>
@@ -159,6 +176,7 @@ export function ChatRecordMediaSpotlight({
           )}
         >
           <video
+            ref={inlineVideoRef}
             src={media.url}
             poster={posterUrl}
             controls
@@ -178,7 +196,10 @@ export function ChatRecordMediaSpotlight({
             <button
               type="button"
               aria-label={`Expand preview for ${recordTitle}`}
-              onClick={() => setPreviewOpen(true)}
+              onClick={() => {
+                inlineVideoRef.current?.pause();
+                setPreviewOpen(true);
+              }}
               className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <Maximize2 className="size-3" aria-hidden="true" />
@@ -200,9 +221,8 @@ export function ChatRecordMediaSpotlight({
     );
   }
 
-  const sizedUrl =
-    withArtifactThumbnailSize(media.url, SPOTLIGHT_THUMBNAIL_PX) ?? media.url;
-  const imageError = failedUrl === sizedUrl;
+  const sizedUrl = getSizedLocalThumbnailUrl(media.url, SPOTLIGHT_THUMBNAIL_PX);
+  const imageError = sizedUrl != null && failedUrl === sizedUrl;
 
   return (
     <>
@@ -216,7 +236,7 @@ export function ChatRecordMediaSpotlight({
           className,
         )}
       >
-        {!imageError ? (
+        {sizedUrl && !imageError ? (
           <img
             src={sizedUrl}
             alt={media.label || recordTitle}
@@ -226,7 +246,7 @@ export function ChatRecordMediaSpotlight({
             className="max-h-56 w-full object-contain transition-opacity duration-150 group-hover/spotlight:opacity-95"
           />
         ) : (
-          <div className="flex h-28 w-full items-center justify-center gap-2 text-xs text-muted-foreground">
+          <div className="flex h-20 w-full items-center justify-center gap-2 px-3 text-xs text-muted-foreground">
             <ImageIcon className="size-4 shrink-0" aria-hidden="true" />
             <span className="truncate">{media.label || recordTitle}</span>
           </div>

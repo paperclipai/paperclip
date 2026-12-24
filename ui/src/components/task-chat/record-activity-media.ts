@@ -1,3 +1,4 @@
+import { fromMarkdown } from "mdast-util-from-markdown";
 import type {
   CompanyRecordDetail,
   RecordColumn,
@@ -22,8 +23,14 @@ const THUMBNAIL_FILENAME_PATTERN =
 const IMAGE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|gif|avif|svg)$/i;
 const VIDEO_EXTENSION_PATTERN = /\.(?:mp4|webm|mov|m4v)$/i;
 const LOCAL_CONTENT_PATH_PATTERN = /^\/api\/(?:assets|attachments)\/[^/?#\s]+\/content(?:[?#][^\s]*)?$/;
-const MARKDOWN_LOCAL_IMAGE_PATTERN =
-  /!\[([^\]]*)\]\((\/api\/(?:assets|attachments)\/[^)\s]+\/content(?:\?[^)\s]*)?)\)/;
+
+interface MdastWalkNode {
+  type?: string;
+  url?: string;
+  alt?: string;
+  identifier?: string;
+  children?: MdastWalkNode[];
+}
 
 function isThumbnailColumn(col: Pick<RecordColumn, "key" | "name">): boolean {
   return THUMBNAIL_KEY_PATTERN.test(col.key) || THUMBNAIL_KEY_PATTERN.test(col.name);
@@ -202,16 +209,43 @@ function extractUrlPropertyMedia(
 function extractBodyLocalImage(record: CompanyRecordDetail): ChatRecordMediaPreview | undefined {
   const body = record.body ?? record.document?.body;
   if (!body) return undefined;
-  const match = MARKDOWN_LOCAL_IMAGE_PATTERN.exec(body);
-  if (!match) return undefined;
-  const alt = match[1]?.trim();
-  const url = match[2];
-  if (!url) return undefined;
-  return {
-    kind: "image",
-    url,
-    label: alt || record.title,
+
+  const tree = fromMarkdown(body) as unknown as MdastWalkNode;
+  const definitions = new Map<string, string>();
+  const candidates: Array<{ url?: string; refId?: string; alt?: string }> = [];
+
+  const walk = (node: MdastWalkNode) => {
+    if (node.type === "definition" && node.identifier && node.url) {
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) {
+        definitions.set(key, node.url);
+      }
+    } else if (node.type === "image" && node.url) {
+      candidates.push({ url: node.url, alt: node.alt });
+    } else if (node.type === "imageReference" && node.identifier) {
+      candidates.push({ refId: node.identifier.toLowerCase(), alt: node.alt });
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+      }
+    }
   };
+
+  walk(tree);
+
+  for (const candidate of candidates) {
+    const rawUrl = candidate.url ?? (candidate.refId ? definitions.get(candidate.refId) : undefined);
+    if (!rawUrl) continue;
+    const trimmed = rawUrl.trim();
+    if (!LOCAL_CONTENT_PATH_PATTERN.test(trimmed)) continue;
+    return {
+      kind: "image",
+      url: trimmed,
+      label: candidate.alt?.trim() || record.title,
+    };
+  }
+  return undefined;
 }
 
 /**

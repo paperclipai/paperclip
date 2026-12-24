@@ -1430,4 +1430,72 @@ describe("record-activity-items", () => {
       });
     }
   });
+
+  it("parses Markdown image nodes accurately while ignoring code blocks and supporting titles and references", () => {
+    const assetsDb = makeDatabase({
+      id: "db-assets",
+      path: "marketing/assets",
+      name: "Assets",
+    });
+    const dbs = new Map<string, RecordDatabaseDetail>([["db-assets", assetsDb]]);
+
+    const codeOnlyRecord = makeRecord({
+      id: "rec-code-only",
+      title: "Code Example Only",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      body: [
+        "Use `![inline](/api/assets/asset-inline-code/content)` or:",
+        "```md",
+        "![fenced](/api/assets/asset-fenced-code/content)",
+        "```",
+      ].join("\n"),
+    });
+
+    const titledImageRecord = makeRecord({
+      id: "rec-titled-img",
+      title: "Titled Image",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      body: 'See ![Launch Hero](/api/assets/asset-titled-1/content "Launch Hero Title").',
+    });
+
+    const refImageRecord = makeRecord({
+      id: "rec-ref-img",
+      title: "Reference Image",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      body: "See ![Ref Banner][banner-ref]\n\n[banner-ref]: /api/assets/asset-ref-1/content",
+    });
+
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-m1", action: "record.updated", entityId: "rec-code-only", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-m2", action: "record.updated", entityId: "rec-titled-img", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-m3", action: "record.updated", entityId: "rec-ref-img", details: { databaseId: "db-assets" } }),
+      ],
+      new Map([
+        ["rec-code-only", codeOnlyRecord],
+        ["rec-titled-img", titledImageRecord],
+        ["rec-ref-img", refImageRecord],
+      ]),
+      dbs,
+    );
+
+    expect(items[0]?.presentation.variant).toBe("table");
+    if (items[0]?.presentation.variant === "table") {
+      const byId = new Map(items[0].presentation.rows.map((r) => [r.id, r]));
+      expect(byId.get("rec-code-only")?.media).toBeUndefined();
+      expect(byId.get("rec-titled-img")?.media).toMatchObject({
+        kind: "image",
+        url: "/api/assets/asset-titled-1/content",
+        label: "Launch Hero",
+      });
+      expect(byId.get("rec-ref-img")?.media).toMatchObject({
+        kind: "image",
+        url: "/api/assets/asset-ref-1/content",
+        label: "Ref Banner",
+      });
+    }
+  });
 });
