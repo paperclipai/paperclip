@@ -47,8 +47,14 @@ function probeLinuxTarget(): { target: LocalRunnerTarget; resolved: boolean } {
     const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
       ? error.code
       : undefined;
+    const status = error && typeof error === "object" && "status" in error && typeof error.status === "number"
+      ? error.status
+      : undefined;
+    const signal = error && typeof error === "object" && "signal" in error && typeof error.signal === "string"
+      ? error.signal
+      : undefined;
     logger.warn(
-      { err: error, code, platform: target.platform, architecture: target.architecture },
+      { code, status, signal, platform: target.platform, architecture: target.architecture },
       "Linux glibc probe failed; Paperclip Runner stays unavailable until a later probe succeeds",
     );
   }
@@ -62,15 +68,19 @@ export function localAgentRunnerTarget(): LocalRunnerTarget {
   if (cachedLinuxTarget) {
     return { ...cachedLinuxTarget };
   }
-  if (failedLinuxProbe && Date.now() - failedLinuxProbe.probedAt < PROBE_RETRY_INTERVAL_MS) {
-    return { ...failedLinuxProbe.target };
+  const now = Date.now();
+  if (failedLinuxProbe) {
+    const elapsed = now - failedLinuxProbe.probedAt;
+    if (elapsed >= 0 && elapsed < PROBE_RETRY_INTERVAL_MS) {
+      return { ...failedLinuxProbe.target };
+    }
   }
   const result = probeLinuxTarget();
   if (result.resolved) {
     cachedLinuxTarget = result.target;
     failedLinuxProbe = null;
   } else {
-    failedLinuxProbe = { target: result.target, probedAt: Date.now() };
+    failedLinuxProbe = { target: result.target, probedAt: now };
   }
   return { ...result.target };
 }
