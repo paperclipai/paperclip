@@ -83,6 +83,10 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
     default: m.PluginChatTurnEmbeds,
   })),
 );
+import {
+  readDispositionRecoverySnapshot,
+  useDispositionRecoveryAction,
+} from "@/components/DispositionRecoveryNotice";
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn, useRetainedRunnerFinalResponse } from "@/components/task-chat/TaskChatRunnerTurn";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
@@ -1248,13 +1252,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     return map;
   }, [linkedRuns]);
 
+  const dispositionRecoveryAction = useDispositionRecoveryAction();
+  const effectiveRecoveryAction = props.recoveryAction ?? dispositionRecoveryAction;
   const statusRelevance = useMemo(
     () => taskChatStatusRelevance(issueStatus, [
       ...(linkedRuns ?? []).map((run) => ({ ...run, id: run.runId })),
       ...(liveRuns ?? []),
       ...(activeRun ? [activeRun] : []),
-    ], props.recoveryAction),
-    [issueStatus, linkedRuns, liveRuns, activeRun, props.recoveryAction],
+    ], effectiveRecoveryAction),
+    [issueStatus, linkedRuns, liveRuns, activeRun, effectiveRecoveryAction],
   );
 
   const overviewRunId = useMemo(() => {
@@ -1290,7 +1296,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     () =>
       comments.flatMap((comment) => {
         if (imageReceipts.has(comment.id)) return [];
-        if (comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system") return [];
+        if (
+          comment.authorType === "system" &&
+          comment.metadata?.recoveryResponsibility === "system" &&
+          !readDispositionRecoverySnapshot(comment.metadata, effectiveRecoveryAction)
+        ) return [];
         if (statusRelevance.isHistoricalNotice(comment)) return [];
         if (isRedundantAiRecoveryNotice(comment, interactions)) return [];
         if (comment.body !== LEGACY_WITHHELD_RUN_COMMENT || !comment.runId)
@@ -1305,7 +1315,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         const summary = acceptedSemanticResultSummary(resultJson);
         return [summary ? { ...comment, body: summary } : comment];
       }),
-    [comments, interactions, linkedRunMetaById, statusRelevance, imageReceipts],
+    [comments, interactions, linkedRunMetaById, statusRelevance, imageReceipts, effectiveRecoveryAction],
   );
 
   const commentItems = useMemo(
