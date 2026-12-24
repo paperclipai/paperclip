@@ -76,13 +76,25 @@ pub(super) fn compose_foundry_instructions(
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_responses_request_body(
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
     message: &str,
     mcp: Option<&TransientMcpBinding>,
 ) -> Value {
-    let clean_input = extract_clean_foundry_turn_input(message);
+    build_responses_request_body_for_turn(config, session_ref, false, message, mcp)
+}
+
+pub(super) fn build_responses_request_body_for_turn(
+    config: &AzureFoundryProviderConfig,
+    session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
+    message: &str,
+    mcp: Option<&TransientMcpBinding>,
+) -> Value {
+    let clean_input =
+        extract_clean_foundry_turn_input_with_context(message, has_remote_turn_history);
     let mut body = json!({
         "stream": true,
         "input": clean_input,
@@ -139,14 +151,16 @@ pub(super) fn build_responses_request_body(
     body
 }
 
-pub(super) fn build_a2a_request_body(
+pub(super) fn build_a2a_request_body_for_turn(
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
     message: &str,
     turn_id: &str,
     _mcp: Option<&TransientMcpBinding>,
 ) -> Value {
-    let clean_message = extract_clean_foundry_turn_input(message);
+    let clean_message =
+        extract_clean_foundry_turn_input_with_context(message, has_remote_turn_history);
     let text = match compose_foundry_instructions(config, None) {
         Some(instructions) if matches!(session_ref, FoundrySessionRef::Pending(_)) => {
             format!("{instructions}\n\n{clean_message}")
@@ -903,6 +917,7 @@ pub(super) async fn run_responses_turn(
     auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
     message: &str,
     turn_id: &str,
     item_id: &str,
@@ -916,7 +931,13 @@ pub(super) async fn run_responses_turn(
     let url = format!(
         "{base}/agents/{agent}/endpoint/protocols/openai/responses?api-version={RESPONSES_API_VERSION}"
     );
-    let body = build_responses_request_body(config, session_ref, message, mcp);
+    let body = build_responses_request_body_for_turn(
+        config,
+        session_ref,
+        has_remote_turn_history,
+        message,
+        mcp,
+    );
     let Some((auth_name, auth_val)) =
         resolve_turn_auth_header(auth_state, read_idle_timeout, cancel_rx).await
     else {
@@ -1441,6 +1462,7 @@ pub(super) async fn run_a2a_turn(
     auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
     message: &str,
     turn_id: &str,
     item_id: &str,
@@ -1452,7 +1474,14 @@ pub(super) async fn run_a2a_turn(
     let base = config.project_endpoint.trim_end_matches('/');
     let agent = percent_encode_path_segment(&config.agent_name);
     let url = format!("{base}/agents/{agent}/endpoint/protocols/a2a");
-    let body = build_a2a_request_body(config, session_ref, message, turn_id, mcp);
+    let body = build_a2a_request_body_for_turn(
+        config,
+        session_ref,
+        has_remote_turn_history,
+        message,
+        turn_id,
+        mcp,
+    );
     let Some((auth_name, auth_val)) =
         resolve_turn_auth_header(auth_state, read_idle_timeout, cancel_rx).await
     else {

@@ -195,11 +195,29 @@ pub(crate) fn is_public_https_mcp_url(raw: &str) -> bool {
     ) && !lower.ends_with(".local")
 }
 
+pub(crate) fn loopback_foundry_endpoint_allowed_with_env(
+    node_env: Option<&str>,
+    flag: Option<&str>,
+) -> bool {
+    if node_env.is_some_and(|val| val.trim().eq_ignore_ascii_case("production")) {
+        return false;
+    }
+    flag.is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
 pub(crate) fn loopback_foundry_endpoint_allowed() -> bool {
-    cfg!(test)
-        || std::env::var("PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT")
-            .ok()
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    if !cfg!(test) {
+        return loopback_foundry_endpoint_allowed_with_env(
+            std::env::var("NODE_ENV").ok().as_deref(),
+            std::env::var("PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT")
+                .ok()
+                .as_deref(),
+        );
+    }
+    true
 }
 
 pub(super) fn percent_encode_path_segment(value: &str) -> String {
@@ -229,6 +247,7 @@ pub struct AzureFoundryProvider {
     session_ref: FoundrySessionRef,
     session_identity_wire: String,
     durable_cursor_wire: Option<String>,
+    has_remote_turn_history: bool,
     identity_policy: FoundryIdentityPolicy,
     usage: UsageTotals,
     max_estimated_session_cost_usd: f64,
@@ -395,6 +414,7 @@ impl AzureFoundryProvider {
             read_idle_timeout,
         );
         let usage = UsageTotals::from_snapshot(resume_usage)?;
+        let has_remote_turn_history = bootstrap.has_remote_turn_history || usage.request_count > 0;
         Ok(Self {
             config: config.clone(),
             client,
@@ -403,6 +423,7 @@ impl AzureFoundryProvider {
             session_ref: bootstrap.session_ref,
             session_identity_wire: bootstrap.session_identity_wire,
             durable_cursor_wire: bootstrap.durable_cursor_wire,
+            has_remote_turn_history,
             identity_policy,
             usage,
             max_estimated_session_cost_usd: config.max_estimated_session_cost_usd,
@@ -503,6 +524,7 @@ impl Provider for AzureFoundryProvider {
         let auth_state = Arc::clone(&self.auth_state);
         let config = self.config.clone();
         let session_ref = self.session_ref.clone();
+        let has_remote_turn_history = self.has_remote_turn_history;
         let mcp = self.mcp.clone();
         let msg = message.to_owned();
         let turn = turn_id.to_owned();
@@ -535,6 +557,7 @@ impl Provider for AzureFoundryProvider {
                                 &auth_state,
                                 &config,
                                 &session_ref,
+                                has_remote_turn_history,
                                 &msg,
                                 &turn,
                                 &item,
@@ -551,6 +574,7 @@ impl Provider for AzureFoundryProvider {
                                 &auth_state,
                                 &config,
                                 &session_ref,
+                                has_remote_turn_history,
                                 &msg,
                                 &turn,
                                 &item,
@@ -672,6 +696,9 @@ impl Provider for AzureFoundryProvider {
                         self.session_identity_wire = wire;
                     }
                     self.session_ref = updated;
+                }
+                if !interrupted {
+                    self.has_remote_turn_history = true;
                 }
                 self.usage.record_turn(usage);
                 self.active_turn_id = None;

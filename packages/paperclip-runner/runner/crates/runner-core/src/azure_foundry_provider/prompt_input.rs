@@ -32,14 +32,10 @@ fn parse_dynamic_backtick_fenced_block(fenced: &str) -> Option<(&str, &str)> {
     Some((body, rest.trim()))
 }
 
-fn extract_wake_payload_comment_messages(prompt: &str) -> Option<String> {
-    if !prompt.contains("Latest wake comment: \"")
-        && !prompt.contains("Pending wake comments")
-        && !prompt.contains("\nLatest request from ")
-        && !prompt.contains("\nEarlier request from ")
-    {
-        return None;
-    }
+fn extract_wake_payload_comment_messages(
+    prompt: &str,
+    include_full_history_on_fresh_session: bool,
+) -> Option<String> {
     let ctx_marker = "## Current request and continuation context\n";
     let start = prompt.find(ctx_marker)? + ctx_marker.len();
     let after_ctx = &prompt[start..];
@@ -85,6 +81,7 @@ fn extract_wake_payload_comment_messages(prompt: &str) -> Option<String> {
                             &parsed,
                             &shown_above_by_id,
                             ordered_shown_above.last().copied(),
+                            include_full_history_on_fresh_session,
                         ) {
                             return Some(extracted);
                         }
@@ -185,6 +182,7 @@ fn extract_messages_from_continuation_json(
     parsed: &Value,
     shown_above_by_id: &BTreeMap<&str, &str>,
     fallback_shown_above: Option<&str>,
+    include_full_history_on_fresh_session: bool,
 ) -> Option<String> {
     let resolve_msg_body = |msg: &Value| -> Option<String> {
         if msg.get("deleted").and_then(Value::as_bool) == Some(true) {
@@ -212,8 +210,8 @@ fn extract_messages_from_continuation_json(
     let mut selected: Vec<String> = Vec::new();
     let has_origin_ids_field = parsed.get("originCommentIds").is_some();
     if let Some(messages) = parsed.get("messages").and_then(Value::as_array) {
-        if has_origin_ids_field {
-            // Bootstrap wake historyContext carries the full historical thread plus
+        if has_origin_ids_field && !include_full_history_on_fresh_session {
+            // Resumed bootstrap wake historyContext carries the full historical thread plus
             // `originCommentIds` naming the current wake's comments.
             let origin_ids: Vec<&str> = parsed
                 .get("originCommentIds")
@@ -231,9 +229,9 @@ fn extract_messages_from_continuation_json(
                 }
             }
         } else {
-            // Compact `buildNativeContinuationPrompt` delta carries ONLY the current
-            // turn's new delta messages without `originCommentIds`; preserve every
-            // ordered message in full.
+            // Either a compact `buildNativeContinuationPrompt` delta (no `originCommentIds`)
+            // OR a fresh session bootstrap wake where the remote Foundry session has no prior
+            // turn history: preserve all ordered non-deleted messages.
             for msg in messages {
                 if let Some(body) = resolve_msg_body(msg) {
                     selected.push(body);
@@ -244,13 +242,6 @@ fn extract_messages_from_continuation_json(
 
     append_structured_continuation_events(parsed, &mut selected);
 
-    if selected.is_empty() {
-        if let Some(messages) = parsed.get("messages").and_then(Value::as_array) {
-            if let Some(last_body) = messages.iter().rev().find_map(resolve_msg_body) {
-                selected.push(last_body);
-            }
-        }
-    }
     if selected.is_empty() {
         None
     } else {
@@ -291,7 +282,196 @@ fn extract_structural_wake_comment(prompt: &str) -> Option<String> {
     }
 }
 
+fn extract_child_issue_summaries_section(prompt: &str) -> Option<String> {
+    let marker = "Direct child issue summaries:\n";
+    let start = if prompt.starts_with(marker) {
+        0
+    } else {
+        prompt.find(&format!("\n{marker}")).map(|pos| pos + 1)?
+    };
+    let rest = &prompt[start..];
+    let mut lines = Vec::new();
+    for (idx, raw_line) in rest.lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        if idx == 0 {
+            lines.push(line);
+            continue;
+        }
+        if line.starts_with("- ")
+            || line.starts_with("  ")
+            || line == "[child issue summaries truncated]"
+        {
+            lines.push(line);
+        } else {
+            break;
+        }
+    }
+    if lines.len() > 1 {
+        Some(lines.join("\n"))
+    } else {
+        None
+    }
+}
+
+fn extract_answered_questions_section(prompt: &str) -> Option<String> {
+    let marker = "## Answered questions\n";
+    let start = if prompt.starts_with(marker) {
+        0
+    } else {
+        prompt.find(&format!("\n{marker}")).map(|pos| pos + 1)?
+    };
+    let rest = &prompt[start..];
+    let end_phrase = "Continue from these answers now; do not wait for another response.";
+    if let Some(end_idx) = rest.find(end_phrase) {
+        return Some(rest[..end_idx + end_phrase.len()].trim().to_owned());
+    }
+    let slice = rest
+        .split("\n\nPaperclip task context:")
+        .next()
+        .unwrap_or(rest)
+        .trim();
+    if slice.is_empty() {
+        None
+    } else {
+        Some(slice.to_owned())
+    }
+}
+
+fn extract_stalled_dependency_section(prompt: &str) -> Option<String> {
+    let marker = "## Stalled dependency\n";
+    let start = if prompt.starts_with(marker) {
+        0
+    } else {
+        prompt.find(&format!("\n{marker}")).map(|pos| pos + 1)?
+    };
+    let rest = &prompt[start..];
+    let mut stop = rest.len();
+    for boundary in [
+        "\n\nDirect child issue summaries:",
+        "\n\nThe harness already checked out",
+        "\n\n## Answered questions",
+        "\n\nNew comments in order:",
+        "\n\nPaperclip task context:",
+        "\n\nLatest wake comment",
+        "\n\nUse this task context",
+    ] {
+        if let Some(idx) = rest.find(boundary) {
+            stop = stop.min(idx);
+        }
+    }
+    let section = rest[..stop].trim();
+    if section.is_empty() {
+        None
+    } else {
+        Some(section.to_owned())
+    }
+}
+
+fn extract_numbered_wake_comments_section(prompt: &str) -> Option<String> {
+    let marker = "New comments in order:\n";
+    let start = if prompt.starts_with(marker) {
+        marker.len()
+    } else {
+        prompt
+            .find(&format!("\n{marker}"))
+            .map(|pos| pos + 1 + marker.len())?
+    };
+    let rest = &prompt[start..];
+    let mut stop = rest.len();
+    for boundary in [
+        "\n\n## Answered questions",
+        "\n\nPaperclip task context:",
+        "\n\nLatest wake comment",
+        "\n\nUse this task context",
+    ] {
+        if let Some(idx) = rest.find(boundary) {
+            stop = stop.min(idx);
+        }
+    }
+    let section = rest[..stop].trim();
+    if section.is_empty() {
+        None
+    } else {
+        Some(section.to_owned())
+    }
+}
+
+fn collect_full_envelope_wake_sections(envelope: &Value, raw_prompt: &str) -> Vec<String> {
+    let mut sections = Vec::new();
+    if let Some(stalled) = extract_stalled_dependency_section(raw_prompt) {
+        sections.push(stalled);
+    }
+    if let Some(children) = extract_child_issue_summaries_section(raw_prompt) {
+        sections.push(children);
+    }
+    if let Some(answered) = extract_answered_questions_section(raw_prompt) {
+        sections.push(answered);
+    } else if let Some(responses) = envelope
+        .get("interactionResponses")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        if let Ok(serialized) = serde_json::to_string(responses) {
+            sections.push(format!("Interaction responses:\n{serialized}"));
+        }
+    }
+    sections
+}
+
+fn resolve_structured_task_brief(
+    task: &serde_json::Map<String, Value>,
+    identifier: &str,
+    title: &str,
+    is_chat_title: bool,
+    raw_prompt: &str,
+) -> Option<String> {
+    match task.get("description") {
+        Some(Value::String(raw_desc)) => {
+            let description = raw_desc.trim();
+            if !description.is_empty() {
+                if !title.is_empty() && !is_chat_title && !description.starts_with(title) {
+                    return Some(format!("{title}\n\n{description}"));
+                }
+                return Some(description.to_owned());
+            }
+            if !title.is_empty() && !is_chat_title {
+                return Some(format_foundry_task_title(identifier, title, is_chat_title));
+            }
+            None
+        }
+        Some(Value::Null) => {
+            if !title.is_empty() && !is_chat_title {
+                Some(format_foundry_task_title(identifier, title, is_chat_title))
+            } else {
+                None
+            }
+        }
+        _ => {
+            if !raw_prompt.is_empty() {
+                if !title.is_empty() && !is_chat_title && !raw_prompt.contains(title) {
+                    return Some(format!("{title}\n\n{raw_prompt}"));
+                }
+                return Some(raw_prompt.to_owned());
+            }
+            if !title.is_empty() {
+                return Some(format_foundry_task_title(identifier, title, is_chat_title));
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
+    let inferred_resumed = raw_message.contains("- reason: issue_reopened_via_comment")
+        || raw_message.contains("- reason: issue_commented");
+    extract_clean_foundry_turn_input_with_context(raw_message, inferred_resumed)
+}
+
+pub(super) fn extract_clean_foundry_turn_input_with_context(
+    raw_message: &str,
+    has_remote_turn_history: bool,
+) -> String {
     let trimmed = raw_message.trim();
     if trimmed.starts_with('{') {
         if let Ok(envelope) = serde_json::from_str::<Value>(trimmed) {
@@ -323,6 +503,7 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
                                     &parsed_events,
                                     &empty_map,
                                     None,
+                                    false,
                                 ) {
                                     segments.push(extracted);
                                 } else {
@@ -346,12 +527,6 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .trim();
-                        if let Some(clean_comment) = extract_structural_wake_comment(raw_prompt) {
-                            return clean_comment;
-                        }
-                        if let Some(wake_msg) = extract_wake_payload_comment_messages(raw_prompt) {
-                            return wake_msg;
-                        }
                         let identifier = task
                             .get("identifier")
                             .and_then(Value::as_str)
@@ -363,52 +538,71 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
                             .unwrap_or("")
                             .trim();
                         let is_chat_title = title.to_ascii_lowercase().starts_with("chat with ");
-                        match task.get("description") {
-                            Some(Value::String(raw_desc)) => {
-                                let description = raw_desc.trim();
-                                if !description.is_empty() {
-                                    if !title.is_empty()
-                                        && !is_chat_title
-                                        && !description.starts_with(title)
-                                    {
-                                        return format!("{title}\n\n{description}");
-                                    }
-                                    return description.to_owned();
+
+                        let wake_comment = extract_structural_wake_comment(raw_prompt)
+                            .or_else(|| {
+                                extract_wake_payload_comment_messages(
+                                    raw_prompt,
+                                    !has_remote_turn_history,
+                                )
+                            })
+                            .or_else(|| extract_numbered_wake_comments_section(raw_prompt));
+                        let wake_sections =
+                            collect_full_envelope_wake_sections(&envelope, raw_prompt);
+                        let has_explicit_description = task.get("description").is_some();
+                        let task_brief = resolve_structured_task_brief(
+                            task,
+                            identifier,
+                            title,
+                            is_chat_title,
+                            raw_prompt,
+                        );
+
+                        if has_remote_turn_history {
+                            // Resumed remote session already holds Turn 1's task brief; send only
+                            // the new wake comments and structured wake event sections (such as
+                            // completed child summaries) when present.
+                            let mut parts: Vec<String> = Vec::new();
+                            if let Some(comment) = wake_comment {
+                                parts.push(comment);
+                            }
+                            parts.extend(wake_sections);
+                            if !parts.is_empty() {
+                                return parts.join("\n\n");
+                            }
+                            if let Some(brief) = task_brief {
+                                return brief;
+                            }
+                        } else {
+                            // Fresh remote session has never seen this task: always include the
+                            // structured task brief (when description is present on non-chat tasks)
+                            // alongside any initial wake comment, bootstrap history, and child
+                            // summaries.
+                            let mut parts: Vec<String> = Vec::new();
+                            if has_explicit_description {
+                                if let Some(brief) = &task_brief {
+                                    parts.push(brief.clone());
                                 }
-                                if !title.is_empty() {
-                                    return format_foundry_task_title(
-                                        identifier,
-                                        title,
-                                        is_chat_title,
-                                    );
+                            } else if wake_comment.is_none() && wake_sections.is_empty() {
+                                if let Some(brief) = &task_brief {
+                                    parts.push(brief.clone());
                                 }
                             }
-                            Some(Value::Null) => {
-                                if !title.is_empty() {
-                                    return format_foundry_task_title(
-                                        identifier,
-                                        title,
-                                        is_chat_title,
-                                    );
+                            if let Some(comment) = wake_comment {
+                                if !parts.iter().any(|existing| existing == &comment) {
+                                    parts.push(comment);
                                 }
                             }
-                            _ => {
-                                if !raw_prompt.is_empty() {
-                                    if !title.is_empty()
-                                        && !is_chat_title
-                                        && !raw_prompt.contains(title)
-                                    {
-                                        return format!("{title}\n\n{raw_prompt}");
-                                    }
-                                    return raw_prompt.to_owned();
+                            for section in wake_sections {
+                                if !parts.iter().any(|existing| existing == &section) {
+                                    parts.push(section);
                                 }
-                                if !title.is_empty() {
-                                    return format_foundry_task_title(
-                                        identifier,
-                                        title,
-                                        is_chat_title,
-                                    );
-                                }
+                            }
+                            if !parts.is_empty() {
+                                return parts.join("\n\n");
+                            }
+                            if !title.is_empty() {
+                                return title.to_owned();
                             }
                         }
                     }

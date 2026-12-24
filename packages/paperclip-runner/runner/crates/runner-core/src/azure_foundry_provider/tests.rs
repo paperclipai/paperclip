@@ -1848,6 +1848,99 @@ fn extract_clean_foundry_turn_input_uses_structured_description_and_maps_multipl
     assert!(extracted_compact.contains("Task changes:\n"));
     assert!(extracted_compact.contains("Child task results:\n"));
     assert!(!extracted_compact.contains("paperclip_finish"));
+
+    // Full `paperclip.native-model-envelope.v3` on `issue_children_completed` WITH NO NEW COMMENT:
+    // - Fresh session (`has_remote_turn_history = false`) preserves BOTH the clean task brief AND child summaries!
+    // - Resumed session (`has_remote_turn_history = true`) preserves the child summaries without dropping them!
+    let children_completed_envelope = json!({
+        "schema": "paperclip.native-model-envelope.v3",
+        "task": {
+            "identifier": "ISS-300",
+            "title": "Coordinate API rollout",
+            "description": "Verify delegated audits and publish release report.",
+            "prompt": concat!(
+                "## Paperclip Wake Payload\n\n- reason: issue_children_completed\n\n",
+                "Paperclip task context:\n- Issue: \"ISS-300\"\n- Title: \"Coordinate API rollout\"\n\n",
+                "Direct child issue summaries:\n",
+                "- ISS-301 Audit endpoints (done)\n",
+                "  Verified 14 routes with zero auth drift.\n",
+                "- ISS-302 Smoke tests (done)\n",
+                "  42/42 checks green.\n\n",
+                "The harness already checked out this issue for the current run."
+            ),
+            "workMode": "standard"
+        },
+        "workspace": null,
+        "interactionResponses": []
+    })
+    .to_string();
+    let fresh_children_input =
+        extract_clean_foundry_turn_input_with_context(&children_completed_envelope, false);
+    assert_eq!(
+        fresh_children_input,
+        concat!(
+            "Coordinate API rollout\n\n",
+            "Verify delegated audits and publish release report.\n\n",
+            "Direct child issue summaries:\n",
+            "- ISS-301 Audit endpoints (done)\n",
+            "  Verified 14 routes with zero auth drift.\n",
+            "- ISS-302 Smoke tests (done)\n",
+            "  42/42 checks green."
+        )
+    );
+    let resumed_children_input =
+        extract_clean_foundry_turn_input_with_context(&children_completed_envelope, true);
+    assert_eq!(
+        resumed_children_input,
+        concat!(
+            "Direct child issue summaries:\n",
+            "- ISS-301 Audit endpoints (done)\n",
+            "  Verified 14 routes with zero auth drift.\n",
+            "- ISS-302 Smoke tests (done)\n",
+            "  42/42 checks green."
+        )
+    );
+
+    // Fresh standard task with BOTH a non-empty `description` AND an initial `Latest wake comment:`
+    // preserves both on Turn 1 (`has_remote_turn_history = false`) while sending only the comment on Turn 2 (`true`)!
+    let task_with_initial_comment = json!({
+        "schema": "paperclip.native-model-envelope.v3",
+        "task": {
+            "identifier": "ISS-310",
+            "title": "Build parser",
+            "description": "Implement the lexer and parser modules.",
+            "prompt": "Paperclip task context:\n- Issue: \"ISS-310\"\n\nLatest wake comment:\n```text\nPlease start with the lexer module.\n```\n\nUse this task context as the current assignment.",
+            "workMode": "standard"
+        },
+        "workspace": null
+    })
+    .to_string();
+    assert_eq!(
+        extract_clean_foundry_turn_input_with_context(&task_with_initial_comment, false),
+        "Build parser\n\nImplement the lexer and parser modules.\n\nPlease start with the lexer module."
+    );
+    assert_eq!(
+        extract_clean_foundry_turn_input_with_context(&task_with_initial_comment, true),
+        "Please start with the lexer module."
+    );
+
+    // Production NODE_ENV check in Rust runner helper refuses loopback override even if flag is "1" / "true":
+    assert!(!loopback_foundry_endpoint_allowed_with_env(
+        Some("production"),
+        Some("1")
+    ));
+    assert!(!loopback_foundry_endpoint_allowed_with_env(
+        Some("PRODUCTION"),
+        Some("true")
+    ));
+    assert!(loopback_foundry_endpoint_allowed_with_env(
+        Some("development"),
+        Some("1")
+    ));
+    assert!(!loopback_foundry_endpoint_allowed_with_env(
+        Some("development"),
+        Some("0")
+    ));
 }
 
 #[test]

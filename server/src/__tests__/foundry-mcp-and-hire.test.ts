@@ -2166,6 +2166,7 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     const runId = randomUUID();
 
     let storedRunResultJson: Record<string, unknown> = {};
+    let currentNativePhase: string | null = "observed";
     const mcpDb = {
       select: () => ({
         from: () => ({
@@ -2178,6 +2179,7 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
                   agentId,
                   status: "running",
                   runtimeMode: "native",
+                  nativePhase: currentNativePhase,
                   responsibleUserId: "user-1",
                   agentStatus: "active",
                   resultJson: storedRunResultJson,
@@ -2193,6 +2195,7 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
                 agentId,
                 status: "running",
                 runtimeMode: "native",
+                nativePhase: currentNativePhase,
                 resultJson: storedRunResultJson,
               },
             ],
@@ -2487,6 +2490,27 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       },
     });
     expect(addComment).toHaveBeenCalledTimes(3);
+
+    // 6. Once control-plane result acceptance advances nativePhase to workspace_finalizing, a late own-task
+    //    status callback fails closed with a conflict error instead of silently writing ignored deferred metadata!
+    currentNativePhase = "workspace_finalizing";
+    const postAcceptCall = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "blocked", comment: "Late status mutation after acceptance" },
+      },
+    });
+    expect(
+      (postAcceptCall.body as { result: { isError?: boolean; content?: Array<{ text: string }> } })
+        .result.isError,
+    ).toBe(true);
+    expect(
+      (postAcceptCall.body as { result: { content: Array<{ text: string }> } }).result.content[0]!
+        .text,
+    ).toContain("already been accepted");
   });
 
   it("enforces centralized loopback test-gate policy and default local_trusted Foundry MCP secret resolution", () => {

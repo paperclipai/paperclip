@@ -107,6 +107,7 @@ export function isLoopbackFoundryEndpointAllowedForTest(
 }
 
 function shouldAllowLoopback(explicitFlag?: boolean): boolean {
+  if (process.env.NODE_ENV === "production") return false;
   if (explicitFlag !== undefined) return explicitFlag;
   return isLoopbackFoundryEndpointAllowedForTest();
 }

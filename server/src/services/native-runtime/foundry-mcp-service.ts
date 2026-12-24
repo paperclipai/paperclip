@@ -598,6 +598,7 @@ export async function callFoundryMcpTool(
               id: heartbeatRuns.id,
               status: heartbeatRuns.status,
               runtimeMode: heartbeatRuns.runtimeMode,
+              nativePhase: heartbeatRuns.nativePhase,
             })
             .from(heartbeatRuns)
             .where(
@@ -607,10 +608,19 @@ export async function callFoundryMcpTool(
               ),
             )
             .limit(1);
-          const isActiveNativeRun =
+          const isRunningNativeRun =
             ownRun?.status === "running" &&
             (ownRun.runtimeMode === "native" || ownRun.runtimeMode == null);
-          if (isActiveNativeRun) {
+          if (isRunningNativeRun) {
+            const isPostAcceptancePhase =
+              ownRun?.nativePhase === "workspace_finalizing" ||
+              ownRun?.nativePhase === "finalizing" ||
+              ownRun?.nativePhase === "completed";
+            if (isPostAcceptancePhase) {
+              throw conflict(
+                "Cannot change own task status after the run result has already been accepted for finalization.",
+              );
+            }
             if (status === "in_progress") {
               await txDb
                 .update(heartbeatRuns)
