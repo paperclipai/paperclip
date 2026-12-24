@@ -30,10 +30,12 @@ import {
 import { createConcurrencyLimiter } from "../attention-summary-enrichment.js";
 import { enrichColumnRows } from "./columns.js";
 import {
-  evaluateEffectivePermissionsForActor,
+  computeHasStandardTrustReadersByDatabaseId,
+  evaluateEffectivePermissions,
   mapDocumentSummary,
   type RecordServiceActor,
 } from "./common.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 import { assembleRecordDatabaseDetail } from "./databases.js";
 import {
   loadBatchHydratedAttachments,
@@ -135,15 +137,30 @@ export async function batchHydrateRecords(
     permsByDbId.set(row.databaseId, list);
   }
 
+  const hasStdReadersByDbId =
+    actor && isLowTrustRecordActor(actor) && dbRowById.size > 0
+      ? await computeHasStandardTrustReadersByDatabaseId(
+          db,
+          companyId,
+          [...dbRowById.values()],
+          permsByDbId,
+        )
+      : null;
+
   const effectivePermsByDbId = new Map<string, Record<RecordPermissionAction, boolean>>();
-  await Promise.all(
-    [...dbRowById.entries()].map(async ([dbId, dbRow]) => {
-      effectivePermsByDbId.set(
-        dbId,
-        await evaluateEffectivePermissionsForActor(db, actor, dbRow, permsByDbId.get(dbId) ?? []),
-      );
-    }),
-  );
+  for (const [dbId, dbRow] of dbRowById.entries()) {
+    effectivePermsByDbId.set(
+      dbId,
+      evaluateEffectivePermissions(
+        actor,
+        dbRow,
+        permsByDbId.get(dbId) ?? [],
+        hasStdReadersByDbId
+          ? { hasStandardTrustReaders: hasStdReadersByDbId.get(dbId) ?? true }
+          : undefined,
+      ),
+    );
+  }
 
   const readableRecordRows: CompanyRecordRow[] = [];
   const redactedRecordIds: string[] = [];

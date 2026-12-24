@@ -21,13 +21,13 @@ import {
   type RecordPermissionAction,
 } from "@paperclipai/shared";
 import {
+  computeHasStandardTrustReadersByDatabaseId,
   evaluateEffectivePermissions,
   mapDatabaseRow,
   mapViewRow,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
-import { hasStandardTrustAgentReaderOnDatabase } from "../low-trust-privacy.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
 import { enrichColumnRows } from "./columns.js";
 
@@ -322,21 +322,20 @@ export async function listDatabases(
     : allRows;
 
   if (actor && isLowTrustRecordActor(actor) && readableRows.length > 0) {
-    await Promise.all(
-      readableRows.map(async (dbRow) => {
-        const rowsForDb = permByDbId.get(dbRow.id) ?? [];
-        const hasStandardTrustReaders = await hasStandardTrustAgentReaderOnDatabase(
-          db,
-          companyId,
-          dbRow,
-          rowsForDb,
-        );
-        effectivePermsByDbId.set(
-          dbRow.id,
-          evaluateEffectivePermissions(actor, dbRow, rowsForDb, { hasStandardTrustReaders }),
-        );
-      }),
+    const hasStdReadersByDbId = await computeHasStandardTrustReadersByDatabaseId(
+      db,
+      companyId,
+      readableRows,
+      permByDbId,
     );
+    for (const dbRow of readableRows) {
+      effectivePermsByDbId.set(
+        dbRow.id,
+        evaluateEffectivePermissions(actor, dbRow, permByDbId.get(dbRow.id) ?? [], {
+          hasStandardTrustReaders: hasStdReadersByDbId.get(dbRow.id) ?? true,
+        }),
+      );
+    }
   }
 
   const prefixFilteredRows = query.prefix

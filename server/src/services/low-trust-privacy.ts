@@ -15,6 +15,7 @@ import {
   projectAccessMembers,
   projects,
 } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import { forbidden } from "../errors.js";
 import { logActivitiesBatch } from "./activity-log.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -122,7 +123,7 @@ export async function areAgentsPositivelyLowTrust(
       permissions: agents.permissions,
     })
     .from(agents)
-    .where(and(eq(agents.companyId, companyId), inArray(agents.id, uniqueIds)));
+    .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, uniqueIds)));
 
   const byId = new Map(rows.map((row) => [row.id, row]));
   for (const agentId of uniqueIds) {
@@ -325,7 +326,7 @@ export async function findStandardTrustAgentReadersForIssue(
       .from(issueAccessGrants)
       .where(
         and(
-          inArray(issueAccessGrants.issueId, ancestryIssueIds),
+          inUuidArray(issueAccessGrants.issueId, ancestryIssueIds),
           eq(issueAccessGrants.subjectType, "agent"),
           isNull(issueAccessGrants.revokedAt),
         ),
@@ -345,7 +346,7 @@ export async function findStandardTrustAgentReadersForIssue(
           .where(
             and(
               eq(projectAccessMembers.companyId, companyId),
-              inArray(projectAccessMembers.projectId, privateProjectIds),
+              inUuidArray(projectAccessMembers.projectId, privateProjectIds),
               eq(projectAccessMembers.subjectType, "agent"),
             ),
           )
@@ -357,7 +358,7 @@ export async function findStandardTrustAgentReadersForIssue(
           .where(
             and(
               eq(channels.companyId, companyId),
-              inArray(channels.id, privateChannelIds),
+              inUuidArray(channels.id, privateChannelIds),
               eq(channels.visibility, "private"),
             ),
           )
@@ -377,7 +378,7 @@ export async function findStandardTrustAgentReadersForIssue(
           .where(
             and(
               eq(channelAccessMembers.companyId, companyId),
-              inArray(channelAccessMembers.channelId, privateChannelIds),
+              inUuidArray(channelAccessMembers.channelId, privateChannelIds),
               eq(channelAccessMembers.subjectType, "agent"),
             ),
           )
@@ -772,7 +773,7 @@ export async function findPrivateSubtreeIssueIdsForRoots(
             select i.id
             from issues i
             where i.company_id = ${companyId}
-              and i.id in (${sql.join(uniqueRootIds.map((id) => sql`${id}`), sql`, `)})
+              and i.id = any(${sql.param(uniqueRootIds)}::uuid[])
             union
             select i.id
             from issues i
@@ -810,7 +811,7 @@ export async function findPrivateSubtreeIssueIdsForProjects(
             select i.id
             from issues i
             where i.company_id = ${companyId}
-              and i.project_id in (${sql.join(uniqueProjectIds.map((id) => sql`${id}`), sql`, `)})
+              and i.project_id = any(${sql.param(uniqueProjectIds)}::uuid[])
             union
             select i.id
             from issues i
@@ -877,7 +878,7 @@ export async function findLowTrustAssigneesInSubtree(
       permissions: agents.permissions,
     })
     .from(agents)
-    .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)));
+    .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentIds)));
 
   const lowTrustAgentById = new Map<string, { id: string; name: string }>();
   for (const agent of agentRows) {
@@ -923,7 +924,7 @@ export async function autoUnassignLowTrustAssignees(
       assigneeAgentId: issues.assigneeAgentId,
     })
     .from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueIssueIds)))
+    .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, uniqueIssueIds)))
     .for("update");
 
   const assignedIssues = candidateIssues.filter(
@@ -957,8 +958,8 @@ export async function autoUnassignLowTrustAssignees(
     .where(
       and(
         eq(issues.companyId, companyId),
-        inArray(issues.id, targetIds),
-        inArray(issues.assigneeAgentId, targetAgentIds),
+        inUuidArray(issues.id, targetIds),
+        inUuidArray(issues.assigneeAgentId, targetAgentIds),
       ),
     );
 
@@ -1027,7 +1028,7 @@ export async function promoteQuarantinedSourceTrustForIssues(
     .where(
       and(
         eq(issues.companyId, companyId),
-        inArray(issues.id, uniqueIssueIds),
+        inUuidArray(issues.id, uniqueIssueIds),
         sql`${issues.sourceTrust}->>'disposition' = 'quarantined'`,
       ),
     );
@@ -1041,7 +1042,7 @@ export async function promoteQuarantinedSourceTrustForIssues(
     .where(
       and(
         eq(issueComments.companyId, companyId),
-        inArray(issueComments.issueId, uniqueIssueIds),
+        inUuidArray(issueComments.issueId, uniqueIssueIds),
         sql`${issueComments.sourceTrust}->>'disposition' = 'quarantined'`,
       ),
     );
@@ -1052,7 +1053,7 @@ export async function promoteQuarantinedSourceTrustForIssues(
     .where(
       and(
         eq(issueDocuments.companyId, companyId),
-        inArray(issueDocuments.issueId, uniqueIssueIds),
+        inUuidArray(issueDocuments.issueId, uniqueIssueIds),
       ),
     );
   const documentIds = [...new Set(docRows.map((row) => row.documentId))];
@@ -1066,7 +1067,7 @@ export async function promoteQuarantinedSourceTrustForIssues(
       .where(
         and(
           eq(documents.companyId, companyId),
-          inArray(documents.id, documentIds),
+          inUuidArray(documents.id, documentIds),
           sql`${documents.sourceTrust}->>'disposition' = 'quarantined'`,
         ),
       );
@@ -1081,7 +1082,7 @@ export async function promoteQuarantinedSourceTrustForIssues(
     .where(
       and(
         eq(documentAnnotationComments.companyId, companyId),
-        inArray(documentAnnotationComments.issueId, uniqueIssueIds),
+        inUuidArray(documentAnnotationComments.issueId, uniqueIssueIds),
         sql`${documentAnnotationComments.sourceTrust}->>'disposition' = 'quarantined'`,
       ),
     );
@@ -1095,7 +1096,7 @@ export async function promoteQuarantinedSourceTrustForIssues(
     .where(
       and(
         eq(issueWorkProducts.companyId, companyId),
-        inArray(issueWorkProducts.issueId, uniqueIssueIds),
+        inUuidArray(issueWorkProducts.issueId, uniqueIssueIds),
         sql`${issueWorkProducts.sourceTrust}->>'disposition' = 'quarantined'`,
       ),
     );
