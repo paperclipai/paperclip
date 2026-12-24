@@ -256,6 +256,7 @@ export function InstanceExperimentalSettings() {
     getWorktreeInstanceId(),
   );
   const enableChatConnectors = experimentalQuery.data?.enableChatConnectors === true;
+  const enableMicrosoftTeamsBot = experimentalQuery.data?.enableMicrosoftTeamsBot === true;
   const enableManagedSandboxOnly = experimentalQuery.data?.enableManagedSandboxOnly === true;
   const enableIsolatedWorkspaces = experimentalQuery.data?.enableIsolatedWorkspaces === true;
   const enableIsolatedWorkspacesByDefault =
@@ -337,14 +338,26 @@ export function InstanceExperimentalSettings() {
 
         <ExperimentalToggleCard
           title="Chat connectors"
-          description="Connect agents to Slack, Discord, Microsoft Teams, and Telegram conversations."
-          footnote="Turning this off hides experimental chat setup and connected-task controls. Existing chat connections keep running. AgentMail, GitHub review bots, and tool connectors are unaffected."
+          description="Connect agents to Slack, Discord, and Telegram conversations."
+          footnote="Turning this off hides experimental chat setup and connected-task controls. Existing chat connections keep running. AgentMail, GitHub review bots, Microsoft Teams Bot, and tool connectors are unaffected."
           checked={enableChatConnectors}
           onCheckedChange={(checked) => toggleMutation.mutate({ enableChatConnectors: checked })}
           disabled={toggleMutation.isPending}
           settingKey="enableChatConnectors"
           managed={managedKeys.enableChatConnectors}
           ariaLabel="Toggle chat connectors experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Microsoft Teams Bot"
+          description="Let people start and continue Paperclip work with an agent from Microsoft Teams."
+          footnote="Turning this off hides Microsoft Teams Bot setup and connected-task controls. Existing connections keep running. Aggregator Microsoft Teams tool connections are unaffected."
+          checked={enableMicrosoftTeamsBot}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableMicrosoftTeamsBot: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableMicrosoftTeamsBot"
+          managed={managedKeys.enableMicrosoftTeamsBot}
+          ariaLabel="Toggle Microsoft Teams Bot experimental setting"
         />
 
         <ExperimentalToggleCard

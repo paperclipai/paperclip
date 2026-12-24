@@ -52,6 +52,16 @@ describe("instance experimental settings validators", () => {
       .toEqual({ enableChatConnectors: false });
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableChatConnectors: "true" }).success).toBe(false);
   });
+  it("defaults Microsoft Teams Bot off independently of Chat connectors and accepts only explicit boolean patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableMicrosoftTeamsBot).toBe(false);
+    expect(instanceExperimentalSettingsSchema.parse({ enableChatConnectors: true }).enableMicrosoftTeamsBot).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableMicrosoftTeamsBot");
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMicrosoftTeamsBot: true }))
+      .toEqual({ enableMicrosoftTeamsBot: true });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMicrosoftTeamsBot: false }))
+      .toEqual({ enableMicrosoftTeamsBot: false });
+    expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableMicrosoftTeamsBot: "true" }).success).toBe(false);
+  });
   it("defaults the retired streamlined UI compatibility key on and accepts explicit patches", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableStreamlinedUi).toBe(true);
     expect(

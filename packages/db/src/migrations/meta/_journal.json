@@ -4044,8 +4044,15 @@
     {
       "idx": 579,
       "version": "7",
-      "when": 1798073812587,
-      "tag": "0579_quarantined_issues_to_private",
+      "when": 1798093900000,
+      "tag": "0579_microsoft_teams_bot_flag_runtime_hook",
+      "breakpoints": true
+    },
+    {
+      "idx": 580,
+      "version": "7",
+      "when": 1798093901000,
+      "tag": "0580_quarantined_issues_to_private",
       "breakpoints": true
     }
   ]
