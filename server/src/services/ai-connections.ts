@@ -146,6 +146,7 @@ export function aiConnectionService(db: Db) {
     userId: string,
     agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
+    const agentTeamIds = agentId ? await getActorTeamIds(db, companyId, "agent", agentId) : [];
     const [accounts, defaults, members, owners, installs] = await Promise.all([
       rows(companyId),
       db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
@@ -164,6 +165,9 @@ export function aiConnectionService(db: Db) {
               or(
                 and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
                 and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, agentId)),
+                agentTeamIds.length > 0
+                  ? and(eq(toolConnectionInstalls.targetType, "team"), inArray(toolConnectionInstalls.targetId, agentTeamIds))
+                  : undefined,
               ),
             ))
         : Promise.resolve<Array<{ connectionId: string }>>([]),
