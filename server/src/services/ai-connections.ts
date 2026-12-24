@@ -251,7 +251,16 @@ export function aiConnectionService(db: Db) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
     const value = await credential(row);
-    return { ...identity, ...await probeAiConnectionUsage(metadata, value) };
+    const credentialDigest = createHash("sha256").update(value).digest("hex");
+    return {
+      ...identity,
+      ...await probeAiConnectionUsage(metadata, value, {
+        probeContext: {
+          cacheKey: `${companyId}:${row.connection.id}:${row.grant.id}:${row.grant.updatedAt.toISOString()}:${credentialDigest}`,
+          actorKey: `${companyId}:${userId}`,
+        },
+      }),
+    };
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
     audit?: { actorType: "user" | "agent" | "system"; actorId: string; heartbeatRunId?: string | null }): Promise<AiConnectionAccountIdentity> {

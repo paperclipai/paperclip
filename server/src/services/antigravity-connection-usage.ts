@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import type { AiConnectionUsage, AiConnectionUsageLimit } from "@paperclipai/shared";
+import { HttpError, tooManyRequests } from "../errors.js";
 import {
   AntigravityRuntimeUnavailableError,
   AntigravityUsageError,
@@ -8,6 +10,51 @@ import {
 
 type Observation = Pick<AiConnectionUsage, "source" | "planType" | "limits" | "overage">;
 type ObjectValue = Record<string, unknown>;
+type UsageErrorCode = NonNullable<AiConnectionUsage["errorCode"]>;
+
+export const ANTIGRAVITY_USAGE_SUCCESS_TTL_MS = 60_000;
+export const ANTIGRAVITY_USAGE_NEGATIVE_TTL_MS = 15_000;
+export const ANTIGRAVITY_USAGE_MAX_CACHE_ENTRIES = 256;
+export const ANTIGRAVITY_USAGE_ACTOR_WINDOW_MS = 60_000;
+export const ANTIGRAVITY_USAGE_MAX_ACTOR_SPAWNS = 4;
+export const ANTIGRAVITY_USAGE_MAX_ACTOR_ENTRIES = 512;
+export const MAX_CONCURRENT_ANTIGRAVITY_PROBES = 2;
+
+const NEGATIVE_CACHE_ERROR_CODES = new Set<UsageErrorCode>([
+  "authentication_required",
+  "permission_denied",
+]);
+
+export interface AntigravityUsageProbeContext {
+  cacheKey?: string;
+  actorKey?: string;
+}
+
+export interface AntigravityUsageProbeGuardOptions {
+  successTtlMs?: number;
+  negativeTtlMs?: number;
+  maxCacheEntries?: number;
+  actorWindowMs?: number;
+  maxActorSpawnsPerWindow?: number;
+  maxActorEntries?: number;
+  maxConcurrentProbes?: number;
+  now?: () => number;
+}
+
+export interface AntigravityUsageProbeGuard {
+  probe(
+    credential: string,
+    options?: {
+      runUsage?: AntigravityUsageRunner;
+      probeContext?: AntigravityUsageProbeContext;
+    },
+  ): Promise<Observation>;
+  reset(): void;
+}
+
+type CachedProbeEntry =
+  | { kind: "ok"; value: Observation; expiresAt: number }
+  | { kind: "error"; code: UsageErrorCode; expiresAt: number };
 
 export type AntigravityUsageRunner = (
   credential: string,
@@ -178,21 +225,224 @@ export function parseAntigravityUsageReport(body: unknown): Observation {
   };
 }
 
+function cloneObservation(observation: Observation): Observation {
+  return {
+    source: observation.source,
+    planType: observation.planType,
+    limits: observation.limits.map(entry => ({ ...entry })),
+    overage: observation.overage ? { ...observation.overage } : null,
+  };
+}
+
+function resolveCacheKey(credential: string, probeContext?: AntigravityUsageProbeContext): string {
+  const customKey = asString(probeContext?.cacheKey);
+  if (customKey) return customKey;
+  return createHash("sha256").update(credential).digest("hex");
+}
+
+function normalizePositiveInt(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
+}
+
+function normalizeNonNegativeInt(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
+export function createAntigravityUsageProbeGuard(
+  options: AntigravityUsageProbeGuardOptions = {},
+): AntigravityUsageProbeGuard {
+  const successTtlMs = normalizeNonNegativeInt(options.successTtlMs, ANTIGRAVITY_USAGE_SUCCESS_TTL_MS);
+  const negativeTtlMs = normalizeNonNegativeInt(options.negativeTtlMs, ANTIGRAVITY_USAGE_NEGATIVE_TTL_MS);
+  const maxCacheEntries = normalizePositiveInt(options.maxCacheEntries, ANTIGRAVITY_USAGE_MAX_CACHE_ENTRIES);
+  const actorWindowMs = normalizePositiveInt(options.actorWindowMs, ANTIGRAVITY_USAGE_ACTOR_WINDOW_MS);
+  const maxActorSpawnsPerWindow = normalizePositiveInt(
+    options.maxActorSpawnsPerWindow,
+    ANTIGRAVITY_USAGE_MAX_ACTOR_SPAWNS,
+  );
+  const maxActorEntries = normalizePositiveInt(options.maxActorEntries, ANTIGRAVITY_USAGE_MAX_ACTOR_ENTRIES);
+  const maxConcurrentProbes = normalizePositiveInt(
+    options.maxConcurrentProbes,
+    MAX_CONCURRENT_ANTIGRAVITY_PROBES,
+  );
+  const nowFn = options.now ?? Date.now;
+
+  const cache = new Map<string, CachedProbeEntry>();
+  const inFlight = new Map<string, Promise<Observation>>();
+  const actorSpawns = new Map<string, number[]>();
+  let activeProbes = 0;
+  let generation = 0;
+
+  function setCacheEntry(key: string, entry: CachedProbeEntry): void {
+    cache.delete(key);
+    if (cache.size >= maxCacheEntries) {
+      const current = nowFn();
+      for (const [candidateKey, candidate] of cache) {
+        if (candidate.expiresAt <= current) cache.delete(candidateKey);
+      }
+    }
+    while (cache.size >= maxCacheEntries) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+    cache.set(key, entry);
+  }
+
+  function pruneStaleActors(cutoff: number): void {
+    for (const [key, timestamps] of actorSpawns) {
+      const recent = timestamps.filter(ts => ts > cutoff);
+      if (recent.length === 0) {
+        actorSpawns.delete(key);
+      } else if (recent.length !== timestamps.length) {
+        actorSpawns.set(key, recent);
+      }
+    }
+  }
+
+  async function probe(
+    credential: string,
+    probeOptions: {
+      runUsage?: AntigravityUsageRunner;
+      probeContext?: AntigravityUsageProbeContext;
+    } = {},
+  ): Promise<Observation> {
+    const now = nowFn();
+    const cacheKey = resolveCacheKey(credential, probeOptions.probeContext);
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, cached);
+        if (cached.kind === "ok") return cloneObservation(cached.value);
+        throw new AntigravityUsageProbeError(cached.code);
+      }
+      cache.delete(cacheKey);
+    }
+
+    const existing = inFlight.get(cacheKey);
+    if (existing) {
+      return cloneObservation(await existing);
+    }
+
+    const actorKey = asString(probeOptions.probeContext?.actorKey);
+    let actorRecent: number[] = [];
+    if (actorKey) {
+      const cutoff = now - actorWindowMs;
+      if (actorSpawns.size >= maxActorEntries) {
+        pruneStaleActors(cutoff);
+      }
+      actorRecent = (actorSpawns.get(actorKey) ?? []).filter(ts => ts > cutoff);
+      if (actorRecent.length === 0) {
+        actorSpawns.delete(actorKey);
+      } else {
+        actorSpawns.delete(actorKey);
+        actorSpawns.set(actorKey, actorRecent);
+      }
+      if (actorRecent.length >= maxActorSpawnsPerWindow) {
+        throw tooManyRequests("Too many Antigravity usage checks. Try again later.");
+      }
+    }
+
+    if (activeProbes >= maxConcurrentProbes) {
+      throw tooManyRequests("Too many concurrent Antigravity usage checks. Try again later.");
+    }
+
+    if (actorKey) {
+      if (!actorSpawns.has(actorKey) && actorSpawns.size >= maxActorEntries) {
+        const oldestActor = actorSpawns.keys().next().value;
+        if (oldestActor !== undefined) actorSpawns.delete(oldestActor);
+      }
+      actorSpawns.set(actorKey, [...actorRecent, now]);
+    }
+
+    activeProbes += 1;
+    const runGeneration = generation;
+    const runner = probeOptions.runUsage ?? readAntigravityUsage;
+
+    let settled = false;
+    let probePromise: Promise<Observation> | undefined;
+    probePromise = (async (): Promise<Observation> => {
+      try {
+        let report: unknown;
+        try {
+          report = await runner(credential);
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          if (error instanceof AntigravityUsageProbeError) throw error;
+          if (error instanceof AntigravityUsageError) throw new AntigravityUsageProbeError(error.code);
+          if (error instanceof AntigravityRuntimeUnavailableError) {
+            throw new AntigravityUsageProbeError("provider_unavailable");
+          }
+          throw new AntigravityUsageProbeError("provider_unavailable");
+        }
+        const observation = parseAntigravityUsageReport(report);
+        if (generation === runGeneration && successTtlMs > 0) {
+          setCacheEntry(cacheKey, {
+            kind: "ok",
+            value: cloneObservation(observation),
+            expiresAt: nowFn() + successTtlMs,
+          });
+        }
+        return observation;
+      } catch (error) {
+        if (
+          generation === runGeneration &&
+          negativeTtlMs > 0 &&
+          error instanceof AntigravityUsageProbeError &&
+          NEGATIVE_CACHE_ERROR_CODES.has(error.code)
+        ) {
+          setCacheEntry(cacheKey, {
+            kind: "error",
+            code: error.code,
+            expiresAt: nowFn() + negativeTtlMs,
+          });
+        }
+        throw error;
+      } finally {
+        settled = true;
+        if (generation === runGeneration) {
+          if (probePromise && inFlight.get(cacheKey) === probePromise) {
+            inFlight.delete(cacheKey);
+          }
+          activeProbes = Math.max(0, activeProbes - 1);
+        }
+      }
+    })();
+
+    if (!settled && generation === runGeneration) {
+      inFlight.set(cacheKey, probePromise);
+    }
+    return cloneObservation(await probePromise);
+  }
+
+  function reset(): void {
+    generation += 1;
+    cache.clear();
+    inFlight.clear();
+    actorSpawns.clear();
+    activeProbes = 0;
+  }
+
+  return { probe, reset };
+}
+
+const defaultAntigravityUsageProbeGuard = createAntigravityUsageProbeGuard();
+
+export function resetAntigravityUsageProbeGuard(): void {
+  defaultAntigravityUsageProbeGuard.reset();
+}
+
 export async function probeAntigravityConnectionUsage(
   credential: string,
-  options: { runUsage?: AntigravityUsageRunner } = {},
+  options: {
+    runUsage?: AntigravityUsageRunner;
+    probeContext?: AntigravityUsageProbeContext;
+    guard?: AntigravityUsageProbeGuard;
+  } = {},
 ): Promise<Observation> {
-  const runner = options.runUsage ?? readAntigravityUsage;
-  let report: unknown;
-  try {
-    report = await runner(credential);
-  } catch (error) {
-    if (error instanceof AntigravityUsageProbeError) throw error;
-    if (error instanceof AntigravityUsageError) throw new AntigravityUsageProbeError(error.code);
-    if (error instanceof AntigravityRuntimeUnavailableError) {
-      throw new AntigravityUsageProbeError("provider_unavailable");
-    }
-    throw new AntigravityUsageProbeError("provider_unavailable");
-  }
-  return parseAntigravityUsageReport(report);
+  const guard = options.guard ?? defaultAntigravityUsageProbeGuard;
+  return guard.probe(credential, {
+    runUsage: options.runUsage,
+    probeContext: options.probeContext,
+  });
 }

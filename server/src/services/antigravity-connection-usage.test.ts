@@ -3,6 +3,7 @@ import { access, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { HttpError } from "../errors.js";
 import {
   AntigravityRuntimeUnavailableError,
   AntigravityUsageError,
@@ -10,9 +11,13 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import {
+  ANTIGRAVITY_USAGE_NEGATIVE_TTL_MS,
+  ANTIGRAVITY_USAGE_SUCCESS_TTL_MS,
   AntigravityUsageProbeError,
+  createAntigravityUsageProbeGuard,
   parseAntigravityUsageReport,
   probeAntigravityConnectionUsage,
+  resetAntigravityUsageProbeGuard,
 } from "./antigravity-connection-usage.js";
 
 const VALID_CREDENTIAL = JSON.stringify({
@@ -61,6 +66,7 @@ const WIRE_REPORT = {
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  resetAntigravityUsageProbeGuard();
   await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
   vi.restoreAllMocks();
 });
@@ -324,6 +330,7 @@ process.stdout.write(${JSON.stringify(JSON.stringify(WIRE_REPORT))});
     const cases = [
       [new AntigravityUsageError("authentication_required"), "unavailable", "authentication_required"],
       [new AntigravityUsageError("unsupported"), "unsupported", "unsupported"],
+      [new AntigravityUsageError("rate_limited"), "error", "rate_limited"],
       [new AntigravityUsageError("provider_unavailable"), "error", "provider_unavailable"],
       [new AntigravityUsageError("invalid_response"), "error", "invalid_response"],
       [new AntigravityRuntimeUnavailableError(), "error", "provider_unavailable"],
@@ -331,6 +338,7 @@ process.stdout.write(${JSON.stringify(JSON.stringify(WIRE_REPORT))});
     ] as const;
 
     for (const [thrown, expectedStatus, expectedCode] of cases) {
+      resetAntigravityUsageProbeGuard();
       const result = await probeAiConnectionUsage(
         { provider: "google", method: "subscription" },
         VALID_CREDENTIAL,
@@ -391,5 +399,321 @@ process.stdout.write(${JSON.stringify(JSON.stringify(WIRE_REPORT))});
       name: "AntigravityUsageProbeError",
       code: "invalid_response",
     });
+  });
+
+  it("caches successful probes within TTL, respects credential and cacheKey changes, and evicts LRU entries", async () => {
+    let clock = 1_000_000;
+    const guard = createAntigravityUsageProbeGuard({
+      now: () => clock,
+      maxCacheEntries: 2,
+    });
+    const runUsage = vi.fn(async () => WIRE_REPORT);
+
+    const first = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "c1:conn1:grant1:v1:hash1", actorKey: "c1:user1" },
+    });
+    first.limits[0]!.label = "mutated-by-caller";
+
+    const second = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "c1:conn1:grant1:v1:hash1", actorKey: "c1:user1" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(1);
+    expect(second.limits[0]!.label).toBe("Gemini Models · Five Hour Limit Remaining");
+
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "c1:conn1:grant1:v2:hash2", actorKey: "c1:user1" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(2);
+
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "c1:conn1:grant1:v1:hash1", actorKey: "c1:user1" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(2);
+
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "c1:conn2:grant2:v1:hash3", actorKey: "c1:user1" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(3);
+
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "c1:conn1:grant1:v2:hash2", actorKey: "c1:user1" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(4);
+
+    clock += ANTIGRAVITY_USAGE_SUCCESS_TTL_MS + 1;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "c1:conn1:grant1:v2:hash2", actorKey: "c1:user2" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(5);
+  });
+
+  it("negatively caches deterministic auth failures within negative TTL without caching transient failures", async () => {
+    let clock = 2_000_000;
+    const guard = createAntigravityUsageProbeGuard({
+      now: () => clock,
+      maxActorSpawnsPerWindow: 10,
+    });
+    const authRunner = vi.fn(async () => {
+      throw new AntigravityUsageError("authentication_required");
+    });
+
+    await expect(
+      probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+        guard,
+        runUsage: authRunner,
+        probeContext: { cacheKey: "auth-fail-key", actorKey: "c1:u1" },
+      }),
+    ).rejects.toMatchObject({ name: "AntigravityUsageProbeError", code: "authentication_required" });
+
+    await expect(
+      probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+        guard,
+        runUsage: authRunner,
+        probeContext: { cacheKey: "auth-fail-key", actorKey: "c1:u1" },
+      }),
+    ).rejects.toMatchObject({ name: "AntigravityUsageProbeError", code: "authentication_required" });
+    expect(authRunner).toHaveBeenCalledTimes(1);
+
+    clock += ANTIGRAVITY_USAGE_NEGATIVE_TTL_MS + 1;
+    await expect(
+      probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+        guard,
+        runUsage: authRunner,
+        probeContext: { cacheKey: "auth-fail-key", actorKey: "c1:u1" },
+      }),
+    ).rejects.toMatchObject({ name: "AntigravityUsageProbeError", code: "authentication_required" });
+    expect(authRunner).toHaveBeenCalledTimes(2);
+
+    const transientRunner = vi.fn(async () => {
+      throw new AntigravityUsageError("provider_unavailable");
+    });
+    await expect(
+      probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+        guard,
+        runUsage: transientRunner,
+        probeContext: { cacheKey: "transient-fail-key", actorKey: "c1:u1" },
+      }),
+    ).rejects.toMatchObject({ name: "AntigravityUsageProbeError", code: "provider_unavailable" });
+    await expect(
+      probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+        guard,
+        runUsage: transientRunner,
+        probeContext: { cacheKey: "transient-fail-key", actorKey: "c1:u1" },
+      }),
+    ).rejects.toMatchObject({ name: "AntigravityUsageProbeError", code: "provider_unavailable" });
+    expect(transientRunner).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces concurrent probes for the same cacheKey into a single runner spawn", async () => {
+    const guard = createAntigravityUsageProbeGuard({
+      maxConcurrentProbes: 1,
+      maxActorSpawnsPerWindow: 1,
+    });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const runUsage = vi.fn(async () => {
+      await gate;
+      return WIRE_REPORT;
+    });
+
+    const p1 = probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "shared-key", actorKey: "c1:user1" },
+    });
+    const p2 = probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "shared-key", actorKey: "c1:user1" },
+    });
+
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(runUsage).toHaveBeenCalledTimes(1);
+    expect(r1).toEqual(r2);
+    expect(r1).not.toBe(r2);
+  });
+
+  it("rate-limits excess uncached spawns per actor with HttpError 429 and rethrows from probeAiConnectionUsage", async () => {
+    let clock = 3_000_000;
+    const guard = createAntigravityUsageProbeGuard({
+      now: () => clock,
+      actorWindowMs: 60_000,
+      maxActorSpawnsPerWindow: 2,
+    });
+    const runUsage = vi.fn(async () => WIRE_REPORT);
+
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "k1", actorKey: "c1:alice" },
+    });
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "k2", actorKey: "c1:alice" },
+    });
+
+    const rateLimitError = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "k3", actorKey: "c1:alice" },
+    }).catch(error => error);
+    expect(rateLimitError).toBeInstanceOf(HttpError);
+    expect((rateLimitError as HttpError).status).toBe(429);
+    expect(runUsage).toHaveBeenCalledTimes(2);
+
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "k3", actorKey: "c1:bob" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(3);
+
+    clock += 60_001;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "k4", actorKey: "c1:alice" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(4);
+
+    resetAntigravityUsageProbeGuard();
+    const defaultRunner = vi.fn(async () => WIRE_REPORT);
+    for (let index = 0; index < 4; index += 1) {
+      const ok = await probeAiConnectionUsage(
+        { provider: "google", method: "subscription" },
+        VALID_CREDENTIAL,
+        {
+          antigravityUsage: defaultRunner,
+          probeContext: { cacheKey: `default-k-${index}`, actorKey: "c1:spammer" },
+        },
+      );
+      expect(ok.status).toBe("ok");
+    }
+    const fifth = await probeAiConnectionUsage(
+      { provider: "google", method: "subscription" },
+      VALID_CREDENTIAL,
+      {
+        antigravityUsage: defaultRunner,
+        probeContext: { cacheKey: "default-k-4", actorKey: "c1:spammer" },
+      },
+    ).catch(error => error);
+    expect(fifth).toBeInstanceOf(HttpError);
+    expect((fifth as HttpError).status).toBe(429);
+    expect(defaultRunner).toHaveBeenCalledTimes(4);
+  });
+
+  it("caps global concurrent probes with HttpError 429 and releases slots on completion and failure", async () => {
+    const guard = createAntigravityUsageProbeGuard({
+      maxConcurrentProbes: 2,
+      maxActorSpawnsPerWindow: 4,
+    });
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+
+    const firstRunner = vi.fn(async () => {
+      await firstGate;
+      return WIRE_REPORT;
+    });
+    const secondRunner = vi.fn(async () => {
+      await secondGate;
+      throw new AntigravityUsageError("provider_unavailable");
+    });
+    const thirdRunner = vi.fn(async () => WIRE_REPORT);
+
+    const p1 = probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: firstRunner,
+      probeContext: { cacheKey: "conn-1", actorKey: "c1:u1" },
+    });
+    const p2 = probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: secondRunner,
+      probeContext: { cacheKey: "conn-2", actorKey: "c1:u2" },
+    });
+
+    const saturated = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: thirdRunner,
+      probeContext: { cacheKey: "conn-3", actorKey: "c1:u3" },
+    }).catch(error => error);
+    expect(saturated).toBeInstanceOf(HttpError);
+    expect((saturated as HttpError).status).toBe(429);
+    expect(thirdRunner).not.toHaveBeenCalled();
+
+    releaseFirst();
+    releaseSecond();
+    await expect(p1).resolves.toMatchObject({ source: "antigravity_cli_usage" });
+    await expect(p2).rejects.toMatchObject({
+      name: "AntigravityUsageProbeError",
+      code: "provider_unavailable",
+    });
+
+    const afterRelease = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: thirdRunner,
+      probeContext: { cacheKey: "conn-3", actorKey: "c1:u3" },
+    });
+    expect(afterRelease.source).toBe("antigravity_cli_usage");
+    expect(thirdRunner).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not poison inFlight or leak activeProbes when runUsage throws synchronously", async () => {
+    const guard = createAntigravityUsageProbeGuard({
+      maxConcurrentProbes: 1,
+      maxActorSpawnsPerWindow: 4,
+    });
+    let attempts = 0;
+    const runUsage = vi.fn((): Promise<Record<string, unknown>> => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("synchronous-runner-failure");
+      }
+      return Promise.resolve(WIRE_REPORT);
+    });
+
+    const firstError = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "sync-throw-key", actorKey: "c1:u1" },
+    }).catch(error => error);
+    expect(firstError).toBeInstanceOf(AntigravityUsageProbeError);
+    expect((firstError as AntigravityUsageProbeError).code).toBe("provider_unavailable");
+    expect(runUsage).toHaveBeenCalledTimes(1);
+
+    const recovered = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "sync-throw-key", actorKey: "c1:u1" },
+    });
+    expect(recovered.source).toBe("antigravity_cli_usage");
+    expect(runUsage).toHaveBeenCalledTimes(2);
+
+    const nextKey = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "after-sync-throw-key", actorKey: "c1:u1" },
+    });
+    expect(nextKey.source).toBe("antigravity_cli_usage");
+    expect(runUsage).toHaveBeenCalledTimes(3);
   });
 });

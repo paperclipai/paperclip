@@ -26,10 +26,14 @@ const AUTH_REQUIRED_PATTERN =
   /Authentication required|Waiting for authentication|Please sign in to view account usage/i;
 const USAGE_SUBCOMMAND_MIN = [1, 5, 22] as const;
 const USAGE_SLASH_COMMAND_MIN = [1, 5, 16] as const;
+export const MAX_CONCURRENT_ANTIGRAVITY_USAGE_PROBES = 2;
+
+let activeAntigravityUsageProbes = 0;
 
 export type AntigravityUsageErrorCode =
   | "authentication_required"
   | "unsupported"
+  | "rate_limited"
   | "provider_unavailable"
   | "invalid_response";
 
@@ -53,6 +57,7 @@ export interface ReadAntigravityUsageOptions {
   architecture?: string;
   runtimeHome?: string;
   environment?: NodeJS.ProcessEnv;
+  maxConcurrentProbes?: number;
   openCommand?: (args: readonly string[], signal: AbortSignal) => Promise<AntigravityUsageProcessHandle>;
 }
 
@@ -167,12 +172,15 @@ export async function readAntigravityUsage(
   const version = options.version === undefined ? ANTIGRAVITY_CLI_DISTRIBUTION.version : options.version;
   const args = antigravityUsageArgs(version);
   if (!args) throw new AntigravityUsageError("unsupported");
+  if (options.signal?.aborted) throw new AntigravityUsageError("provider_unavailable");
 
-  const timeoutMs = options.timeoutMs ?? USAGE_TIMEOUT_MS;
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
+  const maxConcurrentProbes = options.maxConcurrentProbes ?? MAX_CONCURRENT_ANTIGRAVITY_USAGE_PROBES;
+  if (!Number.isInteger(maxConcurrentProbes) || maxConcurrentProbes < 1 || activeAntigravityUsageProbes >= maxConcurrentProbes) {
+    throw new AntigravityUsageError("rate_limited");
+  }
+  activeAntigravityUsageProbes += 1;
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let baseDir: string | undefined;
   let tokenPath: string | undefined;
   let command: AntigravityUsageProcessHandle | undefined;
@@ -180,6 +188,10 @@ export async function readAntigravityUsage(
   let closed: Promise<void> | undefined;
 
   try {
+    const timeoutMs = options.timeoutMs ?? USAGE_TIMEOUT_MS;
+    const deadline = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
+    timer = setTimeout(() => deadline.abort(), timeoutMs);
     if (signal.aborted) throw new AntigravityUsageError("provider_unavailable");
     command = options.openCommand
       ? await options.openCommand(args, signal)
@@ -318,7 +330,9 @@ export async function readAntigravityUsage(
     }
     return parsed as Record<string, unknown>;
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
     if (child && closed) {
       await retireAntigravityProcess(child, closed).catch(() => undefined);
     }
@@ -332,5 +346,6 @@ export async function readAntigravityUsage(
     if (baseDir) {
       await rm(baseDir, { recursive: true, force: true }).catch(() => undefined);
     }
+    activeAntigravityUsageProbes = Math.max(0, activeAntigravityUsageProbes - 1);
   }
 }

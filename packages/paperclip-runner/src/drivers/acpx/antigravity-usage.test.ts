@@ -5,7 +5,12 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { antigravityNativeDistributionSpec } from "./antigravity-installation.js";
 import { AntigravityRuntimeUnavailableError } from "./antigravity-runtime-unavailable.js";
-import { AntigravityUsageError, antigravityUsageArgs, readAntigravityUsage } from "./antigravity-usage.js";
+import {
+  AntigravityUsageError,
+  MAX_CONCURRENT_ANTIGRAVITY_USAGE_PROBES,
+  antigravityUsageArgs,
+  readAntigravityUsage,
+} from "./antigravity-usage.js";
 import { verifyNativeAcpxInstallation } from "./installation-integrity.js";
 
 const VALID_CREDENTIAL = JSON.stringify({
@@ -342,37 +347,135 @@ describe("readAntigravityUsage", () => {
     await expect(access(dirname(String(captured.home)))).rejects.toThrow();
   });
 
-  it("exercises the real pinned agy binary and fails fast with authentication_required on rejected OAuth credentials", async ctx => {
-    let available = false;
-    try {
-      const spec = antigravityNativeDistributionSpec(process.platform, process.arch, []);
-      await verifyNativeAcpxInstallation(spec);
-      available = true;
-    } catch {
-      available = false;
-    }
-    if (!available) {
-      ctx.skip();
-    }
+  it("enforces concurrent subprocess cap, rejects excess probes without spawning or creating temp dirs, and releases slots", async () => {
+    const captureDir = await realpath(await mkdtemp(join(tmpdir(), "paperclip-agy-capture-")));
+    tempDirs.push(captureDir);
+    const captureFile = join(captureDir, "capture.json");
+    const okScriptPath = await createFakeAgyScript("ok", captureFile);
+    const { openCommand: okOpenCommand } = fakeOpenCommand(okScriptPath);
+
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    let entered = 0;
+    let bothEntered!: () => void;
+    const bothEnteredPromise = new Promise<void>(resolve => {
+      bothEntered = resolve;
+    });
+
+    const blockingOpenCommand = vi.fn(async () => {
+      entered += 1;
+      const callIndex = entered;
+      if (callIndex === MAX_CONCURRENT_ANTIGRAVITY_USAGE_PROBES) {
+        bothEntered();
+      }
+      const gate = callIndex === 1
+        ? new Promise<void>(resolve => { releaseFirst = resolve; })
+        : new Promise<void>(resolve => { releaseSecond = resolve; });
+      await gate;
+      if (callIndex === 2) {
+        throw new Error("simulated-open-failure");
+      }
+      return okOpenCommand();
+    });
+
+    const firstProbe = readAntigravityUsage(VALID_CREDENTIAL, { openCommand: blockingOpenCommand });
+    const secondProbe = readAntigravityUsage(VALID_CREDENTIAL, { openCommand: blockingOpenCommand });
+    const secondProbeOutcome = secondProbe.then(
+      () => ({ ok: true as const }),
+      error => ({ ok: false as const, error }),
+    );
+    await bothEnteredPromise;
 
     const realTmp = await realpath(tmpdir());
     const beforeDirs = new Set(
       (await readdir(realTmp)).filter(entry => entry.startsWith("paperclip-antigravity-usage-")),
     );
+    const rejectedOpenCommand = vi.fn();
 
-    const startedAt = Date.now();
-    const err = await readAntigravityUsage(VALID_CREDENTIAL, { timeoutMs: 10_000 }).catch(error => error);
-    const elapsedMs = Date.now() - startedAt;
+    await expect(
+      readAntigravityUsage(VALID_CREDENTIAL, { openCommand: rejectedOpenCommand }),
+    ).rejects.toMatchObject({
+      name: "AntigravityUsageError",
+      code: "rate_limited",
+    });
+    expect(rejectedOpenCommand).not.toHaveBeenCalled();
 
-    expect(err).toBeInstanceOf(AntigravityUsageError);
-    expect((err as AntigravityUsageError).code).not.toBe("unsupported");
-    expect((err as AntigravityUsageError).code).toBe("authentication_required");
-    expect(elapsedMs).toBeLessThan(8_000);
-    expect(String((err as Error).message)).not.toContain("secret-antigravity-refresh-token");
-
-    const leftoverDirs = (await readdir(realTmp)).filter(
+    const duringDirs = (await readdir(realTmp)).filter(
       entry => entry.startsWith("paperclip-antigravity-usage-") && !beforeDirs.has(entry),
     );
-    expect(leftoverDirs).toEqual([]);
+    expect(duringDirs).toEqual([]);
+
+    releaseFirst();
+    releaseSecond();
+    await expect(firstProbe).resolves.toEqual(SAMPLE_REPORT);
+    const secondResult = await secondProbeOutcome;
+    expect(secondResult.ok).toBe(false);
+    if (!secondResult.ok) {
+      expect(secondResult.error).toBeInstanceOf(Error);
+    }
+
+    const afterResult = await readAntigravityUsage(VALID_CREDENTIAL, { openCommand: okOpenCommand });
+    expect(afterResult).toEqual(SAMPLE_REPORT);
   });
+
+  it("releases concurrency slots on repeated pre-spawn synchronous throws", async () => {
+    const captureDir = await realpath(await mkdtemp(join(tmpdir(), "paperclip-agy-capture-")));
+    tempDirs.push(captureDir);
+    const captureFile = join(captureDir, "capture.json");
+    const okScriptPath = await createFakeAgyScript("ok", captureFile);
+    const { openCommand: okOpenCommand } = fakeOpenCommand(okScriptPath);
+    const neverCalledOpenCommand = vi.fn();
+    const invalidSignal = { aborted: false } as unknown as AbortSignal;
+
+    for (let attempt = 0; attempt < MAX_CONCURRENT_ANTIGRAVITY_USAGE_PROBES + 2; attempt += 1) {
+      const err = await readAntigravityUsage(VALID_CREDENTIAL, {
+        signal: invalidSignal,
+        openCommand: neverCalledOpenCommand,
+      }).catch(error => error);
+      expect(err).toBeInstanceOf(TypeError);
+      expect(err).not.toBeInstanceOf(AntigravityUsageError);
+    }
+    expect(neverCalledOpenCommand).not.toHaveBeenCalled();
+
+    const validResult = await readAntigravityUsage(VALID_CREDENTIAL, { openCommand: okOpenCommand });
+    expect(validResult).toEqual(SAMPLE_REPORT);
+  });
+
+  it.skipIf(process.env.PAPERCLIP_TEST_REAL_ANTIGRAVITY_USAGE !== "1")(
+    "exercises the real pinned agy binary and fails fast with authentication_required on rejected OAuth credentials",
+    async ctx => {
+      let available = false;
+      try {
+        const spec = antigravityNativeDistributionSpec(process.platform, process.arch, []);
+        await verifyNativeAcpxInstallation(spec);
+        available = true;
+      } catch {
+        available = false;
+      }
+      if (!available) {
+        ctx.skip();
+      }
+
+      const realTmp = await realpath(tmpdir());
+      const beforeDirs = new Set(
+        (await readdir(realTmp)).filter(entry => entry.startsWith("paperclip-antigravity-usage-")),
+      );
+
+      const startedAt = Date.now();
+      const err = await readAntigravityUsage(VALID_CREDENTIAL, { timeoutMs: 10_000 }).catch(error => error);
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(err).toBeInstanceOf(AntigravityUsageError);
+      expect((err as AntigravityUsageError).code).not.toBe("unsupported");
+      expect((err as AntigravityUsageError).code).toBe("authentication_required");
+      expect(elapsedMs).toBeLessThan(8_000);
+      expect(String((err as Error).message)).not.toContain("secret-antigravity-refresh-token");
+
+      const leftoverDirs = (await readdir(realTmp)).filter(
+        entry => entry.startsWith("paperclip-antigravity-usage-") && !beforeDirs.has(entry),
+      );
+      expect(leftoverDirs).toEqual([]);
+    },
+    20_000,
+  );
 });
