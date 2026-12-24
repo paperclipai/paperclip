@@ -2080,14 +2080,12 @@ describe("createClaudeAcpCompactionLoopGuard", () => {
     expect(guard.isExhaustedFailureMessage?.("Rate limit exceeded")).toBe(false);
   });
 
-  it("ignores 30-second in-flight Compacting... keepalives during a single compaction", () => {
+  it("ignores 30-second in-flight Compacting... keepalives and interleaved thought chunks during a single compaction", () => {
     const guard = createClaudeAcpCompactionLoopGuard();
     expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Thinking...", stream: "thought", tag: "agent_thought_chunk" })).toBeNull();
     expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
     expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting completed.", stream: "output", tag: "agent_message_chunk" })).toBeNull();
-    expect(guard.observeEvent({ type: "text_delta", text: "Done.", messageId: "m1", stream: "output", tag: "agent_message_chunk" })).toBeNull();
-    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
-    expect(guard.observeEvent({ type: "text_delta", text: "Thinking...", stream: "thought", tag: "agent_thought_chunk" })).toBeNull();
     expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toMatchObject({
       code: "context_window_exhausted",
     });

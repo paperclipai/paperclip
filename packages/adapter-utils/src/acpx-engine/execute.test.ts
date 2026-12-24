@@ -10013,8 +10013,7 @@ describe("ACPX issue #26122 regressions", () => {
     return {
       observeEvent(event: { type: string; text?: string; stream?: string; messageId?: string | null }) {
         if (event.type === "tool_call") { inFlight = false; compactions = 0; return null; }
-        if (event.type !== "text_delta") return null;
-        if (event.stream === "thought") { if ((event.text ?? "").trim()) inFlight = false; return null; }
+        if (event.type !== "text_delta" || event.stream === "thought") return null;
         const text = (event.text ?? "").trim();
         if (!event.messageId && text === "Compacting...") {
           if (inFlight) return null;

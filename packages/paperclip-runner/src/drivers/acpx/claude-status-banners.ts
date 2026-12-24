@@ -28,6 +28,11 @@ export interface ClaudeCompactionLoopTrip {
   message: string;
 }
 
+export interface ClaudeCompactionBannerObservation {
+  noticeSequence: number;
+  trip: ClaudeCompactionLoopTrip | null;
+}
+
 const TRANSIENT_COMPACTION_ABORT_RE =
   /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset|overloaded|rate[- ]?limit|too many requests|429|502|503|504|529|service unavailable|temporarily unavailable|try again)\b/i;
 const CONTEXT_WINDOW_EXHAUSTED_RE =
@@ -38,40 +43,64 @@ export function isClaudeContextWindowExhaustedText(text: string): boolean {
 }
 
 /**
- * Detects when Claude enters an unproductive compaction loop (repeated
- * distinct compactions with no tool call or assistant output in between) or
- * fails compaction because the conversation no longer fits in the window.
+ * Single source of truth for Claude compaction notice pairing and unproductive
+ * compaction-loop detection across the ACPX driver and runtime sidecar.
  *
  * Claude Code emits "Compacting..." at pre-compact hook start, compact start,
- * and on a 30-second keepalive timer while a single compaction is running;
- * repeated "running" banners while `compactionInFlight` is true belong to the
- * same compaction attempt and do not increment `compactionsWithoutProgress`.
+ * and on a 30-second keepalive timer while one compaction is running. Repeated
+ * "running" banners (and any interleaved thought chunks) while `compactionInFlight`
+ * is true stay attached to the active `noticeSequence` and do not increment
+ * `compactionsWithoutProgress`. Only `completed`, `failed`, or real tool/output
+ * progress settles an active compaction.
  */
-export function createClaudeCompactionLoopGuard(options?: { maxUnproductiveCompactions?: number }) {
+export function createClaudeCompactionTracker(options?: { maxUnproductiveCompactions?: number }) {
   const maxUnproductive = Math.max(2, options?.maxUnproductiveCompactions ?? 2);
   let compactionsWithoutProgress = 0;
   let compactionInFlight = false;
+  let noticeSequence = 0;
   let tripped: ClaudeCompactionLoopTrip | null = null;
 
   return {
+    beginTurn(): void {
+      compactionsWithoutProgress = 0;
+      compactionInFlight = false;
+      tripped = null;
+    },
     observeProgress(): void {
       compactionInFlight = false;
       compactionsWithoutProgress = 0;
     },
-    observeNonCompactionActivity(): void {
-      compactionInFlight = false;
-    },
-    observeBanner(banner: ClaudeStatusBanner): ClaudeCompactionLoopTrip | null {
-      if (tripped || banner.category !== "context_compaction") return null;
-      if (banner.phase === "completed") {
-        compactionInFlight = false;
-        return null;
+    observeBanner(banner: ClaudeStatusBanner): ClaudeCompactionBannerObservation {
+      if (banner.category !== "context_compaction") {
+        return { noticeSequence, trip: null };
       }
-      if (banner.phase === "failed") {
-        compactionInFlight = false;
+      if (banner.phase === "running") {
+        if (!compactionInFlight) {
+          noticeSequence += 1;
+          compactionInFlight = true;
+          if (!tripped) {
+            compactionsWithoutProgress += 1;
+            if (compactionsWithoutProgress >= maxUnproductive) {
+              tripped = {
+                code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+                reason: "compaction_loop",
+                detail: `Compaction repeated ${compactionsWithoutProgress} times without progress.`,
+                message:
+                  "This session's context window is full and repeated compaction could not free enough space. "
+                  + "The session has been reset so the next run continues fresh with a summary of progress.",
+              };
+              return { noticeSequence, trip: tripped };
+            }
+          }
+        }
+        return { noticeSequence, trip: null };
+      }
+      if (noticeSequence === 0) noticeSequence = 1;
+      compactionInFlight = false;
+      if (banner.phase === "failed" && !tripped) {
         if (TRANSIENT_COMPACTION_ABORT_RE.test(banner.summary)) {
           compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
-          return null;
+          return { noticeSequence, trip: null };
         }
         tripped = {
           code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
@@ -81,28 +110,27 @@ export function createClaudeCompactionLoopGuard(options?: { maxUnproductiveCompa
             "This session's context window is full and compaction could not free enough space. "
             + "The session has been reset so the next run continues fresh with a summary of progress.",
         };
-        return tripped;
+        return { noticeSequence, trip: tripped };
       }
-      if (banner.phase === "running") {
-        if (compactionInFlight) return null;
-        compactionInFlight = true;
-        compactionsWithoutProgress += 1;
-        if (compactionsWithoutProgress >= maxUnproductive) {
-          tripped = {
-            code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
-            reason: "compaction_loop",
-            detail: `Compaction repeated ${compactionsWithoutProgress} times without progress.`,
-            message:
-              "This session's context window is full and repeated compaction could not free enough space. "
-              + "The session has been reset so the next run continues fresh with a summary of progress.",
-          };
-          return tripped;
-        }
-      }
-      return null;
+      return { noticeSequence, trip: null };
     },
     get tripped(): ClaudeCompactionLoopTrip | null {
       return tripped;
+    },
+  };
+}
+
+export function createClaudeCompactionLoopGuard(options?: { maxUnproductiveCompactions?: number }) {
+  const tracker = createClaudeCompactionTracker(options);
+  return {
+    observeProgress(): void {
+      tracker.observeProgress();
+    },
+    observeBanner(banner: ClaudeStatusBanner): ClaudeCompactionLoopTrip | null {
+      return tracker.observeBanner(banner).trip;
+    },
+    get tripped(): ClaudeCompactionLoopTrip | null {
+      return tracker.tripped;
     },
   };
 }

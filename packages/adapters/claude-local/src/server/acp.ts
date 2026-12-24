@@ -409,11 +409,7 @@ export function createClaudeAcpCompactionLoopGuard(): NonNullable<AcpxEngineExec
         compactionsWithoutProgress = 0;
         return null;
       }
-      if (event.type !== "text_delta") return null;
-      if (event.stream === "thought") {
-        if (event.text.trim().length > 0) compactionInFlight = false;
-        return null;
-      }
+      if (event.type !== "text_delta" || event.stream === "thought") return null;
       const messageId = typeof event.messageId === "string" && event.messageId ? event.messageId : null;
       const trimmed = event.text.trim();
       if (!messageId && trimmed === "Compacting...") {

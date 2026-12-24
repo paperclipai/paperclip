@@ -24,7 +24,7 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput } from "../drivers/acpx/environment.js";
 import { createKimiMessageProjection } from "../drivers/acpx/kimi-message-boundary.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import { classifyClaudeStatusBanner, createClaudeCompactionTracker } from "../drivers/acpx/claude-status-banners.js";
 import { acpxGoalProjection } from "../drivers/acpx/session-goals.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1034,12 +1034,13 @@ describe("qualified ACPX runtime sidecar", () => {
     const end = source.indexOf("\nfunction sanitizeRuntimeStatus", start);
     expect(start).toBeGreaterThan(0);
     const fn = stripTypeScriptTypes(source.slice(start, end));
-    const make = (agent: string) => new Function("classifyClaudeStatusBanner",
-      `let initializedAgent = ${JSON.stringify(agent)}; let claudeCompactionCount = 0; let claudeCompactionInFlight = false; ${fn} return claudeStatusBannerNotice;`,
-    )(classifyClaudeStatusBanner) as (event: Record<string, unknown>) => Record<string, unknown> | null;
+    const make = (agent: string) => new Function("classifyClaudeStatusBanner", "createClaudeCompactionTracker",
+      `let initializedAgent = ${JSON.stringify(agent)}; const claudeCompactionTracker = createClaudeCompactionTracker(); ${fn} return claudeStatusBannerNotice;`,
+    )(classifyClaudeStatusBanner, createClaudeCompactionTracker) as (event: Record<string, unknown>) => Record<string, unknown> | null;
     const notice = make("claude");
     const chunk = (text: string, messageId?: string) => ({ type: "text_delta", stream: "output", text, ...(messageId ? { messageId } : {}) });
     const started = notice(chunk("Compacting..."));
+    expect(notice({ ...chunk("Interleaved thought"), stream: "thought" })).toBeNull();
     const keepalive = notice(chunk("Compacting..."));
     const completed = notice(chunk("\n\nCompacting completed."));
     const next = notice(chunk("Compacting..."));
@@ -1512,6 +1513,7 @@ describe("qualified ACPX runtime sidecar", () => {
           const events = (async function* () {
             if (current === 1) {
               yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." };
+              yield { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Background subagent thought." };
               yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." };
               yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\\n\\nCompacting completed." };
               yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", messageId: "msg_1", text: "All ten frames render." };

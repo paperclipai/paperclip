@@ -534,6 +534,7 @@ describe("Codex ACPX harness driver", () => {
     const fixture = driverFixture({ agent: "claude", model: "claude-fable-5-2" }, {
       runtimeEvents: [
         { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Interleaved thought chunk." },
         { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
         { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
         { type: "text_delta", stream: "output", messageId: "m1", text: "All ten frames render." },
