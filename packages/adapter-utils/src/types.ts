@@ -235,6 +235,8 @@ export interface AgentRuntimeIdentity {
 }
 
 export interface AdapterExecutionContext {
+  /** Name of the key variable in the server-generated provider config for this run. */
+  managedAiProviderKeyEnv?: string;
   /** Company-owned exporter credentials. Transient; never persist or merge into config. */
   observability?: import("./agent-observability.js").ProviderObservabilityLaunch;
   /** Server-owned credentials. Never persist this object or merge it into config. */
