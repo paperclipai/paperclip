@@ -27,7 +27,7 @@ import {
   GMAIL_CONNECTOR_SCOPES,
   PaperclipCloudConnectorError,
   type PaperclipCloudConnector,
-} from "../services/paperclip-cloud-connector.js";
+} from "../services/oauth-broker-types.js";
 import {
   isSensitivePluginRpcMethod,
   sanitizeSensitiveRpcError,

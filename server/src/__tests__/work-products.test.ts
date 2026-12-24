@@ -138,6 +138,29 @@ describe("workProductService", () => {
     expect(product.metadata).toEqual(metadata);
   });
 
+  it("skips GitHub refresh when a pull-request work product is already merged", async () => {
+    const product = createWorkProductRow({
+      companyId: "company-1",
+      url: "https://github.com/paperclipai/paperclip/pull/42",
+      metadata: {
+        repo: "paperclipai/paperclip",
+        number: 42,
+        state: "merged",
+        draft: false,
+      },
+    }) as any;
+    const resolve = vi.fn(async () => ({
+      state: "merged" as const,
+      workProductState: "merged" as const,
+      headRef: null,
+      headSha: null,
+    }));
+
+    const [refreshed] = await refreshPullRequestWorkProductMetadata([product], resolve);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(refreshed).toBe(product);
+  });
+
   it("retains the saved PR when the provider cannot access it", async () => {
     const product = createWorkProductRow({ url: null, metadata: { url: "https://github.com/example/private-repo/pull/42" } }) as any;
     const resolve = vi.fn(async () => { throw new Error("Not found"); });

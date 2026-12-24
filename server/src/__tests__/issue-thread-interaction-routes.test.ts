@@ -2771,6 +2771,7 @@ describe("issue thread interaction routes", () => {
         },
         agentId: ASSIGNEE_AGENT_ID,
         runId: RUN_2,
+        source: "agent_key",
         userId: null,
         resolverPolicyRestriction: "anyone",
         suggestedTaskEffectsAuthorized: true,

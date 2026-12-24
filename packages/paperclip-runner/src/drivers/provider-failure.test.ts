@@ -167,6 +167,41 @@ describe("provider failure boundary", () => {
       httpStatus: 429, message: "Your current allowance is exhausted.", requestId: "req_fixture", retryability: "requires_action" });
     expect(codexProviderFailure({ message: "Rate limited.", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } }, "turn"))
       .toMatchObject({ category: "rate_limit", retryability: "unknown" });
+
+    // Azure OpenAI / Microsoft Foundry camelCase rateLimitExceeded error payloads
+    const azureRateLimit = {
+      message: JSON.stringify({
+        type: "error",
+        error: {
+          code: "rateLimitExceeded",
+          message: "Your requests to gpt-6-luna for gpt-6-luna in eastus2 have exceeded token rate limit of your current AIServices S0 pricing tier. Please retry after 60 seconds.",
+        },
+      }),
+    };
+    const parsedAzure = codexProviderFailure(azureRateLimit, "turn");
+    expect(parsedAzure).toMatchObject({
+      provider: "openai",
+      category: "rate_limit",
+      providerCode: "rateLimitExceeded",
+      retryability: "transient",
+    });
+    expect(typeof parsedAzure?.retryAt).toBe("string");
+
+    const azureRateLimitWithoutSeconds = {
+      message: JSON.stringify({
+        type: "error",
+        error: {
+          code: "rateLimitExceeded",
+          message: "Your requests to gpt-6-luna for gpt-6-luna in eastus2 have exceeded token rate limit.",
+        },
+      }),
+    };
+    expect(codexProviderFailure(azureRateLimitWithoutSeconds, "turn")).toMatchObject({
+      provider: "openai",
+      category: "rate_limit",
+      providerCode: "rateLimitExceeded",
+      retryability: "transient",
+    });
   });
 
   it("classifies OpenRouter's invalid model ID as an unavailable model unless OpenCode allows a retry", () => {

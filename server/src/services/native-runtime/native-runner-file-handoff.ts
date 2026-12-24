@@ -36,7 +36,6 @@ import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { issueService } from "../issues.js";
-import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
@@ -869,7 +868,6 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       contextSnapshot: heartbeatRuns.contextSnapshot,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
-      issueSourceTrust: issues.sourceTrust,
     })
     .from(heartbeatRuns)
     .innerJoin(
@@ -936,7 +934,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   // Only files a person uploaded qualify: an agent, including a low-trust one,
   // can mark or link its own upload, and agent files carry no per-file trust.
   const remaining = MAX_NATIVE_STAGED_ATTACHMENTS - selections.length;
-  if (remaining > 0 && !isLowTrustQuarantined(run.issueSourceTrust)) {
+  if (remaining > 0) {
     const taskAttachments = await input.db
       .select({ id: issueAttachments.id })
       .from(issueAttachments)

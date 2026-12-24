@@ -4,6 +4,7 @@ import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import {
   DEFAULT_ENTRA_LAUNCH_MIN_REMAINING_MS,
   FOUNDRY_AGENT_TOKEN_SCOPE,
+  isLoopbackFoundryEndpointAllowedForTest,
   resolveCompanyMicrosoftFoundryConnection,
   resolvePublicPaperclipBaseUrl,
 } from "../microsoft-foundry/index.js";
@@ -76,6 +77,11 @@ export async function prepareAzureFoundryRuntime(input: {
     ...input.environment,
     AZURE_FOUNDRY_BEARER_TOKEN: token,
     AZURE_FOUNDRY_AUTH_MODE: authMode,
+    ...(isLoopbackFoundryEndpointAllowedForTest()
+      ? {
+          PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "1",
+        }
+      : {}),
   };
   if (expiresAtMs !== null) {
     environment.AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX = String(

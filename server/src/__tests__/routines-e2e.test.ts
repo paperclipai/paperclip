@@ -311,13 +311,21 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         for (const id of [fullId.slice(0, 8), "not-a-uuid", ` ${fullId}`, `${fullId}\n`, `{${fullId}\n}`]) {
           for (const pending of routineResourceRequests(app, id)) {
             const response = await pending;
-            expect(response.status, JSON.stringify(response.body)).toBe(404);
-            expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
-              ? "Routine trigger not found" : "Routine not found" });
+            const expectsPreValidateAuth =
+              actor.type === "none" &&
+              (pending.method === "PATCH" || (pending.method === "POST" && !pending.url.includes("/restore")));
+            if (expectsPreValidateAuth) {
+              expect(response.status, JSON.stringify(response.body)).toBe(401);
+              expect(response.body).toEqual({ error: "Authentication required" });
+            } else {
+              expect(response.status, JSON.stringify(response.body)).toBe(404);
+              expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
+                ? "Routine trigger not found" : "Routine not found" });
+            }
           }
         }
         const invalidBody = await request(app).patch("/api/routines/not-a-uuid").send({ title: 42 });
-        expect(invalidBody.status).toBe(400);
+        expect(invalidBody.status).toBe(actor.type === "none" ? 401 : 400);
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       } finally {
         for (const spy of spies) spy.mockRestore();
@@ -340,9 +348,17 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       for (const [id, tid] of [[routineId, triggerId], [routineId.toUpperCase(), `{${triggerId}}`], [randomUUID(), randomUUID()]]) {
         for (const pending of routineResourceRequests(app, id!, tid!)) {
           const response = await pending;
-          expect(response.status, JSON.stringify(response.body)).toBe(404);
-          expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
-            ? "Routine trigger not found" : "Routine not found" });
+          const expectsPreValidateAuth =
+            actor.type === "none" &&
+            (pending.method === "PATCH" || (pending.method === "POST" && !pending.url.includes("/restore")));
+          if (expectsPreValidateAuth) {
+            expect(response.status, JSON.stringify(response.body)).toBe(401);
+            expect(response.body).toEqual({ error: "Authentication required" });
+          } else {
+            expect(response.status, JSON.stringify(response.body)).toBe(404);
+            expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
+              ? "Routine trigger not found" : "Routine not found" });
+          }
         }
       }
     }

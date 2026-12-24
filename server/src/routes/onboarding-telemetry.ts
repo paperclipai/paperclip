@@ -74,6 +74,10 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
 
   router.post(
     "/onboarding/telemetry",
+    (req, _res, next) => {
+      assertBoard(req);
+      next();
+    },
     validate(onboardingTelemetryEventSchema),
     async (req, res) => {
       assertBoard(req);

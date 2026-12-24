@@ -14,7 +14,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, authUsers, companyMemberships, teams, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
 import { getActorTeamIds } from "../../authorization-read-scope.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { createManagedGoogleAccessRemoval } from "./google-access-removal.js";
 import { createAntigravitySignInRemoval } from "../../antigravity-access-removal.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
@@ -616,12 +616,18 @@ replaceConnectionGrantMembers: async (
       await assertSecretRefs(
         connection.companyId,
         input.credentialSecretRefs ?? [],
+        { actor, stage: "company_only" },
       );
       const binding = actorBinding(actor);
       const grant = await db.transaction(async (tx) => {
         const { connection: locked } = await lockGrantsThenConnection(tx, connection, grantKind === "team" ? "organization" : "organization");
         if (!locked) throw notFound("Tool connection not found");
         await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
+        await assertSecretRefs(
+          locked.companyId,
+          input.credentialSecretRefs ?? [],
+          { actor, stage: "caller_only", allowExistingToolConnectionReuse: true, db: tx },
+        );
         if (input.isDefault && grantKind === "organization") {
           await tx
             .update(connectionGrants)

@@ -18,12 +18,12 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId), eq(chatEndpoints.companyId, chatConversations.companyId)))
     .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId),
-      sql`(${chatEndpoints.provider} = 'slack' or (${chatEndpoints.provider} = 'speko' and exists
+      sql`(${chatEndpoints.provider} in ('slack', 'microsoft-teams') or (${chatEndpoints.provider} = 'speko' and exists
         (select 1 from issues owned where owned.id = ${chatConversations.issueId} and owned.company_id = ${chatConversations.companyId}
           and owned.origin_id = ${chatEndpoints.id}::text)))`, inArray(chatConversations.state, ["active", "waiting"]),
       inArray(chatEndpoints.status, ["active", "verifying"])))
     .orderBy(desc(chatConversations.createdAt)).limit(1);
-  const [binding] = await (lock ? bindingQuery.for("update", { of: chatEndpoints }) : bindingQuery);
+  const [binding] = await (lock ? bindingQuery.for("no key update", { of: chatEndpoints }) : bindingQuery);
   if (!binding || binding.conversation.state !== "active") return null;
   const issueQuery = db.select({ id: issues.id, title: issues.title, identifier: issues.identifier,
     originKind: issues.originKind, conversationAgentId: issues.conversationAgentId, hiddenAt: issues.hiddenAt,

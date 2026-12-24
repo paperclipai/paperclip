@@ -14,8 +14,8 @@ import {
   CloudTrialExhaustedError,
   CloudTrialWorkRequiresModelError,
   stripOpenRouterPrefix,
-  type CloudTrialKeyStore,
-} from "./cloud-trial-key-store.js";
+  type CloudTrialState,
+} from "./cloud-trial-types.js";
 import {
   isCompanyOnTrialOnlyInference,
   resolveHeldTrialIssues,
@@ -85,7 +85,6 @@ export interface PluginProxyTokenContext {
 }
 
 export type ResolvedPluginProxyUpstream =
-  | { kind: "legacy" }
   | { kind: "disabled" }
   | { kind: "work_requires_model" }
   | { kind: "exhausted" }
@@ -102,7 +101,7 @@ export function looksLikeTrialLimitExhausted(status: number, bodyText: string): 
 }
 
 export function createCloudTrialPluginProxyHelper(
-  keyStore: CloudTrialKeyStore,
+  state: CloudTrialState,
   pluginHooks: CloudTrialProxyPluginHooks | undefined,
   callbacks: {
     clearCompanyTokens: (companyId: string) => void;
@@ -110,7 +109,7 @@ export function createCloudTrialPluginProxyHelper(
     registerPluginRunToken: (record: PluginProxyTokenContext) => void;
   },
 ) {
-  const { env, fetchImpl, now } = keyStore;
+  const { env, fetchImpl, now } = state;
   const pluginExhaustedCompanies = new Set<string>();
   const pluginExhaustionEpochs = new Map<string, number>();
   const pluginRequiresModelForWorkCompanies = new Set<string>();
@@ -123,6 +122,7 @@ export function createCloudTrialPluginProxyHelper(
   function recordCompanyPluginExhaustion(companyId: string): void {
     pluginExhaustionEpochs.set(companyId, getPluginExhaustionEpoch(companyId) + 1);
     pluginExhaustedCompanies.add(companyId);
+    state.recordExhaustedAt(companyId);
     pluginFastResponseModels.delete(companyId);
     callbacks.clearCompanyTokens(companyId);
   }
@@ -168,12 +168,14 @@ export function createCloudTrialPluginProxyHelper(
     if (status.enabled && !status.exhausted) {
       if (!staleAgainstExhaustion) {
         pluginExhaustedCompanies.delete(companyId);
+        state.clearExhaustedAt(companyId);
       }
     } else if (status.exhausted) {
       if (!pluginExhaustedCompanies.has(companyId)) {
         pluginExhaustionEpochs.set(companyId, currentEpoch + 1);
       }
       pluginExhaustedCompanies.add(companyId);
+      state.recordExhaustedAt(companyId);
     }
     if (status.requiresModelForWork === true) {
       pluginRequiresModelForWorkCompanies.add(companyId);
@@ -207,7 +209,7 @@ export function createCloudTrialPluginProxyHelper(
         pluginKey: params.pluginKey,
       }).catch(() => false);
     }
-    const heldIssues = keyStore.getHeldIssues(params.companyId);
+    const heldIssues = state.getHeldIssues(params.companyId);
     publishLiveEvent({
       companyId: params.companyId,
       type: "cloud_trial.status.updated",
@@ -240,9 +242,9 @@ export function createCloudTrialPluginProxyHelper(
     if (!active) return null;
 
     const heldIssues =
-      keyStore.getGateReason(input.companyId) === "work_requires_model"
-        ? keyStore.getHeldIssues(input.companyId)
-        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+      state.getHeldIssues(input.companyId).length > 0
+        ? state.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, state, true);
     if (heldIssues.length > 0) {
       throw new CloudTrialWorkRequiresModelError(undefined, {
         companyId: input.companyId,
@@ -315,7 +317,6 @@ export function createCloudTrialPluginProxyHelper(
     const proxyUrl = `${serverOrigin}/api/internal/cloud-inference/v1`;
     const token = callbacks.signProxyToken(input.companyId, input.agentId, allowedModel);
     if (!input.probeOnly) {
-      keyStore.recordRunPrepared();
       callbacks.registerPluginRunToken({
         token,
         companyId: input.companyId,
@@ -462,7 +463,8 @@ export function createCloudTrialPluginProxyHelper(
       return { kind: "upstream", upstream: resolved };
     }
 
-    return { kind: "legacy" };
+    onEvictToken();
+    return { kind: "disabled" };
   }
 
   async function tryCheckPluginFastResponseEligible(
@@ -491,7 +493,7 @@ export function createCloudTrialPluginProxyHelper(
 
     const { trialOnly } = await isCompanyOnTrialOnlyInference(db, companyId);
     if (!trialOnly) return false;
-    if (keyStore.getGateReason(companyId) !== null) {
+    if (state.getHeldIssues(companyId).length > 0) {
       return false;
     }
     const deadlineAt = options.timeoutMs !== undefined ? now() + options.timeoutMs : undefined;
@@ -522,7 +524,7 @@ export function createCloudTrialPluginProxyHelper(
       return false;
     }
     if (options.checkHeldIssues) {
-      const heldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+      const heldIssues = await resolveHeldTrialIssues(db, companyId, state, true);
       if (heldIssues.length > 0) return false;
     }
     return true;
@@ -533,7 +535,7 @@ export function createCloudTrialPluginProxyHelper(
     companyId: string,
     options: { allowRemoteFetch?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<string> {
-    if (!pluginHooks) return keyStore.configuredFastResponseModel();
+    if (!pluginHooks) return state.configuredFastResponseModel();
     const active = await pluginHooks.hasActivePlugin(
       db,
       companyId,
@@ -542,7 +544,7 @@ export function createCloudTrialPluginProxyHelper(
     if (!active) {
       pluginFastResponseModels.delete(companyId);
       pluginRequiresModelForWorkCompanies.delete(companyId);
-      return keyStore.configuredFastResponseModel();
+      return state.configuredFastResponseModel();
     }
     const cached = pluginFastResponseModels.get(companyId);
     if (cached) return cached;
@@ -556,7 +558,7 @@ export function createCloudTrialPluginProxyHelper(
       const fromStatus = pluginFastResponseModels.get(companyId);
       if (fromStatus) return fromStatus;
     }
-    return keyStore.configuredFastResponseModel();
+    return state.configuredFastResponseModel();
   }
 
   async function tryPreparePluginFastResponse(
@@ -589,9 +591,9 @@ export function createCloudTrialPluginProxyHelper(
     }
 
     const heldIssues =
-      keyStore.getGateReason(input.companyId) === "work_requires_model"
-        ? keyStore.getHeldIssues(input.companyId)
-        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+      state.getHeldIssues(input.companyId).length > 0
+        ? state.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, state, true);
     if (heldIssues.length > 0) {
       throw new CloudTrialWorkRequiresModelError(undefined, {
         companyId: input.companyId,
@@ -824,15 +826,19 @@ export function createCloudTrialPluginProxyHelper(
     resolveFastResponseModel,
     getCachedFastResponseModel: (companyId?: string) =>
       (companyId ? pluginFastResponseModels.get(companyId) : undefined)
-      ?? keyStore.configuredFastResponseModel(),
+      ?? state.configuredFastResponseModel(),
     tryPreparePluginFastResponse,
     notifyPluginExhaustedAndBroadcast,
     recordFastResponseModelFromStatus,
     getPluginExhaustionEpoch,
     syncPluginStatusState,
+    isCompanyExhausted: (companyId: string) => pluginExhaustedCompanies.has(companyId),
+    isCompanyRequiresModelForWork: (companyId: string) =>
+      pluginRequiresModelForWorkCompanies.has(companyId),
     clearPluginExhausted: (companyId: string) => {
       pluginExhaustedCompanies.delete(companyId);
       pluginRequiresModelForWorkCompanies.delete(companyId);
+      state.clearExhaustedAt(companyId);
     },
     markCompanyPluginExhausted: (companyId: string) => {
       recordCompanyPluginExhaustion(companyId);

@@ -1628,7 +1628,9 @@ function createProviderAdapter(
         nativeStreaming: true,
         userName: config.userName,
       };
-      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig));
+      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig), {
+        requireHooks: true,
+      });
       const parser = adapter as unknown as {
         extractAttachments(raw: TelegramRawMessage): Attachment[];
         parseTelegramMessage(
