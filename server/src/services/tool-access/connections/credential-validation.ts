@@ -1,7 +1,8 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyMemberships, companySecretBindings, companySecrets } from "@paperclipai/db";
 import { CLASS3_STATIC_LEASE_ALLOWLIST } from "@paperclipai/shared";
+import { inUuidArray } from "../../../database-id-filter.js";
 import { forbidden, unprocessable } from "../../../errors.js";
 import { loadAgentGrantedCompanySecretIds } from "../../agent-secret-bindings.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -78,7 +79,7 @@ export function createConnectionCredentialValidation(db: Db) {
         assertClass3ToolCredentialRefAllowed(ref);
       }
     }
-    const secretIds = [...new Set(refs.map((ref) => ref.secretId))];
+    const secretIds = [...new Set(refs.map((ref) => ref.secretId.trim().toLowerCase()))];
     const rows = await queryDb
       .select({
         id: companySecrets.id,
@@ -92,11 +93,11 @@ export function createConnectionCredentialValidation(db: Db) {
       .where(
         and(
           eq(companySecrets.companyId, companyId),
-          inArray(companySecrets.id, secretIds),
+          inUuidArray(companySecrets.id, secretIds),
           isNull(companySecrets.deletedAt),
         ),
       );
-    const byId = new Map(rows.map((row) => [row.id, row]));
+    const byId = new Map(rows.map((row) => [row.id.toLowerCase(), row]));
     for (const secretId of secretIds) {
       if (!byId.has(secretId)) {
         throw unprocessable(
@@ -106,7 +107,9 @@ export function createConnectionCredentialValidation(db: Db) {
     }
     if (stage === "company_only") return;
 
-    const existingSet = new Set(options?.existingSecretIds ?? []);
+    const existingSet = new Set(
+      Array.from(options?.existingSecretIds ?? [], (id) => id.trim().toLowerCase()),
+    );
     const newlyReferenced = secretIds
       .filter((id) => !existingSet.has(id))
       .map((id) => byId.get(id)!);
@@ -144,7 +147,7 @@ export function createConnectionCredentialValidation(db: Db) {
           }
           continue;
         }
-        companySecretIds.push(secret.id);
+        companySecretIds.push(secret.id.toLowerCase());
       }
       if (companySecretIds.length === 0) return;
       if (!callerAgentId) {
@@ -166,7 +169,7 @@ export function createConnectionCredentialValidation(db: Db) {
       managementContext?.actor.type === "board" ||
       (!managementContext && actor?.actorType === "user");
     if (!isBoardUser) {
-      if (!managementContext && actor?.actorType === "system") {
+      if (!managementContext && (!actor || actor.actorType === "system")) {
         return;
       }
       throw forbidden(
@@ -227,7 +230,7 @@ export function createConnectionCredentialValidation(db: Db) {
     if (!isCompanyAdmin) {
       const nonOwnedCompanySecretIds = companyScopedSecrets
         .filter((secret) => secret.createdByUserId !== callerUserId)
-        .map((secret) => secret.id);
+        .map((secret) => secret.id.toLowerCase());
       if (options?.allowExistingToolConnectionReuse && nonOwnedCompanySecretIds.length > 0) {
         const connectionBindings = await queryDb
           .select({ secretId: companySecretBindings.secretId })
@@ -236,10 +239,12 @@ export function createConnectionCredentialValidation(db: Db) {
             and(
               eq(companySecretBindings.companyId, companyId),
               eq(companySecretBindings.targetType, "tool_connection"),
-              inArray(companySecretBindings.secretId, nonOwnedCompanySecretIds),
+              inUuidArray(companySecretBindings.secretId, nonOwnedCompanySecretIds),
             ),
           );
-        const alreadyBoundToConnection = new Set(connectionBindings.map((row) => row.secretId));
+        const alreadyBoundToConnection = new Set(
+          connectionBindings.map((row) => row.secretId.toLowerCase()),
+        );
         if (nonOwnedCompanySecretIds.every((id) => alreadyBoundToConnection.has(id))) {
           return;
         }

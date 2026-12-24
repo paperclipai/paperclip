@@ -204,12 +204,12 @@ describeDatabase("createConnectionCredentialValidation caller secret authorizati
         memberships: [{ companyId, membershipRole: role, status: "active" }],
       },
       responsibleUserId: userId,
-      resource: { type: "company", companyId },
+      resource: { type: "connection_management", companyId },
       workContext: { runId: null, issueId: null, projectId: null },
       decision: {
         allowed: true,
         action: "tools:manage_connections",
-        reason: "allow_test",
+        reason: "allow_company_member",
         explanation: "Allowed by test fixture.",
       },
       audit: {
@@ -236,12 +236,12 @@ describeDatabase("createConnectionCredentialValidation caller secret authorizati
         source: "agent_jwt",
       },
       responsibleUserId,
-      resource: { type: "company", companyId },
+      resource: { type: "connection_management", companyId },
       workContext: { runId: null, issueId: null, projectId: null },
       decision: {
         allowed: true,
         action: "tools:manage_connections",
-        reason: "allow_test",
+        reason: "allow_company_agent",
         explanation: "Allowed by test fixture.",
       },
       audit: {
@@ -309,10 +309,17 @@ describeDatabase("createConnectionCredentialValidation caller secret authorizati
       }),
     ).resolves.toBeUndefined();
 
-    // Fail-closed for omitted or plugin actors; explicit system actor allowed
+    // Uppercase UUID input is normalized to match Postgres lowercase UUIDs
+    await expect(
+      assertSecretRefs(f.companyId, [{ secretId: f.aliceCompanySecret.id.toUpperCase() }], {
+        managementContext: makeBoardManagementContext(f.companyId, f.aliceId, "operator"),
+      }),
+    ).resolves.toBeUndefined();
+
+    // Fail-closed for non-board/non-agent/non-system plugin actors; internal/system calls allowed
     await expect(
       assertSecretRefs(f.companyId, [{ secretId: f.aliceCompanySecret.id }]),
-    ).rejects.toMatchObject({ status: 403 });
+    ).resolves.toBeUndefined();
     await expect(
       assertSecretRefs(f.companyId, [{ secretId: f.aliceCompanySecret.id }], {
         actor: { actorType: "plugin", actorId: "plugin-1" },

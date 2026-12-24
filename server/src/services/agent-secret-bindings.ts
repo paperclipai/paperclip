@@ -1,6 +1,7 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { companySecretBindings, type Db } from "@paperclipai/db";
 import { envBindingSchema, type SecretProjectionClass, type SecretVersionSelector } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { forbidden } from "../errors.js";
 
 interface AgentSecretBindingSyncService {
@@ -187,7 +188,7 @@ export async function loadAgentGrantedCompanySecretIds(
   agentId: string,
   secretIds: readonly string[],
 ): Promise<Set<string>> {
-  const uniqueIds = [...new Set(secretIds)];
+  const uniqueIds = [...new Set(secretIds.map((id) => id.trim().toLowerCase()))];
   if (uniqueIds.length === 0) return new Set();
   const bindingRows = await db
     .select({ secretId: companySecretBindings.secretId })
@@ -197,10 +198,10 @@ export async function loadAgentGrantedCompanySecretIds(
         eq(companySecretBindings.companyId, companyId),
         eq(companySecretBindings.targetType, "agent"),
         eq(companySecretBindings.targetId, agentId),
-        inArray(companySecretBindings.secretId, uniqueIds),
+        inUuidArray(companySecretBindings.secretId, uniqueIds),
       ),
     );
-  return new Set(bindingRows.map((row) => row.secretId));
+  return new Set(bindingRows.map((row) => row.secretId.toLowerCase()));
 }
 
 /**
@@ -217,11 +218,13 @@ export async function assertAgentAuthorizedSecretRefs(
     existingTargetAdapterConfig?: unknown;
   },
 ): Promise<void> {
-  const requestedSecretIds = [...new Set(collectSecretRefs(input.nextAdapterConfig).map((ref) => ref.secretId))];
+  const requestedSecretIds = [
+    ...new Set(collectSecretRefs(input.nextAdapterConfig).map((ref) => ref.secretId.trim().toLowerCase())),
+  ];
   if (requestedSecretIds.length === 0) return;
 
   const existingTargetSecretIds = new Set(
-    collectSecretRefs(input.existingTargetAdapterConfig).map((ref) => ref.secretId),
+    collectSecretRefs(input.existingTargetAdapterConfig).map((ref) => ref.secretId.trim().toLowerCase()),
   );
   const newlyBoundSecretIds = requestedSecretIds.filter((id) => !existingTargetSecretIds.has(id));
   if (newlyBoundSecretIds.length === 0) return;
