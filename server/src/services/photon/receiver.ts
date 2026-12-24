@@ -116,8 +116,10 @@ export class PhotonReceiver {
   /** Exposed for deterministic recovery tests, never an external route. */
   catchUp(): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    const reading = this.catchUpOwned(); this.reads.add(reading);
-    void reading.finally(() => this.reads.delete(reading)).catch(() => {});
+    const reading = this.catchUpOwned();
+    const settled = reading.then(() => undefined, () => undefined);
+    this.reads.add(settled);
+    void settled.finally(() => this.reads.delete(settled));
     return reading;
   }
   private async catchUpOwned(): Promise<void> {

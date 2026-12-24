@@ -15,8 +15,14 @@ import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from
 import { toolAccessService } from "../services/tool-access.js";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companyMemberships, instanceUserRoles, projectAccessMembers } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers } from "@paperclipai/db";
 import { inArray } from "drizzle-orm";
+import {
+  autoUnassignLowTrustAssignees,
+  findPrivateSubtreeIssueIdsForProjects,
+  isAgentPositivelyLowTrust,
+  promoteQuarantinedSourceTrustForIssues,
+} from "../services/low-trust-privacy.js";
 import {
   addProjectAccessMemberSchema,
   createProjectSchema,
@@ -729,14 +735,53 @@ export function projectRoutes(db: Db) {
       res.status(422).json({ error: "Project access member must belong to this company" });
       return;
     }
-    await ensureProjectAccessMember(db, { companyId: project.companyId, projectId: project.id, subjectType, subjectId });
+    const actor = getActorInfo(req);
+    const addingStandardTrustAgentToPrivateProject =
+      project.visibility === "private" &&
+      subjectType === "agent" &&
+      !(await isAgentPositivelyLowTrust(db, project.companyId, subjectId));
+    await db.transaction(async (tx) => {
+      await ensureProjectAccessMember(tx as unknown as Db, {
+        companyId: project.companyId,
+        projectId: project.id,
+        subjectType,
+        subjectId,
+      });
+      if (addingStandardTrustAgentToPrivateProject) {
+        const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
+          tx,
+          project.companyId,
+          [project.id],
+        );
+        if (affectedIssueIds.length > 0) {
+          await autoUnassignLowTrustAssignees(
+            tx,
+            project.companyId,
+            affectedIssueIds,
+            {
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              agentId: actor.agentId,
+              runId: actor.runId,
+              agentApiKeyId: actor.agentApiKeyId,
+              reason: "project_access_member_added",
+            },
+          );
+          await promoteQuarantinedSourceTrustForIssues(
+            tx,
+            project.companyId,
+            affectedIssueIds,
+            { actorType: actor.actorType, actorId: actor.actorId },
+          );
+        }
+      }
+    });
     const rows = await db.select().from(projectAccessMembers).where(and(
       eq(projectAccessMembers.projectId, project.id),
       eq(projectAccessMembers.subjectType, subjectType),
       eq(projectAccessMembers.subjectId, subjectId),
     ));
     const [member] = await enrichProjectAccessMembers(rows);
-    const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: project.companyId,
       actorType: actor.actorType,

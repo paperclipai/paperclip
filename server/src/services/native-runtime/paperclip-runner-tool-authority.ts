@@ -73,6 +73,11 @@ import { pipeline } from "node:stream/promises";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
+import {
+  assertLowTrustTaskCreationAllowed,
+  assertLowTrustTaskUpdateAllowed,
+  assertLowTrustTaskWriteAllowed,
+} from "../low-trust-privacy.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
@@ -3487,6 +3492,17 @@ export class PaperclipRunnerToolAuthority {
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy },
       });
       if (trust.kind === "denied") throw forbidden(trust.detail);
+      await assertLowTrustTaskCreationAllowed(
+        tx,
+        this.binding.companyId,
+        {
+          rawVisibility: input.visibility,
+          assigneeAgentId,
+          parentId: parentIssueId,
+          projectId,
+        },
+        { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+      );
       const createExecutionPolicy =
         input.requiredQualityReview !== undefined
           ? normalizeIssueExecutionPolicy({
@@ -3564,6 +3580,18 @@ export class PaperclipRunnerToolAuthority {
       const resolvedChannel = authorizedChannel
         ? await materializeRunnerTaskChannel(tx, this.binding.companyId, channelActor, authorizedChannel)
         : null;
+      if (resolvedChannel) {
+        await assertLowTrustTaskCreationAllowed(
+          tx,
+          this.binding.companyId,
+          {
+            rawVisibility: input.visibility,
+            projectId,
+            channelId: resolvedChannel.id,
+          },
+          { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+        );
+      }
       let deduplicated = false;
       const issueId = randomUUID();
       const createInput = {
@@ -3573,6 +3601,7 @@ export class PaperclipRunnerToolAuthority {
         workspaceSelectionActor: this.#privacyActor(context.run),
         ...(createExecutionPolicy !== undefined ? { executionPolicy: createExecutionPolicy } : {}),
         ...(trust.kind === "low_trust_review" ? {
+          visibility: "private" as const,
           sourceTrust: buildLowTrustSourceTrust({ issueId, runId: this.binding.runId, agentId: this.binding.agentId }),
         } : {}),
         initialPlan: nullableProviderId(input.initialPlan),
@@ -3886,6 +3915,13 @@ export class PaperclipRunnerToolAuthority {
         if (run && ["running", "queued", "scheduled_retry"].includes(run.status)) throw new Error("paperclip_runner_reassignment_stop_unconfirmed");
       }
       const changed = target.assigneeAgentId !== assigneeAgentId || target.assigneeUserId !== assigneeUserId;
+      await assertLowTrustTaskUpdateAllowed(
+        tx,
+        this.binding.companyId,
+        target,
+        { assigneeAgentId },
+        { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+      );
       await assertReassignmentComment(tx, target);
       const updated = changed ? await issueService(tx).update(taskId, {
         companyGuard: this.binding.companyId, assigneeAgentId, assigneeUserId,
@@ -3948,7 +3984,16 @@ export class PaperclipRunnerToolAuthority {
     // Use the shared title receipt so native and HTTP retries have the same
     // identity and cannot overwrite a later user edit when switching surfaces.
     const receipt = await this.db.transaction(async (tx) => {
-      await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+      const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+      if (!receiptOnly) {
+        await assertLowTrustTaskWriteAllowed(
+          tx as unknown as Db,
+          this.binding.companyId,
+          context.issue,
+          { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+          { lockForUpdate: true },
+        );
+      }
       const actor = {
         actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId,
       } as const;
@@ -3979,6 +4024,12 @@ export class PaperclipRunnerToolAuthority {
         eq(issues.id, targetId), eq(issues.companyId, this.binding.companyId),
       )).for("update", { noWait: true });
       if (!target) throw notFound("Task not found");
+      await assertLowTrustTaskWriteAllowed(
+        tx,
+        this.binding.companyId,
+        target,
+        { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+      );
       const actor = this.#privacyActor(context.run);
       const access = authorizationService(tx);
       for (const action of ["issue:read", "issue:mutate"] as const) {
@@ -4706,6 +4757,15 @@ export class PaperclipRunnerToolAuthority {
           tx as unknown as Db,
         );
         assertNativeSkillTestTool(this.#apiScope(context), operationId);
+        if (effect !== null && operationId !== "create_task" && operationId !== "reassign_task") {
+          await assertLowTrustTaskWriteAllowed(
+            tx as unknown as Db,
+            this.binding.companyId,
+            context.issue,
+            { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+            { lockForUpdate: true },
+          );
+        }
         const isFilePreparation =
           operationId === "register_deliverable" ||
           operationId === REUSE_CHAT_ATTACHMENT_TOOL_NAME;

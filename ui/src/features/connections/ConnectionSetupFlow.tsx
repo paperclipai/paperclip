@@ -24,7 +24,7 @@ import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
-import { connectionInstructionsConfig } from "@paperclipai/shared";
+import { connectionInstructionsConfig, normalizeCatalogAppSlug } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
@@ -261,14 +261,14 @@ export function requestedConnectionEntry(input: {
   const application = input.applications.find(
     (candidate) => candidate.id === input.reconnectConnection?.applicationId,
   );
-  if (appApplicationSourceSlug(application) !== input.requestedAppKey) return null;
+  if (!application || !retainedApplicationMatches(application, input.reconnectConnection, input.requestedAppKey)) return null;
   return getConnectableAppDefinition(input.requestedAppKey);
 }
 
 // AI accounts saved before their provider had its own catalog entry stay on
 // the earlier application, so their AI metadata also identifies the source.
 function retainedApplicationMatches(application: ToolApplication, connection: ToolConnection, requestedAppKey: string) {
-  return appApplicationSourceSlug(application) === requestedAppKey
+  return normalizeCatalogAppSlug(appApplicationSourceSlug(application)) === requestedAppKey
     || aiConnectionSourceSlug(connection) === requestedAppKey;
 }
 
@@ -289,7 +289,7 @@ export function retainedResumeMatches(input: {
     && resumeConnection.applicationId === resumeApplication.id
     && resumeConnection.companyId === resumeApplication.companyId
     && retainedApplicationMatches(resumeApplication, resumeConnection, requestedAppKey)
-    && appConnectionSourceSlug(resumeConnection) === requestedAppKey,
+    && normalizeCatalogAppSlug(appConnectionSourceSlug(resumeConnection)) === requestedAppKey,
   );
 }
 
@@ -641,7 +641,8 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const { selectedCompanyId } = useCompany();
   const availability = useConnectorAvailability();
   const interactionId = props.interactionId || searchParams.get("intent") || undefined;
-  const source = (props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey"))?.trim() || undefined;
+  const rawSource = (props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey"))?.trim() || undefined;
+  const source = normalizeCatalogAppSlug(rawSource) || undefined;
   const draftId = useMemo(() => {
     if (interactionId && isRemoteMcpConnectorId(source)) {
       try { return sessionStorage.getItem(`paperclip:mcp-intent-draft:${selectedCompanyId}:${interactionId}`); } catch { /* Storage may be disabled. */ }
@@ -658,7 +659,7 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const application = applications.data?.applications.find(item => item.id === (retained?.applicationId ?? props.configuredConnection?.applicationId));
   const persistedDefinition = application?.applicationKey != null
     ? getAppDefinitionForApplicationKey(application.applicationKey)
-    : getConnectableAppDefinition(String(retained?.config?.sourceTemplateKey ?? ""));
+    : getAppDefinitionForApplicationKey(String(retained?.config?.sourceTemplateKey ?? ""));
   const gatedDefinitions = [persistedDefinition, requestedDefinition].filter(app => app?.experimentalFeatureKey);
   const existingView = useQueryView(existing);
   const provider = source || existing.data?.config?.sourceTemplateKey;
@@ -715,7 +716,7 @@ function StandardConnectionSetupFlow({
   }, [host, routeNavigate]);
   const routeParams = useParams<{ appKey?: string }>();
   const { selectedCompany, selectedCompanyId } = useCompany();
-  const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
+  const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
@@ -1304,11 +1305,11 @@ function StandardConnectionSetupFlow({
   // Generic custom URLs remain usable without selecting a hidden provider.
   const visibleGalleryApps = useMemo(
     () => (galleryQuery.data?.apps ?? []).filter((app) => connectorAvailability.enabled(app)).filter((app) =>
-      chatProviderVisible(app.slug, chatConnectorsEnabled) ||
+      chatProviderVisible(app.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled) ||
       !app.methods.some((method) => method.purpose === "channel") ||
       appSupportsToolCatalogSetup(app),
     ),
-    [galleryQuery.data, chatConnectorsEnabled, connectorAvailability.enabled],
+    [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, connectorAvailability.enabled],
   );
   const cloudInstance = useCloudInstance();
   const bundledRequestedDefinition = requestedAppKey

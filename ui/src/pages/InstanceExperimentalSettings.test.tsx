@@ -184,4 +184,79 @@ describe("InstanceExperimentalSettings", () => {
     expect(toggle?.disabled).toBe(true);
     expect(toggle?.getAttribute("aria-checked")).toBe("false");
   });
+
+  it("renders Microsoft Teams Bot off by default and persists enableMicrosoftTeamsBot toggles", async () => {
+    let current = instanceExperimentalSettingsSchema.parse({});
+    getExperimentalMock.mockImplementation(async () => current);
+    updateExperimentalMock.mockImplementation(async (patch: Partial<typeof current>) => {
+      current = { ...current, ...patch };
+      return current;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <InstanceExperimentalSettings />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const card = container.querySelector("#experimental-enableMicrosoftTeamsBot");
+    expect(card).not.toBeNull();
+    expect(card?.textContent).toContain("Microsoft Teams Bot");
+
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Toggle Microsoft Teams Bot experimental setting"]',
+    );
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+    expect(toggle?.disabled).toBe(false);
+
+    await act(async () => {
+      toggle!.click();
+    });
+    await flushReact();
+
+    expect(updateExperimentalMock).toHaveBeenCalledTimes(1);
+    expect(updateExperimentalMock).toHaveBeenCalledWith({ enableMicrosoftTeamsBot: true });
+    expect(toggle?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("renders Microsoft Teams Bot locked when managed by Paperclip Cloud", async () => {
+    const initial = {
+      ...instanceExperimentalSettingsSchema.parse({ enableMicrosoftTeamsBot: false }),
+      managedKeys: {
+        enableMicrosoftTeamsBot: { managed: true as const, managedBy: "paperclip-cloud" as const },
+      },
+    };
+    getExperimentalMock.mockResolvedValue(initial);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <InstanceExperimentalSettings />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const card = container.querySelector("#experimental-enableMicrosoftTeamsBot");
+    expect(card?.textContent).toContain("Managed by Paperclip Cloud");
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Toggle Microsoft Teams Bot experimental setting"]',
+    );
+    expect(toggle?.disabled).toBe(true);
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+  });
 });
