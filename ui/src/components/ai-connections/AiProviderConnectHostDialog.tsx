@@ -394,6 +394,7 @@ export function AiProviderConnectHostDialog() {
   const [lastBinding, setLastBinding] = useState<{
     binding: ConnectableAiBinding;
     antigravityCandidateModel?: string;
+    priorApplyResult?: ApplyAiProviderAgentsResult;
   } | null>(null);
   const requestIdRef = useRef(0);
   const phaseRef = useRef<DialogPhase>(phase);
@@ -444,11 +445,18 @@ export function AiProviderConnectHostDialog() {
     expectedRequestId: number,
     activeRequest: ConnectAiProviderEventDetail,
     binding: ConnectableAiBinding,
-    context: { antigravityCandidateModel?: string } = {},
+    context: {
+      antigravityCandidateModel?: string;
+      priorApplyResult?: ApplyAiProviderAgentsResult;
+    } = {},
   ) => {
     if (requestIdRef.current !== expectedRequestId) return;
     const companyId = activeRequest.companyId;
-    setLastBinding({ binding, antigravityCandidateModel: context.antigravityCandidateModel });
+    setLastBinding({
+      binding,
+      antigravityCandidateModel: context.antigravityCandidateModel,
+      priorApplyResult: context.priorApplyResult,
+    });
     void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
 
@@ -462,8 +470,8 @@ export function AiProviderConnectHostDialog() {
     setPhase("applying");
     setErrorMessage(null);
     try {
-      let applyResult: ApplyAiProviderAgentsResult | undefined;
-      if (shouldApplyToAgents && activeRequest.agentIds) {
+      let applyResult: ApplyAiProviderAgentsResult | undefined = context.priorApplyResult;
+      if (!applyResult && shouldApplyToAgents && activeRequest.agentIds) {
         applyResult = await applyBindingToAgents({
           companyId,
           agentIds: activeRequest.agentIds,
@@ -472,6 +480,11 @@ export function AiProviderConnectHostDialog() {
           antigravityCandidateModel: context.antigravityCandidateModel,
         });
         if (requestIdRef.current !== expectedRequestId) return;
+        setLastBinding({
+          binding,
+          antigravityCandidateModel: context.antigravityCandidateModel,
+          priorApplyResult: applyResult,
+        });
       }
       const result = activeRequest.onConnected
         ? applyResult
@@ -618,6 +631,7 @@ export function AiProviderConnectHostDialog() {
                   onClick={() => {
                     void runOnConnected(requestState.id, request, lastBinding.binding, {
                       antigravityCandidateModel: lastBinding.antigravityCandidateModel,
+                      priorApplyResult: lastBinding.priorApplyResult,
                     });
                   }}
                 >

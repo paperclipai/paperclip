@@ -1,5 +1,6 @@
 import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
 import {
+  ADAPTER_AGNOSTIC_KEYS,
   ANTIGRAVITY_API_KEY_DEFAULT_MODEL,
   agentHarnessType,
   isAiRoutingCompatible,
@@ -196,14 +197,6 @@ const DEFAULT_OPENROUTER_MODEL = "openrouter/anthropic/claude-sonnet-4.6";
 const DEFAULT_COPILOT_MODEL = "gpt-5.6-luna";
 const ACPX_MODEL_DISCOVERY_TIMEOUT_MS = 3_000;
 
-const PROVIDER_SPECIFIC_ADAPTER_KEYS = new Set([
-  "model",
-  "provider",
-  "acpxAgent",
-  "engine",
-  "opencodePermissionMode",
-]);
-
 const INSTRUCTION_LOCATION_ADAPTER_KEYS = new Set([
   "instructionsFilePath",
   "agentsMdPath",
@@ -211,6 +204,10 @@ const INSTRUCTION_LOCATION_ADAPTER_KEYS = new Set([
   "instructionsBundleMode",
   "instructionsEntryFile",
 ]);
+
+const SHARED_MIGRATION_ADAPTER_KEYS = new Set<string>(
+  ADAPTER_AGNOSTIC_KEYS.filter((key) => !INSTRUCTION_LOCATION_ADAPTER_KEYS.has(key)),
+);
 
 async function discoverAcpxModelWithTimeout(input: {
   companyId: string;
@@ -359,17 +356,15 @@ export async function buildAgentUpdateForAiBinding(input: {
     isPlainRecord(existingConfig.env) &&
     Object.keys(existingConfig.env).length > 0;
 
-  // Preserve non-provider, non-instruction settings (like cwd, promptTemplate,
-  // and unrelated env vars) while omitting instruction-location keys so Core's
-  // PATCH route keeps managed instructions intact without requiring
-  // instructions-path permissions.
+  // Preserve only adapter-agnostic shared settings (ADAPTER_AGNOSTIC_KEYS minus
+  // instruction-location keys) so previous-provider fields like `command` or
+  // `extraArgs` never leak into the new provider, while Core's PATCH route
+  // keeps managed instructions intact without requiring instructions-path
+  // permissions.
   const preservedExisting: Record<string, unknown> = {};
   if (existingConfig) {
     for (const [key, value] of Object.entries(existingConfig)) {
-      if (
-        INSTRUCTION_LOCATION_ADAPTER_KEYS.has(key) ||
-        PROVIDER_SPECIFIC_ADAPTER_KEYS.has(key)
-      ) {
+      if (!SHARED_MIGRATION_ADAPTER_KEYS.has(key)) {
         continue;
       }
       preservedExisting[key] = value;

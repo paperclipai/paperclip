@@ -778,5 +778,113 @@ describe("AiProviderConnectHostDialog", () => {
     });
     expect(pluginPatch.adapterType).toBe("hermes_local");
     expect(pluginPatch.adapterConfig.model).toBe("hermes/default");
+
+    // Switching from Codex with provider-owned fields (command, extraArgs) to
+    // OpenRouter drops provider-owned settings while preserving shared keys (cwd).
+    const openRouterPatch = await buildAgentUpdateForAiBinding({
+      companyId: "company-1",
+      agent: {
+        defaultEnvironmentId: "env-1",
+        adapterConfig: {
+          command: "codex",
+          extraArgs: ["--foo"],
+          cwd: "/repo",
+          model: "gpt-6-luna",
+        },
+        runtimeConfig: {},
+      },
+      binding: {
+        provider: "openrouter",
+        method: "api_key",
+        mode: "shared",
+        connectionId: "conn-or",
+        grantId: "grant-or",
+      },
+    });
+    expect(openRouterPatch.adapterType).toBe("opencode_local");
+    expect(openRouterPatch.adapterConfig.cwd).toBe("/repo");
+    expect(openRouterPatch.adapterConfig.command).toBeUndefined();
+    expect(openRouterPatch.adapterConfig.extraArgs).toBeUndefined();
+  });
+
+  it("reuses the already-applied agent result when retrying a failed onConnected callback", async () => {
+    await renderDialog();
+
+    let attempts = 0;
+    const onConnected = vi.fn(async (_binding, applyResult) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("Transient refresh failure");
+      }
+      return {
+        title: "Model provider connected",
+        description: `Recovered ${applyResult?.migratedAgentNames.join(", ")}`,
+      };
+    });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+            applyToAgents: true,
+            onlyIfConnectionId: "conn-starter",
+            onConnected,
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    const claudeTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      claudeTile!.click();
+    });
+    const completeBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Complete Auth"),
+    );
+    await act(async () => {
+      completeBtn!.click();
+    });
+    await flushQueries();
+
+    expect(mockAgentsUpdate).toHaveBeenCalledTimes(1);
+    expect(mockAgentsResetSession).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain("Transient refresh failure");
+
+    // Simulate the agent now being on the new connection; Retry must reuse the
+    // saved apply result without re-updating or losing the migrated agent list.
+    mockAgentsList.mockResolvedValue([
+      {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Ada",
+        status: "idle",
+        runtimeConfig: { aiConnection: { connectionId: "conn-new-1" } },
+      },
+    ]);
+    const retryBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Try again"),
+    );
+    await act(async () => {
+      retryBtn!.click();
+    });
+    await flushQueries();
+
+    expect(mockAgentsUpdate).toHaveBeenCalledTimes(1);
+    expect(mockAgentsResetSession).toHaveBeenCalledTimes(1);
+    expect(onConnected).toHaveBeenLastCalledWith(
+      expect.objectContaining({ connectionId: "conn-new-1" }),
+      {
+        applied: true,
+        migratedCount: 1,
+        migratedAgentNames: ["Ada"],
+        failedAgents: [],
+      },
+    );
+    expect(document.body.textContent).toContain("Recovered Ada");
   });
 });
