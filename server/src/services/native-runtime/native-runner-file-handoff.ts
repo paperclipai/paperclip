@@ -29,7 +29,9 @@ import {
 
 import {
   isAllowedContentType,
+  isVideoAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeUploadAttachmentContentType,
 } from "../../attachment-types.js";
 import { getStorageService } from "../../storage/index.js";
@@ -708,6 +710,76 @@ async function writeStagedAttachment(input: {
   readonly destination: string;
   readonly body: Buffer;
 }): Promise<{ readonly relativePath: string; cleanup(): Promise<void> }> {
+  return writeStagedAttachmentStream({
+    workspaceRoot: input.workspaceRoot,
+    destination: input.destination,
+    expectedByteSize: input.body.length,
+    writeToHandle: async (handle) => {
+      await handle.write(input.body, 0, input.body.length, 0);
+    },
+  });
+}
+
+async function streamStagedAttachment(input: {
+  readonly storage: StorageService;
+  readonly companyId: string;
+  readonly objectKey: string;
+  readonly expectedByteSize: number;
+  readonly expectedSha256: string;
+  readonly maxBytes: number;
+  readonly workspaceRoot: string;
+  readonly destination: string;
+}): Promise<{ readonly relativePath: string; cleanup(): Promise<void> }> {
+  if (input.expectedByteSize < 1 || input.expectedByteSize > input.maxBytes) {
+    throw new Error("paperclip_runner_attachment_staging_size_denied");
+  }
+  return writeStagedAttachmentStream({
+    workspaceRoot: input.workspaceRoot,
+    destination: input.destination,
+    expectedByteSize: input.expectedByteSize,
+    writeToHandle: async (handle) => {
+      const object = await input.storage.getObject(input.companyId, input.objectKey);
+      const hash = createHash("sha256");
+      let offset = 0;
+      try {
+        for await (const chunk of object.stream) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (offset + buffer.length > input.maxBytes || offset + buffer.length > input.expectedByteSize) {
+            object.stream.destroy();
+            throw new Error("paperclip_runner_attachment_staging_size_mismatch");
+          }
+          let written = 0;
+          while (written < buffer.length) {
+            const { bytesWritten } = await handle.write(
+              buffer,
+              written,
+              buffer.length - written,
+              offset + written,
+            );
+            written += bytesWritten;
+          }
+          hash.update(buffer);
+          offset += buffer.length;
+        }
+      } finally {
+        object.stream.destroy();
+      }
+      if (
+        offset !== input.expectedByteSize ||
+        hash.digest("hex") !== input.expectedSha256.toLowerCase()
+      ) {
+        throw new Error("paperclip_runner_attachment_staging_integrity_mismatch");
+      }
+    },
+  });
+}
+
+async function writeStagedAttachmentStream(input: {
+  readonly workspaceRoot: string;
+  readonly destination: string;
+  readonly expectedByteSize: number;
+  readonly writeToHandle: (handle: Awaited<ReturnType<typeof open>>) => Promise<void>;
+}): Promise<{ readonly relativePath: string; cleanup(): Promise<void> }> {
   // Keep user filenames and attachment ids out of the persistent workspace.
   // The current-run prompt carries that metadata while this opaque inode is
   // truncated through its held descriptor at the end of the runner turn.
@@ -746,7 +818,7 @@ async function writeStagedAttachment(input: {
     }
     safeToClear = true;
     await handle.truncate(0);
-    await handle.write(input.body, 0, input.body.length, 0);
+    await input.writeToHandle(handle);
     await handle.sync();
     const after = await handle.stat();
     const pathAfter = await lstat(input.destination);
@@ -755,7 +827,7 @@ async function writeStagedAttachment(input: {
       path.relative(input.workspaceRoot, input.destination),
     );
     if (
-      after.size !== input.body.length ||
+      after.size !== input.expectedByteSize ||
       after.nlink !== 1 ||
       pathAfter.isSymbolicLink() ||
       !sameFileIdentity(after, pathAfter) ||
@@ -1135,16 +1207,29 @@ export async function stageNativeRunnerWakeAttachments(input: {
           continue;
         }
         if (!workspaceRoot && !input.stageRemoteAttachment) throw new Error("attachment download unavailable");
-        const body = await readBoundedStorageObject({
-          storage,
-          companyId: input.binding.companyId,
-          objectKey: row.objectKey,
-          expectedByteSize: row.byteSize,
-          expectedSha256: row.sha256,
-        });
-        const written = workspaceRoot
-          ? await writeStagedAttachment({ workspaceRoot, destination: stagingDestinations[selectionIndex]!, body })
-          : await input.stageRemoteAttachment!({ body, contentType: row.contentType }).then(stage => ({ relativePath: stage.workspaceRelativePath, cleanup: stage.cleanup }));
+        const written = workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_ATTACHMENT_BYTES
+          ? await streamStagedAttachment({
+              storage,
+              companyId: input.binding.companyId,
+              objectKey: row.objectKey,
+              expectedByteSize: row.byteSize,
+              expectedSha256: row.sha256,
+              maxBytes: MAX_VIDEO_ATTACHMENT_BYTES,
+              workspaceRoot,
+              destination: stagingDestinations[selectionIndex]!,
+            })
+          : await (async () => {
+              const body = await readBoundedStorageObject({
+                storage,
+                companyId: input.binding.companyId,
+                objectKey: row.objectKey,
+                expectedByteSize: row.byteSize,
+                expectedSha256: row.sha256,
+              });
+              return workspaceRoot
+                ? writeStagedAttachment({ workspaceRoot, destination: stagingDestinations[selectionIndex]!, body })
+                : input.stageRemoteAttachment!({ body, contentType: row.contentType }).then(stage => ({ relativePath: stage.workspaceRelativePath, cleanup: stage.cleanup }));
+            })();
         cleanups.push(written.cleanup);
         staged.push({
           id: row.id,

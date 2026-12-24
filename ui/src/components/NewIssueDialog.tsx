@@ -245,7 +245,9 @@ export function clearCreateUploadReceipts(idempotencyKey: string) {
 }
 
 const MAX_FULL_HASH_BYTES = 2 * 1024 * 1024;
+const LEGACY_MAX_RECEIPT_BYTES = 10 * 1024 * 1024;
 const PARTIAL_HASH_SLICE_BYTES = 64 * 1024;
+const SLICE_RECEIPT_PREFIX = "slice-v1:";
 
 function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
   return new Promise<ArrayBuffer>((resolve, reject) => {
@@ -257,28 +259,67 @@ function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
   });
 }
 
+async function sha256Hex(payload: BufferSource): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", payload);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 async function computeStagedFileReceiptIdentity(stagedFile: StagedIssueFile): Promise<string | undefined> {
   if (!globalThis.crypto?.subtle) return undefined;
   try {
     const { file } = stagedFile;
-    let payload: BufferSource;
     if (file.size <= MAX_FULL_HASH_BYTES) {
-      payload = await readBlobAsArrayBuffer(file);
-    } else {
-      // Avoid allocating a full multi-megabyte ArrayBuffer in mobile browser RAM
-      // just to compute an idempotency receipt; sample bounded head+tail slices.
-      const head = new Uint8Array(await readBlobAsArrayBuffer(file.slice(0, PARTIAL_HASH_SLICE_BYTES)));
-      const tail = new Uint8Array(await readBlobAsArrayBuffer(file.slice(Math.max(0, file.size - PARTIAL_HASH_SLICE_BYTES))));
-      const combined = new Uint8Array(head.byteLength + tail.byteLength);
-      combined.set(head, 0);
-      combined.set(tail, head.byteLength);
-      payload = combined;
+      const hash = await sha256Hex(await readBlobAsArrayBuffer(file));
+      return JSON.stringify([stagedFileIdentity(stagedFile), hash]);
     }
-    const digest = await crypto.subtle.digest("SHA-256", payload);
-    const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-    return JSON.stringify([stagedFileIdentity(stagedFile), hash]);
+    // Avoid allocating a full multi-megabyte ArrayBuffer in mobile browser RAM
+    // just to compute an idempotency receipt; sample bounded head+tail slices.
+    const head = new Uint8Array(await readBlobAsArrayBuffer(file.slice(0, PARTIAL_HASH_SLICE_BYTES)));
+    const tail = new Uint8Array(await readBlobAsArrayBuffer(file.slice(Math.max(0, file.size - PARTIAL_HASH_SLICE_BYTES))));
+    const combined = new Uint8Array(head.byteLength + tail.byteLength);
+    combined.set(head, 0);
+    combined.set(tail, head.byteLength);
+    const hash = await sha256Hex(combined);
+    return JSON.stringify([stagedFileIdentity(stagedFile), `${SLICE_RECEIPT_PREFIX}${hash}`]);
   } catch {
     return undefined;
+  }
+}
+
+async function hasSavedUploadReceipt(
+  receipts: Set<string>,
+  stagedFile: StagedIssueFile,
+  identity: string | undefined,
+): Promise<boolean> {
+  if (identity && receipts.has(identity)) return true;
+  if (stagedFile.file.size <= MAX_FULL_HASH_BYTES || stagedFile.file.size > LEGACY_MAX_RECEIPT_BYTES) {
+    return false;
+  }
+  const fileKey = stagedFileIdentity(stagedFile);
+  let hasLegacyCandidate = false;
+  for (const entry of receipts) {
+    try {
+      const parsed = JSON.parse(entry) as unknown;
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        parsed[0] === fileKey &&
+        typeof parsed[1] === "string" &&
+        !parsed[1].startsWith(SLICE_RECEIPT_PREFIX)
+      ) {
+        hasLegacyCandidate = true;
+        break;
+      }
+    } catch {
+      // Ignore malformed legacy entries.
+    }
+  }
+  if (!hasLegacyCandidate || !globalThis.crypto?.subtle) return false;
+  try {
+    const legacyHash = await sha256Hex(await readBlobAsArrayBuffer(stagedFile.file));
+    return receipts.has(JSON.stringify([fileKey, legacyHash]));
+  } catch {
+    return false;
   }
 }
 
@@ -302,7 +343,7 @@ export async function addStagedFilesToIssue(input: {
     input.assertCurrentOwner?.();
     const identity = idempotencyKey ? await computeStagedFileReceiptIdentity(stagedFile) : undefined;
     input.assertCurrentOwner?.();
-    if (identity && receipts.has(identity)) continue;
+    if (await hasSavedUploadReceipt(receipts, stagedFile, identity)) continue;
     try {
       if (stagedFile.kind === "document") {
         const body = await stagedFile.file.text();

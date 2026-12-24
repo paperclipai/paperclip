@@ -10,6 +10,7 @@ describe("addStagedFilesToIssue", () => {
     vi.restoreAllMocks();
     clearCreateUploadReceipts("idem-large-video");
     clearCreateUploadReceipts("idem-failed-video");
+    clearCreateUploadReceipts("idem-legacy-resume");
   });
 
   it("hashes only bounded slices for large videos instead of reading the entire file into memory", async () => {
@@ -88,5 +89,30 @@ describe("addStagedFilesToIssue", () => {
         reason: "Attachment is larger than the 100 MB limit",
       },
     ]);
+  });
+
+  it("recognizes legacy full-file receipts when resuming a 2-10 MB upload after upgrade", async () => {
+    const uploadSpy = vi.spyOn(issuesApi, "uploadAttachment").mockResolvedValue({} as never);
+    const bytes = new Uint8Array(3 * 1024 * 1024);
+    bytes[0] = 0x55;
+    bytes[bytes.length - 1] = 0xaa;
+    const video = new File([bytes], "clip.mov", {
+      type: "video/quicktime",
+      lastModified: 1_700_000_000_000,
+    });
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const legacyHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const legacyIdentity = JSON.stringify([`attachment::clip.mov:${video.size}:${video.lastModified}`, legacyHash]);
+    localStorage.setItem("paperclip:issue-draft:create-uploads:idem-legacy-resume", JSON.stringify([legacyIdentity]));
+
+    const failures = await addStagedFilesToIssue({
+      companyId: "company-1",
+      issueId: "issue-1",
+      stagedFiles: [{ id: "video-1", file: video, kind: "attachment" }],
+      idempotencyKey: "idem-legacy-resume",
+    });
+
+    expect(failures).toEqual([]);
+    expect(uploadSpy).not.toHaveBeenCalled();
   });
 });
