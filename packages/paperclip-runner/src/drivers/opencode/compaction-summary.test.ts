@@ -101,8 +101,7 @@ async function runControlledOpenCodeTurn(
     await opened;
     options?.beforeStartTurn?.();
     await session.startTurn({
-      turnId: "turn-1",
-      message: { id: "msg-user-1", text: "Did you get access?" },
+      message: { role: "user", text: "Did you get access?" },
     });
     if (options?.whileRunning) {
       await options.whileRunning();
@@ -116,7 +115,7 @@ async function runControlledOpenCodeTurn(
     } catch {
       // Stream may already be closed.
     }
-    await session.close();
+    await session.close({ reason: "test_complete" });
     await rm(root, { recursive: true, force: true });
   }
 }
