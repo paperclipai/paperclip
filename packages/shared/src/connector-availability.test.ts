@@ -51,6 +51,12 @@ describe("connector availability", () => {
   });
 
   it("centralizes chat provider experimental gating so Microsoft Teams Bot never piggybacks on enableChatConnectors", () => {
+    for (const empty of [null, undefined, ""]) {
+      expect(chatProviderExperimentalFeatureKey(empty)).toBe("enableChatConnectors");
+      expect(isChatProviderEnabled(empty, {})).toBe(false);
+      expect(isChatProviderEnabled(empty, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(false);
+      expect(isChatProviderEnabled(empty, { enableChatConnectors: true })).toBe(true);
+    }
     for (const graduated of ["agentmail", "github", "github-code-review-bot", "speko"]) {
       expect(chatProviderExperimentalFeatureKey(graduated)).toBeNull();
       expect(isChatProviderEnabled(graduated, {})).toBe(true);

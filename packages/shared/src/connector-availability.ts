@@ -23,7 +23,8 @@ const DEDICATED_CHAT_PROVIDER_FEATURES: Readonly<Record<string, ExperimentalChat
 export function chatProviderExperimentalFeatureKey(
   providerOrSlug: string | null | undefined,
 ): ExperimentalChatFeatureKey | null {
-  if (!providerOrSlug || ALWAYS_ENABLED_CHAT_PROVIDERS.has(providerOrSlug)) return null;
+  if (!providerOrSlug) return "enableChatConnectors";
+  if (ALWAYS_ENABLED_CHAT_PROVIDERS.has(providerOrSlug)) return null;
   return DEDICATED_CHAT_PROVIDER_FEATURES[providerOrSlug] ?? "enableChatConnectors";
 }
 

@@ -12,8 +12,8 @@ export function useIssueChatBinding(companyId: string, issueId: string, skipExte
   });
   return {
     binding:
-      queryEnabled && chatProviderVisible(query.data?.provider, enabled, microsoftTeamsBotEnabled)
-        ? (query.data ?? null)
+      queryEnabled && query.data?.provider && chatProviderVisible(query.data.provider, enabled, microsoftTeamsBotEnabled)
+        ? query.data
         : null,
     isLoading: queryEnabled && query.isLoading,
   };
