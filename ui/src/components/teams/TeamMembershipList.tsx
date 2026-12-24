@@ -1,8 +1,18 @@
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { Lock, ShieldAlert, Users } from "lucide-react";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import type { TeamDefaultVisibility, TeamMemberRole } from "./types";
+
+function isPlainLeftClick(event: MouseEvent): boolean {
+  return (
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  );
+}
 
 export interface TeamMembershipItem {
   id: string;
@@ -49,23 +59,20 @@ export function TeamMembershipChip({
     </>
   );
 
-  if (onSelectTeam) {
-    return (
-      <a
-        href={href}
-        onClick={(event) => {
-          event.preventDefault();
-          onSelectTeam(team);
-        }}
-        className={chipClass}
-      >
-        {content}
-      </a>
-    );
-  }
-
   return (
-    <Link to={href} className={chipClass}>
+    <Link
+      to={href}
+      onClick={
+        onSelectTeam
+          ? (event) => {
+              if (!isPlainLeftClick(event)) return;
+              event.preventDefault();
+              onSelectTeam(team);
+            }
+          : undefined
+      }
+      className={chipClass}
+    >
       {content}
     </Link>
   );
@@ -106,25 +113,21 @@ export function TeamMembershipList({
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span>{emptyLabel}</span>
           {manageHref || onManageTeams ? (
-            onManageTeams ? (
-              <a
-                href={manageHref ?? "/company/settings/teams"}
-                onClick={(event) => {
-                  event.preventDefault();
-                  onManageTeams();
-                }}
-                className="text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
-              >
-                {manageLabel}
-              </a>
-            ) : (
-              <Link
-                to={manageHref ?? "/company/settings/teams"}
-                className="text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
-              >
-                {manageLabel}
-              </Link>
-            )
+            <Link
+              to={manageHref ?? "/company/settings/teams"}
+              onClick={
+                onManageTeams
+                  ? (event) => {
+                      if (!isPlainLeftClick(event)) return;
+                      event.preventDefault();
+                      onManageTeams();
+                    }
+                  : undefined
+              }
+              className="text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
+            >
+              {manageLabel}
+            </Link>
           ) : null}
         </div>
       ) : (

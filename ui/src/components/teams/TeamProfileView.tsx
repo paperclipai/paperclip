@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import {
   ArrowRight,
   CalendarClock,
@@ -54,7 +54,8 @@ export interface TeamProfileTask {
 export interface TeamProfileViewProps {
   team: TeamDetail;
   description?: string | null;
-  tasks?: TeamProfileTask[];
+  tasks?: TeamProfileTask[] | null;
+  sharedResourcesAvailable?: boolean;
   canManageSettings?: boolean;
   breakGlassContext?: TeamBreakGlassContext | null;
   settingsHref?: string;
@@ -66,6 +67,18 @@ export interface TeamProfileViewProps {
   onExitBreakGlass?: () => void;
   memberHref?: (member: TeamMember) => string;
   className?: string;
+}
+
+const INITIAL_VISIBLE_ROWS = 25;
+
+function isPlainLeftClick(event: MouseEvent): boolean {
+  return (
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  );
 }
 
 const RESOURCE_META: Record<TeamResourceKind, { label: string; Icon: typeof FolderKanban }> = {
@@ -129,7 +142,8 @@ function defaultMemberHref(member: TeamMember): string {
 export function TeamProfileView({
   team,
   description,
-  tasks = [],
+  tasks,
+  sharedResourcesAvailable = true,
   canManageSettings = true,
   breakGlassContext = null,
   settingsHref,
@@ -142,6 +156,21 @@ export function TeamProfileView({
   memberHref = defaultMemberHref,
   className,
 }: TeamProfileViewProps) {
+  const [visibleTaskCount, setVisibleTaskCount] = useState(INITIAL_VISIBLE_ROWS);
+  const [visibleResourceCount, setVisibleResourceCount] = useState(INITIAL_VISIBLE_ROWS);
+  const [visiblePeopleCount, setVisiblePeopleCount] = useState(INITIAL_VISIBLE_ROWS);
+  const [visibleAgentCount, setVisibleAgentCount] = useState(INITIAL_VISIBLE_ROWS);
+
+  useEffect(() => {
+    setVisibleTaskCount(INITIAL_VISIBLE_ROWS);
+    setVisibleResourceCount(INITIAL_VISIBLE_ROWS);
+    setVisiblePeopleCount(INITIAL_VISIBLE_ROWS);
+    setVisibleAgentCount(INITIAL_VISIBLE_ROWS);
+  }, [team.id]);
+
+  const tasksAvailable = Array.isArray(tasks);
+  const taskList = tasksAvailable ? tasks : [];
+
   const people = useMemo(
     () =>
       [...team.members]
@@ -159,17 +188,19 @@ export function TeamProfileView({
   );
 
   const activeTaskStats = useMemo(() => {
-    const blocked = tasks.filter((t) => t.status === "blocked").length;
-    const inReview = tasks.filter((t) => t.status === "in_review").length;
-    const inProgress = tasks.filter((t) => t.status === "in_progress").length;
+    if (!tasksAvailable) return "Unavailable";
+    const blocked = taskList.filter((t) => t.status === "blocked").length;
+    const inReview = taskList.filter((t) => t.status === "in_review").length;
+    const inProgress = taskList.filter((t) => t.status === "in_progress").length;
     const parts: string[] = [];
     if (blocked > 0) parts.push(`${blocked} blocked`);
     if (inReview > 0) parts.push(`${inReview} in review`);
     if (parts.length === 0 && inProgress > 0) parts.push(`${inProgress} in progress`);
-    return parts.join(" · ") || (tasks.length === 0 ? "No active tasks" : "On track");
-  }, [tasks]);
+    return parts.join(" · ") || (taskList.length === 0 ? "No active tasks" : "On track");
+  }, [tasksAvailable, taskList]);
 
   const resourceSummary = useMemo(() => {
+    if (!sharedResourcesAvailable) return "Unavailable";
     if (team.sharedResources.length === 0) return "Nothing shared yet";
     const counts = new Map<string, number>();
     for (const res of team.sharedResources) {
@@ -180,7 +211,11 @@ export function TeamProfileView({
       .slice(0, 3)
       .map(([kind, count]) => `${count} ${count === 1 ? kind : `${kind}s`}`)
       .join(" · ");
-  }, [team.sharedResources]);
+  }, [sharedResourcesAvailable, team.sharedResources]);
+
+  const spendAvailable =
+    (team.spentMonthlyCents !== undefined && team.spentMonthlyCents !== null) ||
+    (team.monthlyBudgetCents !== undefined && team.monthlyBudgetCents !== null);
 
   const budgetPercent =
     team.monthlyBudgetCents && team.monthlyBudgetCents > 0
@@ -190,13 +225,21 @@ export function TeamProfileView({
   const resolvedSettingsHref = settingsHref ?? `/company/settings/teams/${encodeURIComponent(team.id)}`;
   const totalMembers = people.length + agents.length;
 
+  const visibleTasks = taskList.slice(0, visibleTaskCount);
+  const remainingTasks = Math.max(0, taskList.length - visibleTasks.length);
+  const visibleResources = team.sharedResources.slice(0, visibleResourceCount);
+  const remainingResources = Math.max(0, team.sharedResources.length - visibleResources.length);
+  const visiblePeople = people.slice(0, visiblePeopleCount);
+  const remainingPeople = Math.max(0, people.length - visiblePeople.length);
+  const visibleAgents = agents.slice(0, visibleAgentCount);
+  const remainingAgents = Math.max(0, agents.length - visibleAgents.length);
+
   return (
     <div className={cn("mx-auto flex w-full max-w-5xl flex-col gap-8 pb-10", className)}>
       {breakGlassContext ? (
         <TeamBreakGlassBanner context={breakGlassContext} onExit={onExitBreakGlass} />
       ) : null}
 
-      {/* Header & At-a-glance stats */}
       <section className="flex flex-col gap-6 border-b border-border pb-7">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex min-w-0 flex-1 items-start gap-3.5">
@@ -234,27 +277,23 @@ export function TeamProfileView({
 
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             {canManageSettings ? (
-              onOpenSettings ? (
-                <Button asChild variant="outline" size="sm">
-                  <a
-                    href={resolvedSettingsHref}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      onOpenSettings();
-                    }}
-                  >
-                    <Settings className="size-3.5" aria-hidden="true" />
-                    Team settings
-                  </a>
-                </Button>
-              ) : (
-                <Button asChild variant="outline" size="sm">
-                  <Link to={resolvedSettingsHref}>
-                    <Settings className="size-3.5" aria-hidden="true" />
-                    Team settings
-                  </Link>
-                </Button>
-              )
+              <Button asChild variant="outline" size="sm">
+                <Link
+                  to={resolvedSettingsHref}
+                  onClick={
+                    onOpenSettings
+                      ? (event) => {
+                          if (!isPlainLeftClick(event)) return;
+                          event.preventDefault();
+                          onOpenSettings();
+                        }
+                      : undefined
+                  }
+                >
+                  <Settings className="size-3.5" aria-hidden="true" />
+                  Team settings
+                </Link>
+              </Button>
             ) : null}
             {onNewTask ? (
               <Button type="button" size="sm" onClick={onNewTask}>
@@ -273,44 +312,54 @@ export function TeamProfileView({
           />
           <StatCell
             label="Active tasks"
-            value={String(tasks.length)}
+            value={tasksAvailable ? String(taskList.length) : "—"}
             hint={activeTaskStats}
           />
           <StatCell
             label="Shared resources"
-            value={String(team.sharedResources.length)}
+            value={sharedResourcesAvailable ? String(team.sharedResources.length) : "—"}
             hint={resourceSummary}
           />
           <StatCell
             label="Monthly spend"
             value={
-              team.spentMonthlyCents !== undefined && team.spentMonthlyCents !== null
-                ? formatCents(team.spentMonthlyCents)
-                : "$0"
+              spendAvailable
+                ? formatCents(team.spentMonthlyCents ?? 0)
+                : "—"
             }
             hint={
-              team.monthlyBudgetCents
-                ? `${budgetPercent ?? 0}% of ${formatCents(team.monthlyBudgetCents)} cap`
-                : "No monthly cap"
+              !spendAvailable
+                ? "Unavailable"
+                : team.monthlyBudgetCents
+                  ? `${budgetPercent ?? 0}% of ${formatCents(team.monthlyBudgetCents)} cap`
+                  : "No monthly cap"
             }
-            barPercent={budgetPercent}
+            barPercent={spendAvailable ? budgetPercent : null}
           />
         </div>
       </section>
 
-      {/* Main operational content + Roster rail */}
       <div className="grid grid-cols-1 gap-10 lg:grid-cols-3">
-        {/* Main column: Active tasks + Shared resources */}
         <div className="space-y-9 lg:col-span-2">
           <section aria-label="Active tasks">
             <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
               <h2 className="text-sm font-semibold text-foreground">Active tasks</h2>
               <span className="count-badge text-xs text-muted-foreground tabular-nums">
-                {tasks.length}
+                {tasksAvailable ? taskList.length : "—"}
               </span>
             </div>
 
-            {tasks.length === 0 ? (
+            {!tasksAvailable ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 py-6 text-sm text-muted-foreground">
+                <span>Active team tasks are not available on this profile yet.</span>
+                {onNewTask ? (
+                  <Button type="button" variant="outline" size="sm" onClick={onNewTask}>
+                    <Plus className="size-3.5" aria-hidden="true" />
+                    New task
+                  </Button>
+                ) : null}
+              </div>
+            ) : taskList.length === 0 ? (
               <div className="flex flex-wrap items-center justify-between gap-3 py-6 text-sm text-muted-foreground">
                 <span>No active tasks for {team.name} yet.</span>
                 {onNewTask ? (
@@ -321,8 +370,9 @@ export function TeamProfileView({
                 ) : null}
               </div>
             ) : (
-              <ul className="divide-y divide-border">
-                {tasks.map((task) => {
+              <>
+                <ul className="divide-y divide-border">
+                  {visibleTasks.map((task) => {
                   const rowContent = (
                     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 py-3">
                       <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -384,7 +434,20 @@ export function TeamProfileView({
                     </li>
                   );
                 })}
-              </ul>
+                </ul>
+                {remainingTasks > 0 ? (
+                  <div className="pt-3">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setVisibleTaskCount((count) => count + INITIAL_VISIBLE_ROWS)}
+                    >
+                      Show more tasks ({remainingTasks} remaining)
+                    </Button>
+                  </div>
+                ) : null}
+              </>
             )}
           </section>
 
@@ -392,17 +455,22 @@ export function TeamProfileView({
             <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
               <h2 className="text-sm font-semibold text-foreground">Shared resources</h2>
               <span className="count-badge text-xs text-muted-foreground tabular-nums">
-                {team.sharedResources.length}
+                {sharedResourcesAvailable ? team.sharedResources.length : "—"}
               </span>
             </div>
 
-            {team.sharedResources.length === 0 ? (
+            {!sharedResourcesAvailable ? (
+              <p className="py-6 text-sm text-muted-foreground">
+                Shared resources for {team.name} are not available on this profile yet.
+              </p>
+            ) : team.sharedResources.length === 0 ? (
               <p className="py-6 text-sm text-muted-foreground">
                 No projects, connectors, or databases are shared with {team.name} yet.
               </p>
             ) : (
-              <ul className="divide-y divide-border">
-                {team.sharedResources.map((resource) => {
+              <>
+                <ul className="divide-y divide-border">
+                  {visibleResources.map((resource) => {
                   const meta = RESOURCE_META[resource.kind];
                   const Icon = meta.Icon;
                   const row = (
@@ -440,12 +508,26 @@ export function TeamProfileView({
                     </li>
                   );
                 })}
-              </ul>
+                </ul>
+                {remainingResources > 0 ? (
+                  <div className="pt-3">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        setVisibleResourceCount((count) => count + INITIAL_VISIBLE_ROWS)
+                      }
+                    >
+                      Show more resources ({remainingResources} remaining)
+                    </Button>
+                  </div>
+                ) : null}
+              </>
             )}
           </section>
         </div>
 
-        {/* Right rail: People + Agents roster */}
         <aside className="space-y-7 lg:col-span-1" aria-label="Team roster">
           <section aria-label="People">
             <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
@@ -458,62 +540,72 @@ export function TeamProfileView({
             {people.length === 0 ? (
               <p className="py-4 text-sm text-muted-foreground">No people in this team yet.</p>
             ) : (
-              <ul className="divide-y divide-border/70">
-                {people.map((person) => {
-                  const href = memberHref(person);
-                  const content = (
-                    <div className="flex items-center justify-between gap-2.5 py-2.5">
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <Avatar size="sm" aria-hidden="true">
-                          {person.avatarUrl ? <AvatarImage src={person.avatarUrl} alt="" /> : null}
-                          <AvatarFallback>
-                            {person.avatarInitials ?? deriveInitials(person.displayName)}
-                          </AvatarFallback>
-                        </Avatar>
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium text-foreground">
-                            {person.displayName}
-                          </div>
-                          {person.email ? (
-                            <div className="truncate text-xs text-muted-foreground">
-                              {person.email}
+              <>
+                <ul className="divide-y divide-border/70">
+                  {visiblePeople.map((person) => {
+                    const href = memberHref(person);
+                    const content = (
+                      <div className="flex items-center justify-between gap-2.5 py-2.5">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <Avatar size="sm" aria-hidden="true">
+                            {person.avatarUrl ? <AvatarImage src={person.avatarUrl} alt="" /> : null}
+                            <AvatarFallback>
+                              {person.avatarInitials ?? deriveInitials(person.displayName)}
+                            </AvatarFallback>
+                          </Avatar>
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-medium text-foreground">
+                              {person.displayName}
                             </div>
-                          ) : null}
+                            {person.email ? (
+                              <div className="truncate text-xs text-muted-foreground">
+                                {person.email}
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
+                        {person.role === "lead" ? (
+                          <span className="shrink-0 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-muted-foreground">
+                            Lead
+                          </span>
+                        ) : null}
                       </div>
-                      {person.role === "lead" ? (
-                        <span className="shrink-0 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-muted-foreground">
-                          Lead
-                        </span>
-                      ) : null}
-                    </div>
-                  );
+                    );
 
-                  return (
-                    <li key={person.id}>
-                      {onSelectMember ? (
-                        <a
-                          href={href}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            onSelectMember(person);
-                          }}
-                          className="block rounded-md px-1.5 -mx-1.5 no-underline transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          {content}
-                        </a>
-                      ) : (
+                    return (
+                      <li key={person.id}>
                         <Link
                           to={href}
+                          onClick={
+                            onSelectMember
+                              ? (event) => {
+                                  if (!isPlainLeftClick(event)) return;
+                                  event.preventDefault();
+                                  onSelectMember(person);
+                                }
+                              : undefined
+                          }
                           className="block rounded-md px-1.5 -mx-1.5 no-underline transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
                           {content}
                         </Link>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {remainingPeople > 0 ? (
+                  <div className="pt-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setVisiblePeopleCount((count) => count + INITIAL_VISIBLE_ROWS)}
+                    >
+                      Show more people ({remainingPeople} remaining)
+                    </Button>
+                  </div>
+                ) : null}
+              </>
             )}
           </section>
 
@@ -528,92 +620,97 @@ export function TeamProfileView({
             {agents.length === 0 ? (
               <p className="py-4 text-sm text-muted-foreground">No agents assigned to this team.</p>
             ) : (
-              <ul className="divide-y divide-border/70">
-                {agents.map((agent) => {
-                  const href = memberHref(agent);
-                  const isLowTrust = agent.trustLevel === "low_trust_review";
-                  const content = (
-                    <div className="flex items-center justify-between gap-2.5 py-2.5">
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <AgentAvatar
-                          agent={{
-                            id: agent.principalId,
-                            name: agent.displayName,
-                            appearance: agent.appearance,
-                          }}
-                          size={24}
-                        />
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium text-foreground">
-                            {agent.displayName}
-                          </div>
-                          {isLowTrust ? (
-                            <div className="flex items-center gap-1 text-xs text-warning">
-                              <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
-                              <span>Low-trust · Single team</span>
+              <>
+                <ul className="divide-y divide-border/70">
+                  {visibleAgents.map((agent) => {
+                    const href = memberHref(agent);
+                    const isLowTrust = agent.trustLevel === "low_trust_review";
+                    const content = (
+                      <div className="flex items-center justify-between gap-2.5 py-2.5">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <AgentAvatar
+                            agent={{
+                              id: agent.principalId,
+                              name: agent.displayName,
+                              appearance: agent.appearance,
+                            }}
+                            size={24}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-medium text-foreground">
+                              {agent.displayName}
                             </div>
-                          ) : null}
+                            {isLowTrust ? (
+                              <div className="flex items-center gap-1 text-xs text-warning">
+                                <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
+                                <span>Low-trust · Single team</span>
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
+                        {agent.role === "lead" ? (
+                          <span className="shrink-0 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-muted-foreground">
+                            Lead
+                          </span>
+                        ) : null}
                       </div>
-                      {agent.role === "lead" ? (
-                        <span className="shrink-0 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-muted-foreground">
-                          Lead
-                        </span>
-                      ) : null}
-                    </div>
-                  );
+                    );
 
-                  return (
-                    <li key={agent.id}>
-                      {onSelectMember ? (
-                        <a
-                          href={href}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            onSelectMember(agent);
-                          }}
-                          className="block rounded-md px-1.5 -mx-1.5 no-underline transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          {content}
-                        </a>
-                      ) : (
+                    return (
+                      <li key={agent.id}>
                         <Link
                           to={href}
+                          onClick={
+                            onSelectMember
+                              ? (event) => {
+                                  if (!isPlainLeftClick(event)) return;
+                                  event.preventDefault();
+                                  onSelectMember(agent);
+                                }
+                              : undefined
+                          }
                           className="block rounded-md px-1.5 -mx-1.5 no-underline transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
                           {content}
                         </Link>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {remainingAgents > 0 ? (
+                  <div className="pt-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setVisibleAgentCount((count) => count + INITIAL_VISIBLE_ROWS)}
+                    >
+                      Show more agents ({remainingAgents} remaining)
+                    </Button>
+                  </div>
+                ) : null}
+              </>
             )}
           </section>
 
           {canManageSettings ? (
             <div className="pt-1">
-              {onOpenSettings ? (
-                <a
-                  href={resolvedSettingsHref}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    onOpenSettings();
-                  }}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  Manage members &amp; settings
-                  <ArrowRight className="size-3.5" aria-hidden="true" />
-                </a>
-              ) : (
-                <Link
-                  to={resolvedSettingsHref}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  Manage members &amp; settings
-                  <ArrowRight className="size-3.5" aria-hidden="true" />
-                </Link>
-              )}
+              <Link
+                to={resolvedSettingsHref}
+                onClick={
+                  onOpenSettings
+                    ? (event) => {
+                        if (!isPlainLeftClick(event)) return;
+                        event.preventDefault();
+                        onOpenSettings();
+                      }
+                    : undefined
+                }
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                Manage members &amp; settings
+                <ArrowRight className="size-3.5" aria-hidden="true" />
+              </Link>
             </div>
           ) : null}
         </aside>

@@ -220,7 +220,6 @@ function ProposalContent({
 
       {surface === "agent-config" ? (
         <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 pb-10">
-          {/* Agent Header matching AgentDetail.tsx */}
           <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-center gap-3.5">
               <AgentAvatar
@@ -309,7 +308,6 @@ function ProposalContent({
                   description={agent.budgetHint}
                 />
 
-                {/* Profile panel with Reports to + Teams */}
                 <section
                   aria-label="Profile"
                   className="flex flex-col rounded-lg border border-border bg-card sm:col-span-2"
@@ -346,7 +344,6 @@ function ProposalContent({
                   </div>
                 </section>
 
-                {/* Skills panel */}
                 <section
                   aria-label="Skills"
                   className="flex flex-col rounded-lg border border-border bg-card sm:col-span-2"
@@ -479,7 +476,6 @@ function ProposalContent({
 
       {surface === "human-profile" ? (
         <div className="mx-auto flex w-full max-w-5xl flex-col gap-10 pb-10">
-          {/* Hero matching UserProfile.tsx + Teams row */}
           <section className="flex flex-col gap-7 border-b border-border pb-8">
             <div className="flex flex-wrap items-start gap-5">
               <Avatar className="size-16 border border-border" size="lg">

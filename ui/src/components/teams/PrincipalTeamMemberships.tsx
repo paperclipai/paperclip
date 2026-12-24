@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Globe, Lock, ShieldAlert } from "lucide-react";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { Link } from "@/lib/router";
 import { principalTeamsQueryOptions } from "@/lib/teams-query";
@@ -33,10 +34,11 @@ export function AgentOverviewTeamsRow({
     ...principalTeamsQueryOptions(companyId, "agent", agentId),
     enabled: Boolean(teamsEnabled && companyId && agentId),
   });
+  const teamsView = useQueryView(teamsQuery);
 
   const items = useMemo(
-    () => toMembershipItems(teamsQuery.data?.teams ?? []),
-    [teamsQuery.data?.teams],
+    () => toMembershipItems(teamsView.data?.teams ?? []),
+    [teamsView.data?.teams],
   );
 
   if (!teamsEnabled) return null;
@@ -47,10 +49,15 @@ export function AgentOverviewTeamsRow({
       data-testid="agent-profile-teams"
     >
       <span className="text-muted-foreground">Teams:</span>
-      {teamsQuery.isPending ? (
+      {teamsView.kind === "loading" || teamsView.kind === "reconnecting" ? (
         <span className="text-xs text-muted-foreground">Loading teams…</span>
-      ) : teamsQuery.isError ? (
-        <span className="text-xs text-destructive">Could not load teams</span>
+      ) : teamsView.kind === "error" ? (
+        <QueryErrorState
+          error={teamsView.error}
+          size="inline"
+          action="load team memberships"
+          onRetry={teamsView.retry}
+        />
       ) : (
         <TeamMembershipList
           teams={items}
@@ -78,10 +85,11 @@ export function AgentPermissionsTeamsSection({
     ...principalTeamsQueryOptions(companyId, "agent", agentId),
     enabled: Boolean(teamsEnabled && companyId && agentId),
   });
+  const teamsView = useQueryView(teamsQuery);
 
   if (!teamsEnabled) return null;
 
-  const teams = teamsQuery.data?.teams ?? [];
+  const teams = teamsView.data?.teams ?? [];
 
   return (
     <section
@@ -101,10 +109,17 @@ export function AgentPermissionsTeamsSection({
         </span>
       </div>
 
-      {teamsQuery.isPending ? (
+      {teamsView.kind === "loading" || teamsView.kind === "reconnecting" ? (
         <p className="py-4 text-xs text-muted-foreground">Loading teams…</p>
-      ) : teamsQuery.isError ? (
-        <p className="py-4 text-xs text-destructive">Could not load team memberships.</p>
+      ) : teamsView.kind === "error" ? (
+        <div className="py-4">
+          <QueryErrorState
+            error={teamsView.error}
+            size="inline"
+            action="load team memberships"
+            onRetry={teamsView.retry}
+          />
+        </div>
       ) : teams.length === 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-3 py-4 text-xs text-muted-foreground">
           <span>Not assigned to any teams yet.</span>
@@ -182,14 +197,28 @@ export function UserProfileTeamsRow({
     ...principalTeamsQueryOptions(companyId, "user", userId),
     enabled: Boolean(teamsEnabled && companyId && userId),
   });
+  const teamsView = useQueryView(teamsQuery);
 
   const items = useMemo(
-    () => toMembershipItems(teamsQuery.data?.teams ?? []),
-    [teamsQuery.data?.teams],
+    () => toMembershipItems(teamsView.data?.teams ?? []),
+    [teamsView.data?.teams],
   );
 
   if (!teamsEnabled) return null;
-  if (teamsQuery.isPending || teamsQuery.isError) return null;
+  if (teamsView.kind === "loading" || teamsView.kind === "reconnecting") return null;
+
+  if (teamsView.kind === "error") {
+    return (
+      <div className="mt-3" data-testid="human-profile-teams">
+        <QueryErrorState
+          error={teamsView.error}
+          size="inline"
+          action="load team memberships"
+          onRetry={teamsView.retry}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="mt-3" data-testid="human-profile-teams">

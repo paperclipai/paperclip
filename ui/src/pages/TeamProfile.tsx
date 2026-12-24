@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ShieldAlert } from "lucide-react";
-import { accessApi } from "@/api/access";
 import { ApiError } from "@/api/client";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import {
@@ -17,8 +16,8 @@ import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { currentBoardAccessQueryOptions } from "@/lib/issuePrivacy";
-import { queryKeys } from "@/lib/queryKeys";
 import { useParams } from "@/lib/router";
 import { isCompanyAdminAccess, teamDetailQueryOptions } from "@/lib/teams-query";
 import { getTrustPreset } from "@/lib/trust-policy-ui";
@@ -45,11 +44,11 @@ export function TeamProfile() {
     }),
     enabled: Boolean(companyId && teamId),
   });
-  const directoryQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(companyId || "__none__"),
-    queryFn: () => accessApi.listUserDirectory(companyId),
-    enabled: Boolean(companyId && teamId),
-  });
+  const directoryQuery = useQuery(
+    companyUserDirectoryQueryOptions(companyId || undefined, {
+      enabled: Boolean(companyId && teamId),
+    }),
+  );
   const agentsQuery = useQuery({
     ...companyAgentsQuery(companyId || "__none__"),
     enabled: Boolean(companyId && teamId),
@@ -220,6 +219,7 @@ export function TeamProfile() {
     <TeamProfileView
       team={enrichedTeam}
       description={enrichedTeam.description}
+      sharedResourcesAvailable={false}
       canManageSettings={canManageSettings}
       breakGlassContext={breakGlassContext}
       settingsHref={`/company/settings/teams/${encodeURIComponent(enrichedTeam.id)}`}
