@@ -916,6 +916,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {

@@ -24,8 +24,36 @@ export function stripUnpairedSurrogates(value: string): string {
   return changed ? result : value;
 }
 
+const TELEGRAM_MESSAGE_CACHE_MAX_THREADS = 64;
+const TELEGRAM_MESSAGE_CACHE_MAX_PER_THREAD = 20;
+const TELEGRAM_MEDIA_GROUP_FLUSHED_TTL_MS = 5 * 60 * 1_000;
+
 function isGeneralForumTopicId(value: unknown): boolean {
   return value === 1 || value === "1";
+}
+
+function sanitizeSurrogatesDeep(value: unknown, depth = 0): unknown {
+  if (depth > 8) return value;
+  if (typeof value === "string") return stripUnpairedSurrogates(value);
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const sanitized = sanitizeSurrogatesDeep(item, depth + 1);
+      if (sanitized !== item) changed = true;
+      return sanitized;
+    });
+    return changed ? next : value;
+  }
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    const sanitized = sanitizeSurrogatesDeep(entry, depth + 1);
+    if (sanitized !== entry) changed = true;
+    next[key] = sanitized;
+  }
+  return changed ? next : value;
 }
 
 function normalizeTelegramFetchPayload(payload: unknown): unknown {
@@ -33,7 +61,7 @@ function normalizeTelegramFetchPayload(payload: unknown): unknown {
     if (isGeneralForumTopicId(payload.get("message_thread_id"))) {
       payload.delete("message_thread_id");
     }
-    for (const field of ["text", "caption"] as const) {
+    for (const field of ["text", "caption", "reply_markup", "media"] as const) {
       const entry = payload.get(field);
       if (typeof entry === "string") {
         const cleaned = stripUnpairedSurrogates(entry);
@@ -57,10 +85,28 @@ function normalizeTelegramFetchPayload(payload: unknown): unknown {
     typeof record.caption === "string"
       ? stripUnpairedSurrogates(record.caption)
       : undefined;
+  const cleanedReplyMarkup =
+    record.reply_markup !== undefined
+      ? sanitizeSurrogatesDeep(record.reply_markup)
+      : undefined;
+  const cleanedRichMessage =
+    record.rich_message !== undefined
+      ? sanitizeSurrogatesDeep(record.rich_message)
+      : undefined;
   const textChanged = cleanedText !== undefined && cleanedText !== record.text;
   const captionChanged =
     cleanedCaption !== undefined && cleanedCaption !== record.caption;
-  if (!stripGeneralTopic && !textChanged && !captionChanged) {
+  const replyMarkupChanged =
+    cleanedReplyMarkup !== undefined && cleanedReplyMarkup !== record.reply_markup;
+  const richMessageChanged =
+    cleanedRichMessage !== undefined && cleanedRichMessage !== record.rich_message;
+  if (
+    !stripGeneralTopic &&
+    !textChanged &&
+    !captionChanged &&
+    !replyMarkupChanged &&
+    !richMessageChanged
+  ) {
     return payload;
   }
   const normalized: Record<string, unknown> = { ...record };
@@ -73,7 +119,37 @@ function normalizeTelegramFetchPayload(payload: unknown): unknown {
   if (captionChanged) {
     normalized.caption = cleanedCaption;
   }
+  if (replyMarkupChanged) {
+    normalized.reply_markup = cleanedReplyMarkup;
+  }
+  if (richMessageChanged) {
+    normalized.rich_message = cleanedRichMessage;
+  }
   return normalized;
+}
+
+export function canonicalizeInboundGeneralForumTopic(update: unknown): void {
+  if (!update || typeof update !== "object" || Array.isArray(update)) return;
+  const root = update as Record<string, unknown>;
+  const candidates = [
+    root.message,
+    root.edited_message,
+    root.message_reaction,
+    root.stopped_message_generation,
+    (root.callback_query as { message?: unknown } | undefined)?.message,
+  ];
+  for (const candidate of candidates) {
+    if (
+      candidate &&
+      typeof candidate === "object" &&
+      !Array.isArray(candidate) &&
+      isGeneralForumTopicId(
+        (candidate as { message_thread_id?: unknown }).message_thread_id,
+      )
+    ) {
+      delete (candidate as { message_thread_id?: unknown }).message_thread_id;
+    }
+  }
 }
 
 function isEmptyRichEditValidationError(error: unknown, method: string): boolean {
@@ -83,7 +159,22 @@ function isEmptyRichEditValidationError(error: unknown, method: string): boolean
 }
 
 type InternalTelegramAdapter = {
+  name?: string;
+  chat?: {
+    getState?: () => {
+      get: <T>(key: string) => Promise<T | null | undefined>;
+      set: (key: string, value: unknown, ttlMs?: number) => Promise<void>;
+    };
+  };
+  messageCache?: Map<string, unknown[]>;
   richMessagesAvailable?: boolean;
+  handleWebhook?: (request: Request, options?: unknown) => Promise<Response>;
+  processUpdate?: (update: unknown, options?: unknown) => void;
+  cacheMessage?: (message: { threadId?: string }) => void;
+  processIncomingMediaGroup?: (
+    telegramMessage: { media_group_id?: string },
+    threadId: string,
+  ) => Promise<void>;
   telegramFetch?: (
     method: string,
     payload?: unknown,
@@ -100,6 +191,88 @@ type InternalTelegramAdapter = {
 
 export function hardenTelegramAdapter<T extends TelegramAdapter>(adapter: T): T {
   const internal = adapter as unknown as InternalTelegramAdapter;
+  if (typeof internal.handleWebhook === "function") {
+    const origHandleWebhook = internal.handleWebhook.bind(adapter);
+    internal.handleWebhook = async (request, options) => {
+      try {
+        return await origHandleWebhook(request, options);
+      } catch (error) {
+        if (
+          error instanceof TypeError &&
+          /cannot read properties of (null|undefined)/i.test(error.message)
+        ) {
+          return new Response("Invalid Telegram webhook payload", {
+            status: 400,
+          });
+        }
+        throw error;
+      }
+    };
+  }
+  if (typeof internal.processUpdate === "function") {
+    const origProcessUpdate = internal.processUpdate.bind(adapter);
+    internal.processUpdate = (update, options) => {
+      if (!update || typeof update !== "object" || Array.isArray(update)) {
+        return;
+      }
+      canonicalizeInboundGeneralForumTopic(update);
+      return origProcessUpdate(update, options);
+    };
+  }
+  if (typeof internal.cacheMessage === "function") {
+    const origCacheMessage = internal.cacheMessage.bind(adapter);
+    internal.cacheMessage = (message) => {
+      origCacheMessage(message);
+      const cache = internal.messageCache;
+      if (!(cache instanceof Map) || typeof message?.threadId !== "string") {
+        return;
+      }
+      const list = cache.get(message.threadId);
+      if (list) {
+        if (list.length > TELEGRAM_MESSAGE_CACHE_MAX_PER_THREAD) {
+          list.splice(0, list.length - TELEGRAM_MESSAGE_CACHE_MAX_PER_THREAD);
+        }
+        cache.delete(message.threadId);
+        cache.set(message.threadId, list);
+      }
+      while (cache.size > TELEGRAM_MESSAGE_CACHE_MAX_THREADS) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+    };
+  }
+  if (typeof internal.processIncomingMediaGroup === "function") {
+    const origProcessMediaGroup =
+      internal.processIncomingMediaGroup.bind(adapter);
+    internal.processIncomingMediaGroup = async (telegramMessage, threadId) => {
+      const mediaGroupId = telegramMessage?.media_group_id;
+      const state = internal.chat?.getState?.();
+      const adapterName = internal.name ?? "telegram";
+      const mediaGroupKey =
+        mediaGroupId
+          ? `${adapterName}:incoming-media-group:${threadId}:${mediaGroupId}`
+          : null;
+      const flushedKey = mediaGroupKey ? `${mediaGroupKey}:flushed` : null;
+      if (state && flushedKey) {
+        const alreadyFlushed = await state
+          .get<boolean>(flushedKey)
+          .catch(() => false);
+        if (alreadyFlushed) return;
+      }
+      await origProcessMediaGroup(telegramMessage, threadId);
+      if (state && mediaGroupKey && flushedKey) {
+        const remaining = await state
+          .get<unknown[]>(mediaGroupKey)
+          .catch(() => null);
+        if (!Array.isArray(remaining) || remaining.length === 0) {
+          await state
+            .set(flushedKey, true, TELEGRAM_MEDIA_GROUP_FLUSHED_TTL_MS)
+            .catch(() => undefined);
+        }
+      }
+    };
+  }
   if (typeof internal.telegramFetch === "function") {
     const origTelegramFetch = internal.telegramFetch.bind(adapter);
     internal.telegramFetch = async (method, payload, request) =>
@@ -112,14 +285,25 @@ export function hardenTelegramAdapter<T extends TelegramAdapter>(adapter: T): T 
       try {
         return origThrowTelegramApiError(method, status, data);
       } catch (error) {
-        const migrateToChatId = data?.parameters?.migrate_to_chat_id;
-        if (
-          typeof migrateToChatId === "number" &&
-          error &&
-          typeof error === "object"
-        ) {
-          (error as { migrateToChatId?: string }).migrateToChatId =
-            String(migrateToChatId);
+        if (error && typeof error === "object") {
+          if (typeof status === "number" && Number.isInteger(status)) {
+            const target = error as {
+              providerStatus?: number;
+              details?: Record<string, unknown>;
+            };
+            target.providerStatus = status;
+            target.details = {
+              ...(target.details && typeof target.details === "object"
+                ? target.details
+                : {}),
+              providerStatus: status,
+            };
+          }
+          const migrateToChatId = data?.parameters?.migrate_to_chat_id;
+          if (typeof migrateToChatId === "number") {
+            (error as { migrateToChatId?: string }).migrateToChatId =
+              String(migrateToChatId);
+          }
         }
         throw error;
       }

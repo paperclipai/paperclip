@@ -246,11 +246,12 @@ export function createProviderEffects(db: Db, options: ProviderEffectsOptions) {
       0,
       MAX_ERROR_TEXT,
     );
-    const retryable = input.disposition.kind === "retry";
-    const retryAt =
-      input.disposition.kind === "retry"
-        ? new Date(Date.now() + input.disposition.retryAfterMs)
-        : null;
+    const retryable =
+      input.disposition.kind === "retry" &&
+      (input.disposition.providerRateLimit === true || input.attempt < 5);
+    const retryAt = retryable
+      ? new Date(Date.now() + input.disposition.retryAfterMs)
+      : null;
     let invalidateCurrentRuntime = false;
     const finalized = await db.transaction(async (tx) => {
       // Admission locks the endpoint before its delivery. Keep that order

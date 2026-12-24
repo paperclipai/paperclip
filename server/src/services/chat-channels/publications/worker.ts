@@ -768,9 +768,11 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
               // identity until conditional settlement.
               if (authorizationClaim.preparedText !== null)
                 payload = { ...payload, text: authorizationClaim.preparedText };
-              const telegramDraft =
+              let telegramDraft: Awaited<ReturnType<typeof reserveTelegramPublicationDraft>> | null = null;
+              if (
                 authorizationClaim.endpoint.provider === "telegram" &&
                 authorizationClaim.conversation.isDirectMessage &&
+                !publication.idempotencyKey.startsWith("control:") &&
                 !replaceProviderMessageId &&
                 !payload.transportPart &&
                 !payload.card &&
@@ -782,15 +784,21 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                   authorizationClaim.endpoint,
                   currentPublicationRuntimeContext,
                 ))
-                  ? await reserveTelegramPublicationDraft({
-                      endpoint: authorizationClaim.endpoint,
-                      conversation: authorizationClaim.conversation,
-                      publication,
-                      text: renderPublicationTransportText(payload),
-                      credentialLease,
-                      runtimeContext: currentPublicationRuntimeContext,
-                    })
-                  : null;
+              ) {
+                try {
+                  telegramDraft = await reserveTelegramPublicationDraft({
+                    endpoint: authorizationClaim.endpoint,
+                    conversation: authorizationClaim.conversation,
+                    publication,
+                    text: renderPublicationTransportText(payload),
+                    credentialLease,
+                    runtimeContext: currentPublicationRuntimeContext,
+                  });
+                } catch (error) {
+                  await settlePublicationFailure(error, credentialLease, "not_started");
+                  return;
+                }
+              }
               let stageSlackForm: Exclude<Awaited<ReturnType<NonNullable<PublicationWorkerOptions["prepareSlackFormPublication"]>>>, ChatPublicationPreparationWait> | undefined;
               try {
                 const preparation = await options.prepareSlackFormPublication?.(authorizationClaim.endpoint, publication);

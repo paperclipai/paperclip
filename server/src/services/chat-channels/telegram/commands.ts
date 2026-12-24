@@ -358,11 +358,58 @@ export function telegramGuidanceResponse(
   botUsername: string | null,
   assignedAgentName: string | null,
 ): string {
+  const agentLabel = assignedAgentName?.trim() || "this agent";
   return guidanceCommand === "start"
-            ? `Send a direct message to start work with ${assignedAgentName}. In a group, use /task@${botUsername ?? "your_bot"} followed by your request. Use /connect to link your Paperclip account, or /status, /new, and /close to manage the active task.`
+            ? `Send a direct message to start work with ${agentLabel}. In a group, use /task@${botUsername ?? "your_bot"} followed by your request. Use /connect to link your Paperclip account, or /status, /new, and /close to manage the active task.`
             : guidanceCommand === "task"
               ? `Please include a request after /task@${botUsername ?? "your_bot"}.`
               : `Available commands: /connect, /task@${botUsername ?? "your_bot"} followed by your request, /status, /new, and /close.`;
+}
+
+export function isTelegramUnwrappedTaskMessage(input: {
+  text: string;
+  raw?: unknown;
+  hasAttachments?: boolean;
+  botUsername?: string | null;
+}): boolean {
+  const rawRecord =
+    input.raw && typeof input.raw === "object"
+      ? (input.raw as {
+          text?: unknown;
+          caption?: unknown;
+          media_group_id?: unknown;
+          telegramUnwrappedTaskCommand?: unknown;
+        })
+      : null;
+  if (rawRecord?.telegramUnwrappedTaskCommand === true) {
+    return true;
+  }
+  const rawText =
+    typeof rawRecord?.text === "string"
+      ? rawRecord.text.trim()
+      : typeof rawRecord?.caption === "string"
+        ? rawRecord.caption.trim()
+        : null;
+  if (
+    rawText !== null &&
+    /^\/task(?:@[\w.-]+)?(?:\s+|$)/i.test(rawText) &&
+    (input.text.trim() !== rawText || input.hasAttachments === true)
+  ) {
+    const targeted = telegramCommandForThisBot(rawText, input.botUsername);
+    if (targeted !== null && /^\/task(?:\s+|$)/i.test(targeted)) {
+      return true;
+    }
+  }
+  if (
+    typeof rawRecord?.media_group_id === "string" &&
+    rawRecord.media_group_id.length > 0
+  ) {
+    const targeted = telegramCommandForThisBot(input.text, input.botUsername);
+    if (targeted !== null && /^\/task\s+\S/i.test(targeted)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function telegramForumControlResponse(command: "new" | "close", taskLabel: string, hasIssue: boolean, hasConversation: boolean): string {
@@ -384,20 +431,12 @@ export function telegramInboundControls(
   },
 ) {
   const isForumTopic = surfaceKind === "native_thread";
-  const rawRecord =
-    options?.raw && typeof options.raw === "object"
-      ? (options.raw as { text?: unknown; caption?: unknown })
-      : null;
-  const rawText =
-    typeof rawRecord?.text === "string"
-      ? rawRecord.text.trim()
-      : typeof rawRecord?.caption === "string"
-        ? rawRecord.caption.trim()
-        : null;
-  const isUnwrappedTaskCommand =
-    rawText !== null &&
-    /^\/task(?:@[\w.-]+)?(?:\s+|$)/i.test(rawText) &&
-    (text.trim() !== rawText || options?.hasAttachments === true);
+  const isUnwrappedTaskCommand = isTelegramUnwrappedTaskMessage({
+    text,
+    raw: options?.raw,
+    hasAttachments: options?.hasAttachments,
+    botUsername: options?.botUsername,
+  });
   if (isUnwrappedTaskCommand) {
     return {
       controlCommand: null,

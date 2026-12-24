@@ -761,7 +761,7 @@ export function createChatChannelHarness() {
 
   async function configuredTelegramEndpoint(
     fixture: Awaited<ReturnType<typeof seedCompany>>,
-    overrides: Parameters<typeof createService>[2] = {},
+    overrides: { allowUnlinkedPeople?: boolean } & Parameters<typeof createService>[2] = {},
   ) {
     const context = createService(
       new FakeChatSdkRuntime(),
@@ -777,6 +777,13 @@ export function createChatChannelHarness() {
       },
       "owner-user",
     );
+    if (overrides.allowUnlinkedPeople !== false) {
+      await context.service.update(
+        endpoint.id,
+        { allowUnlinkedPeople: true },
+        "owner-user",
+      );
+    }
     await context.service.configure(
       endpoint.id,
       {
