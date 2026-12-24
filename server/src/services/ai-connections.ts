@@ -56,7 +56,7 @@ import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 import { defaultEntraTokenCache } from "./microsoft-foundry/entra-token-cache.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
-import { inUuidArray } from "../database-id-filter.js";
+import { inTextArray } from "../database-id-filter.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -159,7 +159,7 @@ export function aiConnectionService(db: Db) {
                 and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
                 and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, agentId)),
                 agentTeamIds.length > 0
-                  ? and(eq(toolConnectionInstalls.targetType, "team"), inUuidArray(toolConnectionInstalls.targetId, agentTeamIds))
+                  ? and(eq(toolConnectionInstalls.targetType, "team"), inTextArray(toolConnectionInstalls.targetId, agentTeamIds))
                   : undefined,
               ),
             )),
