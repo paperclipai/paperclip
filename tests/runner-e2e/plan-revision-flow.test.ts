@@ -37,9 +37,14 @@ it("lets deployment callers reject a binding failure without another observation
   expect(get).not.toHaveBeenCalled();
 });
 
-it("accepts the classic and Coordinator Plan preview names for the exact revision only", () => {
+it("accepts the classic and titled artifact Plan preview names for the exact revision only", () => {
   expect(planPreviewLabel(1).test("Open Plan revision 1")).toBe(true);
   expect(planPreviewLabel(1).test("Open Plan revision 1 in task sidebar")).toBe(true);
+  expect(planPreviewLabel(1).test("Open Release checklist revision 1 in task sidebar")).toBe(true);
+  expect(planPreviewLabel(1).test("Open Release checklist revision 1")).toBe(true);
+  expect(planPreviewLabel(1).test("Open Release checklist revision 12 in task sidebar")).toBe(false);
+  expect(planPreviewLabel(2).test("Open Release checklist revision 1 in task sidebar")).toBe(false);
+  expect(planPreviewLabel(1).test("Writing plan")).toBe(false);
   expect(planPreviewLabel(1).test("Open Plan revision 12 in task sidebar")).toBe(false);
   expect(planPreviewLabel(2).test("Open Plan revision 1 in task sidebar")).toBe(false);
   expect(planPreviewLabel(1).test("Open Plan in task sidebar")).toBe(false);

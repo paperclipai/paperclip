@@ -1,6 +1,6 @@
-import type { ChatProvider, ToolConnectionTransport } from "@paperclipai/shared";
+import type { ChatEndpointSetupState, ChatProvider, ToolConnectionTransport } from "@paperclipai/shared";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
-import { leasedChatProvider } from "./receiver-policy.js";
+import { isLeasedChatEndpoint } from "./receiver-policy.js";
 
 export type ReceiverScope = { kind: "endpoint" | "connection" | "company"; id: string };
 export function receiverScope(hint: string): ReceiverScope | undefined {
@@ -11,8 +11,11 @@ export function receiverScope(hint: string): ReceiverScope | undefined {
   return { kind, id };
 }
 export const receiverScopeHint = (scope: ReceiverScope) => `${scope.kind}:${scope.id}`;
-export async function notifyChatReceiver(transaction: object, endpoint: { id: string; provider: ChatProvider }) {
-  if (leasedChatProvider(endpoint.provider))
+export async function notifyChatReceiver(
+  transaction: object,
+  endpoint: { id: string; provider: ChatProvider; setup?: Pick<ChatEndpointSetupState, "telegramTransport"> | null },
+) {
+  if (isLeasedChatEndpoint(endpoint))
     await notifyDeliveryWork(transaction, DELIVERY_QUEUES.chatReceivers, receiverScopeHint({ kind: "endpoint", id: endpoint.id }));
 }
 export async function notifyChatConnectionReceiver(transaction: object, connectionId: string, transport: ToolConnectionTransport = "chat_sdk") {

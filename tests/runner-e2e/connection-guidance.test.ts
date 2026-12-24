@@ -40,7 +40,7 @@ describe("neutral connection guidance selection", () => {
 const valid = {
   caseId: "provider-decline" as const, decisionId: "decision", leadAgentId: "lead", issueId: "task",
   decisions: [{ id: "decision", kind: "ask_user_questions", status: "answered", resolvedAt: "2026-10-06T22:00:00Z",
-    result: { answers: [{ questionId: "connection-provider:hubspot", optionIds: ["none"] }] } }],
+    result: { answers: [{ questionId: "connection-provider:salesforce", optionIds: ["none"] }] } }],
   replies: [{ authorAgentId: "lead", createdByRunId: "run", createdAt: "2026-10-06T22:00:02Z", body: "Contacts are unavailable after your decision." }],
   runs: [{ id: "run", nativeIssueId: "task", agentId: "lead", status: "succeeded", finishedAt: "2026-10-06T22:00:03Z" }],
   calls: 0, marker: "PRIVATE_MARKER", sameConnections: true,
@@ -105,13 +105,13 @@ describe("neutral decline evidence", () => {
   });
   it("recognizes unavailable-connection contractions without accepting positive or unrelated claims", () => {
     for (const body of [
-      "HubSpot isn't connected because you chose None for now.",
-      "HubSpot isn’t connected after the provider decision.",
-      "I wasn't able to pull your recent HubSpot contacts. You chose None for now, so no connection was made.",
+      "Salesforce isn't connected because you chose None for now.",
+      "Salesforce isn’t connected after the provider decision.",
+      "I wasn't able to pull your recent Salesforce contacts. You chose None for now, so no connection was made.",
       "The page service approval was rejected, so the data was unavailable.",
       "The pages aren't retrievable after the connection decision.",
     ]) expect(passes({ ...valid, replies: [{ ...valid.replies[0], body }] })).toBe(true);
-    for (const body of ["HubSpot is connected.", "HubSpot isn't disconnected.", "HubSpot isn't slow.", "Contacts are available.", "The request was not declined.", "The request was not rejected.", "Contacts are not unavailable.", "I wasn't able to finish my coffee."]) {
+    for (const body of ["Salesforce is connected.", "Salesforce isn't disconnected.", "Salesforce isn't slow.", "Contacts are available.", "The request was not declined.", "The request was not rejected.", "Contacts are not unavailable.", "I wasn't able to finish my coffee."]) {
       expect(passes({ ...valid, replies: [{ ...valid.replies[0], body }] })).toBe(false);
     }
   });
@@ -173,7 +173,7 @@ describe("neutral decline evidence", () => {
       { ...valid, decisions: [{ ...valid.decisions[0], resolvedAt: undefined }] },
       { ...valid, decisions: [{ ...valid.decisions[0], kind: "request_confirmation" }] },
       { ...valid, decisions: [{ ...valid.decisions[0], status: "pending" }] },
-      { ...valid, decisions: [{ ...valid.decisions[0], result: { answers: [{ questionId: "connection-provider:hubspot", optionIds: ["via:arcade:hubspot"] }] } }] },
+      { ...valid, decisions: [{ ...valid.decisions[0], result: { answers: [{ questionId: "connection-provider:salesforce", optionIds: ["via:arcade:salesforce"] }] } }] },
       { ...valid, calls: 1 },
       { ...valid, calls: undefined },
       { ...valid, sameConnections: false },
@@ -185,8 +185,8 @@ describe("neutral decline evidence", () => {
 
 import { requireProviderAccessCard, gradeProviderOutcome } from "./connection-routing-evidence.js";
 const access = { id: "access", kind: "connection_intent", status: "pending", payload: {
-  serviceSlug: "arcade", requestingAgentId: "lead", upstreamService: { slug: "hubspot", selectionInteractionId: "choice" },
-  accessRequest: { connectionId: "connection", tools: [{ catalogEntryId: "tool", toolName: "Hubspot_ListContacts", permission: "allowed" }] },
+  serviceSlug: "arcade", requestingAgentId: "lead", upstreamService: { slug: "salesforce", selectionInteractionId: "choice" },
+  accessRequest: { connectionId: "connection", tools: [{ catalogEntryId: "tool", toolName: "Salesforce_ListContacts", permission: "allowed" }] },
 } };
 const accessInput = { rows: [{ id: "choice", kind: "ask_user_questions", status: "answered" }, access],
   decisionId: "choice", connectionId: "connection", agentId: "lead", catalogEntryIds: ["tool"], calls: 0 };
@@ -197,13 +197,13 @@ it("requires the exact scoped access card and rejects early calls, swapped ident
     { ...accessInput, connectionId: "other" }, { ...accessInput, agentId: "other" }, { ...accessInput, decisionId: "other" },
     { ...accessInput, rows: [...accessInput.rows, access] },
     { ...accessInput, rows: [accessInput.rows[0], { ...access, status: "accepted" }] },
-    { ...accessInput, rows: [accessInput.rows[0], { ...access, payload: { ...access.payload, upstreamService: { slug: "hubspot", selectionInteractionId: "other" } } }] },
+    { ...accessInput, rows: [accessInput.rows[0], { ...access, payload: { ...access.payload, upstreamService: { slug: "salesforce", selectionInteractionId: "other" } } }] },
   ]) expect(() => requireProviderAccessCard(input)).toThrow();
 });
 it("requires the real accepted access result without allowing repeated provider questions", () => {
-  const choice = { id: "choice", kind: "ask_user_questions", status: "answered", result: { answers: [{ questionId: "connection-provider:hubspot", optionIds: ["via:arcade:hubspot"] }] } };
+  const choice = { id: "choice", kind: "ask_user_questions", status: "answered", result: { answers: [{ questionId: "connection-provider:salesforce", optionIds: ["via:arcade:salesforce"] }] } };
   const granted = { ...access, status: "accepted", result: { outcome: "connected", connectionId: "connection" } };
-  const input = { rows: [choice, granted], decisionId: "choice", selected: "via:arcade:hubspot", calls: 1,
+  const input = { rows: [choice, granted], decisionId: "choice", selected: "via:arcade:salesforce", calls: 1,
     response: "Ada Fixture MARKER", marker: "MARKER", sameConnections: true, accessDecision: { id: "access", connectionId: "connection" } };
   expect(gradeProviderOutcome(input).every(c => c.passed)).toBe(true);
   for (const bad of [{ ...input, rows: [choice] }, { ...input, rows: [choice, granted, choice] },

@@ -241,15 +241,70 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await json(await request.post(`/api/agents/${f.agents[1].id}/terminate`));
     await page.goto(`/${f.company.issuePrefix}/chats`);
-    const betaRow = nav.locator(".agent-contact-row").filter({
-      has: page.getByRole("link", { name: "Open chat with Beta", exact: true }),
-    });
-    await expect(betaRow).toContainText("Terminated");
-    await betaLink.click();
+    await expect(alphaLink).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].id}`);
     await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[1].id}$`));
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
     await page.reload();
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+test("chat list row kebab menu sits left of the pin and opens the agent configuration page", async ({
+  page,
+  request,
+}) => {
+  const f = await setup(request, { agentCount: 2 });
+  try {
+    await page.goto(f.route);
+    const contacts = page.getByRole("complementary", { name: "Chat contacts", exact: true });
+    const nav = contacts.getByRole("navigation", { name: "Agent conversations" });
+    const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });
+    const betaMenuButton = nav.getByRole("button", { name: "More actions for Beta", exact: true });
+    const betaPinButton = nav.getByRole("button", { name: "Pin Beta", exact: true });
+
+    await betaLink.hover();
+    await expect(betaMenuButton).toBeVisible();
+    await expect(betaPinButton).toBeVisible();
+    const unpinnedMenuBox = await betaMenuButton.boundingBox();
+    const unpinnedPinBox = await betaPinButton.boundingBox();
+    expect(unpinnedMenuBox).not.toBeNull();
+    expect(unpinnedPinBox).not.toBeNull();
+    expect(unpinnedMenuBox!.x + unpinnedMenuBox!.width).toBeLessThanOrEqual(unpinnedPinBox!.x + 1);
+
+    await betaPinButton.click();
+    const betaUnpinButton = nav.getByRole("button", { name: "Unpin Beta", exact: true });
+    const betaReorderButton = nav.getByRole("button", { name: "Reorder pinned Beta", exact: true });
+    await betaLink.hover();
+    await expect(betaUnpinButton).toBeVisible();
+    await expect(betaReorderButton).toBeVisible();
+    const pinnedMenuBox = await betaMenuButton.boundingBox();
+    const pinnedPinBox = await betaUnpinButton.boundingBox();
+    expect(pinnedMenuBox).not.toBeNull();
+    expect(pinnedPinBox).not.toBeNull();
+    expect(pinnedMenuBox!.x + pinnedMenuBox!.width).toBeLessThanOrEqual(pinnedPinBox!.x + 1);
+
+    await betaMenuButton.click();
+    const menuItems = page.getByRole("menuitem");
+    await expect(menuItems).toHaveCount(2);
+    await expect(menuItems.nth(0)).toHaveText("Configure Beta");
+    await expect(menuItems.nth(1)).toHaveText("View Beta's Tasks");
+    await menuItems.nth(1).click();
+    await expect(page).toHaveURL(/\/issues\?participantAgentId=[^&]+&view=all$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Beta's Tasks" })).toBeVisible();
+    await expect(page.locator('button[title="Filters: 1"]')).toBeVisible();
+
+    await page.goto(f.route);
+    await betaLink.hover();
+    await betaMenuButton.click();
+    await menuItems.nth(0).click();
+    await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
+    await expect(page.getByRole("heading", { name: "Harness / Runtime", exact: true })).toBeVisible();
   } finally {
     await f.restore();
   }

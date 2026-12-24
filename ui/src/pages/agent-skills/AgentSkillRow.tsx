@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { Lock, type LucideIcon } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -85,13 +86,13 @@ export function AgentSkillRow({
           <p className="mt-0.5 truncate text-xs text-muted-foreground">{data.summary}</p>
         ) : null}
         {data.sourceMeta && SourceIcon ? (
-          <p className="mt-0.5 flex min-w-0 items-center gap-1 text-(length:--text-nano) text-muted-foreground/80">
+          <p className={`mt-0.5 flex min-w-0 items-center gap-1 text-(length:--text-nano) ${uiStyle("text-muted-foreground/80", "text-muted-foreground")}`}>
             <SourceIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
             <span className="truncate">{data.sourceMeta.label}</span>
           </p>
         ) : null}
         {readOnly && data.originLabel ? (
-          <p className="mt-0.5 truncate text-(length:--text-nano) text-muted-foreground/80">
+          <p className={`mt-0.5 truncate text-(length:--text-nano) ${uiStyle("text-muted-foreground/80", "text-muted-foreground")}`}>
             {data.originLabel}
             {data.locationLabel ? ` · ${data.locationLabel}` : ""}
           </p>

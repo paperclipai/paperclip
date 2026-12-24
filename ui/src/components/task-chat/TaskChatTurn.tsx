@@ -1,3 +1,4 @@
+import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
@@ -13,6 +14,7 @@ import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn"
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
+  hideHeader?: boolean;
   renderChild: (child: TaskChatTurnChildItem) => ReactNode;
   /**
    * When the settled turn is attached to its reply bubble (round 9), the
@@ -74,22 +76,22 @@ export function TaskChatTurn({
   item,
   renderChild,
   timestampPrefix,
+  hideHeader,
   leading,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
-  // The new Paperclip Runner task surface owns one durable chronological
-  // timeline. The Worked/Stopped row is its stable header, so it stays directly
-  // below the preceding human bubble and above commentary, activity phases,
-  // request receipts, and plan artifacts. The classic task interface continues
-  // to use the run-wide fold below.
   if (item.standaloneHeader) {
+    const continuation = Boolean(item.finalResponse?.fastReplyText);
+    const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
+    const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed}
+      history={item.workHistory} renderChild={renderChild} />;
     return (
       <div
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        {item.agentName || !item.historical ? <div
+        {!hideHeader && !continuation && (item.agentName || !item.historical) ? <div
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
         >
@@ -100,8 +102,8 @@ export function TaskChatTurn({
             status={item.summary.failed ? "failed" : "succeeded"}
             startedAtMs={null}
             statusContent={!item.historical && <span className="min-w-0 truncate text-sm text-muted-foreground">
-              {item.continuedAfterSteering ? "Continued after steering · " : ""}
-              {item.summary.durationLabel
+              {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
+              {completed ? null : item.summary.durationLabel
                 ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
                 : item.summary.failed
                   ? "Stopped"
@@ -110,25 +112,8 @@ export function TaskChatTurn({
           />
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.items.length > 0 ? (
-          <div
-            className="flex min-w-0 flex-col gap-2"
-            data-testid="task-chat-turn-timeline"
-          >
-            {groupImageResources(item.items).map((child) => (
-              <div
-                className="min-w-0"
-                key={child.id}
-                data-testid="task-chat-turn-timeline-row"
-                data-timeline-row-id={child.id}
-                data-thread-anchor={child.id}
-              >
-                {renderChild(child)}
-              </div>
-            ))}
-          </div>
-        ) : null}
-        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} />}
+        {!continuation && timeline}
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} afterBody={continuation ? timeline : undefined} />}
       </div>
     );
   }

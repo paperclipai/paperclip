@@ -74,6 +74,21 @@ describe("complete Anthropic receipt pricing", () => {
       outputCentsPerMillion: "7500",
     });
 
+    for (const [model, input, cached, write, output] of [
+      ["claude-opus-5-6", "400", "20", "800", "2000"],
+      ["claude-sonnet-5-6", "200", "10", "400", "1000"],
+    ]) {
+      const priced = priceAnthropicReceipt({ ...receipt, model });
+      expect(priced.costStatus).toBe("estimated");
+      expect(priced.pricingProvenance).toMatchObject({
+        version: "anthropic-standard-2026-12-21",
+        inputCentsPerMillion: input,
+        cachedInputCentsPerMillion: cached,
+        cacheWriteCentsPerMillion: write,
+        outputCentsPerMillion: output,
+      });
+    }
+
     const sonnet55 = priceAnthropicReceipt({ ...receipt, model: "claude-sonnet-5-5" });
     expect(sonnet55.costStatus).toBe("estimated");
     expect(sonnet55.pricingProvenance).toMatchObject({
@@ -91,6 +106,23 @@ describe("complete Anthropic receipt pricing", () => {
       cacheWriteCentsPerMillion: "200",
       outputCentsPerMillion: "500",
     });
+  });
+  it("prices a dated snapshot id with the rate card of its model", () => {
+    const opus45 = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-5-20251101" });
+    expect(opus45.pricingProvenance).toMatchObject({
+      version: "anthropic-standard-2026-12-03",
+      inputCentsPerMillion: "500",
+      cachedInputCentsPerMillion: "50",
+      cacheWriteCentsPerMillion: "1000",
+      outputCentsPerMillion: "2500",
+    });
+    expect(opus45.pricingProvenance?.evidence).not.toContain("family maximum");
+
+    const opus41 = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-1-20250805" });
+    expect(opus41.pricingProvenance).toMatchObject({ inputCentsPerMillion: "1500", outputCentsPerMillion: "7500" });
+
+    const long = priceAnthropicReceipt({ ...receipt, model: "claude-opus-4-5-20251101[1m]" });
+    expect(long.pricingProvenance).toMatchObject({ version: "anthropic-opus-family-max-2026-12-03" });
   });
   it("keeps every immutable family-max fallback >= every explicit card in its family", () => {
     for (const [modelId, card] of Object.entries(ANTHROPIC_RATE_CARDS)) {

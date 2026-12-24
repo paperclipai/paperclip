@@ -75,14 +75,14 @@ describe.skipIf(!databaseUrl)("normal Muse contact verification failure, durable
   function classifyInvitationFailure(status: number, body: unknown) {
     const parsed = z.object({ error: z.string().optional() }).safeParse(body);
     const fixed = [
-      { message: "Board access required", code: "board_access_required" },
+      { message: "User access required", code: "board_access_required" },
       { message: "User does not have access to this company", code: "company_access_denied" },
       { message: "User does not have active company access", code: "active_company_access_required" },
       { message: "Viewer access is read-only", code: "viewer_read_only" },
       { message: "Sign in as a company operator to configure Muse.", code: "company_operator_required" },
       { message: "Missing permission: agents:create.", code: "agents_create_permission_missing" },
       { message: "Permission agents:create does not cover the requested scope.", code: "agents_create_scope_denied" },
-      { message: "Enable Muse and Paperclip Runner in experimental settings.", code: "muse_runner_disabled" },
+      { message: "Enable Muse in experimental settings.", code: "muse_runner_disabled" },
     ].find(value => parsed.success && value.message === parsed.data.error);
     return fixed ? { status, ...fixed }
       : { status, code: "unclassified_invitation_response", message: "Invitation response details withheld" };

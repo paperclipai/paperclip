@@ -1,3 +1,4 @@
+import { ifGitGivesNoResult } from "@paperclipai/adapter-utils/server-git";
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -58,7 +59,7 @@ export async function describeRetainedPriorWorkspace(db: Db, input: {
   const scan = (args: string[], operation: string) => workspaceGitOperationScheduler.run({
     workspacePath: priorCwd, args, operation, cacheTtlMs: 0, bypassSingleFlight: true, timeoutMs: 15_000,
     maxStdoutBytes: 4 * 1024 * 1024, fairnessKeys: [`company:${input.companyId}`, `workspace:${workspace.id}`],
-  }).then(result => result.stdout, () => null);
+  }).then(result => result.stdout, ifGitGivesNoResult(() => null));
   const status = await scan(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
     "retry.prior_workspace_status");
   const head = status === null ? null : await scan(["symbolic-ref", "--quiet", "--short", "HEAD"], "retry.prior_workspace_branch");

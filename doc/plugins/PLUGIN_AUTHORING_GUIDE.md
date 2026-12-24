@@ -802,8 +802,12 @@ For image-supplied plugins and the persistent shell lifecycle, see
 
 Declare one `organizationSwitcher` slot with `ui.sidebar.register`. The host
 passes `PluginOrganizationSwitcherProps`: current company display data, collapsed
-and open state, navigation/logout callbacks, and an icon renderer. Use the host
-logout callback; authenticate remote account requests at their owning service.
+and open state, navigation/logout callbacks, and label and icon renderers.
+Use `renderTriggerLabel(name)` inside the trigger button’s shrinkable label
+to reveal overflowing names on hover or keyboard focus. Keep the full name in
+the button’s accessible label. Fall back to plain text on older hosts without
+the renderer. Use the host logout callback and authenticate remote account
+requests at their owning service.
 `currentCompany` describes the host-local company. A distribution plugin must
 resolve its external account/organization label itself; the host does not fetch
 that portfolio on the plugin's behalf.

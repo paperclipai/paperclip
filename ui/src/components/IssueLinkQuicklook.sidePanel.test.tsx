@@ -1,0 +1,76 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api } from "@/api/client";
+import { TaskPanelPeekContext, type TaskPanelPeek } from "@/context/TaskPanelPeekContext";
+import { IssueLinkQuicklook, IssueQuicklookCard } from "./IssueLinkQuicklook";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root, container: HTMLDivElement, client: QueryClient;
+const open = vi.fn();
+const peek: TaskPanelPeek = { open, isOpen: () => false, currentTaskRefs: ["current-id", "ACM-1"] };
+
+async function render(value: TaskPanelPeek | null) {
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><TaskPanelPeekContext.Provider value={value}>
+      <IssueLinkQuicklook issuePathId="ACM-2" to="/issues/ACM-2">other</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1">current</IssueLinkQuicklook>
+    </TaskPanelPeekContext.Provider></QueryClientProvider></MemoryRouter>,
+  ));
+}
+function click(text: string, init: MouseEventInit = {}) {
+  const link = [...container.querySelectorAll("a")].find((element) => element.textContent === text)!;
+  const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...init });
+  act(() => { link.dispatchEvent(event); });
+  return event;
+}
+
+beforeEach(() => {
+  open.mockClear();
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  container = document.createElement("div"); document.body.append(container); root = createRoot(container);
+  vi.spyOn(api, "get").mockResolvedValue([]);
+});
+afterEach(async () => {
+  await act(async () => root.unmount()); client.clear(); container.remove(); vi.restoreAllMocks();
+});
+
+it("opens a task link in the side panel on Alt-click instead of navigating", async () => {
+  await render(peek);
+  expect(click("other", { altKey: true }).defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-2", title: null });
+});
+
+it("leaves a plain click, a modified Alt-click and a link to the task on the page alone", async () => {
+  await render(peek);
+  click("other");
+  click("other", { altKey: true, metaKey: true });
+  click("current", { altKey: true });
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("does nothing on Alt-click where no task side panel can take the task", async () => {
+  await render(null);
+  click("other", { altKey: true });
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("offers the side panel as the one button on the hover card, only when asked to", async () => {
+  const issue = { id: "other-id", identifier: "ACM-2", title: "Other task", status: "todo", priority: "medium", updatedAt: new Date() };
+  const onSelect = vi.fn();
+  await act(async () => root.render(
+    <MemoryRouter>
+      <IssueQuicklookCard issue={issue} linkTo="/issues/ACM-2" />
+      <IssueQuicklookCard issue={issue} linkTo="/issues/ACM-2" sidePanelAction={{ shown: false, onSelect }} />
+      <IssueQuicklookCard issue={issue} linkTo="/issues/ACM-2" sidePanelAction={{ shown: true, onSelect }} />
+    </MemoryRouter>,
+  ));
+  const buttons = [...container.querySelectorAll("button")];
+  expect(buttons.map((button) => button.textContent)).toEqual(["Open in side panel", "Show in side panel"]);
+  await act(async () => buttons[0]!.click());
+  expect(onSelect).toHaveBeenCalledTimes(1);
+});

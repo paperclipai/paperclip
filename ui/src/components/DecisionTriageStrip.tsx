@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlarmClock, CalendarClock, ChevronDown, Loader2, Plus, UserPlus, X } from "lucide-react";
@@ -5,6 +6,7 @@ import { buildAgentMentionHref, type Agent, type AttentionItem, type AttentionSo
 import { decisionQueuesApi } from "../api/decisionQueues";
 import { issuesApi } from "../api/issues";
 import { useToastActions } from "../context/ToastContext";
+import { decisionQueuesListQueryOptions } from "../lib/decision-queues-query";
 import { queryKeys } from "../lib/queryKeys";
 import {
   attentionTaskRef,
@@ -186,7 +188,7 @@ export function DecisionTriageStrip({ item, companyId, agents }: DecisionTriageS
               <input
                 type="date"
                 defaultValue={isDatePreset ? decideBy ?? "" : ""}
-                className="rounded-sm border border-border bg-background px-2 py-1 text-xs"
+                className={`rounded-sm border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 text-xs`}
                 onChange={(event) => {
                   if (event.target.value) setDecideBy.mutate(event.target.value);
                 }}
@@ -319,9 +321,8 @@ function QueuePicker({
   const [creating, setCreating] = useState(false);
   const [title, setTitle] = useState("");
   const { data: queues } = useQuery({
-    queryKey: queryKeys.decisionQueues.list(companyId),
-    queryFn: () => decisionQueuesApi.list(companyId),
-    enabled: open,
+    ...decisionQueuesListQueryOptions(companyId),
+    enabled: open && Boolean(companyId),
   });
   const create = useMutation({
     mutationFn: (name: string) =>
@@ -363,7 +364,7 @@ function QueuePicker({
                 if (event.key === "Escape") setCreating(false);
               }}
               placeholder="New queue name…"
-              className="w-full rounded-sm border border-border bg-background px-2 py-1 text-xs"
+              className={`w-full rounded-sm border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 text-xs`}
             />
             <div className="flex justify-end gap-1">
               <Button type="button" variant="ghost" size="xs" onClick={() => setCreating(false)}>

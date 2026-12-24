@@ -196,6 +196,74 @@ export interface SlackAppConfiguration {
   command: string;
 }
 
+export interface MicrosoftTeamsAppConfiguration {
+  shortName: string;
+  fullName: string;
+  shortDescription: string;
+  fullDescription: string;
+  version?: string;
+}
+
+export type MicrosoftTeamsAppScope = "personal" | "team" | "groupChat";
+
+export type MicrosoftTeamsRscPermissionName =
+  | "ChannelMessage.Read.Group"
+  | "ChatMessage.Read.Chat"
+  | "ChannelSettings.Read.Group";
+
+export interface MicrosoftTeamsAppManifest {
+  $schema: "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json";
+  manifestVersion: "1.17";
+  version: string;
+  id: string;
+  developer: {
+    name: string;
+    websiteUrl: string;
+    privacyUrl: string;
+    termsOfUseUrl: string;
+  };
+  name: {
+    short: string;
+    full: string;
+  };
+  description: {
+    short: string;
+    full: string;
+  };
+  icons: {
+    color: "color.png";
+    outline: "outline.png";
+  };
+  accentColor: string;
+  bots: Array<{
+    botId: string;
+    scopes: MicrosoftTeamsAppScope[];
+    supportsFiles: boolean;
+    isNotificationOnly: boolean;
+    commandLists: Array<{
+      scopes: MicrosoftTeamsAppScope[];
+      commands: Array<{
+        title: string;
+        description: string;
+      }>;
+    }>;
+  }>;
+  permissions: Array<"identity" | "messageTeamMembers">;
+  validDomains: string[];
+  webApplicationInfo: {
+    id: string;
+    resource: "https://paperclip.ing";
+  };
+  authorization: {
+    permissions: {
+      resourceSpecific: Array<{
+        name: MicrosoftTeamsRscPermissionName;
+        type: "Application";
+      }>;
+    };
+  };
+}
+
 export interface ChatEndpointSetupState {
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
   slackManagerError?: string;
@@ -229,12 +297,20 @@ export interface ChatEndpointSetupState {
   testSkipped?: boolean;
   /** Set only after the provider has delivered a signed callback challenge. */
   webhookVerifiedAt?: string | null;
+  /** Active Telegram inbound transport mode: HTTPS webhook or local long-polling. */
+  telegramTransport?: "webhook" | "long_polling" | null;
   /** Nonsecret generation used to resume a requested signing-secret rotation. */
   credentialRotationId?: string | null;
   authorizationUrl?: string | null;
   providerUrl?: string | null;
   command?: string | null;
   slackApp?: SlackAppConfiguration;
+  teamsApp?: MicrosoftTeamsAppConfiguration;
+  /** Internal last-generated Teams package version and content hash used to auto-bump semver on updates. */
+  teamsAppPackage?: {
+    version: string;
+    contentHash: string;
+  };
   webhookUrl?: string | null;
   messagingEndpoint?: string | null;
   /** Safe presence signal only; the secret value is returned once by its generation endpoint. */
@@ -270,6 +346,7 @@ export interface ChatEndpoint {
   assignedAgentId: string;
   assignedAgentName?: string | null;
   sponsorUserId?: string | null;
+  ownerTeamId?: string | null;
   providerAccountId?: string | null;
   providerAccountLabel?: string | null;
   botExternalId?: string | null;
@@ -418,6 +495,8 @@ export interface SafeExternalChatCard {
     label: string;
     multiple?: boolean;
     submitLabel?: string;
+    prevActionId?: string;
+    nextActionId?: string;
     options: Array<{ actionId: string; label: string; description?: string; selected?: boolean }>;
   };
 }
@@ -529,14 +608,18 @@ export interface CreateChatEndpointInput {
   assignedAgentId: string;
   applicationId?: string;
   name?: string;
+  ownerTeamId?: string | null;
   slackApp?: SlackAppConfiguration;
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
+  teamsApp?: MicrosoftTeamsAppConfiguration;
 }
 
 export interface UpdateChatEndpointInput {
   executionDefaults?: ChatExecutionDefaults | null;
+  ownerTeamId?: string | null;
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
   slackApp?: SlackAppConfiguration;
+  teamsApp?: MicrosoftTeamsAppConfiguration;
   communicationInstructions?: string;
   allowDirectMessages?: boolean;
   requireAtMention?: boolean;

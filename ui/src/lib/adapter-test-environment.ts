@@ -57,13 +57,14 @@ export function resolveAdapterTestEnvironmentId(input: {
   managedSandboxOnly?: boolean;
   managedSandboxEnvironmentId?: string | null | undefined;
   visibleEnvironmentIds?: readonly string[] | null | undefined;
+  needsNoManagedSandbox?: boolean;
 }): string | null {
   const resolved =
     input.agentDefaultEnvironmentId ||
     input.instanceDefaultEnvironmentId ||
     input.localDefaultEnvironmentId ||
     null;
-  if (input.managedSandboxOnly !== true) {
+  if (input.managedSandboxOnly !== true || input.needsNoManagedSandbox === true) {
     return resolved;
   }
   const localDefaultId = input.localDefaultEnvironmentId || null;

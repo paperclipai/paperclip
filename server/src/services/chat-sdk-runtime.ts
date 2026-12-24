@@ -1,8 +1,15 @@
+import {
+  isPassiveTeamsAction,
+  normalizeTeamsSelectionAction,
+  teamsAdaptiveCardFromMessage,
+  teamsSelectionValues,
+  type TeamsAdaptiveCardPayload,
+} from "./chat-channels/microsoft-teams/cards.js";
 import { isPassiveSlackAction, normalizeSlackSelectionAction, slackSelectionValues } from "./chat-channels/slack/cards.js";
 import { PhotonChatAdapter, parsePhotonThreadId } from "./photon/adapter.js";
 import { PhotonLineAuthentication } from "./photon/cloud.js";
 import { PhotonState } from "./photon/state.js";
-import { PhotonReceiver } from "./photon/receiver.js";
+import { PhotonReceiver, type PhotonFailureResponsibility, type PhotonFailureCleanup } from "./photon/receiver.js";
 import { photonAttachmentLocator, photonAttachmentLocatorSchema, downloadPhotonAttachment, type PhotonAttachmentLocator } from "./photon/attachments.js";
 import type { LiveEvent as PhotonEvent } from "@photon-ai/advanced-imessage";
 import {
@@ -35,6 +42,7 @@ import {
   Chat,
   type ActionEvent,
   type Adapter,
+  type AdapterPostableMessage,
   type Attachment,
   type Author,
   type Channel,
@@ -68,6 +76,7 @@ import { normalizeTelegramVideoNoteAttachments } from "./chat-telegram-video-not
 import {
   hasTelegramMediaProvenance,
   normalizeTelegramMediaAttachments,
+  rebindTelegramMediaGroupOrigins,
   retainTelegramMediaProvenance,
   telegramMediaLocator,
   validateTelegramMediaLocator,
@@ -118,6 +127,11 @@ import {
   type GitHubPublicAttachmentLocator,
   type GitHubAttachmentCommentRequest,
 } from "./chat-github-attachments.js";
+import {
+  TelegramPollingLoop,
+  type TelegramPolledUpdate,
+} from "./chat-channels/telegram/polling.js";
+import { hardenTelegramAdapter } from "./chat-channels/telegram/adapter-hardening.js";
 import {
   createPaperclipChatSdkState,
   type ChatSdkStatePersistence,
@@ -200,6 +214,7 @@ export interface ResolvedMicrosoftTeamsChatConfig extends ProviderConfigBase {
 export interface ResolvedTelegramChatConfig extends ProviderConfigBase {
   provider: "telegram";
   maxDownloadBytes?: number;
+  transport?: "webhook" | "long_polling";
   credentials: {
     apiUrl?: string;
     botToken: string;
@@ -245,6 +260,12 @@ type ChatSdkAttachmentLocator =
       kind: "slack_private_url";
       teamId?: string;
       url: string;
+    }
+  | {
+      channel?: string;
+      fileId: string;
+      kind: "slack_forwarded_file";
+      teamId?: string;
     }
   | {
       connectorOrigin: string;
@@ -469,11 +490,20 @@ export interface DiscordGatewayCallbackEvent extends ChatSdkCallbackEvent<Discor
  * Chat SDK event escape hatches; callers must never publish them directly.
  */
 export interface ChatSdkRuntimeCallbacks {
+  /** Photon leaf validates committed external custody. Absence keeps local intake. */
+  onPhotonUsefulClientDebt?(): Promise<void>;
+  /** Exact sender allocation receipt, after all normal physical joins succeed. */
+  onPhotonSenderRuntimeClosed?(): Promise<void>;
+  onPhotonIntakePlacement?(): Promise<{ kind: "local" } | { kind: "cloud"; bindingId: string }>;
+
   onPhotonEvent?(event: PhotonEvent): Promise<void>;
   onPhotonAssertOwned?(activeThreadId?: string): Promise<void>;
   onPhotonCheckpoint?(sequence: number): Promise<void>;
-  onPhotonFailure?(error: unknown): Promise<void>;
+  onPhotonFailure?(error: unknown, cleanup?: PhotonFailureCleanup): Promise<void | PhotonFailureResponsibility>;
   onMessage(event: ChatSdkMessageCallbackEvent): Promise<void> | void;
+  onTelegramPolledUpdate?(update: TelegramPolledUpdate): Promise<boolean>;
+  onTelegramAssertOwned?(): Promise<boolean>;
+  onTelegramFatalError?(status: number, description: string): Promise<void> | void;
   onTelegramGenerationStopped?(
     event: ChatSdkCallbackEvent<TelegramGenerationStoppedProof>,
   ): Promise<void> | void;
@@ -522,6 +552,8 @@ export interface ChatSdkRuntimeCallbacks {
 
 export interface CreateChatSdkEndpointRuntimeOptions {
   callbacks: ChatSdkRuntimeCallbacks;
+  /** Invoked only if registry replacement fails before constructor entry. */
+  onConstructionAborted?(): Promise<void>;
   companyId: string;
   concurrency?: ConcurrencyConfig | ConcurrencyStrategy;
   /** Start Discord's long-lived Gateway listener for the elected owner only. */
@@ -1177,6 +1209,30 @@ export function scopeMicrosoftTeamsEgress(
   };
   let defaultApi = teams.app.api;
   const apiScope = new AsyncLocalStorage<TeamsApiClientInternals>();
+  const adaptiveCardScope = new AsyncLocalStorage<TeamsAdaptiveCardPayload>();
+  const applyAdaptiveCardOverride = (activity: unknown): unknown => {
+    const override = adaptiveCardScope.getStore();
+    if (!override || !isRecord(activity) || !Array.isArray(activity.attachments)) {
+      return activity;
+    }
+    const index = activity.attachments.findIndex(
+      (attachment) =>
+        isRecord(attachment) &&
+        attachment.contentType === "application/vnd.microsoft.card.adaptive",
+    );
+    if (index < 0) return activity;
+    const attachments = activity.attachments.slice();
+    attachments[index] = {
+      contentType: "application/vnd.microsoft.card.adaptive",
+      content: override,
+    };
+    return { ...activity, attachments };
+  };
+  if (typeof teams.app.send === "function") {
+    const originalSend = teams.app.send.bind(teams.app);
+    teams.app.send = (conversationId: string, activity: unknown) =>
+      originalSend(conversationId, applyAdaptiveCardOverride(activity));
+  }
   Object.defineProperty(teams.app, "api", {
     configurable: true,
     enumerable: true,
@@ -1203,7 +1259,65 @@ export function scopeMicrosoftTeamsEgress(
       defaultApi.http,
       defaultApi._apiClientSettings,
     );
-    return await apiScope.run(scopedApi, operation);
+    const proxiedApi = new Proxy(scopedApi, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (
+          prop === "conversations" &&
+          value &&
+          typeof value === "object" &&
+          typeof (value as { activities?: unknown }).activities === "function"
+        ) {
+          return new Proxy(value as Record<string, unknown>, {
+            get(convTarget, convProp, convReceiver) {
+              const convValue = Reflect.get(convTarget, convProp, convReceiver);
+              if (convProp === "activities" && typeof convValue === "function") {
+                return (conversationId: string) => {
+                  const activities = Reflect.apply(convValue, convTarget, [
+                    conversationId,
+                  ]);
+                  if (
+                    !activities ||
+                    typeof activities !== "object" ||
+                    typeof (activities as { update?: unknown }).update !==
+                      "function"
+                  ) {
+                    return activities;
+                  }
+                  return new Proxy(activities as Record<string, unknown>, {
+                    get(actTarget, actProp, actReceiver) {
+                      const actValue = Reflect.get(
+                        actTarget,
+                        actProp,
+                        actReceiver,
+                      );
+                      if (
+                        actProp === "update" &&
+                        typeof actValue === "function"
+                      ) {
+                        return (messageId: string, activity: unknown) =>
+                          Reflect.apply(actValue, actTarget, [
+                            messageId,
+                            applyAdaptiveCardOverride(activity),
+                          ]);
+                      }
+                      return typeof actValue === "function"
+                        ? actValue.bind(actTarget)
+                        : actValue;
+                    },
+                  });
+                };
+              }
+              return typeof convValue === "function"
+                ? convValue.bind(convTarget)
+                : convValue;
+            },
+          });
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return await apiScope.run(proxiedApi, operation);
   };
   const withThreadServiceUrl = async <T>(
     threadId: string,
@@ -1328,10 +1442,24 @@ export function scopeMicrosoftTeamsEgress(
   for (const methodName of TEAMS_THREAD_SCOPED_METHODS) {
     const original = teams[methodName];
     if (typeof original !== "function") continue;
-    teams[methodName] = (threadId: string, ...args: unknown[]) =>
-      withThreadServiceUrl(threadId, async () =>
-        Reflect.apply(original, teams, [threadId, ...args]),
+    teams[methodName] = (threadId: string, ...args: unknown[]) => {
+      const messageArg =
+        methodName === "postMessage" || methodName === "postChannelMessage"
+          ? args[0]
+          : methodName === "postEphemeral" || methodName === "editMessage"
+            ? args[1]
+            : undefined;
+      const adaptiveCard = teamsAdaptiveCardFromMessage(
+        messageArg as AdapterPostableMessage,
       );
+      const execute = () =>
+        withThreadServiceUrl(threadId, async () =>
+          Reflect.apply(original, teams, [threadId, ...args]),
+        );
+      return adaptiveCard
+        ? adaptiveCardScope.run(adaptiveCard, execute)
+        : execute();
+    };
   }
   const originalOpenDM = teams.openDM;
   teams.openDM = async (userId: string) => {
@@ -1500,7 +1628,7 @@ function createProviderAdapter(
         nativeStreaming: true,
         userName: config.userName,
       };
-      const adapter = createTelegramAdapter(adapterConfig);
+      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig));
       const parser = adapter as unknown as {
         extractAttachments(raw: TelegramRawMessage): Attachment[];
         parseTelegramMessage(
@@ -1541,6 +1669,10 @@ function createProviderAdapter(
         // Remove the rich tree before the legacy converter can recursively
         // traverse it. Keep provider identity/raw only for verified source
         // binding; exported text/AST contains the bounded readable projection.
+        const rawReply =
+          raw && typeof raw === "object" && "reply_to_message" in raw
+            ? (raw as { reply_to_message?: { message_id?: unknown; from?: unknown; chat?: unknown } }).reply_to_message
+            : undefined;
         const safeRaw = {
           ...raw,
           rich_message: undefined,
@@ -1548,7 +1680,14 @@ function createProviderAdapter(
           caption: undefined,
           entities: [],
           caption_entities: [],
-          reply_to_message: undefined,
+          reply_to_message:
+            rawReply && typeof rawReply === "object"
+              ? {
+                  message_id: rawReply.message_id,
+                  from: rawReply.from,
+                  chat: rawReply.chat,
+                }
+              : undefined,
         } as TelegramRawMessage;
         const message = parseTelegramMessage(safeRaw, threadId, {
           text: rich.text,
@@ -1587,6 +1726,23 @@ function createAttachmentRecoveryDescriptor(
   }
 
   if (provider === "slack") {
+    if (fetchMetadata.kind === "slack_forwarded_file") {
+      const fileId = boundedAttachmentText(fetchMetadata.fileId, 128);
+      if (!fileId || !/^[A-Za-z0-9]+$/.test(fileId)) return null;
+      const channel = boundedAttachmentText(fetchMetadata.channel, 128);
+      const teamId = boundedAttachmentText(fetchMetadata.teamId, 512);
+      return {
+        version: 1,
+        provider,
+        attachment: metadata,
+        locator: {
+          kind: "slack_forwarded_file",
+          fileId,
+          ...(channel && /^[A-Za-z0-9]+$/.test(channel) ? { channel } : {}),
+          ...(teamId ? { teamId } : {}),
+        },
+      };
+    }
     const url = sanitizedRecoveryUrl(fetchMetadata.url ?? attachment.url);
     if (!url) return null;
     const teamId = boundedAttachmentText(fetchMetadata.teamId, 512);
@@ -1694,6 +1850,21 @@ function validatedAttachmentRecoveryDescriptor(
     return locator && attachment
       ? { version: 1, provider, attachment, locator }
       : null;
+  }
+  if (provider === "slack" && kind === "slack_forwarded_file") {
+    return createAttachmentRecoveryDescriptor(provider, {
+      ...metadata,
+      fetchMetadata: {
+        kind: "slack_forwarded_file",
+        fileId: value.locator.fileId as string,
+        ...(typeof value.locator.channel === "string"
+          ? { channel: value.locator.channel }
+          : {}),
+        ...(typeof value.locator.teamId === "string"
+          ? { teamId: value.locator.teamId }
+          : {}),
+      },
+    });
   }
   if (provider === "slack" && kind === "slack_private_url") {
     return createAttachmentRecoveryDescriptor(provider, {
@@ -1867,6 +2038,9 @@ function registerCallbacks(
       context?: MessageContext,
     ): Promise<void> => {
       if (!acceptsProviderScope(message.raw)) return;
+      if (provider === "telegram") {
+        rebindTelegramMediaGroupOrigins(message);
+      }
       if (provider === "github" && message.attachments.length === 0) {
         message.attachments.push(
           ...githubPublicAttachmentsFromMessage(message),
@@ -1931,8 +2105,19 @@ function registerCallbacks(
   if (callbacks.onAction) {
     chat.onAction(async (sourceEvent) => {
       if (provider === "slack" && isPassiveSlackAction(sourceEvent)) return;
-      const event = provider === "slack" ? normalizeSlackSelectionAction(sourceEvent) : sourceEvent;
-      const selectionValues = provider === "slack" ? slackSelectionValues(sourceEvent) : undefined;
+      if (provider === "microsoft-teams" && isPassiveTeamsAction(sourceEvent)) return;
+      const event =
+        provider === "slack"
+          ? normalizeSlackSelectionAction(sourceEvent)
+          : provider === "microsoft-teams"
+            ? normalizeTeamsSelectionAction(sourceEvent)
+            : sourceEvent;
+      const selectionValues =
+        provider === "slack"
+          ? slackSelectionValues(sourceEvent)
+          : provider === "microsoft-teams"
+            ? teamsSelectionValues(sourceEvent)
+            : undefined;
       const transport = actionTransport();
       if (!acceptsProviderScope(event.raw)) {
         if (transport === "discord_gateway") {
@@ -2054,8 +2239,10 @@ export class ChatSdkEndpointRuntime {
   private discordGatewayTask: Promise<void> | null = null;
   private discordGatewayFatal = false;
   private initialization: Promise<void> | null = null;
+  private pendingInitialize: Promise<void> | null = null;
   private retired = false;
   private photonReceiver?: PhotonReceiver;
+  private telegramPollingLoop?: TelegramPollingLoop;
   private readonly runtimeOptions: CreateChatSdkEndpointRuntimeOptions;
   private shutdownTask: Promise<void> | null = null;
   private shutdownCompleted = false;
@@ -2293,22 +2480,78 @@ export class ChatSdkEndpointRuntime {
   }
 
   async initialize(): Promise<void> {
-    await this.initializeChat();
     this.assertNotRetired();
-    if (this.adapter instanceof PhotonChatAdapter && this.discordGatewayEnabled && !this.photonReceiver) {
-      const options = this.runtimeOptions;
-      const config = options.providerConfig as ResolvedPhotonChatConfig;
-      if (!options.callbacks.onPhotonCheckpoint || !options.callbacks.onPhotonAssertOwned || !options.callbacks.onPhotonEvent || !options.callbacks.onPhotonFailure) throw new Error("Photon receiver requires durable admission callbacks");
-      this.adapter.typingGuard = async (activeThreadId) => { this.assertNotRetired(); await options.callbacks.onPhotonAssertOwned!(activeThreadId); };
-      this.photonReceiver = new PhotonReceiver({ client: this.adapter.client, state: this.adapter.state,
-        lineId: config.credentials.lineId, intakeAfter: config.intakeAfter, allocation: config.credentials.allocation,
-        catchUp: (sequence) => (this.adapter as PhotonChatAdapter).recoveryStream(sequence),
-        assertOwned: async () => { this.assertNotRetired(); await (this.adapter as PhotonChatAdapter).authentication.token(); await options.callbacks.onPhotonAssertOwned!(); },
-        commitCheckpoint: options.callbacks.onPhotonCheckpoint, admit: options.callbacks.onPhotonEvent, failure: options.callbacks.onPhotonFailure });
-      this.photonReceiver.start();
-    }
-    if (this.provider === "discord" && this.discordGatewayEnabled) {
-      this.startDiscordGateway();
+    if (this.pendingInitialize) return await this.pendingInitialize;
+    const run = (async () => {
+      await this.initializeChat();
+      this.assertNotRetired();
+      if (this.adapter instanceof PhotonChatAdapter && !this.photonReceiver) {
+        const options = this.runtimeOptions;
+        const config = options.providerConfig as ResolvedPhotonChatConfig;
+        if (!options.callbacks.onPhotonCheckpoint || !options.callbacks.onPhotonAssertOwned || !options.callbacks.onPhotonEvent || !options.callbacks.onPhotonFailure) throw new Error("Photon receiver requires durable admission callbacks");
+        this.adapter.typingGuard = async (activeThreadId) => { this.assertNotRetired(); await options.callbacks.onPhotonAssertOwned!(activeThreadId); };
+        const placement = await options.callbacks.onPhotonIntakePlacement?.() ?? { kind: "local" };
+        this.assertNotRetired();
+        if (placement.kind === "cloud") {
+          this.adapter.onUsefulClientDebt = options.callbacks.onPhotonUsefulClientDebt;
+          await this.adapter.useExternalIntake();
+          this.assertNotRetired();
+        }
+        if (placement.kind === "local" && this.discordGatewayEnabled) {
+        this.photonReceiver = new PhotonReceiver({ client: this.adapter.client, state: this.adapter.state,
+          lineId: config.credentials.lineId, intakeAfter: config.intakeAfter, allocation: config.credentials.allocation,
+          catchUp: (sequence) => (this.adapter as PhotonChatAdapter).recoveryStream(sequence),
+          assertOwned: async () => { this.assertNotRetired(); await (this.adapter as PhotonChatAdapter).authentication.token(); await options.callbacks.onPhotonAssertOwned!(); },
+          commitCheckpoint: options.callbacks.onPhotonCheckpoint, admit: options.callbacks.onPhotonEvent, failure: options.callbacks.onPhotonFailure });
+        this.photonReceiver.start();
+        }
+      }
+      if (this.provider === "discord" && this.discordGatewayEnabled) {
+        this.startDiscordGateway();
+      }
+      if (
+        this.provider === "telegram" &&
+        this.runtimeOptions.providerConfig.provider === "telegram" &&
+        this.runtimeOptions.providerConfig.transport === "long_polling" &&
+        this.discordGatewayEnabled &&
+        this.runtimeOptions.callbacks.onTelegramPolledUpdate &&
+        !this.telegramPollingLoop
+      ) {
+        const config = this.runtimeOptions.providerConfig;
+        const assertOwned = this.runtimeOptions.callbacks.onTelegramAssertOwned;
+        const onFatalError = this.runtimeOptions.callbacks.onTelegramFatalError;
+        const pollingLoop = new TelegramPollingLoop({
+          apiBaseUrl: config.credentials.apiUrl,
+          botToken: config.credentials.botToken,
+          companyId: this.companyId,
+          endpointId: this.endpointId,
+          persistence: this.runtimeOptions.persistence,
+          assertOwned: async () => {
+            if (this.retired) return false;
+            return assertOwned ? await assertOwned() : true;
+          },
+          onUpdate: this.runtimeOptions.callbacks.onTelegramPolledUpdate,
+          onFatalError: async (status, description) => {
+            try {
+              await onFatalError?.(status, description);
+            } finally {
+              if (this.telegramPollingLoop === pollingLoop) {
+                this.telegramPollingLoop = undefined;
+              }
+            }
+          },
+        });
+        this.telegramPollingLoop = pollingLoop;
+        pollingLoop.start();
+      }
+    })();
+    this.pendingInitialize = run;
+    try {
+      await run;
+    } finally {
+      if (this.pendingInitialize === run) {
+        this.pendingInitialize = null;
+      }
     }
   }
 
@@ -2938,7 +3181,7 @@ export class ChatSdkEndpointRuntime {
       const metadata = isRecord(descriptor.attachment) ? durableAttachmentMetadata(descriptor.attachment as unknown as Attachment) : null;
       if (!parsed.success || !metadata || parsed.data.lineId !== thread.lineId || parsed.data.chatGuid !== thread.chatGuid || parsed.data.messageGuid !== source.messageId) return null;
       const adapter = this.adapter;
-      return { ...metadata, fetchData: () => downloadPhotonAttachment(adapter.client, thread.lineId, parsed.data, adapter.authentication.identity.allocation) };
+      return { ...metadata, fetchData: () => adapter.withClient(client => downloadPhotonAttachment(client, thread.lineId, parsed.data, adapter.authentication.identity.allocation)) };
     }
     if (
       this.provider === "microsoft-teams" &&
@@ -3089,6 +3332,21 @@ export class ChatSdkEndpointRuntime {
         ? rehydrateGitHubPublicAttachment(validated.locator, source)
         : null;
     }
+    if (validated.locator.kind === "slack_forwarded_file") {
+      return {
+        ...validated.attachment,
+        fetchMetadata: {
+          kind: "slack_forwarded_file",
+          fileId: validated.locator.fileId,
+          ...(validated.locator.channel
+            ? { channel: validated.locator.channel }
+            : {}),
+          ...(validated.locator.teamId
+            ? { teamId: validated.locator.teamId }
+            : {}),
+        },
+      };
+    }
     if (!this.adapter.rehydrateAttachment) return null;
     let fetchMetadata: Record<string, string>;
     switch (validated.locator.kind) {
@@ -3146,14 +3404,29 @@ export class ChatSdkEndpointRuntime {
     if (this.shutdownCompleted) return;
     if (this.shutdownTask) return await this.shutdownTask;
     this.discordGatewayAbort?.abort();
+    const photonClose = this.photonReceiver?.close();
+    void photonClose?.catch(() => undefined);
     const task = (async () => {
       // Even a rejected initialization may have connected state or partially
       // initialized an adapter. Join it before disconnecting that ownership.
       await this.initialization?.catch(() => undefined);
+      await this.pendingInitialize?.catch(() => undefined);
       await this.discordGatewayTask?.catch(() => undefined);
       this.discordGatewayAbort = null;
-      await this.photonReceiver?.close();
-      await this.chat.shutdown();
+      const failures: unknown[] = [];
+      try { await (photonClose ?? this.photonReceiver?.close()); } catch (error) { failures.push(error); }
+      try { await this.telegramPollingLoop?.stop(); } catch (error) { failures.push(error); }
+      // Receiver admission has joined (including its failure path) before the
+      // independently owned normal SDK/adapter teardown is attempted.
+      try { await this.chat.shutdown(); } catch (error) { failures.push(error); }
+      if (this.adapter instanceof PhotonChatAdapter) {
+        // Chat4.39 logs/swallow disconnect rejections. Observe the SAME normal
+        // adapter attempt, never an implicit second physical-close retry.
+        try { await this.adapter.joinDisconnectAttempt(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length) throw new AggregateError(failures, "Chat SDK runtime shutdown remains incomplete");
+      if (this.adapter instanceof PhotonChatAdapter) await this.runtimeOptions.callbacks.onPhotonSenderRuntimeClosed?.();
       this.shutdownCompleted = true;
     })();
     this.shutdownTask = task;
@@ -3184,6 +3457,51 @@ export class ChatSdkEndpointNotRegisteredError extends Error {
 }
 
 /** Process-local lifecycle registry; durable state remains in Paperclip persistence. */
+/** Pending receipt ownership only; each registry keeps its existing lifecycle queue. */
+export class ChatRuntimeConstructionCleanup {
+  private readonly pending = new Map<string, Set<() => Promise<void>>>();
+
+  has(endpointId?: string): boolean {
+    return endpointId === undefined ? this.pending.size > 0 : this.pending.has(endpointId);
+  }
+
+  endpointIds(): Iterable<string> { return this.pending.keys(); }
+
+  retain(endpointId: string, cleanup: () => Promise<void>): void {
+    const owners = this.pending.get(endpointId) ?? new Set<() => Promise<void>>();
+    owners.add(cleanup);
+    this.pending.set(endpointId, owners);
+  }
+
+  private completed(endpointId: string, cleanup: () => Promise<void>): void {
+    const owners = this.pending.get(endpointId);
+    if (!owners) return;
+    owners.delete(cleanup);
+    if (!owners.size && this.pending.get(endpointId) === owners) this.pending.delete(endpointId);
+  }
+
+  async join(endpointId: string): Promise<void> {
+    const owners = this.pending.get(endpointId);
+    if (!owners) return;
+    const errors: unknown[] = [];
+    for (const cleanup of [...owners]) {
+      try { await cleanup(); this.completed(endpointId, cleanup); }
+      catch (error) { errors.push(error); }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, "Chat never-created resource cleanup remains owned");
+  }
+
+  async abort(endpointId: string, cleanup: (() => Promise<void>) | undefined, primary: unknown): Promise<never> {
+    if (cleanup) {
+      this.retain(endpointId, cleanup);
+      try { await cleanup(); this.completed(endpointId, cleanup); }
+      catch (error) { throw new AggregateError([primary, error], "Chat runtime construction abort cleanup failed"); }
+    }
+    throw primary;
+  }
+}
+
 export class ChatSdkRuntime {
   private readonly endpoints = new Map<string, ChatSdkEndpointRuntime>();
   private readonly retiringEndpoints = new Map<
@@ -3191,6 +3509,7 @@ export class ChatSdkRuntime {
     ChatSdkEndpointRuntime
   >();
   private readonly lifecycleTails = new Map<string, Promise<void>>();
+  private readonly constructionCleanup = new ChatRuntimeConstructionCleanup();
   private readonly replacementGenerations = new Map<string, number>();
   private shuttingDown = false;
 
@@ -3204,9 +3523,14 @@ export class ChatSdkRuntime {
     return [...this.endpoints.values()];
   }
 
+  /** Exact normal retirement ownership, never inferred from get() absence. */
+  isRetiringEndpoint(endpointId: string, expected: object): boolean {
+    return !this.endpoints.has(endpointId) && this.retiringEndpoints.get(endpointId) === expected;
+  }
+
   /** Retirement failures retain their owner even after get/list hide it. */
   hasUnsettledLifecycle(): boolean {
-    return this.retiringEndpoints.size > 0 || this.lifecycleTails.size > 0;
+    return this.retiringEndpoints.size > 0 || this.constructionCleanup.has() || this.lifecycleTails.size > 0;
   }
 
   private enqueueLifecycle<T>(
@@ -3231,15 +3555,32 @@ export class ChatSdkRuntime {
     return result;
   }
 
+  /** Transfer a captured never-created cleanup responsibility before returning its failure. */
+  retainPendingConstructionCleanup(endpointId: string, cleanup: () => Promise<void>): void {
+    this.constructionCleanup.retain(endpointId, cleanup);
+  }
+
+  /** Join only never-created cleanup; preserve active Runtime/consumer ownership. */
+  async joinPendingConstructionCleanup(endpointId: string): Promise<void> {
+    await this.enqueueLifecycle(endpointId, () => this.constructionCleanup.join(endpointId));
+  }
+
   private async retireEndpoint(endpointId: string): Promise<boolean> {
-    const previous =
-      this.endpoints.get(endpointId) ?? this.retiringEndpoints.get(endpointId);
-    if (!previous) return false;
-    this.endpoints.delete(endpointId);
-    this.retiringEndpoints.set(endpointId, previous);
-    await previous.shutdown();
-    this.retiringEndpoints.delete(endpointId);
-    return true;
+    const previous = this.endpoints.get(endpointId) ?? this.retiringEndpoints.get(endpointId);
+    const hadAbort = this.constructionCleanup.has(endpointId), errors: unknown[] = [];
+    if (previous) {
+      this.endpoints.delete(endpointId);
+      this.retiringEndpoints.set(endpointId, previous);
+      try { await previous.shutdown(); this.retiringEndpoints.delete(endpointId); }
+      catch (error) { errors.push(error); }
+    }
+    // Independent never-created receipt settlement must still be attempted when
+    // a predecessor's real shutdown fails. Both owners remain retryable.
+    try { await this.constructionCleanup.join(endpointId); }
+    catch (error) { errors.push(error); }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, "Chat runtime retirement and construction cleanup failed");
+    return Boolean(previous || hadAbort);
   }
 
   private nextReplacementGeneration(endpointId: string): number {
@@ -3263,17 +3604,25 @@ export class ChatSdkRuntime {
   async replaceEndpoint(
     options: CreateChatSdkEndpointRuntimeOptions,
   ): Promise<ChatSdkEndpointRuntime> {
-    if (this.shuttingDown) throw new Error("Chat SDK runtime is shutting down");
+    const abort = (primary: unknown): Promise<never> => this.constructionCleanup.abort(options.endpointId, options.onConstructionAborted, primary);
+    if (this.shuttingDown) {
+      return await this.enqueueLifecycle(options.endpointId, () => abort(new Error("Chat SDK runtime is shutting down")));
+    }
     const generation = this.nextReplacementGeneration(options.endpointId);
     return await this.enqueueLifecycle(options.endpointId, async () => {
-      this.assertReplacementCurrent(options.endpointId, generation);
-      await this.retireEndpoint(options.endpointId);
-      this.assertReplacementCurrent(options.endpointId, generation);
-      const next = createChatSdkEndpointRuntime(options);
-      this.endpoints.set(options.endpointId, next);
-      // The service installs callback context before initialize() starts the
-      // Discord gateway. Preserve that caller-owned initialization boundary.
-      return next;
+      let constructionStarted = false;
+      try {
+        this.assertReplacementCurrent(options.endpointId, generation);
+        await this.retireEndpoint(options.endpointId);
+        this.assertReplacementCurrent(options.endpointId, generation);
+        constructionStarted = true;
+        const next = createChatSdkEndpointRuntime(options);
+        this.endpoints.set(options.endpointId, next);
+        return next;
+      } catch (primary) {
+        if (!constructionStarted) return await abort(primary);
+        throw primary;
+      }
     });
   }
 
@@ -3301,6 +3650,7 @@ export class ChatSdkRuntime {
     const endpointIds = new Set([
       ...this.endpoints.keys(),
       ...this.retiringEndpoints.keys(),
+      ...this.constructionCleanup.endpointIds(),
       ...this.lifecycleTails.keys(),
     ]);
     const results = await Promise.allSettled(

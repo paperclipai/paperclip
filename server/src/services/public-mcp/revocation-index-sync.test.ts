@@ -5,15 +5,15 @@ import { mcpOauthGrants as grants, type Db } from "@paperclipai/db";
 import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../oauth-broker-types.js";
 import { startMcpRevocationIndexSync } from "./revocation-index-sync.js";
 import type { McpRevocationIndexReceipt, McpRevocationIndexRequest } from "./revocation-index-contract.js";
 
 const managed=vi.hoisted(()=>({value:null as {stackId:string;canonicalOrigin:string}|null}));
 vi.mock("../cloud-runtime-identity.js",()=>({getCloudRuntimeIdentity:()=>managed.value}));
-vi.mock("../paperclip-cloud-connector.js",async importOriginal=>{
-  const actual=await importOriginal<typeof import("../paperclip-cloud-connector.js")>();
-  return{...actual,paperclipCloudConnectorConfigFromEnv:()=>undefined,createPaperclipCloudConnector:vi.fn()};
+vi.mock("../cloud-stack-jws.js",async importOriginal=>{
+  const actual=await importOriginal<typeof import("../cloud-stack-jws.js")>();
+  return{...actual,cloudStackAuthConfigFromEnv:()=>undefined,createCloudStackJwsClient:vi.fn()};
 });
 beforeEach(()=>{managed.value=null;});
 afterEach(()=>{vi.useRealTimers();});
