@@ -1,8 +1,8 @@
 import { revealWordProgress } from "./word-reveal";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
-import type { TranscriptEntry } from "../../adapters";
-import { nativeRunEventsToTranscript } from "../transcript/native-run-events";
-import type { TaskChatMessageItem } from "../task-chat/task-chat-model";
+import type { TranscriptEntry } from "@/adapters";
+import { nativeRunEventsToTranscript } from "@/components/transcript/native-run-events";
+import type { TaskChatMessageItem } from "@/components/task-chat/task-chat-model";
 
 /** Synthetic transport snapshots, not saved runs or copies of the chat-lab UI. */
 export interface ThreadPreviewSnapshot {
