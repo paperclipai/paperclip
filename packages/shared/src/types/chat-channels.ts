@@ -315,6 +315,8 @@ export interface ChatEndpointSetupState {
   messagingEndpoint?: string | null;
   /** Safe presence signal only; the secret value is returned once by its generation endpoint. */
   webhookSecretConfigured?: boolean;
+  /** Safe presence signal only; indicates a Telegram BotFather token is persisted. */
+  botTokenConfigured?: boolean;
   /** Provider callback surfaces observed at the endpoint's current public URL. */
   callbackSurfaces?: ChatEndpointCallbackSurfaces;
   /** True when at least one previously observed callback still targets an old public URL. */

@@ -40,6 +40,7 @@ export interface TeamSummary {
   humanCount: number;
   agentCount: number;
   lowTrustAgentCount: number;
+  currentActorRole?: TeamMemberRole | null;
   archivedAt: string | null;
   createdAt: string;
   updatedAt: string;

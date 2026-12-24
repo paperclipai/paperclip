@@ -8,6 +8,7 @@ import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
 import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
+import { TeamsGate } from "./components/TeamsGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
 import { instanceSettingsApi } from "./api/instanceSettings";
@@ -85,6 +86,7 @@ const ProjectWorkspaceDetail = lazy(() => import("./pages/ProjectWorkspaceDetail
 const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ default: module.Workspaces })));
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
+const RoutinesDirectory = lazy(() => import("./pages/RoutinesDirectory").then((module) => ({ default: module.RoutinesDirectory })));
 import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
@@ -111,6 +113,7 @@ const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").the
 const CompanySettingsPluginPage = lazy(() => import("./pages/CompanySettingsPluginPage").then((module) => ({ default: module.CompanySettingsPluginPage })));
 const CompanyAccess = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccess })));
 const CompanyAccessLegacyRoute = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccessLegacyRoute })));
+const CompanyTeams = lazy(() => import("./pages/CompanyTeams").then((module) => ({ default: module.CompanyTeams })));
 const AdvancedToolsRoute = lazy(() => import("./pages/tools/AdvancedToolsRoute").then((module) => ({ default: module.AdvancedToolsRoute })));
 const ProfileWizardRoute = lazy(() => import("./pages/tools/profiles/ProfileWizardRoute").then((module) => ({ default: module.ProfileWizardRoute })));
 const ProfileDetailRoute = lazy(() => import("./pages/tools/profiles/ProfileDetailRoute").then((module) => ({ default: module.ProfileDetailRoute })));
@@ -181,6 +184,10 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route element={<HiddenSettingsPageGate pageKey="company.members" />}>
         <Route path="company/settings/members" element={<CompanyAccess />} />
         <Route path="company/settings/access" element={<CompanyAccessLegacyRoute />} />
+      </Route>
+      <Route element={<TeamsGate />}>
+        <Route path="company/settings/teams" element={<CompanyTeams />} />
+        <Route path="company/settings/teams/:teamId" element={<CompanyTeams />} />
       </Route>
       {/* Invites moved into the Members page; the old URL redirects (and stays
           gated so a hidden Invites surface never round-trips through it). */}
@@ -353,6 +360,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
       ) : null}
       <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
+      <Route path="routines/directory" element={<RoutinesDirectory />} />
       <Route
         path="records"
         element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
@@ -875,6 +883,7 @@ export function App() {
           <Route path="issues/:issueId" element={<UnprefixedBoardRedirect />} />
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
+          <Route path="routines/directory" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
           <Route path="records" element={<UnprefixedBoardRedirect />} />
           <Route path="records/*" element={<UnprefixedBoardRedirect />} />

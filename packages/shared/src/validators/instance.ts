@@ -108,6 +108,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
   enableRecords: z.boolean().default(false),
+  enableInstallableRoutines: z.boolean().default(false),
   // Deprecated compatibility key. The Decisions sidebar link was retired; older
   // stored rows and clients may still send it.
   enableDecisions: z.boolean().default(false),
@@ -143,6 +144,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   // and clients may still send it.
   enableInteractiveDecisionViews: z.boolean().default(true),
   enableCodeMode: z.boolean().default(false),
+  enableTeams: z.boolean().default(false),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),
 }).strict();

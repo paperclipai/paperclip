@@ -15,11 +15,7 @@ import {
   sanitizeAuthorizationActorForRecords,
   type RecordServiceActor,
 } from "./common.js";
-import {
-  isHigherTrustAgentForQuarantineRedaction,
-  isLowTrustRecordScopeAllowed,
-  shouldRedactQuarantinedRecordForActor,
-} from "./trust-policy.js";
+import { isLowTrustRecordScopeAllowed } from "./trust-policy.js";
 
 const RECORD_ACTIVITY_ENTITY_TYPES = new Set([
   "record",
@@ -89,16 +85,12 @@ export async function redactUnauthorizedRecordActivityRows<
     );
   }
 
-  const redactQuarantined = isHigherTrustAgentForQuarantineRedaction(recordActor);
   const dbIdByRow = new Map<T, string>();
   const recordIdsToLookup = new Set<string>();
   for (const row of recordRows) {
     const rawDbId = row.details?.databaseId;
     if (typeof rawDbId === "string" && isUuid(rawDbId)) {
       dbIdByRow.set(row, rawDbId);
-      if (redactQuarantined && row.entityType === "record" && isUuid(row.entityId)) {
-        recordIdsToLookup.add(row.entityId);
-      }
     } else if (row.entityType === "record_database" && isUuid(row.entityId)) {
       dbIdByRow.set(row, row.entityId);
     } else if (row.entityType === "record" && isUuid(row.entityId)) {
@@ -106,13 +98,11 @@ export async function redactUnauthorizedRecordActivityRows<
     }
   }
 
-  const quarantinedRecordIds = new Set<string>();
   if (recordIdsToLookup.size > 0) {
     const lookedUp = await db
       .select({
         id: records.id,
         databaseId: records.databaseId,
-        sourceTrust: records.sourceTrust,
       })
       .from(records)
       .where(
@@ -122,11 +112,6 @@ export async function redactUnauthorizedRecordActivityRows<
         ),
       );
     const dbByRecordId = new Map(lookedUp.map((r) => [r.id, r.databaseId]));
-    for (const r of lookedUp) {
-      if (shouldRedactQuarantinedRecordForActor(r.sourceTrust, recordActor)) {
-        quarantinedRecordIds.add(r.id);
-      }
-    }
     for (const row of recordRows) {
       if (!dbIdByRow.has(row)) {
         const foundDbId = dbByRecordId.get(row.entityId);
@@ -178,9 +163,7 @@ export async function redactUnauthorizedRecordActivityRows<
   const result = rows.map((row) => {
     if (!RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType)) return row;
     const dbId = dbIdByRow.get(row);
-    const isQuarantinedRecord =
-      row.entityType === "record" && quarantinedRecordIds.has(row.entityId);
-    if (dbId && canReadByDbId.get(dbId) === true && !isQuarantinedRecord) {
+    if (dbId && canReadByDbId.get(dbId) === true) {
       return row;
     }
     changed = true;

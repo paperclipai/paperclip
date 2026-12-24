@@ -8,6 +8,7 @@ import { CompanySettingsNav, getCompanySettingsTab } from "./CompanySettingsNav"
 const mockNavigate = vi.fn();
 const mockUseLocation = vi.fn();
 const mockUseHiddenSettings = vi.fn();
+const mockUseTeamsEnabled = vi.fn();
 const mockUseCloudInstance = vi.fn();
 const mockUseCompany = vi.fn();
 const mockUsePluginSlots = vi.fn();
@@ -19,6 +20,10 @@ vi.mock("@/lib/router", () => ({
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
   useHiddenSettings: () => mockUseHiddenSettings(),
+}));
+
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => mockUseTeamsEnabled(),
 }));
 
 vi.mock("@/hooks/useCloudInstance", () => ({
@@ -46,6 +51,7 @@ describe("CompanySettingsNav", () => {
     document.body.appendChild(container);
     mockUseLocation.mockReturnValue({ pathname: "/PAP/company/settings" });
     mockUseHiddenSettings.mockReturnValue({ hidden: new Set<string>() });
+    mockUseTeamsEnabled.mockReturnValue({ enabled: false, loaded: true, error: null, retry: vi.fn() });
     mockUseCloudInstance.mockReturnValue(false);
     mockUseCompany.mockReturnValue({ selectedCompanyId: "company-1" });
     mockUsePluginSlots.mockReturnValue({
@@ -125,6 +131,24 @@ describe("CompanySettingsNav", () => {
       "plugin:acme.vault:secrets-manager",
     );
     expect(getCompanySettingsTab("/PAP/company/settings/secrets", slots)).toBe("secrets");
+    expect(getCompanySettingsTab("/PAP/company/settings/teams", slots)).toBe("teams");
+    expect(getCompanySettingsTab("/PAP/company/settings/teams/team-1", slots)).toBe("teams");
     expect(getCompanySettingsTab("/PAP/company/export/files/agent.md", slots)).toBe("export");
+  });
+
+  it("shows the Teams tab only when enableTeams is enabled", () => {
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(<CompanySettingsNav />);
+    });
+    const selectOff = container.querySelector("select") as HTMLSelectElement;
+    expect(Array.from(selectOff.options).map((opt) => opt.textContent)).not.toContain("Teams");
+
+    mockUseTeamsEnabled.mockReturnValue({ enabled: true, loaded: true, error: null, retry: vi.fn() });
+    flushSync(() => {
+      root!.render(<CompanySettingsNav />);
+    });
+    const selectOn = container.querySelector("select") as HTMLSelectElement;
+    expect(Array.from(selectOn.options).map((opt) => opt.textContent)).toContain("Teams");
   });
 });

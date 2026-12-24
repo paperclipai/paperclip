@@ -311,6 +311,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableInstallableRoutines: {
+    title: "Installable routines",
+    description:
+      "Browse and install ready-made routine templates in the Routines Directory, and let agents search and recommend routine templates as inline cards in tasks and chats.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableExternalObjects: {
     title: "External Objects (compatibility)",
     description:
@@ -497,6 +505,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Code Mode",
     description:
       "Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableTeams: {
+    title: "Teams",
+    description:
+      "Show the Teams settings page and allow selecting teams alongside people and agents when sharing private record databases, projects, and tasks.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

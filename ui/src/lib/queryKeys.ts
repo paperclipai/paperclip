@@ -509,6 +509,25 @@ export const queryKeys = {
       status: "open" | "resolved" | "all" = "all",
     ) => ["routines", "document-annotations", routineId, key, status] as const,
   },
+  routineTemplates: {
+    all: ["routine-templates"] as const,
+    company: (companyId: string) => ["routine-templates", companyId] as const,
+    list: (
+      companyId: string,
+      filters: { q?: string; category?: string; connection?: string; role?: string } = {},
+    ) =>
+      [
+        "routine-templates",
+        companyId,
+        "list",
+        filters.q ?? "",
+        filters.category ?? "__all__",
+        filters.connection ?? "__all__",
+        filters.role ?? "__all__",
+      ] as const,
+    detail: (companyId: string, ref: string) =>
+      ["routine-templates", companyId, "detail", ref] as const,
+  },
   folders: {
     list: (companyId: string, kind: string) =>
       ["folders", companyId, kind] as const,
@@ -835,6 +854,19 @@ export const queryKeys = {
     all: (companyId: string | null | undefined) => ["ai-connections", companyId] as const,
     forAgent: (companyId: string | null | undefined, agentId: string) =>
       ["ai-connections", companyId, agentId] as const,
+  },
+  teams: {
+    all: (companyId: string) => ["teams", companyId] as const,
+    list: (companyId: string, opts?: { includeArchived?: boolean; breakGlass?: boolean }) =>
+      [
+        "teams",
+        companyId,
+        "list",
+        opts?.includeArchived ? "archived" : "active",
+        opts?.breakGlass ? "break-glass" : "normal",
+      ] as const,
+    detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
+      ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
   },
 };
 

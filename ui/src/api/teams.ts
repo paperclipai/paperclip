@@ -43,10 +43,10 @@ function toNullableIsoString(value: Date | string | null | undefined): string | 
 }
 
 function toTeamSummary(row: WireTeam): TeamSummary {
-  const humanCount = row.humanCount ?? 0;
-  const agentCount = row.agentCount ?? 0;
+  const hasBreakdown = row.humanCount !== undefined || row.agentCount !== undefined;
+  const humanCount = hasBreakdown ? (row.humanCount ?? 0) : (row.memberCount ?? 0);
+  const agentCount = hasBreakdown ? (row.agentCount ?? 0) : 0;
   const lowTrustAgentCount = row.lowTrustAgentCount ?? 0;
-  const memberCount = row.memberCount ?? humanCount + agentCount;
   return {
     id: row.id,
     companyId: row.companyId,
@@ -54,9 +54,10 @@ function toTeamSummary(row: WireTeam): TeamSummary {
     slug: row.slug,
     defaultVisibility: row.defaultResourceVisibility,
     isLowTrustPod: lowTrustAgentCount > 0,
-    humanCount: humanCount || memberCount,
+    humanCount,
     agentCount,
     lowTrustAgentCount,
+    currentActorRole: row.currentActorRole ?? null,
     archivedAt: toNullableIsoString(row.archivedAt),
     createdAt: toIsoString(row.createdAt),
     updatedAt: toIsoString(row.updatedAt),

@@ -1376,6 +1376,7 @@ export type {
   RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
+  RecommendRoutineTemplateInteraction,
   ProposeResponsibilityBarInteraction,
   ProposeAutomationInteraction,
   ProposeDashboardChangesInteraction,
@@ -3127,6 +3128,7 @@ export { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByPr
 export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired-composio.js";
 
 export * from "./slack-tools.js";
+export * from "./microsoft-teams-tools.js";
 
 export { MEMORY_CONNECTOR_IDS, isMemoryConnectorId, type MemoryConnectorId } from "./memory-connectors.js";
 export * from "./connection-routing.js";
@@ -3272,6 +3274,8 @@ export * from "./unified-labels.js";
 export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
+export * from "./types/routine-templates.js";
+export * from "./validators/routine-templates.js";
 export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";

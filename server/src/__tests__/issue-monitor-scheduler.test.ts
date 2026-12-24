@@ -35,6 +35,8 @@ import { deliverReconciledExecutions } from "../services/execution-recovery-reso
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resolveAndRetainRunTrustPreset } from "../services/run-trust-preset.js";
+import { issueWithinResolvedLowTrustBoundary } from "../services/low-trust-runtime-containment.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 // These process fixtures do not consume skills. Keep the real scheduler,
@@ -448,6 +450,91 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const retained = await resolveAndRetainRunTrustPreset(db, { companyId, agentId, runId: woken!.id,
       agent: { companyId, permissions: agent!.permissions }, issue: { companyId, executionPolicy: issue!.executionPolicy } });
     expect(retained.trustPreset).toMatchObject({ kind: "low_trust_review", boundary: { rootIssueId: issueId } });
+  });
+
+  it("refuses a low-trust self-wake on a human-directed task outside the boundary", async () => {
+    // A board user directed a projectless task to a reviewer whose boundary
+    // covers only one project. The directed run may work the exact task, but a
+    // system monitor wake carries no human request, so its run would fail setup.
+    const { companyId, issueId, agentId } = await seedFixture();
+    const runId = randomUUID();
+    const boundaryProjectId = randomUUID();
+    const permissions = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
+      trustBoundary: { mode: "low_trust_review", companyId, projectIds: [boundaryProjectId] } } };
+    await db.update(agents).set({ permissions }).where(eq(agents.id, agentId));
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "running", contextSnapshot: { issueId } });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+      status: "claimed", runId, requestedByActorType: "user", requestedByActorId: "board-user",
+      payload: { issueId, _paperclipWakeContext: { source: "issue.comment" } } });
+    await db.update(issues).set({ executionRunId: runId, executionPolicy: null, executionState: null,
+      visibility: "private", privacyRootIssueId: issueId,
+      monitorNextCheckAt: null, monitorNotes: null, monitorScheduledBy: null }).where(eq(issues.id, issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId });
+    const monitor = { nextCheckAt: new Date(Date.now() + 60_000).toISOString(), notes: "Check CI again." };
+    try {
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "directed-outside-boundary", monitor } })).rejects.toThrow(/runtime:manage/);
+      const [unchanged] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(unchanged.monitorNextCheckAt).toBeNull();
+      expect(unchanged.executionPolicy).toBeNull();
+
+      // The same reviewer keeps its self-wake once the task is inside its boundary.
+      await db.update(agents).set({ permissions: { ...permissions, authorizationPolicy: { ...permissions.authorizationPolicy,
+        trustBoundary: { ...permissions.authorizationPolicy.trustBoundary, issueIds: [issueId] } } } })
+        .where(eq(agents.id, agentId));
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "inside-boundary", monitor } })).resolves.toMatchObject({ monitor: { status: "scheduled" } });
+
+      // Clearing schedules no wake, so the directed run can still remove its own
+      // saved monitor after the task falls outside the boundary again.
+      await db.update(agents).set({ permissions }).where(eq(agents.id, agentId));
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "directed-clear", monitor: null } })).resolves.toMatchObject({ monitor: { nextCheckAt: null } });
+      const [cleared] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(cleared.monitorNextCheckAt).toBeNull();
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    }
+  });
+
+  it("covers root-issue descendants for a low-trust self-wake in one bounded ancestry query", async () => {
+    const { companyId, issueId: rootIssueId } = await seedFixture();
+    const prefix = (await db.select().from(companies).where(eq(companies.id, companyId)))[0]!.issuePrefix;
+    const childId = randomUUID();
+    const grandchildId = randomUUID();
+    const siblingId = randomUUID();
+    await db.insert(issues).values([
+      { id: childId, companyId, title: "Child", parentId: rootIssueId, issueNumber: 2, identifier: `${prefix}-2` },
+      { id: grandchildId, companyId, title: "Grandchild", parentId: childId, issueNumber: 3, identifier: `${prefix}-3` },
+      { id: siblingId, companyId, title: "Unrelated", issueNumber: 4, identifier: `${prefix}-4` },
+    ]);
+    const boundary = { mode: "low_trust_review", companyId, rootIssueId } as Parameters<
+      typeof issueWithinResolvedLowTrustBoundary>[0]["boundary"];
+    // A dedicated client so the meter is installed before its first statement.
+    const url = external ?? tempDb!.connectionString;
+    const metered = createDb(url);
+    const meter = meterDatabaseStatements(metered, url);
+    const covers = (id: string, scope = boundary) =>
+      issueWithinResolvedLowTrustBoundary({ db: metered, boundary: scope, issue: { companyId, id, projectId: null } });
+    try {
+      await metered.execute(sql`select 1`);
+      const before = meter.read();
+      meter.startLog();
+      // Two levels of parents still cost one statement and one round trip.
+      await expect(covers(grandchildId)).resolves.toBe(true);
+      const log = meter.stopLog();
+      const after = meter.read();
+      expect({ statements: after.statements - before.statements, waits: after.waits - before.waits },
+        log.map(entry => entry.sql).join("\n---\n")).toEqual({ statements: 1, waits: 1 });
+      await expect(covers(childId)).resolves.toBe(true);
+      await expect(covers(siblingId)).resolves.toBe(false);
+      await expect(covers(grandchildId, { ...boundary, companyId: randomUUID() })).resolves.toBe(false);
+    } finally {
+      meter.uninstall();
+      await metered.$client.end({ timeout: 1 });
+    }
   });
 
   it.each(["replaced", "cleared", "reassigned", "completed"] as const)("fences a monitor %s after claim but before wake admission", async (change) => {

@@ -285,6 +285,24 @@ describe("AiProviderConnectHostDialog", () => {
     expect(capturedCredentialProps.environmentId).toBe("env-agent-1");
     expect(capturedCredentialProps.loginAgentId).toBe("agent-1");
     expect(capturedCredentialProps.ownership).toBe("shared");
+    // Must not pass onOtherModels (no "Other Models" tile); top-left Back button returns to provider tiles.
+    expect(capturedCredentialProps.onOtherModels).toBeUndefined();
+    const backBtn = Array.from(document.body.querySelectorAll("[role='dialog'] button")).find(
+      (b) => b.textContent?.trim() === "Back",
+    ) as HTMLButtonElement | undefined;
+    expect(backBtn).toBeDefined();
+    await act(async () => {
+      backBtn!.click();
+    });
+    expect(document.body.querySelector("[data-testid='mock-credential-step']")).toBeNull();
+    expect(document.body.querySelector("button[role='radio']")).not.toBeNull();
+    const claudeTileAgain = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      claudeTileAgain!.click();
+    });
+    expect(document.body.querySelector("[data-testid='mock-credential-step']")).not.toBeNull();
 
     const completeBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Complete Auth"),

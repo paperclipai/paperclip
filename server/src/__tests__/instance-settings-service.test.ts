@@ -229,6 +229,8 @@ describe("instance settings service", () => {
       enableWorktreeRunExecution: false,
       enableInteractiveDecisionViews: true,
       enableCodeMode: false,
+      enableTeams: false,
+      enableInstallableRoutines: false,
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
     });

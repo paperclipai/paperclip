@@ -299,6 +299,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
       enableRecords: parsed.data.enableRecords ?? false,
+      enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
       // Decisions sidebar link was retired; ignore historical on values.
       enableDecisions: false,
       // Fast responses graduated from Experimental; ignore historical off values.
@@ -321,6 +322,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // Interactive decision views graduated from Experimental; ignore historical off values.
       enableInteractiveDecisionViews: true,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
+      enableTeams: parsed.data.enableTeams ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -372,6 +374,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableStatusCards: false,
     enableResponsibilities: false,
     enableRecords: false,
+    enableInstallableRoutines: false,
     enableDecisions: false,
     enableFastResponses: true,
     enableDecisionPrioritization: false,
@@ -388,6 +391,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMcpTasks: false,
     enableInteractiveDecisionViews: true,
     enableCodeMode: false,
+    enableTeams: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,

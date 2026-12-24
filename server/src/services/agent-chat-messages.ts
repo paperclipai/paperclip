@@ -8,7 +8,6 @@ import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueService } from "./issues.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { resolveTaskWatchdogMutationScope } from "./task-watchdog-scope.js";
 import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { nativeRunKeyScope } from "./native-runtime/native-skill-test-scope.js";
@@ -171,10 +170,8 @@ export async function sendAgentChatMessage(
         assigneeLabel: current.agent.name, issueIdentifier: conversation.identifier });
       throw tooManyRequests(denial.error, denial.details);
     }
-    const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: source,
-      actor: { actorType: "agent", actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId } });
     const comment = await svc.addComment(conversation.id, input.body, { agentId: actor.agentId, runId: actor.runId }, {
-      clientRequestId: requestId, sourceTrust, proactiveChatMessage: { sourceTaskId: source.id, userId },
+      clientRequestId: requestId, proactiveChatMessage: { sourceTaskId: source.id, userId },
       metadata: { version: 1, chatMessage: { sourceTaskId: source.id, sourceTaskIdentifier: source.identifier!, sourceRunId: actor.runId, contentHash },
         sections: [{ rows: [{ type: "issue_link", issueId: source.id, identifier: source.identifier, label: "Source task" }] }] },
     }, tx);

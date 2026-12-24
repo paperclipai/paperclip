@@ -4,8 +4,8 @@ import path from "node:path";
 import { parseSync } from "oxc-parser";
 
 const contracts = new Map([
-  ["drizzle-orm/index.js", "96c38000daaf94419eddbfd168f7dc509962d6088664e96882979bf851e0dca5"],
-  ["drizzle-orm/pg-core/index.js", "7a6f61b63d19ff5feb4403d8f4afdba90c25364d33769c7a4b3be507c0130357"],
+  ["drizzle-orm/index.js", "78267624e398f707fdee844a12ef6ec73a8784b58d3fb9122efe634270c1c7af"],
+  ["drizzle-orm/pg-core/index.js", "0c6d8eecd58a06b29c4ebe8f0cdfc1b5f42cd29699677d5786aa6191ebdeba82"],
 ]);
 
 export function dependencyFingerprint(file, packageRoot) {

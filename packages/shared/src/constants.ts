@@ -280,6 +280,11 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   // (experimental `enableResponsibilities`). Not creatable through the generic
   // interactions endpoint; see server/src/services/routine-suggestions.ts.
   "suggest_routine",
+  // Server-authored offer recommending a ready-made routine template from the
+  // bundled catalog (experimental `enableInstallableRoutines`). Not creatable
+  // through the generic interactions endpoint; created via the dedicated
+  // routine-template-offers endpoint.
+  "recommend_routine_template",
   // Server-authored bar an agent proposes in a responsibility's bar
   // conversation (experimental `enableResponsibilities`). Not creatable through
   // the generic interactions endpoint; see
