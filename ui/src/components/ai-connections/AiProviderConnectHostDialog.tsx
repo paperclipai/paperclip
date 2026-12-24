@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Loader2, RotateCcw, Sparkles } from "lucide-react";
-import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
-import type { AiConnectionBinding, AiProvider } from "@paperclipai/shared";
+import { CheckCircle2, Loader2, RotateCcw } from "lucide-react";
+import type { AiConnectionBinding } from "@paperclipai/shared";
 import { adapterAvailabilityQueryOptions } from "@/adapters/adapters-query";
+import { agentsApi } from "@/api/agents";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -21,8 +22,13 @@ import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
-import { CONNECT_SOURCE_NAMES } from "../AdapterLoginChrome";
-import { ModelSourceMark } from "../onboarding/ModelSourceMark";
+import { buildAgentUpdateForAiBinding } from "../new-agent/agent-basics-config";
+import {
+  CORE_MODEL_SOURCE_DEFAULT_NAMES,
+  getAntigravityAvailability,
+  resolveCoreModelSources,
+  toCoreModelSourceTile,
+} from "../onboarding/core-model-sources";
 import { ModelSourceTiles } from "../onboarding/ModelSourceTiles";
 import { OnboardingCloudProviderSetup } from "../onboarding/OnboardingGatewaySetup";
 import type { ProviderAuthAdapterType } from "../provider-auth/ProviderAuthStep";
@@ -38,14 +44,33 @@ export interface ConnectAiProviderCompletionResult {
   description?: string;
 }
 
+export interface ApplyAiProviderAgentsResult {
+  applied: true;
+  migratedCount: number;
+  migratedAgentNames: string[];
+  failedAgents: Array<{ id: string; name: string; error: string }>;
+}
+
 export interface ConnectAiProviderEventDetail {
   companyId: string;
   title?: string;
   description?: string;
   submitLabel?: string;
   agentIds?: string[];
+  /**
+   * When true, Core applies the connected provider to `agentIds` using the
+   * shared New Agent / Onboarding adapter config builder before invoking
+   * `onConnected`.
+   */
+  applyToAgents?: boolean;
+  /**
+   * Optional guard when `applyToAgents` is true: skip any agent whose current
+   * `runtimeConfig.aiConnection.connectionId` no longer matches this ID.
+   */
+  onlyIfConnectionId?: string;
   onConnected?: (
     binding: ConnectableAiBinding,
+    applyResult?: ApplyAiProviderAgentsResult,
   ) =>
     | Promise<ConnectAiProviderCompletionResult | void>
     | ConnectAiProviderCompletionResult
@@ -55,37 +80,110 @@ export interface ConnectAiProviderEventDetail {
 
 type DialogPhase = "connect" | "applying" | "done" | "error";
 
-const STEP2_CORE_ADAPTERS: ReadonlyArray<{
-  type: ProviderAuthAdapterType;
-  provider: Extract<AiProvider, "anthropic" | "openai" | "xai" | "google">;
-  label: string;
-  defaultName: (method: "subscription" | "api_key") => string;
-}> = [
-  {
-    type: "claude_local",
-    provider: "anthropic",
-    label: "Claude",
-    defaultName: (method) => (method === "subscription" ? "Claude subscription" : "Anthropic API key"),
-  },
-  {
-    type: "codex_local",
-    provider: "openai",
-    label: "OpenAI",
-    defaultName: (method) => (method === "subscription" ? "OpenAI subscription" : "OpenAI API key"),
-  },
-  {
-    type: "grok_local",
-    provider: "xai",
-    label: "Grok",
-    defaultName: (method) => (method === "subscription" ? "Grok subscription" : "xAI API key"),
-  },
-  {
-    type: "antigravity_runtime",
-    provider: "google",
-    label: "Antigravity",
-    defaultName: (method) => (method === "subscription" ? "Google subscription" : "Gemini API key"),
-  },
-];
+function readAgentConnectionId(runtimeConfig: unknown): string | null {
+  if (!runtimeConfig || typeof runtimeConfig !== "object" || Array.isArray(runtimeConfig)) {
+    return null;
+  }
+  const aiConnection = (runtimeConfig as Record<string, unknown>).aiConnection;
+  if (!aiConnection || typeof aiConnection !== "object" || Array.isArray(aiConnection)) {
+    return null;
+  }
+  const connectionId = (aiConnection as Record<string, unknown>).connectionId;
+  return typeof connectionId === "string" && connectionId.trim().length > 0
+    ? connectionId.trim()
+    : null;
+}
+
+async function applyBindingToAgents(input: {
+  companyId: string;
+  agentIds: readonly string[];
+  binding: ConnectableAiBinding;
+  onlyIfConnectionId?: string;
+  antigravityCandidateModel?: string;
+}): Promise<ApplyAiProviderAgentsResult> {
+  const requestedIds = new Set(input.agentIds);
+  if (requestedIds.size === 0) {
+    return {
+      applied: true,
+      migratedCount: 0,
+      migratedAgentNames: [],
+      failedAgents: [],
+    };
+  }
+
+  let matchedConnection: { routing?: import("@paperclipai/shared").AiProviderRouting } | undefined;
+  try {
+    const connectionsRes = await aiConnectionsApi.list(input.companyId);
+    matchedConnection = connectionsRes.connections.find(
+      (entry) => entry.id === input.binding.connectionId,
+    );
+  } catch {
+    // Fall back to provider-based target defaults when connection metadata lookup fails.
+  }
+
+  const latestAgents = await agentsApi.list(input.companyId);
+  const currentTargets = latestAgents.filter((agent) => {
+    if (!requestedIds.has(agent.id)) return false;
+    if (agent.status === "terminated" || agent.status === "pending_approval") return false;
+    if (
+      input.onlyIfConnectionId &&
+      readAgentConnectionId(agent.runtimeConfig) !== input.onlyIfConnectionId
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  if (currentTargets.length === 0) {
+    return {
+      applied: true,
+      migratedCount: 0,
+      migratedAgentNames: [],
+      failedAgents: [],
+    };
+  }
+
+  let migratedCount = 0;
+  const migratedAgentNames: string[] = [];
+  const failedAgents: Array<{ id: string; name: string; error: string }> = [];
+
+  for (const agent of currentTargets) {
+    try {
+      const patch = await buildAgentUpdateForAiBinding({
+        companyId: input.companyId,
+        agent,
+        binding: input.binding,
+        connectionSummary: matchedConnection,
+        antigravityCandidateModel: input.antigravityCandidateModel,
+      });
+      await agentsApi.update(agent.id, patch, input.companyId);
+      migratedCount += 1;
+      migratedAgentNames.push(agent.name);
+      await agentsApi.resetSession(agent.id, null, input.companyId).catch(() => undefined);
+    } catch (error) {
+      const described = describeError(error);
+      failedAgents.push({
+        id: agent.id,
+        name: agent.name,
+        error:
+          error instanceof Error && error.message.trim()
+            ? error.message
+            : described.body || described.title,
+      });
+    }
+  }
+
+  if (migratedCount === 0 && failedAgents.length > 0) {
+    throw new Error(failedAgents[0]!.error);
+  }
+
+  return {
+    applied: true,
+    migratedCount,
+    migratedAgentNames,
+    failedAgents,
+  };
+}
 
 function Step2ConnectModelContent({
   companyId,
@@ -98,7 +196,10 @@ function Step2ConnectModelContent({
   agentIds?: string[];
   submitLabel?: string;
   onCancel: () => void;
-  onComplete: (binding: ConnectableAiBinding) => void;
+  onComplete: (
+    binding: ConnectableAiBinding,
+    context: { antigravityCandidateModel?: string },
+  ) => void;
 }) {
   const [selectedAdapter, setSelectedAdapter] = useState<ProviderAuthAdapterType | null>(null);
   const cloud = useCloudInstance();
@@ -130,53 +231,24 @@ function Step2ConnectModelContent({
 
   const recommendedSources = useMemo(() => {
     const listed = adaptersView.data;
-    if (!listed) {
-      return [];
-    }
-    const enabledTypes = new Set(
-      listed
-        .filter((adapter) => !adapter.disabled)
-        .map((adapter) => adapter.type),
-    );
-    const disabledTypes = new Set(
-      listed
-        .filter((adapter) => adapter.disabled)
-        .map((adapter) => adapter.type),
-    );
-    const nativeRunner = listed.find(
-      (adapter) =>
-        adapter.type === "paperclip_runner" &&
-        adapter.loaded !== false &&
-        !adapter.disabled &&
-        adapter.supportedRunners?.length !== 0,
-    );
-    const antigravityQualified = PAPERCLIP_RUNNER_ACPX_PROFILES.some(
-      (profile) => profile.value === "antigravity" && profile.qualified,
-    );
-    const antigravityCandidate = nativeRunner?.candidateHarnesses?.find(
-      (candidate) => candidate.agent === "antigravity",
-    );
-    const antigravityAvailable =
-      (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("antigravity")) &&
-      Boolean(nativeRunner) &&
-      (!nativeRunner?.supportedAdapters ||
-        nativeRunner.supportedAdapters.includes("antigravity_runtime")) &&
-      (antigravityQualified || Boolean(antigravityCandidate));
-
-    return STEP2_CORE_ADAPTERS.filter((entry) => {
-      if (entry.type === "antigravity_runtime") {
-        return antigravityAvailable;
-      }
-      return (
-        enabledTypes.has(entry.type) &&
-        !disabledTypes.has(entry.type) &&
-        (!cloud || harnessPolicy.isCloudHarnessAllowed(entry.type))
-      );
+    if (!listed) return [];
+    return resolveCoreModelSources({
+      adapters: listed,
+      cloud,
+      harnessPolicy,
+      requireListedServerAdapter: true,
     });
   }, [adaptersView.data, cloud, harnessPolicy]);
 
+  const antigravityCandidateModel = useMemo(
+    () =>
+      getAntigravityAvailability(adaptersView.data, { cloud, harnessPolicy }).candidate
+        ?.model,
+    [adaptersView.data, cloud, harnessPolicy],
+  );
+
   const selectedEntry = selectedAdapter
-    ? STEP2_CORE_ADAPTERS.find((entry) => entry.type === selectedAdapter) ?? null
+    ? recommendedSources.find((entry) => entry.type === selectedAdapter) ?? null
     : null;
 
   if (
@@ -241,21 +313,22 @@ function Step2ConnectModelContent({
         hideProviderHeading
         submitLabel={submitLabel}
         onCancel={onCancel}
-        onComplete={onComplete}
+        onComplete={(binding) => onComplete(binding, { antigravityCandidateModel })}
       />
     );
   }
 
   if (selectedEntry) {
+    const defaultName = CORE_MODEL_SOURCE_DEFAULT_NAMES[selectedEntry.type];
     return (
       <AiConnectionCredentialStep
         providerDialog
         hideName
         companyId={companyId}
         provider={selectedEntry.provider}
-        name={selectedEntry.defaultName("subscription")}
+        name={defaultName("subscription")}
         nameForMethod={(method) =>
-          selectedEntry.defaultName(method === "api_key" ? "api_key" : "subscription")
+          defaultName(method === "api_key" ? "api_key" : "subscription")
         }
         ownership={ownership}
         allAgents={canManageConnections}
@@ -265,13 +338,16 @@ function Step2ConnectModelContent({
         onOtherModels={() => setSelectedAdapter(null)}
         onCancel={() => setSelectedAdapter(null)}
         onComplete={(result) => {
-          onComplete({
-            provider: selectedEntry.provider,
-            method: result.method,
-            mode: ownership === "shared" ? "shared" : "delegated",
-            connectionId: result.connectionId,
-            grantId: result.grantId,
-          });
+          onComplete(
+            {
+              provider: selectedEntry.provider,
+              method: result.method,
+              mode: ownership === "shared" ? "shared" : "delegated",
+              connectionId: result.connectionId,
+              grantId: result.grantId,
+            },
+            { antigravityCandidateModel },
+          );
         }}
       />
     );
@@ -281,16 +357,12 @@ function Step2ConnectModelContent({
     <div className="space-y-4">
       <ModelSourceTiles
         label="Model source"
-        sources={recommendedSources.map((entry) => ({
-          id: entry.type,
-          label: CONNECT_SOURCE_NAMES[entry.type] ?? entry.label,
-          icon: <ModelSourceMark type={entry.type} Fallback={Sparkles} />,
-        }))}
+        sources={recommendedSources.map((entry) => toCoreModelSourceTile(entry))}
         mode={null}
         selectedId={null}
         collapsed={false}
         onSelect={(id) => {
-          const match = STEP2_CORE_ADAPTERS.find((entry) => entry.type === id);
+          const match = recommendedSources.find((entry) => entry.type === id);
           if (match) setSelectedAdapter(match.type);
         }}
       />
@@ -298,7 +370,7 @@ function Step2ConnectModelContent({
         companyId={companyId}
         agentId={resolvedLoginAgentId}
         environmentId={targetEnvironmentId}
-        onComplete={onComplete}
+        onComplete={(binding) => onComplete(binding, { antigravityCandidateModel })}
       />
     </div>
   );
@@ -319,7 +391,10 @@ export function AiProviderConnectHostDialog() {
   const [phase, setPhase] = useState<DialogPhase>("connect");
   const [completion, setCompletion] = useState<ConnectAiProviderCompletionResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [lastBinding, setLastBinding] = useState<ConnectableAiBinding | null>(null);
+  const [lastBinding, setLastBinding] = useState<{
+    binding: ConnectableAiBinding;
+    antigravityCandidateModel?: string;
+  } | null>(null);
   const requestIdRef = useRef(0);
   const phaseRef = useRef<DialogPhase>(phase);
   phaseRef.current = phase;
@@ -369,14 +444,17 @@ export function AiProviderConnectHostDialog() {
     expectedRequestId: number,
     activeRequest: ConnectAiProviderEventDetail,
     binding: ConnectableAiBinding,
+    context: { antigravityCandidateModel?: string } = {},
   ) => {
     if (requestIdRef.current !== expectedRequestId) return;
     const companyId = activeRequest.companyId;
-    setLastBinding(binding);
+    setLastBinding({ binding, antigravityCandidateModel: context.antigravityCandidateModel });
     void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
 
-    if (!activeRequest.onConnected) {
+    const shouldApplyToAgents =
+      activeRequest.applyToAgents === true && Boolean(activeRequest.agentIds?.length);
+    if (!shouldApplyToAgents && !activeRequest.onConnected) {
       closeDialog();
       return;
     }
@@ -384,7 +462,37 @@ export function AiProviderConnectHostDialog() {
     setPhase("applying");
     setErrorMessage(null);
     try {
-      const result = await activeRequest.onConnected(binding);
+      let applyResult: ApplyAiProviderAgentsResult | undefined;
+      if (shouldApplyToAgents && activeRequest.agentIds) {
+        applyResult = await applyBindingToAgents({
+          companyId,
+          agentIds: activeRequest.agentIds,
+          binding,
+          onlyIfConnectionId: activeRequest.onlyIfConnectionId,
+          antigravityCandidateModel: context.antigravityCandidateModel,
+        });
+        if (requestIdRef.current !== expectedRequestId) return;
+      }
+      const result = activeRequest.onConnected
+        ? applyResult
+          ? await activeRequest.onConnected(binding, applyResult)
+          : await activeRequest.onConnected(binding)
+        : applyResult
+          ? {
+              title:
+                applyResult.failedAgents.length > 0
+                  ? `Updated ${applyResult.migratedCount} ${applyResult.migratedCount === 1 ? "agent" : "agents"}`
+                  : "Model provider connected",
+              description:
+                applyResult.failedAgents.length > 0
+                  ? `Could not update ${applyResult.failedAgents[0]!.name} automatically. Switch it from Agent settings.`
+                  : applyResult.migratedCount === 1
+                    ? `Updated ${applyResult.migratedAgentNames[0] || "your agent"} to use your new model provider.`
+                    : applyResult.migratedCount > 1
+                      ? `Updated ${applyResult.migratedCount} agents to use your new model provider.`
+                      : "Your model provider is connected and ready to use.",
+            }
+          : undefined;
       if (requestIdRef.current !== expectedRequestId) return;
       void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
@@ -447,8 +555,8 @@ export function AiProviderConnectHostDialog() {
                 agentIds={request.agentIds}
                 submitLabel={request.submitLabel}
                 onCancel={closeDialog}
-                onComplete={(binding) => {
-                  void runOnConnected(requestState.id, request, binding);
+                onComplete={(binding, context) => {
+                  void runOnConnected(requestState.id, request, binding, context);
                 }}
               />
             </div>
@@ -508,7 +616,9 @@ export function AiProviderConnectHostDialog() {
                 <Button
                   type="button"
                   onClick={() => {
-                    void runOnConnected(requestState.id, request, lastBinding);
+                    void runOnConnected(requestState.id, request, lastBinding.binding, {
+                      antigravityCandidateModel: lastBinding.antigravityCandidateModel,
+                    });
                   }}
                 >
                   <RotateCcw className="mr-1.5 size-3.5" aria-hidden="true" />

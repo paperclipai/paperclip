@@ -13,6 +13,9 @@ import {
 const mockAdaptersList = vi.fn();
 const mockAiConnectionsList = vi.fn();
 const mockAgentsList = vi.fn();
+const mockAgentsUpdate = vi.fn();
+const mockAgentsResetSession = vi.fn();
+const mockAgentsAdapterModels = vi.fn();
 
 let mockIsCloud = false;
 const mockIsCloudHarnessAllowed = vi.fn(() => true);
@@ -26,13 +29,16 @@ vi.mock("@/api/adapters", () => ({
 
 vi.mock("@/api/ai-connections", () => ({
   aiConnectionsApi: {
-    list: () => mockAiConnectionsList(),
+    list: (...args: unknown[]) => mockAiConnectionsList(...args),
   },
 }));
 
 vi.mock("@/api/agents", () => ({
   agentsApi: {
     list: (...args: unknown[]) => mockAgentsList(...args),
+    update: (...args: unknown[]) => mockAgentsUpdate(...args),
+    resetSession: (...args: unknown[]) => mockAgentsResetSession(...args),
+    adapterModels: (...args: unknown[]) => mockAgentsAdapterModels(...args),
   },
 }));
 
@@ -142,8 +148,31 @@ describe("AiProviderConnectHostDialog", () => {
         id: "agent-1",
         companyId: "company-1",
         name: "Ada",
+        status: "idle",
         defaultEnvironmentId: "env-agent-1",
+        adapterConfig: {
+          provider: "opencode",
+          model: "paperclip/default",
+          instructionsBundleMode: "managed",
+          instructionsFilePath: "/workspace/AGENTS.md",
+          cwd: "/repo",
+        },
+        runtimeConfig: {
+          heartbeat: { enabled: true },
+          aiConnection: {
+            connectionId: "conn-starter",
+            grantId: "grant-starter",
+            provider: "openrouter",
+            method: "api_key",
+            mode: "shared",
+          },
+        },
       },
+    ]);
+    mockAgentsUpdate.mockResolvedValue({ id: "agent-1" });
+    mockAgentsResetSession.mockResolvedValue(undefined);
+    mockAgentsAdapterModels.mockResolvedValue([
+      { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
     ]);
     mockAdaptersList.mockResolvedValue([
       { type: "claude_local", loaded: true, disabled: false },
@@ -568,5 +597,125 @@ describe("AiProviderConnectHostDialog", () => {
 
     expect(document.body.textContent).toContain("Claude");
     expect(document.body.textContent).toContain("Antigravity");
+  });
+
+  it("applies connected providers to target agents using the shared New Agent config builder when applyToAgents is true", async () => {
+    await renderDialog();
+
+    const onConnected = vi.fn(async (_binding, applyResult) => ({
+      title: "Model provider connected",
+      description: `Updated ${applyResult?.migratedAgentNames.join(", ")}`,
+    }));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+            applyToAgents: true,
+            onlyIfConnectionId: "conn-starter",
+            onConnected,
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    const claudeTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Claude"),
+    ) as HTMLButtonElement | undefined;
+    expect(claudeTile).toBeDefined();
+    await act(async () => {
+      claudeTile!.click();
+    });
+
+    const completeBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Complete Auth"),
+    );
+    await act(async () => {
+      completeBtn!.click();
+    });
+    await flushQueries();
+
+    expect(mockAgentsUpdate).toHaveBeenCalledTimes(1);
+    const [agentId, patch, companyId] = mockAgentsUpdate.mock.calls[0]!;
+    expect(agentId).toBe("agent-1");
+    expect(companyId).toBe("company-1");
+    expect(patch.adapterType).toBe("claude_local");
+    expect(patch.runner).toBe("auto");
+    expect(patch.adapterConfig.model).toBe("");
+    expect(patch.adapterConfig.cwd).toBe("/repo");
+    expect(patch.adapterConfig.instructionsBundleMode).toBeUndefined();
+    expect(patch.adapterConfig.instructionsFilePath).toBeUndefined();
+    expect(patch.runtimeConfig.aiConnection).toEqual({
+      provider: "anthropic",
+      method: "subscription",
+      mode: "shared",
+      connectionId: "conn-new-1",
+      grantId: "grant-new-1",
+    });
+    expect(mockAgentsResetSession).toHaveBeenCalledWith("agent-1", null, "company-1");
+    expect(onConnected).toHaveBeenCalledWith(
+      {
+        provider: "anthropic",
+        method: "subscription",
+        mode: "shared",
+        connectionId: "conn-new-1",
+        grantId: "grant-new-1",
+      },
+      {
+        applied: true,
+        migratedCount: 1,
+        migratedAgentNames: ["Ada"],
+        failedAgents: [],
+      },
+    );
+    expect(document.body.textContent).toContain("Updated Ada");
+
+    // Verify Antigravity migration via the same shared New Agent builder uses
+    // paperclip_runner + acpx/antigravity + discovered model.
+    mockAgentsUpdate.mockClear();
+    mockAgentsResetSession.mockClear();
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+            applyToAgents: true,
+            onlyIfConnectionId: "conn-starter",
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    const antigravityTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Antigravity"),
+    ) as HTMLButtonElement | undefined;
+    expect(antigravityTile).toBeDefined();
+    await act(async () => {
+      antigravityTile!.click();
+    });
+    const antigravityCompleteBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Complete Auth"),
+    );
+    await act(async () => {
+      antigravityCompleteBtn!.click();
+    });
+    await flushQueries();
+
+    expect(mockAgentsUpdate).toHaveBeenCalledTimes(1);
+    const [, agPatch] = mockAgentsUpdate.mock.calls[0]!;
+    expect(agPatch.adapterType).toBe("paperclip_runner");
+    expect(agPatch.adapterConfig).toMatchObject({
+      provider: "acpx",
+      acpxAgent: "antigravity",
+      acpxPermissionMode: "approve-all",
+      lifecycleMode: "per_turn",
+      model: "gemini-3.8-flash-low",
+      cwd: "/repo",
+    });
   });
 });

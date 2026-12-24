@@ -1,5 +1,4 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice, AiConnectionBinding } from "@paperclipai/shared";
@@ -7,7 +6,6 @@ import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualif
 import { blocksAgentCreate, resolveOnboardingRunner, resolveOnboardingUpdateRunner, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
 import { agentHarnessType, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
-import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { useAgentPrewarm } from "../hooks/useAgentPrewarm";
@@ -98,7 +96,6 @@ import { Dialog, DialogPortal } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "../lib/utils";
 import { getUIAdapter, listUIAdapters } from "../adapters";
-import { isVisualAdapterChoice } from "../adapters/metadata";
 import { useDisabledAdaptersSync, useAdapterRegistryLoaded } from "../adapters/use-disabled-adapters";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { getAdapterDisplay } from "../adapters/adapter-display-registry";
@@ -126,6 +123,11 @@ import {
 } from "./onboarding/Stepper";
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
+import {
+  getAntigravityAvailability,
+  resolveCoreModelSources,
+  toCoreModelSourceTile,
+} from "./onboarding/core-model-sources";
 import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
 import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
 import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
@@ -1238,38 +1240,24 @@ function OnboardingWizardInner({
 
   const isAntigravity = adapterType === "antigravity_runtime";
   const requestAdapterType = isAntigravity ? "paperclip_runner" : adapterType;
-  const nativeRunnerAdapter = (runnerDiscovery.data ?? allAdapters)?.find(
-    (adapter) =>
-      adapter.type === "paperclip_runner" &&
-      adapter.loaded &&
-      !adapter.disabled &&
-      adapter.supportedRunners?.length !== 0,
-  );
-  const antigravityQualified = PAPERCLIP_RUNNER_ACPX_PROFILES.some(
-    (profile) => profile.value === "antigravity" && profile.qualified,
-  );
-  const antigravityCandidate = nativeRunnerAdapter?.candidateHarnesses?.find(
-    (candidate) => candidate.agent === "antigravity",
-  );
-  const antigravityAvailable =
-    (!cloudInstance || harnessPolicy.isCloudRunnerProviderAllowed("antigravity")) &&
-    Boolean(nativeRunnerAdapter) &&
-    (!nativeRunnerAdapter?.supportedAdapters || nativeRunnerAdapter.supportedAdapters.includes("antigravity_runtime")) &&
-    (antigravityQualified || Boolean(antigravityCandidate));
+  const {
+    candidate: antigravityCandidate,
+    available: antigravityAvailable,
+  } = getAntigravityAvailability(runnerDiscovery.data ?? allAdapters, {
+    cloud: cloudInstance,
+    harnessPolicy,
+  });
 
-  const recommendedAdapters = useMemo(() => {
-    const listed = listUIAdapters()
-      .filter((a) =>
-        isOnboardingAdapterType(a.type) &&
-        !disabledTypes.has(a.type) &&
-        isVisualAdapterChoice(a.type)
-      )
-      .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }));
-    if (antigravityAvailable) {
-      listed.push({ ...getAdapterDisplay("antigravity_runtime"), type: "antigravity_runtime" });
-    }
-    return listed;
-  }, [disabledTypes, antigravityAvailable]);
+  const recommendedAdapters = useMemo(
+    () =>
+      resolveCoreModelSources({
+        adapters: runnerDiscovery.data ?? allAdapters,
+        cloud: cloudInstance,
+        harnessPolicy,
+        disabledTypes,
+      }),
+    [runnerDiscovery.data, allAdapters, cloudInstance, harnessPolicy, disabledTypes],
+  );
   const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
   const availableManagedBaseHarnesses = useMemo(() => {
     const listedAdapters = runnerDiscovery.data ?? allAdapters;
@@ -2956,11 +2944,7 @@ function OnboardingWizardInner({
                             />
                           ),
                         })),
-                        ...recommendedAdapters.map((opt) => ({
-                          id: opt.type,
-                          label: CONNECT_SOURCE_NAMES[opt.type] ?? opt.label,
-                          icon: <ModelSourceMark type={opt.type} Fallback={opt.icon} />,
-                        })),
+                        ...recommendedAdapters.map((opt) => toCoreModelSourceTile(opt)),
                       ]}
                       mode={null}
                       selectedId={activeManagedHarness ? activeManagedHarness.choiceId : sourceSelected ? adapterType : null}
