@@ -116,6 +116,7 @@ import {
   retryTransientRunWrite,
 } from "./heartbeat/run-lifecycle.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/terminal-status.js";
+import { inUuidArray } from "./database-id-filter.js";
 export {
   redactDetectedSuccessfulRunProgressSummaryForBoard,
   redactSuccessfulRunHandoffEvidence,
@@ -5131,8 +5132,8 @@ export function heartbeatService(
       or(
         notInArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
         gt(heartbeatRuns.controllerLeaseExpiresAt, now),
-        ...(locallyExecutingRunIds.length ? [inArray(heartbeatRuns.id, locallyExecutingRunIds)] : []),
-        ...(needsRelease.size ? [inArray(heartbeatRuns.id, [...needsRelease])] : []),
+        ...(locallyExecutingRunIds.length ? [inUuidArray(heartbeatRuns.id, locallyExecutingRunIds)] : []),
+        ...(needsRelease.size ? [inUuidArray(heartbeatRuns.id, [...needsRelease])] : []),
       ),
     ));
     let blocker: string | null = null;
