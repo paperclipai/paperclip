@@ -252,6 +252,44 @@ describe("NativeExecutionInputV1", () => {
     expect(model.task.prompt).toContain("latest comment");
   });
 
+  it("omits host workspace paths from the model envelope for azure_foundry provider runs", () => {
+    const digest = "0".repeat(64);
+    const context = {
+      prompt: { revision: PAPERCLIP_EXECUTION_PROMPT_REVISION, text: PAPERCLIP_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest, manifestDigest: digest, rootPath: "/runtime/instructions", fileCount: 1, totalBytes: 1 },
+      },
+      skills: [],
+      mcp: { assignmentSetId: "none", digest, bindingId: null },
+    };
+    const foundryParsed = parseNativeExecutionInput({
+      ...input,
+      schema: NATIVE_EXECUTION_INPUT_SCHEMA,
+      executionMode: "default",
+      planningContext: null,
+      runtimeContext: { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) },
+      session: { ...input.session, driverKind: "azure_foundry_agent_api" },
+      provider: {
+        kind: "azure_foundry",
+        maxEstimatedSessionCostUsd: 5,
+        azureFoundryProfile: {
+          profileId: "foundry-prof-1",
+          connectionId: "11111111-1111-4111-8111-111111111111",
+          projectEndpoint: "https://demo.services.ai.azure.com/api/projects/p1",
+          agentName: "pc-sample-analyst",
+          agentVersion: "6",
+          protocol: "responses",
+          enablePaperclipMcp: true,
+          companyContextInstructions: "",
+        },
+      },
+    });
+    const envelope = buildNativeModelEnvelope(foundryParsed);
+    expect(envelope.workspace).toBeNull();
+    expect(JSON.stringify(envelope)).not.toContain("/safe/workspace");
+  });
+
   it("rejects unknown context or environment escape hatches", () => {
     expect(() => parseNativeExecutionInput({ ...input, context: { secret: "canary" } })).toThrow(
       "unknown field context",

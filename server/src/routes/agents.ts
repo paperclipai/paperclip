@@ -7,7 +7,7 @@ import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
 import { composeConnectionInstructions } from "../services/connection-instructions.js";
-import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
+import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
@@ -6572,6 +6572,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }, existing, requestedAdapterType, existing.adapterType);
     }
     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
+    if (
+      isProviderApiSetupDraft({
+        adapterType: requestedAdapterType,
+        adapterConfig: nextAiConfig,
+      }) &&
+      (hasOwn(patchData, "defaultEnvironmentId") ||
+        existing.defaultEnvironmentId !== null)
+    ) {
+      patchData.defaultEnvironmentId = null;
+    }
     if (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId")) {
       await assertAntigravityCandidateCoversEnvironment(existing.companyId, requestedAdapterType, nextAiConfig,
         hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId);

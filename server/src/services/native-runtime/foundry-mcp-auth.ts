@@ -62,7 +62,11 @@ function resolveFoundryMcpMasterSecret(): string | null {
     process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
     process.env.BETTER_AUTH_SECRET?.trim();
   if (configured) return configured;
-  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
+  if (
+    process.env.NODE_ENV === "test" ||
+    process.env.VITEST ||
+    process.env.PAPERCLIP_DEPLOYMENT_MODE === "local_trusted"
+  ) {
     return EPHEMERAL_TEST_SECRET;
   }
   return null;

@@ -320,6 +320,71 @@ async function claimCoordinator(input: {
 
 export { readWorkspaceFailureCause };
 
+export function applyFoundryMcpRequestedDisposition(
+  result: Record<string, unknown>,
+  runResultJson: unknown,
+  terminalState: unknown,
+): Record<string, unknown> {
+  if (terminalState !== "succeeded" || result.reportedWorkDisposition !== "done") {
+    return result;
+  }
+  const runMeta = record(runResultJson);
+  const requestedStatus = runMeta.foundryMcpRequestedStatus;
+  const requestedSummary =
+    typeof runMeta.foundryMcpRequestedSummary === "string"
+      ? runMeta.foundryMcpRequestedSummary.trim()
+      : "";
+  const existingSummary =
+    typeof result.summary === "string" ? result.summary.trim() : "";
+  if (requestedStatus === "in_review") {
+    const reviewSummary =
+      requestedSummary ||
+      existingSummary ||
+      "Human review requested by Microsoft Foundry agent.";
+    return {
+      ...result,
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [
+        {
+          kind: "review",
+          summary: reviewSummary,
+          ownerClass: "human",
+        },
+      ],
+    };
+  }
+  if (requestedStatus === "blocked") {
+    const blockerSummary =
+      requestedSummary ||
+      existingSummary ||
+      "Task blocked by Microsoft Foundry agent.";
+    return {
+      ...result,
+      reportedWorkDisposition: "blocked",
+      blocker: {
+        unblockAction: blockerSummary,
+        scope: "task_wide",
+        owner: {
+          kind: "board",
+          owner: "board",
+        },
+      },
+      completionClaim: {
+        ...record(result.completionClaim),
+        objectiveSatisfied: false,
+        remainingWork: [
+          {
+            description: blockerSummary,
+            blocksCompletion: true,
+          },
+        ],
+      },
+      attentionRequests: [],
+    };
+  }
+  return result;
+}
+
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
   failureCause?: string | null) {
   const saveRestCause = failureCode === "native_workspace_sync_out_retry_exhausted"
@@ -1745,6 +1810,11 @@ export async function finalizeNativeRun(input: {
   }
   const acceptedOutcome = readNativeAcceptedOutcome(envelope);
   const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;
+  const effectiveResult = applyFoundryMcpRequestedDisposition(
+    result,
+    run.resultJson,
+    terminalState,
+  );
 
   await input.db
     .update(nativeRunFinalizations)
@@ -1787,7 +1857,7 @@ export async function finalizeNativeRun(input: {
         issueId: coordinator.issueId,
         runId: run.id,
         contract: record(contractRow.contractJson),
-        result,
+        result: effectiveResult,
       }),
     ]);
     const savedStop = unwrapSettled(savedStopSettled);
@@ -1866,8 +1936,8 @@ export async function finalizeNativeRun(input: {
         }, authoritativeIssue)
         : Promise.resolve(null),
       terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
-        authoritativeIssue.workMode === "planning" && result.reportedWorkDisposition !== "done" &&
-        !isNativePlanWaitResult(result) &&
+        authoritativeIssue.workMode === "planning" && effectiveResult.reportedWorkDisposition !== "done" &&
+        !isNativePlanWaitResult(effectiveResult) &&
         !reviewContext
         ? ensureNativePlanReviewCard(input.db, {
             companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
@@ -1883,7 +1953,7 @@ export async function finalizeNativeRun(input: {
         issueId: authoritativeIssue.id,
         runId: run.id,
       }),
-      (terminalState === "failed" || (terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") ||
+      (terminalState === "failed" || (terminalState === "succeeded" && effectiveResult.reportedWorkDisposition === "blocked") ||
       (assessment.reportedDisposition === "yielded" &&
       assessment.continuation?.kind === "response_wake" &&
       assessment.hasBlockingRemainingWork))
@@ -1917,7 +1987,7 @@ export async function finalizeNativeRun(input: {
         : Promise.resolve(null),
       readRequiredQualityReview(input.db, authoritativeIssue),
       executionStageApprovedByRun(input.db, run, authoritativeIssue),
-      terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
+      terminalState === "succeeded" && effectiveResult.reportedWorkDisposition === "blocked"
         ? hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId })
         : Promise.resolve(false),
     ]);
@@ -2027,9 +2097,9 @@ export async function finalizeNativeRun(input: {
       providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       environmentBlocker: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
-        && isNativeEnvironmentBlocker(result),
+        && isNativeEnvironmentBlocker(effectiveResult),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
-        && result.reportedWorkDisposition === "blocked",
+        && effectiveResult.reportedWorkDisposition === "blocked",
       hasQueuedChatRequest: queuedChatRequest,
       failureRetryCount: executionFailureRetryCount(run),
       failedTurnContinuationUsed,

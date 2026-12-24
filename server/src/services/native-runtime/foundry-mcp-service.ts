@@ -15,23 +15,46 @@ import {
   assertFoundryMcpToolAllowedForGrant,
   authenticateFoundryRunMcpToken,
   buildFoundryAgentAuthActor,
-  clearAllFoundryRunMcpTokensForTest,
+  clearAllFoundryRunMcpTokensForTest as clearAuthTokensForTest,
   effectiveFoundryGrantKeyScope,
   filterFoundryMcpToolsForGrant,
   mintFoundryRunMcpToken,
-  revokeFoundryRunMcpTokensForRun,
+  revokeFoundryRunMcpTokensForRun as revokeAuthTokensForRun,
   type FoundryRunMcpGrant,
   type MintedFoundryRunMcpToken,
 } from "./foundry-mcp-auth.js";
+
+const runsWithPostedTaskComment = new Set<string>();
+
+function runTaskCommentKey(runId: string, issueId: string): string {
+  return `${runId}:${issueId}`;
+}
+
+function clearPostedTaskCommentsForRun(runId: string): void {
+  const prefix = `${runId}:`;
+  for (const key of runsWithPostedTaskComment) {
+    if (key.startsWith(prefix)) {
+      runsWithPostedTaskComment.delete(key);
+    }
+  }
+}
+
+export function revokeFoundryRunMcpTokensForRun(runId: string): number {
+  clearPostedTaskCommentsForRun(runId);
+  return revokeAuthTokensForRun(runId);
+}
+
+export function clearAllFoundryRunMcpTokensForTest(): void {
+  runsWithPostedTaskComment.clear();
+  clearAuthTokensForTest();
+}
 
 export {
   assertFoundryMcpToolAllowedForGrant,
   authenticateFoundryRunMcpToken,
   buildFoundryAgentAuthActor,
-  clearAllFoundryRunMcpTokensForTest,
   filterFoundryMcpToolsForGrant,
   mintFoundryRunMcpToken,
-  revokeFoundryRunMcpTokensForRun,
   type FoundryRunMcpGrant,
   type MintedFoundryRunMcpToken,
 };
@@ -438,6 +461,7 @@ export async function callFoundryMcpTool(
         agentId: grant.agentId,
         runId: grant.runId,
       });
+      runsWithPostedTaskComment.add(runTaskCommentKey(grant.runId, issue.id));
       await logActivity(db, {
         companyId: grant.companyId,
         actorType: "agent",
@@ -532,6 +556,9 @@ export async function callFoundryMcpTool(
         args.issueId,
         "issue:mutate",
       );
+      const trimmedComment =
+        typeof args.comment === "string" ? args.comment.trim() : "";
+      let deferredOwnNativeStatus = false;
       const executeLockedStatusUpdate = async (tx?: unknown) => {
         const txDb = (tx ?? db) as Db;
         const lockedIssue =
@@ -560,6 +587,65 @@ export async function callFoundryMcpTool(
             reviewPolicy: lockedIssue.reviewPolicy,
           });
         }
+        const ownsExecutionLock =
+          lockedIssue.executionRunId === grant.runId ||
+          lockedIssue.checkoutRunId === grant.runId;
+        const isConversationIssue = Boolean(
+          (lockedIssue as { conversationAgentId?: string | null; conversationUserId?: string | null })
+            .conversationAgentId ||
+            (lockedIssue as { conversationUserId?: string | null }).conversationUserId,
+        );
+        if (status !== "in_progress" && ownsExecutionLock && !isConversationIssue) {
+          const [ownRun] = await txDb
+            .select({
+              id: heartbeatRuns.id,
+              status: heartbeatRuns.status,
+              runtimeMode: heartbeatRuns.runtimeMode,
+              resultJson: heartbeatRuns.resultJson,
+            })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.id, grant.runId),
+                eq(heartbeatRuns.companyId, grant.companyId),
+              ),
+            )
+            .limit(1);
+          const isActiveNativeRun =
+            ownRun?.status === "running" &&
+            (ownRun.runtimeMode === "native" || ownRun.runtimeMode == null);
+          if (isActiveNativeRun) {
+            // Do NOT mutate issues.status mid-turn: doing so clears executionRunId/checkoutRunId
+            // while native.session.execute is still active, causing native_session_lease_lost
+            // and responsePublication publication_refused. Record the requested terminal status
+            // durably on the run so native finalization applies it atomically at turn completion.
+            deferredOwnNativeStatus = true;
+            if (typeof (txDb as { update?: unknown }).update === "function") {
+              const nextResultJson: Record<string, unknown> = {
+                ...asRecord(ownRun.resultJson),
+                foundryMcpRequestedStatus: status,
+                foundryMcpRequestedStatusAt: new Date().toISOString(),
+                ...(trimmedComment
+                  ? { foundryMcpRequestedSummary: trimmedComment }
+                  : {}),
+              };
+              await txDb
+                .update(heartbeatRuns)
+                .set({ resultJson: nextResultJson })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, grant.runId),
+                    eq(heartbeatRuns.companyId, grant.companyId),
+                  ),
+                );
+            }
+            return {
+              id: lockedIssue.id,
+              identifier: lockedIssue.identifier,
+              status,
+            };
+          }
+        }
         const patch = {
           status,
           ...(checkedLock ? { expectedExecutionLock: checkedLock } : {}),
@@ -579,11 +665,29 @@ export async function callFoundryMcpTool(
         typeof (db as { transaction?: unknown }).transaction === "function"
           ? await db.transaction((tx) => executeLockedStatusUpdate(tx))
           : await executeLockedStatusUpdate(undefined);
-      if (typeof args.comment === "string" && args.comment.trim()) {
-        await issuesSvc.addComment(issue.id, args.comment.trim(), {
-          agentId: grant.agentId,
-          runId: grant.runId,
-        });
+      if (trimmedComment) {
+        let alreadyCommentedInRun = runsWithPostedTaskComment.has(
+          runTaskCommentKey(grant.runId, issue.id),
+        );
+        if (
+          deferredOwnNativeStatus &&
+          !alreadyCommentedInRun &&
+          typeof issuesSvc.listComments === "function"
+        ) {
+          const recentComments = await issuesSvc.listComments(issue.id, { limit: 20 });
+          alreadyCommentedInRun = recentComments.some(
+            (c) =>
+              (c as { createdByRunId?: string | null }).createdByRunId ===
+              grant.runId,
+          );
+        }
+        if (!deferredOwnNativeStatus || !alreadyCommentedInRun) {
+          await issuesSvc.addComment(issue.id, trimmedComment, {
+            agentId: grant.agentId,
+            runId: grant.runId,
+          });
+          runsWithPostedTaskComment.add(runTaskCommentKey(grant.runId, issue.id));
+        }
       }
       await logActivity(db, {
         companyId: grant.companyId,
@@ -594,12 +698,21 @@ export async function callFoundryMcpTool(
         action: "issue.updated",
         entityType: "issue",
         entityId: issue.id,
-        details: { status, source: "azure_foundry_mcp" },
+        details: {
+          status,
+          source: "azure_foundry_mcp",
+          ...(deferredOwnNativeStatus
+            ? { deferredUntilTurnCompletion: true }
+            : {}),
+        },
       });
       return {
         id: updated?.id ?? issue.id,
         identifier: updated?.identifier ?? issue.identifier,
         status: updated?.status ?? status,
+        ...(deferredOwnNativeStatus
+          ? { deferredUntilTurnCompletion: true }
+          : {}),
       };
     }
 

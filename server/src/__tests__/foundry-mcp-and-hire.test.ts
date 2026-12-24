@@ -481,25 +481,32 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       jsonrpc: "2.0",
       id: 14,
       method: "tools/call",
-      params: { name: "paperclip_update_task_status", arguments: { status: "in_review" } },
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "in_review", comment: "Redundant closing blurb" },
+      },
     });
     expect(
-      (okStatus.body as { result: { structuredContent: { status: string } } }).result
-        .structuredContent.status,
-    ).toBe("in_review");
-    expect(updateIssue).toHaveBeenCalledWith(
-      issueA,
-      expect.objectContaining({
-        status: "in_review",
-        expectedExecutionLock: {
-          executionRunId: runId,
-          checkoutRunId: runId,
-        },
-        actorAgentId: agentA,
-        actorRunId: runId,
-        companyGuard: companyA,
-      }),
-    );
+      (
+        okStatus.body as {
+          result: {
+            structuredContent: {
+              status: string;
+              deferredUntilTurnCompletion?: boolean;
+            };
+          };
+        }
+      ).result.structuredContent,
+    ).toMatchObject({
+      status: "in_review",
+      deferredUntilTurnCompletion: true,
+    });
+    // Live native run MUST NOT call issuesSvc.update on its own bound task mid-turn
+    // (which would clear executionRunId/checkoutRunId and trigger native_session_lease_lost).
+    expect(updateIssue).not.toHaveBeenCalled();
+    // Because okComment already posted a comment for this runId on issueA, the optional
+    // closing comment on paperclip_update_task_status must not post a second duplicate comment.
+    expect(addComment).toHaveBeenCalledTimes(1);
 
     // 5. Record tool resolves trust-aware RecordServiceActor (enforcing low-trust record boundaries)
     await executeFoundryMcpJsonRpc(mcpDb, grant, {
@@ -2124,5 +2131,217 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     );
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     defaultEntraTokenCache.clear();
+  });
+
+  it("defers own-task terminal status updates during an active native run while allowing immediate child subtask updates", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const ownIssueId = randomUUID();
+    const childIssueId = randomUUID();
+    const runId = randomUUID();
+
+    let storedRunResultJson: Record<string, unknown> = {};
+    const mcpDb = {
+      select: () => ({
+        from: () => ({
+          innerJoin: () => ({
+            where: () => ({
+              limit: async () => [
+                {
+                  id: runId,
+                  companyId,
+                  agentId,
+                  status: "running",
+                  runtimeMode: "native",
+                  responsibleUserId: "user-1",
+                  agentStatus: "active",
+                  resultJson: storedRunResultJson,
+                },
+              ],
+            }),
+          }),
+          where: () => ({
+            limit: async () => [
+              {
+                id: runId,
+                companyId,
+                agentId,
+                status: "running",
+                runtimeMode: "native",
+                resultJson: storedRunResultJson,
+              },
+            ],
+          }),
+        }),
+      }),
+      update: () => ({
+        set: (patch: { resultJson?: Record<string, unknown> }) => ({
+          where: async () => {
+            if (patch.resultJson && typeof patch.resultJson === "object") {
+              storedRunResultJson = { ...storedRunResultJson, ...patch.resultJson };
+            }
+            return [{ id: runId }];
+          },
+        }),
+      }),
+    } as unknown as Db;
+
+    vi.spyOn(authorizationModule, "authorizationService").mockReturnValue({
+      decide: vi.fn().mockResolvedValue({ allowed: true, reason: "allow" }),
+    } as never);
+    vi.spyOn(activityModule, "logActivity").mockResolvedValue(undefined as never);
+
+    const postedComments: Array<{ issueId: string; body: string; runId?: string }> = [];
+    const addComment = vi.fn(async (targetIssueId: string, body: string, meta?: { runId?: string }) => {
+      const created = { id: `c-${postedComments.length + 1}`, issueId: targetIssueId, body, createdByRunId: meta?.runId ?? null };
+      postedComments.push({ issueId: targetIssueId, body, runId: meta?.runId });
+      return created;
+    });
+    const updateIssue = vi.fn(async (targetIssueId: string, patch: { status: string }) => ({
+      id: targetIssueId,
+      identifier: targetIssueId === childIssueId ? "ISS-CHILD" : "ISS-OWN",
+      status: patch.status,
+    }));
+    const getById = vi.fn(async (ref: string) => {
+      if (ref === ownIssueId) {
+        return {
+          id: ownIssueId,
+          companyId,
+          identifier: "ISS-OWN",
+          title: "Own active native task",
+          description: "Test",
+          status: "in_progress",
+          priority: "high",
+          parentId: null,
+          projectId: null,
+          assigneeAgentId: agentId,
+          executionRunId: runId,
+          checkoutRunId: runId,
+        };
+      }
+      return {
+        id: childIssueId,
+        companyId,
+        identifier: "ISS-CHILD",
+        title: "Child subtask",
+        description: "Subtask",
+        status: "todo",
+        priority: "medium",
+        parentId: ownIssueId,
+        projectId: null,
+        assigneeAgentId: null,
+        executionRunId: null,
+        checkoutRunId: null,
+      };
+    });
+    const listComments = vi.fn(async (targetIssueId: string) =>
+      postedComments
+        .filter((c) => c.issueId === targetIssueId)
+        .map((c, idx) => ({ id: `c-${idx + 1}`, body: c.body, createdByRunId: c.runId ?? null })),
+    );
+    vi.spyOn(issuesModule, "issueService").mockReturnValue({
+      getById,
+      listComments,
+      addComment,
+      update: updateIssue,
+    } as never);
+
+    const minted = mintFoundryRunMcpToken({ runId, companyId, agentId, issueId: ownIssueId });
+    const grant = (await authenticateFoundryRunMcpToken(mcpDb, runId, `Bearer ${minted.token}`))!;
+
+    // 1. Calling paperclip_update_task_status on own task WITHOUT an earlier comment posts the comment once,
+    //    records foundryMcpRequestedStatus on heartbeatRuns.resultJson, and does NOT call issuesSvc.update!
+    const ownDone = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "blocked", comment: "Waiting on upstream firewall rule" },
+      },
+    });
+    expect(
+      (ownDone.body as { result: { structuredContent: Record<string, unknown> } }).result
+        .structuredContent,
+    ).toMatchObject({
+      id: ownIssueId,
+      identifier: "ISS-OWN",
+      status: "blocked",
+      deferredUntilTurnCompletion: true,
+    });
+    expect(updateIssue).not.toHaveBeenCalled();
+    expect(addComment).toHaveBeenCalledTimes(1);
+    expect(storedRunResultJson).toMatchObject({
+      foundryMcpRequestedStatus: "blocked",
+      foundryMcpRequestedSummary: "Waiting on upstream firewall rule",
+    });
+
+    // 2. Calling paperclip_update_task_status on a child subtask DOES update immediately!
+    const childDone = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { issueId: childIssueId, status: "done" },
+      },
+    });
+    expect(
+      (childDone.body as { result: { structuredContent: Record<string, unknown> } }).result
+        .structuredContent,
+    ).toMatchObject({
+      id: childIssueId,
+      identifier: "ISS-CHILD",
+      status: "done",
+    });
+    expect(updateIssue).toHaveBeenCalledTimes(1);
+    expect(updateIssue).toHaveBeenCalledWith(
+      childIssueId,
+      expect.objectContaining({ status: "done" }),
+    );
+
+    // 3. Native run finalizer disposition helper honors deferred in_review and blocked requests (even after stripRunnerFallbackMarker removes runnerFallback)
+    const { applyFoundryMcpRequestedDisposition } = await import(
+      "../services/native-runtime/native-run-finalizer.js"
+    );
+    const strippedFallbackDone = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      summary: "Foundry turn completed.",
+      completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+      attentionRequests: [],
+    };
+    expect(
+      applyFoundryMcpRequestedDisposition(
+        strippedFallbackDone,
+        { foundryMcpRequestedStatus: "in_review", foundryMcpRequestedSummary: "Please review PR" },
+        "succeeded",
+      ),
+    ).toMatchObject({
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [
+        {
+          kind: "review",
+          summary: "Please review PR",
+          ownerClass: "human",
+        },
+      ],
+    });
+    expect(
+      applyFoundryMcpRequestedDisposition(
+        strippedFallbackDone,
+        storedRunResultJson,
+        "succeeded",
+      ),
+    ).toMatchObject({
+      reportedWorkDisposition: "blocked",
+      blocker: {
+        unblockAction: "Waiting on upstream firewall rule",
+        scope: "task_wide",
+        owner: { kind: "board", owner: "board" },
+      },
+      completionClaim: expect.objectContaining({ objectiveSatisfied: false }),
+      attentionRequests: [],
+    });
   });
 });

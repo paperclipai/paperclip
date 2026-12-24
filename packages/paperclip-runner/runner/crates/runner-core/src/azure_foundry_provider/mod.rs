@@ -425,6 +425,8 @@ pub struct AzureFoundryProvider {
     mcp: Option<TransientMcpBinding>,
     session_ref: FoundrySessionRef,
     session_identity_wire: String,
+    durable_cursor_wire: Option<String>,
+    keep_stable_session_identity: bool,
     usage: UsageTotals,
     max_estimated_session_cost_usd: f64,
     read_idle_timeout: Duration,
@@ -439,6 +441,15 @@ impl AzureFoundryProvider {
     pub fn start(
         config: &AzureFoundryProviderConfig,
         resume_session_id: Option<&str>,
+        resume_usage: Option<&Value>,
+    ) -> Result<Self, LocalRunnerError> {
+        Self::start_durable(config, resume_session_id, None, resume_usage)
+    }
+
+    pub fn start_durable(
+        config: &AzureFoundryProviderConfig,
+        resume_session_id: Option<&str>,
+        resume_event_cursor: Option<&str>,
         resume_usage: Option<&Value>,
     ) -> Result<Self, LocalRunnerError> {
         let allow_loopback = loopback_foundry_endpoint_allowed();
@@ -498,7 +509,7 @@ impl AzureFoundryProvider {
             _ => None,
         };
 
-        Self::start_with_credentials_and_refresh(
+        Self::start_with_credentials_and_refresh_internal(
             config,
             credential,
             auth_mode,
@@ -506,6 +517,8 @@ impl AzureFoundryProvider {
             token_refresh,
             mcp,
             resume_session_id,
+            resume_event_cursor,
+            true,
             resume_usage,
             allow_loopback,
             DEFAULT_READ_IDLE_TIMEOUT,
@@ -571,6 +584,37 @@ impl AzureFoundryProvider {
         allow_loopback: bool,
         read_idle_timeout: Duration,
     ) -> Result<Self, LocalRunnerError> {
+        Self::start_with_credentials_and_refresh_internal(
+            config,
+            credential,
+            auth_mode,
+            expires_at_unix,
+            token_refresh,
+            mcp,
+            resume_session_id,
+            None,
+            false,
+            resume_usage,
+            allow_loopback,
+            read_idle_timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_credentials_and_refresh_internal(
+        config: &AzureFoundryProviderConfig,
+        credential: SensitiveCredential,
+        auth_mode: FoundryAuthMode,
+        expires_at_unix: Option<u64>,
+        token_refresh: Option<TransientTokenRefreshBinding>,
+        mcp: Option<TransientMcpBinding>,
+        resume_session_id: Option<&str>,
+        resume_event_cursor: Option<&str>,
+        keep_stable_session_identity: bool,
+        resume_usage: Option<&Value>,
+        allow_loopback: bool,
+        read_idle_timeout: Duration,
+    ) -> Result<Self, LocalRunnerError> {
         if !is_valid_foundry_project_endpoint(&config.project_endpoint, allow_loopback) {
             return Err(LocalRunnerError::invalid(
                 "Azure Foundry projectEndpoint is invalid or not an admitted Azure Foundry origin",
@@ -609,23 +653,55 @@ impl AzureFoundryProvider {
             refresh_client,
         }));
 
-        let session_ref = match resume_session_id {
-            Some(existing) if !existing.trim().is_empty() => FoundrySessionRef::parse(existing),
-            _ => {
-                if config.protocol == "responses" {
-                    create_foundry_conversation(
-                        &client,
-                        &auth_state,
-                        &config.project_endpoint,
-                        DEFAULT_CONVERSATION_CREATE_TIMEOUT.min(read_idle_timeout),
+        let (session_ref, session_identity_wire, durable_cursor_wire) =
+            match resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(existing_identity) => {
+                    let cursor = resume_event_cursor.map(str::trim).filter(|s| !s.is_empty());
+                    let restored_ref = match cursor {
+                        Some(cursor_wire) => FoundrySessionRef::parse(cursor_wire),
+                        None => FoundrySessionRef::parse(existing_identity),
+                    };
+                    (
+                        restored_ref,
+                        existing_identity.to_owned(),
+                        cursor.map(str::to_owned),
                     )
-                    .unwrap_or_else(|| FoundrySessionRef::Pending(Uuid::new_v4().to_string()))
-                } else {
-                    FoundrySessionRef::Pending(Uuid::new_v4().to_string())
                 }
-            }
-        };
-        let session_identity_wire = session_ref.as_wire_identity();
+                None => {
+                    if config.protocol == "responses" {
+                        match create_foundry_conversation(
+                            &client,
+                            &auth_state,
+                            &config.project_endpoint,
+                            DEFAULT_CONVERSATION_CREATE_TIMEOUT.min(read_idle_timeout),
+                        ) {
+                            Some(conv_ref) => {
+                                let wire = conv_ref.as_wire_identity();
+                                (conv_ref, wire, None)
+                            }
+                            None => {
+                                let uid = Uuid::new_v4().to_string();
+                                let pending = FoundrySessionRef::Pending(uid.clone());
+                                let wire = if keep_stable_session_identity {
+                                    format!("resp:session-{uid}")
+                                } else {
+                                    pending.as_wire_identity()
+                                };
+                                (pending, wire, None)
+                            }
+                        }
+                    } else {
+                        let uid = Uuid::new_v4().to_string();
+                        let pending = FoundrySessionRef::Pending(uid.clone());
+                        let wire = if keep_stable_session_identity {
+                            format!("a2a:session-{uid}")
+                        } else {
+                            pending.as_wire_identity()
+                        };
+                        (pending, wire, None)
+                    }
+                }
+            };
         let usage = UsageTotals::from_snapshot(resume_usage)?;
         Ok(Self {
             config: config.clone(),
@@ -634,6 +710,8 @@ impl AzureFoundryProvider {
             mcp,
             session_ref,
             session_identity_wire,
+            durable_cursor_wire,
+            keep_stable_session_identity,
             usage,
             max_estimated_session_cost_usd: config.max_estimated_session_cost_usd,
             read_idle_timeout,
@@ -681,6 +759,10 @@ impl Provider for AzureFoundryProvider {
 
     fn provider_session_id(&self) -> Option<&str> {
         Some(&self.session_identity_wire)
+    }
+
+    fn durable_event_cursor(&self) -> Option<&str> {
+        self.durable_cursor_wire.as_deref()
     }
 
     fn model_request_count(&self) -> Option<u64> {
@@ -892,7 +974,11 @@ impl Provider for AzureFoundryProvider {
                 interrupted,
             } => {
                 if let Some(updated) = new_session_ref {
-                    self.session_identity_wire = updated.as_wire_identity();
+                    let wire = updated.as_wire_identity();
+                    self.durable_cursor_wire = Some(wire.clone());
+                    if !self.keep_stable_session_identity {
+                        self.session_identity_wire = wire;
+                    }
                     self.session_ref = updated;
                 }
                 self.usage.record_turn(usage);
@@ -906,6 +992,7 @@ impl Provider for AzureFoundryProvider {
                         "item": {
                             "id": item_id,
                             "type": "agentMessage",
+                            "phase": if interrupted { "commentary" } else { "final_answer" },
                             "text": text,
                             "authoritative": true,
                         },

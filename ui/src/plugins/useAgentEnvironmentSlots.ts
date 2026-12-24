@@ -101,6 +101,12 @@ export function useRosterOrDetailAgents(
   return { agentsById: resolvedById, isPending: anyPending };
 }
 
+function isProviderApiRunnerAgent(agent: { adapterType?: string; adapterConfig?: Record<string, unknown> | null } | undefined): boolean {
+  if (!agent || agent.adapterType !== "paperclip_runner") return false;
+  const provider = agent.adapterConfig?.provider;
+  return provider === "azure_foundry" || provider === "cursor_cloud";
+}
+
 /** Environment requirements affect navigation, including manual task panels. */
 export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: string | null | undefined, companyId: string | null | undefined) {
   const required = slots.some(slot => slot.agentEnvironmentDriver);
@@ -108,14 +114,17 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   const requestedIds = useMemo(() => (enabled && agentId ? [agentId] : EMPTY_AGENT_IDS), [enabled, agentId]);
   const { agentsById, isPending: agentPending } = useRosterOrDetailAgents(requestedIds, companyId, enabled);
   const config = agentId ? agentsById.get(agentId) : undefined;
-  const inherits = !!config && config.defaultEnvironmentId == null;
+  const providerApiPlacement = isProviderApiRunnerAgent(config);
+  const inherits = !!config && !providerApiPlacement && config.defaultEnvironmentId == null;
   const instance = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
     enabled: inherits,
   });
-  const environmentId = config?.defaultEnvironmentId
-    ?? (inherits && queryViewKind(instance) !== "error" ? instance.data?.defaultEnvironmentId : null);
+  const environmentId = providerApiPlacement
+    ? null
+    : (config?.defaultEnvironmentId
+      ?? (inherits && queryViewKind(instance) !== "error" ? instance.data?.defaultEnvironmentId : null));
   const environments = useQuery(
     companyEnvironmentsQuery(companyId, { enabled: Boolean(environmentId) }),
   );

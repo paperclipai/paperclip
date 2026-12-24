@@ -74,7 +74,7 @@
     "packages/shared/src/ai-connection-usage.ts": "3af07226dcd1005c8ca6e9008c4def32ec0331ce",
     "packages/shared/src/ai-connections.ts": "27525e71162c908e5d78556789473f737ae75aa6",
     "packages/shared/src/ai-provider-plugin.ts": "00aa9b1446ac98a48b588969849004bea1a13f4b",
-    "packages/shared/src/ai-provider-routing.ts": "a1dd3a3a888be3bdf869b981c21fc83a964c505d",
+    "packages/shared/src/ai-provider-routing.ts": "3de6663bdd871499d7b941976362321deede28af",
     "packages/shared/src/announcements.test.ts": "121ed97b560e0dd271fe6602c97e2415ee4e4bf7",
     "packages/shared/src/announcements.ts": "8ec8264eaed398b72b3b79be3cd9a546b7083eb3",
     "packages/shared/src/antigravity-models.generated.ts": "20530735475863be0cc42a7d19fddf6274a5053a",
