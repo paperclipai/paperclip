@@ -169,32 +169,13 @@ function isIgnorableAuthor(author: {
 
 type LinearControlCommandOptions = {
   allowBare?: boolean;
-  allowLeadingMention?: boolean;
 };
 
 function linearControlCommand(
   text: string,
   options?: LinearControlCommandOptions,
 ): "new" | "close" | "status" | "stop" | null {
-  let candidate = text
-    .trim()
-    .replace(/^(?:<at>[^<]+<\/at>\s*)+/i, "")
-    .trim();
-  if (options?.allowLeadingMention) {
-    const slashAfterMention =
-      /^(?:@[^\s/]+(?:\s+[^\s/]+)*)\s+(\/(?:new|close|status|stop)(?:@[\w.-]+)?)$/i.exec(
-        candidate,
-      );
-    if (slashAfterMention?.[1]) {
-      candidate = slashAfterMention[1];
-    } else if (options.allowBare) {
-      const bareAfterSingleMention =
-        /^@\S+\s+(new|close|status|stop)$/i.exec(candidate);
-      if (bareAfterSingleMention?.[1]) {
-        candidate = bareAfterSingleMention[1];
-      }
-    }
-  }
+  const candidate = text.trim();
   const pattern = options?.allowBare
     ? /^\/?(new|close|status|stop)(?:@[\w.-]+)?\s*$/i
     : /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i;

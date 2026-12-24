@@ -159,25 +159,29 @@ export function createTeamsBoardMessages(
                   eq(chatConversations.id, action.conversationId!),
                 ),
               );
-            if (
-              !publication ||
-              !conversation ||
-              !currentEndpoint ||
-              !(await authorizeTeamsBoardPublication(
-                db,
-                currentEndpoint.endpoint,
-                conversation,
-                publication,
-              ))
-            ) {
+            if (!publication || !conversation || !currentEndpoint) {
               throw forbidden(
                 "The Microsoft Teams message author no longer has access to this conversation",
               );
             }
 
-            // Persist the resume and its marker together before waking. If a
-            // scheduler response is lost, retry cannot reopen work a second time.
+            // Persist the resume and its marker together before waking. Lock
+            // chat_endpoints -> chat_endpoint_resources -> chat-identity
+            // advisory lock -> chat_identity_links -> company_memberships BEFORE
+            // issues FOR UPDATE (#23924).
             const issue = await lease.commit(async (tx) => {
+              if (
+                !(await authorizeTeamsBoardPublication(
+                  tx,
+                  currentEndpoint.endpoint,
+                  conversation,
+                  publication,
+                ))
+              ) {
+                throw forbidden(
+                  "The Microsoft Teams message author no longer has access to this conversation",
+                );
+              }
               const [current] = await tx
                 .select()
                 .from(issues)

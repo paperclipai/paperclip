@@ -23,7 +23,7 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
           and owned.origin_id = ${chatEndpoints.id}::text)))`, inArray(chatConversations.state, ["active", "waiting"]),
       inArray(chatEndpoints.status, ["active", "verifying"])))
     .orderBy(desc(chatConversations.createdAt)).limit(1);
-  const [binding] = await (lock ? bindingQuery.for("update", { of: chatEndpoints }) : bindingQuery);
+  const [binding] = await (lock ? bindingQuery.for("no key update", { of: chatEndpoints }) : bindingQuery);
   if (!binding || binding.conversation.state !== "active") return null;
   const issueQuery = db.select({ id: issues.id, title: issues.title, identifier: issues.identifier,
     originKind: issues.originKind, conversationAgentId: issues.conversationAgentId, hiddenAt: issues.hiddenAt,

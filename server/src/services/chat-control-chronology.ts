@@ -78,7 +78,8 @@ export async function readChatControlChronology(
   endpoint: Pick<
     typeof chatEndpoints.$inferSelect,
     "companyId" | "id" | "provider"
-  >,
+  > &
+    Partial<Pick<typeof chatEndpoints.$inferSelect, "botUsername">>,
   thread: { id: string; channelId: string },
   delivery: Pick<
     typeof chatDeliveries.$inferSelect,
@@ -227,12 +228,23 @@ export async function readChatControlChronology(
               sql`substring(lower(${retainedControlText}) from '^/(new|close)') = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
             ),
             ...(endpoint.provider === "microsoft-teams"
-              ? [
-                  and(
-                    sql`${retainedControlText} ~* '^(?:(?:<at>[^<]+</at>|@[^\r\n/]+)[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$'`,
-                    sql`lower((regexp_match(${retainedControlText}, '/?(new|close)(?:@[A-Za-z0-9_.-]+)?$', 'i'))[1]) = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
-                  ),
-                ]
+              ? (() => {
+                  const teamsBotName =
+                    endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
+                  const escapedTeamsBotName = teamsBotName.replace(
+                    /[.*+?^${}()|[\]\\]/g,
+                    "\\$&",
+                  );
+                  const teamsControlPattern = escapedTeamsBotName
+                    ? `^(?:(?:<at>${escapedTeamsBotName}</at>|@${escapedTeamsBotName})[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`
+                    : `^(?:<at>[^<]+</at>[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`;
+                  return [
+                    and(
+                      sql`${retainedControlText} ~* ${teamsControlPattern}`,
+                      sql`lower((regexp_match(${retainedControlText}, '/?(new|close)(?:@[A-Za-z0-9_.-]+)?$', 'i'))[1]) = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
+                    ),
+                  ];
+                })()
               : []),
           ),
           sql`length(${chatDeliveries.normalizedEvent}->'message'->>'providerMessageId') > 0`,

@@ -242,16 +242,10 @@ export function teamsNativeThreadControlResponse(
     : "No task is active. Mention the agent to start one.";
 }
 
-export function teamsInboundControls(
+function stripLeadingTeamsBotMentions(
   endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
-  message: Pick<Message, "text" | "isMention"> & {
-    raw?: unknown;
-    attachments?: unknown[];
-  },
-  surfaceKind: ChatSurfaceKind,
-) {
-  const isNativeThread = surfaceKind === "native_thread";
-  const hasAttachments = Boolean(message.attachments?.length);
+  message: Pick<Message, "text" | "isMention"> & { raw?: unknown },
+): string | null {
   const raw =
     message.raw && typeof message.raw === "object" && !Array.isArray(message.raw)
       ? (message.raw as Record<string, unknown>)
@@ -267,7 +261,6 @@ export function teamsInboundControls(
           "mention",
     ) ?? [];
 
-  let candidate: string | null = null;
   if (typeof raw?.text === "string") {
     let working = raw.text.trim();
     if (mentionEntities.length > 0) {
@@ -289,37 +282,63 @@ export function teamsInboundControls(
         working = working.slice(matchedPrefix.length).trim();
       }
       if (/^<at>[^<]+<\/at>/i.test(working)) {
-        return {
-          controlCommand: null,
-          isNativeThread,
-          bypassesControlChronology: false,
-        };
+        return null;
       }
-      candidate = working;
-    } else {
-      candidate = working.replace(/^(?:<at>[^<]+<\/at>\s*)+/i, "").trim();
+      return working;
     }
-  } else {
-    let working = message.text.trim();
-    const botUsername = endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
-    if (botUsername) {
-      const escaped = escapeRegExp(botUsername);
-      working = working
-        .replace(
-          new RegExp(
-            `^(?:(?:<at>${escaped}<\\/at>|@${escaped})(?:\\s+|$))+`,
-            "i",
-          ),
-          "",
-        )
-        .trim();
-    }
-    candidate = working;
+    return working.replace(/^(?:<at>[^<]+<\/at>\s*)+/i, "").trim();
+  }
+
+  let working = message.text.trim();
+  const botUsername = endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
+  if (botUsername) {
+    const escaped = escapeRegExp(botUsername);
+    working = working
+      .replace(
+        new RegExp(
+          `^(?:(?:<at>${escaped}<\\/at>|@${escaped})(?:\\s+|$))+`,
+          "i",
+        ),
+        "",
+      )
+      .trim();
+  } else if (message.isMention === true) {
+    working = working
+      .replace(/^(?:(?:<at>[^<]+<\/at>|@\S+)(?:\s+|$))+/i, "")
+      .trim();
+  }
+  return working;
+}
+
+export function teamsMessageIsSlashCommand(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  message: Pick<Message, "text" | "isMention"> & { raw?: unknown },
+): boolean {
+  const candidate = stripLeadingTeamsBotMentions(endpoint, message);
+  return Boolean(candidate && candidate.startsWith("/"));
+}
+
+export function teamsInboundControls(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  message: Pick<Message, "text" | "isMention"> & {
+    raw?: unknown;
+    attachments?: unknown[];
+  },
+  surfaceKind: ChatSurfaceKind,
+) {
+  const isNativeThread = surfaceKind === "native_thread";
+  const hasAttachments = Boolean(message.attachments?.length);
+  const candidate = stripLeadingTeamsBotMentions(endpoint, message);
+  if (candidate === null) {
+    return {
+      controlCommand: null,
+      isNativeThread,
+      bypassesControlChronology: false,
+    };
   }
 
   const controlCommand = linearControlCommand(candidate, {
     allowBare: !hasAttachments,
-    allowLeadingMention: true,
   });
   const bypassesControlChronology =
     controlCommand === "status" ||

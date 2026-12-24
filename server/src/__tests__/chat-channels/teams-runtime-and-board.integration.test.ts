@@ -46,6 +46,7 @@ import { instanceSettingsService } from "../../services/instance-settings.js";
 import { enqueueSafeNativeChatProgress } from "../../services/chat-run-publications.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { slackBoardReplyBindings } from "../../services/slack-board-messages.js";
+import { authorizeTeamsBoardPublication } from "../../services/chat-channels/microsoft-teams/board-authority.js";
 import {
   pendingExternalConversationSettlement,
   settleExternalConversation,
@@ -74,8 +75,12 @@ function teamsEncodedThreadId(conversationId: string, serviceUrl = TEAMS_SERVICE
 describeEmbeddedPostgres("chat channels: teams runtime parity and board sync", () => {
   const h = createChatChannelHarness();
   let db!: TestDb;
-  beforeAll(() => {
+  beforeAll(async () => {
     db = h.db;
+    await instanceSettingsService(db).updateExperimental({
+      enableChatConnectors: true,
+      enableMicrosoftTeamsBot: true,
+    });
   });
 
   const {
@@ -647,9 +652,6 @@ describeEmbeddedPostgres("chat channels: teams runtime parity and board sync", (
   });
 
   it("T2 + W2-1: mirrors Board comments and explicit sends to Teams with user attribution, routes agent replies back, recovers scheduler outages, and passes idle-history-proof", async () => {
-    await instanceSettingsService(db).updateExperimental({
-      enableChatConnectors: true,
-    });
     const fixture = await seedCompany();
     const {
       endpoint,
@@ -674,6 +676,24 @@ describeEmbeddedPostgres("chat channels: teams runtime parity and board sync", (
     const teamsTransport = runtime.endpoints.get(endpoint.id)!;
     teamsTransport.posts.length = 0;
     wakeup.mockClear();
+
+    // Cloud default (enableChatConnectors: true, enableMicrosoftTeamsBot: false) must NOT mirror Board comments to Teams.
+    await instanceSettingsService(db).updateExperimental({
+      enableChatConnectors: true,
+      enableMicrosoftTeamsBot: false,
+    });
+    const unmirroredComment = await issueService(db).addComment(
+      conversation.issueId,
+      "Internal comment while enableMicrosoftTeamsBot is disabled",
+      { userId: "owner-user" },
+      { authorType: "user", mirrorToSlack: true },
+    );
+    expect(await readChatPublicationsByCommentId(unmirroredComment.id)).toHaveLength(0);
+
+    await instanceSettingsService(db).updateExperimental({
+      enableChatConnectors: true,
+      enableMicrosoftTeamsBot: true,
+    });
 
     // Unlinked Board author is rejected cleanly with 403.
     await expect(
@@ -1321,6 +1341,179 @@ describeEmbeddedPostgres("chat channels: teams runtime parity and board sync", (
     } finally {
       await singleService.shutdown();
       await singleConnDb.$client.end();
+    }
+  });
+
+  it("T2f (#23924 2-connection barrier): serializes concurrent Board comments + reply lookups against settleExternalConversation and authorizeTeamsBoardPublication against revokeIdentityLink with zero 40P01 deadlocks", async () => {
+    const fixture = await seedCompany();
+    const {
+      configured,
+      conversation,
+      endpoint,
+      service,
+    } = await activeTeamsChannelConversation(fixture);
+    const { principal } = await linkTeamsBoardOwner(
+      fixture.companyId,
+      endpoint.id,
+      configured.providerAccountId!,
+    );
+    const issueId = conversation.issueId;
+
+    const twoConnDb = createDb(h.connectionString, { maxConnections: 2 });
+    const waitForLockWaiters = async (minWaiters = 1) => {
+      for (let i = 0; i < 80; i += 1) {
+        const rows = await db.execute<{ count: number }>(
+          sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+        );
+        if ((rows[0]?.count ?? 0) >= minWaiters) return;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error("Timed out waiting for PostgreSQL lock contention barrier");
+    };
+
+    try {
+      // 1. Barrier proof A: Tx1 holds issues FOR UPDATE (as inside addComment), while
+      // Tx2 (settleExternalConversation) locks chat_endpoints FOR UPDATE and blocks
+      // waiting for issues FOR UPDATE. Tx1 then executes mirrorSlackBoardComment +
+      // slackBoardReplyBindings without acquiring FOR SHARE on chat_endpoints,
+      // completing cleanly with zero 40P01 deadlocks!
+      let releaseIssueFence!: () => void;
+      const issueFenceGate = new Promise<void>((resolve) => {
+        releaseIssueFence = resolve;
+      });
+      let issueLockedResolve!: () => void;
+      const issueLocked = new Promise<void>((resolve) => {
+        issueLockedResolve = resolve;
+      });
+
+      const tx1Promise = twoConnDb.transaction(async (tx1) => {
+        await tx1
+          .select({ id: issues.id })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.id, issueId),
+              eq(issues.companyId, fixture.companyId),
+            ),
+          )
+          .for("update");
+        issueLockedResolve();
+        await issueFenceGate;
+        const mirrored = await issueService(tx1 as unknown as Db).addComment(
+          issueId,
+          "Concurrent Board comment while settlement holds endpoint FOR UPDATE",
+          { userId: "owner-user" },
+          { authorType: "user", mirrorToSlack: true },
+          tx1,
+        );
+        const bindings = await slackBoardReplyBindings(tx1 as unknown as Db, {
+          companyId: fixture.companyId,
+          issueId,
+          agentId: fixture.assignedAgentId,
+          userId: "owner-user",
+          commentIds: [mirrored.id],
+        });
+        return { mirrored, bindings };
+      });
+
+      await issueLocked;
+      const settlePromise = settleExternalConversation(
+        twoConnDb as unknown as Db,
+        fixture.companyId,
+        issueId,
+      );
+      await waitForLockWaiters(1);
+      releaseIssueFence();
+
+      const [{ mirrored, bindings }] = await Promise.all([
+        tx1Promise,
+        settlePromise,
+      ]);
+      expect(mirrored.id).toBeTruthy();
+      expect(bindings).toEqual([
+        {
+          companyId: fixture.companyId,
+          endpointId: endpoint.id,
+          conversationId: conversation.id,
+        },
+      ]);
+
+      const boardPub = (await service.publishBoardMessage(
+        endpoint.id,
+        conversation.id,
+        "Explicit Board send for advisory lock barrier check",
+        `t2f-board-${randomUUID()}`,
+        "owner-user",
+      )) as typeof chatPublications.$inferSelect;
+      expect(boardPub.commentId).toBeTruthy();
+
+      // 2. Barrier proof B: TxA holds authorizeTeamsBoardPublication (chat_endpoints
+      // FOR SHARE -> chat-identity shared advisory lock -> chat_identity_links
+      // FOR SHARE -> company_memberships FOR SHARE) while TxB calls
+      // revokeIdentityLink. TxB blocks on the shared chat-identity advisory lock
+      // without deadlocking, and subsequent authorizeTeamsBoardPublication returns false.
+      const [currentEndpoint] = await db
+        .select()
+        .from(chatEndpoints)
+        .where(eq(chatEndpoints.id, endpoint.id));
+      let releaseAuthFence!: () => void;
+      const authFenceGate = new Promise<void>((resolve) => {
+        releaseAuthFence = resolve;
+      });
+      let authHeldResolve!: () => void;
+      const authHeld = new Promise<void>((resolve) => {
+        authHeldResolve = resolve;
+      });
+
+      const authTxPromise = twoConnDb.transaction(async (txA) => {
+        const allowed = await authorizeTeamsBoardPublication(
+          txA as unknown as Db,
+          currentEndpoint!,
+          conversation,
+          boardPub,
+        );
+        authHeldResolve();
+        await authFenceGate;
+        return allowed;
+      });
+
+      await authHeld;
+      const revokeService = (await import("../../services/chat-channels.js")).chatChannelService(
+        twoConnDb as unknown as Db,
+        {
+          runtime: new FakeChatSdkRuntime() as unknown as ChatSdkRuntime,
+          heartbeat: {
+            wakeup: vi.fn(async () => null),
+            cancelRun: vi.fn(async () => null),
+          },
+          publicBaseUrl: "https://paperclip.example",
+        },
+      );
+      const revokePromise = revokeService.revokeLink(
+        endpoint.id,
+        principal.id,
+      );
+      await waitForLockWaiters(1);
+      releaseAuthFence();
+
+      const [allowedBeforeRevoke] = await Promise.all([
+        authTxPromise,
+        revokePromise,
+      ]);
+      expect(allowedBeforeRevoke).toBe(true);
+      await revokeService.shutdown();
+
+      const allowedAfterRevoke = await db.transaction((txAfter) =>
+        authorizeTeamsBoardPublication(
+          txAfter as unknown as Db,
+          currentEndpoint!,
+          conversation,
+          boardPub,
+        ),
+      );
+      expect(allowedAfterRevoke).toBe(false);
+    } finally {
+      await twoConnDb.$client.end();
     }
   });
 

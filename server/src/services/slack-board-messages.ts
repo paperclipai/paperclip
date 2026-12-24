@@ -6,21 +6,23 @@ import {
   authUsers,
   chatActions,
   chatConversations,
+  chatEndpointResources,
   chatEndpoints,
+  chatExternalPrincipals,
+  chatIdentityLinks,
   chatPublications,
   companyMemberships,
   issueComments,
   issues,
   type Db,
 } from "@paperclipai/db";
+import { isChatProviderEnabled, isUuidLike } from "@paperclipai/shared";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import { logActivity } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { slackBoardAuthor } from "./slack-board-authority.js";
-import {
-  teamsBoardAuthor,
-  teamsDestinationReachAllowed,
-} from "./chat-channels/microsoft-teams/board-authority.js";
+import { teamsBoardAuthor } from "./chat-channels/microsoft-teams/board-authority.js";
+import { nonDirectDestinationAllowed } from "./chat-channels/inbound/surfaces.js";
 import { preparedStatement } from "./prepared-statements.js";
 import { forbidden } from "../errors.js";
 
@@ -135,20 +137,12 @@ export async function mirrorSlackBoardComment(
     return;
   const allowedProviders: Array<"slack" | "microsoft-teams"> = ["slack", "microsoft-teams"];
   if (!options.wakeAgent) {
-    const experimental = (await instanceSettingsService(
-      db as Db,
-    ).getExperimental()) as unknown as Record<string, unknown> & {
-      enableChatConnectors: boolean;
-    };
+    const experimental = await instanceSettingsService(db as Db).getExperimental();
     allowedProviders.length = 0;
-    if (experimental.enableChatConnectors || experimental.enableSlackbot === true) {
+    if (isChatProviderEnabled("slack", experimental)) {
       allowedProviders.push("slack");
     }
-    if (
-      Boolean(
-        experimental.enableMicrosoftTeamsBot ?? experimental.enableChatConnectors,
-      )
-    ) {
+    if (isChatProviderEnabled("microsoft-teams", experimental)) {
       allowedProviders.push("microsoft-teams");
     }
     if (!allowedProviders.length) return;
@@ -200,31 +194,12 @@ export async function mirrorSlackBoardComment(
     .slice(0, 160);
   for (const { conversation, endpoint } of bindings) {
     const isTeams = endpoint.provider === "microsoft-teams";
-    let activeEndpoint = endpoint;
-    if (isTeams) {
-      const [locked] = await db
-        .select()
-        .from(chatEndpoints)
-        .where(
-          and(
-            eq(chatEndpoints.id, endpoint.id),
-            eq(chatEndpoints.companyId, comment.companyId),
-          ),
-        )
-        .for("share")
-        .limit(1);
-      if (
-        !locked ||
-        ["archived", "revoked", "draft"].includes(locked.status) ||
-        locked.assignedAgentId !== endpoint.assignedAgentId
-      ) {
-        continue;
-      }
-      activeEndpoint = locked;
-    }
+    // mirrorSlackBoardComment runs inside issueService.addComment after issues
+    // is already locked FOR UPDATE. Use non-locking MVCC snapshot reads here
+    // and perform locked FOR SHARE revalidation at wakeup/transport boundaries.
     const principal = isTeams
-      ? await teamsBoardAuthor(db, activeEndpoint, comment.authorUserId)
-      : await slackBoardAuthor(db, activeEndpoint, comment.authorUserId);
+      ? await teamsBoardAuthor(db, endpoint, comment.authorUserId)
+      : await slackBoardAuthor(db, endpoint, comment.authorUserId);
     if (!principal) {
       throw forbidden(
         isTeams
@@ -238,7 +213,7 @@ export async function mirrorSlackBoardComment(
       .insert(chatActions)
       .values({
         companyId: comment.companyId,
-        endpointId: activeEndpoint.id,
+        endpointId: endpoint.id,
         conversationId: conversation.id,
         kind: actionKind,
         providerActionId: `board-comment:${comment.id}`,
@@ -248,7 +223,7 @@ export async function mirrorSlackBoardComment(
           commentId: comment.id,
           userId: comment.authorUserId,
           principalId: principal.id,
-          agentId: activeEndpoint.assignedAgentId,
+          agentId: endpoint.assignedAgentId,
         },
       })
       .onConflictDoNothing()
@@ -260,13 +235,13 @@ export async function mirrorSlackBoardComment(
       .insert(chatPublications)
       .values({
         companyId: comment.companyId,
-        endpointId: activeEndpoint.id,
+        endpointId: endpoint.id,
         conversationId: conversation.id,
         issueId: comment.issueId,
         commentId: comment.id,
         idempotencyKey:
           options.publicationKey ??
-          `board-comment:${comment.id}:${activeEndpoint.id}`,
+          `board-comment:${comment.id}:${endpoint.id}`,
         payload: projectSafeChatPublication({
           classification: "external",
           source: "explicit_board_send",
@@ -312,11 +287,11 @@ export async function mirrorSlackBoardComment(
         .insert(chatPublications)
         .values({
           companyId: comment.companyId,
-          endpointId: activeEndpoint.id,
+          endpointId: endpoint.id,
           conversationId: conversation.id,
           issueId: comment.issueId,
           commentId: comment.id,
-          idempotencyKey: `${options.publicationKey ?? `board-comment:${comment.id}:${activeEndpoint.id}`}:attachment:${file.id}`,
+          idempotencyKey: `${options.publicationKey ?? `board-comment:${comment.id}:${endpoint.id}`}:attachment:${file.id}`,
           payload: projectSafeChatPublication({
             classification: "external",
             source: "explicit_board_send",
@@ -347,7 +322,7 @@ export async function mirrorSlackBoardComment(
       entityId: publication.id,
       issueId: comment.issueId,
       details: {
-        endpointId: activeEndpoint.id,
+        endpointId: endpoint.id,
         conversationId: conversation.id,
         commentId: comment.id,
         source: options.wakeAgent ? "explicit_board_send" : "paperclip_comment",
@@ -461,9 +436,12 @@ export async function slackBoardReplyBindings(
     if (principal && principal.id === principalId) authorized.push(binding);
   }
 
-  // Probe Teams Board receipts through chat_actions_provider_action_uq
-  // (endpoint_id, provider_action_id) so reply lookup never scans chat_actions.
-  const teamsProviderActionIds = input.commentIds.map(
+  // Probe Teams Board receipts in a single set-based non-locking query through
+  // chat_actions_provider_action_uq (endpoint_id, provider_action_id), keeping
+  // issue_comments.id index-sargable and avoiding FOR SHARE under addComment.
+  const validCommentIds = input.commentIds.filter((id) => isUuidLike(id));
+  if (!validCommentIds.length) return authorized;
+  const teamsProviderActionIds = validCommentIds.map(
     (commentId) => `board-comment:${commentId}`,
   );
   const teamsBindings = await db
@@ -472,8 +450,10 @@ export async function slackBoardReplyBindings(
       endpointId: chatActions.endpointId,
       conversationId: chatConversations.id,
       isDirectMessage: chatConversations.isDirectMessage,
-      resourceId: chatConversations.resourceId,
-      principalId: sql<string>`${chatActions.payload}->>'principalId'`,
+      endpoint: chatEndpoints,
+      resource: chatEndpointResources,
+      receiptPrincipalId: sql<string>`${chatActions.payload}->>'principalId'`,
+      linkedPrincipalId: chatExternalPrincipals.id,
     })
     .from(chatEndpoints)
     .innerJoin(
@@ -488,7 +468,10 @@ export async function slackBoardReplyBindings(
       and(
         eq(issueComments.companyId, input.companyId),
         eq(issueComments.issueId, input.issueId),
-        sql`${issueComments.id}::text = ${chatActions.payload}->>'commentId'`,
+        eq(
+          issueComments.id,
+          sql`case when (${chatActions.payload}->>'commentId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${chatActions.payload}->>'commentId')::uuid end`,
+        ),
       ),
     )
     .innerJoin(
@@ -497,6 +480,44 @@ export async function slackBoardReplyBindings(
         eq(chatConversations.id, chatActions.conversationId),
         eq(chatConversations.companyId, input.companyId),
         eq(chatConversations.issueId, input.issueId),
+      ),
+    )
+    .leftJoin(
+      chatEndpointResources,
+      and(
+        eq(chatEndpointResources.companyId, input.companyId),
+        eq(chatEndpointResources.endpointId, chatEndpoints.id),
+        eq(chatEndpointResources.id, chatConversations.resourceId),
+      ),
+    )
+    .innerJoin(
+      companyMemberships,
+      and(
+        eq(companyMemberships.companyId, input.companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, input.userId),
+        eq(companyMemberships.status, "active"),
+        ne(companyMemberships.membershipRole, "viewer"),
+      ),
+    )
+    .innerJoin(
+      chatIdentityLinks,
+      and(
+        eq(chatIdentityLinks.companyId, input.companyId),
+        eq(chatIdentityLinks.endpointId, chatEndpoints.id),
+        eq(chatIdentityLinks.paperclipUserId, input.userId),
+        eq(chatIdentityLinks.status, "linked"),
+        isNull(chatIdentityLinks.revokedAt),
+      ),
+    )
+    .innerJoin(
+      chatExternalPrincipals,
+      and(
+        eq(chatExternalPrincipals.id, chatIdentityLinks.principalId),
+        eq(chatExternalPrincipals.companyId, input.companyId),
+        eq(chatExternalPrincipals.provider, "microsoft-teams"),
+        eq(chatExternalPrincipals.providerAccountId, chatEndpoints.providerAccountId),
+        eq(chatExternalPrincipals.isBot, false),
       ),
     )
     .where(
@@ -508,51 +529,50 @@ export async function slackBoardReplyBindings(
         eq(chatActions.companyId, input.companyId),
         eq(chatActions.kind, "teams_board_message"),
         ne(chatActions.status, "cancelled"),
+        inArray(
+          sql<string>`${chatActions.payload}->>'commentId'`,
+          validCommentIds,
+        ),
         eq(sql<string>`${chatActions.payload}->>'userId'`, input.userId),
         eq(sql<string>`${chatActions.payload}->>'agentId'`, input.agentId),
         eq(issueComments.authorType, "user"),
         eq(issueComments.authorUserId, input.userId),
         isNull(issueComments.deletedAt),
-        inArray(issueComments.id, input.commentIds),
+        inArray(issueComments.id, validCommentIds),
         inArray(chatConversations.state, ["active", "waiting", "completed"]),
       ),
     );
+  const linkedPrincipalsByEndpoint = new Map<string, Set<string>>();
+  for (const row of teamsBindings) {
+    let principals = linkedPrincipalsByEndpoint.get(row.endpointId);
+    if (!principals) {
+      principals = new Set<string>();
+      linkedPrincipalsByEndpoint.set(row.endpointId, principals);
+    }
+    principals.add(row.linkedPrincipalId);
+  }
+  const seenTeamsBindings = new Set<string>();
   for (const candidate of teamsBindings) {
-    const [lockedEndpoint] = await db
-      .select()
-      .from(chatEndpoints)
-      .where(
-        and(
-          eq(chatEndpoints.id, candidate.endpointId),
-          eq(chatEndpoints.companyId, input.companyId),
-        ),
-      )
-      .for("share")
-      .limit(1);
-    if (
-      !lockedEndpoint ||
-      lockedEndpoint.provider !== "microsoft-teams" ||
-      lockedEndpoint.assignedAgentId !== input.agentId ||
-      !["active", "verifying"].includes(lockedEndpoint.status)
-    ) {
+    if (linkedPrincipalsByEndpoint.get(candidate.endpointId)?.size !== 1) {
       continue;
     }
-    if (
-      !(await teamsDestinationReachAllowed(db, lockedEndpoint, {
-        isDirectMessage: candidate.isDirectMessage,
-        resourceId: candidate.resourceId,
-      }))
-    ) {
+    if (candidate.linkedPrincipalId !== candidate.receiptPrincipalId) {
       continue;
     }
-    const principal = await teamsBoardAuthor(db, lockedEndpoint, input.userId);
-    if (principal && principal.id === candidate.principalId) {
-      authorized.push({
-        companyId: candidate.companyId,
-        endpointId: candidate.endpointId,
-        conversationId: candidate.conversationId,
-      });
+    const reachAllowed = candidate.isDirectMessage
+      ? candidate.endpoint.allowDirectMessages
+      : nonDirectDestinationAllowed(candidate.endpoint, candidate.resource);
+    if (!reachAllowed) {
+      continue;
     }
+    const dedupKey = `${candidate.endpointId}:${candidate.conversationId}`;
+    if (seenTeamsBindings.has(dedupKey)) continue;
+    seenTeamsBindings.add(dedupKey);
+    authorized.push({
+      companyId: candidate.companyId,
+      endpointId: candidate.endpointId,
+      conversationId: candidate.conversationId,
+    });
   }
   return authorized;
 }

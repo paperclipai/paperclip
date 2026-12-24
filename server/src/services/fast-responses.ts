@@ -423,7 +423,7 @@ export async function enqueueFastResponse(
       if (
         comment &&
         (comment.origin === "fast_response" ||
-          /^\s*(?:(?:<at>[^<]+<\/at>|@\S+)\s+)*\//i.test(comment.body) ||
+          /^\s*\//.test(comment.body) ||
           comment.deletedAt)
       )
         return;

@@ -8,47 +8,23 @@ describe("linearControlCommand", () => {
     expect(linearControlCommand("/new")).toBe("new");
     expect(linearControlCommand("/stop")).toBe("stop");
     expect(linearControlCommand("/close@anybot")).toBe("close");
-    expect(linearControlCommand("<at>Maya in Teams</at> /new")).toBe("new");
-    expect(linearControlCommand("<at>Agent</at> /status")).toBe("status");
     expect(linearControlCommand("/close now")).toBeNull();
     expect(linearControlCommand("/connect")).toBeNull();
     expect(linearControlCommand("/deploy")).toBeNull();
     expect(linearControlCommand("new")).toBeNull();
   });
 
-  it("supports bare and mention-prefixed control commands when enabled", () => {
+  it("supports bare control commands when enabled without matching prose", () => {
+    expect(linearControlCommand("new", { allowBare: true })).toBe("new");
+    expect(linearControlCommand("close", { allowBare: true })).toBe("close");
+    expect(linearControlCommand("stop", { allowBare: true })).toBe("stop");
+    expect(linearControlCommand("status", { allowBare: true })).toBe("status");
+    expect(linearControlCommand("new login task", { allowBare: true })).toBeNull();
     expect(
-      linearControlCommand("new", { allowBare: true, allowLeadingMention: true }),
-    ).toBe("new");
-    expect(
-      linearControlCommand("<at>Agent</at> new", {
-        allowBare: true,
-        allowLeadingMention: true,
-      }),
-    ).toBe("new");
-    expect(
-      linearControlCommand("@Maya in Teams /close", {
-        allowBare: true,
-        allowLeadingMention: true,
-      }),
-    ).toBe("close");
-    expect(
-      linearControlCommand("@Agent stop", {
-        allowBare: true,
-        allowLeadingMention: true,
-      }),
-    ).toBe("stop");
-    expect(
-      linearControlCommand("new login task", {
-        allowBare: true,
-        allowLeadingMention: true,
-      }),
+      linearControlCommand("@Maya please don't /stop", { allowBare: true }),
     ).toBeNull();
     expect(
-      linearControlCommand("<at>Agent</at> /connect", {
-        allowBare: true,
-        allowLeadingMention: true,
-      }),
+      linearControlCommand("@Maya check /close", { allowBare: true }),
     ).toBeNull();
   });
 });

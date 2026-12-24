@@ -16,6 +16,7 @@ import {
 } from "../slack/messages.js";
 import {
   teamsActivitySentAt,
+  teamsMessageIsSlashCommand,
   teamsMessageMentionedBot,
 } from "../microsoft-teams/messages.js";
 
@@ -306,6 +307,10 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
         providerUpdateId:
           endpoint.provider === "telegram" ? (providerUpdateId ?? null) : null,
         text: message.text.slice(0, MAX_INBOUND_TEXT),
+        ...(endpoint.provider === "microsoft-teams" &&
+        teamsMessageIsSlashCommand(endpoint, message)
+          ? { slashCommand: true }
+          : {}),
         mentionedBot: providerMentionedBot ?? message.isMention === true,
         providerSentAt: providerSentAt?.toISOString() ?? null,
         ...(providerSentAtSource ? { providerSentAtSource } : {}),

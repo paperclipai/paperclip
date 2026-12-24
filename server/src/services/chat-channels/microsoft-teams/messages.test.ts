@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   teamsInboundControls,
+  teamsMessageIsSlashCommand,
   teamsMessageMeetsMentionRequirement,
   teamsMessageMentionedBot,
 } from "./messages.js";
@@ -107,6 +108,45 @@ describe("Microsoft Teams inbound controls and mention rules", () => {
             ],
           },
         },
+        "direct_message",
+      ).controlCommand,
+    ).toBeNull();
+    expect(
+      teamsMessageIsSlashCommand(endpoint, {
+        text: "@Maya in Teams /connect",
+        isMention: true,
+        raw: {
+          text: "<at>Maya in Teams</at> /connect",
+          entities: [
+            {
+              type: "mention",
+              text: "<at>Maya in Teams</at>",
+              mentioned: {
+                id: `28:${endpoint.botExternalId}`,
+                name: "Maya in Teams",
+              },
+            },
+          ],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      teamsMessageIsSlashCommand(endpoint, {
+        text: "@Maya in Teams check /etc/hosts",
+        isMention: true,
+      }),
+    ).toBe(false);
+    expect(
+      teamsInboundControls(
+        endpoint,
+        { text: "@Maya in Teams please don't /stop", isMention: true },
+        "linear_group",
+      ).controlCommand,
+    ).toBeNull();
+    expect(
+      teamsInboundControls(
+        endpoint,
+        { text: "@Maya in Teams check /close", isMention: true },
         "direct_message",
       ).controlCommand,
     ).toBeNull();
