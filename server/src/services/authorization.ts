@@ -72,6 +72,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
+import { resolveAgentTrustForRecords } from "./records/trust-policy.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
@@ -4378,15 +4379,27 @@ export async function approvalReadSqlCondition(
   } else if (!principal) {
     recordDatabaseReadAllowed = sql<boolean>`false`;
   } else if (principal.type === "agent") {
-    const agentMeta = await readOncePerRequest(`approvalAgentMeta:${principal.id}`, async () => {
-      const [row] = await db
-        .select({ companyId: agents.companyId, role: agents.role, permissions: agents.permissions })
-        .from(agents)
-        .where(eq(agents.id, principal.id))
-        .limit(1);
-      return row ?? null;
-    });
-    const isLowTrustAgent = agentMeta ? isAgentLowTrustPreset(agentMeta.companyId, agentMeta.permissions) : false;
+    const agentCompanyId =
+      (actor.type === "agent" ? actor.companyId : null) ??
+      (await readOncePerRequest(`approvalAgentCompany:${principal.id}`, async () => {
+        const [row] = await db
+          .select({ companyId: agents.companyId })
+          .from(agents)
+          .where(eq(agents.id, principal.id))
+          .limit(1);
+        return row?.companyId ?? null;
+      }));
+    const resolvedTrust =
+      actor.type === "agent" && actor.keyScope && actor.keyScope.kind !== "standard"
+        ? null
+        : agentCompanyId
+          ? await readOncePerRequest(
+              `approvalAgentTrust:${principal.id}:${actor.type === "agent" ? (actor.runId ?? "") : ""}:${agentCompanyId}`,
+              () => resolveAgentTrustForRecords(db as Db, actor, agentCompanyId),
+            )
+          : null;
+    const isLowTrustAgent = resolvedTrust ? resolvedTrust.trustPreset === "low_trust_review" : true;
+    const isRecordTrustDenied = !resolvedTrust || Boolean(resolvedTrust.trustDeniedDetail);
     const responsibleUserIds = [
       ...new Set(
         [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
@@ -4454,7 +4467,9 @@ export async function approvalReadSqlCondition(
           )
         : sql<boolean>`true`;
 
-    if (isLowTrustAgent) {
+    if (isRecordTrustDenied) {
+      recordDatabaseReadAllowed = sql<boolean>`false`;
+    } else if (isLowTrustAgent) {
       const lowTrustTeamScopeGate =
         responsibleUserIds.length > 0
           ? sql<boolean>`(not ${isTeamScopedSql} or ${allResponsibleUsersCanReadSql})`
@@ -4514,7 +4529,7 @@ export async function approvalReadSqlCondition(
       const candidateRoles = [
         "*",
         "agent",
-        ...(agentMeta?.role ? [agentMeta.role.toLowerCase()] : []),
+        ...(resolvedTrust?.agentRole ? [resolvedTrust.agentRole.toLowerCase()] : []),
       ];
       const candidateRolesSql = sql.join(
         [...new Set(candidateRoles)].map((role) => sql`${role}`),
