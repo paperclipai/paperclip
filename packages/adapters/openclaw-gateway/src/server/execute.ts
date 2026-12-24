@@ -78,6 +78,10 @@ type PendingRequest = {
 type GatewayResponseError = Error & {
   gatewayCode?: string;
   gatewayDetails?: Record<string, unknown>;
+  // ATL-2949: the gateway marks a restart/suspend rejection retryable and tells
+  // the client how long to wait before retrying; keep both on the error.
+  gatewayRetryable?: boolean;
+  gatewayRetryAfterMs?: number;
 };
 
 type GatewayClientOptions = {
@@ -837,6 +841,9 @@ class GatewayWsClient {
     const details = asRecord(errorRecord?.details);
     if (code) err.gatewayCode = code;
     if (details) err.gatewayDetails = details;
+    if (errorRecord?.retryable === true) err.gatewayRetryable = true;
+    const retryAfterMs = asNumber(errorRecord?.retryAfterMs, 0);
+    if (retryAfterMs > 0) err.gatewayRetryAfterMs = retryAfterMs;
     pending.reject(err);
   }
 }
@@ -1202,6 +1209,13 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
   let retryCount = 0;
   let dispatchReported = false;
   const MAX_RETRIES = 2;
+  // ATL-2949: once the gateway accepts a run, `agent.wait` is a read on work it
+  // already owns. A gateway restart or suspend rejects the wait with a retryable
+  // UNAVAILABLE ("agent.wait unavailable during gateway restart"). Reconnect and
+  // re-wait on the same runId instead of failing the run; `agent` is never re-sent.
+  let acceptedRunId: string | null = null;
+  let waitResumeAttempts = 0;
+  const MAX_WAIT_RESUME_ATTEMPTS = 8;
 
   const reportDispatch = () => {
     if (dispatchReported) return;
@@ -1337,20 +1351,32 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
       // once it is sent, retrying would be unsafe because the gateway may have
       // accepted work even if the response is lost.
       reportDispatch();
-      const acceptedPayload = await client.request<Record<string, unknown>>("agent", agentParams, {
-        timeoutMs: connectTimeoutMs,
-      });
+      let acceptedPayload: Record<string, unknown> | null = null;
+      let acceptedStatus = "ok";
+      if (acceptedRunId === null) {
+        acceptedPayload = await client.request<Record<string, unknown>>("agent", agentParams, {
+          timeoutMs: connectTimeoutMs,
+        });
 
-      latestResultPayload = acceptedPayload;
+        latestResultPayload = acceptedPayload;
 
-      const acceptedStatus = nonEmpty(acceptedPayload?.status)?.toLowerCase() ?? "";
-      const acceptedRunId = nonEmpty(acceptedPayload?.runId) ?? ctx.runId;
-      trackedRunIds.add(acceptedRunId);
+        acceptedStatus = nonEmpty(acceptedPayload?.status)?.toLowerCase() ?? "";
+        acceptedRunId = nonEmpty(acceptedPayload?.runId) ?? ctx.runId;
+        trackedRunIds.add(acceptedRunId);
 
-      await ctx.onLog(
-        "stdout",
-        `[openclaw-gateway] agent accepted runId=${acceptedRunId} status=${acceptedStatus || "unknown"}\n`,
-      );
+        await ctx.onLog(
+          "stdout",
+          `[openclaw-gateway] agent accepted runId=${acceptedRunId} status=${acceptedStatus || "unknown"}\n`,
+        );
+      } else {
+        // ATL-2949: re-attached after a gateway restart; the run already exists
+        // server-side, so resume waiting instead of dispatching again.
+        trackedRunIds.add(acceptedRunId);
+        await ctx.onLog(
+          "stdout",
+          `[openclaw-gateway] re-attached to accepted runId=${acceptedRunId}; waiting again\n`,
+        );
+      }
 
       if (acceptedStatus === "error") {
         const errorMessage =
@@ -1365,10 +1391,13 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         };
       }
 
-      if (acceptedStatus !== "ok") {
+      // ATL-2949: on a re-attach there is no fresh dispatch payload, so always
+      // wait on the accepted run even though its status is unknown here.
+      if (acceptedStatus !== "ok" || acceptedPayload === null) {
+        const waitRunId = acceptedRunId ?? ctx.runId;
         const waitPayload = await client.request<Record<string, unknown>>(
           "agent.wait",
-          { runId: acceptedRunId, timeoutMs: waitTimeoutMs },
+          { runId: waitRunId, timeoutMs: waitTimeoutMs },
           { timeoutMs: waitTimeoutMs + connectTimeoutMs },
         );
 
@@ -1497,6 +1526,41 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
           "stderr",
           `[openclaw-gateway] auto-pairing failed: ${pairResult.reason}\n`,
         );
+      }
+
+      // ATL-2949: a gateway restart or suspend can interrupt `agent.wait` after
+      // the run was accepted. The gateway marks that rejection retryable and
+      // waiting on an existing runId never duplicates work, so reconnect and
+      // re-wait instead of failing the run.
+      const gatewayCode = (err as GatewayResponseError).gatewayCode;
+      const gatewayRetryable = (err as GatewayResponseError).gatewayRetryable === true;
+      const gatewayRetryAfterMs = asNumber((err as GatewayResponseError).gatewayRetryAfterMs, 0);
+      const gatewayDraining =
+        gatewayCode === "UNAVAILABLE" || lower.includes("unavailable during gateway");
+      const connectionLost =
+        lower.includes("gateway closed") ||
+        lower.includes("gateway not connected") ||
+        lower.includes("econnrefused") ||
+        lower.includes("econnreset") ||
+        lower.includes("socket hang up") ||
+        lower.includes("gateway websocket open timeout") ||
+        lower.includes("gateway connect challenge timeout");
+      const canResumeWait =
+        acceptedRunId !== null &&
+        !pairingRequired &&
+        !timedOut &&
+        (gatewayDraining || gatewayRetryable || connectionLost);
+
+      if (canResumeWait && waitResumeAttempts < MAX_WAIT_RESUME_ATTEMPTS) {
+        waitResumeAttempts++;
+        const exponentialMs = Math.min(1_000 * 2 ** (waitResumeAttempts - 1), 8_000);
+        const backoffMs = Math.max(exponentialMs, gatewayRetryAfterMs);
+        await ctx.onLog(
+          "stdout",
+          `[openclaw-gateway] gateway restart interrupted agent.wait; re-attaching to run ${acceptedRunId} (attempt ${waitResumeAttempts}/${MAX_WAIT_RESUME_ATTEMPTS}) after ${backoffMs}ms: ${message}\n`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        continue;
       }
 
       // Retry transient errors (connection refused, reset, socket hang up)
