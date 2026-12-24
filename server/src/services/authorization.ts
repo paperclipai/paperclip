@@ -4387,21 +4387,130 @@ export async function approvalReadSqlCondition(
       return row ?? null;
     });
     const isLowTrustAgent = agentMeta ? isAgentLowTrustPreset(agentMeta.companyId, agentMeta.permissions) : false;
+    const responsibleUserIds = [
+      ...new Set(
+        [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        ),
+      ),
+    ];
+    const isTeamScopedSql = sql<boolean>`(
+      rdb.owner_team_id is not null
+      or exists (
+        select 1 from ${recordDatabasePermissions} rdp_ts
+        where rdp_ts.company_id = rdb.company_id
+          and rdp_ts.database_id = rdb.id
+          and rdp_ts.principal_type = 'team'
+      )
+    )`;
+    const responsibleUserReadSql = (uid: string) => sql<boolean>`(
+      (
+        rdb.owner_team_id is not null
+        and exists (
+          select 1 from ${teamMembers} tm
+          join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where tm.company_id = rdb.company_id
+            and tm.team_id = rdb.owner_team_id
+            and tm.subject_type = 'user'
+            and tm.subject_id = ${uid}
+            and t.archived_at is null
+        )
+      )
+      or (
+        not (rdb.owner_team_id is not null and rdb.access_mode = 'restricted')
+        and rdb.created_by_user_id = ${uid}
+      )
+      or exists (
+        select 1 from ${recordDatabasePermissions} rdp_u
+        where rdp_u.company_id = rdb.company_id
+          and rdp_u.database_id = rdb.id
+          and rdp_u.can_read = true
+          and (
+            (rdp_u.principal_type = 'user' and rdp_u.principal_id = ${uid})
+            or (
+              rdp_u.principal_type = 'team'
+              and exists (
+                select 1 from ${teamMembers} tm
+                join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                where tm.company_id = rdb.company_id
+                  and tm.team_id = ${safeTeamUuidSql(sql`rdp_u.principal_id`)}
+                  and tm.subject_type = 'user'
+                  and tm.subject_id = ${uid}
+                  and t.archived_at is null
+              )
+            )
+            or (
+              rdp_u.principal_type = 'role'
+              and lower(rdp_u.principal_id) in ('*', 'user')
+            )
+          )
+      )
+    )`;
+    const allResponsibleUsersCanReadSql =
+      responsibleUserIds.length > 0
+        ? responsibleUserIds.reduce<SQL<boolean>>(
+            (acc, uid) => sql<boolean>`(${acc} and ${responsibleUserReadSql(uid)})`,
+            sql<boolean>`true`,
+          )
+        : sql<boolean>`true`;
+
     if (isLowTrustAgent) {
+      const lowTrustTeamScopeGate =
+        responsibleUserIds.length > 0
+          ? sql<boolean>`(not ${isTeamScopedSql} or ${allResponsibleUsersCanReadSql})`
+          : sql<boolean>`true`;
       recordDatabaseReadAllowed = sql<boolean>`exists (
         select 1 from ${recordDatabases} rdb
         where rdb.id = ${recordDatabaseIdExpr}
           and rdb.company_id = ${approvals.companyId}
-          and exists (
-            select 1 from ${recordDatabasePermissions} rdp
-            where rdp.company_id = rdb.company_id
-              and rdp.database_id = rdb.id
-              and rdp.principal_type = 'agent'
-              and rdp.principal_id = ${principal.id}
-              and rdp.can_read = true
+          and (
+            exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'agent'
+                and rdp.principal_id = ${principal.id}
+                and rdp.can_read = true
+            )
+            or (
+              rdb.owner_team_id is not null
+              and exists (
+                select 1 from ${teamMembers} tm
+                join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                where tm.company_id = rdb.company_id
+                  and tm.team_id = rdb.owner_team_id
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                  and t.archived_at is null
+              )
+            )
+            or exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              join ${teamMembers} tm
+                on tm.company_id = rdb.company_id
+                and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                and tm.subject_type = 'agent'
+                and tm.subject_id = ${principal.id}
+              join ${teams} t
+                on t.id = tm.team_id
+                and t.company_id = tm.company_id
+                and t.archived_at is null
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'team'
+                and rdp.can_read = true
+            )
           )
+          and ${lowTrustTeamScopeGate}
       )`;
     } else {
+      const standardTeamScopedRestrictedGate =
+        responsibleUserIds.length > 0
+          ? sql<boolean>`(
+              not (rdb.access_mode = 'restricted' and ${isTeamScopedSql})
+              or ${allResponsibleUsersCanReadSql}
+            )`
+          : sql<boolean>`true`;
       const candidateRoles = [
         "*",
         "agent",
@@ -4503,6 +4612,7 @@ export async function approvalReadSqlCondition(
               else rdb.access_mode = 'company_open'
             end
           )
+          and ${standardTeamScopedRestrictedGate}
       )`;
     }
   } else {
