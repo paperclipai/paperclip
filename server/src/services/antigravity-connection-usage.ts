@@ -377,11 +377,18 @@ export function createAntigravityUsageProbeGuard(
         }
         const observation = parseAntigravityUsageReport(report);
         if (generation === runGeneration && successTtlMs > 0) {
-          setCacheEntry(cacheKey, {
-            kind: "ok",
-            value: cloneObservation(observation),
-            expiresAt: nowFn() + successTtlMs,
-          });
+          const completedAt = nowFn();
+          const futureResets = observation.limits
+            .map(limit => (limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN))
+            .filter(ts => Number.isFinite(ts) && ts > completedAt);
+          const expiresAt = Math.min(completedAt + successTtlMs, ...futureResets);
+          if (expiresAt > completedAt) {
+            setCacheEntry(cacheKey, {
+              kind: "ok",
+              value: cloneObservation(observation),
+              expiresAt,
+            });
+          }
         }
         return observation;
       } catch (error) {

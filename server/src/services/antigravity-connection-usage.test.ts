@@ -461,6 +461,210 @@ process.stdout.write(${JSON.stringify(JSON.stringify(WIRE_REPORT))});
     expect(runUsage).toHaveBeenCalledTimes(5);
   });
 
+  it("caps cache expiry at resetsAt when an exhausted quota resets before successTtlMs", async () => {
+    let clock = Date.parse("2026-12-24T00:00:00.000Z");
+    const resetAt = clock + 10_000;
+    const guard = createAntigravityUsageProbeGuard({
+      now: () => clock,
+      successTtlMs: ANTIGRAVITY_USAGE_SUCCESS_TTL_MS,
+      maxActorSpawnsPerWindow: 10,
+    });
+    const runUsage = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remaining_fraction: 0,
+                    reset_time: new Date(resetAt).toISOString(),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remaining_fraction: 1,
+                    reset_time: new Date(resetAt + 5 * 3600_000).toISOString(),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+
+    const first = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "exhausted-reset-key", actorKey: "c1:user1" },
+    });
+    expect(first.limits[0]?.limitReached).toBe(true);
+    expect(first.limits[0]?.remainingPercent).toBe(0);
+    expect(runUsage).toHaveBeenCalledTimes(1);
+
+    clock = resetAt - 1;
+    const cachedBeforeReset = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "exhausted-reset-key", actorKey: "c1:user1" },
+    });
+    expect(cachedBeforeReset.limits[0]?.limitReached).toBe(true);
+    expect(runUsage).toHaveBeenCalledTimes(1);
+
+    clock = resetAt;
+    const replenished = await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage,
+      probeContext: { cacheKey: "exhausted-reset-key", actorKey: "c1:user1" },
+    });
+    expect(runUsage).toHaveBeenCalledTimes(2);
+    expect(replenished.limits[0]?.limitReached).toBe(false);
+    expect(replenished.limits[0]?.remainingPercent).toBe(100);
+  });
+
+  it("caps cache expiry at the earliest future reset across mixed limits while keeping full TTL for past or distant resets", async () => {
+    let clock = Date.parse("2026-12-24T01:00:00.000Z");
+    const guard = createAntigravityUsageProbeGuard({
+      now: () => clock,
+      successTtlMs: ANTIGRAVITY_USAGE_SUCCESS_TTL_MS,
+      maxActorSpawnsPerWindow: 10,
+    });
+    const buildReport = (resetTimes: Array<string | null>) => ({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: resetTimes.map((resetTime, index) => ({
+                id: `bucket-${index}`,
+                name: `Bucket ${index}`,
+                window: "5h",
+                remaining_fraction: 0.5,
+                reset_time: resetTime,
+              })),
+            },
+          ],
+        },
+      },
+    });
+
+    const mixedRunner = vi.fn(async () =>
+      buildReport([
+        null,
+        "invalid-reset-time",
+        new Date(clock - 5_000).toISOString(),
+        new Date(clock).toISOString(),
+        new Date(clock + 45_000).toISOString(),
+        new Date(clock + 15_000).toISOString(),
+      ]),
+    );
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: mixedRunner,
+      probeContext: { cacheKey: "mixed-resets-key", actorKey: "c1:user1" },
+    });
+    expect(mixedRunner).toHaveBeenCalledTimes(1);
+
+    clock += 14_999;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: mixedRunner,
+      probeContext: { cacheKey: "mixed-resets-key", actorKey: "c1:user1" },
+    });
+    expect(mixedRunner).toHaveBeenCalledTimes(1);
+
+    clock += 1;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: mixedRunner,
+      probeContext: { cacheKey: "mixed-resets-key", actorKey: "c1:user1" },
+    });
+    expect(mixedRunner).toHaveBeenCalledTimes(2);
+
+    const pastOnlyRunner = vi.fn(async () =>
+      buildReport([
+        null,
+        new Date(clock - 10_000).toISOString(),
+        new Date(clock).toISOString(),
+      ]),
+    );
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: pastOnlyRunner,
+      probeContext: { cacheKey: "past-only-key", actorKey: "c1:user1" },
+    });
+    expect(pastOnlyRunner).toHaveBeenCalledTimes(1);
+
+    clock += ANTIGRAVITY_USAGE_SUCCESS_TTL_MS - 1;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: pastOnlyRunner,
+      probeContext: { cacheKey: "past-only-key", actorKey: "c1:user1" },
+    });
+    expect(pastOnlyRunner).toHaveBeenCalledTimes(1);
+
+    clock += 1;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: pastOnlyRunner,
+      probeContext: { cacheKey: "past-only-key", actorKey: "c1:user1" },
+    });
+    expect(pastOnlyRunner).toHaveBeenCalledTimes(2);
+
+    const distantRunner = vi.fn(async () =>
+      buildReport([
+        new Date(clock + ANTIGRAVITY_USAGE_SUCCESS_TTL_MS + 30_000).toISOString(),
+      ]),
+    );
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: distantRunner,
+      probeContext: { cacheKey: "distant-reset-key", actorKey: "c1:user1" },
+    });
+    expect(distantRunner).toHaveBeenCalledTimes(1);
+
+    clock += ANTIGRAVITY_USAGE_SUCCESS_TTL_MS - 1;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: distantRunner,
+      probeContext: { cacheKey: "distant-reset-key", actorKey: "c1:user1" },
+    });
+    expect(distantRunner).toHaveBeenCalledTimes(1);
+
+    clock += 1;
+    await probeAntigravityConnectionUsage(VALID_CREDENTIAL, {
+      guard,
+      runUsage: distantRunner,
+      probeContext: { cacheKey: "distant-reset-key", actorKey: "c1:user1" },
+    });
+    expect(distantRunner).toHaveBeenCalledTimes(2);
+  });
+
   it("negatively caches deterministic auth failures within negative TTL without caching transient failures", async () => {
     let clock = 2_000_000;
     const guard = createAntigravityUsageProbeGuard({
