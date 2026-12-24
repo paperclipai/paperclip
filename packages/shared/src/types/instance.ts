@@ -117,6 +117,8 @@ export interface InstanceExperimentalSettings {
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */
+  enableInstallableRoutines: boolean;
   /** @deprecated Compatibility key only. The Decisions sidebar link is retired; /decisions remains reachable directly. */
   enableDecisions: boolean;
   /** @deprecated Compatibility key only. Fast responses are always enabled. */

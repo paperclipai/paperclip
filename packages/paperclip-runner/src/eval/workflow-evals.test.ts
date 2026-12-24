@@ -466,13 +466,13 @@ describe("workflow reports and stress traceability", () => {
       candidateFailures: 36,
     });
     expect(report.coverage).toMatchObject({
-      canonicalOperations: 86,
+      canonicalOperations: 89,
       capabilityCases: 103,
       workflows: 12,
       stressFindings: 44,
       stressExclusions: 1,
     });
-    expect(report.coverage.operations).toHaveLength(86);
+    expect(report.coverage.operations).toHaveLength(89);
     expect(report.coverage.operations).toEqual(expect.arrayContaining(
       ["send_chat_message"].map(operationId =>
         expect.objectContaining({ operationId, workflowIds: [] })),
@@ -484,7 +484,7 @@ describe("workflow reports and stress traceability", () => {
       )?.workflowIds.length,
     ).toBeGreaterThan(0);
     expect(renderRunnerWorkflowMarkdown(report)).toContain(
-      "86 operations · 103 capability cases · 12 workflows",
+      "89 operations · 103 capability cases · 12 workflows",
     );
     expect(renderRunnerWorkflowJUnit(report)).toContain(
       'tests="36" failures="36" skipped="0"',

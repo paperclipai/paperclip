@@ -682,3 +682,24 @@ Two controls belong to the operator. This feature ships neither one.
    events from the operator's network, not from the server's network, so
    an internal-only host name fails silently for the browser even when it
    works for the server.
+
+### Task execution attempts
+
+When an operator enables OTLP, the root `task.execution_attempt` span has three
+independent attributes. They default to `unknown`, including on early failures.
+
+* `paperclip.task.run.input_class` is `first` for the earliest recorded task run
+  and `follow_up` for later admissions. The lookup uses the company and task
+  across trace windows, including failed runs. A direct retry uses its source.
+  Missing or tied history, coalesced wakes, deeper retry chains, continuations
+  and wakes without a user or agent origin stay unknown. The lookup runs in
+  parallel and is best effort. It assumes the database retains task history.
+* `paperclip.task.run.attempt_class` separates `original`, `retry` and
+  `recovery`. Group by this attribute before comparing input latency.
+* `paperclip.task.run.worktree_state` is `created`, `reused`, `recovery` or
+  `none` after a task provider confirms the effective workspace and the Runner
+  starts. Different confirmed answers yield `conflict`. Missing provider
+  support or a launch without a confirmed submission stays unknown.
+
+Only these bounded values reach the attempt. No task, workspace, branch,
+actor, or path is included. The fields have no effect on admission or scoring.
