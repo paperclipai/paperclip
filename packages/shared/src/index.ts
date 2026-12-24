@@ -13,6 +13,7 @@ export {
 } from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export * from "./slack-app-manifest.js";
+export * from "./microsoft-teams-app-manifest.js";
 export * from "./routine-suggestions.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
@@ -379,13 +380,21 @@ export {
   reviewedToolRisk,
 } from "./plugin-apps.js";
 export {
+  chatProviderExperimentalFeatureKey,
+  isChatProviderEnabled,
   isConnectorFeatureEnabled,
   nativeConnectorRequiresCustomerOAuthApp,
   nativeConnectorYieldsToAggregators,
+  type ExperimentalChatFeatureKey,
   type NativeConnectorYieldOptions,
   type NativeConnectorYieldOverride,
 } from "./connector-availability.js";
-export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
+export {
+  getAppDefinitionForApplicationKey,
+  getCatalogAppStoreDefinition,
+  getCatalogConnectableAppDefinition,
+  normalizeCatalogAppSlug,
+} from "./connector-identity.js";
 export {
   connectionSetupStateForApp,
   connectionSetupStateForMethod,
@@ -1220,6 +1229,10 @@ export type {
   IssueSummary,
   Issue,
   IssueVisibility,
+  IssuePrivacyLowTrustAssignee,
+  IssuePrivacyDescendantLowTrustAssignee,
+  IssuePrivacyReferencedPrivateIssue,
+  IssuePrivacyLinkedRestrictedDatabase,
   IssuePrivacyConstraints,
   IssueAccessGrant,
   IssueAccessGrantAgentVisibility,
@@ -2005,13 +2018,6 @@ export {
   DEFAULT_BACKUP_RETENTION,
   PAPERCLIP_CLOUD_MANAGED_BY,
 } from "./types/instance.js";
-
-export type {
-  SmokeRunStatus,
-  SmokeRunStepPath,
-  SmokeRunStepStatus,
-  SmokeRunTrigger,
-} from "./types/smoke-lab.js";
 
 export type { ServerGitInfo, ServerGitLocalChanges, ServerInfoSnapshot } from "./types/server-info.js";
 
@@ -3256,6 +3262,7 @@ export * from "./agent-setup-progress.js";
 export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravityAgent, parseLeadingUserCommand, SWARM_REQUEST_MAX_CHARS, type LeadingUserCommand } from "./leading-user-command.js";
 export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
+export * from "./connection-error-telemetry.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 export * from "./unified-labels.js";

@@ -62,6 +62,8 @@ import { createInboundEnvelope } from "./chat-channels/inbound/envelope.js";
 import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
+import { createMicrosoftTeamsCommands } from "./chat-channels/microsoft-teams/commands.js";
+import { createMicrosoftTeamsAppPackageService } from "./chat-channels/microsoft-teams/app-package.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
 import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, openGlobalDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
 import { chatConversationColumnsWithoutGuidance } from "./chat-channels/conversation-columns.js";
@@ -473,6 +475,7 @@ export interface ChatChannelServiceOptions {
     claimId: string;
   }) => Promise<void>;
   renderSlackAvatar?: (request: AgentAvatarRequest) => Promise<Buffer>;
+  renderTeamsAvatar?: (request: AgentAvatarRequest) => Promise<Buffer>;
   slackManaged?: import("./connectors/slack/setup/registration.js").SlackSetupOptions["managed"];
   storage?: StorageService;
 }
@@ -1052,6 +1055,24 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     ensurePrincipal,
     runtimeCallbackEndpoint,
     getPublicBaseUrl,
+  });
+  const {
+    recordAuthenticatedMicrosoftTeamsWebhook,
+    handleAuthenticatedMicrosoftTeamsSdkMessage,
+  } = createMicrosoftTeamsCommands(db, {
+    stageProviderEffect,
+    scheduleProviderEffect,
+    ensurePrincipal,
+    ensureResource,
+    runtimeCallbackEndpoint,
+    recordCurrentMicrosoftTeamsRoute,
+    getPublicBaseUrl,
+  });
+  const microsoftTeamsAppPackage = createMicrosoftTeamsAppPackageService(db, {
+    getWebhookPublicBaseUrl,
+    withCredentialMutationLease,
+    storage: options.storage,
+    renderAvatar: options.renderTeamsAvatar,
   });
   const { registerWebhookRecoveryWork, stageGitHubWebhookIngress, githubIngressAcceptedResponse, processGitHubWebhookIngress, processFailedGitHubWebhookDeliveries, processPendingGitHubWebhookIngress } = createGitHubWebhookIngress(db, { endpointRecord, runtimeContextForRecord, resolveCredentialRefs, runtimeGeneration, credentialFingerprint, getWebhookPublicBaseUrl, redactError, handleWebhook, runtimeCallbackEndpoint, fetchImpl, persistence, withCredentialMutationLease, isShuttingDown: () => shuttingDown, get githubWebhookReplayBarrier() { return options.githubWebhookReplayBarrier; }, supportedWebhookEvents: SUPPORTED_GITHUB_WEBHOOK_EVENTS });
   const { stageSlackSessionStop, processSlackSessionStop, processPendingSlackSessionStops, handleSlackSessionStopPayload } = createSlackSessionStop(db, { scheduleMessageProcessing, get deferWebhookProcessing() { return options.deferWebhookProcessing; }, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, nonDirectDestinationAllowed, stageAuthorizedTaskControlPublication, getPublicBaseUrl, get heartbeat() { return options.heartbeat; }, redactError });
@@ -1725,6 +1746,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (admission?.kind === "lease_lost") {
       const lostOwnership = admission.ownership;
       if (
+        !shuttingDown &&
         lostOwnership &&
         discordGatewayOwnerships.get(endpoint.id) === lostOwnership
       ) {
@@ -3077,6 +3099,18 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         return;
       }
     }
+    if (event.provider === "microsoft-teams" && runtimeContext) {
+      const record = await runtimeCallbackRecord(event.endpointId, runtimeContext, ["verifying", "active"]);
+      if (
+        await handleAuthenticatedMicrosoftTeamsSdkMessage({
+          record,
+          event,
+          runtimeContext,
+        })
+      ) {
+        return;
+      }
+    }
     return receiveSdkMessages(event, runtimeContext, messageOptions);
   }
   async function handleMessageUpdated(...args: Parameters<ReturnType<typeof createChatMessageLifecycle>["handleMessageUpdated"]>) {
@@ -3486,6 +3520,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           ),
         )
         .catch(() => undefined);
+    }
+    if (provider === "microsoft-teams" && response.ok) {
+      await recordAuthenticatedMicrosoftTeamsWebhook({
+        endpoint,
+        payload: lifecyclePayload,
+        endpointRuntime,
+      });
     }
     if (response.ok && provider !== "telegram") {
       const lifecycle = githubInspection
@@ -4029,6 +4070,7 @@ return {
         identity: slackForms.identity, management });
     },
     finishSlackSetup: (endpointId: string, userId: string, managementContext?: ConnectionManagementContext) => test(endpointId, { optionalSlackTestForUser: userId }, managementContext),
+    buildMicrosoftTeamsAppPackage: microsoftTeamsAppPackage.buildMicrosoftTeamsAppPackage,
     setupTestStatus,
     handleWebhook,
     listResources,
@@ -4114,6 +4156,28 @@ return {
         liveInboundMessages.clear();
         const ownedDiscordGateways = [...discordGatewayOwnerships.values()];
         for (const ownership of ownedDiscordGateways) {
+          if (ownership.renewTimer) {
+            clearInterval(ownership.renewTimer);
+            ownership.renewTimer = null;
+          }
+        }
+        await Promise.allSettled(
+          ownedDiscordGateways
+            .map((ownership) => ownership.renewal)
+            .filter((renewal): renewal is Promise<void> => renewal !== null),
+        );
+        // Stop every provider runtime before retiring local ownership state or
+        // releasing leader rows so in-flight checkpoints/admissions finish cleanly
+        // and no standby overlaps Gateway sockets.
+        await runtime.shutdown();
+        await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
+        const allOwnedGateways = [
+          ...new Set([
+            ...ownedDiscordGateways,
+            ...discordGatewayOwnerships.values(),
+          ]),
+        ];
+        for (const ownership of allOwnedGateways) {
           ownership.stopping = true;
           if (ownership.renewTimer) {
             clearInterval(ownership.renewTimer);
@@ -4121,19 +4185,11 @@ return {
           }
         }
         discordGatewayOwnerships.clear();
-        await Promise.allSettled(
-          ownedDiscordGateways
-            .map((ownership) => ownership.renewal)
-            .filter((renewal): renewal is Promise<void> => renewal !== null),
-        );
         await Promise.allSettled([...discordGatewayStopTasks]);
-        // Stop every provider runtime before releasing leader rows. This gives a
-        // standby an immediate takeover path without overlapping Gateway sockets.
-        await runtime.shutdown();
-        await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
         await slackRegistration.close();
+        await microsoftTeamsAppPackage.close();
         await Promise.all(
-          ownedDiscordGateways.map((ownership) =>
+          allOwnedGateways.map((ownership) =>
             releaseDiscordGatewayLeaseRow(ownership),
           ),
         );

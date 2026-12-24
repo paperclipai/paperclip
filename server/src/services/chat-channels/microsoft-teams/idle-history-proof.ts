@@ -1,8 +1,17 @@
 /** Teams keeps immutable provider-effect and recipient-intent receipts after
  * delivery. Only the exact closed transfer/publication retires that authority. */
 export function completedTeamsAction(a: string): string {
-  return `${a}.status = 'processed' AND ${a}.kind IN ('teams_file_effect_intent', 'teams_file_consent', 'teams_board_file_intent')
-    AND EXISTS (SELECT 1 FROM chat_teams_file_transfers transfer JOIN chat_publications publication
+  return `(${a}.kind = 'teams_connect' AND ${a}.status = 'processed'
+      AND ${a}.payload->>'version' = '1'
+      AND ${a}.result->>'code' = 'teams_identity_discovered'
+      AND length(${a}.payload->>'threadId') > 0
+      AND EXISTS (SELECT 1 FROM chat_external_principals principal
+        WHERE principal.id = ${a}.principal_id
+          AND principal.company_id = ${a}.company_id
+          AND principal.provider = 'microsoft-teams'
+          AND principal.external_id = ${a}.payload->>'externalId'))
+    OR (${a}.status = 'processed' AND ${a}.kind IN ('teams_file_effect_intent', 'teams_file_consent', 'teams_board_file_intent')
+      AND EXISTS (SELECT 1 FROM chat_teams_file_transfers transfer JOIN chat_publications publication
       ON publication.id = transfer.publication_id AND publication.company_id = transfer.company_id
       WHERE transfer.company_id = ${a}.company_id AND transfer.endpoint_id = ${a}.endpoint_id
         AND transfer.conversation_id = ${a}.conversation_id
@@ -31,5 +40,5 @@ export function completedTeamsAction(a: string): string {
           AND ${a}.payload->>'sourceScopeSha256' ~ '^[a-f0-9]{64}$'
           AND ${a}.payload->>'recipientBindingSha256' ~ '^[a-f0-9]{64}$'
           AND ${a}.payload->>'byteIdentitySha256' ~ '^[a-f0-9]{64}$'
-          AND ${a}.payload->>'commentBodySha256' ~ '^[a-f0-9]{64}$' END)`;
+          AND ${a}.payload->>'commentBodySha256' ~ '^[a-f0-9]{64}$' END))`;
 }

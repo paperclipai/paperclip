@@ -21,6 +21,7 @@ import {
   type RecordPermissionAction,
 } from "@paperclipai/shared";
 import {
+  computeHasStandardTrustReadersByDatabaseId,
   evaluateEffectivePermissions,
   mapDatabaseRow,
   mapViewRow,
@@ -319,6 +320,23 @@ export async function listDatabases(
         return eff.read;
       })
     : allRows;
+
+  if (actor && isLowTrustRecordActor(actor) && readableRows.length > 0) {
+    const hasStdReadersByDbId = await computeHasStandardTrustReadersByDatabaseId(
+      db,
+      companyId,
+      readableRows,
+      permByDbId,
+    );
+    for (const dbRow of readableRows) {
+      effectivePermsByDbId.set(
+        dbRow.id,
+        evaluateEffectivePermissions(actor, dbRow, permByDbId.get(dbRow.id) ?? [], {
+          hasStandardTrustReaders: hasStdReadersByDbId.get(dbRow.id) ?? true,
+        }),
+      );
+    }
+  }
 
   const prefixFilteredRows = query.prefix
     ? readableRows.filter((dbRow) => matchesRecordDatabasePrefix(dbRow.path, query.prefix!))

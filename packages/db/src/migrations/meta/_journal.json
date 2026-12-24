@@ -4033,6 +4033,27 @@
       "when": 1798045678210,
       "tag": "0577_material_living_tribunal",
       "breakpoints": true
+    },
+    {
+      "idx": 578,
+      "version": "7",
+      "when": 1798070073628,
+      "tag": "0578_strong_steel_serpent",
+      "breakpoints": true
+    },
+    {
+      "idx": 579,
+      "version": "7",
+      "when": 1798093900000,
+      "tag": "0579_microsoft_teams_bot_flag_runtime_hook",
+      "breakpoints": true
+    },
+    {
+      "idx": 580,
+      "version": "7",
+      "when": 1798093901000,
+      "tag": "0580_quarantined_issues_to_private",
+      "breakpoints": true
     }
   ]
 }

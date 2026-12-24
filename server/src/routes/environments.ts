@@ -482,6 +482,15 @@ export function environmentRoutes(
 
   async function assertCanReadSecretsForDraftProbe(req: Request, companyId: string) {
     assertCanAccessInstanceEnvironments(req);
+    assertEnvironmentCompanyAccess(req, companyId);
+    if (
+      req.actor.type === "board" &&
+      req.actor.source !== "local_implicit" &&
+      Array.isArray(req.actor.companyIds) &&
+      !req.actor.companyIds.includes(companyId)
+    ) {
+      throw forbidden("User does not have access to this company");
+    }
     return companyId;
   }
 
@@ -1186,10 +1195,25 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment not found" });
       return;
     }
+    const requestedCompanyId =
+      typeof req.query.companyId === "string" && req.query.companyId.trim().length > 0
+        ? req.query.companyId.trim()
+        : undefined;
+    if (requestedCompanyId) {
+      assertEnvironmentCompanyAccess(req, requestedCompanyId);
+    }
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
+      ...(requestedCompanyId ? { companyId: requestedCompanyId } : {}),
     });
-    res.json(leases.map((lease) => withoutLeaseErrorForSupportSession(req.actor, lease)));
+    const visibleLeases = canReadFullInstanceEnvironment(req)
+      ? leases
+      : leases.filter(
+          (lease) =>
+            typeof lease.companyId === "string" &&
+            (req.actor.companyIds ?? []).includes(lease.companyId),
+        );
+    res.json(visibleLeases.map((lease) => withoutLeaseErrorForSupportSession(req.actor, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
@@ -1198,6 +1222,15 @@ export function environmentRoutes(
     if (!lease) {
       res.status(404).json({ error: "Environment lease not found" });
       return;
+    }
+    if (!canReadFullInstanceEnvironment(req)) {
+      if (
+        typeof lease.companyId !== "string" ||
+        !(req.actor.companyIds ?? []).includes(lease.companyId)
+      ) {
+        res.status(404).json({ error: "Environment lease not found" });
+        return;
+      }
     }
     res.json(withoutLeaseErrorForSupportSession(req.actor, lease));
   });
@@ -1520,6 +1553,9 @@ export function environmentRoutes(
     }
     const actor = getActorInfo(req);
     const companyIdForSecrets = await resolveEnvironmentSecretContextCompanyId(req, environment.id, { required: false });
+    if (companyIdForSecrets) {
+      await assertCanReadSecretsForDraftProbe(req, companyIdForSecrets);
+    }
     const companyIdForProbe = companyIdForSecrets
       ?? (environment.driver === "sandbox" ? await resolveCustomImageCompanyId(req) : null);
     if (!companyIdForSecrets) {

@@ -3066,7 +3066,7 @@ export function heartbeatService(
         const retained = await timePreparation("workspace_verification", () =>
           verifyRetryWorkspace(db, pluginWorkerManager, run, issueId, responsibleUserId, freshRetryFallback,
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
-              ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
+              ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : { context }));
         if (retained.mode === "reuse_issue_workspace") {
           freshWorkspace = retained;
           if (verifyManagedWorkspace)

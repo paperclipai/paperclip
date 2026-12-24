@@ -524,4 +524,74 @@ describeEmbeddedPostgres("GitHub connection event delivery", () => {
     await expect(service.pollOnce({ forDelivery: true })).rejects.toBeInstanceOf(PaperclipCloudConnectorError);
     expect(service.nextPollAt()).toBe(currentTime.getTime() + 5_000);
   });
+
+  it("keeps the verified repository snapshot when an installation only accepts new permissions", async () => {
+    // PAPERCLIP-BACKEND-3W (2026-12-23): installation.new_permissions_accepted
+    // discarded the repository list, so authorized projects asked for GitHub
+    // access again until the next access refresh.
+    const companyId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const grantId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "GHP" });
+    await db.insert(toolApplications).values({ id: applicationId, companyId, applicationKey: `github-${randomUUID()}`,
+      name: "GitHub", type: "mcp_http", status: "active" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "GitHub",
+      uid: `github-${randomUUID()}`, transport: "mcp_remote", authKind: "oauth", credentialPolicy: "per_user",
+      status: "active", enabled: true, config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+      transportConfig: {} });
+    const github = {
+      userId: "42",
+      login: "octocat",
+      installationCount: 1,
+      repositoryCount: 2,
+      repositorySelection: "selected" as const,
+      installationIds: ["101"],
+      installationOwnerLogins: ["paperclipai"],
+      repositories: [
+        { id: "201", fullName: "paperclipai/paperclip", installationId: "101", private: false },
+        { id: "202", fullName: "paperclipai/paperclip-cloud", installationId: "101", private: true },
+      ],
+      accessRevision: "verified-revision",
+      lastAccessRefreshAt: "2026-09-04T11:00:00.000Z",
+      webhookHealth: "pending" as const,
+    };
+    await db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: "user",
+      subjectUserId: `github-owner-${randomUUID()}`, status: "active", isDefault: false,
+      providerTenant: { oauth: { strategy: "paperclip_cloud_connector", accessTokenExpiresAt: null }, github } });
+
+    const leasedEvent = {
+      id: "delivery_new_permissions_101",
+      provider: "github" as const,
+      event: "installation",
+      action: "new_permissions_accepted",
+      installationId: "101",
+      repositoryId: null,
+      createdAt: "2026-09-04T12:00:00.000Z",
+      bindingIds: [`${grantId}_101`],
+      payload: {},
+    };
+    const connector = {
+      getCapabilities: vi.fn(async () => ["github.code" as const]),
+      setWebhookBinding: vi.fn(async () => undefined),
+      leaseEvents: vi.fn(async () => ({ leaseId: "lease-permissions", events: [leasedEvent] })),
+      acknowledgeEvents: vi.fn(async () => 1),
+    } as unknown as PaperclipCloudConnector;
+    const currentTime = new Date("2026-09-04T12:00:05.000Z");
+    const service = githubConnectionEventService(db, { connector, now: () => currentTime });
+
+    await service.pollOnce({ forDelivery: true });
+
+    const [delivery] = await db.select().from(connectionEventDeliveries)
+      .where(eq(connectionEventDeliveries.providerDeliveryId, leasedEvent.id));
+    expect(delivery?.status).toBe("processed");
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grantId));
+    const updated = grant!.providerTenant!.github!;
+    expect(updated.repositories).toEqual(github.repositories);
+    expect(updated.accessRevision).toBe("verified-revision");
+    expect(updated.lastAccessRefreshAt).toBe(github.lastAccessRefreshAt);
+    expect(updated.bindingSync).toBeUndefined();
+    expect(updated).toMatchObject({ installationIds: ["101"], installationCount: 1, repositoryCount: 2,
+      repositorySelection: "selected", webhookHealth: "healthy", lastWebhookAt: currentTime.toISOString() });
+  });
 });

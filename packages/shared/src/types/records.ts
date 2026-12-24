@@ -547,11 +547,18 @@ export interface PutRecordDatabasePermissionsDto {
   permissions: RecordDatabasePermissionGrantDto[];
 }
 
+export interface RecordDatabaseLowTrustWriteLockWarning {
+  affectedLowTrustAgentIds: string[];
+  affectedLowTrustAgentNames: string[];
+  blockedByStandardTrustReaders: boolean;
+}
+
 export interface RecordDatabasePermissionsResponse {
   databaseId: string;
   accessMode: RecordDatabaseAccessMode;
   permissions: RecordDatabasePermission[];
   effectivePermissions?: Record<RecordPermissionAction, boolean>;
+  lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
 }
 
 export interface CreateCompanyRecordDto {

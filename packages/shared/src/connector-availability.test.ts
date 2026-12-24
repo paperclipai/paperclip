@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { getConnectableAppDefinition } from "./app-definitions.js";
 import {
+  chatProviderExperimentalFeatureKey,
+  isChatProviderEnabled,
   isConnectorFeatureEnabled,
   nativeConnectorRequiresCustomerOAuthApp,
   nativeConnectorYieldsToAggregators,
@@ -47,6 +49,29 @@ describe("connector availability", () => {
     expect(isConnectorFeatureEnabled(dreamdata, instanceExperimentalSettingsSchema.parse({}))).toBe(true);
     expect(isConnectorFeatureEnabled(dreamdata, { enableDreamdataConnector: false })).toBe(true);
   });
+
+  it("centralizes chat provider experimental gating so Microsoft Teams Bot never piggybacks on enableChatConnectors", () => {
+    for (const empty of [null, undefined, ""]) {
+      expect(chatProviderExperimentalFeatureKey(empty)).toBe("enableChatConnectors");
+      expect(isChatProviderEnabled(empty, {})).toBe(false);
+      expect(isChatProviderEnabled(empty, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(false);
+      expect(isChatProviderEnabled(empty, { enableChatConnectors: true })).toBe(true);
+    }
+    for (const graduated of ["agentmail", "github", "github-code-review-bot", "speko"]) {
+      expect(chatProviderExperimentalFeatureKey(graduated)).toBeNull();
+      expect(isChatProviderEnabled(graduated, {})).toBe(true);
+    }
+    for (const teams of ["microsoft-teams", "microsoft-teams-bot"]) {
+      expect(chatProviderExperimentalFeatureKey(teams)).toBe("enableMicrosoftTeamsBot");
+      expect(isChatProviderEnabled(teams, { enableChatConnectors: true, enableMicrosoftTeamsBot: false })).toBe(false);
+      expect(isChatProviderEnabled(teams, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(true);
+    }
+    for (const chat of ["slack", "slackbot", "discord", "telegram", "imessage-photon"]) {
+      expect(chatProviderExperimentalFeatureKey(chat)).toBe("enableChatConnectors");
+      expect(isChatProviderEnabled(chat, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(false);
+      expect(isChatProviderEnabled(chat, { enableChatConnectors: true, enableMicrosoftTeamsBot: false })).toBe(true);
+    }
+  });
 });
 
 describe("Slack tool connection guidance", () => {
@@ -81,6 +106,14 @@ describe("native connectors that need a customer-created OAuth app", () => {
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);
+    const teamsBot = getConnectableAppDefinition("microsoft-teams-bot")!;
+    expect(teamsBot.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
+    expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: true })).toBe(false);
+    expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(true);
+    expect(nativeConnectorRequiresCustomerOAuthApp(teamsBot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorRequiresCustomerOAuthApp(teamsBot, { enableMicrosoftTeamsBot: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(teamsBot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(teamsBot, { enableMicrosoftTeamsBot: true })).toBe(false);
   });
 
   it("does not flag connectors with a managed, dynamic-registration, or credential path", () => {

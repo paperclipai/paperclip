@@ -21,6 +21,7 @@ import {
   type CloudTrialInferenceStatus,
   type OnboardingVariant,
 } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { accessService } from "./access.js";
@@ -30,11 +31,11 @@ import { instanceSettingsService } from "./instance-settings.js";
 import {
   getResolvedCloudTrialInferenceEnabled,
   getResolvedOnboardingVariant,
+  resolveOnboardingVariant,
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
-} from "./cloud-posthog-cohort.js";
+} from "./cloud-onboarding-state.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
-import { resolveOnboardingVariant } from "./cloud-posthog-config.js";
 import { publishLiveEvent } from "./live-events.js";
 import { trackCloudPostHogEvent } from "../telemetry.js";
 import {
@@ -678,7 +679,8 @@ export async function findLatestExhaustedTrialRun(
 ): Promise<CloudTrialBlockedRunSummary | null> {
   if (trialAgentIds.length === 0) return null;
 
-  const recentRuns = await db
+  // Read-only, so a replay after a transient connection failure is safe.
+  const recentRuns = await retryIdempotentDatabaseOperation(() => db
     .select({
       id: heartbeatRuns.id,
       agentId: heartbeatRuns.agentId,
@@ -696,7 +698,7 @@ export async function findLatestExhaustedTrialRun(
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt))
-    .limit(Math.max(trialAgentIds.length * 4, 20));
+    .limit(Math.max(trialAgentIds.length * 4, 20)));
 
   const seenAgents = new Set<string>();
   for (const run of recentRuns) {
@@ -724,7 +726,8 @@ export async function getCompanyCloudTrialStatus(
     resolveEffectiveOnboardingConfig(db, keyStore, {
       forceRefresh: Boolean(options.refreshUsage),
     }),
-    db
+    // Read-only, so a replay after a transient connection failure is safe.
+    retryIdempotentDatabaseOperation(() => db
       .select({
         id: agents.id,
         companyId: agents.companyId,
@@ -743,7 +746,7 @@ export async function getCompanyCloudTrialStatus(
           ne(agents.status, "terminated"),
           ne(agents.status, "pending_approval"),
         ),
-      ),
+      )),
   ]);
   const enabled = effective.trialInferenceEnabled;
   const onboardingVariant = effective.onboardingVariant;

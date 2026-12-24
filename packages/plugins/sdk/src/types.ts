@@ -1856,7 +1856,7 @@ export interface PluginAgentRuntimeSkill {
 }
 
 export interface PluginAgentConnectionAssignments {
-  features: { publicMcp: boolean; chatConnectors: boolean };
+  features: { publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean };
   connections: Array<{ id: string; name: string; transport: string; enabled: boolean; status: string }>;
   profileIds: string[];
 }
@@ -2482,3 +2482,13 @@ export type {
   OAuthBrokerRevokeTokenResult,
   OAuthBrokerErrorData,
 } from "./oauth-broker.js";
+
+export type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
