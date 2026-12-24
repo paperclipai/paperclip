@@ -33,6 +33,38 @@ export function legacyAssignedToolName(name: string): string {
   return `${ASSIGNED_TOOL_NAME_PREFIX}${readable}_${assignedToolDigest(name)}`;
 }
 
+export function legacyDirectAppToolName(name: string, operationDigest: string): string {
+  const legacyNative = legacyAssignedToolName(name);
+  return `${ASSIGNED_TOOL_NAME_PREFIX}${legacyNative.slice(ASSIGNED_TOOL_NAME_PREFIX.length).slice(-46)}_v${operationDigest.slice(0, 12)}`;
+}
+
+export function buildLegacyDirectNameIndex<T>(
+  entries: Iterable<readonly [string, T]>,
+  legacyNameForEntry: (entry: T) => string,
+): Map<string, string | null> {
+  const index = new Map<string, string | null>();
+  for (const [currentName, entry] of entries) {
+    const legacyName = legacyNameForEntry(entry);
+    if (legacyName === currentName) continue;
+    const existing = index.get(legacyName);
+    if (existing === undefined) {
+      index.set(legacyName, currentName);
+    } else if (existing !== currentName) {
+      index.set(legacyName, null);
+    }
+  }
+  return index;
+}
+
+export function resolveDirectToolName(
+  name: string,
+  currentNames: { has(key: string): boolean },
+  legacyIndex: ReadonlyMap<string, string | null>,
+): string | undefined {
+  if (currentNames.has(name)) return name;
+  return legacyIndex.get(name) ?? undefined;
+}
+
 export function assignedToolName(name: string): string {
   const cached = assignedToolNameCache.get(name);
   if (cached !== undefined) {
@@ -49,7 +81,11 @@ export function assignedToolName(name: string): string {
       ASSIGNED_TOOL_NAME_MIN_PROVIDER_LENGTH,
       ASSIGNED_TOOL_NAME_PAIR_MAX_LENGTH - action.length,
     );
-    const providerPart = provider.slice(0, providerLimit).replace(/_+$/, "") || "tool";
+    const compactProvider =
+      provider.length > providerLimit && provider.startsWith("mcp_app_gallery_")
+        ? provider.slice("mcp_app_gallery_".length) || provider
+        : provider;
+    const providerPart = compactProvider.slice(0, providerLimit).replace(/_+$/, "") || "tool";
     const actionLimit = ASSIGNED_TOOL_NAME_PAIR_MAX_LENGTH - providerPart.length;
     const actionPart = action.slice(-actionLimit).replace(/^_+/, "") || "action";
     readable = `${providerPart}_${actionPart}`;

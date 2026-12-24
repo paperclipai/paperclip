@@ -33,7 +33,9 @@ import {
   ASSIGNED_TOOL_NAME_MAX_LENGTH,
   assignedToolName,
   assignedToolNameCacheSize,
+  buildLegacyDirectNameIndex,
   legacyAssignedToolName,
+  resolveDirectToolName,
 } from "./assigned-tool-name.js";
 import {
   acquireDigestCatalogEntry,
@@ -666,6 +668,13 @@ export async function createAssignedMcpTools(input: {
   const searchPageBytes = input.delivery === "on_demand" ? 32 * 1024 : SEARCH_PAGE_BYTES;
   const schemaChunkCharacters = input.delivery === "on_demand" ? 16 * 1024 : SCHEMA_CHUNK_CHARACTERS;
 
+  const legacyDirectNames = buildLegacyDirectNameIndex(
+    tools,
+    ({ tool }) => legacyAssignedToolName(tool.name),
+  );
+  const resolveDirectAssignedName = (name: string): string | undefined =>
+    resolveDirectToolName(name, tools, legacyDirectNames);
+
   function resolveAssignedName(reference: string, argument: "name" | "schemaTool"): string | undefined {
     const trimmed = reference.trim();
     if (tools.has(trimmed)) return trimmed;
@@ -798,7 +807,7 @@ export async function createAssignedMcpTools(input: {
         return compact;
       },
       has(name: string): boolean {
-        return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
+        return Boolean(resolveDirectAssignedName(name)) || name === SEARCH_TOOL || name === CALL_TOOL;
       },
       isReadOnlyTool(call: { tool: string; arguments: unknown }): boolean {
         if (call.tool === SEARCH_TOOL) return true;
@@ -808,11 +817,17 @@ export async function createAssignedMcpTools(input: {
           }
           const rawName = (call.arguments as Record<string, unknown>).name;
           if (typeof rawName !== "string" || !rawName.trim()) return false;
-          const resolved = resolveAssignedName(rawName, "name");
+          let resolved: string | undefined;
+          try {
+            resolved = resolveAssignedName(rawName, "name");
+          } catch {
+            return false;
+          }
           if (!resolved) return false;
           return tools.get(resolved)?.tool.risk === "read";
         }
-        return tools.get(call.tool)?.tool.risk === "read";
+        const resolved = resolveDirectAssignedName(call.tool);
+        return resolved ? tools.get(resolved)?.tool.risk === "read" : false;
       },
       async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
         if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
@@ -828,6 +843,8 @@ export async function createAssignedMcpTools(input: {
             throw new Error(`assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools.${closestNames(args.name, authorized)} Search assigned tools again and use the returned name.`);
           }
           name = resolved;
+        } else {
+          name = resolveDirectAssignedName(name) ?? name;
         }
         const descriptor = tools.get(name)?.tool;
         if (!descriptor) throw new Error("assigned_mcp_tool_unknown");

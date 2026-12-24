@@ -5,6 +5,7 @@ import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
 import type { RunToolBinding, ToolGatewayService } from "../tool-gateway.js";
 import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
+import { buildLegacyDirectNameIndex, legacyDirectAppToolName, resolveDirectToolName } from "./assigned-tool-name.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
 const reference = z.string().min(1).max(4096);
@@ -95,8 +96,14 @@ export function createLiveAssignedMcpTools(input: {
   let reservedDefinitions: AssignedMcpTools["reservedDefinitions"];
   let reservedDigest: string | undefined;
   const directRefs = new Map<string, string>();
-  const isReadOnlyTool = (call: { tool: string }) =>
-    call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
+  let legacyDirectNames = new Map<string, string | null>();
+  const resolveDirectName = (name: string) =>
+    resolveDirectToolName(name, directRefs, legacyDirectNames);
+  const isReadOnlyTool = (call: { tool: string }) => {
+    if (call.tool === SEARCH_TOOL) return true;
+    const resolved = resolveDirectName(call.tool);
+    return resolved ? selected?.actions.get(resolved)?.risk === "read" : false;
+  };
 
   return {
     hasCustomByteBudget: budget.toolCatalog?.maxBytes != null || budget.toolCatalog?.bridge != null,
@@ -117,6 +124,10 @@ export function createLiveAssignedMcpTools(input: {
       selected = nextSelected;
       directRefs.clear();
       for (const [name, action] of nextSelected.actions) directRefs.set(name, action.ref);
+      legacyDirectNames = buildLegacyDirectNameIndex(
+        nextSelected.actions,
+        (action) => legacyDirectAppToolName(action.name, action.operationDigest),
+      );
     },
     get reservedDefinitions() { return reservedDefinitions; },
     get directToolNames() { return [...directRefs.keys()]; },
@@ -130,11 +141,12 @@ export function createLiveAssignedMcpTools(input: {
       selected = undefined;
       reservedDigest = undefined;
       directRefs.clear();
+      legacyDirectNames = new Map();
     },
     definitions() {
       return [...structuredClone(wrappers), ...(selected?.definitions ?? [])];
     },
-    has(name) { return name === CALL_TOOL || name === SEARCH_TOOL || directRefs.has(name); },
+    has(name) { return name === CALL_TOOL || name === SEARCH_TOOL || Boolean(resolveDirectName(name)); },
     isReadOnlyTool,
     async isReadOnlyCall(call) {
       if (call.tool !== CALL_TOOL) return isReadOnlyTool(call);
@@ -162,7 +174,8 @@ export function createLiveAssignedMcpTools(input: {
         });
       }
       const wrapped = call.tool === CALL_TOOL ? invoke.parse(call.arguments) : null;
-      const direct = selected?.actions.get(wrapped?.name ?? call.tool);
+      const directName = resolveDirectName(wrapped?.name ?? call.tool);
+      const direct = directName ? selected?.actions.get(directName) : undefined;
       const ref = wrapped?.ref ?? direct?.ref;
       if (!ref) throw new Error("assigned_mcp_tool_unknown");
       const { sessionToken } = await catalog.authenticate();
