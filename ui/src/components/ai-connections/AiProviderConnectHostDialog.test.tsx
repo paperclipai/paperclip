@@ -718,4 +718,65 @@ describe("AiProviderConnectHostDialog", () => {
       cwd: "/repo",
     });
   });
+
+  it("clears stripped provider env with env: {} and respects routing.harnesses for plugin connections", async () => {
+    const { buildAgentUpdateForAiBinding } = await import("../new-agent/agent-basics-config");
+
+    // When an agent's env contains only old routing/credential keys, emit env: {}
+    // so PATCH /api/agents/:id does not carry over the old OPENAI_BASE_URL.
+    const clearedEnvPatch = await buildAgentUpdateForAiBinding({
+      companyId: "company-1",
+      agent: {
+        defaultEnvironmentId: "env-1",
+        adapterConfig: {
+          provider: "opencode",
+          model: "paperclip/default",
+          env: {
+            OPENAI_BASE_URL: { type: "plain", value: "https://old.example/v1" },
+            OPENAI_API_KEY: { type: "plain", value: "sk-old" },
+          },
+        },
+        runtimeConfig: {},
+      },
+      binding: {
+        provider: "anthropic",
+        method: "subscription",
+        mode: "shared",
+        connectionId: "conn-anthropic",
+        grantId: "grant-anthropic",
+      },
+    });
+    expect(clearedEnvPatch.adapterType).toBe("claude_local");
+    expect(clearedEnvPatch.adapterConfig.env).toEqual({});
+
+    // Plugin connections declaring harnesses: ["hermes_local"] must select hermes_local
+    // instead of assuming every chat provider supports opencode_local.
+    const pluginPatch = await buildAgentUpdateForAiBinding({
+      companyId: "company-1",
+      agent: {
+        defaultEnvironmentId: "env-1",
+        adapterConfig: { model: "paperclip/default" },
+        runtimeConfig: {},
+      },
+      binding: {
+        provider: "openrouter",
+        method: "api_key",
+        mode: "shared",
+        connectionId: "conn-plugin",
+        grantId: "grant-plugin",
+      },
+      connectionSummary: {
+        routing: {
+          kind: "plugin",
+          pluginKey: "example.hermes-provider",
+          protocol: "chat",
+          auth: "bearer",
+          harnesses: ["hermes_local"],
+          models: [{ id: "hermes/default" }],
+        },
+      },
+    });
+    expect(pluginPatch.adapterType).toBe("hermes_local");
+    expect(pluginPatch.adapterConfig.model).toBe("hermes/default");
+  });
 });

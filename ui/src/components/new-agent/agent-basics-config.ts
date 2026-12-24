@@ -2,6 +2,7 @@ import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
 import {
   ANTIGRAVITY_API_KEY_DEFAULT_MODEL,
   agentHarnessType,
+  isAiRoutingCompatible,
   type Agent,
   type AgentRunner,
   type AiConnectionBinding,
@@ -252,7 +253,7 @@ async function discoverAcpxModelWithTimeout(input: {
  */
 export async function buildConnectedProviderAdapterConfig(input: {
   companyId: string;
-  adapterType: ProviderAuthAdapterType | "opencode_local";
+  adapterType: string;
   connection: ProviderConnection;
   existingAdapterConfig?: Record<string, unknown>;
   defaultRunner?: AgentRunner;
@@ -353,6 +354,10 @@ export async function buildAgentUpdateForAiBinding(input: {
     : undefined;
   const hadExistingModel =
     existingConfig !== undefined && existingConfig.model !== undefined;
+  const hadExistingEnv =
+    existingConfig !== undefined &&
+    isPlainRecord(existingConfig.env) &&
+    Object.keys(existingConfig.env).length > 0;
 
   // Preserve non-provider, non-instruction settings (like cwd, promptTemplate,
   // and unrelated env vars) while omitting instruction-location keys so Core's
@@ -406,7 +411,7 @@ export async function buildAgentUpdateForAiBinding(input: {
       }),
     };
   } else {
-    let targetAdapter: ProviderAuthAdapterType | "opencode_local";
+    let targetAdapter: string;
     let explicitModel: string | undefined;
 
     if (routing?.kind === "openrouter") {
@@ -416,12 +421,23 @@ export async function buildAgentUpdateForAiBinding(input: {
       targetAdapter = "claude_local";
       explicitModel = firstRoutingModel;
     } else if (routing) {
-      targetAdapter =
-        routing.protocol === "messages"
-          ? "claude_local"
-          : routing.protocol === "responses"
-            ? "codex_local"
-            : "opencode_local";
+      const candidateHarnesses: readonly string[] =
+        routing.kind === "plugin" && routing.harnesses?.length
+          ? routing.harnesses
+          : routing.protocol === "messages"
+            ? ["claude_local"]
+            : routing.protocol === "responses"
+              ? ["codex_local"]
+              : ["opencode_local", "hermes_local"];
+      const compatibleHarness = candidateHarnesses.find((harness) =>
+        isAiRoutingCompatible(routing, harness),
+      );
+      if (!compatibleHarness) {
+        throw new Error(
+          "This model provider connection does not support any compatible agent harness.",
+        );
+      }
+      targetAdapter = compatibleHarness;
       explicitModel = firstRoutingModel;
     } else {
       switch (input.binding.provider) {
@@ -465,6 +481,12 @@ export async function buildAgentUpdateForAiBinding(input: {
   // an empty string rather than `null` (which Paperclip Runner rejects).
   if (hadExistingModel && nextAdapterConfig.model === undefined) {
     nextAdapterConfig.model = "";
+  }
+  // PATCH /api/agents/:id preserves an omitted `env` across harness changes
+  // (ADAPTER_AGNOSTIC_KEYS), so explicitly send `env: {}` when stripping old
+  // provider credentials/routing vars cleared the last entry.
+  if (hadExistingEnv && nextAdapterConfig.env === undefined) {
+    nextAdapterConfig.env = {};
   }
 
   const nextRuntimeConfig: Record<string, unknown> = {
