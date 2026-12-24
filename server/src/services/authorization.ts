@@ -4616,56 +4616,51 @@ export async function approvalReadSqlCondition(
       )`;
     }
   } else {
+    const userRoleMatchesSql = sql<boolean>`(
+      lower(rdp.principal_id) in ('*', 'user')
+      or exists (
+        select 1 from ${companyMemberships} cm
+        where cm.company_id = rdb.company_id
+          and cm.principal_type = 'user'
+          and cm.principal_id = ${principal.id}
+          and cm.status = 'active'
+          and lower(cm.membership_role) = lower(rdp.principal_id)
+      )
+    )`;
     recordDatabaseReadAllowed = sql<boolean>`exists (
       select 1 from ${recordDatabases} rdb
       where rdb.id = ${recordDatabaseIdExpr}
         and rdb.company_id = ${approvals.companyId}
         and (
-          rdb.access_mode = 'company_open'
-          or rdb.created_by_user_id = ${principal.id}
-          or exists (
-            select 1 from ${companyMemberships} cm
-            where cm.company_id = rdb.company_id
-              and cm.principal_type = 'user'
-              and cm.principal_id = ${principal.id}
-              and cm.status = 'active'
-              and cm.membership_role in ('owner', 'admin')
-          )
-          or exists (
-            select 1 from ${recordDatabasePermissions} rdp
-            where rdp.company_id = rdb.company_id
-              and rdp.database_id = rdb.id
-              and rdp.can_read = true
+          case
+            when rdb.access_mode = 'restricted'
+              and rdb.owner_team_id is null
               and (
-                (rdp.principal_type = 'user' and rdp.principal_id = ${principal.id})
-                or (
-                  rdp.principal_type = 'role'
-                  and exists (
-                    select 1 from ${companyMemberships} cm
-                    where cm.company_id = rdb.company_id
-                      and cm.principal_type = 'user'
-                      and cm.principal_id = ${principal.id}
-                      and cm.status = 'active'
-                      and lower(cm.membership_role) = lower(rdp.principal_id)
-                  )
+                rdb.created_by_user_id = ${principal.id}
+                or exists (
+                  select 1 from ${companyMemberships} cm
+                  where cm.company_id = rdb.company_id
+                    and cm.principal_type = 'user'
+                    and cm.principal_id = ${principal.id}
+                    and cm.status = 'active'
+                    and cm.membership_role = 'owner'
                 )
-                or (
-                  rdp.principal_type = 'team'
-                  and exists (
-                    select 1 from ${teamMembers} tm
-                    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
-                    where tm.company_id = rdb.company_id
-                      and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
-                      and tm.subject_type = 'user'
-                      and tm.subject_id = ${principal.id}
-                      and t.archived_at is null
-                  )
-                )
-              )
-          )
-          or (
-            rdb.owner_team_id is not null
-            and exists (
+              ) then true
+            when exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'user'
+                and rdp.principal_id = ${principal.id}
+            ) then exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'user'
+                and rdp.principal_id = ${principal.id}
+                and rdp.can_read = true
+            )
+            when rdb.owner_team_id is not null and exists (
               select 1 from ${teamMembers} tm
               join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
               where tm.company_id = rdb.company_id
@@ -4673,8 +4668,69 @@ export async function approvalReadSqlCondition(
                 and tm.subject_type = 'user'
                 and tm.subject_id = ${principal.id}
                 and t.archived_at is null
+            ) then true
+            when exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              join ${teamMembers} tm
+                on tm.company_id = rdb.company_id
+                and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                and tm.subject_type = 'user'
+                and tm.subject_id = ${principal.id}
+              join ${teams} t
+                on t.id = tm.team_id
+                and t.company_id = tm.company_id
+                and t.archived_at is null
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'team'
+            ) then exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              join ${teamMembers} tm
+                on tm.company_id = rdb.company_id
+                and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                and tm.subject_type = 'user'
+                and tm.subject_id = ${principal.id}
+              join ${teams} t
+                on t.id = tm.team_id
+                and t.company_id = tm.company_id
+                and t.archived_at is null
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'team'
+                and rdp.can_read = true
             )
-          )
+            when exists (
+              select 1 from ${recordDatabasePermissions} rdp
+              where rdp.company_id = rdb.company_id
+                and rdp.database_id = rdb.id
+                and rdp.principal_type = 'role'
+                and ${userRoleMatchesSql}
+            ) then (
+              (
+                rdb.access_mode = 'restricted'
+                and exists (
+                  select 1 from ${recordDatabasePermissions} rdp
+                  where rdp.company_id = rdb.company_id
+                    and rdp.database_id = rdb.id
+                    and rdp.principal_type = 'role'
+                    and ${userRoleMatchesSql}
+                    and rdp.can_read = true
+                )
+              )
+              or (
+                rdb.access_mode = 'company_open'
+                and not exists (
+                  select 1 from ${recordDatabasePermissions} rdp
+                  where rdp.company_id = rdb.company_id
+                    and rdp.database_id = rdb.id
+                    and rdp.principal_type = 'role'
+                    and ${userRoleMatchesSql}
+                    and rdp.can_read = false
+                )
+              )
+            )
+            else rdb.access_mode = 'company_open'
+          end
         )
     )`;
   }
