@@ -4619,6 +4619,9 @@ export function verifyStoppedNativeSessionForContinuation(
   return verifyStoppedNativeSessionLineage(db, run);
 }
 
+/** Called under the run and NOWAIT coordinator locks. No legacy host fallback,
+ * prior-owner substitution, remote lease expiry, or operator attestation grants
+ * this exception. Absence is an observation, not a synthetic owner ACK. */
 export async function verifyStoppedNativeSessionForCancellation(
   db: Db, run: typeof heartbeatRuns.$inferSelect,
   coordinator: typeof nativeRunFinalizations.$inferSelect,
@@ -4630,6 +4633,7 @@ export async function verifyStoppedNativeSessionForCancellation(
       coordinator.runId !== run.id || coordinator.companyId !== run.companyId ||
       coordinator.issueId !== run.nativeIssueId || coordinator.leaseOwner ||
       coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now || coordinator.nextAttemptAt) return null;
+  // Require a server-authored local launch even when a stop receipt exists.
   if (!await recordedLocalExecutionStopped(db, run)) return null;
   const proof = await verifyStoppedNativeSessionLineage(db, run, "cancellation");
   return proof ? { ...proof, evidence: { ...proof.evidence,
@@ -13053,6 +13057,7 @@ async function performNativeCancellation(
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (run?.runtimeMode === "native") {
+      // Ownership-held runs are evaluated under the intent transaction locks.
       const issueId = run.nativeIssueId;
       if (!issueId) throw new Error("native_cancellation_binding_missing");
       const issue = await options.db
