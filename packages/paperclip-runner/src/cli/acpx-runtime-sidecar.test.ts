@@ -24,7 +24,7 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput } from "../drivers/acpx/environment.js";
 import { createKimiMessageProjection } from "../drivers/acpx/kimi-message-boundary.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import { classifyClaudeStatusBanner, createClaudeCompactionTracker } from "../drivers/acpx/claude-status-banners.js";
 import { acpxGoalProjection } from "../drivers/acpx/session-goals.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1034,16 +1034,19 @@ describe("qualified ACPX runtime sidecar", () => {
     const end = source.indexOf("\nfunction sanitizeRuntimeStatus", start);
     expect(start).toBeGreaterThan(0);
     const fn = stripTypeScriptTypes(source.slice(start, end));
-    const make = (agent: string) => new Function("classifyClaudeStatusBanner",
-      `let initializedAgent = ${JSON.stringify(agent)}; let claudeCompactionCount = 0; ${fn} return claudeStatusBannerNotice;`,
-    )(classifyClaudeStatusBanner) as (event: Record<string, unknown>) => Record<string, unknown> | null;
+    const make = (agent: string) => new Function("classifyClaudeStatusBanner", "createClaudeCompactionTracker",
+      `let initializedAgent = ${JSON.stringify(agent)}; const claudeCompactionTracker = createClaudeCompactionTracker(); ${fn} return claudeStatusBannerNotice;`,
+    )(classifyClaudeStatusBanner, createClaudeCompactionTracker) as (event: Record<string, unknown>) => Record<string, unknown> | null;
     const notice = make("claude");
     const chunk = (text: string, messageId?: string) => ({ type: "text_delta", stream: "output", text, ...(messageId ? { messageId } : {}) });
     const started = notice(chunk("Compacting..."));
+    expect(notice({ ...chunk("Interleaved thought"), stream: "thought" })).toBeNull();
+    const keepalive = notice(chunk("Compacting..."));
     const completed = notice(chunk("\n\nCompacting completed."));
     const next = notice(chunk("Compacting..."));
     expect(started).toMatchObject({ type: "provider_notice", category: "context_compaction", noticeKey: "compaction-1",
       details: [{ name: "Phase", value: "running" }] });
+    expect(keepalive).toMatchObject({ noticeKey: "compaction-1", details: [{ name: "Phase", value: "running" }] });
     expect(completed).toMatchObject({ noticeKey: "compaction-1", details: [{ name: "Phase", value: "completed" }] });
     expect(next).toMatchObject({ noticeKey: "compaction-2" });
     expect(notice(chunk("**Warning:** Stop hook blocked continuation"))).toMatchObject({
@@ -1488,6 +1491,90 @@ describe("qualified ACPX runtime sidecar", () => {
       ] : turns.map(() => ({ terminal: undefined, snapshot: undefined })));
     } finally { await sidecar.close(); children.delete(sidecar); rmSync(root, { recursive: true, force: true }); }
   }, 20_000);
+
+  it("completes a Claude sidecar turn across 30s in-flight compaction keepalives and still aborts a real compaction loop on a later turn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "acpx-claude-compaction-keepalive-"));
+    const loader = join(root, "loader.mjs"), fixture = join(root, "host.mjs");
+    const base = new URL("../test-support/acpx-blocked-output-host.mjs", import.meta.url).href;
+    writeFileSync(fixture, `import { AcpxRuntimeHost as Base } from ${JSON.stringify(base)};
+      import { appendFileSync } from "node:fs";
+      import { join } from "node:path";
+      let turnIndex = 0;
+      export class AcpxRuntimeHost extends Base {
+        static async open(options) { const host = await Base.open(options); Object.setPrototypeOf(host, this.prototype); return host; }
+        async interruptActiveTurn(reason) {
+          appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "interrupts.log"), String(reason) + "\\n");
+          this._resolveTurn?.({ status: "cancelled", stopReason: "cancelled" });
+        }
+        startTurn({ requestId }) {
+          const current = ++turnIndex;
+          let resolveTurn;
+          const result = new Promise((resolve) => { resolveTurn = resolve; this._resolveTurn = resolve; });
+          const events = (async function* () {
+            if (current === 1) {
+              yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." };
+              yield { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Background subagent thought." };
+              yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." };
+              yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\\n\\nCompacting completed." };
+              yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", messageId: "msg_1", text: "All ten frames render." };
+              resolveTurn({ status: "completed", stopReason: "end_turn" });
+              return;
+            }
+            yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." };
+            yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\\n\\nCompacting completed." };
+            yield { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." };
+          })();
+          return { requestId, promptStarted: Promise.resolve(), result, events };
+        }
+      }`);
+    writeFileSync(loader, `import { registerHooks } from "node:module"; import { pathToFileURL } from "node:url";
+      registerHooks({resolve(specifier,context,next){
+        if(context.parentURL?.includes("/acpx-runtime-sidecar.") && specifier.endsWith("/runtime-host.js"))
+          return {url:pathToFileURL(${JSON.stringify(fixture)}).href,shortCircuit:true};
+        return next(specifier,context);
+      }});`);
+    const sidecar = new SidecarProcess({ loader, environment: { PAPERCLIP_TEST_OUTPUT_ROOT: root } });
+    children.add(sidecar);
+    let id = 0;
+    const send = async (command: string, params: Record<string, unknown>) => {
+      sidecar.write({ protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION, id: ++id, command, params });
+      const sent = id;
+      const reply = await sidecar.next(frame => frame.id === sent);
+      expect(reply).toMatchObject({ ok: true });
+      return reply.result as Record<string, unknown>;
+    };
+    try {
+      sidecar.write(initializeRequest(++id, "claude", "claude-fable-5-2"));
+      expect(await sidecar.next(frame => frame.id === 1)).toMatchObject({ ok: true });
+      await send("session.open", {
+        agent: "claude", model: "claude-fable-5-2", runtimeDirectory: root, workingDirectory: root,
+        normalizedSessionId: "compaction-keepalive-session", permissionMode: "approve-all", systemInstructions: "Render frames.", tools: [],
+      });
+      await send("run.attach", { runId: "compaction-keepalive-run", catalogRevision: 1, tools: [] });
+
+      await send("turn.start", { turnId: "turn-1", message: "Render Phase 1." });
+      const firstNotice1 = await sidecar.next(frame => frame.eventType === "runtime.event" && frame.turnId === "turn-1"
+        && (frame.payload as Record<string, unknown>).type === "provider_notice");
+      const keepaliveNotice1 = await sidecar.next(frame => frame.eventType === "runtime.event" && frame.turnId === "turn-1"
+        && (frame.payload as Record<string, unknown>).type === "provider_notice");
+      const completedNotice1 = await sidecar.next(frame => frame.eventType === "runtime.event" && frame.turnId === "turn-1"
+        && (frame.payload as Record<string, unknown>).type === "provider_notice");
+      const terminal1 = await sidecar.next(frame => frame.eventType === "runtime.turn_terminal" && frame.turnId === "turn-1");
+      expect(firstNotice1.payload).toMatchObject({ noticeKey: "compaction-1", details: [{ name: "Phase", value: "running" }] });
+      expect(keepaliveNotice1.payload).toMatchObject({ noticeKey: "compaction-1", details: [{ name: "Phase", value: "running" }] });
+      expect(completedNotice1.payload).toMatchObject({ noticeKey: "compaction-1", details: [{ name: "Phase", value: "completed" }] });
+      expect(terminal1.payload).toMatchObject({ status: "completed" });
+      expect(existsSync(join(root, "interrupts.log"))).toBe(false);
+
+      await send("turn.start", { turnId: "turn-2", message: "Continue." });
+      const terminal2 = await sidecar.next(frame => frame.eventType === "runtime.turn_terminal" && frame.turnId === "turn-2");
+      expect(terminal2.payload).toMatchObject({
+        status: "failed",
+        error: { code: "context_window_exhausted", retryable: false },
+      });
+      expect(readFileSync(join(root, "interrupts.log"), "utf8").trim()).toBe("context_window_exhausted");
+    } finally { await sidecar.close(); children.delete(sidecar); rmSync(root, { recursive: true, force: true }); }
+  }, 15_000);
 
   it("withholds the quiet Claude state once the tool-use ledger cannot fit another full turn", () => {
     const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
