@@ -125,11 +125,10 @@ import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
 import { inboxAgentPolicyRoutes } from "./routes/inbox-agent-policy.js";
 import { builtInAgentRoutes } from "./routes/built-in-agents.js";
 import { folderRoutes } from "./routes/folders.js";
-import { summarySlotRoutes } from "./routes/summary-slots.js";
-import { statusCardRoutes } from "./routes/status-cards.js";
 import { recordRoutes } from "./routes/records.js";
 import { coordinationRoutes } from "./routes/coordination.js";
 import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
+import { teamRoutes } from "./routes/teams.js";
 import { agentRoutes } from "./routes/agents.js";
 import {
   computerFileUploadRoutes,
@@ -261,7 +260,7 @@ import {
 } from "./services/bundled-plugins.js";
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
-import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
+import { distributionSpanCatalog, readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
 import { getHiddenSettings } from "./services/settings-visibility.js";
 import {
   createPluginWorkerManager,
@@ -309,6 +308,13 @@ import { COMPANY_IMPORT_API_PATH } from "./routes/company-import-paths.js";
 import { apiCompression } from "./middleware/api-compression.js";
 import { apiServerTiming } from "./middleware/api-server-timing.js";
 import { instanceServerMetricsRoutes } from "./routes/instance-server-metrics.js";
+import { runtimePerfDiagnosticsRoutes } from "./routes/runtime-perf-diagnostics.js";
+import {
+  runtimePerfActivityMiddleware,
+  runtimePerfExcludedStatementMiddleware,
+  startRuntimePerfTelemetry,
+  stopRuntimePerfTelemetry,
+} from "./services/runtime-perf-telemetry.js";
 import {
   serverMetricsAgentPreHandler,
   serverMetricsArrival,
@@ -317,7 +323,6 @@ import {
   stopServerMetrics,
 } from "./services/server-metrics.js";
 import { chatWebhookBodyParser } from "./middleware/chat-webhook-body.js";
-import { postHogRequestContextMiddlewareForEnv } from "./services/posthog-direct/request-context.js";
 import * as serverTelemetry from "./telemetry.js";
 import { createChatWebhookDiagnostics } from "./services/chat-webhook-diagnostics.js";
 
@@ -568,6 +573,8 @@ export async function createApp(
   app.use("/api", apiDefaultSecurityHeadersMiddleware());
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
+  const runtimePerfTelemetry = startRuntimePerfTelemetry(db);
+  app.use("/api", runtimePerfExcludedStatementMiddleware(runtimePerfTelemetry));
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
@@ -631,16 +638,15 @@ export async function createApp(
   );
   app.use("/api", apiCompression());
   app.use(httpLogger);
-  // Link server analytics events to the acting user, company, and browser
-  // session when direct PostHog delivery is on OR a server telemetry plugin
-  // subscriber is active (including `PAPERCLIP_POSTHOG_DIRECT=0`). Self-hosted
-  // servers without telemetry plugins skip context capture so posthog-js
-  // tracing headers are ignored there.
-  const postHogRequestContext =
+  // Link server telemetry events to the acting user, company, and browser
+  // session while a server telemetry plugin subscriber is active. Installs
+  // without an active telemetry plugin skip context capture so browser tracing
+  // headers are ignored there.
+  const telemetryRequestContext =
     typeof serverTelemetry.resolveTelemetryRequestContextMiddleware === "function"
       ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
-      : postHogRequestContextMiddlewareForEnv();
-  if (postHogRequestContext) app.use(postHogRequestContext);
+      : null;
+  if (telemetryRequestContext) app.use(telemetryRequestContext);
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
@@ -759,6 +765,7 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  app.use("/api", runtimePerfActivityMiddleware(runtimePerfTelemetry));
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
@@ -874,11 +881,10 @@ export async function createApp(
   apiDispatch.use(agentCommentaryRoutes(db));
   apiDispatch.use(agentChatMessageRoutes(db));
   apiDispatch.use(builtInAgentRoutes(db));
-  apiDispatch.use(summarySlotRoutes(db));
-  apiDispatch.use(statusCardRoutes(db, { heartbeat: headlessHeartbeat }));
   apiDispatch.use(recordRoutes(db, opts.storageService));
   apiDispatch.use(coordinationRoutes(db, { heartbeat: headlessHeartbeat }));
   apiDispatch.use(teamsCatalogRoutes(db));
+  apiDispatch.use(teamRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
   // session (SR-4).
@@ -1060,6 +1066,7 @@ export async function createApp(
     apiDispatch.use(instanceDatabaseBackupRoutes(opts.databaseBackupService));
   }
   if (serverMetrics) apiDispatch.use(instanceServerMetricsRoutes(serverMetrics));
+  apiDispatch.use(runtimePerfDiagnosticsRoutes(runtimePerfTelemetry));
   const pluginRegistry = pluginRegistryService(db);
   const eventBus = createPluginEventBus();
   setPluginEventBus(eventBus);
@@ -1190,6 +1197,7 @@ export async function createApp(
           {
             pluginWorkerManager: workerManager,
             manifest,
+            spanCatalog: distributionSpanCatalog(distributionPlugins, managedAutoInstallKeys, manifest),
           },
         );
         hostServicesDisposers.set(pluginId, () => services.dispose());
@@ -1225,9 +1233,6 @@ export async function createApp(
     adapterRoutes({
       db,
       resolveRunnerTarget: (companyId, environmentId) => resolveAgentRunnerTargetForCompany(db, companyId, environmentId, undefined, workerManager),
-      getNativeRunnerEnabled: async () =>
-        (await instanceSettingsService(db).getExperimental())
-          .enableNativeRunner === true,
       getOpenAiDotEnabled: async () =>
         (await instanceSettingsService(db).getExperimental())
           .enableOpenAiDot === true,
@@ -1693,6 +1698,7 @@ export async function createApp(
         // fails stays a durable record for the startup reaper.
         await setupTokenLoginService?.shutdown();
         if (serverMetrics) stopServerMetrics(serverMetrics);
+        stopRuntimePerfTelemetry(runtimePerfTelemetry);
         await prewarmShutdown;
       });
     });

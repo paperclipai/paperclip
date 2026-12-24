@@ -153,9 +153,6 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills\/[^/]+$/ },
   { method: "GET", path: /^\/api\/companies\/[^/]+\/skills\/[^/]+\/files$/ },
-  { method: "GET", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+$/ },
-  { method: "GET", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+\/revisions$/ },
-  { method: "PUT", path: /^\/api\/companies\/[^/]+\/summary-slots\/[^/]+\/[^/]+$/ },
   // Supporting files of approved skills from connected apps (MCP Skills). The
   // controller checks the run, the app grant and the approved file manifest.
   { method: "GET", path: /^\/api\/agents\/me\/mcp-skills\/[^/]+\/files$/ },
@@ -468,14 +465,63 @@ export function createSandboxCallbackBridgeToken(bytes = DEFAULT_BRIDGE_TOKEN_BY
   return randomBytes(bytes).toString("base64url");
 }
 
+export function parseCanonicalSandboxBridgePath(rawPath: string): string | null {
+  if (typeof rawPath !== "string" || rawPath.length === 0) return null;
+  if (
+    !rawPath.startsWith("/") ||
+    rawPath.startsWith("//") ||
+    /^\/%2f/i.test(rawPath) ||
+    rawPath.includes("://") ||
+    rawPath.includes("\\") ||
+    /%5c/i.test(rawPath) ||
+    rawPath.includes("?") ||
+    rawPath.includes("#") ||
+    rawPath.includes("\0") ||
+    /%00/i.test(rawPath) ||
+    /[\x00-\x1f\x7f]/.test(rawPath)
+  ) {
+    return null;
+  }
+  for (const segment of rawPath.split("/")) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded.includes("\\")) {
+      return null;
+    }
+    for (const part of decoded.split("/")) {
+      if (part === "." || part === "..") {
+        return null;
+      }
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawPath, "http://bridge.internal");
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== "http://bridge.internal" || parsed.search.length > 0 || parsed.hash.length > 0) {
+    return null;
+  }
+  return parsed.pathname;
+}
+
 export function authorizeSandboxCallbackBridgeRequestWithRoutes(
   request: Pick<SandboxCallbackBridgeRequest, "method" | "path">,
   routes: readonly SandboxCallbackBridgeRouteRule[] = DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
 ): string | null {
   const method = normalizeMethod(request.method);
-  return routes.some((route) => route.method === method && route.path.test(request.path))
+  const canonicalPath = parseCanonicalSandboxBridgePath(request.path);
+  if (!canonicalPath) {
+    return `Route not allowed: ${method} ${request.path}`;
+  }
+  return routes.some((route) => route.method === method && route.path.test(canonicalPath))
     ? null
-    : `Route not allowed: ${method} ${request.path}`;
+    : `Route not allowed: ${method} ${canonicalPath}`;
 }
 
 export function sanitizeSandboxCallbackBridgeHeaders(

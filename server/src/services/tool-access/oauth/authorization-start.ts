@@ -17,7 +17,7 @@ import { companies, agents, connectionGrants, issueThreadInteractions, toolConne
 import type { ConnectionGrantKind, ToolOAuthStartResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../../../errors.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "../../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, paperclipCloudConnectorConsentAllowed, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "../../oauth-broker-types.js";
 import { isPluginOAuthBrokerId } from "../../oauth-broker-plugin.js";
 import { deriveVercelConnectSubject, vercelConnectCallbackUrl, VercelConnectClientError, type VercelConnectClient } from "../../vercel-connect.js";
 

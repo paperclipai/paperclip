@@ -44,6 +44,11 @@ export {
 } from "./execution_workspace_restore_points.js";
 export { executionWorkspaceRuntimeLeases } from "./execution_workspace_runtime_leases.js";
 export { environments } from "./environments.js";
+export {
+  environmentAccessMembers,
+  type EnvironmentAccessMemberRow,
+  type NewEnvironmentAccessMemberRow,
+} from "./environment_access_members.js";
 export { sandboxCreationOperations } from "./sandbox_creation_operations.js";
 export { environmentLeases } from "./environment_leases.js";
 export { environmentCustomImageTemplates } from "./environment_custom_image_templates.js";
@@ -164,7 +169,6 @@ export { workAssessments } from "./work_assessments.js";
 export { statusDecisions } from "./status_decisions.js";
 export { statusDecisionEffects } from "./status_decision_effects.js";
 export { heartbeatRunWatchdogDecisions } from "./heartbeat_run_watchdog_decisions.js";
-export { smokeRuns, smokeRunSteps } from "./smoke_lab.js";
 export { costEvents } from "./cost_events.js";
 export { financeEvents } from "./finance_events.js";
 export { approvals } from "./approvals.js";
@@ -382,3 +386,11 @@ export {
   type RoutineTriggerEventBufferRow,
   type NewRoutineTriggerEventBufferRow,
 } from "./coordination.js";
+export {
+  teams,
+  teamMembers,
+  type TeamRow,
+  type NewTeamRow,
+  type TeamMemberRow,
+  type NewTeamMemberRow,
+} from "./teams.js";

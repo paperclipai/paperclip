@@ -63,8 +63,8 @@ export function isPrewarmStandbyLeasesEnabled(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
   const raw = env.PAPERCLIP_PREWARM_STANDBY_LEASES_ENABLED?.trim().toLowerCase();
-  if (!raw) return true;
-  return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
+  if (!raw) return false;
+  return raw === "1" || raw === "true" || raw === "on" || raw === "yes";
 }
 
 export function resolvePrewarmStandbyLeaseTtlMs(

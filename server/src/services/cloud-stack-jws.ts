@@ -5,10 +5,6 @@ import {
   sign,
   type KeyObject,
 } from "node:crypto";
-import {
-  loadPaperclipCloudConnectorIdentity,
-  paperclipCloudConnectorEnrollmentStatus,
-} from "./paperclip-cloud-connector-enrollment.js";
 import { providerRetryAt } from "./provider-retry-after.js";
 import { assertMcpClientMirrorEnvelope } from "./public-mcp/client-mirror-wire.js";
 
@@ -122,7 +118,6 @@ export function signCloudStackRequest(payload: Record<string, unknown>, signingK
 export function cloudStackAuthConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): CloudStackAuthConfig | null {
-  const localIdentity = loadPaperclipCloudConnectorIdentity();
   const legacyConfigured = [
     env.PAPERCLIP_ID_CONNECTOR_INSTANCE_ID,
     env.PAPERCLIP_ID_CONNECTOR_SIGN_PRIVATE_KEY,
@@ -136,23 +131,19 @@ export function cloudStackAuthConfigFromEnv(
   const managedEnvironment = env.PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT?.trim();
   const hasManagedIdentityOverride = [managedInstanceId, managedSignPrivateKey, managedSealPrivateKey]
     .some(Boolean);
-  const localStatus = hasManagedIdentityOverride ? null : paperclipCloudConnectorEnrollmentStatus(env);
-  const hasActiveLocalIdentity = localIdentity?.status === "active" && localStatus?.configured === true;
-  if (!hasManagedIdentityOverride && !hasActiveLocalIdentity && legacyConfigured) {
+  if (!hasManagedIdentityOverride && legacyConfigured) {
     throw new CloudStackJwsError(
       "Paperclip ID connector settings use an incompatible legacy protocol; enroll this instance with Paperclip Cloud",
       "CONNECTOR_MIGRATION_REQUIRED",
     );
   }
-  if (!hasManagedIdentityOverride && !hasActiveLocalIdentity) return null;
+  if (!hasManagedIdentityOverride) return null;
 
-  const instanceId = hasManagedIdentityOverride ? managedInstanceId : localIdentity!.instanceId;
-  const signPrivateKey = hasManagedIdentityOverride ? managedSignPrivateKey : localIdentity!.signPrivateKey;
-  const sealPrivateKey = hasManagedIdentityOverride ? managedSealPrivateKey : localIdentity!.sealPrivateKey;
-  const environment = hasManagedIdentityOverride ? managedEnvironment : localIdentity!.environment;
-  const baseUrl = env.PAPERCLIP_CLOUD_CONNECTOR_BASE_URL?.trim()
-    || (hasActiveLocalIdentity ? localIdentity!.brokerBaseUrl : undefined)
-    || "https://my.paperclip.app";
+  const instanceId = managedInstanceId;
+  const signPrivateKey = managedSignPrivateKey;
+  const sealPrivateKey = managedSealPrivateKey;
+  const environment = managedEnvironment;
+  const baseUrl = env.PAPERCLIP_CLOUD_CONNECTOR_BASE_URL?.trim() || "https://my.paperclip.app";
   const values = [instanceId, signPrivateKey, sealPrivateKey, environment];
   if (values.some((value) => !value)) {
     throw new CloudStackJwsError("Paperclip Cloud connector configuration is incomplete", "CONNECTOR_CONFIG_INCOMPLETE");

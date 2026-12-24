@@ -73,11 +73,10 @@ export class CapabilitySemanticDispatcher {
     readonly options: CapabilitySemanticDispatcherOptions = {},
   ) {
     const ajv = new Ajv2020({ allErrors: true, strict: false });
-    const enableDecisionViews = options.scenario?.enableInteractiveDecisionViews === true;
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
       const effectiveDescriptor =
         descriptor.operationId === "request_human_input"
-          ? withInteractiveDecisionViewRequestHumanInput(descriptor, enableDecisionViews)
+          ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
           : descriptor;
       this.#validators.set(descriptor.operationId, ajv.compile(effectiveDescriptor.inputSchema));
     }
@@ -85,7 +84,6 @@ export class CapabilitySemanticDispatcher {
 
   listTools(runId: string): readonly CapabilitySemanticToolDefinition[] {
     const policyContext = this.#policyContext(runId);
-    const enableDecisionViews = policyContext.scenario.enableInteractiveDecisionViews === true;
     const definitions: CapabilitySemanticToolDefinition[] = [];
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
       const decision = decideCapabilitySemanticAuthorization(
@@ -97,7 +95,7 @@ export class CapabilitySemanticDispatcher {
       if (decision.allowed) {
         const effectiveDescriptor =
           descriptor.operationId === "request_human_input"
-            ? withInteractiveDecisionViewRequestHumanInput(descriptor, enableDecisionViews)
+            ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
             : descriptor;
         definitions.push(toDefinition(effectiveDescriptor));
       }

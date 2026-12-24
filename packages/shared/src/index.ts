@@ -13,6 +13,7 @@ export {
 } from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export * from "./slack-app-manifest.js";
+export * from "./microsoft-teams-app-manifest.js";
 export * from "./routine-suggestions.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
@@ -379,13 +380,21 @@ export {
   reviewedToolRisk,
 } from "./plugin-apps.js";
 export {
+  chatProviderExperimentalFeatureKey,
+  isChatProviderEnabled,
   isConnectorFeatureEnabled,
   nativeConnectorRequiresCustomerOAuthApp,
   nativeConnectorYieldsToAggregators,
+  type ExperimentalChatFeatureKey,
   type NativeConnectorYieldOptions,
   type NativeConnectorYieldOverride,
 } from "./connector-availability.js";
-export { getAppDefinitionForApplicationKey } from "./connector-identity.js";
+export {
+  getAppDefinitionForApplicationKey,
+  getCatalogAppStoreDefinition,
+  getCatalogConnectableAppDefinition,
+  normalizeCatalogAppSlug,
+} from "./connector-identity.js";
 export {
   connectionSetupStateForApp,
   connectionSetupStateForMethod,
@@ -406,7 +415,6 @@ export {
   SELF_SERVE_MCP_CANDIDATES,
   SELF_SERVE_MCP_RESEARCH,
 } from "./self-serve-mcp-research.js";
-export * from "./validators/status-card.js";
 export { appDefinitionSchema, appDefinitionsSchema, connectionMethodDefSchema, reviewedToolsSchema, pluginMethodToolsSchema, PLUGIN_CONNECTOR_TOOL_NAME } from "./validators/app-definition.js";
 export { PLUGIN_CONNECTOR_TOOL_DEFAULT_TIMEOUT_MS, PLUGIN_CONNECTOR_TOOL_TIMEOUT_MAX_MS, PLUGIN_CONNECTOR_TOOL_TIMEOUT_MIN_MS } from "./types/app-definition.js";
 export * from "./types/chat-channels.js";
@@ -481,9 +489,6 @@ export {
   ISSUE_HARNESS_KINDS,
   MAX_ISSUE_REQUEST_DEPTH,
   MAX_AGENT_TASK_HIERARCHY_DEPTH,
-  SUMMARY_SLOT_SCOPE_KINDS,
-  SUMMARY_SLOT_KEYS,
-  SUMMARY_SLOT_STATUSES,
   ISSUE_COMMENT_AUTHOR_TYPES,
   ISSUE_COMMENT_METADATA_ROW_TYPES,
   ISSUE_COMMENT_PRESENTATION_KINDS,
@@ -712,9 +717,6 @@ export {
   type IssueScope,
   type IssueWorkMode,
   type IssueHarnessKind,
-  type SummarySlotScopeKind,
-  type SummarySlotKey,
-  type SummarySlotStatus,
   type IssueCommentAuthorType,
   type IssueCommentMetadataRowType,
   type IssueCommentPresentationKind,
@@ -875,19 +877,6 @@ export {
 } from "./constants.js";
 
 export {
-  generateSummarySlotSchema,
-  summarySlotKeySchema,
-  summarySlotQuerySchema,
-  summarySlotScopeKindSchema,
-  summarySlotScopeSelectorSchema,
-  summarySlotStatusSchema,
-  writeSummarySlotSchema,
-  type GenerateSummarySlotInput,
-  type SummarySlotScopeSelectorInput,
-  type WriteSummarySlotInput,
-} from "./validators/summary-slot.js";
-
-export {
   ALL_INTERFACES_BIND_HOST,
   LOOPBACK_BIND_HOST,
   inferBindModeFromHost,
@@ -912,17 +901,6 @@ export type {
   CompanyStopUnconfirmedLease,
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
-  GenerateSummarySlotRequest,
-  GenerateSummarySlotResponse,
-  GetSummarySlotResponse,
-  ListSummarySlotRevisionsResponse,
-  SummarySlot,
-  SummarySlotDocument,
-  SummarySlotIssueRef,
-  SummarySlotRevision,
-  SummarySlotScopeSelector,
-  WriteSummarySlotRequest,
-  WriteSummarySlotResponse,
   Environment,
   EnvironmentDeleteBlastRadius,
   EnvironmentDeleteReusableLeaseHolder,
@@ -1251,6 +1229,10 @@ export type {
   IssueSummary,
   Issue,
   IssueVisibility,
+  IssuePrivacyLowTrustAssignee,
+  IssuePrivacyDescendantLowTrustAssignee,
+  IssuePrivacyReferencedPrivateIssue,
+  IssuePrivacyLinkedRestrictedDatabase,
   IssuePrivacyConstraints,
   IssueAccessGrant,
   IssueAccessGrantAgentVisibility,
@@ -2037,13 +2019,6 @@ export {
   PAPERCLIP_CLOUD_MANAGED_BY,
 } from "./types/instance.js";
 
-export type {
-  SmokeRunStatus,
-  SmokeRunStepPath,
-  SmokeRunStepStatus,
-  SmokeRunTrigger,
-} from "./types/smoke-lab.js";
-
 export type { ServerGitInfo, ServerGitLocalChanges, ServerInfoSnapshot } from "./types/server-info.js";
 
 export {
@@ -2112,9 +2087,12 @@ export {
   environmentStatusSchema,
   environmentLeaseStatusSchema,
   environmentLeaseCleanupStatusSchema,
+  environmentAccessSubjectTypeSchema,
+  addEnvironmentAccessMemberSchema,
   createEnvironmentSchema,
   updateEnvironmentSchema,
   probeEnvironmentConfigSchema,
+  type AddEnvironmentAccessMember,
   type CreateEnvironment,
   type UpdateEnvironment,
   type ProbeEnvironmentConfig,
@@ -3287,6 +3265,7 @@ export * from "./agent-setup-progress.js";
 export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravityAgent, parseLeadingUserCommand, SWARM_REQUEST_MAX_CHARS, type LeadingUserCommand } from "./leading-user-command.js";
 export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
+export * from "./connection-error-telemetry.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 export * from "./unified-labels.js";
@@ -3298,3 +3277,18 @@ export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
+export * from "./types/teams.js";
+export * from "./validators/teams.js";
+export {
+  ENVIRONMENT_ACCESS_SUBJECT_TYPES,
+  type EnvironmentAccessMember,
+  type EnvironmentAccessSubjectType,
+} from "./types/environment.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES } from "./types/project.js";
+export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
+export {
+  TOOL_CONNECTION_INSTALL_TARGET_TYPES,
+  CONNECTION_GRANT_KINDS,
+  CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
+} from "./types/tool-access.js";
+export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";

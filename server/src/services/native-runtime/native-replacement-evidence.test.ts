@@ -106,6 +106,21 @@ describe("evidence-based replacement", () => {
       cause: "context_window_exhausted",
       nextAction: expect.stringMatching(/session has been reset/i),
     });
+
+    expect(
+      decideNativeReplacement({
+        ...safe,
+        attempts: 1,
+        contextWindowExhausted: {
+          resumedPriorSession: false,
+          providerToolWorkStarted: true,
+        },
+      }),
+    ).toMatchObject({
+      allowed: false,
+      cause: "context_window_exhausted",
+      nextAction: expect.stringMatching(/filled up after work started/i),
+    });
   });
 
   it("stops without looping when a fresh session exhausts context or the single fresh retry already ran", () => {

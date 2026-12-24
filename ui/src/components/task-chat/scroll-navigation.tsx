@@ -2,7 +2,13 @@ import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { type ThreadScrollAnchor, threadScrollAnchorDelta } from "./scroll-anchor";
 import { createContext, useContext } from "react";
 
-export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string; pathname?: string } | null>(null);
+export const TaskChatScrollNavigation = createContext<{
+  key: string;
+  restore: boolean;
+  hash: string;
+  pathname?: string;
+  startAtTitle?: boolean;
+} | null>(null);
 export const TaskChatScrollReady = createContext(true);
 
 /** Decision links name the conversation anchor separately from the artifact. */
@@ -28,7 +34,7 @@ export function taskChatScrollEntry(location: { key: string; hash: string; pathn
 
 // Scoped to browser-history entries, not issues: opening the same task from a
 // new Inbox click starts at latest, while Back restores the previous reading.
-const positions = new Map<string, { top: number; anchor: ThreadScrollAnchor | null; followBottom: boolean }>();
+const positions = new Map<string, { top: number; anchor: ThreadScrollAnchor | null; followBottom: boolean; startAtTitle: boolean }>();
 
 export function useTaskChatScrollNavigation() {
   const navigation = useContext(TaskChatScrollNavigation);
@@ -36,16 +42,20 @@ export function useTaskChatScrollNavigation() {
   // Native hash links can reuse React Router's history key. Keep those entries
   // separate so their POP event does not restore the previous hash's position.
   const positionKey = navigation ? JSON.stringify([navigation.key, navigation.hash]) : null;
+  const saved = navigation?.restore && positionKey ? positions.get(positionKey) : undefined;
+  const startAtTitle = saved
+    ? saved.startAtTitle && !saved.followBottom
+    : Boolean(navigation?.startAtTitle && !navigation.hash && !navigation.restore);
   return {
+    startAtTitle,
     key: navigation?.key,
     hash: navigation?.hash,
     pathname: navigation?.pathname,
     ready,
-    hasSavedPosition: Boolean(navigation?.restore && positionKey && positions.has(positionKey)),
+    hasSavedPosition: Boolean(saved),
     initialPosition(root: Element, viewportTop: number, scrollTop: number, options?: { restore?: boolean }): number | null {
       if (!navigation) return null;
-      if (options?.restore !== false && navigation.restore && positionKey && positions.has(positionKey)) {
-        const saved = positions.get(positionKey)!;
+      if (options?.restore !== false && saved) {
         // A saved pixel offset goes stale when rotation changes text wrapping.
         // Bottom-follow needs no row measurements, even across navigation.
         if (saved.followBottom) return Math.max(0, root.scrollHeight - root.clientHeight);
@@ -59,11 +69,11 @@ export function useTaskChatScrollNavigation() {
         const target = id ? document.getElementById(id) : null;
         if (target && root.contains(target)) return scrollTop + target.getBoundingClientRect().top - viewportTop;
       }
-      return null;
+      return startAtTitle ? 0 : null;
     },
     remember(top: number, anchor: ThreadScrollAnchor | null, followBottom: boolean) {
       if (!positionKey || !ready) return;
-      positions.set(positionKey, { top, anchor, followBottom });
+      positions.set(positionKey, { top, anchor, followBottom, startAtTitle });
       if (positions.size > 100) positions.delete(positions.keys().next().value!);
     },
   };

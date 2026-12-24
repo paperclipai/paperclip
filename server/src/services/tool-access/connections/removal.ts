@@ -10,7 +10,7 @@ import { publishActivity } from "../../activity-log.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
 import { abandonedInvocationSql } from "./tool-invocation-liveness.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { actorBinding, connectionActorUserId } from "../actor.js";
 import { deleteConnectionIntentPolicies } from "../connection-intent-policies.js";
 import { stageSlackCloudEnrollmentIntent } from "../../chat-channels/slack/cloud-enrollment.js";

@@ -120,7 +120,8 @@ import * as sentry from "../sentry.js";
 import { HttpError } from "../errors.js";
 import { githubConnectionEventService } from "../services/github-connection-events.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
-import { invalidatePaperclipCloudConnectorCapabilities, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/oauth-broker-types.js";
+import type { WebhookBrokerConnector } from "../services/webhook-broker-plugin.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TOOL_ACCESS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -218,7 +219,7 @@ function fakeGmailConnector(
 function fakeGitHubConnector(
   companyId: string,
   subject: string,
-): PaperclipCloudConnector {
+): PaperclipCloudConnector & Pick<WebhookBrokerConnector, "leaseEvents" | "acknowledgeEvents"> {
   const credentials = {
     v: 1 as const,
     accessToken: "ghu_non_expiring_access_token",
@@ -247,7 +248,7 @@ function fakeGitHubConnector(
     setWebhookBinding: vi.fn(async () => undefined),
     leaseEvents: vi.fn(async () => null),
     acknowledgeEvents: vi.fn(async () => 0),
-  } satisfies Partial<PaperclipCloudConnector> as unknown as PaperclipCloudConnector;
+  } as unknown as PaperclipCloudConnector & Pick<WebhookBrokerConnector, "leaseEvents" | "acknowledgeEvents">;
 }
 
 function createToolGatewayService(
@@ -8144,57 +8145,43 @@ describeEmbeddedPostgres("tool access service", () => {
       expect(JSON.stringify(getConnectableAppDefinition(slug))).toBe(definitionBefore);
   });
 
-  it.each(GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS.filter(googleWorkspaceProfileWithinSubmittedScopes))("connects advertised Workspace %s with a Cloud-delivered environment identity", async (profile) => {
+  it.each(GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS.filter(googleWorkspaceProfileWithinSubmittedScopes))("connects advertised Workspace %s through an OAuth broker connector", async (profile) => {
     const slug = GOOGLE_WORKSPACE_CONNECTOR_PROFILES[profile].appSlug;
     const methodKey = getConnectableAppDefinition(slug)!.methods.find((method) => method.connectorProfile === profile)!.key;
     const company = await createCompany(db);
     const userId = `cloud-workspace-${randomUUID()}`;
     await grantBoardUser(db, company.id, userId, [], "owner");
-    const signing = generateKeyPairSync("ed25519");
-    const sealing = generateKeyPairSync("x25519");
     vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "https://tenant.paperclip.app");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://my.paperclip.app");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "production");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "inst-cloud-workspace-regression");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", sealing.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
-    invalidatePaperclipCloudConnectorCapabilities();
-    const cloudRequest = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
-      const signed = JSON.parse(String(init?.body)).request as string;
-      const claims = JSON.parse(Buffer.from(signed.split(".")[1]!, "base64url").toString());
-      expect(claims).toMatchObject({ iss: "inst-cloud-workspace-regression", env: "production" });
-      if (String(url) === "https://my.paperclip.app/v1/connector/instance-status") {
-        expect(claims.op).toBe("status");
-        return Response.json({ active: true, status: "active", profiles: [profile] });
-      }
-      expect(String(url)).toBe("https://my.paperclip.app/v1/connector/sessions");
-      expect(claims).toMatchObject({
-        op: "session", prf: profile, cid: company.id, sub: userId,
-        ruri: "https://tenant.paperclip.app/api/tools/oauth/cloud-connector/callback",
+    const connector = fakeGmailConnector(company.id, userId);
+    connector.getCapabilities = vi.fn(async () => [profile]);
+    connector.startAuthorization = vi.fn(async (input) => {
+      expect(input).toMatchObject({
+        profile,
+        companyId: company.id,
+        subject: userId,
+        returnUri: "https://tenant.paperclip.app/api/tools/oauth/cloud-connector/callback",
       });
-      return Response.json({
-        confirmationUrl: "https://my.paperclip.app/connections/confirm?id=test-workspace-session",
+      return {
+        authorizationUrl: "https://my.paperclip.app/connections/confirm?id=test-workspace-session",
         expiresAt: new Date(Date.now() + 600_000).toISOString(),
-      });
+      };
     });
-    try {
-      const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, {
-        deploymentMode: "authenticated", deploymentExposure: "public",
-      });
-      const gallery = await request(app).get(`/api/companies/${company.id}/tools/gallery`);
-      expect(gallery.body.apps.find((entry: { slug: string }) => entry.slug === slug).methods
-        .map((method: { key: string }) => method.key)).toContain(methodKey);
-      const result = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`).send({
-        galleryKey: slug, connectionMethodKey: methodKey, grantKind: "user", name: `Cloud ${slug}`,
-        ...(profile === "workspace.all" ? { workspaceServices: GOOGLE_WORKSPACE_DEFAULT_SELECTION } : {}),
-      });
-      expect(result.status, JSON.stringify(result.body)).toBe(201);
-      expect(result.body.auth.startUrl).toBe("https://my.paperclip.app/connections/confirm?id=test-workspace-session");
-      expect(result.body.connection).toMatchObject({ credentialPolicy: "per_user", ownership: "platform_shared" });
-      expect(cloudRequest).toHaveBeenCalled();
-    } finally {
-      invalidatePaperclipCloudConnectorCapabilities();
-    }
+    const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, {
+      deploymentMode: "authenticated",
+      deploymentExposure: "public",
+      paperclipCloudConnector: connector,
+    });
+    const gallery = await request(app).get(`/api/companies/${company.id}/tools/gallery`);
+    expect(gallery.body.apps.find((entry: { slug: string }) => entry.slug === slug).methods
+      .map((method: { key: string }) => method.key)).toContain(methodKey);
+    const result = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`).send({
+      galleryKey: slug, connectionMethodKey: methodKey, grantKind: "user", name: `Cloud ${slug}`,
+      ...(profile === "workspace.all" ? { workspaceServices: GOOGLE_WORKSPACE_DEFAULT_SELECTION } : {}),
+    });
+    expect(result.status, JSON.stringify(result.body)).toBe(201);
+    expect(result.body.auth.startUrl).toBe("https://my.paperclip.app/connections/confirm?id=test-workspace-session");
+    expect(result.body.connection).toMatchObject({ credentialPolicy: "per_user", ownership: "platform_shared" });
+    expect(connector.startAuthorization).toHaveBeenCalledTimes(1);
   });
 
   it.each(GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS.flatMap((profile) =>
@@ -15023,22 +15010,14 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
-  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("rejects %s setup before creating credentials when memory connectors are disabled", async (provider) => {
+  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("always includes %s in the gallery even after legacy disable patches", async (provider) => {
     const company = await createCompany(db);
-    const service = createTestToolAccessService(db);
     await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
-    try {
-      const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
-      expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(false);
-      await expect(service.connectGalleryApp(company.id, { galleryKey: provider })).rejects.toMatchObject({ status: 403, details: { code: "memory_connectors_disabled" } });
-      expect(await db.select().from(toolConnections).where(eq(toolConnections.companyId, company.id))).toHaveLength(0);
-      expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id))).toHaveLength(0);
-    } finally {
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
-    }
+    const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
+    expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(true);
   });
 
-  it("rotates an existing Mem0 key while new memory setup is disabled", async () => {
+  it("rotates an existing Mem0 key", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     mockToolsList([{ name: "search_memories", annotations: { readOnlyHint: true } }]);
@@ -15046,15 +15025,10 @@ describeEmbeddedPostgres("tool access service", () => {
       galleryKey: "mem0", credentialValues: { "credentials.authorization": "old-key" },
     });
     await db.update(toolConnections).set({ status: "active" }).where(eq(toolConnections.id, connected.connectionId));
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
-    try {
-      const result = await service.reconnectGalleryApp(connected.connectionId, company.id,
-        { credentialValues: { "credentials.authorization": "new-key" } });
-      expect(result.connection.id).toBe(connected.connectionId);
-      expect(result.connection.healthStatus).toBe("ok");
-    } finally {
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
-    }
+    const result = await service.reconnectGalleryApp(connected.connectionId, company.id,
+      { credentialValues: { "credentials.authorization": "new-key" } });
+    expect(result.connection.id).toBe(connected.connectionId);
+    expect(result.connection.healthStatus).toBe("ok");
   });
 
   it("keeps active Cognee tools available during a transient Cloud probe outage", async () => {

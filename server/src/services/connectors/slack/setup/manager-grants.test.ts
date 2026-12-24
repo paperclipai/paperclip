@@ -66,7 +66,7 @@ afterEach(() => {
 });
 
 describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () => {
-  it("selects managed setup by default on Cloud stacks when PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED is unset", async () => {
+  it("stays automatic on Cloud stacks when only legacy PAPERCLIP_CLOUD_CONNECTOR_* env vars are set without an OAuth broker plugin", async () => {
     setEnv({
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-fixture",
       PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED: undefined,
@@ -77,7 +77,7 @@ describe("createSlackManagerGrants defaultMethod on Cloud vs self-hosted", () =>
       PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: rawPrivateKey("x25519"),
     });
     const grants = createSlackManagerGrants(minimalStore());
-    expect(await grants.defaultMethod()).toBe("managed");
+    expect(await grants.defaultMethod()).toBe("automatic");
   });
 
   it("stays automatic on self-hosted instances even when managed env flag is set", async () => {

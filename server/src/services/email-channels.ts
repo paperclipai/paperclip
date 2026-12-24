@@ -86,6 +86,7 @@ export type EmailActor = {
   agentId?: string;
   runId?: string;
   localImplicit?: boolean;
+  ignoreInstanceAdmin?: boolean;
 };
 export type EmailCredentialActor = EmailActor & {
   requester: SupportSessionActor | null;
@@ -524,15 +525,17 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             eq(companyMemberships.status, "active"),
           ),
         );
-      const [admin] = await db
-        .select()
-        .from(instanceUserRoles)
-        .where(
-          and(
-            eq(instanceUserRoles.userId, actor.userId),
-            eq(instanceUserRoles.role, "instance_admin"),
-          ),
-        );
+      const [admin] = actor.ignoreInstanceAdmin
+        ? []
+        : await db
+            .select()
+            .from(instanceUserRoles)
+            .where(
+              and(
+                eq(instanceUserRoles.userId, actor.userId),
+                eq(instanceUserRoles.role, "instance_admin"),
+              ),
+            );
       if (!membership || (membership.membershipRole === "viewer" && !admin))
         throw forbidden("User no longer has company write access");
     }

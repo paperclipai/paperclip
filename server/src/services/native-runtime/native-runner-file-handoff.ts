@@ -78,6 +78,14 @@ export interface NativeRunnerFileHandoffResult {
   readonly downloadPath: string;
 }
 
+export interface StagedNativeRunnerFileUpload {
+  readonly stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  readonly verifiedSha256: string;
+  readonly verifiedByteSize: number;
+  readonly verifiedContentType: string;
+  readonly cleanup: () => Promise<void>;
+}
+
 export interface PreparedNativeRunnerFileHandoff {
   readonly result: NativeRunnerFileHandoffResult;
   /**
@@ -1261,16 +1269,22 @@ async function assertCurrentBinding(
   return { statusVersion: context.issue.statusVersion };
 }
 
-export async function prepareNativeRunnerFileHandoff(input: {
-  readonly db: Db;
-  readonly binding: NativeRunnerFileHandoffBinding;
-  readonly verifiedFile: VerifiedWorkspaceFile;
-  readonly storage?: StorageService;
-}): Promise<PreparedNativeRunnerFileHandoff> {
-  const { statusVersion } = await assertCurrentBinding(input.db, input.binding);
-  const verified = input.verifiedFile;
-
-  const [existing] = await input.db
+export async function findExistingNativeRunnerFileHandoff(
+  db: Db,
+  binding: Pick<
+    NativeRunnerFileHandoffBinding,
+    "companyId" | "issueId" | "runId" | "agentId"
+  >,
+  verified: Pick<
+    VerifiedWorkspaceFile,
+    "filename" | "contentType" | "body" | "sha256"
+  >,
+): Promise<{
+  attachmentId: string;
+  commentId: string | null;
+  workProductId: string | null;
+} | null> {
+  const [existing] = await db
     .select({
       attachmentId: issueAttachments.id,
       commentId: issueAttachments.issueCommentId,
@@ -1281,26 +1295,26 @@ export async function prepareNativeRunnerFileHandoff(input: {
       assets,
       and(
         eq(assets.id, issueAttachments.assetId),
-        eq(assets.companyId, input.binding.companyId),
+        eq(assets.companyId, binding.companyId),
       ),
     )
     .leftJoin(
       issueWorkProducts,
       and(
-        eq(issueWorkProducts.companyId, input.binding.companyId),
-        eq(issueWorkProducts.issueId, input.binding.issueId),
+        eq(issueWorkProducts.companyId, binding.companyId),
+        eq(issueWorkProducts.issueId, binding.issueId),
         eq(issueWorkProducts.type, "artifact"),
         eq(issueWorkProducts.provider, "paperclip"),
         sql`${issueWorkProducts.externalId} = ${issueAttachments.id}::text`,
-        eq(issueWorkProducts.createdByRunId, input.binding.runId),
+        eq(issueWorkProducts.createdByRunId, binding.runId),
       ),
     )
     .where(
       and(
-        eq(issueAttachments.companyId, input.binding.companyId),
-        eq(issueAttachments.issueId, input.binding.issueId),
-        eq(issueAttachments.originatingRunId, input.binding.runId),
-        eq(assets.createdByAgentId, input.binding.agentId),
+        eq(issueAttachments.companyId, binding.companyId),
+        eq(issueAttachments.issueId, binding.issueId),
+        eq(issueAttachments.originatingRunId, binding.runId),
+        eq(assets.createdByAgentId, binding.agentId),
         eq(assets.originalFilename, verified.filename),
         eq(assets.contentType, verified.contentType),
         eq(assets.byteSize, verified.body.length),
@@ -1309,6 +1323,59 @@ export async function prepareNativeRunnerFileHandoff(input: {
     )
     .orderBy(issueAttachments.createdAt, issueAttachments.id)
     .limit(1);
+  return existing ?? null;
+}
+
+export async function stageNativeRunnerFileHandoff(input: {
+  readonly binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId">;
+  readonly verifiedFile: VerifiedWorkspaceFile;
+  readonly storage?: StorageService;
+}): Promise<StagedNativeRunnerFileUpload> {
+  const storage = input.storage ?? getStorageService();
+  const verified = input.verifiedFile;
+  const stored = await storage.putFile({
+    companyId: input.binding.companyId,
+    namespace: `issues/${input.binding.issueId}`,
+    originalFilename: verified.filename,
+    contentType: verified.contentType,
+    body: verified.body,
+  });
+  if (
+    stored.byteSize !== verified.body.length ||
+    stored.sha256.toLowerCase() !== verified.sha256 ||
+    stored.contentType !== verified.contentType
+  ) {
+    await storage
+      .deleteObject(input.binding.companyId, stored.objectKey)
+      .catch(() => undefined);
+    throw new Error("paperclip_runner_file_handoff_storage_mismatch");
+  }
+  return {
+    stored,
+    verifiedSha256: verified.sha256,
+    verifiedByteSize: verified.body.length,
+    verifiedContentType: verified.contentType,
+    cleanup: async () => {
+      await storage.deleteObject(input.binding.companyId, stored.objectKey);
+    },
+  };
+}
+
+export async function prepareNativeRunnerFileHandoff(input: {
+  readonly db: Db;
+  readonly binding: NativeRunnerFileHandoffBinding;
+  readonly verifiedFile: VerifiedWorkspaceFile;
+  readonly storage?: StorageService;
+  readonly stagedUpload?: StagedNativeRunnerFileUpload;
+}): Promise<PreparedNativeRunnerFileHandoff> {
+  const { statusVersion } = await assertCurrentBinding(input.db, input.binding);
+  const verified = input.verifiedFile;
+
+  const existing = await findExistingNativeRunnerFileHandoff(
+    input.db,
+    input.binding,
+    verified,
+  );
 
   if (existing?.commentId) {
     if (!existing.workProductId) {
@@ -1355,14 +1422,28 @@ export async function prepareNativeRunnerFileHandoff(input: {
     };
   }
 
-  const storage = input.storage ?? getStorageService();
-  const stored = await storage.putFile({
-    companyId: input.binding.companyId,
-    namespace: `issues/${input.binding.issueId}`,
-    originalFilename: verified.filename,
-    contentType: verified.contentType,
-    body: verified.body,
-  });
+  const callerOwnsStagedUpload = Boolean(input.stagedUpload);
+  let storage: StorageService | null = null;
+  let stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  if (input.stagedUpload) {
+    if (
+      input.stagedUpload.verifiedByteSize !== verified.body.length ||
+      input.stagedUpload.verifiedSha256 !== verified.sha256 ||
+      input.stagedUpload.verifiedContentType !== verified.contentType
+    ) {
+      throw new Error("paperclip_runner_file_handoff_storage_mismatch");
+    }
+    stored = input.stagedUpload.stored;
+  } else {
+    storage = input.storage ?? getStorageService();
+    stored = await storage.putFile({
+      companyId: input.binding.companyId,
+      namespace: `issues/${input.binding.issueId}`,
+      originalFilename: verified.filename,
+      contentType: verified.contentType,
+      body: verified.body,
+    });
+  }
   try {
     if (
       stored.byteSize !== verified.body.length ||
@@ -1428,14 +1509,18 @@ export async function prepareNativeRunnerFileHandoff(input: {
         ],
         scheduledWakeIds: [],
       },
-      rollbackDefinitePreCommitFailure: async () => {
-        await storage.deleteObject(input.binding.companyId, stored.objectKey);
-      },
+      rollbackDefinitePreCommitFailure: callerOwnsStagedUpload
+        ? null
+        : async () => {
+            await storage!.deleteObject(input.binding.companyId, stored.objectKey);
+          },
     };
   } catch (error) {
-    await storage
-      .deleteObject(input.binding.companyId, stored.objectKey)
-      .catch(() => undefined);
+    if (!callerOwnsStagedUpload && storage) {
+      await storage
+        .deleteObject(input.binding.companyId, stored.objectKey)
+        .catch(() => undefined);
+    }
     throw error;
   }
 }

@@ -51,7 +51,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "github-copilot",
   "discord",
   "speko",
-  "microsoft-teams",
+  "microsoft-teams-bot",
   "telegram",
   "imessage-photon",
   "trello",

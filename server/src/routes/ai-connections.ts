@@ -43,6 +43,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
+import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 /** Agent API calls inherit authenticated run identity, never the agent's own ID. */
@@ -198,19 +199,47 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   router.post("/companies/:companyId/ai-connections/local/attempts", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/attempts", { personal: true }), validate(localAiLoginStartSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const { restart, ...intent } = localAiLoginStartSchema.parse(req.body);
-    assertLocalLoginAvailable(intent.provider);
-    const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
-    res.setHeader("Cache-Control", "no-store");
-    const attempt = await localLogin.start(companyId, userId, intent, restart, connectionRequestContext(req));
-    res.status(201).json({ ...attempt, ...await aiLoginUserAction(db, req, companyId, attempt.sessionId) });
+    try {
+      assertLocalLoginAvailable(intent.provider);
+      const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
+      res.setHeader("Cache-Control", "no-store");
+      const attempt = await localLogin.start(companyId, userId, intent, restart, connectionRequestContext(req));
+      res.status(201).json({ ...attempt, ...await aiLoginUserAction(db, req, companyId, attempt.sessionId) });
+    } catch (error) {
+      emitConnectionError({
+        companyId,
+        userId: responsibleUserForAiRequest(req),
+        connectorKind: "ai_model",
+        connectorKey: intent.provider,
+        authMethod: "local_login",
+        stage: "start",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "local_login_start_failed"),
+      });
+      throw error;
+    }
   });
   router.post("/companies/:companyId/ai-connections/local/check", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/check", { personal: true }), validate(localAiConnectionSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const { localSessionId, ...intent } = localAiConnectionSchema.parse(req.body);
-    assertLocalLoginAvailable(intent.provider);
-    const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
-    res.setHeader("Cache-Control", "no-store");
-    res.json(await localLogin.check(companyId, userId, intent, localSessionId));
+    try {
+      assertLocalLoginAvailable(intent.provider);
+      const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
+      res.setHeader("Cache-Control", "no-store");
+      res.json(await localLogin.check(companyId, userId, intent, localSessionId));
+    } catch (error) {
+      emitConnectionError({
+        companyId,
+        userId: responsibleUserForAiRequest(req),
+        connectorKind: "ai_model",
+        connectorKey: intent.provider,
+        authMethod: "local_login",
+        stage: "verify",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "local_login_check_failed"),
+      });
+      throw error;
+    }
   });
   router.delete("/companies/:companyId/ai-connections/local/attempts/:sessionId", managementGuard("connections:configure", "DELETE /companies/:companyId/ai-connections/local/attempts/:sessionId", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
@@ -228,10 +257,24 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       throw unprocessable("Server-host subscription sign-in is unavailable on this hosted instance. Choose a supported sign-in environment or use an API key.");
     }
     const id = z.string().uuid().parse(req.params.sessionId);
-    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, localAiLoginCodeSchema.parse(req.body.browserCode), {
-      allowLocalProviders: localLoginAvailable(),
-      allowHostedGoogle: hostedGoogleLoginAvailable(),
-    });
+    try {
+      await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, localAiLoginCodeSchema.parse(req.body.browserCode), {
+        allowLocalProviders: localLoginAvailable(),
+        allowHostedGoogle: hostedGoogleLoginAvailable(),
+      });
+    } catch (error) {
+      emitConnectionError({
+        companyId,
+        userId: getActorInfo(req).actorId,
+        connectorKind: "ai_model",
+        connectorKey: "unknown",
+        authMethod: "local_login",
+        stage: "callback",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "local_login_code_failed"),
+      });
+      throw error;
+    }
     res.json({ ok: true });
   });
   router.get("/companies/:companyId/ai-connections", managementGuard("connections:read", "GET /companies/:companyId/ai-connections", { personal: true }), async (req, res) => {
@@ -395,48 +438,64 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         throw unprocessable(
           "Use the existing provider sign-in flow to connect a subscription",
         );
-      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
-        method: input.method,
-        provider: input.provider,
-        routing: input.routing,
-      });
-      const attemptStartedAt = new Date();
-      let effectiveInput = input;
-      if (input.routing?.kind === "plugin") {
-        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!);
-        if (input.routing.protocol !== resolved.descriptor.protocol) {
-          throw unprocessable(`The ${resolved.descriptor.name} provider requires the ${resolved.descriptor.protocol} protocol.`);
-        }
-        effectiveInput = {
-          ...input,
-          routing: {
-            kind: "plugin",
-            pluginKey: resolved.plugin.pluginKey,
-            protocol: resolved.descriptor.protocol,
-            auth: "bearer",
-            ...(resolved.descriptor.harnesses ? { harnesses: resolved.descriptor.harnesses } : {}),
-            models: resolved.catalog.models.map((model) => ({ id: model.id, label: model.label })),
-          },
-        };
-      } else if (input.provider === "github") {
-        if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
-        await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
-      } else if (input.routing?.kind === "youcom-inference") {
-        const models = await loadYouComModels(input.apiKey!);
-        effectiveInput = { ...input, routing: { ...input.routing, models } };
-      } else if (input.routing?.kind === "boundless") {
-        await validateAiApiKey("boundless", input.apiKey!, undefined, { region: input.routing.region });
-      } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
-      const result = await service.save(
-        companyId,
-        userId,
-        effectiveInput,
-        effectiveInput.apiKey ?? "",
-        undefined,
-        attemptStartedAt,
-        connectionRequestContext(req),
-      );
-      res.status(201).json(result);
+      let stage: "verify" | "save" = "verify";
+      try {
+        await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+          method: input.method,
+          provider: input.provider,
+          routing: input.routing,
+        });
+        const attemptStartedAt = new Date();
+        let effectiveInput = input;
+        if (input.routing?.kind === "plugin") {
+          const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!);
+          if (input.routing.protocol !== resolved.descriptor.protocol) {
+            throw unprocessable(`The ${resolved.descriptor.name} provider requires the ${resolved.descriptor.protocol} protocol.`);
+          }
+          effectiveInput = {
+            ...input,
+            routing: {
+              kind: "plugin",
+              pluginKey: resolved.plugin.pluginKey,
+              protocol: resolved.descriptor.protocol,
+              auth: "bearer",
+              ...(resolved.descriptor.harnesses ? { harnesses: resolved.descriptor.harnesses } : {}),
+              models: resolved.catalog.models.map((model) => ({ id: model.id, label: model.label })),
+            },
+          };
+        } else if (input.provider === "github") {
+          if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
+          await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
+        } else if (input.routing?.kind === "youcom-inference") {
+          const models = await loadYouComModels(input.apiKey!);
+          effectiveInput = { ...input, routing: { ...input.routing, models } };
+        } else if (input.routing?.kind === "boundless") {
+          await validateAiApiKey("boundless", input.apiKey!, undefined, { region: input.routing.region });
+        } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
+        stage = "save";
+        const result = await service.save(
+          companyId,
+          userId,
+          effectiveInput,
+          effectiveInput.apiKey ?? "",
+          undefined,
+          attemptStartedAt,
+          connectionRequestContext(req),
+        );
+        res.status(201).json(result);
+      } catch (error) {
+        emitConnectionError({
+          companyId,
+          userId,
+          connectorKind: "ai_model",
+          connectorKey: input.provider,
+          authMethod: "api_key",
+          stage,
+          flow: "connections",
+          ...classifyServerConnectionError(error, stage === "verify" ? "api_key_validation_failed" : "api_key_save_failed"),
+        });
+        throw error;
+      }
     },
   );
   router.post(
@@ -445,13 +504,27 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     async (req, res) => {
       const companyId = req.params.companyId as string;
       const { localSessionId, ...input } = localAiConnectionSchema.parse(req.body);
-      assertLocalLoginAvailable(input.provider);
-      const userId = await assertAiConnectionCreateAccess(db, req, companyId, input);
-      res.setHeader("Cache-Control", "no-store");
-      if (!localSessionId) throw unprocessable(input.provider === "xai"
-        ? "Start local sign-in for this connection before connecting."
-        : "Start browser sign-in for this connection before connecting.");
-      res.status(201).json(await localLogin.complete(companyId, userId, localSessionId, input, connectionRequestContext(req)));
+      try {
+        assertLocalLoginAvailable(input.provider);
+        const userId = await assertAiConnectionCreateAccess(db, req, companyId, input);
+        res.setHeader("Cache-Control", "no-store");
+        if (!localSessionId) throw unprocessable(input.provider === "xai"
+          ? "Start local sign-in for this connection before connecting."
+          : "Start browser sign-in for this connection before connecting.");
+        res.status(201).json(await localLogin.complete(companyId, userId, localSessionId, input, connectionRequestContext(req)));
+      } catch (error) {
+        emitConnectionError({
+          companyId,
+          userId: responsibleUserForAiRequest(req),
+          connectorKind: "ai_model",
+          connectorKey: input.provider,
+          authMethod: "local_login",
+          stage: "finalize",
+          flow: "connections",
+          ...classifyServerConnectionError(error, "local_login_complete_failed"),
+        });
+        throw error;
+      }
     },
   );
   router.put(
