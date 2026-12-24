@@ -154,7 +154,8 @@ export function derivePausedAgentBanner(
   if (!agents) {
     if (
       summaryAgents &&
-      summaryAgents.paused > 0 &&
+      summaryAgents.setupPaused !== undefined &&
+      summaryAgents.paused - summaryAgents.setupPaused > 0 &&
       summaryAgents.active === 0 &&
       summaryAgents.running === 0 &&
       summaryAgents.error === 0
@@ -331,13 +332,15 @@ export function Dashboard() {
     queryKey: activityQueryKey,
     enabled: !!selectedCompanyId,
   });
-  const { data: activity, dataUpdatedAt: activityUpdatedAt } = useQuery({
+  const activityQuery = useQuery({
     queryKey: activityQueryKey,
     queryFn: () => activityApi.list(selectedCompanyId!, { limit: DASHBOARD_ACTIVITY_LIMIT }),
     enabled: !!selectedCompanyId,
     staleTime: DASHBOARD_HOT_PATH_STALE_MS,
     refetchOnWindowFocus: false,
   });
+  const { data: activity, dataUpdatedAt: activityUpdatedAt } = activityQuery;
+  const activityView = useQueryView(activityQuery);
   usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
 
   const { data: issues } = useQuery({
@@ -724,12 +727,22 @@ export function Dashboard() {
 
           <div className={uiStyle("grid md:grid-cols-2 gap-4", "dashboard-recent-lists grid gap-4")}>
             {/* Recent Activity */}
-            {(activity === undefined || recentActivity.length > 0) && (
+            {(
+              (activity === undefined && (activityQuery.isLoading || activityView.kind === "reconnecting" || activityView.kind === "error")) ||
+              recentActivity.length > 0
+            ) && (
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
                   Recent Activity
                 </h3>
-                {activity === undefined ? (
+                {activity === undefined && activityView.kind === "error" ? (
+                  <QueryErrorState
+                    error={activityView.error}
+                    action="load recent activity"
+                    onRetry={activityView.retry}
+                    retrying={activityView.isFetching}
+                  />
+                ) : activity === undefined ? (
                   <Card
                     data-testid="dashboard-recent-activity-skeleton"
                     className="@container block py-0 divide-y divide-border overflow-hidden"

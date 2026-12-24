@@ -494,6 +494,7 @@ describe("Settings pages content readiness", () => {
     await renderElement(<CompanySettings />);
     await vi.waitFor(() => {
       expect(container.querySelector('[data-testid="company-emergency-stop-skeleton"]')).not.toBeNull();
+      expect(container.querySelectorAll('[data-testid="company-emergency-stop-skeleton-row"]')).toHaveLength(5);
     });
 
     await act(async () => {

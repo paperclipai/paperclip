@@ -667,6 +667,37 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
     });
   });
 
+  it("replaces the Recent Activity skeleton with a retryable error state when activity fails to load", async () => {
+    api.dashboardSummary.mockResolvedValue({
+      agents: { active: 1, running: 0, paused: 0, error: 0, setupPaused: 0 },
+      tasks: { open: 1, inProgress: 0, blocked: 0, done: 0 },
+      costs: { monthSpendCents: 0, monthBudgetCents: 0, monthUtilizationPercent: 0 },
+      pendingApprovals: 0,
+      budgets: { activeIncidents: 0, pausedAgents: 0, pausedProjects: 0, pendingApprovals: 0 },
+      runActivity: [],
+    });
+    api.liveRuns.mockResolvedValue([]);
+    api.listAgents.mockResolvedValue([{ id: "agent-1", name: "Alpha", status: "idle", pauseReason: null }]);
+    api.listCompactIssues.mockResolvedValue([]);
+    api.issueSummaries.mockResolvedValue([]);
+    api.listProjects.mockResolvedValue([]);
+    api.listUserDirectory.mockResolvedValue([]);
+    api.listActivity.mockRejectedValue(new Error("activity unavailable"));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="dashboard-recent-activity-skeleton"]')).toBeNull();
+      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+    });
+  });
+
   it("renders skeleton cards in ActiveAgentsPanel while liveRuns is loading instead of flashing the empty state", async () => {
     let resolveRuns!: (value: LiveRunForIssue[]) => void;
     api.liveRuns.mockReturnValue(new Promise<LiveRunForIssue[]>((resolve) => { resolveRuns = resolve; }));

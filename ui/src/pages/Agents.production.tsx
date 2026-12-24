@@ -201,6 +201,7 @@ export function Agents() {
   const {
     agentsQuery,
     orgTreeQuery,
+    environmentsQuery,
     builtInAgentsEnabled,
     builtInAgents,
     environments,
@@ -286,9 +287,16 @@ export function Agents() {
     return <EmptyState icon={Bot} message="Select a company to view agents." />;
   }
 
+  const environmentsLoading = environments === undefined && environmentsQuery.isLoading;
   // Keep a loaded list on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  if (isLoading || agentsView.kind === "reconnecting") {
+  // Also wait for initial environments so single-env and multi-env rows paint
+  // with their final height instead of collapsing or expanding after reveal.
+  if (
+    isLoading ||
+    agentsView.kind === "reconnecting" ||
+    (agentsView.kind !== "error" && environmentsLoading)
+  ) {
     return <PageSkeleton variant="list" />;
   }
   if (agentsView.kind === "error") {

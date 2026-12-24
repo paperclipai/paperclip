@@ -615,8 +615,9 @@ describe.each([
     expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
   });
 
-  it("does not render Loading environment rows while environments list is still pending (prevents single-env collapse shift)", async () => {
-    mockEnvironmentsList.mockReturnValue(new Promise(() => {}));
+  it("holds the list skeleton until environments settle so neither single-env nor multi-env rows shift height", async () => {
+    let resolveEnvironments!: (value: unknown[]) => void;
+    mockEnvironmentsList.mockReturnValue(new Promise((resolve) => { resolveEnvironments = resolve; }));
 
     root = createRoot(container);
     await act(async () => {
@@ -628,6 +629,20 @@ describe.each([
     });
     await flush();
 
+    // While /environments is pending, rows must not render prematurely with or without environment lines.
     expect(container.textContent).not.toContain("Loading environment");
+    expect(container.textContent).not.toContain("Ada");
+
+    // Once a delayed multi-environment response arrives, rows paint once with their environment details.
+    await act(async () => {
+      resolveEnvironments([
+        { id: "env-1", name: "Remote Sandbox", driver: "daytona" },
+        { id: "env-2", name: "Secondary Host", driver: "ssh" },
+      ]);
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Ada");
+    expect(container.textContent).toContain("Remote Sandbox");
   });
 });
