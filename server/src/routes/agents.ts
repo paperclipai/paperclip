@@ -13,6 +13,7 @@ import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import { assertAgentAuthorizedSecretRefs } from "../services/agent-secret-bindings.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
@@ -4976,6 +4977,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (req.actor.type === "agent" && rollbackAdapterConfig.homeMode !== asRecord(existing.adapterConfig)?.homeMode)
       throw forbidden("Only an operator can configure Runner homeMode.");
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
+    if (req.actor.type === "agent") {
+      await assertAgentAuthorizedSecretRefs(db, {
+        companyId: existing.companyId,
+        callerAgentId: req.actor.agentId,
+        nextAdapterConfig: rollbackAdapterConfig,
+        existingTargetAdapterConfig: existing.adapterConfig,
+      });
+    }
     assertNoAgentProcessAdapterMutation(
       req,
       rollbackAdapterType,
@@ -5216,6 +5225,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     );
     assertNoAgentAdapterConfigMutation(req, rawHireAdapterConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType, rawHireAdapterConfig, await callerUsesAiConnectionPool(req, companyId));
+    if (req.actor.type === "agent") {
+      await assertAgentAuthorizedSecretRefs(db, {
+        companyId,
+        callerAgentId: req.actor.agentId,
+        nextAdapterConfig: rawHireAdapterConfig,
+      });
+    }
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType, Object.keys(rawHireAdapterConfig).length > 0);
     const authInheritance = await applyHiringAgentAuthInheritance(
       req,
@@ -5586,6 +5602,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     );
     assertNoAgentAdapterConfigMutation(req, rawCreateAdapterConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType, rawCreateAdapterConfig, await callerUsesAiConnectionPool(req, companyId));
+    if (req.actor.type === "agent") {
+      await assertAgentAuthorizedSecretRefs(db, {
+        companyId,
+        callerAgentId: req.actor.agentId,
+        nextAdapterConfig: rawCreateAdapterConfig,
+      });
+    }
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType, Object.keys(rawCreateAdapterConfig).length > 0);
     const requestedAdapterConfig = applyCodexLocalKeyIsolation(
       companyId,
@@ -6494,6 +6517,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
           false,
           rawEffectiveAdapterConfig,
         );
+        if (req.actor.type === "agent") {
+          await assertAgentAuthorizedSecretRefs(db, {
+            companyId: existing.companyId,
+            callerAgentId: req.actor.agentId,
+            nextAdapterConfig: rawEffectiveAdapterConfig,
+            existingTargetAdapterConfig: existingAdapterConfig,
+          });
+        }
       }
       const existingRunnerProvider =
         existing.adapterType === "paperclip_runner"

@@ -616,6 +616,7 @@ replaceConnectionGrantMembers: async (
       await assertSecretRefs(
         connection.companyId,
         input.credentialSecretRefs ?? [],
+        { actor },
       );
       const binding = actorBinding(actor);
       const grant = await db.transaction(async (tx) => {

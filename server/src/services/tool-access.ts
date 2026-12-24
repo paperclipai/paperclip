@@ -3042,6 +3042,10 @@ export function toolAccessService(
           },
           actorForSecret(actor),
         );
+        await db
+          .update(companySecrets)
+          .set({ systemPurpose: "connection_oauth" })
+          .where(and(eq(companySecrets.id, secret.id), eq(companySecrets.companyId, companyId)));
         createdSecretIds.push(secret.id);
         credentialSecretRefs.push({
           secretId: secret.id,
@@ -3132,10 +3136,17 @@ export function toolAccessService(
         }
       }
 
-      await assertSecretRefs(companyId, [
-        ...credentialRefs,
-        ...credentialSecretRefs,
-      ]);
+      await assertSecretRefs(
+        companyId,
+        [...credentialRefs, ...credentialSecretRefs],
+        {
+          actor,
+          existingSecretIds: [
+            ...createdSecretIds,
+            ...retainedCredentialSecretRefs.map((ref) => ref.secretId),
+          ],
+        },
+      );
       // An explicit reconnect revives the archived connection it names, and a
       // resumed draft keeps its row. Everything else inserts a fresh row.
       // A personal credential never becomes the connection's shared secret: the
@@ -5688,10 +5699,14 @@ export function toolAccessService(
       // Validate company-scoped references before touching a caller-supplied
       // network endpoint. Besides failing fast, this keeps cross-company
       // authorization errors from being masked by DNS or SSRF validation.
-      await assertSecretRefs(companyId, [
-        ...(input.credentialRefs ?? []),
-        ...(input.credentialSecretRefs ?? []),
-      ]);
+      await assertSecretRefs(
+        companyId,
+        [
+          ...(input.credentialRefs ?? []),
+          ...(input.credentialSecretRefs ?? []),
+        ],
+        { actor },
+      );
       await assertSecretsIssuedForAddress(db, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
@@ -5838,10 +5853,20 @@ export function toolAccessService(
       await assertGoogleSheetsSpreadsheetOwnership(existing.companyId, config, {
         excludeConnectionId: existing.id,
       });
-      await assertSecretRefs(existing.companyId, [
-        ...(input.credentialRefs ?? existing.credentialRefs),
-        ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
-      ]);
+      await assertSecretRefs(
+        existing.companyId,
+        [
+          ...(input.credentialRefs ?? existing.credentialRefs),
+          ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
+        ],
+        {
+          managementContext,
+          existingSecretIds: [
+            ...existing.credentialRefs.map((ref) => ref.secretId),
+            ...existing.credentialSecretRefs.map((ref) => ref.secretId),
+          ],
+        },
+      );
       await managementContext?.reauthorize();
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
       const write = async (database: Db) => database

@@ -1,4 +1,7 @@
+import { and, eq, inArray } from "drizzle-orm";
+import { agents, companySecretBindings, type Db } from "@paperclipai/db";
 import { envBindingSchema, type SecretProjectionClass, type SecretVersionSelector } from "@paperclipai/shared";
+import { forbidden } from "../errors.js";
 
 interface AgentSecretBindingSyncService {
   syncSecretRefsForTarget?: (
@@ -172,4 +175,65 @@ export async function syncAgentAdapterEnvBindings(input: {
     { targetType: "agent", targetId: input.agentId },
     envValue,
   );
+}
+
+/**
+ * Ensures an agent caller only introduces company `secret_ref` bindings that it
+ * already holds (via active agent secret bindings or its own persisted
+ * adapterConfig) or that are already bound on the target agent.
+ */
+export async function assertAgentAuthorizedSecretRefs(
+  db: Db,
+  input: {
+    companyId: string;
+    callerAgentId: string | null | undefined;
+    nextAdapterConfig: unknown;
+    existingTargetAdapterConfig?: unknown;
+  },
+): Promise<void> {
+  const requestedSecretIds = [...new Set(collectSecretRefs(input.nextAdapterConfig).map((ref) => ref.secretId))];
+  if (requestedSecretIds.length === 0) return;
+
+  const existingTargetSecretIds = new Set(
+    collectSecretRefs(input.existingTargetAdapterConfig).map((ref) => ref.secretId),
+  );
+  const newlyBoundSecretIds = requestedSecretIds.filter((id) => !existingTargetSecretIds.has(id));
+  if (newlyBoundSecretIds.length === 0) return;
+
+  if (!input.callerAgentId) {
+    throw forbidden(
+      "Agents cannot bind company secrets they are not granted; submit a secret proposal for board approval instead.",
+    );
+  }
+
+  const [bindingRows, callerRows] = await Promise.all([
+    db
+      .select({ secretId: companySecretBindings.secretId })
+      .from(companySecretBindings)
+      .where(
+        and(
+          eq(companySecretBindings.companyId, input.companyId),
+          eq(companySecretBindings.targetType, "agent"),
+          eq(companySecretBindings.targetId, input.callerAgentId),
+          inArray(companySecretBindings.secretId, newlyBoundSecretIds),
+        ),
+      ),
+    db
+      .select({ adapterConfig: agents.adapterConfig })
+      .from(agents)
+      .where(and(eq(agents.id, input.callerAgentId), eq(agents.companyId, input.companyId)))
+      .limit(1),
+  ]);
+
+  const grantedIds = new Set<string>(bindingRows.map((row) => row.secretId));
+  for (const ref of collectSecretRefs(callerRows[0]?.adapterConfig)) {
+    grantedIds.add(ref.secretId);
+  }
+
+  const unauthorized = newlyBoundSecretIds.filter((id) => !grantedIds.has(id));
+  if (unauthorized.length > 0) {
+    throw forbidden(
+      "Agents cannot bind company secrets they are not granted; submit a secret proposal for board approval instead.",
+    );
+  }
 }
