@@ -373,7 +373,12 @@ import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from 
 import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
-import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
+import {
+  inspectPriorRemoteSandboxLeases,
+  nativeRunNeverOpened,
+  nativeRunStartNeverReachedRunner,
+  priorRemoteSandboxLeasesExcludeCurrent,
+} from "./native-never-opened-run.js";
 import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import {
   dispatchToolCallback, interruptedToolCallbackOutcome, recoverToolCallback, toolCallbackRunningInThisProcess,
@@ -7358,11 +7363,14 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   if (!localRunner && target.kind === "remote" && target.transport === "sandbox") {
     const outcome = target.sandboxLeaseAcquisition?.outcome ?? "";
-    // A retry resuming an untouched replacement sandbox that never held this
-    // owner's ended leases cannot hold its live Runner; same-sandbox resumes stay on the live path.
+    // A retry resuming a separate sandbox (such as its own bootstrap sandbox)
+    // that never held this owner's leases cannot hold its live Runner, even if
+    // the predecessor's separate sandbox lease is retained or pending cleanup;
+    // same-sandbox resumes stay on the live path. remoteRunnerGone below still
+    // enforces ended leases before ignoring unanswered tool inputs.
     const resumedOtherSandbox = outcome === "resumed"
       && Boolean(target.sandboxLeaseAcquisition?.providerLeaseId)
-      && await priorRemoteSandboxLeasesEnded(input.db, {
+      && await priorRemoteSandboxLeasesExcludeCurrent(input.db, {
         companyId: input.execution.binding.companyId,
         runId: identity.runId,
         currentProviderLeaseId: target.sandboxLeaseAcquisition?.providerLeaseId,
@@ -9819,7 +9827,10 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   if (target?.kind !== "remote" || target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !durableIdentityMatchesSession(prior, input.execution) || prior.runId === input.execution.binding.runId
     || runnerdAuthorityLifecycle(root, prior) !== "absent") return;
-  if (!target.runnerTask && target.sandboxLeaseAcquisition.providerLeaseId && await priorRemoteSandboxLeasesEnded(input.db, {
+  // Skip retained-sandbox checkpoint reads when the resumed sandbox never
+  // belonged to `prior.runId` (for instance, a restart resuming this run's
+  // own bootstrap sandbox after a replaced workspace while `prior` stays retained).
+  if (!target.runnerTask && target.sandboxLeaseAcquisition.providerLeaseId && await priorRemoteSandboxLeasesExcludeCurrent(input.db, {
     companyId: input.execution.binding.companyId,
     runId: prior.runId,
     currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
@@ -14665,7 +14676,7 @@ async function executePaperclipNativeSessionAttempt(
       && Boolean(taskTarget.sandboxLeaseAcquisition.providerLeaseId)
       && durableIdentityMatchesSession(identity, input.execution)
       && identity.runId !== input.execution.binding.runId
-      && await priorRemoteSandboxLeasesEnded(input.db, {
+      && await priorRemoteSandboxLeasesExcludeCurrent(input.db, {
         companyId: input.execution.binding.companyId,
         runId: identity.runId,
         currentProviderLeaseId: taskTarget.sandboxLeaseAcquisition.providerLeaseId,
