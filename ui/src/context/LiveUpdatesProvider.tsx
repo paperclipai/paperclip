@@ -2413,8 +2413,9 @@ function invalidateActivityQueries(
     return;
   }
   if (action === "sidebar_preferences.pinned_navigation_updated") {
-    // Another client of this person changed pins. A save still in flight here
-    // will settle the list itself, so a refetch now could show a stale order.
+    // Another client of this person changed pins. While a save runs here, skip
+    // the refetch so it cannot show a stale order: usePinnedNavigation reads
+    // the server again after its last save, which picks up this change.
     const ownerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
     if (ownerId && currentActor.userId && ownerId === currentActor.userId) {
       const key = queryKeys.sidebarPreferences.pinnedNavigation(companyId, ownerId);

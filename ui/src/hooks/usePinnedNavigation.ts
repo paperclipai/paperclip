@@ -10,6 +10,11 @@ export { projectPinKey } from "@/lib/navigation-pin-keys";
 export const DEFAULT_PINNED_NAVIGATION: readonly string[] = ["/apps"];
 const NO_PINS: readonly string[] = [];
 const SAVE_FAILED = "Couldn’t save pinned items. Try again.";
+const LOAD_FAILED = "Couldn’t load pinned items.";
+const MIGRATION_FAILED = "Couldn’t save this browser’s pinned items, so your other devices don’t show them yet.";
+
+/** The server's pins, or a browser's local pins that the server has not saved yet. */
+type CachedPinnedNavigation = SidebarPinnedNavigationPreference & { unsaved?: true };
 
 /** Browsers kept pins for every company under one user key before the server did. */
 export function legacyPinnedNavigationStorageKey(userId: string) {
@@ -30,7 +35,7 @@ export function readLegacyPinnedNavigation(companyId: string, userId: string): s
   } catch { return null; }
 }
 
-async function loadPinnedNavigation(companyId: string, userId: string): Promise<SidebarPinnedNavigationPreference> {
+async function loadPinnedNavigation(companyId: string, userId: string): Promise<CachedPinnedNavigation> {
   const saved = await sidebarPreferencesApi.getPinnedNavigation(companyId);
   if (saved.pins !== null) return saved;
   // A browser that kept pins locally saves them once, so every client sees them.
@@ -39,7 +44,8 @@ async function loadPinnedNavigation(companyId: string, userId: string): Promise<
   try {
     return await sidebarPreferencesApi.updatePinnedNavigation(companyId, { pins: legacy });
   } catch {
-    return { pins: legacy, updatedAt: null };
+    // Keep showing this browser's pins, and tell the person the save failed.
+    return { pins: legacy, updatedAt: null, unsaved: true };
   }
 }
 
@@ -75,9 +81,12 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     scope: { id: scopeId },
     mutationFn: (pins: string[]) => sidebarPreferencesApi.updatePinnedNavigation(companyId!, { pins }),
     onMutate: () => setFailure(null),
-    onError: () => {
-      setFailure({ scope: scopeId, message: SAVE_FAILED });
-      void queryClient.invalidateQueries({ queryKey });
+    onError: () => setFailure({ scope: scopeId, message: SAVE_FAILED }),
+    // After the last queued save, read the server's list. This repairs a failed
+    // save and picks up a change that another client made while saves ran here.
+    onSettled: () => {
+      const pending = queryClient.getMutationCache().findAll({ mutationKey: queryKey, status: "pending" }).length;
+      if (pending <= 1) void queryClient.invalidateQueries({ queryKey });
     },
   });
 
@@ -86,7 +95,9 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
   const canPin = enabled && query.data !== undefined;
 
   const save = useCallback((next: string[]) => {
-    queryClient.setQueryData<SidebarPinnedNavigationPreference>(queryKey, current => ({
+    // A read already in flight would replace this change with the old list.
+    void queryClient.cancelQueries({ queryKey });
+    queryClient.setQueryData<CachedPinnedNavigation>(queryKey, current => ({
       pins: next,
       updatedAt: current?.updatedAt ?? null,
     }));
@@ -118,12 +129,22 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     save(list.map(entry => visible.has(entry) ? ordered[index++]! : entry));
   }, [current, enabled, save]);
 
+  const { refetch } = query;
+  const retry = useCallback(() => { void refetch(); }, [refetch]);
+  const saveError = failure?.scope === scopeId ? failure.message : null;
+  const readError = !enabled ? null
+    : query.data === undefined && query.isError ? LOAD_FAILED
+      : query.data?.unsaved ? MIGRATION_FAILED
+        : null;
+
   return {
     pins: pins as string[],
     keys,
     toggle,
     reorder,
     canPin,
-    error: failure?.scope === scopeId ? failure.message : null,
+    error: saveError ?? readError,
+    /** Reads the pins again (and retries saving this browser's pins). Null when there is nothing to retry. */
+    retry: saveError === null && readError !== null ? retry : null,
   };
 }

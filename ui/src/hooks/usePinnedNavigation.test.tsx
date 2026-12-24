@@ -40,8 +40,12 @@ describe("usePinnedNavigation", () => {
     client.setQueryData(queryKeys.auth.session, { user: { id: USER } });
     api.getPinnedNavigation.mockReset();
     api.updatePinnedNavigation.mockReset();
-    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) =>
-      Promise.resolve({ pins: data.pins, updatedAt: new Date(2_000) }));
+    // Like the server: a save changes what the next read returns.
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) => {
+      const saved = { pins: data.pins, updatedAt: new Date(2_000) };
+      api.getPinnedNavigation.mockResolvedValue(saved);
+      return Promise.resolve(saved);
+    });
     localStorage.clear();
   });
   afterEach(() => { localStorage.clear(); });
@@ -104,6 +108,69 @@ describe("usePinnedNavigation", () => {
     await flush();
     expect(view.ref.current!.error).toMatch(/Couldn’t save pinned items/);
     expect(view.ref.current!.pins).toEqual(["/apps"]);
+    await view.unmount();
+  });
+
+  it("keeps a pin change when an older read finishes after it", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/apps"], updatedAt: null });
+    const view = mount(client);
+    await view.render(); await flush();
+    let finishStaleRead: (value: unknown) => void = () => {};
+    api.getPinnedNavigation.mockReturnValueOnce(new Promise(resolve => { finishStaleRead = resolve; }));
+    await act(async () => { void client.invalidateQueries({ queryKey: queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER) }); });
+    await act(async () => { view.ref.current!.toggle("/skills"); });
+    await act(async () => { finishStaleRead({ pins: ["/apps"], updatedAt: null }); });
+    await flush();
+    expect(view.ref.current!.pins).toEqual(["/apps", "/skills"]);
+    await act(async () => { view.ref.current!.toggle("/routines"); });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, { pins: ["/apps", "/skills", "/routines"] });
+    await view.unmount();
+  });
+
+  it("reads the server again after the last save, so another client's change shows", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/apps"], updatedAt: null });
+    const view = mount(client);
+    await view.render(); await flush();
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) => {
+      // Another client saves after this one, before this response arrives.
+      api.getPinnedNavigation.mockResolvedValue({ pins: [...data.pins, "/routines"], updatedAt: new Date(3_000) });
+      return Promise.resolve({ pins: data.pins, updatedAt: new Date(2_000) });
+    });
+    await act(async () => { view.ref.current!.toggle("/skills"); });
+    await flush();
+    expect(view.ref.current!.pins).toEqual(["/apps", "/skills", "/routines"]);
+    await view.unmount();
+  });
+
+  it("explains a failed read and lets the person try again", async () => {
+    api.getPinnedNavigation.mockRejectedValueOnce(new Error("offline"));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.error).toMatch(/Couldn’t load pinned items/);
+    expect(view.ref.current!.canPin).toBe(false);
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/skills"], updatedAt: null });
+    await act(async () => { view.ref.current!.retry!(); });
+    await flush();
+    expect(view.ref.current!.error).toBeNull();
+    expect(view.ref.current!.retry).toBeNull();
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
+    await view.unmount();
+  });
+
+  it("keeps this browser's pins when saving them fails, and says so until a retry saves them", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    api.updatePinnedNavigation.mockRejectedValueOnce(new Error("offline"));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
+    expect(view.ref.current!.error).toMatch(/other devices don’t show them/);
+    await act(async () => { view.ref.current!.retry!(); });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, { pins: ["/skills"] });
+    expect(view.ref.current!.error).toBeNull();
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
     await view.unmount();
   });
 
