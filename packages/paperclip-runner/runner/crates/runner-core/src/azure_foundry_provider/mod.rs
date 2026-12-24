@@ -414,7 +414,12 @@ impl AzureFoundryProvider {
             read_idle_timeout,
         );
         let usage = UsageTotals::from_snapshot(resume_usage)?;
-        let has_remote_turn_history = bootstrap.has_remote_turn_history || usage.request_count > 0;
+        let has_remote_turn_history = has_completed_remote_turns(
+            &bootstrap.session_ref,
+            bootstrap.durable_cursor_wire.as_deref(),
+            resume_usage,
+            &usage,
+        );
         Ok(Self {
             config: config.clone(),
             client,

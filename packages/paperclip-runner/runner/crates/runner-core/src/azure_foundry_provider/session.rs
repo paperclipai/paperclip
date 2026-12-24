@@ -89,7 +89,25 @@ pub(super) struct ResolvedFoundrySessionBootstrap {
     pub(super) session_ref: FoundrySessionRef,
     pub(super) session_identity_wire: String,
     pub(super) durable_cursor_wire: Option<String>,
-    pub(super) has_remote_turn_history: bool,
+}
+
+pub(super) fn has_completed_remote_turns(
+    session_ref: &FoundrySessionRef,
+    durable_cursor_wire: Option<&str>,
+    resume_usage: Option<&Value>,
+    usage: &UsageTotals,
+) -> bool {
+    if usage.request_count > 0 {
+        return true;
+    }
+    if resume_usage.is_some() {
+        return false;
+    }
+    durable_cursor_wire.is_some()
+        || matches!(
+            session_ref,
+            FoundrySessionRef::Response(_) | FoundrySessionRef::A2aContext(_)
+        )
 }
 
 pub(super) fn bootstrap_foundry_session(
@@ -115,12 +133,10 @@ pub(super) fn bootstrap_foundry_session(
                 Some(cursor_wire) => FoundrySessionRef::parse(cursor_wire),
                 None => FoundrySessionRef::parse(existing_identity),
             };
-            let has_remote_turn_history = !matches!(restored_ref, FoundrySessionRef::Pending(_));
             ResolvedFoundrySessionBootstrap {
                 session_ref: restored_ref,
                 session_identity_wire: existing_identity.to_owned(),
                 durable_cursor_wire: cursor.map(str::to_owned),
-                has_remote_turn_history,
             }
         }
         None => {
@@ -136,7 +152,6 @@ pub(super) fn bootstrap_foundry_session(
                         session_ref: conv_ref,
                         session_identity_wire: wire,
                         durable_cursor_wire: None,
-                        has_remote_turn_history: false,
                     };
                 }
             }
@@ -152,7 +167,6 @@ pub(super) fn bootstrap_foundry_session(
                 session_ref: pending,
                 session_identity_wire: wire,
                 durable_cursor_wire: None,
-                has_remote_turn_history: false,
             }
         }
     }
