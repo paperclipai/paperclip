@@ -140,8 +140,11 @@ export function runnerAttachmentDownloadRoutes(db: Db, storage: StorageService, 
           res.status(404).end();
           return;
         }
+        const disconnectController = new AbortController();
+        const onClose = () => disconnectController.abort();
+        res.once("close", onClose);
         const object = await storage.getObject(claims.companyId, source.objectKey, {
-          signal: AbortSignal.timeout(120_000),
+          signal: AbortSignal.any([disconnectController.signal, AbortSignal.timeout(120_000)]),
         });
         res.set("Content-Type", "application/octet-stream");
         res.set("Content-Length", String(claims.byteSize));
@@ -149,6 +152,9 @@ export function runnerAttachmentDownloadRoutes(db: Db, storage: StorageService, 
         let sent = 0;
         try {
           for await (const chunk of object.stream) {
+            if (res.destroyed || res.writableEnded || disconnectController.signal.aborted) {
+              return;
+            }
             const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             sent += buffer.length;
             if (sent > claims.byteSize) {
@@ -157,7 +163,20 @@ export function runnerAttachmentDownloadRoutes(db: Db, storage: StorageService, 
               return;
             }
             if (!res.write(buffer)) {
-              await new Promise<void>((resolve) => res.once("drain", resolve));
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  res.off("drain", done);
+                  res.off("close", done);
+                  res.off("error", done);
+                  resolve();
+                };
+                res.once("drain", done);
+                res.once("close", done);
+                res.once("error", done);
+              });
+              if (res.destroyed || res.writableEnded || disconnectController.signal.aborted) {
+                return;
+              }
             }
           }
           if (sent !== claims.byteSize) {
@@ -166,6 +185,7 @@ export function runnerAttachmentDownloadRoutes(db: Db, storage: StorageService, 
           }
           res.end();
         } finally {
+          res.off("close", onClose);
           object.stream.destroy();
         }
         return;

@@ -343,7 +343,9 @@ export async function addStagedFilesToIssue(input: {
     input.assertCurrentOwner?.();
     const identity = idempotencyKey ? await computeStagedFileReceiptIdentity(stagedFile) : undefined;
     input.assertCurrentOwner?.();
-    if (await hasSavedUploadReceipt(receipts, stagedFile, identity)) continue;
+    const alreadyUploaded = await hasSavedUploadReceipt(receipts, stagedFile, identity);
+    input.assertCurrentOwner?.();
+    if (alreadyUploaded) continue;
     try {
       if (stagedFile.kind === "document") {
         const body = await stagedFile.file.text();

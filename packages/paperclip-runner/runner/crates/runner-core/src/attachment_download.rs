@@ -1,7 +1,9 @@
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -113,6 +115,7 @@ pub(crate) struct DownloadedAttachment {
 struct PendingDownload {
     id: Uuid,
     worker: JoinHandle<()>,
+    cancelled: Arc<AtomicBool>,
     result: Option<Receiver<Result<DownloadedAttachment, DurableRunnerError>>>,
 }
 
@@ -166,16 +169,41 @@ impl AttachmentDownloads {
                 "attachment download scope is closed or full",
             ));
         }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.result.is_none() && pending.worker.is_finished())
+        {
+            self.pending = None;
+        }
+        if self.pending.is_some() {
+            return Err(DurableRunnerError::invalid(
+                "attachment download already in progress",
+            ));
+        }
         if !self.ready {
-            self.prepare_directory()
-                .map_err(|_| DurableRunnerError::invalid("attachment download directory unavailable"))?;
+            self.prepare_directory().map_err(|_| {
+                DurableRunnerError::invalid("attachment download directory unavailable")
+            })?;
         }
         let directory = self.directory.clone();
-        self.start_worker(move || fetch_attachment(url, grant, &directory))
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        self.start_worker_with_cancel(cancelled, move || {
+            fetch_attachment(url, grant, &directory, &worker_cancelled)
+        })
     }
 
     fn start_worker(
         &mut self,
+        fetch: impl FnOnce() -> Result<DownloadedAttachment, DurableRunnerError> + Send + 'static,
+    ) -> Result<Uuid, DurableRunnerError> {
+        self.start_worker_with_cancel(Arc::new(AtomicBool::new(false)), fetch)
+    }
+
+    fn start_worker_with_cancel(
+        &mut self,
+        cancelled: Arc<AtomicBool>,
         fetch: impl FnOnce() -> Result<DownloadedAttachment, DurableRunnerError> + Send + 'static,
     ) -> Result<Uuid, DurableRunnerError> {
         if self
@@ -201,6 +229,7 @@ impl AttachmentDownloads {
         self.pending = Some(PendingDownload {
             id,
             worker,
+            cancelled,
             result: Some(receive),
         });
         Ok(id)
@@ -247,6 +276,7 @@ impl AttachmentDownloads {
     pub(crate) fn close(&mut self) {
         self.closed = true;
         if let Some(pending) = &mut self.pending {
+            pending.cancelled.store(true, Ordering::SeqCst);
             pending.result = None;
             if pending.worker.is_finished() {
                 self.pending = None;
@@ -297,8 +327,12 @@ fn fetch_attachment(
     url: Url,
     grant: AttachmentGrant,
     directory: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<DownloadedAttachment, DurableRunnerError> {
     let failed = || DurableRunnerError::invalid("attachment download failed");
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(failed());
+    }
     let timeout_secs = if grant.content_type.starts_with("video/") {
         120
     } else {
@@ -316,21 +350,36 @@ fn fetch_attachment(
         .bearer_auth(&grant.token)
         .send()
         .map_err(|_| failed())?;
-    if response.status() != StatusCode::OK
+    if cancelled.load(Ordering::SeqCst)
+        || response.status() != StatusCode::OK
         || response
             .content_length()
             .is_some_and(|size| size != grant.byte_size)
     {
         return Err(failed());
     }
-    read_verified_to_disk(response, &grant, directory).map_err(|_| failed())
+    read_verified_to_disk_cancellable(response, &grant, directory, cancelled).map_err(|_| failed())
 }
 
+#[cfg(test)]
 fn read_verified_to_disk(
-    mut source: impl Read,
+    source: impl Read,
     grant: &AttachmentGrant,
     directory: &Path,
 ) -> io::Result<DownloadedAttachment> {
+    let cancelled = AtomicBool::new(false);
+    read_verified_to_disk_cancellable(source, grant, directory, &cancelled)
+}
+
+fn read_verified_to_disk_cancellable(
+    mut source: impl Read,
+    grant: &AttachmentGrant,
+    directory: &Path,
+    cancelled: &AtomicBool,
+) -> io::Result<DownloadedAttachment> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
     let path = directory.join(format!("{}{}", Uuid::new_v4(), grant.extension()));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
@@ -342,6 +391,9 @@ fn read_verified_to_disk(
     let mut remaining = grant.byte_size;
     let write_result: io::Result<()> = (|| {
         loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
             let limit = (remaining + 1).min(buffer.len() as u64) as usize;
             let count = source.read(&mut buffer[..limit])?;
             if count == 0 {
@@ -352,6 +404,9 @@ fn read_verified_to_disk(
                 .ok_or(io::ErrorKind::InvalidData)?;
             digest.update(&buffer[..count]);
             file.write_all(&buffer[..count])?;
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         if remaining != 0 || format!("{:x}", digest.finalize()) != grant.sha256 {
             return Err(io::ErrorKind::InvalidData.into());
@@ -445,7 +500,9 @@ mod tests {
         }
         assert_eq!(fs::read_dir(&downloads.directory).unwrap().count(), 0);
         let first = downloads
-            .store(read_verified_to_disk(b"image".as_slice(), &input, &downloads.directory).unwrap())
+            .store(
+                read_verified_to_disk(b"image".as_slice(), &input, &downloads.directory).unwrap(),
+            )
             .unwrap();
         assert_eq!(first.extension().unwrap(), "png");
         assert_eq!(fs::read(&first).unwrap(), b"image");
@@ -455,7 +512,9 @@ mod tests {
         downloads.open_next_turn();
         downloads.initialize().unwrap();
         let second = downloads
-            .store(read_verified_to_disk(b"image".as_slice(), &input, &downloads.directory).unwrap())
+            .store(
+                read_verified_to_disk(b"image".as_slice(), &input, &downloads.directory).unwrap(),
+            )
             .unwrap();
         assert_ne!(first, second);
         drop(downloads);
@@ -517,7 +576,10 @@ mod tests {
         downloads.initialize().unwrap();
         let input = grant(b"fixture image");
         let path = downloads
-            .store(read_verified_to_disk(b"fixture image".as_slice(), &input, &downloads.directory).unwrap())
+            .store(
+                read_verified_to_disk(b"fixture image".as_slice(), &input, &downloads.directory)
+                    .unwrap(),
+            )
             .unwrap();
         let profile = "paperclip-runner-workspace-read-only";
         let mut args = vec!["-c".to_owned(), format!("permissions.{profile}.filesystem={{\":root\"=\"none\",\":minimal\"=\"read\",\":tmpdir\"=\"none\",\"{}\"=\"read\"}}", workspace.display())];
