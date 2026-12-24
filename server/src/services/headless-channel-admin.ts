@@ -220,6 +220,32 @@ export async function updateChannel(
         if (!ownerTeam) {
           throw unprocessable("Owner team must be an active team in this company");
         }
+        if (input.ownerTeamId !== (existing.ownerTeamId ?? null)) {
+          const authActor =
+            actor.principalType === "agent" && actor.agentId
+              ? {
+                  type: "agent" as const,
+                  agentId: actor.agentId,
+                  companyId,
+                  source: "agent_key" as const,
+                  ...(actor.responsibleUserId ? { onBehalfOfUserId: actor.responsibleUserId } : {}),
+                }
+              : {
+                  type: "board" as const,
+                  userId: actor.userId ?? "local-board",
+                  source:
+                    actor.principalType === "local_trusted"
+                      ? ("local_implicit" as const)
+                      : ("session" as const),
+                  isInstanceAdmin: actor.isInstanceAdmin,
+                };
+          await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+            companyId,
+            teamId: input.ownerTeamId,
+            actor: authActor,
+            target: { resourceType: "channel", resourceId: existing.id, via: "owner_team" },
+          });
+        }
       }
       updates.ownerTeamId = input.ownerTeamId;
     }

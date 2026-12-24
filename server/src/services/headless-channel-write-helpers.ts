@@ -22,6 +22,7 @@ import {
   type CreateChannelInput,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
+import { teamService } from "./teams.js";
 import {
   logActivity,
   type ActivityPublication,
@@ -463,6 +464,39 @@ export async function ensureChannel(
       .limit(1);
     if (!ownerTeam) {
       throw unprocessable("Owner team must be an active team in this company");
+    }
+    const isAssigningOwnerTeam =
+      !existingChannel ||
+      (opts.allowUpdateExisting && resolvedOwnerTeamId !== (existingChannel.ownerTeamId ?? null));
+    if (isAssigningOwnerTeam) {
+      const authActor =
+        actor.principalType === "agent" && actor.agentId
+          ? {
+              type: "agent" as const,
+              agentId: actor.agentId,
+              companyId,
+              source: "agent_key" as const,
+              ...(actor.responsibleUserId ? { onBehalfOfUserId: actor.responsibleUserId } : {}),
+            }
+          : {
+              type: "board" as const,
+              userId: actor.userId ?? "local-board",
+              source:
+                actor.principalType === "local_trusted"
+                  ? ("local_implicit" as const)
+                  : ("session" as const),
+              isInstanceAdmin: actor.isInstanceAdmin,
+            };
+      await teamService(dbOrTx as unknown as Db).assertTeamGrantAllowed({
+        companyId,
+        teamId: resolvedOwnerTeamId,
+        actor: authActor,
+        target: {
+          resourceType: "channel",
+          ...(existingChannel ? { resourceId: existingChannel.id } : {}),
+          via: "owner_team",
+        },
+      });
     }
     if (visibility === undefined && !hasPrivateAncestor) {
       visibility =

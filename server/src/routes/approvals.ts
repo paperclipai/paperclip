@@ -323,7 +323,10 @@ export function approvalRoutes(
     try {
       const readable = await canActorReadApproval(db, req.actor, id);
       if (!readable) {
-        if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+        if (
+          (req.method === "GET" || req.method === "HEAD") &&
+          isBreakGlassRequested(req.query as Record<string, unknown>)
+        ) {
           const approval = await svc.getById(id);
           if (!approval || !hasCompanyAccess(req, approval.companyId)) {
             res.status(404).json({ error: "Approval not found" });

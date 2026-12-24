@@ -548,14 +548,26 @@ export function aiConnectionService(db: Db) {
     if (!input.userId || !(await membership(input.companyId, input.userId))) throw forbidden("Active responsible user required");
     if (row.grant.kind === "user" && !(await membership(input.companyId, row.grant.subjectUserId)))
       throw forbidden("The account owner is no longer an active company member");
-    const audience = await db.select().from(connectionGrantMembers).where(and(
-      eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
-    ));
-    if (!canUseCredential(row.grant, input.userId, audience)) throw forbidden("Connection is not shared with this user");
+    const [audience, userTeamIds, agentTeamIds] = await Promise.all([
+      db.select().from(connectionGrantMembers).where(and(
+        eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
+      )),
+      getActorTeamIds(db, input.companyId, "user", input.userId),
+      getActorTeamIds(db, input.companyId, "agent", input.agentId),
+    ]);
+    if (!canUseCredential(row.grant, input.userId, audience, userTeamIds)) throw forbidden("Connection is not shared with this user");
+    if (row.grant.kind === "team" && (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId))) {
+      throw forbidden("Connection is not permitted for this agent");
+    }
     const [install] = await db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls).where(and(
       eq(toolConnectionInstalls.companyId, input.companyId), eq(toolConnectionInstalls.connectionId, input.connectionId),
-      or(and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
-        and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, input.agentId))),
+      or(
+        and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
+        and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, input.agentId)),
+        agentTeamIds.length > 0
+          ? and(eq(toolConnectionInstalls.targetType, "team"), inArray(toolConnectionInstalls.targetId, agentTeamIds))
+          : undefined,
+      ),
     )).limit(1);
     if (!install) throw forbidden("Connection is not permitted for this agent");
     return row;
@@ -590,7 +602,7 @@ export function aiConnectionService(db: Db) {
         db.select().from(connectionGrantMembers).where(and(
           eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
         )),
-        row.grant.kind === "team" && input.userId
+        input.userId
           ? getActorTeamIds(db, input.companyId, "user", input.userId)
           : Promise.resolve([] as string[]),
       ]);
@@ -646,7 +658,7 @@ export function aiConnectionService(db: Db) {
         db.select().from(connectionGrantMembers).where(and(
           eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
         )),
-        row.grant.kind === "team" && input.userId
+        input.userId
           ? getActorTeamIds(db, input.companyId, "user", input.userId)
           : Promise.resolve([] as string[]),
       ]);

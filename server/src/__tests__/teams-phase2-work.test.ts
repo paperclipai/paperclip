@@ -104,9 +104,14 @@ function headlessActor(
   const isAgent = Boolean(opts.agentId);
   return {
     companyId,
+    companyName: "Test Company",
+    companyPrefix: "TST",
+    agentIdentityPolicy: "open_local_profiles",
     principalType: isAgent ? "agent" : "user",
     userId: isAgent ? null : (opts.userId ?? null),
     agentId: opts.agentId ?? null,
+    agentName: isAgent ? "Test Agent" : null,
+    agentRole: isAgent ? "engineer" : null,
     responsibleUserId: opts.responsibleUserId ?? null,
     isInstanceAdmin: false,
     actorProfile: null,

@@ -49,6 +49,8 @@ import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./reso
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
+import type { AuthorizationActor } from "./authorization.js";
+import { teamService } from "./teams.js";
 import {
   loadArchivedProjectListData,
   loadProjectBudgetRows,
@@ -684,6 +686,14 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       if (!ownerTeam) {
         throw unprocessable("Owner team must be an active team in this company");
       }
+      if (environment.actor) {
+        await teamService(db).assertTeamGrantAllowed({
+          companyId,
+          teamId: projectData.ownerTeamId,
+          actor: environment.actor,
+          target: { resourceType: "project", via: "owner_team" },
+        });
+      }
       if (projectData.visibility === undefined) {
         projectData.visibility =
           ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
@@ -1069,13 +1079,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     update: async (
       id: string,
       data: Partial<typeof projects.$inferInsert> & { goalIds?: string[] },
-      opts?: { preserveAuthorizationPolicy?: boolean },
+      opts?: { preserveAuthorizationPolicy?: boolean; actor?: AuthorizationActor },
     ): Promise<ProjectWithGoals | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
       const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy, ownerTeamId: projects.ownerTeamId })
         .from(projects)
         .where(eq(projects.id, id)).for("update")
         .then((rows) => rows[0] ?? null);
@@ -1134,6 +1144,14 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           .limit(1);
         if (!ownerTeam) {
           throw unprocessable("Owner team must be an active team in this company");
+        }
+        if (opts?.actor && projectData.ownerTeamId !== (existingProject.ownerTeamId ?? null)) {
+          await teamService(db).assertTeamGrantAllowed({
+            companyId: existingProject.companyId,
+            teamId: projectData.ownerTeamId,
+            actor: opts.actor,
+            target: { resourceType: "project", resourceId: existingProject.id, via: "owner_team" },
+          });
         }
       }
 

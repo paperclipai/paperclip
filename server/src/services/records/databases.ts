@@ -29,6 +29,7 @@ import {
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
+import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
   assertDatabasePermission,
@@ -38,6 +39,7 @@ import {
   mapDatabaseRow,
   mapPermissionRow,
   mapViewRow,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -324,6 +326,14 @@ export async function createDatabase(
       if (!ownerTeam) {
         throw unprocessable("Owner team must be an active team in this company");
       }
+      if (actor) {
+        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+          companyId,
+          teamId: ownerTeamId,
+          actor: toAuthorizationActorForRecords(actor, companyId),
+          target: { resourceType: "record_database", via: "owner_team" },
+        });
+      }
       if (resolvedAccessMode === undefined) {
         resolvedAccessMode =
           ownerTeam.defaultResourceVisibility === "team_private"
@@ -563,6 +573,14 @@ export async function updateDatabase(
         .limit(1);
       if (!ownerTeam) {
         throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (actor && input.ownerTeamId !== (existing.ownerTeamId ?? null)) {
+        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+          companyId,
+          teamId: input.ownerTeamId,
+          actor: toAuthorizationActorForRecords(actor, companyId),
+          target: { resourceType: "record_database", resourceId: existing.id, via: "owner_team" },
+        });
       }
     }
 

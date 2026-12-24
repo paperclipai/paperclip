@@ -180,7 +180,10 @@ export function projectRoutes(db: Db) {
       resource: { type: "project", companyId: project.companyId, projectId: project.id },
     });
     if (decision.allowed) return true;
-    if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+    if (
+      (req.method === "GET" || req.method === "HEAD") &&
+      isBreakGlassRequested(req.query as Record<string, unknown>)
+    ) {
       await authorizeAndAuditTeamBreakGlass(db, {
         companyId: project.companyId,
         teamId: project.ownerTeamId ?? null,
@@ -592,6 +595,7 @@ export function projectRoutes(db: Db) {
         expectedStorageProviderPluginId,
         userId: req.actor.type === "board" ? req.actor.userId : req.actor.onBehalfOfUserId,
         agentId: req.actor.type === "agent" ? req.actor.agentId : null,
+        actor: req.actor,
       };
       const project = repositories ? await service.createWithRepositories(companyId, projectData, repositories, environment) : await service.create(companyId, projectData, environment);
       if (project.visibility === "private" && !project.ownerTeamId) await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
@@ -692,7 +696,15 @@ export function projectRoutes(db: Db) {
     }
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
-    const updateOpts = req.actor.type === "agent" ? { preserveAuthorizationPolicy: true } : undefined;
+    const ownerTeamChanged =
+      body.ownerTeamId !== undefined && body.ownerTeamId !== (existing.ownerTeamId ?? null);
+    const updateOpts =
+      req.actor.type === "agent" || ownerTeamChanged
+        ? {
+            ...(req.actor.type === "agent" ? { preserveAuthorizationPolicy: true } : {}),
+            ...(ownerTeamChanged ? { actor: req.actor } : {}),
+          }
+        : undefined;
     const project = body.env === undefined
       ? (updateOpts ? await svc.update(id, body, updateOpts) : await svc.update(id, body))
       : await db.transaction(async (tx) => {
