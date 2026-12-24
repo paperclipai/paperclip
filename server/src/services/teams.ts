@@ -4,6 +4,7 @@ import {
   agents,
   companyMemberships,
   instanceUserRoles,
+  projects,
   teamMembers,
   teams,
 } from "@paperclipai/db";
@@ -23,7 +24,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
-import { reconcileAgentsBudgetHolds } from "./budgets.js";
+import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
 import { publishLiveEvent } from "./live-events.js";
 import {
   assertBatchedTeamGrantsAuthorized,
@@ -615,7 +616,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         .returning();
       if (!archived) throw notFound("Team not found");
 
-      const [memberAgents, ownedAgents] = await Promise.all([
+      const [memberAgents, ownedAgents, ownedProjects] = await Promise.all([
         db
           .select({ subjectId: teamMembers.subjectId })
           .from(teamMembers)
@@ -630,6 +631,10 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
           .select({ id: agents.id })
           .from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.ownerTeamId, teamId))),
+        db
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.companyId, companyId), eq(projects.ownerTeamId, teamId))),
       ]);
       const affectedAgentIds = [
         ...new Set([...memberAgents.map((row) => row.subjectId), ...ownedAgents.map((row) => row.id)]),
@@ -637,6 +642,12 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       if (affectedAgentIds.length > 0) {
         await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
           logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
+        });
+      }
+      const affectedProjectIds = [...new Set(ownedProjects.map((row) => row.id))];
+      if (affectedProjectIds.length > 0) {
+        await reconcileProjectsBudgetHolds(db, companyId, affectedProjectIds).catch((err) => {
+          logger.warn({ err, companyId, teamId }, "failed to reconcile project budget holds after team archive");
         });
       }
 
@@ -928,7 +939,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         teamIds: input.teamIds,
         actor: input.actor,
         target: input.target,
-        policyHook,
+        policyHook: resolveActiveTeamPolicyHook(db, options.policyHook),
         policyHookTimeoutMs,
         isCompanyAdmin,
       });

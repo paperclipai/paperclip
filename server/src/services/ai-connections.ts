@@ -121,7 +121,7 @@ export function aiConnectionService(db: Db) {
     userId: string,
     _agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, members, owners, userTeamIds] = await Promise.all([
+    const [accounts, defaults, members, owners] = await Promise.all([
       rows(companyId),
       db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
         .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId))),
@@ -132,8 +132,11 @@ export function aiConnectionService(db: Db) {
         .where(eq(connectionGrantMembers.companyId, companyId)),
       db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers)
         .innerJoin(companyMemberships, and(eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"))),
-      getActorTeamIds(db, companyId, "user", userId),
     ]);
+    const needsTeamLookup =
+      accounts.some(({ grant }) => grant.kind === "team" && Boolean(grant.subjectTeamId)) ||
+      members.some((member) => member.subjectType === "team");
+    const userTeamIds = needsTeamLookup ? await getActorTeamIds(db, companyId, "user", userId) : [];
     const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
     for (const member of members) {
       const bucket = membersByGrantId.get(member.grantId);
@@ -237,11 +240,14 @@ export function aiConnectionService(db: Db) {
   }
   async function readableAccount(companyId: string, userId: string, connectionId: string, grantId?: string) {
     if (!(await membership(companyId, userId))) throw forbidden("An active company member is required");
-    const [candidates, audience, userTeamIds] = await Promise.all([
+    const [candidates, audience] = await Promise.all([
       rows(companyId).then((all) => all.filter((row) => row.connection.id === connectionId && (!grantId || row.grant.id === grantId))),
       db.select().from(connectionGrantMembers).where(eq(connectionGrantMembers.companyId, companyId)),
-      getActorTeamIds(db, companyId, "user", userId),
     ]);
+    const needsTeamLookup =
+      candidates.some(({ grant }) => grant.kind === "team" && Boolean(grant.subjectTeamId)) ||
+      audience.some((member) => member.subjectType === "team");
+    const userTeamIds = needsTeamLookup ? await getActorTeamIds(db, companyId, "user", userId) : [];
     const visible = candidates.filter(({ grant }) => canUseCredential(grant, userId, audience.filter((member) => member.grantId === grant.id), userTeamIds));
     if (!visible.length) throw notFound("AI connection not found");
     if (visible.length > 1) throw unprocessable("Choose a credential grant for this account check");
@@ -387,20 +393,22 @@ export function aiConnectionService(db: Db) {
     )
       throw forbidden("The default must belong to the responsible user");
     if (binding.mode === "shared" && grant.kind !== "organization" && grant.kind !== "team")
-      throw forbidden("Select a company-shared or team-shared account");
+      throw forbidden("Select a company-shared account");
     if (binding.mode === "delegated" && grant.kind !== "user")
       throw forbidden("Select a personal account");
-    const [audience, userTeamIds, agentTeamIds] = await Promise.all([
-      db
-        .select()
-        .from(connectionGrantMembers)
-        .where(and(
-          eq(connectionGrantMembers.companyId, companyId),
-          eq(connectionGrantMembers.grantId, grant.id),
-        )),
-      userId ? getActorTeamIds(db, companyId, "user", userId) : Promise.resolve([]),
-      getActorTeamIds(db, companyId, "agent", agentId),
-    ]);
+    const audience = await db
+      .select()
+      .from(connectionGrantMembers)
+      .where(and(
+        eq(connectionGrantMembers.companyId, companyId),
+        eq(connectionGrantMembers.grantId, grant.id),
+      ));
+    const needsTeamUserLookup =
+      (grant.kind === "team" && Boolean(grant.subjectTeamId)) ||
+      audience.some((member) => member.subjectType === "team");
+    const userTeamIds = needsTeamUserLookup && userId
+      ? await getActorTeamIds(db, companyId, "user", userId)
+      : [];
     // The existing human-access permission is authoritative for every binding,
     // including old explicit personal selections. Agent delegation cannot bypass it.
     if (!canUseCredential(grant, userId, audience, userTeamIds)) {
@@ -409,6 +417,7 @@ export function aiConnectionService(db: Db) {
       if (userId) throw aiConnectionCredentialNotSharedFailure({ connectionName: connection.name, grantId: grant.id });
       throw forbidden("This credential is not shared with the responsible user");
     }
+    const agentTeamIds = await getActorTeamIds(db, companyId, "agent", agentId);
     if (grant.kind === "team" && (!grant.subjectTeamId || !agentTeamIds.includes(grant.subjectTeamId))) {
       throw forbidden("This team-scoped AI connection is not permitted for this agent");
     }

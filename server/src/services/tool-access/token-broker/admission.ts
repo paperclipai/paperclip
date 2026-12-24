@@ -194,14 +194,13 @@ export function createTokenBrokerAdmission(db: Db, now: () => Date) {
     projectId: string | null;
     routineId: string | null;
   }) {
-    const [bindings, agentTeamIds] = await Promise.all([
-      db
-        .select()
-        .from(toolProfileBindings)
-        .where(eq(toolProfileBindings.companyId, input.companyId)),
-      getActorTeamIds(db, input.companyId, "agent", input.agentId),
-    ]);
-    const agentTeamIdSet = new Set(agentTeamIds);
+    const bindings = await db
+      .select()
+      .from(toolProfileBindings)
+      .where(eq(toolProfileBindings.companyId, input.companyId));
+    const agentTeamIdSet = bindings.some((binding) => binding.targetType === "team")
+      ? new Set(await getActorTeamIds(db, input.companyId, "agent", input.agentId))
+      : new Set<string>();
     const matchingBindings = bindings.filter((binding) => {
       if (binding.targetType === "company")
         return binding.targetId === input.companyId;

@@ -11799,11 +11799,102 @@ registerCurrentRoute({
 });
 
 registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/folders/{folderId}",
+  tags: ["folders"],
+  summary: "Get a folder by ID",
+});
+
+registerCurrentRoute({
   method: "patch",
   path: "/api/companies/{companyId}/folders/{folderId}",
   tags: ["folders"],
   summary: "Update a folder",
   body: updateFolderSchema,
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/environments/{id}/access-members",
+  tags: ["environments"],
+  summary: "List access members for an environment",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/companies/{companyId}/environments/{id}/access-members",
+  tags: ["environments"],
+  summary: "Add an access member to an environment",
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/companies/{companyId}/environments/{id}/access-members/{memberId}",
+  tags: ["environments"],
+  summary: "Remove an access member from an environment",
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/teams",
+  tags: ["teams"],
+  summary: "List teams in a company",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/companies/{companyId}/teams",
+  tags: ["teams"],
+  summary: "Create a team in a company",
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/teams/{teamId}",
+  tags: ["teams"],
+  summary: "Get a team by ID",
+});
+
+registerCurrentRoute({
+  method: "patch",
+  path: "/api/companies/{companyId}/teams/{teamId}",
+  tags: ["teams"],
+  summary: "Update a team",
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/companies/{companyId}/teams/{teamId}",
+  tags: ["teams"],
+  summary: "Archive a team",
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/companies/{companyId}/teams/{teamId}/members",
+  tags: ["teams"],
+  summary: "List members of a team",
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/companies/{companyId}/teams/{teamId}/members",
+  tags: ["teams"],
+  summary: "Add a member to a team",
+});
+
+registerCurrentRoute({
+  method: "patch",
+  path: "/api/companies/{companyId}/teams/{teamId}/members/{memberId}",
+  tags: ["teams"],
+  summary: "Update a team member role",
+});
+
+registerCurrentRoute({
+  method: "delete",
+  path: "/api/companies/{companyId}/teams/{teamId}/members/{memberId}",
+  tags: ["teams"],
+  summary: "Remove a member from a team",
 });
 
 registerCurrentRoute({

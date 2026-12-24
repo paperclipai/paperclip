@@ -701,6 +701,46 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
     );
     expect(adminDqBg.status).toBe(200);
 
+    // Confused-deputy agent cannot list or access private team queue
+    const confusedDqApp = makeApp(
+      {
+        type: "agent",
+        companyId: fx.companyId,
+        agentId: fx.teamAgentId,
+        source: "agent_key",
+        onBehalfOfUserId: fx.outsiderUserId,
+        onBehalfOfMemberships: [{ companyId: fx.companyId, membershipRole: "operator", status: "active" }],
+      },
+      (app) => {
+        app.use("/api", decisionQueueRoutes(db));
+      },
+    );
+    const confusedDqList = await request(confusedDqApp).get(`/api/companies/${fx.companyId}/decision-queues`);
+    expect(confusedDqList.status).toBe(200);
+    expect(confusedDqList.body.some((q: { key: string }) => q.key === "team-private-queue")).toBe(false);
+    expect(
+      (await request(confusedDqApp).get(`/api/companies/${fx.companyId}/decision-queues/team-private-queue/items`)).status,
+    ).toBe(404);
+
+    // Outsider posting an existing private queue key gets 409 conflict instead of leaking the queue
+    await expect(
+      dqSvc.create({
+        companyId: fx.companyId,
+        key: "team-private-queue",
+        title: "Probe Private Key",
+        authActor: boardActor(fx.companyId, fx.outsiderUserId, "operator"),
+        actor: {
+          actorType: "user",
+          actorId: fx.outsiderUserId,
+          agentId: null,
+          userId: fx.outsiderUserId,
+          runId: null,
+          agentApiKeyId: null,
+          responsibleUserId: fx.outsiderUserId,
+        },
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
     // 3) Team-scoped approval (budget_override_required for team)
     const [teamApproval] = await db
       .insert(approvals)
@@ -899,5 +939,20 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
     await teamsSvc.removeTeamMember(fx.companyId, teamB.id, teamBMember.id, adminActor);
     const [reconciledAgent] = await db.select().from(agents).where(eq(agents.id, fx.teamAgentId));
     expect(reconciledAgent?.lifecycleHolds).not.toContain("budget");
+
+    // Archiving a budget-stopped team also clears budget pause on its team-owned project
+    const [teamBProj] = await db
+      .insert(projects)
+      .values({
+        companyId: fx.companyId,
+        name: "Team B Paused Project",
+        ownerTeamId: teamB.id,
+        pauseReason: "budget",
+        pausedAt: new Date(),
+      })
+      .returning();
+    await teamsSvc.archiveTeam(fx.companyId, teamB.id, adminActor);
+    const [reconciledProj] = await db.select().from(projects).where(eq(projects.id, teamBProj!.id));
+    expect(reconciledProj?.pauseReason).toBeNull();
   });
 });

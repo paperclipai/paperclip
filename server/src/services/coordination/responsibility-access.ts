@@ -74,14 +74,13 @@ export function evaluateResponsibilityEffectivePermissions(params: {
     actor.actorType === "user" &&
     Boolean(actor.userId && actor.userId === responsibility.ownerUserId);
 
-  const isRestrictedOrTeamScoped =
-    responsibility.accessMode === "restricted" || Boolean(responsibility.ownerTeamId);
+  const isTeamScoped = Boolean(responsibility.ownerTeamId);
 
-  // Team-scoped and restricted responsibilities never grant silent admin/owner
-  // inheritance; non-member admins must use explicit audited break-glass.
+  // Team-scoped responsibilities never grant silent admin/owner inheritance;
+  // non-member admins must use explicit audited break-glass.
   const isPrivilegedOwner =
     isDirectOwner ||
-    (!isRestrictedOrTeamScoped &&
+    (!isTeamScoped &&
       actor.actorType === "user" &&
       (Boolean(actor.isLocalImplicit) ||
         Boolean(actor.isInstanceAdmin) ||
@@ -193,7 +192,7 @@ export async function assertResponsibilityCoordinationAccessInTx(params: {
   });
 
   if (!effective[action]) {
-    if (action === "read" && (resp.accessMode === "restricted" || Boolean(resp.ownerTeamId))) {
+    if (action === "read" && Boolean(resp.ownerTeamId)) {
       throw notFound("Responsibility not found");
     }
     throw forbidden(`Permission denied: cannot ${action} responsibility`, {

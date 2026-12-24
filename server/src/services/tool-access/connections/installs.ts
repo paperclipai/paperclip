@@ -8,13 +8,13 @@ import { lockToolAssignmentAgents, lockToolConnectionRuntimeInputs } from "../as
 import type { ActorInfo } from "../types.js";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, teams, toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, teamMembers, teams, toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolConnection, ToolConnectionInstall, ToolConnectionInstallSnapshot, PutToolConnectionInstalls } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
 import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
 import { logActivity } from "../../activity-log.js";
 import { agentLowTrustPermissionsSql } from "../connection-access-boundary.js";
-import { getActorTeamIds } from "../../authorization-read-scope.js";
+import { safeTeamUuidSql } from "../../authorization-read-scope.js";
 
 type InstallDependencies = {
   now: () => Date;
@@ -134,10 +134,15 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             and ${agents.companyId} = ${companyId}
             and ${agentLowTrustPermissionsSql(agents.permissions)}
         )`;
-    const agentTeamIds = await getActorTeamIds(db, companyId, "agent", agentId);
-    const teamInstallSql = agentTeamIds.length > 0
-      ? sql` or (${toolConnectionInstalls.targetType} = 'team' and ${inArray(toolConnectionInstalls.targetId, agentTeamIds)})`
-      : sql``;
+    const teamInstallSql = sql` or (${toolConnectionInstalls.targetType} = 'team' and exists (
+      select 1 from ${teamMembers} tm
+      join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+      where tm.company_id = ${toolConnectionInstalls.companyId}
+        and tm.team_id = ${safeTeamUuidSql(sql`${toolConnectionInstalls.targetId}`)}
+        and tm.subject_type = 'agent'
+        and tm.subject_id = ${agentId}
+        and t.archived_at is null
+    ))`;
     if (options?.view === "connections") {
       const summaryQuery = db
         .select({

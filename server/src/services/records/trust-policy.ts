@@ -210,10 +210,63 @@ export function isLowTrustRecordScopeAllowed(
   );
 }
 
+export function evaluateResponsibleUserDatabasePermissions(
+  responsibleUserId: string,
+  responsibleUserTeamIds: readonly string[],
+  database: { accessMode?: string; createdByUserId?: string | null; ownerTeamId?: string | null } | undefined,
+  permissionRows: readonly EvaluableRecordDatabasePermission[],
+): Record<RecordPermissionAction, boolean> {
+  if (database?.ownerTeamId && responsibleUserTeamIds.includes(database.ownerTeamId)) {
+    return { read: true, create: true, update: true, delete: true, manage_schema: true };
+  }
+  const isTeamOwnedRestricted = Boolean(database?.ownerTeamId) && database?.accessMode === "restricted";
+  if (!isTeamOwnedRestricted && database?.createdByUserId === responsibleUserId) {
+    return { read: true, create: true, update: true, delete: true, manage_schema: true };
+  }
+  const directUserRow = permissionRows.find(
+    (row) => row.principalType === "user" && row.principalId === responsibleUserId,
+  );
+  const respTeamRows =
+    responsibleUserTeamIds.length > 0
+      ? permissionRows.filter(
+          (row) => row.principalType === "team" && responsibleUserTeamIds.includes(row.principalId),
+        )
+      : [];
+  const roleRows = permissionRows.filter(
+    (row) =>
+      row.principalType === "role" &&
+      (row.principalId === "*" || row.principalId.toLowerCase() === "user"),
+  );
+  const combined = [...(directUserRow ? [directUserRow] : []), ...respTeamRows, ...roleRows];
+  if (combined.length > 0) {
+    return {
+      read: combined.some((r) => r.canRead),
+      create: combined.some((r) => r.canCreate),
+      update: combined.some((r) => r.canUpdate),
+      delete: combined.some((r) => r.canDelete),
+      manage_schema: combined.some((r) => r.canManageSchema),
+    };
+  }
+  return { read: false, create: false, update: false, delete: false, manage_schema: false };
+}
+
+export function intersectDatabasePermissions(
+  a: Record<RecordPermissionAction, boolean>,
+  b: Record<RecordPermissionAction, boolean>,
+): Record<RecordPermissionAction, boolean> {
+  return {
+    read: a.read && b.read,
+    create: a.create && b.create,
+    update: a.update && b.update,
+    delete: a.delete && b.delete,
+    manage_schema: a.manage_schema && b.manage_schema,
+  };
+}
+
 export function evaluateLowTrustRecordDatabasePermissions(
   actor: RecordServiceActor,
   permissionRows: readonly EvaluableRecordDatabasePermission[],
-  database?: { ownerTeamId?: string | null },
+  database?: { accessMode?: string; createdByUserId?: string | null; ownerTeamId?: string | null },
 ): Record<RecordPermissionAction, boolean> {
   if (actor.trustDeniedDetail || !actor.agentId) {
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
@@ -242,22 +295,7 @@ export function evaluateLowTrustRecordDatabasePermissions(
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
 
-  // Enforce agent ∩ responsibleUser intersection when a team-private DB is accessed on behalf of a human.
-  if (responsibleUserId && (ownedByActorTeam || teamRows.length > 0)) {
-    const respInOwnerTeam = Boolean(
-      database?.ownerTeamId && responsibleUserTeamIds.includes(database.ownerTeamId),
-    );
-    const respHasDirectOrTeamRow = permissionRows.some(
-      (row) =>
-        (row.principalType === "user" && row.principalId === responsibleUserId && row.canRead) ||
-        (row.principalType === "team" && responsibleUserTeamIds.includes(row.principalId) && row.canRead),
-    );
-    if (!respInOwnerTeam && !respHasDirectOrTeamRow) {
-      return { read: false, create: false, update: false, delete: false, manage_schema: false };
-    }
-  }
-
-  return {
+  const agentPerms: Record<RecordPermissionAction, boolean> = {
     read:
       Boolean(directAgentRow?.canRead) ||
       ownedByActorTeam ||
@@ -276,6 +314,19 @@ export function evaluateLowTrustRecordDatabasePermissions(
       teamRows.some((r) => r.canDelete),
     manage_schema: false,
   };
+
+  // Enforce per-action agent ∩ responsibleUser intersection when a team-scoped DB is accessed on behalf of a human.
+  if (responsibleUserId && (ownedByActorTeam || teamRows.length > 0)) {
+    const respPerms = evaluateResponsibleUserDatabasePermissions(
+      responsibleUserId,
+      responsibleUserTeamIds,
+      database,
+      permissionRows,
+    );
+    return intersectDatabasePermissions(agentPerms, respPerms);
+  }
+
+  return agentPerms;
 }
 
 export async function buildAgentRecordServiceActor(

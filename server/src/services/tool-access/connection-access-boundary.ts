@@ -95,7 +95,7 @@ export async function readConnectionAccessBoundaries(
   if (uniqueIds.length === 0) return result;
 
   const missingConnectionIds = uniqueIds.filter((id) => !input.knownConnections?.has(id));
-  const [connectionRows, installRows, managedProfileRows, agentTeamIds] = await Promise.all([
+  const [connectionRows, installRows, managedProfileRows] = await Promise.all([
     missingConnectionIds.length > 0
       ? db
           .select({
@@ -135,10 +135,11 @@ export async function readConnectionAccessBoundaries(
           sql`${toolProfiles.metadata}->>'source' = 'connection_intent' and (${toolProfiles.metadata}->>'connectionId') = any(${sql.param(uniqueIds)}::text[])`,
         ),
       )),
-    input.agentId
-      ? getActorTeamIds(db, input.companyId, "agent", input.agentId)
-      : Promise.resolve([] as string[]),
   ]);
+  const agentTeamIds =
+    input.agentId && installRows.some((row) => row.targetType === "team")
+      ? await getActorTeamIds(db, input.companyId, "agent", input.agentId)
+      : [];
   const agentTeamIdSet = new Set(agentTeamIds);
 
   const metaByConnectionId = new Map<string, KnownConnectionAccessMeta>();

@@ -841,6 +841,31 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       await documentService(db).getStandaloneDocumentById(company.id, teamDoc.id, confusedDeputyActor),
     ).toBeNull();
 
+    // Read-only responsible user on team-owned restricted DB can read via teamAgent, but CANNOT write/delete/manage_schema
+    const readOnlyHumanId = await seedHuman(company.id, "operator");
+    await db.insert(recordDatabasePermissions).values({
+      companyId: company.id,
+      databaseId: teamDb.id,
+      principalType: "user",
+      principalId: readOnlyHumanId,
+      canRead: true,
+      canCreate: false,
+      canUpdate: false,
+      canDelete: false,
+      canManageSchema: false,
+    });
+    const readOnlyDelegatedRecActor = await resolveRecordServiceActorFromAuthorizationActor(
+      db,
+      agentActor(company.id, teamAgent.id, { onBehalfOfUserId: readOnlyHumanId }),
+      company.id,
+    );
+    const readOnlyDbView = await recSvc.getDatabase(company.id, teamDb.id, {}, readOnlyDelegatedRecActor);
+    expect(readOnlyDbView.effectivePermissions?.read).toBe(true);
+    expect(readOnlyDbView.effectivePermissions?.create).toBe(false);
+    expect(readOnlyDbView.effectivePermissions?.update).toBe(false);
+    expect(readOnlyDbView.effectivePermissions?.delete).toBe(false);
+    expect(readOnlyDbView.effectivePermissions?.manage_schema).toBe(false);
+
     // Team human CAN use teamAgent on all team-private surfaces
     expect(
       (await authz.decide({

@@ -341,10 +341,14 @@ export function safeUuidTextSql(expr: SQL): SQL {
  * Convenience predicate for matching a team_id column against pre-fetched
  * request-scoped team IDs from `getActorTeamIds`.
  */
+export function safeTeamUuidSql(expr: SQL): SQL {
+  return sql`(case when octet_length(${expr}) = 36 and (${expr} collate "C") like '________-____-____-____-____________' and translate(lower(${expr}), '0123456789abcdef', '') = '----' then (${expr})::uuid else null end)`;
+}
+
 export function actorInTeamIdsSql(
   teamIdColumn: AnyPgColumn,
   teamIds: readonly string[],
 ): SQL<boolean> {
   if (teamIds.length === 0) return sql<boolean>`false`;
-  return inArray(teamIdColumn, [...teamIds]);
+  return inArray(teamIdColumn, [...teamIds]) as SQL<boolean>;
 }

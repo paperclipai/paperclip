@@ -321,18 +321,17 @@ export function approvalRoutes(
 
   router.param("id", async (req, res, next, id) => {
     try {
-      const approval = await svc.getById(id);
-      if (!approval || !hasCompanyAccess(req, approval.companyId)) {
-        res.status(404).json({ error: "Approval not found" });
-        return;
-      }
-      const teamScopeId = approvalTeamScopeId(approval);
       const readable = await canActorReadApproval(db, req.actor, id);
       if (!readable) {
         if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+          const approval = await svc.getById(id);
+          if (!approval || !hasCompanyAccess(req, approval.companyId)) {
+            res.status(404).json({ error: "Approval not found" });
+            return;
+          }
           await authorizeAndAuditTeamBreakGlass(db, {
             companyId: approval.companyId,
-            teamId: teamScopeId,
+            teamId: approvalTeamScopeId(approval),
             actor: req.actor,
             resourceType: "approval",
             resourceId: approval.id,

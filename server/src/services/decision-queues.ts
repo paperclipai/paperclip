@@ -30,14 +30,14 @@ import type {
   DecisionTriage,
 } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivitiesBatch, logActivity } from "./activity-log.js";
 import {
   authorizationService,
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
-import { getActorTeamIds } from "./authorization-read-scope.js";
+import { getEffectiveActorTeamIds } from "./authorization-read-scope.js";
 
 export type DecisionMutationActor = {
   actorType: "agent" | "user" | "system";
@@ -400,15 +400,8 @@ export function decisionQueueService(db: Db) {
   ): Promise<boolean> {
     if (queue.visibility !== "private") return true;
     if (queue.ownerTeamId) {
-      if (authActor.type === "agent" && authActor.agentId) {
-        const teamIds = await getActorTeamIds(db, companyId, "agent", authActor.agentId);
-        return teamIds.includes(queue.ownerTeamId);
-      }
-      if (authActor.type === "board" && authActor.userId) {
-        const teamIds = await getActorTeamIds(db, companyId, "user", authActor.userId);
-        return teamIds.includes(queue.ownerTeamId);
-      }
-      return false;
+      const teamIds = await getEffectiveActorTeamIds(db, companyId, authActor);
+      return teamIds.includes(queue.ownerTeamId);
     }
     if (authActor.type === "agent" && authActor.agentId) {
       return queue.createdByAgentId === authActor.agentId;
@@ -596,6 +589,12 @@ export function decisionQueueService(db: Db) {
         }
         return { row, created: Boolean(inserted[0]) };
       });
+      if (!result.created) {
+        const accessible = await canActorAccessQueue(input.companyId, result.row, input.authActor);
+        if (!accessible) {
+          throw conflict("A decision queue with this key already exists");
+        }
+      }
       const itemCount = result.created
         ? 0
         : (await visibleItems(input.companyId, result.row.id, input.authActor)).length;

@@ -45,6 +45,8 @@ import { teamService } from "../teams.js";
 import {
   buildAgentRecordServiceActor,
   evaluateLowTrustRecordDatabasePermissions,
+  evaluateResponsibleUserDatabasePermissions,
+  intersectDatabasePermissions,
   isLowTrustRecordActor,
   isLowTrustRecordScopeAllowed,
 } from "./trust-policy.js";
@@ -759,28 +761,26 @@ export function evaluateEffectivePermissions(
   }
 
   const isTeamOwnedRestricted = Boolean(database.ownerTeamId) && database.accessMode === "restricted";
+  const isTeamScopedRestricted =
+    database.accessMode === "restricted" &&
+    (Boolean(database.ownerTeamId) || permissionRows.some((row) => row.principalType === "team"));
   const actorTeamIds = actor.actorTeamIds ?? [];
   const responsibleUserId =
     actor.actorType === "agent" && actor.authActor?.type === "agent"
       ? (actor.authActor.onBehalfOfUserId ?? actor.authActor.authorizingUserId ?? null)
       : null;
   const responsibleUserTeamIds = actor.responsibleUserTeamIds ?? [];
-
-  // Anti-confused-deputy (agent ∩ responsibleUser) on restricted/team-private DBs:
-  if (database.accessMode === "restricted" && responsibleUserId) {
-    const respInOwnerTeam = Boolean(
-      database.ownerTeamId && responsibleUserTeamIds.includes(database.ownerTeamId),
+  const finalize = (perms: Record<RecordPermissionAction, boolean>) => {
+    const capped = applyViewerReadOnlyCap(actor, perms);
+    if (!isTeamScopedRestricted || !responsibleUserId) return capped;
+    const respPerms = evaluateResponsibleUserDatabasePermissions(
+      responsibleUserId,
+      responsibleUserTeamIds,
+      database,
+      permissionRows,
     );
-    const respHasRow = permissionRows.some(
-      (row) =>
-        (row.principalType === "user" && row.principalId === responsibleUserId && row.canRead) ||
-        (row.principalType === "team" && responsibleUserTeamIds.includes(row.principalId) && row.canRead),
-    );
-    const respIsCreator = !isTeamOwnedRestricted && database.createdByUserId === responsibleUserId;
-    if (!respInOwnerTeam && !respHasRow && !respIsCreator) {
-      return { ...NO_PERMS };
-    }
-  }
+    return intersectDatabasePermissions(capped, respPerms);
+  };
 
   const isPrivilegedBoardOwner =
     actor.actorType === "user" &&
@@ -791,7 +791,7 @@ export function evaluateEffectivePermissions(
           Boolean(actor.userId && database.createdByUserId === actor.userId))));
 
   if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
-    return applyViewerReadOnlyCap(actor, { ...ALL_PERMS });
+    return finalize({ ...ALL_PERMS });
   }
 
   const directRow = permissionRows.find((row) => {
@@ -805,11 +805,11 @@ export function evaluateEffectivePermissions(
   });
 
   if (directRow) {
-    return applyViewerReadOnlyCap(actor, rowToFlags(directRow));
+    return finalize(rowToFlags(directRow));
   }
 
   if (database.ownerTeamId && actorTeamIds.includes(database.ownerTeamId)) {
-    return applyViewerReadOnlyCap(actor, { ...ALL_PERMS });
+    return finalize({ ...ALL_PERMS });
   }
 
   const teamRows =
@@ -819,7 +819,7 @@ export function evaluateEffectivePermissions(
         )
       : [];
   if (teamRows.length > 0) {
-    return applyViewerReadOnlyCap(actor, {
+    return finalize({
       read: teamRows.some((r) => r.canRead),
       create: teamRows.some((r) => r.canCreate),
       update: teamRows.some((r) => r.canUpdate),
@@ -856,7 +856,7 @@ export function evaluateEffectivePermissions(
           manage_schema: true,
         };
       }
-      return applyViewerReadOnlyCap(actor, {
+      return finalize({
         read: roleRows.some((r) => r.canRead),
         create: roleRows.some((r) => r.canCreate),
         update: roleRows.some((r) => r.canUpdate),

@@ -1,11 +1,11 @@
 import { and, asc, eq, inArray, isNull, or, sql, type AnyColumn, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, teamMembers, teams, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
 import { readCachedToolProfileEntriesByProfileIds } from "../../tool-access-read-cache.js";
-import { getActorTeamIds } from "../../authorization-read-scope.js";
+import { getActorTeamIds, safeTeamUuidSql } from "../../authorization-read-scope.js";
 import { isConnectionBlockedForAgent, isProfileBindingAllowedForTrust, readConnectionAccessBoundaries } from "../connection-access-boundary.js";
 import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveConnectionsCatalogColumns, profileEffectiveSummaryCatalogColumns, profileSummaryEntryColumns, projectEffectiveToolProfileConnections, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type EffectiveConnectionSummary, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
@@ -125,28 +125,35 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     });
   }
 
+  function teamProfileBindingSql(agentId: string): SQL {
+    return sql`(${toolProfileBindings.targetType} = 'team' and exists (
+      select 1 from ${teamMembers} tm
+      join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+      where tm.company_id = ${toolProfileBindings.companyId}
+        and tm.team_id = ${safeTeamUuidSql(sql`${toolProfileBindings.targetId}`)}
+        and tm.subject_type = 'agent'
+        and tm.subject_id = ${agentId}
+        and t.archived_at is null
+    ))`;
+  }
+
   async function readEffectiveProfileState(
     companyId: string,
     agentId: string,
     options?: { lowTrust?: boolean },
   ) {
-    const [agentRow, agentTeamIds] = await Promise.all([
-      assertOptionalAgent(
-        companyId,
-        agentId,
-        "Tool profile effective agent",
-      ),
-      getActorTeamIds(db, companyId, "agent", agentId),
-    ]);
+    const agentRow = await assertOptionalAgent(
+      companyId,
+      agentId,
+      "Tool profile effective agent",
+    );
     const rawMatchingBindings = await db
       .select()
       .from(toolProfileBindings)
       .where(and(eq(toolProfileBindings.companyId, companyId), or(
         and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
         and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
-        ...(agentTeamIds.length > 0
-          ? [and(eq(toolProfileBindings.targetType, "team"), inArray(toolProfileBindings.targetId, agentTeamIds))]
-          : []),
+        teamProfileBindingSql(agentId),
       )))
       .orderBy(
         asc(toolProfileBindings.priority),
@@ -157,7 +164,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       ? rawMatchingBindings.filter((binding) => isProfileBindingAllowedForTrust(binding.targetType, lowTrust))
       : rawMatchingBindings;
     const candidateProfileIds = profileIdsInBindingOrder(matchingBindings);
-    if (candidateProfileIds.length === 0) return { bindings: [], activeProfiles: [], lowTrust, agentTeamIds };
+    if (candidateProfileIds.length === 0) return { bindings: [], activeProfiles: [], lowTrust };
     const candidateProfiles = await db
       .select()
       .from(toolProfiles)
@@ -180,7 +187,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       .filter((profile): profile is typeof toolProfiles.$inferSelect =>
         Boolean(profile && profile.status === "active"),
       );
-    return { bindings, activeProfiles, lowTrust, agentTeamIds };
+    return { bindings, activeProfiles, lowTrust };
   }
 
   async function readBlockedConnectionIds(
@@ -260,9 +267,17 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     installedConnectionsPromise.catch(() => undefined);
     try {
       const state = await readEffectiveProfileState(companyId, agentId, options);
-      const filteredInstalledConnectionsPromise = installedConnectionsPromise.then((connections) =>
-        filterInstalledConnectionsForTrust(agentId, connections, state.lowTrust, state.agentTeamIds),
-      );
+      const filteredInstalledConnectionsPromise = installedConnectionsPromise.then(async (connections) => {
+        const hasTeamInstall =
+          state.lowTrust &&
+          connections.some((connection) =>
+            connection.installs?.some((install) => install.targetType === "team"),
+          );
+        const agentTeamIds = hasTeamInstall
+          ? await getActorTeamIds(db, companyId, "agent", agentId)
+          : [];
+        return filterInstalledConnectionsForTrust(agentId, connections, state.lowTrust, agentTeamIds);
+      });
       filteredInstalledConnectionsPromise.catch(() => undefined);
       return { ...state, installedConnectionsPromise: filteredInstalledConnectionsPromise };
     } catch (error) {
@@ -456,14 +471,11 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     );
     installedConnectionsPromise.catch(() => undefined);
     try {
-      const [agentRow, agentTeamIds] = await Promise.all([
-        assertOptionalAgent(
-          companyId,
-          agentId,
-          "Tool profile effective agent",
-        ),
-        getActorTeamIds(db, companyId, "agent", agentId),
-      ]);
+      const agentRow = await assertOptionalAgent(
+        companyId,
+        agentId,
+        "Tool profile effective agent",
+      );
       const rawJoinedRows = await db
         .select({
           profileId: toolProfileBindings.profileId,
@@ -487,9 +499,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         .where(and(eq(toolProfileBindings.companyId, companyId), or(
           and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
           and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
-          ...(agentTeamIds.length > 0
-            ? [and(eq(toolProfileBindings.targetType, "team"), inArray(toolProfileBindings.targetId, agentTeamIds))]
-            : []),
+          teamProfileBindingSql(agentId),
         )))
         .orderBy(
           asc(toolProfileBindings.priority),

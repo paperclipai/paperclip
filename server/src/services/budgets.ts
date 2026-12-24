@@ -46,7 +46,7 @@ import type {
 import { HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
-import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { budgetWindow, computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
 import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -513,18 +513,42 @@ function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: Bud
 }
 
 async function readAdmissionScopes(db: Db, companyId: string, agentId: string | null, context?: AdmissionContext) {
-  const teamIds = await resolveActiveTeamIdsForRun(db, companyId, agentId, context?.projectId ?? null);
-  const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
+  const baseScopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
     { scopeType: "company", scopeId: companyId },
-    ...teamIds.map((teamId) => ({ scopeType: "team" as const, scopeId: teamId })),
     ...(agentId ? [{ scopeType: "agent" as const, scopeId: agentId }] : []),
     ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
   ];
-  const [records, policies] = await Promise.all([
-    Promise.all(scopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
-    db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
-      budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null, teamIds))),
+  const [baseRecords, candidatePolicies] = await Promise.all([
+    Promise.all(baseScopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
+    db.select().from(budgetPolicies).where(and(
+      eq(budgetPolicies.companyId, companyId),
+      or(
+        budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null, []),
+        eq(budgetPolicies.scopeType, "team"),
+      ),
+    )),
   ]);
+  const hasTeamPolicies = candidatePolicies.some((policy) => policy.scopeType === "team");
+  let teamIds: string[] = [];
+  let teamRecords: ScopeRecord[] = [];
+  if (hasTeamPolicies) {
+    teamIds = await resolveActiveTeamIdsForRun(db, companyId, agentId, context?.projectId ?? null);
+    if (teamIds.length > 0) {
+      teamRecords = await Promise.all(
+        teamIds.map((teamId) => admissionScopeRecord(db, companyId, { scopeType: "team", scopeId: teamId }, context?.retainedScopeRows)),
+      );
+    }
+  }
+  const teamIdSet = new Set(teamIds);
+  const policies = candidatePolicies.filter(
+    (policy) => policy.scopeType !== "team" || teamIdSet.has(policy.scopeId),
+  );
+  const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
+    baseScopes[0]!,
+    ...teamIds.map((teamId) => ({ scopeType: "team" as const, scopeId: teamId })),
+    ...baseScopes.slice(1),
+  ];
+  const records = [baseRecords[0]!, ...teamRecords, ...baseRecords.slice(1)];
   if (records.some(scope => scope.companyId !== companyId)) throw notFound("Budget scope not found");
   return { scopes, records, policies };
 }
@@ -973,6 +997,36 @@ export async function reconcileAgentsBudgetHolds(
   for (const publication of publications) {
     publishActivity(publication);
   }
+}
+
+export async function reconcileProjectsBudgetHolds(
+  db: Db,
+  companyId: string,
+  projectIds: readonly string[],
+): Promise<void> {
+  const uniqueProjectIds = [...new Set(projectIds.filter(Boolean))];
+  if (uniqueProjectIds.length === 0) return;
+
+  const now = new Date();
+  await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const clearProjectIds = await filterProjectsClearOfHardStops(tx, companyId, uniqueProjectIds, now);
+    if (clearProjectIds.length === 0) return;
+    await tx
+      .update(projects)
+      .set({
+        pausedAt: null,
+        pauseReason: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(projects.companyId, companyId),
+          inArray(projects.id, clearProjectIds),
+          eq(projects.pauseReason, "budget"),
+        ),
+      );
+  });
 }
 
 /** Owner transactions read eligibility or append work. Only the fenced worker

@@ -534,12 +534,14 @@ export interface CreateChatEndpointInput {
   assignedAgentId: string;
   applicationId?: string;
   name?: string;
+  ownerTeamId?: string | null;
   slackApp?: SlackAppConfiguration;
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
 }
 
 export interface UpdateChatEndpointInput {
   executionDefaults?: ChatExecutionDefaults | null;
+  ownerTeamId?: string | null;
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
   slackApp?: SlackAppConfiguration;
   communicationInstructions?: string;

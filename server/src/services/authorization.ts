@@ -6,6 +6,7 @@ import {
   readSeededActorAgent,
   readSeededActorRunPolicy,
   readSeededActorRunRow,
+  safeTeamUuidSql,
 } from "./authorization-read-scope.js";
 import {
   readCachedActiveMembership,
@@ -730,7 +731,7 @@ function projectPrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipa
     )
     or exists (
       select 1 from ${projectAccessMembers} m
-      join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${canonicalExecutionUuid(sql`m.subject_id`)}
+      join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${safeTeamUuidSql(sql`m.subject_id`)}
       join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
       where m.company_id = "projects"."company_id"
         and m.project_id = "projects"."id"
@@ -815,7 +816,7 @@ function issuePrivacyPrincipalConditionForPrincipal(
       and g.revoked_at is null
   ) or exists (
     select 1 from ${issueAccessGrants} g
-    join ${teamMembers} tm on tm.company_id = n.company_id and tm.team_id = ${canonicalExecutionUuid(sql`g.subject_id`)}
+    join ${teamMembers} tm on tm.company_id = n.company_id and tm.team_id = ${safeTeamUuidSql(sql`g.subject_id`)}
     join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
     where g.issue_id = n.id
       and g.subject_type = 'team'
@@ -847,7 +848,7 @@ function issuePrivacyPrincipalConditionForPrincipal(
         )
         or exists (
           select 1 from ${projectAccessMembers} m
-          join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${canonicalExecutionUuid(sql`m.subject_id`)}
+          join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${safeTeamUuidSql(sql`m.subject_id`)}
           join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
           where m.company_id = p.company_id
             and m.project_id = p.id
@@ -881,7 +882,7 @@ function issuePrivacyPrincipalConditionForPrincipal(
         )
         or exists (
           select 1 from ${channelAccessMembers} cm
-          join ${teamMembers} tm on tm.company_id = cm.company_id and tm.team_id = ${canonicalExecutionUuid(sql`cm.subject_id`)}
+          join ${teamMembers} tm on tm.company_id = cm.company_id and tm.team_id = ${safeTeamUuidSql(sql`cm.subject_id`)}
           join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
           where cm.channel_id = ch.id
             and cm.subject_type = 'team'
@@ -4468,7 +4469,7 @@ export async function approvalReadSqlCondition(
 ): Promise<SQL<boolean>> {
   const readable = precomputedReadCondition ?? await issueReadSqlCondition(db, actor);
   const principal = issuePrivacyPrincipal(actor);
-  const teamScopeIdExpr = canonicalExecutionUuid(sql`${approvals.payload}->>'scopeId'`);
+  const teamScopeIdExpr = safeTeamUuidSql(sql`${approvals.payload}->>'scopeId'`);
   const teamMemberSqlFor = (subjectType: "user" | "agent", subjectId: string) => sql<boolean>`exists (
     select 1 from ${teamMembers} tm
     join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id

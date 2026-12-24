@@ -112,6 +112,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             ? agents.runtimeConfig
             : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.runtimeConfig} end`,
           defaultEnvironmentId: agents.defaultEnvironmentId,
+          ownerTeamId: agents.ownerTeamId,
           budgetMonthlyCents: agents.budgetMonthlyCents,
           spendMonthUtc: agents.spendMonthUtc,
           spentMonthlyCents: sql<number>`coalesce(${monthlySpend.monthlySpentCents}, 0)::double precision`,
