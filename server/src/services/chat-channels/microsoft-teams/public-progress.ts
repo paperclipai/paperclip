@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, like, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, like, sql } from "drizzle-orm";
 import {
   chatMessageLinks,
   chatPublications,
@@ -7,6 +7,7 @@ import {
   issueComments,
   type Db,
 } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import { hasChatRunOwnedProviderInteraction } from "../../chat-interaction-arbitration.js";
 
 export function isTeamsNativeProgress(
@@ -65,20 +66,32 @@ export async function teamsFastResponseReceiptToReplace(
   >,
   runId: string,
 ): Promise<string | null> {
-  const [receipt] = await db
-    .select({ providerMessageId: chatPublications.providerMessageId })
-    .from(fastResponseRequests)
-    .innerJoin(
-      heartbeatRuns,
+  const [run] = await db
+    .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns)
+    .where(
       and(
         eq(heartbeatRuns.id, runId),
         eq(heartbeatRuns.companyId, publication.companyId),
-        or(
-          sql`${fastResponseRequests.sourceCommentId}::text = coalesce(${heartbeatRuns.contextSnapshot}->>'wakeCommentId', ${heartbeatRuns.contextSnapshot}->>'commentId')`,
-          sql`coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb) ? (${fastResponseRequests.sourceCommentId}::text)`,
-        ),
       ),
     )
+    .limit(1);
+  const snapshot = run?.contextSnapshot ?? {};
+  const sourceCommentIds = [
+    ...new Set(
+      [
+        snapshot.wakeCommentId,
+        snapshot.commentId,
+        ...(Array.isArray(snapshot.wakeCommentIds)
+          ? snapshot.wakeCommentIds
+          : []),
+      ].filter((id): id is string => isUuidLike(id)),
+    ),
+  ];
+  if (sourceCommentIds.length === 0) return null;
+  const [receipt] = await db
+    .select({ providerMessageId: chatPublications.providerMessageId })
+    .from(fastResponseRequests)
     .innerJoin(
       chatPublications,
       and(
@@ -109,6 +122,7 @@ export async function teamsFastResponseReceiptToReplace(
         eq(fastResponseRequests.companyId, publication.companyId),
         eq(fastResponseRequests.endpointId, publication.endpointId),
         eq(fastResponseRequests.conversationId, publication.conversationId),
+        inArray(fastResponseRequests.sourceCommentId, sourceCommentIds),
       ),
     )
     .limit(1);
