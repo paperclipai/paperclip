@@ -39,21 +39,36 @@ export function isClaudeContextWindowExhaustedText(text: string): boolean {
 
 /**
  * Detects when Claude enters an unproductive compaction loop (repeated
- * "Compacting..." banners with no tool call or assistant output in between)
- * or fails compaction because the conversation no longer fits in the window.
+ * distinct compactions with no tool call or assistant output in between) or
+ * fails compaction because the conversation no longer fits in the window.
+ *
+ * Claude Code emits "Compacting..." at pre-compact hook start, compact start,
+ * and on a 30-second keepalive timer while a single compaction is running;
+ * repeated "running" banners while `compactionInFlight` is true belong to the
+ * same compaction attempt and do not increment `compactionsWithoutProgress`.
  */
 export function createClaudeCompactionLoopGuard(options?: { maxUnproductiveCompactions?: number }) {
   const maxUnproductive = Math.max(2, options?.maxUnproductiveCompactions ?? 2);
   let compactionsWithoutProgress = 0;
+  let compactionInFlight = false;
   let tripped: ClaudeCompactionLoopTrip | null = null;
 
   return {
     observeProgress(): void {
+      compactionInFlight = false;
       compactionsWithoutProgress = 0;
+    },
+    observeNonCompactionActivity(): void {
+      compactionInFlight = false;
     },
     observeBanner(banner: ClaudeStatusBanner): ClaudeCompactionLoopTrip | null {
       if (tripped || banner.category !== "context_compaction") return null;
+      if (banner.phase === "completed") {
+        compactionInFlight = false;
+        return null;
+      }
       if (banner.phase === "failed") {
+        compactionInFlight = false;
         if (TRANSIENT_COMPACTION_ABORT_RE.test(banner.summary)) {
           compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
           return null;
@@ -69,6 +84,8 @@ export function createClaudeCompactionLoopGuard(options?: { maxUnproductiveCompa
         return tripped;
       }
       if (banner.phase === "running") {
+        if (compactionInFlight) return null;
+        compactionInFlight = true;
         compactionsWithoutProgress += 1;
         if (compactionsWithoutProgress >= maxUnproductive) {
           tripped = {

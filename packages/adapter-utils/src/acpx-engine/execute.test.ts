@@ -10009,23 +10009,32 @@ describe("ACPX issue #26122 regressions", () => {
 
   const testCompactionLoopGuard = () => {
     let compactions = 0;
+    let inFlight = false;
     return {
       observeEvent(event: { type: string; text?: string; stream?: string; messageId?: string | null }) {
-        if (event.type === "tool_call") { compactions = 0; return null; }
-        if (event.type !== "text_delta" || event.stream === "thought") return null;
+        if (event.type === "tool_call") { inFlight = false; compactions = 0; return null; }
+        if (event.type !== "text_delta") return null;
+        if (event.stream === "thought") { if ((event.text ?? "").trim()) inFlight = false; return null; }
         const text = (event.text ?? "").trim();
         if (!event.messageId && text === "Compacting...") {
+          if (inFlight) return null;
+          inFlight = true;
           compactions += 1;
           return compactions >= 2 ? { code: "context_window_exhausted", message: "Context window full." } : null;
         }
+        if (!event.messageId && text === "Compacting completed.") {
+          inFlight = false;
+          return null;
+        }
         if (!event.messageId && text.startsWith("Compacting failed")) {
+          inFlight = false;
           if (/aborted|529|overloaded/i.test(text)) {
             compactions = Math.max(0, compactions - 1);
             return null;
           }
           return { code: "context_window_exhausted", message: "Context window full." };
         }
-        if (text && (event.messageId || text !== "Compacting completed.")) compactions = 0;
+        if (text) { inFlight = false; compactions = 0; }
         return null;
       },
       isExhaustedFailureMessage: (message: string | null | undefined) =>

@@ -205,6 +205,7 @@ let openParams: AcpxSidecarOpenParams | null = null;
 let openEnvironment: NodeJS.ProcessEnv | null = null;
 /** Claude compaction banners seen by this sidecar; pairs start and end notices. */
 let claudeCompactionCount = 0;
+let claudeCompactionInFlight = false;
 let runId: string | null = null;
 let turnId: string | null = null;
 let turnStartedInProcess = false;
@@ -980,6 +981,10 @@ function observeSidecarCompactionEvent(
     guard.observeProgress();
     return;
   }
+  if (event.type === "text_delta" && event.stream === "thought") {
+    if (event.text.trim().length > 0) guard.observeNonCompactionActivity();
+    return;
+  }
   if (event.type === "text_delta" && event.stream !== "thought") {
     const banner = classifyClaudeStatusBanner(
       event.text,
@@ -1044,6 +1049,7 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
+  claudeCompactionInFlight = false;
   const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
   const compactionState = { interrupted: false };
   const stalledToolWatchdog = createAcpxStalledToolWatchdog({
@@ -1231,6 +1237,7 @@ function disarmProviderTurn(): void {
 
 async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycleStream, activeHost: AcpxRuntimeHost): Promise<void> {
   let terminal: Record<string, unknown>;
+  claudeCompactionInFlight = false;
   const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
   const compactionState = { interrupted: false };
   const stalledToolWatchdog = createAcpxStalledToolWatchdog({
@@ -1815,10 +1822,30 @@ function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & 
 
 /** Claude harness lifecycle text becomes a status notice, never part of the answer. */
 function claudeStatusBannerNotice(event: AcpRuntimeEvent): Record<string, unknown> | null {
-  if (initializedAgent !== "claude" || event.type !== "text_delta" || event.stream === "thought") return null;
+  if (initializedAgent !== "claude") return null;
+  if (event.type === "tool_call") {
+    claudeCompactionInFlight = false;
+    return null;
+  }
+  if (event.type !== "text_delta") return null;
+  if (event.stream === "thought") {
+    if (event.text.trim().length > 0) claudeCompactionInFlight = false;
+    return null;
+  }
   const banner = classifyClaudeStatusBanner(event.text, typeof event.messageId === "string" && event.messageId ? event.messageId : null);
-  if (!banner) return null;
-  if (banner.phase === "running") claudeCompactionCount += 1;
+  if (!banner) {
+    if (event.text.trim().length > 0) claudeCompactionInFlight = false;
+    return null;
+  }
+  if (banner.phase === "running") {
+    if (!claudeCompactionInFlight) {
+      claudeCompactionCount += 1;
+      claudeCompactionInFlight = true;
+    }
+  } else if (banner.phase === "completed" || banner.phase === "failed") {
+    if (claudeCompactionCount === 0) claudeCompactionCount = 1;
+    claudeCompactionInFlight = false;
+  }
   return {
     type: "provider_notice",
     severity: banner.severity,

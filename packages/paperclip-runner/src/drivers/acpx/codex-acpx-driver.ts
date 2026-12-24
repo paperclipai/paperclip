@@ -826,6 +826,7 @@ class CodexAcpxSession implements HarnessSession {
   #lastFlushedMessageId: string | null = null;
   /** Claude compaction banners in this session; pairs start and end notices. */
   #compactionCount = 0;
+  #compactionInFlight = false;
   #compactionGuard: ReturnType<typeof createClaudeCompactionLoopGuard> | null = null;
   #assistantMessageId: string | null = null;
   #workspaceRoots: string[] | null = null;
@@ -1567,6 +1568,7 @@ class CodexAcpxSession implements HarnessSession {
     toolEvidence?: AcpxToolEvidence,
     sessionFailure?: { value?: { title?: string; details?: string } },
   ): Promise<void> {
+    this.#compactionInFlight = false;
     this.#compactionGuard = this.#agent === "claude" ? createClaudeCompactionLoopGuard() : null;
     try {
       let index = 0;
@@ -1907,7 +1909,15 @@ class CodexAcpxSession implements HarnessSession {
         : null;
       if (banner) {
         // Harness lifecycle text is a status notice, never part of the answer.
-        if (banner.phase === "running") this.#compactionCount += 1;
+        if (banner.phase === "running") {
+          if (!this.#compactionInFlight) {
+            this.#compactionCount += 1;
+            this.#compactionInFlight = true;
+          }
+        } else if (banner.phase === "completed" || banner.phase === "failed") {
+          if (this.#compactionCount === 0) this.#compactionCount = 1;
+          this.#compactionInFlight = false;
+        }
         const noticeId = banner.category === "context_compaction"
           ? `${turnId}:compaction:${this.#compactionCount}`
           : `${turnId}:status:${index}`;
@@ -1934,8 +1944,13 @@ class CodexAcpxSession implements HarnessSession {
         }
         return;
       }
-      if (!isReasoning && output.trim().length > 0) {
-        this.#compactionGuard?.observeProgress();
+      if (output.trim().length > 0) {
+        this.#compactionInFlight = false;
+        if (isReasoning) {
+          this.#compactionGuard?.observeNonCompactionActivity();
+        } else {
+          this.#compactionGuard?.observeProgress();
+        }
       }
       let kimiCommentary: { text: string; itemId: string } | undefined;
       // The pinned Copilot mapper supplies actual native identity, including
@@ -1996,6 +2011,7 @@ class CodexAcpxSession implements HarnessSession {
       this.#flushProgress(turnId);
     }
     if (event.type === "tool_call") {
+      this.#compactionInFlight = false;
       this.#compactionGuard?.observeProgress();
     }
     if (event.type === "status" && event.tag === "usage_update") {

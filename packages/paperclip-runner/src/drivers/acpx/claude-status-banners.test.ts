@@ -59,6 +59,31 @@ describe("createClaudeCompactionLoopGuard", () => {
     expect(guard.observeBanner(completed)).toBeNull();
   });
 
+  it("ignores repeated in-flight Compacting... keepalive banners during a single long compaction", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(completed)).toBeNull();
+    expect(guard.tripped).toBeNull();
+
+    // Without progress after completion, a second distinct compaction still trips.
+    expect(guard.observeBanner(running)).toMatchObject({
+      reason: "compaction_loop",
+      code: "context_window_exhausted",
+    });
+  });
+
+  it("ends an unsettled compaction on non-compaction model activity without clearing the unproductive count", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    guard.observeNonCompactionActivity();
+    expect(guard.observeBanner(running)).toMatchObject({
+      reason: "compaction_loop",
+      code: "context_window_exhausted",
+    });
+  });
+
   it("trips on consecutive unproductive compactions without tool or assistant progress", () => {
     const guard = createClaudeCompactionLoopGuard();
     expect(guard.observeBanner(running)).toBeNull();
