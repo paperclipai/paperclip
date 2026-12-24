@@ -216,8 +216,10 @@ describe("ConnectionIntentInteractionBody setup-options caching", () => {
         </QueryClientProvider>,
       );
     });
-    await vi.waitFor(() => expect(mocks.setupOptions).toHaveBeenCalledTimes(1));
-    expect(container.textContent).toContain("Low-trust agents can’t use company-wide connections");
+    await vi.waitFor(() => {
+      expect(mocks.setupOptions).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Low-trust agents can’t use company-wide connections");
+    });
 
     const connectButton = Array.from(container.querySelectorAll("button")).find((button) =>
       button.textContent?.trim() === "Connect",

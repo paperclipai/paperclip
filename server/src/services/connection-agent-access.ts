@@ -15,7 +15,7 @@ export async function grantConnectionAgentTools(db: Db, input: {
   userId: string;
   tools: AccessTools;
   interactionId?: string;
-  context?: { issueId: string; projectId: string | null };
+  context?: { issueId: string; projectId: string | null; heartbeatRunId?: string | null };
 }) {
   const { connection, agentId, userId, tools, interactionId, context } = input;
   const catalog = await db.select().from(toolCatalogEntries).where(and(

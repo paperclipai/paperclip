@@ -2543,4 +2543,82 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     });
   });
 
+  it("enforces dedicated-connection rules for standard agents under task-scoped or run-scoped low_trust_review", async () => {
+    const f = await accessFixture("plain");
+    const access = toolAccessService(db);
+
+    await access.finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map((tool) => tool.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    }, { actorType: "user", actorId: "grant-user" });
+
+    // Standard agent running with ONLY a run-scoped low_trust_review executionPolicy:
+    // must NOT report the company-wide connection as ready, must exclude it from setupOptions,
+    // and must reject all_agents audience and company-wide completion.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId: f.issue.id,
+          executionPolicy: {
+            mode: "normal",
+            commentRequired: false,
+            stages: [],
+            authorizationPolicy: {
+              trustPreset: "low_trust_review",
+              reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+              trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+            },
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, f.claims.run_id));
+
+    const runReq = await f.service.request(f.claims, "plain");
+    expect(runReq.state).toBe("needs_user_action");
+    expect((await f.service.loadIntent(runReq.interactionId!)).interaction.payload.accessRequest).toBeUndefined();
+    const runOpts = await f.service.setupOptions(runReq.interactionId!, { canManageOrganizationGrant: true });
+    expect(runOpts.requestedAgentLowTrust).toBe(true);
+    expect(runOpts.existingConnections).toEqual([]);
+    await expect(
+      f.service.updatePhase(runReq.interactionId!, "authorizing", "grant-user", {
+        canManageOrganizationGrant: true,
+        setupAccess: { connectionId: f.connection.id, access: "all_agents" },
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      f.service.complete(runReq.interactionId!, f.connection.id, "grant-user", { canManageOrganizationGrant: true }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // Clear run policy and instead apply task-scoped low_trust_review on the issue:
+    // request() must still return needs_user_action (never ready via company-wide install).
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issue.id } }).where(eq(heartbeatRuns.id, f.claims.run_id));
+    await db
+      .update(issues)
+      .set({
+        executionPolicy: {
+          mode: "normal",
+          commentRequired: false,
+          stages: [],
+          authorizationPolicy: {
+            trustPreset: "low_trust_review",
+            reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+            trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+          },
+        },
+      })
+      .where(eq(issues.id, f.issue.id));
+
+    const taskReq = await f.service.request(f.claims, "plain");
+    expect(taskReq.state).toBe("needs_user_action");
+    expect((await f.service.loadIntent(taskReq.interactionId!)).interaction.payload.accessRequest).toBeUndefined();
+    const taskOpts = await f.service.setupOptions(taskReq.interactionId!, { canManageOrganizationGrant: true });
+    expect(taskOpts.requestedAgentLowTrust).toBe(true);
+    expect(taskOpts.existingConnections).toEqual([]);
+  });
+
 });
