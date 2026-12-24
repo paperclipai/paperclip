@@ -361,6 +361,36 @@ describe("Microsoft Teams Adaptive Card wire payloads", () => {
     expect(isPassiveTeamsAction({ actionId: "link-0" })).toBe(true);
     expect(isPassiveTeamsAction({ actionId: "pcsv:pcq:save_checks" })).toBe(true);
     expect(isPassiveTeamsAction({ actionId: "pcq:decline_conn" })).toBe(false);
+    expect(isPassiveTeamsAction({})).toBe(false);
+  });
+
+  it("retains the complete body paragraph when a 151-160 character confirmation title is shortened to 150 characters", () => {
+    const longPrompt = `${"Approve production database failover for ".padEnd(140, "x")} region-us-west?`;
+    expect(longPrompt.length).toBeGreaterThan(150);
+    expect(longPrompt.length).toBeLessThanOrEqual(160);
+    const payload = projectSafeChatPublication({
+      classification: "external",
+      source: "issue_interaction",
+      text: longPrompt,
+      interaction: {
+        id: "interaction-long-confirm",
+        card: {
+          kind: "confirmation",
+          title: longPrompt,
+          body: longPrompt,
+          actions: [
+            { type: "callback", actionId: "pcq:accept", label: "Accept", style: "primary" },
+            { type: "callback", actionId: "pcq:reject", label: "Reject", style: "danger" },
+          ],
+        },
+      },
+    });
+
+    const wire = teamsPublicationCard(payload)!.paperclipTeamsAdaptiveCard;
+    const bodyTexts = wire.body
+      .filter((el) => el.type === "TextBlock")
+      .map((el) => el.text);
+    expect(bodyTexts).toContain(longPrompt);
   });
 
   it.each([120, 26_000, 45_000])(

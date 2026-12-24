@@ -1,7 +1,7 @@
 import { notifyChatContinuationWork } from "./chat-continuation-notifications.js";
 import { chatInteractionForm } from "./chat-interaction-forms.js";
 import {
-  teamsCardRequiresBoardFallback,
+  planTeamsInteractionCardFallback,
   teamsInteractionRequiresBoard,
 } from "./chat-channels/microsoft-teams/cards.js";
 import { slackInteractionRequiresBoard } from "./chat-channels/slack/cards.js";
@@ -496,91 +496,43 @@ export async function enqueueIssueInteractionChatPublications(
             : [];
     if (connectionDecline && taskUrl) actions.unshift({ type: "link", label: "Review connection", url: taskUrl });
     if (suggestions && taskUrl) actions.push({ type: "link", label: "Revise in Paperclip", url: taskUrl });
-    const boardLinkActions: SafeExternalChatCardAction[] = taskUrl
-      ? [
-          {
-            type: "link" as const,
-            label:
-              interaction.kind === "request_decision_view"
-                ? "Open interactive review in Paperclip"
-                : interaction.kind === "request_item_verdicts"
-                  ? "Review decisions in Paperclip"
-                  : interaction.kind === "request_confirmation"
-                    ? "Review in Paperclip"
-                    : "Open in Paperclip",
-            url: taskUrl,
-          },
-        ]
-      : [];
-    const selectionPayload: SafeExternalChatCard["selection"] | undefined =
-      suggestions && suggestedOptions.length > 1
+    const selectionPayload: SafeExternalChatCard["selection"] = suggestions && suggestedOptions.length > 1
+      ? {
+          actionId: confirmationActionTokens.find(item => item.decision === "accept")!.actionId,
+          label: "Select tasks to create", multiple: true, submitLabel: "Create selected",
+          ...(telegramPaginationTokens ?? {}),
+          options: suggestedOptions.map(({ actionId, option }) => ({ actionId, label: option.label, ...(option.description ? { description: option.description } : {}) })),
+        }
+      : checklist
         ? {
             actionId: confirmationActionTokens.find(item => item.decision === "accept")!.actionId,
-            label: "Select tasks to create",
-            multiple: true,
-            submitLabel: "Create selected",
+            label: "Select checks", multiple: true, submitLabel: checklist.payload.acceptLabel ?? "Save checks",
             ...(telegramPaginationTokens ?? {}),
-            options: suggestedOptions.map(({ actionId, option }) => ({
-              actionId,
-              label: option.label,
+            options: checklistOptions.map(({ actionId, option }) => ({ actionId, label: option.label,
               ...(option.description ? { description: option.description } : {}),
-            })),
+              selected: checklist.payload.defaultSelectedOptionIds?.includes(option.id) ?? false })),
           }
-        : checklist
+        : inlineSelection && supportsCallbacks
           ? {
-              actionId: confirmationActionTokens.find(item => item.decision === "accept")!.actionId,
-              label: "Select checks",
-              multiple: true,
-              submitLabel: checklist.payload.acceptLabel ?? "Save checks",
+              actionId: multipleActionId ?? `pcs:${interaction.id}`,
+              label: multipleQuestion ? "Choose one or more" : "Choose an answer",
+              ...(multipleQuestion ? { multiple: true, submitLabel: "Submit answer" } : {}),
               ...(telegramPaginationTokens ?? {}),
-              options: checklistOptions.map(({ actionId, option }) => ({
-                actionId,
-                label: option.label,
-                ...(option.description ? { description: option.description } : {}),
-                selected: checklist.payload.defaultSelectedOptionIds?.includes(option.id) ?? false,
-              })),
+              options: questionActionTokens.map(({ actionId, option }) => ({ actionId,
+                label: option.label + (interaction.kind === "ask_user_questions" && interaction.payload.questionSet?.questions.find(item => item.id === question.id)?.options?.find(item => item.id === option.id)?.recommended ? " (recommended)" : ""),
+                ...(option.description ? { description: option.description } : {}) })),
             }
-          : inlineSelection && supportsCallbacks
-            ? {
-                actionId: multipleActionId ?? `pcs:${interaction.id}`,
-                label: multipleQuestion ? "Choose one or more" : "Choose an answer",
-                ...(multipleQuestion ? { multiple: true, submitLabel: "Submit answer" } : {}),
-                ...(telegramPaginationTokens ?? {}),
-                options: questionActionTokens.map(({ actionId, option }) => ({
-                  actionId,
-                  label:
-                    option.label +
-                    (interaction.kind === "ask_user_questions" &&
-                    interaction.payload.questionSet?.questions
-                      .find(item => item.id === question.id)
-                      ?.options?.find(item => item.id === option.id)?.recommended
-                      ? " (recommended)"
-                      : ""),
-                  ...(option.description ? { description: option.description } : {}),
-                })),
-              }
-            : undefined;
-    const cardTitle =
-      interaction.kind === "ask_user_questions" && (question ?? telegramPlan?.textQuestion)
-        ? (question ?? telegramPlan?.textQuestion)!.prompt
-        : presentation.title;
-    const teamsCardExceedsBudget =
-      endpoint.provider === "microsoft-teams" &&
-      !requiresBoard &&
-      teamsCardRequiresBoardFallback({
-        interactionId: interaction.id,
-        card: {
-          title: cardTitle,
-          body: presentationBody,
-          actions,
-          ...(selectionPayload ? { selection: selectionPayload } : {}),
-        },
-      });
-    const effectiveBody = teamsCardExceedsBudget
-      ? chatInteractionPresentation(interaction).body
-      : presentationBody;
-    const effectiveActions = teamsCardExceedsBudget ? boardLinkActions : actions;
-    const effectiveSelection = teamsCardExceedsBudget ? undefined : selectionPayload;
+          : undefined;
+    const cardTitle = interaction.kind === "ask_user_questions" && (question ?? telegramPlan?.textQuestion)
+      ? (question ?? telegramPlan?.textQuestion)!.prompt
+      : presentation.title;
+    const teamsPlan = endpoint.provider === "microsoft-teams"
+      ? planTeamsInteractionCardFallback({ interaction, requiresBoard, taskUrl, title: cardTitle, body: presentationBody, actions, selection: selectionPayload })
+      : null;
+    const teamsCardExceedsBudget = teamsPlan?.exceedsBudget ?? false;
+    const effectiveBody = teamsPlan ? teamsPlan.body : presentationBody;
+    const effectiveActions = teamsPlan ? teamsPlan.actions : actions;
+    const effectiveSelection = teamsPlan ? teamsPlan.selection : selectionPayload;
     const text = [presentation.title, effectiveBody, taskUrl ? `Open the task in Paperclip to respond: ${taskUrl}` : "Open the task in Paperclip to respond."].join("\n\n");
     const payload = projectSafeChatPublication({
       classification: "external",
@@ -590,12 +542,7 @@ export async function enqueueIssueInteractionChatPublications(
       interaction: {
         id: interaction.id,
         card: {
-          kind:
-            interaction.kind === "ask_user_questions"
-              ? "question"
-              : interaction.kind === "request_confirmation"
-                ? "confirmation"
-                : "status",
+          kind: interaction.kind === "ask_user_questions" ? "question" : interaction.kind === "request_confirmation" ? "confirmation" : "status",
           title: cardTitle,
           body: effectiveBody,
           actions: effectiveActions,

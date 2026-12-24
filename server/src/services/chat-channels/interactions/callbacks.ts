@@ -11,6 +11,11 @@ import { notifyChatEndpointConfiguration } from "../configuration-work-notificat
 import { notifyChatConnectionHealth } from "../connection-health-notifications.js";
 import { slackQuestionFormValidationError } from "../slack/question-forms.js";
 import {
+  findTeamsUnselectedSingleChoiceBinding,
+  isTeamsUnselectedSingleChoiceAction,
+  sendTeamsSelectionRequiredNotice,
+} from "../microsoft-teams/cards.js";
+import {
   isTeamsQuestionFormDenialCloseCallbackId,
   teamsQuestionFormFieldErrorsResponse,
   teamsQuestionFormValidationError,
@@ -682,57 +687,24 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         ),
       )
       .then((rows) => (rows.length === 1 ? rows[0]! : null));
-    const emptyTeamsSingleSelectInteractionId =
+    const unselectedTeamsChoiceBinding =
       !directActionBinding &&
       !correction &&
-      event.provider === "microsoft-teams" &&
-      sourceActionId.startsWith("pcs:") &&
-      typeof event.event.value === "string" &&
-      event.event.value.length > 0 &&
-      sourceActionId === `pcs:${event.event.value}`
-        ? event.event.value
+      event.provider === "microsoft-teams"
+        ? await findTeamsUnselectedSingleChoiceBinding(db, {
+            companyId: record.endpoint.companyId,
+            endpointId: record.endpoint.id,
+            actionId: sourceActionId,
+            value: event.event.value,
+            matchesConversationThread: (externalThreadId) =>
+              actionThreadMatchesConversation(
+                event.provider,
+                event.event.threadId,
+                externalThreadId,
+              ),
+          })
         : null;
-    const actionBinding =
-      directActionBinding ??
-      (emptyTeamsSingleSelectInteractionId
-        ? await db
-            .select({
-              action: chatActions,
-              externalThreadId: chatConversations.externalThreadId,
-            })
-            .from(chatActions)
-            .innerJoin(
-              chatConversations,
-              and(
-                eq(chatConversations.companyId, chatActions.companyId),
-                eq(chatConversations.endpointId, chatActions.endpointId),
-                eq(chatConversations.id, chatActions.conversationId),
-                inArray(chatConversations.state, ["active", "waiting"]),
-              ),
-            )
-            .where(
-              and(
-                eq(chatActions.companyId, record.endpoint.companyId),
-                eq(chatActions.endpointId, record.endpoint.id),
-                eq(chatActions.kind, "question_answer"),
-                eq(chatActions.status, "issued"),
-                eq(
-                  sql<string>`${chatActions.payload}->>'interactionId'`,
-                  emptyTeamsSingleSelectInteractionId,
-                ),
-              ),
-            )
-            .then(
-              (rows) =>
-                rows.find((row) =>
-                  actionThreadMatchesConversation(
-                    event.provider,
-                    event.event.threadId,
-                    row.externalThreadId,
-                  ),
-                )?.action ?? null,
-            )
-        : null);
+    const actionBinding = directActionBinding ?? unselectedTeamsChoiceBinding;
     const originalPublicationId = actionBinding?.payload.publicationId;
     const actionInteractionId = actionBinding?.payload.interactionId;
     if (
@@ -984,8 +956,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         payload.card?.selection?.nextActionId === sourceActionId ||
         payload.card?.selection?.multiple && payload.card.selection.actionId === sourceActionId ||
         (event.provider === "microsoft-teams" &&
-          !payload.card?.selection?.multiple &&
-          payload.card?.selection?.actionId === sourceActionId))
+          isTeamsUnselectedSingleChoiceAction(payload.card, sourceActionId)))
     ) {
       return deny(safelyKnown);
     }
@@ -1043,10 +1014,9 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       return deny(safelyKnown);
     }
     if (
-      emptyTeamsSingleSelectInteractionId &&
+      unselectedTeamsChoiceBinding &&
       event.provider === "microsoft-teams" &&
-      !payload.card?.selection?.multiple &&
-      payload.card?.selection?.actionId === sourceActionId
+      isTeamsUnselectedSingleChoiceAction(payload.card, sourceActionId)
     ) {
       try {
         await db.transaction(async (tx) => {
@@ -1070,10 +1040,9 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         event.event.threadId,
         event.event.raw,
       );
-      await event.event.thread?.postEphemeral(
-        event.event.user,
-        { markdown: CHAT_SELECTION_REQUIRED_NOTICE },
-        { fallbackToDM: false },
+      await sendTeamsSelectionRequiredNotice(
+        event.event,
+        CHAT_SELECTION_REQUIRED_NOTICE,
       );
       return;
     }

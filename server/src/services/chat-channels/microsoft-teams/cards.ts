@@ -8,11 +8,16 @@ import {
   LinkButton,
   type CardElement,
 } from "chat";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import { chatActions, chatConversations } from "@paperclipai/db";
 import type {
+  IssueThreadInteraction,
   SafeChatPublicationPayload,
   SafeExternalChatCard,
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
+import { chatInteractionPresentation } from "../../chat-interaction-presentation.js";
 import { sanitizeExternalChatUrl } from "../../chat-publication-projection.js";
 import { isChatQuestionFormOpenActionId } from "../../chat-question-forms.js";
 
@@ -371,7 +376,7 @@ export function teamsCardRequiresBoardFallback(input: {
   >;
 }): boolean {
   const title = sliceCodePoints(input.card.title, 150);
-  const bodyText = stripDuplicateTitleParagraphs(input.card.body, input.card.title);
+  const bodyText = stripDuplicateTitleParagraphs(input.card.body, title);
   if (teamsInteractionRequiresBoard(bodyText)) return true;
   const actions = buildAdaptiveCardActions(
     input.card.actions ?? [],
@@ -388,13 +393,71 @@ export function teamsCardRequiresBoardFallback(input: {
   return serializedTeamsAdaptiveCardBytes(candidate) > TEAMS_MAX_SERIALIZED_CARD_BYTES;
 }
 
+function teamsFallbackBoardLinkLabel(
+  kind: IssueThreadInteraction["kind"],
+): string {
+  if (kind === "request_decision_view") return "Open interactive review in Paperclip";
+  if (kind === "request_item_verdicts") return "Review decisions in Paperclip";
+  if (kind === "request_confirmation") return "Review in Paperclip";
+  return "Open in Paperclip";
+}
+
+export function planTeamsInteractionCardFallback(input: {
+  interaction: IssueThreadInteraction;
+  requiresBoard: boolean;
+  taskUrl: string | null;
+  title: string;
+  body: string;
+  actions: SafeExternalChatCardAction[];
+  selection?: SafeExternalChatCard["selection"];
+}): {
+  exceedsBudget: boolean;
+  body: string;
+  actions: SafeExternalChatCardAction[];
+  selection?: SafeExternalChatCard["selection"];
+} {
+  if (
+    input.requiresBoard ||
+    !teamsCardRequiresBoardFallback({
+      interactionId: input.interaction.id,
+      card: {
+        title: input.title,
+        body: input.body,
+        actions: input.actions,
+        ...(input.selection ? { selection: input.selection } : {}),
+      },
+    })
+  ) {
+    return {
+      exceedsBudget: false,
+      body: input.body,
+      actions: input.actions,
+      selection: input.selection,
+    };
+  }
+  return {
+    exceedsBudget: true,
+    body: chatInteractionPresentation(input.interaction).body,
+    actions: input.taskUrl
+      ? [
+          {
+            type: "link",
+            label: teamsFallbackBoardLinkLabel(input.interaction.kind),
+            url: input.taskUrl,
+          },
+        ]
+      : [],
+    selection: undefined,
+  };
+}
+
 export function teamsPublicationCard(
   payload: SafeChatPublicationPayload,
 ): TeamsRenderedCardElement | null {
   const card = payload.card;
   if (!card) return null;
   const title = sliceCodePoints(card.title, 150);
-  const deduplicatedBody = stripDuplicateTitleParagraphs(card.body, card.title);
+  const deduplicatedBody = stripDuplicateTitleParagraphs(card.body, title);
   const bodyPoints = Array.from(deduplicatedBody);
   const fullActions = buildAdaptiveCardActions(
     card.actions ?? [],
@@ -508,11 +571,87 @@ export function teamsAdaptiveCardFromMessage(
 
 /** Passive link callbacks must never trigger spurious action-denial notices. */
 export function isPassiveTeamsAction(
-  event: Pick<ActionEvent, "actionId">,
+  event: Partial<Pick<ActionEvent, "actionId">>,
 ): boolean {
+  if (typeof event.actionId !== "string") return false;
   return (
     event.actionId.startsWith("link-") ||
     event.actionId.startsWith(SELECTION_FIELD_PREFIX)
+  );
+}
+
+export function isTeamsUnselectedSingleChoiceAction(
+  card: SafeExternalChatCard | undefined,
+  actionId: string,
+): boolean {
+  return Boolean(
+    typeof actionId === "string" &&
+      actionId.startsWith(SINGLE_SELECTION_ACTION_PREFIX) &&
+      !card?.selection?.multiple &&
+      card?.selection?.actionId === actionId,
+  );
+}
+
+export async function findTeamsUnselectedSingleChoiceBinding(
+  db: Pick<Db, "select">,
+  input: {
+    companyId: string;
+    endpointId: string;
+    actionId: string;
+    value: unknown;
+    matchesConversationThread: (externalThreadId: string) => boolean;
+  },
+): Promise<typeof chatActions.$inferSelect | null> {
+  if (
+    typeof input.actionId !== "string" ||
+    !input.actionId.startsWith(SINGLE_SELECTION_ACTION_PREFIX) ||
+    typeof input.value !== "string" ||
+    input.value.length === 0 ||
+    input.actionId !== `${SINGLE_SELECTION_ACTION_PREFIX}${input.value}`
+  ) {
+    return null;
+  }
+  const rows = await db
+    .select({
+      action: chatActions,
+      externalThreadId: chatConversations.externalThreadId,
+    })
+    .from(chatActions)
+    .innerJoin(
+      chatConversations,
+      and(
+        eq(chatConversations.companyId, chatActions.companyId),
+        eq(chatConversations.endpointId, chatActions.endpointId),
+        eq(chatConversations.id, chatActions.conversationId),
+        inArray(chatConversations.state, ["active", "waiting"]),
+      ),
+    )
+    .where(
+      and(
+        eq(chatActions.companyId, input.companyId),
+        eq(chatActions.endpointId, input.endpointId),
+        eq(chatActions.kind, "question_answer"),
+        eq(chatActions.status, "issued"),
+        eq(
+          sql<string>`${chatActions.payload}->>'interactionId'`,
+          input.value,
+        ),
+      ),
+    );
+  return (
+    rows.find((row) => input.matchesConversationThread(row.externalThreadId))
+      ?.action ?? null
+  );
+}
+
+export async function sendTeamsSelectionRequiredNotice(
+  event: Pick<ActionEvent, "thread" | "user">,
+  notice: string,
+): Promise<void> {
+  await event.thread?.postEphemeral(
+    event.user,
+    { markdown: notice },
+    { fallbackToDM: false },
   );
 }
 
@@ -541,7 +680,12 @@ function extractTeamsActionData(
  * authorize the actor and send a non-consuming selection notice.
  */
 export function normalizeTeamsSelectionAction(event: ActionEvent): ActionEvent {
-  if (!event.actionId.startsWith(SINGLE_SELECTION_ACTION_PREFIX)) return event;
+  if (
+    typeof event.actionId !== "string" ||
+    !event.actionId.startsWith(SINGLE_SELECTION_ACTION_PREFIX)
+  ) {
+    return event;
+  }
   const interactionId = event.value;
   if (
     typeof interactionId !== "string" ||
@@ -578,6 +722,7 @@ export function normalizeTeamsSelectionAction(event: ActionEvent): ActionEvent {
  * so callers fail closed.
  */
 export function teamsSelectionValues(event: ActionEvent): string[] | undefined {
+  if (typeof event.actionId !== "string") return undefined;
   const actionData = extractTeamsActionData(event);
   if (!actionData) return undefined;
   const fieldId = `${SELECTION_FIELD_PREFIX}${event.actionId}`;
