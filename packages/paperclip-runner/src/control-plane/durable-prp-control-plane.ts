@@ -221,6 +221,33 @@ export interface StagedRunAttachment {
   readonly commandId: string | null;
 }
 
+/**
+ * The launch requirements a provider descriptor need not carry: an ACPX descriptor has no approval, conversation or
+ * collaboration-instruction field. A fresh controller rebuilds a launch's requirements from the descriptor, so it keeps
+ * these with the configuration binding instead of guessing them; the environment's configuration ID covers them.
+ */
+export interface PreparedLaunchPolicy {
+  approvalPolicy: "never" | "on-request" | "untrusted";
+  readOnly: boolean;
+  preparedConversation: boolean;
+  includeCollaborationModeInstructions: boolean;
+}
+
+export interface PreparedLaunchConfigurationBinding {
+  identity: DurableRecoveryIdentity;
+  configurationId: string;
+  /** Absent in checkpoints written before the policy was kept. */
+  launchPolicy?: PreparedLaunchPolicy;
+}
+
+export function isPreparedLaunchPolicy(value: unknown): value is PreparedLaunchPolicy {
+  if (!isRecord(value)) return false;
+  return Object.keys(value).sort().join() === "approvalPolicy,includeCollaborationModeInstructions,preparedConversation,readOnly"
+    && (value.approvalPolicy === "never" || value.approvalPolicy === "on-request" || value.approvalPolicy === "untrusted")
+    && typeof value.readOnly === "boolean" && typeof value.preparedConversation === "boolean"
+    && typeof value.includeCollaborationModeInstructions === "boolean";
+}
+
 interface StoredCoreState {
   schema: typeof coreStateSchema | typeof legacyCoreStateSchema | typeof transitionCoreStateSchema | typeof stagedCoreStateSchema;
   stagedRunAttachment?: Omit<StagedRunAttachment, "runAttachTemplate"> & { runAttachTemplate?: Record<string, unknown> };
@@ -253,7 +280,7 @@ interface StoredCoreState {
    */
   runAttachTemplate?: Record<string, unknown> | null;
   /** Opaque environment configuration bindings; bounded across a warm handoff. */
-  preparedLaunchConfigurations?: Array<{ identity: DurableRecoveryIdentity; configurationId: string }>;
+  preparedLaunchConfigurations?: PreparedLaunchConfigurationBinding[];
   tickets: Record<string, BootstrapTicketRecord>;
   leases: Record<string, ConnectionLeaseRecord>;
   commands: DurableRecoveryCoreCommand[];
@@ -2166,7 +2193,8 @@ function isStoredCoreState(
     !Array.isArray(value.preparedLaunchConfigurations) || value.preparedLaunchConfigurations.length > 2 ||
     !value.preparedLaunchConfigurations.every(binding => isRecord(binding) && exactIdentity(binding.identity)
       && typeof binding.configurationId === "string" && binding.configurationId.trim().length > 0
-      && binding.configurationId.length <= 1024) ||
+      && binding.configurationId.length <= 1024
+      && (binding.launchPolicy === undefined || isPreparedLaunchPolicy(binding.launchPolicy))) ||
     new Set(value.preparedLaunchConfigurations.map(binding => canonicalJson(binding.identity))).size !== value.preparedLaunchConfigurations.length
   )) return false;
   if (
@@ -4403,19 +4431,20 @@ export class DurablePrpControlPlane {
 
   replaceUnclaimedBootstrapAttachTemplate(
     runAttachTemplate: Record<string, unknown>,
-    preparedLaunchConfiguration?: { identity: DurableRecoveryIdentity; configurationId: string },
+    preparedLaunchConfiguration?: PreparedLaunchConfigurationBinding,
   ): void {
     this.#store.assertWritable();
     if (!isRecord(runAttachTemplate.provider)) {
       throw new Error("Durable PRP run attachment template is invalid.");
     }
     if (preparedLaunchConfiguration !== undefined) {
-      const { identity, configurationId } = preparedLaunchConfiguration;
+      const { identity, configurationId, launchPolicy } = preparedLaunchConfiguration;
       if (
         !exactIdentity(identity) ||
         typeof configurationId !== "string" ||
         !configurationId.trim() ||
-        configurationId.length > 1024
+        configurationId.length > 1024 ||
+        (launchPolicy !== undefined && !isPreparedLaunchPolicy(launchPolicy))
       ) {
         throw new Error("runner_prepared_launch_configuration_invalid");
       }
@@ -4436,7 +4465,9 @@ export class DurablePrpControlPlane {
     const existing = this.#store.state.runAttachTemplate;
     const configurationUnchanged =
       preparedLaunchConfiguration === undefined ||
-      this.preparedLaunchConfigurationId(preparedLaunchConfiguration.identity) === preparedLaunchConfiguration.configurationId;
+      (this.preparedLaunchConfigurationId(preparedLaunchConfiguration.identity) === preparedLaunchConfiguration.configurationId &&
+        canonicalJson(this.preparedLaunchPolicy(preparedLaunchConfiguration.identity) ?? null) ===
+          canonicalJson(preparedLaunchConfiguration.launchPolicy ?? null));
     if (
       existing !== undefined &&
       existing !== null &&
@@ -4459,6 +4490,8 @@ export class DurablePrpControlPlane {
         {
           identity: structuredClone(preparedLaunchConfiguration.identity),
           configurationId: preparedLaunchConfiguration.configurationId,
+          ...(preparedLaunchConfiguration.launchPolicy
+            ? { launchPolicy: structuredClone(preparedLaunchConfiguration.launchPolicy) } : {}),
         },
       ];
     }
@@ -4466,24 +4499,45 @@ export class DurablePrpControlPlane {
   }
 
   preparedLaunchConfigurationId(identity: DurableRecoveryIdentity): string | undefined {
+    return this.#preparedLaunchBinding(identity)?.configurationId;
+  }
+
+  /** The launch policy kept with an identity's configuration binding; absent for an older checkpoint. */
+  preparedLaunchPolicy(identity: DurableRecoveryIdentity): PreparedLaunchPolicy | undefined {
+    const policy = this.#preparedLaunchBinding(identity)?.launchPolicy;
+    return policy ? structuredClone(policy) : undefined;
+  }
+
+  #preparedLaunchBinding(identity: DurableRecoveryIdentity): PreparedLaunchConfigurationBinding | undefined {
     return this.#store.state.preparedLaunchConfigurations?.find(binding =>
-      canonicalJson(binding.identity) === canonicalJson(identity))?.configurationId;
+      canonicalJson(binding.identity) === canonicalJson(identity));
   }
 
   /** Called only after the environment has validated a prepared launch. */
-  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string): void {
+  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string, launchPolicy?: PreparedLaunchPolicy): void {
     this.#store.assertWritable();
-    if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024) {
+    if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024
+      || (launchPolicy !== undefined && !isPreparedLaunchPolicy(launchPolicy))) {
       throw new Error("runner_prepared_launch_configuration_invalid");
     }
-    const existing = this.preparedLaunchConfigurationId(identity);
+    const existing = this.#preparedLaunchBinding(identity);
     if (existing !== undefined) {
-      if (existing === configurationId) return;
-      throw new Error("runner_prepared_launch_configuration_changed");
+      if (existing.configurationId !== configurationId) throw new Error("runner_prepared_launch_configuration_changed");
+      if (launchPolicy === undefined || canonicalJson(existing.launchPolicy ?? null) === canonicalJson(launchPolicy)) return;
+      // One configuration ID covers one policy, so only a binding saved before the policy was kept gains it.
+      if (existing.launchPolicy !== undefined) throw new Error("runner_prepared_launch_configuration_changed");
+      // Replace the list: the checkpoint header is cached by its reference.
+      this.#store.state.preparedLaunchConfigurations = this.#store.state.preparedLaunchConfigurations!.map(binding =>
+        binding === existing ? { ...binding, launchPolicy: structuredClone(launchPolicy) } : binding);
+      this.#store.save();
+      return;
     }
     const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
       canonicalJson(binding.identity) === canonicalJson(this.#identity)) ?? [];
-    this.#store.state.preparedLaunchConfigurations = [...current, { identity: structuredClone(identity), configurationId }];
+    this.#store.state.preparedLaunchConfigurations = [...current, {
+      identity: structuredClone(identity), configurationId,
+      ...(launchPolicy ? { launchPolicy: structuredClone(launchPolicy) } : {}),
+    }];
     this.#store.save();
   }
 

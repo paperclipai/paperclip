@@ -8,7 +8,7 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
@@ -7013,14 +7013,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     runtimeContext: NativeRuntimeContextSnapshot | null, instructions: string,
     recordedRequirements?: RunnerProviderLaunchRequirements,
   ): RunnerProviderLaunchRequirements {
-    const prior = record(template.provider);
-    const requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity, {
-      model: prior.model, approvalPolicy: prior.approvalPolicy,
-      permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
-        ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
-      conversationMode: prior.conversationMode,
-      config: { include_collaboration_mode_instructions: prior.includeCollaborationModeInstructions !== false },
-    }, runtimeContext, instructions);
+    const requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity,
+      recoveredRunnerLaunchParams(record(template.provider), this.#core?.preparedLaunchPolicy(identity)),
+      runtimeContext, instructions);
     if (requirements.schema !== "paperclip.runner.launch-requirements.v1"
       || commandDigest(requirements.identity) !== commandDigest(identity)) {
       throw new Error("runner_launch_recovery_requirements_unavailable");
@@ -7050,7 +7045,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
       await new RunnerLaunchPreparationStore(this.#root).saveAsync(requirements, prepared, this.#core!.store.state.identity);
-      this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
+      this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId, preparedLaunchPolicy(requirements));
     }
     return prepared;
   }
@@ -7451,7 +7446,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       core.replaceUnclaimedBootstrapAttachTemplate(
         runAttachTemplate,
         preparedLaunch
-          ? { identity, configurationId: preparedLaunch.prepared.configurationId }
+          ? { identity, configurationId: preparedLaunch.prepared.configurationId,
+            launchPolicy: preparedLaunchPolicy(preparedLaunch.requirements) }
           : undefined,
       );
       if (preparedLaunch) {
@@ -7473,6 +7469,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         core.persistPreparedLaunchConfiguration(
           identity,
           preparedLaunch.prepared.configurationId,
+          preparedLaunchPolicy(preparedLaunch.requirements),
         );
       }
       core.persistRunAttachTemplate(runAttachTemplate);
@@ -8249,15 +8246,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         if (!configurationId || !recordedProvider || typeof recordedProvider !== "object" || Array.isArray(recordedProvider)) {
           throw new Error("runner_launch_recovery_requirements_unavailable");
         }
-        const prior = record(recordedProvider);
-        const reconstructedRequirements = runnerProviderLaunchRequirements(this.options, desiredIdentity, {
-          model: prior.model,
-          approvalPolicy: prior.approvalPolicy,
-          permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
-            ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
-          conversationMode: prior.conversationMode,
-          config: { include_collaboration_mode_instructions: prior.includeCollaborationModeInstructions !== false },
-        }, preparedContext, preparedInstructions);
+        // The environment's configuration ID covers the whole requirements digest, so the policy a descriptor omits
+        // comes from the binding rather than from the descriptor.
+        const reconstructedRequirements = runnerProviderLaunchRequirements(this.options, desiredIdentity,
+          recoveredRunnerLaunchParams(record(recordedProvider), core.preparedLaunchPolicy(desiredIdentity)),
+          preparedContext, preparedInstructions);
         const reconstructedPrepared: PreparedRunnerProviderLaunch = {
           configurationId,
           requirementsDigest: runnerLaunchRequirementsDigest(reconstructedRequirements),
