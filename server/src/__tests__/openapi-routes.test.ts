@@ -44,6 +44,7 @@ const apiPrefixes: Record<string, string> = {
   "built-in-agents.ts": "/api",
   "chat-channels.ts": "/api",
   "slack-tools.ts": "/api",
+  "microsoft-teams-tools.ts": "/api",
   "email.ts": "/api",
   "cloud-inference.ts": "/api",
   "onboarding-telemetry.ts": "/api",

@@ -1,0 +1,80 @@
+import { chatActions, toolInvocations, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { notifyChatPublicationWork } from "../chat-work-notifications.js";
+import {
+  resolveMicrosoftTeamsTaskAuthority,
+  type MicrosoftTeamsTaskBinding,
+} from "./microsoft-teams-authority.js";
+
+/**
+ * Only a definite provider rate-limit rejection (`429`) can be retried
+ * automatically after `Retry-After`. A fresh policy decision and live authority
+ * check precede this atomic claim. Never reopen an uncertain call or reuse
+ * approval from another run.
+ */
+export async function claimMicrosoftTeamsRateLimitRetry(
+  db: Db,
+  binding: MicrosoftTeamsTaskBinding,
+  invocationId: string,
+) {
+  const authority = await resolveMicrosoftTeamsTaskAuthority(db, binding);
+  return db.transaction(async (tx) => {
+    const [invocation] = await tx
+      .select()
+      .from(toolInvocations)
+      .where(
+        and(
+          eq(toolInvocations.id, invocationId),
+          eq(toolInvocations.companyId, binding.companyId),
+          eq(toolInvocations.runId, binding.runId),
+          eq(toolInvocations.agentId, binding.agentId),
+          eq(toolInvocations.issueId, binding.issueId),
+          inArray(toolInvocations.status, ["failed", "rate_limited"]),
+          eq(toolInvocations.approvalState, "not_required"),
+        ),
+      )
+      .for("update");
+    if (!invocation) return false;
+
+    const [action] = await tx
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.companyId, binding.companyId),
+          eq(chatActions.endpointId, authority.endpoint.id),
+          eq(chatActions.kind, "teams_tool_write"),
+          eq(chatActions.status, "failed"),
+          sql`${chatActions.payload}->>'invocationId' = ${invocation.id}`,
+        ),
+      )
+      .for("update");
+    if (
+      !action ||
+      action.payload.revision !== authority.revision ||
+      action.result?.code !== "teams_rate_limited" ||
+      typeof action.result.retryAt !== "string" ||
+      !(Date.parse(action.result.retryAt) <= Date.now())
+    ) {
+      return false;
+    }
+
+    await notifyChatPublicationWork(tx);
+    await tx
+      .update(chatActions)
+      .set({ status: "received", updatedAt: new Date() })
+      .where(eq(chatActions.id, action.id));
+    await tx
+      .update(toolInvocations)
+      .set({
+        status: "executing",
+        errorCode: null,
+        errorMessage: null,
+        completedAt: null,
+        startedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(toolInvocations.id, invocation.id));
+    return true;
+  });
+}
