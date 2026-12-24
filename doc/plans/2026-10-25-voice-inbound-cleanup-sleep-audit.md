@@ -191,7 +191,7 @@ Local evidence:
 
 Earlier handoff regression and fixture assertion failures remain recorded above.
 The repository-wide local test command still has the previously recorded embedded
-PostgreSQL host limitation; this is not a claim that that command completed. Fresh
+PostgreSQL host limitation; this is not a claim that command completed. Fresh
 remote CI and review are required before accepting the PR.
 
 Parent #17578 at 90caaf3fa9 has all checks terminal with no failures and Greptile
