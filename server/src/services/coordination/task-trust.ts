@@ -179,40 +179,29 @@ export function resolveCoordinatedTaskCreateTrustFields(
     ? (context.projectPolicyById.get(context.runBoundIssue.projectId) ?? null)
     : null;
 
-  const creatorTrust = resolveCoreTrustPreset({
-    companyId: context.companyId,
-    agent: context.agent,
-    project: runBoundProject,
-    issue: issueInput,
-    run: context.run,
-  });
-  if (creatorTrust.kind === "denied") {
-    throw forbidden(creatorTrust.detail);
-  }
-
   const targetProject = effectiveProjectId
     ? (context.projectPolicyById.get(effectiveProjectId) ?? null)
     : null;
-  const targetTrust =
-    effectiveProjectId && effectiveProjectId !== context.runBoundIssue?.projectId
-      ? resolveCoreTrustPreset({
-          companyId: context.companyId,
-          agent: context.agent,
-          project: targetProject,
-          issue: issueInput,
-          run: context.run,
-        })
-      : creatorTrust;
-  if (targetTrust.kind === "denied") {
-    throw forbidden(targetTrust.detail);
+
+  // Compose the creator's run-bound project and the target task's project
+  // together so neither can widen the other's trust preset or boundary.
+  const effectiveTrust = resolveCoreTrustPreset({
+    companyId: context.companyId,
+    agent: context.agent,
+    project: targetProject ?? runBoundProject,
+    workspaceSourceProject:
+      targetProject && runBoundProject && effectiveProjectId !== context.runBoundIssue?.projectId
+        ? runBoundProject
+        : null,
+    issue: issueInput,
+    run: context.run,
+  });
+  if (effectiveTrust.kind === "denied") {
+    throw forbidden(effectiveTrust.detail);
   }
 
   const effectiveLowTrust =
-    targetTrust.kind === "low_trust_review"
-      ? targetTrust
-      : creatorTrust.kind === "low_trust_review"
-        ? creatorTrust
-        : null;
+    effectiveTrust.kind === "low_trust_review" ? effectiveTrust : null;
 
   if (!effectiveLowTrust) {
     if (context.actorTrustPreset === "low_trust_review") {
