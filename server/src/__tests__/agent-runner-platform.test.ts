@@ -62,17 +62,21 @@ describe("local runner platform probe", () => {
     });
   });
 
-  it("succeeds with a real subprocess even when the event loop is blocked", async () => {
+  it("succeeds with a real subprocess using the production sync options", async () => {
     const { execFileSync: realExecFileSync } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
     probe.execFileSync.mockImplementation((_command, _args, options) => {
-      const output = realExecFileSync(
+      expect(options).toEqual({
+        encoding: "utf8",
+        timeout: 1_000,
+        killSignal: "SIGKILL",
+        maxBuffer: 1_024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      return realExecFileSync(
         process.execPath,
         ["-e", 'process.stdout.write("glibc 2.41\\n")'],
-        options,
+        { ...options, timeout: 10_000 },
       );
-      const deadline = Date.now() + 1_200;
-      while (Date.now() < deadline) {}
-      return output;
     });
     const module = await import("../lib/agent-runner-platform.js");
     expect(module.localAgentRunnerTarget()).toEqual({
@@ -103,9 +107,15 @@ describe("local runner platform probe", () => {
   );
 
   it.each(["ENOENT", "ETIMEDOUT", "ENOBUFS"])(
-    "fails closed and logs a warning on %s", async code => {
+    "fails closed and logs sanitized metadata on %s without leaking error output", async code => {
       probe.execFileSync.mockImplementation(() => {
-        throw Object.assign(new Error("probe failed"), { code });
+        throw Object.assign(new Error("probe failed"), {
+          code,
+          stdout: "private-data",
+          output: [null, "private-data", null],
+          status: 1,
+          signal: "SIGTERM",
+        });
       });
       const module = await import("../lib/agent-runner-platform.js");
       expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
@@ -113,9 +123,10 @@ describe("local runner platform probe", () => {
       expect(probe.execFileSync).toHaveBeenCalledTimes(1);
       expect(probe.warn).toHaveBeenCalledTimes(1);
       expect(probe.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ code, platform: "linux", architecture: "x64" }),
+        { code, status: 1, signal: "SIGTERM", platform: "linux", architecture: "x64" },
         expect.any(String),
       );
+      expect(JSON.stringify(probe.warn.mock.calls)).not.toContain("private-data");
     },
   );
 
@@ -169,6 +180,27 @@ describe("local runner platform probe", () => {
       glibcVersion: "2.43",
     });
     expect(module.localPaperclipRunnerSupported()).toBe(true);
+    expect(probe.execFileSync).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries immediately if the system clock moves backwards after a failed probe", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-24T00:01:00.000Z"));
+    probe.execFileSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error("probe timed out"), { code: "ETIMEDOUT" });
+    });
+    const module = await import("../lib/agent-runner-platform.js");
+    expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
+    expect(probe.execFileSync).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(new Date("2026-12-24T00:00:59.000Z"));
+    probe.execFileSync.mockReturnValueOnce("glibc 2.41\n");
+    expect(module.localAgentRunnerTarget()).toEqual({
+      driver: "local",
+      platform: "linux",
+      architecture: "x64",
+      libc: "glibc",
+      glibcVersion: "2.41",
+    });
     expect(probe.execFileSync).toHaveBeenCalledTimes(2);
   });
 
