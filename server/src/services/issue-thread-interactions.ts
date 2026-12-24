@@ -224,6 +224,7 @@ type InteractionActor = {
   runId?: string | null;
   userId?: string | null;
   systemId?: string | null;
+  source?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy
     | IssueThreadInteractionResolverRestriction
@@ -243,7 +244,14 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
   // Keep the same issue -> run lock order as task mutation and checkout.
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
-  await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
+  const source =
+    actor.source ??
+    (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.source : null);
+  await assertAgentRunWriteAllowed(tx, issue.companyId, {
+    agentId: actor.agentId,
+    runId: actor.runId,
+    source,
+  });
 }
 
 type CreateInteractionOptions = {
