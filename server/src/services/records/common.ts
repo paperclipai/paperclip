@@ -1046,6 +1046,7 @@ export async function computeHasStandardTrustReadersByDatabaseId(
   const restrictedEntries: Array<{
     dbId: string;
     directAgentIds: string[];
+    directlyDeniedAgentIds: Set<string>;
     readerTeamIds: string[];
   }> = [];
   const allReaderTeamIds = new Set<string>();
@@ -1069,6 +1070,11 @@ export async function computeHasStandardTrustReadersByDatabaseId(
     const directAgentIds = readableRows
       .filter((row) => row.principalType === "agent")
       .map((row) => row.principalId);
+    const directlyDeniedAgentIds = new Set(
+      permRows
+        .filter((row) => row.principalType === "agent" && !row.canRead)
+        .map((row) => row.principalId),
+    );
     const readerTeamIds = [
       ...new Set(
         [
@@ -1086,7 +1092,7 @@ export async function computeHasStandardTrustReadersByDatabaseId(
     for (const teamId of readerTeamIds) {
       allReaderTeamIds.add(teamId);
     }
-    restrictedEntries.push({ dbId: dbRow.id, directAgentIds, readerTeamIds });
+    restrictedEntries.push({ dbId: dbRow.id, directAgentIds, directlyDeniedAgentIds, readerTeamIds });
   }
 
   const agentsByTeamId = new Map<string, string[]>();
@@ -1123,7 +1129,9 @@ export async function computeHasStandardTrustReadersByDatabaseId(
     const agentSet = new Set<string>(entry.directAgentIds);
     for (const teamId of entry.readerTeamIds) {
       for (const agentId of agentsByTeamId.get(teamId) ?? []) {
-        agentSet.add(agentId);
+        if (!entry.directlyDeniedAgentIds.has(agentId)) {
+          agentSet.add(agentId);
+        }
       }
     }
     if (agentSet.size === 0) {

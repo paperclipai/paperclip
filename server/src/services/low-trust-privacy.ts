@@ -1140,6 +1140,11 @@ export async function hasStandardTrustAgentReaderOnDatabase(
     }
   }
 
+  const directlyDeniedAgentIds = new Set<string>(
+    permissionRows
+      .filter((row) => row.principalType === "agent" && !row.canRead)
+      .map((row) => row.principalId),
+  );
   const readerAgentIds = new Set<string>(
     readableRows
       .filter((row) => row.principalType === "agent")
@@ -1175,7 +1180,9 @@ export async function hasStandardTrustAgentReaderOnDatabase(
         ),
       );
     for (const row of teamAgentRows) {
-      readerAgentIds.add(row.subjectId);
+      if (!directlyDeniedAgentIds.has(row.subjectId)) {
+        readerAgentIds.add(row.subjectId);
+      }
     }
   }
 

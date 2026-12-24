@@ -266,7 +266,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       { subjectType: "agent", subjectId: lowAgentB.id, role: "member" },
       teamHumanActor,
     );
-    await teamsSvc.addTeamMember(
+    const stdAgentMembership = await teamsSvc.addTeamMember(
       company.id,
       podTeam.id,
       { subjectType: "agent", subjectId: stdAgentInTeam.id, role: "member" },
@@ -550,8 +550,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     await teamsSvc.removeTeamMember(
       company.id,
       podTeam.id,
-      "agent",
-      stdAgentInTeam.id,
+      stdAgentMembership.id,
       teamHumanActor,
     );
     const createdRec = await recSvc.createRecord(
