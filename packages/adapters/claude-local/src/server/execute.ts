@@ -24,6 +24,7 @@ import {
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
+  filterRuntimeMcpServersForExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
   adapterExecutionTargetDuplexObservabilityRecorder,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
@@ -420,23 +421,7 @@ export async function runClaudeLogin(input: {
   });
 }
 
-export function filterRuntimeMcpServersForExecutionTarget<
-  T extends { token?: string | null },
->(
-  servers: readonly T[],
-  executionTarget: { kind?: string; transport?: string } | null | undefined,
-  authToken: string | null | undefined,
-): T[] {
-  if (
-    executionTarget?.kind === "remote" &&
-    executionTarget.transport === "sandbox" &&
-    typeof authToken === "string" &&
-    authToken.length > 0
-  ) {
-    return servers.filter((server) => server.token !== authToken);
-  }
-  return [...servers];
-}
+export { filterRuntimeMcpServersForExecutionTarget };
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);

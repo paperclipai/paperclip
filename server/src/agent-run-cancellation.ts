@@ -1,6 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { forbidden } from "./errors.js";
+import { isHeartbeatRunRuntimeStatusActive } from "./services/heartbeat/run-lifecycle.js";
 
 /** Stop revokes write authority before waiting for the executor to settle.
  * A run that a fresh continuation replaced loses it too: its agent may still
@@ -41,6 +42,9 @@ export async function assertAgentRunWriteAllowed(tx: Db, companyId: string, acto
   }
   if (agentRunWritesRevoked(run) && !stoppedForThisMutation) {
     throw forbidden("This run was cancelled", { code: "agent_run_cancelled" });
+  }
+  if (run && !isHeartbeatRunRuntimeStatusActive(run.status) && !stoppedForThisMutation) {
+    throw forbidden("This run is no longer active", { code: "agent_run_inactive" });
   }
   return run;
 }

@@ -43,6 +43,7 @@ import {
 } from "./workspaces.js";
 import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
+import { isRemoteSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
 import { externalObjectService } from "../external-objects.js";
@@ -305,7 +306,7 @@ export async function dispatchWithAdmissionTiming<T>(
 export function shouldAttachProjectToolsMcpServer(
   executionTarget: { kind?: string; transport?: string } | null | undefined,
 ): boolean {
-  return !(executionTarget?.kind === "remote" && executionTarget.transport === "sandbox");
+  return !isRemoteSandboxExecutionTarget(executionTarget);
 }
 
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {

@@ -26,6 +26,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/run-lifecycle.js";
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
@@ -565,7 +566,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       }
 
       const isReadMethod = ["GET", "HEAD", "OPTIONS"].includes(req.method);
-      const runIsActiveStatus = identityRun.status === "running" || identityRun.status === "queued";
+      const runIsActiveStatus = isHeartbeatRunRuntimeStatusActive(identityRun.status);
       if (agentRunWritesRevoked(identityRun) && (!isReadMethod || !runIsActiveStatus)) {
         const conversation = identityRun.contextSnapshot?.conversationMode === true;
         if (agentRunSupersededByFreshContinuation(identityRun)) {

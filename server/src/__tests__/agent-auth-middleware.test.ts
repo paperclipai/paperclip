@@ -12,6 +12,7 @@ import {
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { shouldAttachProjectToolsMcpServer } from "../services/heartbeat/runtime-execution.js";
 import { filterRuntimeMcpServersForExecutionTarget } from "@paperclipai/adapter-claude-local/server";
 import { assertCompanyAccess } from "../routes/authz.js";
@@ -272,6 +273,37 @@ describe("agent auth middleware", () => {
     const write = await request(client).patch(endpoint).set("Authorization", `Bearer ${token}`).send({ status: "done" });
     expect(write.status).toBe(401);
   });
+
+  it("rejects signed agent JWTs with a non-UUID run_id with 401 without failing on UUID queries", async () => {
+    const agentId = randomUUID();
+    const companyId = randomUUID();
+    const { db } = createDbState({ agent: { id: agentId, companyId } });
+    const token = createLocalAgentJwt(agentId, companyId, "codex_local", "not-a-uuid-run-id", null);
+    const client = createApp(db);
+    const res = await request(client).get("/actor").set("Authorization", `Bearer ${token}`);
+    expect(res.status).toBe(401);
+  });
+
+  it.each(["succeeded", "failed", "timed_out"] as const)(
+    "blocks in-flight DB writes in assertAgentRunWriteAllowed once the run reaches %s",
+    async (status) => {
+      const agentId = randomUUID();
+      const companyId = randomUUID();
+      const runId = randomUUID();
+      const tx = {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              for: async () => [{ status, resultJson: null, runtimeMode: "legacy", companyId, contextSnapshot: null }],
+            }),
+          }),
+        }),
+      };
+      await expect(
+        assertAgentRunWriteAllowed(tx as never, companyId, { agentId, runId }),
+      ).rejects.toMatchObject({ status: 403, details: { code: "agent_run_inactive" } });
+    },
+  );
 
   it("keeps the 48h agent JWT out of remote sandbox MCP configs", () => {
     expect(shouldAttachProjectToolsMcpServer({ kind: "remote", transport: "sandbox" })).toBe(false);
