@@ -116,7 +116,7 @@ import {
   retryTransientRunWrite,
 } from "./heartbeat/run-lifecycle.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/terminal-status.js";
-import { inUuidArray } from "./database-id-filter.js";
+import { inUuidArray } from "../database-id-filter.js";
 export {
   redactDetectedSuccessfulRunProgressSummaryForBoard,
   redactSuccessfulRunHandoffEvidence,
