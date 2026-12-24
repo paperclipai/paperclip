@@ -1,4 +1,8 @@
 import type { ExecutionProjection, IssueRecoveryAction } from "@paperclipai/shared";
+import {
+  readDispositionRecoverySnapshot,
+  type DispositionRecoveryAction,
+} from "@/components/DispositionRecoveryNotice";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { isTerminalIssueStatus } from "@/lib/liveIssueIds";
 import type { TaskChatItem } from "./task-chat-model";
@@ -25,11 +29,32 @@ function isAdmissionWait(run: StatusRun): boolean {
     && ["execution_reconciliation_required", "workspace_busy", "issue_not_in_progress", "issue_terminal_status"].includes(run.errorCode ?? "");
 }
 
+type StatusRecoveryAction = Pick<IssueRecoveryAction, "id" | "status"> &
+  Partial<Pick<DispositionRecoveryAction, "kind" | "ownerType" | "returnOwnerAgentId" | "wakePolicy" | "cause" | "attemptCount" | "maxAttempts" | "evidence">>;
+
+function toDispositionRecoveryAction(action?: StatusRecoveryAction | null): DispositionRecoveryAction | null {
+  if (!action || !action.kind || !action.ownerType || action.returnOwnerAgentId === undefined || action.wakePolicy === undefined) {
+    return null;
+  }
+  return {
+    id: action.id,
+    status: action.status,
+    kind: action.kind,
+    ownerType: action.ownerType,
+    returnOwnerAgentId: action.returnOwnerAgentId,
+    wakePolicy: action.wakePolicy,
+    cause: action.cause,
+    attemptCount: action.attemptCount,
+    maxAttempts: action.maxAttempts,
+    evidence: action.evidence,
+  };
+}
+
 /** Presentation only: retain every run and comment in the underlying history. */
 export function taskChatStatusRelevance(
   issueStatus: string | null | undefined,
   runs: readonly StatusRun[],
-  recoveryAction?: Pick<IssueRecoveryAction, "id" | "status"> | null,
+  recoveryAction?: StatusRecoveryAction | null,
 ) {
   const terminal = isTerminalIssueStatus(issueStatus);
   const byId = new Map<string, StatusRun>();
@@ -75,7 +100,8 @@ export function taskChatStatusRelevance(
     if (comment.authorType !== "system" && comment.presentation?.kind !== "system_notice") return false;
     const sourceRunId = comment.metadata?.sourceRunId ?? comment.createdByRunId
       ?? comment.runId ?? comment.derivedCreatedByRunId;
-    const recoveryActionId = comment.metadata?.recovery?.actionId;
+    const recoveryActionId = comment.metadata?.recovery?.actionId
+      ?? readDispositionRecoverySnapshot(comment.metadata, toDispositionRecoveryAction(recoveryAction))?.actionId;
     // System authorship alone does not make a comment execution status. Child
     // task relays and other unrelated updates have their own unresolved state.
     // Without run/recovery provenance, a later run cannot prove them obsolete.
