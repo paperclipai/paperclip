@@ -71,6 +71,10 @@ function hasError(value: unknown): boolean {
  * query with data is `stale` while the server is unreachable even before its
  * own refetch fails.
  */
+export function isQueryViewSettled(kind: QueryViewKind): boolean {
+  return kind !== "loading" && kind !== "reconnecting";
+}
+
 export function queryViewKind(
   query: Pick<QueryViewSource<unknown>, "data" | "error" | "status" | "fetchStatus" | "failureReason">,
   connectivity: ConnectivityStatus = "online",

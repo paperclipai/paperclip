@@ -51,6 +51,7 @@ export interface AgentKey {
 export interface AdapterModel {
   id: string;
   label: string;
+  access?: string;
 }
 
 export interface DetectedAdapterModel {
@@ -103,6 +104,23 @@ export interface AgentWakeRequest {
   idempotencyKey?: string | null;
   forceFreshSession?: boolean;
   debug?: { providerTrace: "raw" };
+}
+
+export type AgentPrewarmSource = "composer" | "onboarding";
+export type AgentPrewarmMode = "memory_only" | "full";
+
+export interface AgentPrewarmRequest {
+  source?: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
+  previousAgentId?: string;
+  projectId?: string | null;
+  issueId?: string | null;
+  mentionedSkillKeys?: string[];
+}
+
+export interface AgentPrewarmResponse {
+  status: "accepted" | "debounced" | "skipped";
+  agentId?: string;
 }
 
 function withCompanyScope(path: string, companyId?: string) {
@@ -159,8 +177,10 @@ export const agentsApi = {
     api.patch<Agent & import("@paperclipai/shared").AgentConfigurationResponse>(agentPath(id, companyId), data),
   updatePermissions: (id: string, data: AgentPermissionUpdate, companyId?: string) =>
     api.patch<AgentDetail>(agentPath(id, companyId, "/permissions"), data),
-  instructionsBundle: (id: string, companyId?: string) =>
-    api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle")),
+  instructionsBundle: (id: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), options)
+      : api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle")),
   updateInstructionsBundle: (
     id: string,
     data: {
@@ -172,10 +192,15 @@ export const agentsApi = {
     },
     companyId?: string,
   ) => api.patch<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), data),
-  instructionsFile: (id: string, relativePath: string, companyId?: string) =>
-    api.get<AgentInstructionsFileDetail>(
-      agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
-    ),
+  instructionsFile: (id: string, relativePath: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionsFileDetail>(
+        agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
+        options,
+      )
+      : api.get<AgentInstructionsFileDetail>(
+        agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
+      ),
   saveInstructionsFile: (
     id: string,
     data: { path: string; content: string; baseRevisionId?: string | null; baseHash?: string | null; clearLegacyPromptTemplate?: boolean },
@@ -183,8 +208,10 @@ export const agentsApi = {
   ) => api.put<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/file"), data),
   renameInstructionsFile: (id: string, data: { path: string; renameTo: string; content: string; baseHash: string | null }, companyId?: string) =>
     api.put<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/file"), data),
-  instructionCandidates: (id: string, companyId?: string) =>
-    api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates")),
+  instructionCandidates: (id: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates"), options)
+      : api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates")),
   resolveInstructionCandidate: (id: string, runId: string, data: ResolveAgentInstructionCandidate, companyId?: string) =>
     api.post<AgentInstructionsFileDetail>(agentPath(id, companyId, `/instructions-bundle/candidates/${runId}/resolve`), data),
   instructionHistory: (id: string, path: string, companyId?: string, cursor?: string) =>
@@ -216,8 +243,8 @@ export const agentsApi = {
   terminate: (id: string, companyId?: string) => api.post<Agent>(agentPath(id, companyId, "/terminate"), {}),
   remove: (id: string, companyId?: string) => api.delete<{ ok: true }>(agentPath(id, companyId)),
   listKeys: (id: string, companyId?: string) => api.get<AgentKey[]>(agentPath(id, companyId, "/keys")),
-  skills: (id: string, companyId?: string) =>
-    api.get<AgentSkillSnapshot>(agentPath(id, companyId, "/skills")),
+  skills: (id: string, companyId?: string, options?: RequestOptions) =>
+    api.get<AgentSkillSnapshot>(agentPath(id, companyId, "/skills"), options),
   syncSkills: (
     id: string,
     desiredSkills: Array<string | AgentDesiredSkillEntry>,
@@ -409,6 +436,20 @@ export const agentsApi = {
     ),
   availableSkills: () =>
     api.get<{ skills: AvailableSkill[] }>("/skills/available"),
+  prewarm: async (
+    id: string,
+    body?: AgentPrewarmRequest,
+    companyId?: string,
+  ): Promise<AgentPrewarmResponse | null> => {
+    try {
+      return await api.post<AgentPrewarmResponse>(
+        agentPath(id, companyId, "/prewarm"),
+        body ?? {},
+      );
+    } catch {
+      return null;
+    }
+  },
 };
 
 export interface AvailableSkill {

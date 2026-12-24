@@ -443,4 +443,110 @@ describe("Capability semantic catalog and authorization", () => {
       CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId),
     );
   });
+
+  it("dispatches finish_task with output, data/dataJson schemaBlocks, and preserves legacy commands", async () => {
+    const legacyAdapter = await running();
+    const legacyDispatcher = new CapabilitySemanticDispatcher(legacyAdapter);
+    const legacyResult = await legacyDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-legacy",
+      operationId: "finish_task",
+      input: { idempotencyKey: "finish-legacy-key", summary: "Completed legacy." },
+    });
+    expect(legacyResult).toMatchObject({ ok: true });
+    expect(legacyAdapter.snapshot().tasks[0]?.status).toBe("done");
+    expect(legacyAdapter.snapshot().tasks[0]?.schemaBlocks).toBeUndefined();
+
+    const adapter = await running([], {
+      tasks: [{
+        id: "task-1",
+        companyId: "company-1",
+        identifier: "MCK-1",
+        title: "Structured semantic dispatch",
+        description: null,
+        status: "todo",
+        priority: "medium",
+        workMode: "standard",
+        resultSchemaRef: "finding@1",
+        parentId: null,
+        assigneeActorId: "actor-1",
+        checkoutRunId: null,
+        executionRunId: null,
+        startedAt: null,
+        completedAt: null,
+      }],
+    });
+    const dispatcher = new CapabilitySemanticDispatcher(adapter);
+    const badJson = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-bad-json",
+      operationId: "finish_task",
+      input: {
+        idempotencyKey: "finish-bad-json",
+        summary: "Invalid JSON",
+        schemaBlocks: [{ schema: "finding", version: 1, dataJson: "[]" }],
+      },
+    });
+    expect(badJson).toMatchObject({ ok: false, denial: { code: "input_invalid" } });
+    expect(adapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    const okResult = await dispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "finish-ok",
+      operationId: "finish_task",
+      input: {
+        idempotencyKey: "finish-ok",
+        summary: "Structured dispatch complete",
+        output: { severity: "low", title: "Dispatch finding" },
+        schemaBlocks: [{ schema: "test-report", version: 1, dataJson: '{"passed":true}' }],
+      },
+    });
+    expect(okResult).toMatchObject({ ok: true });
+    expect(adapter.snapshot().tasks[0]).toMatchObject({
+      status: "done",
+      schemaBlocks: [
+        { schema: "test-report", version: 1, data: { passed: true } },
+        { schema: "finding", version: 1, data: { severity: "low", title: "Dispatch finding" } },
+      ],
+    });
+  });
+
+  it("always exposes and validates request_human_input interactionKind=decision_view", async () => {
+    const adapter = await running();
+    const enabledDispatcher = new CapabilitySemanticDispatcher(adapter);
+    const enabledTool = enabledDispatcher.listTools(OPEN.identity.runId).find((tool) => tool.name === "request_human_input")!;
+    const enabledEnum = (enabledTool.inputSchema.properties?.interactionKind as { enum?: string[] } | undefined)?.enum ?? [];
+    expect(enabledEnum).toContain("decision_view");
+    expect(enabledTool.description).toContain("decision_view");
+
+    const missingHtml = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-missing-html",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-missing-html",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: {},
+      },
+    });
+    expect(missingHtml).toMatchObject({ ok: false, denial: { code: "input_invalid" } });
+
+    const allowed = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-allowed",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-allowed",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: { html: "<div>Replies</div>", submitLabel: "Approve all" },
+      },
+    });
+    expect(allowed).toMatchObject({ ok: true, result: { disposition: "applied" } });
+  });
 });

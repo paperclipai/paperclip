@@ -80,6 +80,22 @@ Returns the signed-in board user's composite Mine inbox snapshot in a single res
 - **By-prefix lookup (`GET /api/companies/by-prefix/{companyPrefix}/inbox/mine`)**: Resolves `companyPrefix` case-insensitively (trimmed, at most 32 characters) against `companies.issuePrefix` and enforces company access. Unknown, invalid, and inaccessible prefixes all return the same `404` (`"Company not found"`) so callers cannot enumerate company prefixes. Intended for cold-load bootstrap before the client has resolved the company UUID.
 - **Caching & concurrency**: Responses set `Cache-Control: private, no-store` and `Server-Timing`. Concurrent identical in-flight reads coalesce; exceeding the per-actor concurrency limit returns `429` with `Retry-After`.
 
+## Agent Chat Early Bootstrap
+
+```
+GET /api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap
+```
+
+Read-only bootstrap endpoint for cold browser loads of `/:companyPrefix/chats/:agentRef`. Resolves the company by its URL `issuePrefix`, the target agent (by UUID or normalized URL key), the signed-in user's conversation issue (if one exists), and that conversation's chat-bootstrap payload in one round trip.
+
+- **Authentication & authorization**: Board callers only (`assertAuthenticated` + `assertBoard` with a signed-in user ID). Enforces `hasCompanyAccess` (404-safe for unknown or inaccessible company prefixes), `assertCompanyAccess` (rejecting channel/action-scoped board API keys with `403`), `agent:read`, and conversation issue read visibility.
+- **Query parameters**: Accepts no query parameters. Passing any query parameter returns `400` (`"The chat bootstrap does not accept query parameters"`).
+- **Response shape**: Returns `{ companyId, userId, agentRef, agent, chat, bootstrap }` with `Cache-Control: private, no-store`.
+  - `agent`: Restricted agent view (`adapterConfig: {}`, `runtimeConfig: {}`, with support-session error redaction and server-only verification fields omitted).
+  - `chat`: The caller's conversation issue with read-state fields (same shape as `GET /api/companies/{companyId}/chats/{agentRef}`), or `null` when the caller has not started a conversation with that agent yet.
+  - `bootstrap`: When `chat` is non-null, the single-issue chat-bootstrap payload (identical to `GET /api/issues/{ref}/chat-bootstrap`); `null` when `chat` is `null`.
+- **Error responses**: `400` on unexpected query parameters, `401` when unauthenticated, `403` for non-board or scoped board API keys, `404` when the company prefix is unknown/inaccessible, the agent is missing/unreadable, or the conversation is unreadable, and `409` when `agentRef` is ambiguous.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
@@ -164,17 +180,18 @@ Headers: X-Paperclip-Run-Id: {runId}
 }
 ```
 
-The optional `comment` field adds a comment in the same call. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
+The optional `comment` field (or its alias `summary`; if both are supplied their trimmed text must match or the server returns `422` `validation_error`) adds a comment in the same call. Both `comment` and `summary` support comment-only agent updates under `issue:comment`. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
 
-Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `channel`, `kvLabels`, `resultSchemaRef`, `schemaBlocks`, `commentKvLabels`, `commentSchemaBlocks`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
+Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `channel`, `kvLabels`, `resultSchemaRef`, `schemaBlocks`, `output`, `summary`, `comment`, `commentKvLabels`, `commentSchemaBlocks`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
 
 Structured coordination update rules:
 
 - `channel`: string resolves and attaches the channel (applying `visibility: "private"` when moving into a private channel); `null` clears `channelId` and resets `scope` from `channel` to `board` for board users (or `agent` for agent callers) when no explicit `scope` is supplied.
 - `kvLabels`: `Record<string, string | null>` merged onto existing `kvLabels` under the task row lock (`null` removes a key; `paperclip.*` keys are rejected; at most 64 resulting keys).
 - `resultSchemaRef`: `<name>@<version>` sets the required completion schema; `null` clears it. Only board actors can clear or change an existing `resultSchemaRef` (`403` for agent callers).
-- `schemaBlocks` / `commentSchemaBlocks` / `commentKvLabels`: explicit blocks and fenced ```` ```json schema=<name>@<version> ```` blocks in `description` or `comment` are validated and saved on the issue or created comment.
-- **Agent completion requirement (`422 result_schema_validation_failed`)**: when an agent (`req.actor.type === "agent"`) transitions a task into `done` (or approves its final execution-policy stage) and the task has a non-null `resultSchemaRef`, at least one valid matching schema block must exist across the incoming `PATCH` (`schemaBlocks`, `commentSchemaBlocks`, `description`, or `comment`) or existing stored issue/comment blocks. Otherwise the server returns `422` with `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` so the caller can attach a conforming deliverable block and retry. Human board closures and follow-up edits to tasks that are already `done` are not blocked.
+- `output`: optional plain JSON object for structured task results. Requires a non-null effective `resultSchemaRef` on the task (`422` `{ code: "result_schema_ref_required", requiredResultSchema: null }` if absent); validates against the registered schema before mutating status (`422` `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` if invalid). Valid non-quarantined `output` materializes `{ schema, version, data }` onto the issue's `schemaBlocks` (deduplicated and bounded to 32 blocks) and onto the created completion comment when `comment` or `summary` is supplied.
+- `schemaBlocks` / `commentSchemaBlocks` / `commentKvLabels`: explicit blocks (up to 32) and fenced ```` ```json schema=<name>@<version> ```` blocks in `description` or `comment`/`summary` are validated and saved on the issue or created comment. When a task transitions to `done` (or enters its completion review stage), trusted non-quarantined result blocks matching `resultSchemaRef` (from `output`, `schemaBlocks`, `commentSchemaBlocks`, completion comments, or Native Runner run summaries/reports) are automatically materialized onto `issues.schemaBlocks`; `low_trust_review` quarantined actors and sources never promote blocks onto `issues.schemaBlocks`.
+- **Agent completion requirement (`422 result_schema_validation_failed`)**: when an agent (`req.actor.type === "agent"`) transitions a task into `done` (or approves its final execution-policy stage) and the task has a non-null `resultSchemaRef`, at least one trusted valid matching schema block must exist across the incoming `PATCH` (`output`, `schemaBlocks`, `commentSchemaBlocks`, `description`, or `comment`/`summary`) or existing stored non-quarantined issue/comment blocks. Otherwise the server returns `422` with `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` so the caller can attach a conforming deliverable block and retry. Human board closures and follow-up edits to tasks that are already `done` are not blocked.
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 
@@ -448,6 +465,7 @@ Supported `kind` values:
 - `request_confirmation`: ask the user to accept or reject a proposal
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
+- `request_decision_view`: render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer.
 
 Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` on confirmations or reviews when an agent must not decide (agents cannot set `human_only` or `board_only` on `ask_user_questions`; omit `resolverPolicy` for agent questions). Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
@@ -464,8 +482,11 @@ POST /api/issues/{issueId}/interactions/{interactionId}/accept
 POST /api/issues/{issueId}/interactions/{interactionId}/reject
 POST /api/issues/{issueId}/interactions/{interactionId}/respond
 POST /api/issues/{issueId}/interactions/{interactionId}/verdicts
+POST /api/issues/{issueId}/interactions/{interactionId}/decision
 POST /api/issues/{issueId}/interactions/{interactionId}/withdraw
 ```
+
+For `request_decision_view`, `POST /api/issues/{issueId}/interactions/{interactionId}/decision` accepts `{ "value": <json <= 128 KiB>, "summary": "<string 1..2000 chars>" }`, returns the updated `IssueThreadInteraction` with `status: "answered"` and `result: { version: 1, outcome: "submitted", value, summary }`, logs `issue.thread_interaction_decision_submitted`, and triggers continuation wakeups according to `continuationPolicy`. Pending `request_decision_view` interactions may also be cancelled via `/cancel`.
 
 Users can resolve all interactions. Under `anyone`, an eligible in-company agent may resolve through the same routes, including the creator agent or creating run. `not_creator` excludes those creators, and `human_only` excludes agents. Addressed interactions further restrict agent resolution to their `addresseeAgentId`. Agent resolvers require authenticated run identity and `issue:mutate` scope; low-trust and task-bridge actors are denied. A watchdog receives no special exception and is evaluated as an ordinary agent. Confirmations containing `payload.toolAction` are always `human_only`. Resolution records both agent and run attribution and fires the same continuation wakes.
 
@@ -600,6 +621,18 @@ POST /api/companies/{companyId}/issues/{issueId}/attachments
 Content-Type: multipart/form-data
 ```
 
+Multipart form fields:
+
+- `file` (required): Binary file upload bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`10 MB` default). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`).
+- `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment is missing or deleted; `422` when it belongs to another issue or company).
+
+Content-type validation and SVG sanitization:
+
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, and common chat audio types), plus `image/svg+xml`.
+- Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
+- Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
+- `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).
+
 ### List
 
 ```
@@ -611,6 +644,8 @@ GET /api/issues/{issueId}/attachments
 ```
 GET /api/attachments/{attachmentId}/content
 ```
+
+Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
 
 Optional query parameters:
 

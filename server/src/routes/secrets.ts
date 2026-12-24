@@ -1,6 +1,6 @@
 import { Router, type Response } from "express";
-import { agents, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { agents, teams, type Db } from "@paperclipai/db";
+import { and, eq, isNull } from "drizzle-orm";
 import {
   createSecretProviderConfigSchema,
   createSecretSchema,
@@ -23,6 +23,7 @@ import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
+import { getActorTeamIds, getEffectiveActorTeamIds } from "../services/authorization-read-scope.js";
 import { accessService } from "../services/access.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
@@ -104,8 +105,8 @@ function userSecretDefinitionActivityActor(req: Parameters<typeof assertBoard>[0
   return { actorType: "system" as const, actorId: req.actor.source ?? "board" };
 }
 
-function isCompanyScopedSecret(secret: { scope?: string | null }) {
-  return (secret.scope ?? "company") === "company";
+function isBreakGlassRequested(req: Parameters<typeof assertBoard>[0], companyId: string) {
+  return req.query.breakGlass === "true" && hasSecretDefinitionAdminAccess(req, companyId);
 }
 
 export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
@@ -117,6 +118,56 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   const heartbeat = deps.heartbeat ?? heartbeatService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const defaultProvider = getConfiguredSecretProvider();
+
+  async function resolveActorTeamIds(
+    companyId: string,
+    subjectType: "user" | "agent",
+    subjectId: string | null | undefined,
+  ): Promise<string[]> {
+    if (!subjectId || typeof (db as { select?: unknown })?.select !== "function") return [];
+    return getActorTeamIds(db, companyId, subjectType, subjectId);
+  }
+
+  async function getAccessibleCompanyOrTeamSecret(
+    req: Parameters<typeof assertBoard>[0],
+    res: Response,
+    secretId: string,
+    operation: "rotate" | "update" | "usage" | "access_events" | "delete",
+  ) {
+    const fetched = await svc.getById(secretId);
+    const existing = await getAccessibleResource(req, res, fetched, "Secret not found");
+    if (!existing) return null;
+    const scope = existing.scope ?? "company";
+    if (scope === "company") return existing;
+    if (scope !== "team") {
+      res.status(404).json({ error: "Secret not found" });
+      return null;
+    }
+    if (existing.ownerTeamId && req.actor.userId) {
+      const actorTeamIds = await resolveActorTeamIds(existing.companyId, "user", req.actor.userId);
+      if (actorTeamIds.includes(existing.ownerTeamId)) {
+        return existing;
+      }
+    }
+    if (isBreakGlassRequested(req, existing.companyId)) {
+      await logActivity(db, {
+        companyId: existing.companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "secret.break_glass_access",
+        entityType: "secret",
+        entityId: existing.id,
+        details: {
+          ownerTeamId: existing.ownerTeamId ?? null,
+          operation,
+          acknowledgement: "breakGlass=true",
+        },
+      });
+      return existing;
+    }
+    res.status(404).json({ error: "Secret not found" });
+    return null;
+  }
 
   async function assertSecretCatalogReadAllowed(req: Parameters<typeof assertBoard>[0], companyId: string) {
     const decision = await access.decide({
@@ -593,7 +644,13 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     await assertSecretCatalogReadAllowed(req, companyId);
-    const secrets = await svc.list(companyId);
+    const actorTeamIds =
+      typeof (db as { select?: unknown })?.select === "function"
+        ? await getEffectiveActorTeamIds(db, companyId, req.actor)
+        : [];
+    const secrets = actorTeamIds.length > 0
+      ? await svc.listCatalog(companyId, { actorTeamIds })
+      : await svc.listCatalog(companyId);
     res.json(secrets.map(({ id, name, key, status }) => ({ id, name, key, status })));
   });
 
@@ -601,14 +658,42 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const secrets = await svc.list(companyId);
+    const actorTeamIds = await resolveActorTeamIds(companyId, "user", req.actor.userId);
+    const breakGlass = isBreakGlassRequested(req, companyId);
+    const secrets = actorTeamIds.length > 0 || breakGlass
+      ? await svc.list(companyId, {
+          actorTeamIds,
+          includeAllTeamSecrets: breakGlass,
+        })
+      : await svc.list(companyId);
+    if (breakGlass) {
+      const actorTeamSet = new Set(actorTeamIds);
+      const breakGlassSecrets = secrets.filter(
+        (secret) => secret.scope === "team" && (!secret.ownerTeamId || !actorTeamSet.has(secret.ownerTeamId)),
+      );
+      if (breakGlassSecrets.length > 0) {
+        await logActivity(db, {
+          companyId,
+          actorType: "user",
+          actorId: req.actor.userId ?? "board",
+          action: "secret.break_glass_read",
+          entityType: "company",
+          entityId: companyId,
+          details: {
+            secretIds: breakGlassSecrets.map((secret) => secret.id),
+            acknowledgement: "breakGlass=true",
+          },
+        });
+      }
+    }
     res.json(secrets);
   });
 
   router.get("/companies/:companyId/user-secret-definitions", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertSecretDefinitionAdmin(req, companyId);
-    res.json(await svc.listUserSecretDefinitions(companyId));
+    const includeCoverage = req.query.includeCoverage === "true" && hasSecretDefinitionAdminAccess(req, companyId);
+    res.json(await (includeCoverage ? svc.listUserSecretDefinitions(companyId, { includeCoverage: true }) : svc.listUserSecretDefinitions(companyId)));
   });
 
   router.post(
@@ -725,9 +810,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
 
   router.get("/companies/:companyId/user-secret-definitions/:definitionId/coverage", async (req, res) => {
     const companyId = req.params.companyId as string;
-    const definitionId = req.params.definitionId as string;
     assertSecretDefinitionAdmin(req, companyId);
-    res.json(await svc.getUserSecretDefinitionCoverage(companyId, definitionId));
+    res.json(await svc.getUserSecretDefinitionCoverage(companyId, req.params.definitionId as string));
   });
 
   router.get("/companies/:companyId/me/user-secrets", async (req, res) => {
@@ -900,12 +984,43 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     next();
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
+    const requestedScope = req.body.scope ?? (req.body.ownerTeamId ? "team" : "company");
+    let usedBreakGlass = false;
+    if (requestedScope === "team" || req.body.ownerTeamId) {
+      if (requestedScope !== "team") {
+        throw unprocessable("ownerTeamId can only be set for team-scoped secrets");
+      }
+      const ownerTeamId = req.body.ownerTeamId;
+      if (!ownerTeamId) {
+        throw unprocessable("Team-scoped secrets require ownerTeamId");
+      }
+      const [team] = await db
+        .select({ id: teams.id })
+        .from(teams)
+        .where(and(eq(teams.id, ownerTeamId), eq(teams.companyId, companyId), isNull(teams.archivedAt)))
+        .limit(1);
+      if (!team) {
+        throw notFound("Team not found");
+      }
+      const actorTeamIds = await resolveActorTeamIds(companyId, "user", req.actor.userId);
+      if (!actorTeamIds.includes(ownerTeamId)) {
+        if (isBreakGlassRequested(req, companyId)) {
+          usedBreakGlass = true;
+        } else {
+          throw forbidden("You must be a member of this team to create a team secret");
+        }
+      }
+    } else if (requestedScope !== "company") {
+      throw unprocessable("Secrets created via this endpoint must have scope 'company' or 'team'");
+    }
 
     const created = await svc.create(
       companyId,
       {
         name: req.body.name,
         key: req.body.key,
+        scope: requestedScope,
+        ownerTeamId: requestedScope === "team" ? req.body.ownerTeamId : null,
         provider: req.body.provider ?? defaultProvider,
         providerConfigId: req.body.providerConfigId,
         managedMode: req.body.managedMode,
@@ -918,6 +1033,22 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       { userId: req.actor.userId ?? "board", agentId: null },
     );
 
+    if (usedBreakGlass) {
+      await logActivity(db, {
+        companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "secret.break_glass_access",
+        entityType: "secret",
+        entityId: created.id,
+        details: {
+          ownerTeamId: created.ownerTeamId ?? null,
+          operation: "create",
+          acknowledgement: "breakGlass=true",
+        },
+      });
+    }
+
     await logActivity(db, {
       companyId,
       actorType: "user",
@@ -925,7 +1056,11 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       action: "secret.created",
       entityType: "secret",
       entityId: created.id,
-      details: { name: created.name, provider: created.provider },
+      details: {
+        name: created.name,
+        provider: created.provider,
+        ...(created.scope === "team" ? { scope: created.scope, ownerTeamId: created.ownerTeamId } : {}),
+      },
     });
 
     res.status(201).json(created);
@@ -1005,13 +1140,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.post("/secrets/:id/rotate", validate(rotateSecretSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const fetched = await svc.getById(id);
-    const existing = await getAccessibleResource(
-      req,
-      res,
-      fetched && isCompanyScopedSecret(fetched) ? fetched : null,
-      "Secret not found",
-    );
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "rotate");
     if (!existing) return;
     if (existing.status === "deleted") {
       res.status(404).json({ error: "Secret not found" });
@@ -1045,22 +1174,28 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.patch("/secrets/:id", validate(updateSecretSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const fetched = await svc.getById(id);
-    const existing = await getAccessibleResource(
-      req,
-      res,
-      fetched && isCompanyScopedSecret(fetched) ? fetched : null,
-      "Secret not found",
-    );
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "update");
     if (!existing) return;
     if (existing.status === "deleted") {
       res.status(404).json({ error: "Secret not found" });
       return;
     }
+    if (
+      req.body.ownerTeamId !== undefined
+      && existing.scope === "team"
+      && req.body.ownerTeamId !== existing.ownerTeamId
+      && req.body.ownerTeamId !== null
+    ) {
+      const actorTeamIds = await resolveActorTeamIds(existing.companyId, "user", req.actor.userId);
+      if (!actorTeamIds.includes(req.body.ownerTeamId) && !isBreakGlassRequested(req, existing.companyId)) {
+        throw forbidden("You must be a member of the target team to reassign a team secret");
+      }
+    }
 
     const updated = await svc.update(id, {
       name: req.body.name,
       key: req.body.key,
+      ownerTeamId: req.body.ownerTeamId,
       status: req.body.status,
       providerConfigId: req.body.providerConfigId,
       description: req.body.description,
@@ -1089,13 +1224,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.get("/secrets/:id/usage", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const fetched = await svc.getById(id);
-    const existing = await getAccessibleResource(
-      req,
-      res,
-      fetched && isCompanyScopedSecret(fetched) ? fetched : null,
-      "Secret not found",
-    );
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "usage");
     if (!existing) return;
     const bindings = await svc.listBindingReferences(existing.companyId, existing.id);
     res.json({ secretId: existing.id, bindings });
@@ -1104,13 +1233,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.get("/secrets/:id/access-events", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const fetched = await svc.getById(id);
-    const existing = await getAccessibleResource(
-      req,
-      res,
-      fetched && isCompanyScopedSecret(fetched) ? fetched : null,
-      "Secret not found",
-    );
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "access_events");
     if (!existing) return;
     const events = await svc.listAccessEvents(existing.companyId, existing.id);
     res.json(events);
@@ -1119,13 +1242,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.delete("/secrets/:id", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const fetched = await svc.getById(id);
-    const existing = await getAccessibleResource(
-      req,
-      res,
-      fetched && isCompanyScopedSecret(fetched) ? fetched : null,
-      "Secret not found",
-    );
+    const existing = await getAccessibleCompanyOrTeamSecret(req, res, id, "delete");
     if (!existing) return;
 
     const resolvedByUserId = req.actor.userId ?? "board";

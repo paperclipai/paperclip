@@ -6,7 +6,6 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { ProjectDetail } from "./ProjectDetail";
 
@@ -94,7 +93,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ project }: { project: Project }) => <div data-project-config>{project.name}</div>,
 }));
@@ -456,7 +454,11 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Workspaces");
     });
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
     expect(api.listAllIssues).not.toHaveBeenCalled();
@@ -734,27 +736,12 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(container.textContent).not.toContain("Workspaces");
   });
 
-  it("finishes page.load with readySignal=content once the active tab content loads while background queries remain pending", async () => {
+  it("marks content gate ready once the active tab content loads while background queries remain pending", async () => {
     let now = 100;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const rafQueue: Array<FrameRequestCallback> = [];
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
     vi.stubGlobal("cancelAnimationFrame", () => {});
-
-    let frames: Array<() => void> = [];
-    const ended: PageLoadMeasurement[] = [];
-    const recorder = createPageLoadRecorder({
-      now: () => now,
-      requestFrame: (cb) => frames.push(cb),
-      cancelFrame: () => { frames = []; },
-      setTimer: () => 0,
-      clearTimer: () => {},
-      isDocumentHidden: () => false,
-      hasPendingPrimaryData: () => true,
-      readGates: readPageContentGates,
-    });
-    recorder.attachSink({ begin: () => {}, end: (m) => ended.push(m) });
-    recorder.begin({ routeTemplate: "/:companyPrefix/projects/:projectId/issues", loadType: "client", startTime: 0 });
 
     const project = makeProject();
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
@@ -780,18 +767,13 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       const due = rafQueue.splice(0);
       for (const cb of due) cb(now);
     }
-    for (let i = 0; i < 3; i++) {
-      const due = frames;
-      frames = [];
-      for (const cb of due) cb();
-    }
 
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({
-      outcome: "ready",
-      readySignal: "content",
-      routeTemplate: "/:companyPrefix/projects/:projectId/issues",
+    expect(readPageContentGates()).toMatchObject({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
     });
+    expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
   });
 
   it("uses lightweight listSummaries on non-workspaces tabs and fetches full list only on the Workspaces tab", async () => {
@@ -856,14 +838,18 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.textContent).toContain("Workspaces");
     });
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
 
     const summaryKey = [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"];
     const summaryQuery = client.getQueryCache().find({ queryKey: summaryKey });
     expect(summaryQuery).toBeDefined();
     expect(summaryQuery?.observers[0]?.options.staleTime).toBe(30_000);
-    expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).not.toBe(false);
+    expect(summaryQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
 
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
@@ -877,7 +863,11 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-summary-1");
     });
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(COMPANY_ID, { projectId: PROJECT_ID });
+    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(
+      COMPANY_ID,
+      { projectId: PROJECT_ID },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
 
     api.listExecutionWorkspaceSummaries.mockResolvedValue([]);

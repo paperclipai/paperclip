@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../execution-workspace-policy.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
@@ -27,9 +28,12 @@ import {
   shouldRequireIssueCommentForWake,
 } from "./queue.js";
 import {
-  HEARTBEAT_RUN_TERMINAL_STATUSES,
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
+import {
+  isHeartbeatRunRuntimeStatusActive,
+  isHeartbeatRunTerminalStatus,
+} from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -278,6 +282,13 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "project_access_denied",
+  "permission_denied",
+  "github_repo_not_accessible",
+  "github_auth_required",
+  "codex_auth_required",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -287,6 +298,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   ...TRUST_PRESET_DENY_REASONS,
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
   // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
   ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);
@@ -319,19 +331,7 @@ interface MaxTurnContinuationPolicy {
   delayMs: number;
 }
 
-export function isHeartbeatRunTerminalStatus(
-  status: string | null | undefined,
-): status is (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number] {
-  return HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
-    status as (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
-  );
-}
-
-export function isHeartbeatRunRuntimeStatusActive(
-  status: string | null | undefined,
-): boolean {
-  return status === "queued" || status === "running";
-}
+export { isHeartbeatRunRuntimeStatusActive, isHeartbeatRunTerminalStatus };
 
 type HeartbeatRunRuntimeStatusRunLike = {
   id: string;

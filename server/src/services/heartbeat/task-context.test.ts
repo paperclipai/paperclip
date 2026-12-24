@@ -10,6 +10,7 @@ import * as continuationSummaryModule from "../issue-continuation-summary.js";
 import * as taskPlanContextModule from "../task-plan-context.js";
 import { prepareHeartbeatTaskContext } from "./task-context.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
+import { REDACTED_EVENT_VALUE } from "../../redaction.js";
 
 function makeIssueContext(overrides: Record<string, unknown> = {}) {
   const id = (overrides.id as string | undefined) ?? randomUUID();
@@ -64,6 +65,8 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
     const issueContext = makeIssueContext({
       conversationAgentId: agentId,
       parentId: null,
+      originKind: "manual",
+      title: "Chat redaction sk-live-secret-token-1234",
     });
 
     let enteredCount = 0;
@@ -137,10 +140,12 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       const context: Record<string, unknown> = {
         issueId: issueContext.id,
         commentId,
+        source: "issue.comment",
+        conversationMode: true,
       };
       await prepareHeartbeatTaskContext({} as Db, {
         run: { id: runId },
-        agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" } },
         task: {
           issueRef: issueContext as never,
           issueContext: issueContext as never,
@@ -160,6 +165,8 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       expect(enteredCount).toBe(3);
       expect(getAncestors).not.toHaveBeenCalled();
       expect(String(context.paperclipTaskMarkdown ?? "")).not.toContain("sk-live-secret-token-1234");
+      expect(context.paperclipGrokChatOfferMarkdown).toContain(`Chat redaction ${REDACTED_EVENT_VALUE}`);
+      expect(context.paperclipGrokChatOfferMarkdown).not.toContain("sk-live-secret-token-1234");
       expect(String((context.paperclipWakeComment as { body?: string } | undefined)?.body ?? "")).not.toContain(
         "sk-live-secret-token-1234",
       );
@@ -291,6 +298,117 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       wakeCommentsSpy.mockRestore();
       continuationSpy.mockRestore();
       wakePayloadSpy.mockRestore();
+      redactionSpy.mockRestore();
+    }
+  });
+
+  it("pins context.paperclipCodeModeEnabled from experimentalInstanceSettings.enableCodeMode", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueContext = makeIssueContext({
+      conversationAgentId: null,
+      conversationUserId: null,
+      assigneeAgentId: agentId,
+      parentId: null,
+    });
+    const summarySpy = vi
+      .spyOn(continuationSummaryModule, "getIssueContinuationSummaryDocument")
+      .mockResolvedValue(null);
+    const taskPlanSpy = vi
+      .spyOn(taskPlanContextModule, "getTaskPlanContext")
+      .mockResolvedValue(null as never);
+    const confirmationsSpy = vi
+      .spyOn(conversationConfirmationsModule, "getConversationConfirmationContext")
+      .mockResolvedValue(null);
+    const workspacePrefSpy = vi
+      .spyOn(workspacePreferencesModule, "workspacePreferenceService")
+      .mockReturnValue({ get: vi.fn().mockResolvedValue(null) } as never);
+    const wakeCommentsSpy = vi
+      .spyOn(runPreparationModule, "readHeartbeatWakeComments")
+      .mockResolvedValue([]);
+    const wakePayloadSpy = vi
+      .spyOn(runPreparationModule, "buildPaperclipWakePayload")
+      .mockResolvedValue({ comments: [] } as never);
+    const continuationSpy = vi
+      .spyOn(executionContinuationModule, "buildExecutionContinuation")
+      .mockResolvedValue(null as never);
+    const redactionSpy = vi
+      .spyOn(runSecretRedactionModule, "createRunSecretRedactionRegistry")
+      .mockReturnValue({ redactionValuesForIssue: vi.fn().mockResolvedValue([]) } as never);
+    try {
+      const offContext: Record<string, unknown> = { issueId: issueContext.id };
+      await prepareHeartbeatTaskContext({} as Db, {
+        run: { id: runId },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        task: { issueRef: issueContext as never, issueContext: issueContext as never, context: offContext, taskSession: null },
+        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+      });
+      expect(offContext.paperclipCodeModeEnabled).toBe(false);
+      expect(String(offContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
+
+      const onContext: Record<string, unknown> = { issueId: issueContext.id };
+      await prepareHeartbeatTaskContext({} as Db, {
+        run: { id: runId },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        task: { issueRef: issueContext as never, issueContext: issueContext as never, context: onContext, taskSession: null },
+        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+      });
+      expect(onContext.paperclipCodeModeEnabled).toBe(true);
+      expect(String(onContext.paperclipTaskMarkdown ?? "")).toContain("Code Mode directive:");
+      expect(String(onContext.paperclipTaskMarkdown ?? "")).toContain("Code Mode (`run_paperclip_script`) is enabled.");
+      expect(String(onContext.paperclipTaskMarkdown ?? "")).toContain("batch-updating");
+
+      for (const workMode of ["planning", "ask"] as const) {
+        const readOnlyIssue = makeIssueContext({
+          ...issueContext,
+          workMode,
+        });
+        const readOnlyContext: Record<string, unknown> = { issueId: readOnlyIssue.id };
+        await prepareHeartbeatTaskContext({} as Db, {
+          run: { id: runId },
+          agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+          task: { issueRef: readOnlyIssue as never, issueContext: readOnlyIssue as never, context: readOnlyContext, taskSession: null },
+          policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
+          services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+        });
+        expect(String(readOnlyContext.paperclipTaskMarkdown ?? "")).toContain("enabled in read-only mode");
+        expect(String(readOnlyContext.paperclipTaskMarkdown ?? "")).not.toContain("batch-updating");
+      }
+
+      const museContext: Record<string, unknown> = { issueId: issueContext.id };
+      await prepareHeartbeatTaskContext({} as Db, {
+        run: { id: runId },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner", adapterConfig: { provider: "muse" } },
+        task: { issueRef: issueContext as never, issueContext: issueContext as never, context: museContext, taskSession: null },
+        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+      });
+      expect(String(museContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
+
+      const reviewContext: Record<string, unknown> = {
+        issueId: issueContext.id,
+        nativeReviewInteractionId: randomUUID(),
+        nativeReviewDecisionId: randomUUID(),
+      };
+      await prepareHeartbeatTaskContext({} as Db, {
+        run: { id: runId },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        task: { issueRef: issueContext as never, issueContext: issueContext as never, context: reviewContext, taskSession: null },
+        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+      });
+      expect(String(reviewContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
+    } finally {
+      summarySpy.mockRestore();
+      taskPlanSpy.mockRestore();
+      confirmationsSpy.mockRestore();
+      workspacePrefSpy.mockRestore();
+      wakeCommentsSpy.mockRestore();
+      wakePayloadSpy.mockRestore();
+      continuationSpy.mockRestore();
       redactionSpy.mockRestore();
     }
   });

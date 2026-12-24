@@ -15,7 +15,6 @@ import { queryKeys } from "@/lib/queryKeys";
 
 const mockUsePluginSlots = vi.fn();
 const mockUseAgentEnvironmentSlots = vi.fn();
-const mockUseSmokeLabEnabled = vi.fn();
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
@@ -36,10 +35,6 @@ vi.mock("@/plugins/useAgentEnvironmentSlots", () => ({
   useAgentEnvironmentSlots: (...args: unknown[]) => mockUseAgentEnvironmentSlots(...args),
 }));
 
-vi.mock("@/hooks/useSmokeLabEnabled", () => ({
-  useSmokeLabEnabled: () => mockUseSmokeLabEnabled(),
-}));
-
 describe("Mobile contextual section switchers", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
@@ -49,7 +44,6 @@ describe("Mobile contextual section switchers", () => {
     document.body.appendChild(container);
     mockUsePluginSlots.mockReturnValue({ slots: [] });
     mockUseAgentEnvironmentSlots.mockImplementation((slots: unknown[]) => ({ slots }));
-    mockUseSmokeLabEnabled.mockReturnValue({ enabled: true });
   });
 
   afterEach(() => {
@@ -179,14 +173,14 @@ describe("Mobile contextual section switchers", () => {
     expect(labels).toEqual(["Settings", "Access", "Reviews", "Conversations", "Activity"]);
   });
 
-  it("renders AppsMobileNav developer tabs when smoke lab is enabled", () => {
+  it("hides AppsMobileNav when no developer tabs remain after smoke-lab plugin extraction", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     root = createRoot(container);
     flushSync(() => {
       root!.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/PAP/apps/advanced/smoke-lab"]}>
+          <MemoryRouter initialEntries={["/PAP/apps/advanced/paste-config"]}>
             <Routes>
               <Route path="/:companyPrefix/apps/advanced/:tab" element={<AppsMobileNav />} />
             </Routes>
@@ -196,14 +190,11 @@ describe("Mobile contextual section switchers", () => {
     });
 
     const nav = container.querySelector('[data-mobile-contextual-nav="apps"]');
-    expect(nav).not.toBeNull();
-    const labels = Array.from(nav!.querySelectorAll("a")).map((a) => a.textContent);
-    expect(labels).toEqual(["All plugins", "Smoke Lab"]);
+    expect(nav).toBeNull();
+    expect(appsRouteHasMobileNav("/PAP/apps/advanced/paste-config", false)).toBe(false);
     expect(appsRouteHasMobileNav("/PAP/apps/chat/connect", false)).toBe(false);
     expect(appsRouteHasMobileNav("/PAP/apps/chat/connect/", true)).toBe(false);
     expect(appsRouteHasMobileNav("/PAP/apps/chat/ep-1/settings", false)).toBe(true);
-    expect(appsRouteHasMobileNav("/PAP/apps/advanced/smoke-lab", true)).toBe(true);
-    expect(appsRouteHasMobileNav("/PAP/apps/advanced/smoke-lab", false)).toBe(false);
   });
 
   it("renders inline mobile switcher trigger for AgentConversationSidebar with active agent and other unread count", () => {

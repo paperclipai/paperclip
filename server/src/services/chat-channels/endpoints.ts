@@ -2,6 +2,7 @@ import { lockPhotonCompanyMutation } from "./imessage-photon/company-retirement.
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
+import { resolveUpdatedMicrosoftTeamsSetup } from "./microsoft-teams/app-package.js";
 import { slackSetupState } from "./slack/setup.js";
 import {
   assertChatExecutionDefaultsAccess,
@@ -15,7 +16,10 @@ import { chatCredentialMutationLease } from "../chat-credential-mutation-lease.j
 import { slackChatRegistrationService, slackRegistrationProjection } from "../chat-slack-registration.js";
 import { chatSlackRegistrations } from "@paperclipai/db";
 
-import { defaultSlackAppConfiguration } from "@paperclipai/shared";
+import {
+  defaultMicrosoftTeamsAppConfiguration,
+  defaultSlackAppConfiguration,
+} from "@paperclipai/shared";
 import {
   randomBytes,
   randomUUID,
@@ -34,6 +38,7 @@ import type { Db } from "@paperclipai/db";
 import {
   agents,
   chatEndpoints,
+  teams,
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
@@ -112,6 +117,18 @@ function iso(value: Date | null | undefined): string | null {
   return value ? value.toISOString() : null;
 }
 
+async function assertOwnerTeam(companyId: string, ownerTeamId: string | null | undefined) {
+  if (!ownerTeamId) return;
+  const team = await db
+    .select({ id: teams.id, companyId: teams.companyId, archivedAt: teams.archivedAt })
+    .from(teams)
+    .where(eq(teams.id, ownerTeamId))
+    .then((rows) => rows[0] ?? null);
+  if (!team) throw notFound("Team not found");
+  if (team.companyId !== companyId) throw unprocessable("Team must belong to same company");
+  if (team.archivedAt) throw unprocessable("Cannot assign chat endpoint to an archived team");
+}
+
 function providerSetupState(
   endpoint: Pick<
     EndpointRow,
@@ -161,6 +178,12 @@ function providerSetupState(
     case "microsoft-teams":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        teamsApp:
+          endpoint.setup.teamsApp ??
+          defaultMicrosoftTeamsAppConfiguration(assignedAgentName ?? ""),
         authorizationUrl: "https://dev.teams.microsoft.com/apps",
         providerUrl: "https://teams.microsoft.com/",
         messagingEndpoint: webhookUrl,
@@ -198,6 +221,7 @@ function providerSetupState(
       assignedAgentId: endpoint.assignedAgentId,
       assignedAgentName: row.assignedAgentName,
       sponsorUserId: endpoint.sponsorUserId,
+      ownerTeamId: endpoint.ownerTeamId ?? null,
       providerAccountId: endpoint.providerAccountId,
       providerAccountLabel: endpoint.providerAccountLabel,
       botExternalId: endpoint.botExternalId,
@@ -266,7 +290,12 @@ function providerSetupState(
     await managementContext?.reauthorize();
     if ((input.provider as string) === "agentmail") throw badRequest("Use the email inbox setup API for AgentMail");
     if ((input.slackApp || input.slackSetupMethod) && input.provider !== "slack") throw unprocessable("Slack app details only apply to Slack connections");
-    if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+    if (input.teamsApp && input.provider !== "microsoft-teams") throw unprocessable("Microsoft Teams app details only apply to Microsoft Teams connections");
+    await assertOwnerTeam(companyId, input.ownerTeamId ?? null);
+    const defaultSlackMethod = input.provider === "slack"
+      ? await options.slackRegistration.managerGrants.defaultMethod(companyId)
+      : undefined;
+    if (input.slackSetupMethod === "managed" && defaultSlackMethod !== "managed") throw conflict("Managed Slack setup is unavailable");
     const agent = await db
       .select({ id: agents.id, name: agents.name, status: agents.status })
       .from(agents)
@@ -368,6 +397,7 @@ function providerSetupState(
         publicId,
         assignedAgentId: agent.id,
         sponsorUserId: actorUserId ?? null,
+        ownerTeamId: input.ownerTeamId ?? null,
         // Group chat is a broad Teams reach grant rather than a discovered
         // destination toggle. Keep it closed until the operator explicitly
         // enables that surface, even when this process is running against a
@@ -380,7 +410,10 @@ function providerSetupState(
           step: "provider_setup",
           ...(input.provider === "slack"
             ? { slackApp: input.slackApp ?? defaultSlackAppConfiguration(agent.name),
-                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? options.slackRegistration.managerGrants.defaultMethod() }
+                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? defaultSlackMethod! }
+            : {}),
+          ...(input.provider === "microsoft-teams"
+            ? { teamsApp: input.teamsApp ?? defaultMicrosoftTeamsAppConfiguration(agent.name) }
             : {}),
         },
       });
@@ -410,6 +443,9 @@ function providerSetupState(
     const initial = await endpointRecord(endpointId);
     if (!initial) throw notFound("Chat endpoint not found");
     if (initial.endpoint.provider === "agentmail" && Object.keys(input).some((key) => key !== "executionDefaults")) throw badRequest("Use the email inbox API for AgentMail");
+    if (input.ownerTeamId !== undefined) {
+      await assertOwnerTeam(initial.endpoint.companyId, input.ownerTeamId);
+    }
     await withCredentialMutationLease(
       initial.endpoint,
       async (credentialLease) => {
@@ -422,12 +458,12 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (!["slack", "telegram"].includes(existing.endpoint.provider)) {
-            throw unprocessable("Communication instructions are currently supported for Slack and Telegram connections");
+          if (!["slack", "telegram", "microsoft-teams"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack, Telegram, and Microsoft Teams connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }
-        if (input.slackSetupMethod === "managed" && options.slackRegistration.managerGrants.defaultMethod() !== "managed") throw conflict("Managed Slack setup is unavailable");
+        if (input.slackSetupMethod === "managed" && (await options.slackRegistration.managerGrants.defaultMethod(existing.endpoint.companyId)) !== "managed") throw conflict("Managed Slack setup is unavailable");
         if (input.slackSetupMethod && (existing.endpoint.provider !== "slack" || existing.endpoint.botExternalId || existing.endpoint.status !== "draft")) {
           throw conflict("Setup method can only change before connecting the app");
         }
@@ -455,6 +491,9 @@ function providerSetupState(
             command: input.slackApp.command,
           };
         }
+        if (input.teamsApp && existing.endpoint.provider !== "microsoft-teams") {
+          throw unprocessable("Microsoft Teams app details only apply to Microsoft Teams connections");
+        }
         if (input.allowDirectMessages !== undefined)
           values.allowDirectMessages = input.allowDirectMessages;
         if (input.requireAtMention !== undefined) {
@@ -468,9 +507,30 @@ function providerSetupState(
           values.allowGroupChats = input.allowGroupChats;
         if (input.allowUnlinkedPeople !== undefined)
           values.allowUnlinkedPeople = input.allowUnlinkedPeople;
+        if (input.ownerTeamId !== undefined)
+          values.ownerTeamId = input.ownerTeamId;
         await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          if (input.teamsApp) {
+            const [lockedEndpoint] = await tx
+              .select({
+                setup: chatEndpoints.setup,
+                status: chatEndpoints.status,
+              })
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              .for("update");
+            if (!lockedEndpoint || lockedEndpoint.status === "archived") {
+              throw notFound("Chat endpoint not found");
+            }
+            values.setup = resolveUpdatedMicrosoftTeamsSetup({
+              currentSetup: lockedEndpoint.setup,
+              currentStatus: lockedEndpoint.status,
+              assignedAgentName: existing.assignedAgentName,
+              nextTeamsApp: input.teamsApp,
+            });
+          }
           if ((input.allowDirectMessages === true && !existing.endpoint.allowDirectMessages)
             || (input.allowGroupChats === true && !existing.endpoint.allowGroupChats)
             || (input.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)) {

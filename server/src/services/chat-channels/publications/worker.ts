@@ -41,8 +41,6 @@ import {
   and,
   eq,
   inArray,
-  lt,
-  or,
   sql,
 } from "drizzle-orm";
 
@@ -89,8 +87,9 @@ import {
   shouldStreamSafePublicationText,
 } from "../../chat-publication-stream.js";
 
-import { publicationTransportOrderKey } from "./order.js";
+import { earlierPublicationBlocksRow } from "./order.js";
 import { isExplicitOperatorPublication } from "./policy.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import type { EndpointRecord } from "../runtime-types.js";
 import type { createChatPublicationAuthorization } from "./authorization.js";
 import type { createChatPublicationTaskControl } from "./task-control.js";
@@ -137,7 +136,13 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
     },
   ): Promise<string[]> {
     if (
-      !["discord", "slack", "telegram", "github"].includes(input.endpoint.provider)
+      ![
+        "discord",
+        "slack",
+        "telegram",
+        "github",
+        "microsoft-teams",
+      ].includes(input.endpoint.provider)
     ) return [];
     const runId = input.closedProgressRunId ??
       (await receiptReactionCompletionRunId(tx, input.publication, input.payload));
@@ -403,23 +408,9 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
       .from(chatPublications)
       .where(
         and(
+          eq(chatPublications.companyId, publication.companyId),
           eq(chatPublications.conversationId, publication.conversationId),
-          or(
-            lt(chatPublications.createdAt, publication.createdAt),
-            and(
-              eq(chatPublications.createdAt, publication.createdAt),
-              lt(
-                publicationTransportOrderKey(chatPublications),
-                publication.payload.transportPart?.orderKey ?? publication.id,
-              ),
-            ),
-          ),
-          inArray(chatPublications.state, [
-            "pending",
-            "retry",
-            "streaming",
-            "delivery_unknown",
-          ]),
+          earlierPublicationBlocksRow(chatPublications, publication),
         ),
       )
       .limit(1)
@@ -476,7 +467,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
             .where(eq(chatEndpoints.id, publication.endpointId))
             .then((result) => result[0] ?? null),
           db
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(eq(chatConversations.id, publication.conversationId))
             .then((result) => result[0] ?? null),

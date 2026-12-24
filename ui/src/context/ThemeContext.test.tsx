@@ -53,12 +53,14 @@ function installMatchMedia(initialMatches: boolean): FakeMediaQueryList {
 describe("ThemeContext", () => {
   let container: HTMLDivElement;
   let observedTheme: "light" | "dark" | null = null;
-  let setTheme: ((theme: "light" | "dark") => void) | null = null;
+  let preference: ReturnType<typeof useTheme>["preference"];
+  let setTheme: ReturnType<typeof useTheme>["setTheme"] | null = null;
   let toggleTheme: (() => void) | null = null;
 
   function Probe() {
     const ctx = useTheme();
     observedTheme = ctx.theme;
+    preference = ctx.preference;
     setTheme = ctx.setTheme;
     toggleTheme = ctx.toggleTheme;
     return null;
@@ -150,6 +152,31 @@ describe("ThemeContext", () => {
     act(() => {
       root.unmount();
     });
+  });
+
+  it("restores System immediately and follows later changes without saving the resolved theme", () => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, "light");
+    const mql = installMatchMedia(true);
+    const root = createRoot(container);
+    act(() => root.render(<ThemeProvider><Probe /></ThemeProvider>));
+    expect(preference).toBe("light");
+
+    act(() => setTheme?.("system"));
+    expect(preference).toBe("system");
+    expect(observedTheme).toBe("dark");
+    expect(document.documentElement.style.colorScheme).toBe("dark");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+
+    act(() => mql.dispatch(false));
+    expect(observedTheme).toBe("light");
+    expect(preference).toBe("system");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
+
+    act(() => setTheme?.("light"));
+    expect(preference).toBe("light");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+    expect(mql.listenerCount()).toBe(0);
+    act(() => root.unmount());
   });
 
   it("does not attach the OS listener when a stored choice already exists", () => {

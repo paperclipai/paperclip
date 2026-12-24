@@ -242,6 +242,7 @@ export type IssueListFilters = {
 
 function issueListSearchParams(filters?: IssueListFilters) {
   const params = new URLSearchParams();
+  if (filters?.projection) params.set("view", filters.projection);
   if (filters?.attention) params.set("attention", filters.attention);
   if (filters?.status) params.set("status", filters.status);
   if (filters?.displayStatus) params.set("displayStatus", filters.displayStatus);
@@ -329,16 +330,23 @@ export const issuesApi = {
     return api.get<IssueChatBootstrap<RunForIssue, LiveRunForIssue, ActiveRunForIssue>>(path, { ...options, cache: "no-store" });
   },
   /** Fetch every page for bounded task-detail relations, not just the default first page. */
-  listAll: async (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">, options?: RequestOptions): Promise<Issue[]> => {
+  listAll: (async (
+    companyId: string,
+    filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">,
+    options?: RequestOptions,
+  ): Promise<Issue[] | CompactIssue[]> => {
     const pageSize = 500;
-    const tasks = new Map<string, Issue>();
+    const tasks = new Map<string, Issue | CompactIssue>();
     let afterId: string | undefined;
     for (;;) {
       const page = await issuesApi.list(companyId, { ...filters, limit: pageSize, sortField: "id", sortDir: "asc", afterId }, options);
       for (const task of page) tasks.set(task.id, task);
-      if (page.length < pageSize) return [...tasks.values()];
+      if (page.length < pageSize) return [...tasks.values()] as Issue[] | CompactIssue[];
       afterId = page[page.length - 1]!.id;
     }
+  }) as {
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection: "index" | "rows" }, options?: RequestOptions): Promise<CompactIssue[]>;
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection?: undefined }, options?: RequestOptions): Promise<Issue[]>;
   },
   list: (
     companyId: string,
@@ -711,6 +719,15 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/verdicts`,
       { verdicts },
     ),
+  submitInteractionDecision: (
+    id: string,
+    interactionId: string,
+    decision: { value: unknown; summary: string },
+  ) =>
+    api.post<IssueThreadInteraction>(
+      `/issues/${id}/interactions/${interactionId}/decision`,
+      decision,
+    ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
   listFeedbackVotes: (id: string) =>
@@ -839,12 +856,25 @@ export const issuesApi = {
       : api.get<IssueAccessGrant[]>(`/issues/${id}/access-grants`),
   createAccessGrant: (
     id: string,
-    data: { subjectType: IssueAccessGrantSubjectType; subjectId: string },
+    data: {
+      subjectType: IssueAccessGrantSubjectType;
+      subjectId: string;
+      includeReferencedIssueIds?: string[];
+    },
   ) => api.post<IssueAccessGrant>(`/issues/${id}/access-grants`, data),
   revokeAccessGrant: (id: string, grantId: string) =>
     api.post<IssueAccessGrant>(`/issues/${id}/access-grants/${grantId}/revoke`, {}),
-  setVisibility: (id: string, visibility: IssueVisibility) =>
-    api.patch<IssueUpdateResponse>(`/issues/${id}`, { visibility }),
+  setVisibility: (
+    id: string,
+    visibility: IssueVisibility,
+    options?: { cascadePrivateSubtasks?: boolean },
+  ) =>
+    api.patch<IssueUpdateResponse>(`/issues/${id}`, {
+      visibility,
+      ...(options?.cascadePrivateSubtasks !== undefined
+        ? { cascadePrivateSubtasks: options.cascadePrivateSubtasks }
+        : {}),
+    }),
   updateKvLabels: (
     id: string,
     payload: {

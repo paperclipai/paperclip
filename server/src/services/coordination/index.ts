@@ -32,24 +32,64 @@ export * from "./reviews.js";
 
 export { RecordRequirementBlockedError };
 
+type RecordDocumentMeta = { latestBody: string; latestRevisionNumber: number } | null;
+
+/**
+ * Builds the post-write canonical view. Callers that hold the final record row
+ * and its document metadata pass `afterDocMeta` (null when the record has no
+ * document) so the view is assembled from those parts instead of reloading the
+ * record, database, columns, and document again inside the same transaction.
+ */
+async function resolveAfterViewInTx(params: {
+  tx: DbOrTx;
+  companyId: string;
+  database: Pick<RecordDatabaseRow, "id" | "path">;
+  afterRow: CompanyRecordRow;
+  activeColumns: readonly RecordColumnRow[];
+  afterDocMeta?: RecordDocumentMeta;
+}): Promise<CanonicalRecordView> {
+  const { tx, companyId, database, afterRow, activeColumns, afterDocMeta } = params;
+  if (afterDocMeta !== undefined) {
+    return buildCanonicalRecordViewFromParts({
+      recordRow: afterRow,
+      databasePath: database.path,
+      activeColumns,
+      documentMeta: afterDocMeta,
+    });
+  }
+  const loaded = await loadCanonicalRecordViewInTx(tx, companyId, afterRow.id, {
+    includeArchived: true,
+  });
+  return (
+    loaded?.view ??
+    buildCanonicalRecordViewFromParts({
+      recordRow: afterRow,
+      databasePath: database.path,
+      activeColumns,
+    })
+  );
+}
+
 export async function onRecordCreatedInTx(params: {
   tx: DbOrTx;
   companyId: string;
   database: Pick<RecordDatabaseRow, "id" | "path">;
   recordRow: CompanyRecordRow;
   activeColumns: readonly RecordColumnRow[];
+  /** Final document metadata (null when the record has no document); skips the view reload. */
+  afterDocMeta?: RecordDocumentMeta;
+  /** One-hop relations already loaded after the write; skips reloading them. */
+  afterRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
   const { tx, companyId, database, recordRow, activeColumns } = params;
-  const loaded = await loadCanonicalRecordViewInTx(tx, companyId, recordRow.id, {
-    includeArchived: true,
+  const afterView = await resolveAfterViewInTx({
+    tx,
+    companyId,
+    database,
+    afterRow: recordRow,
+    activeColumns,
+    afterDocMeta: params.afterDocMeta,
   });
-  const afterView =
-    loaded?.view ??
-    buildCanonicalRecordViewFromParts({
-      recordRow,
-      databasePath: database.path,
-      activeColumns,
-    });
 
   await applyDatabaseAutoAttachRulesInTx({
     tx,
@@ -60,9 +100,11 @@ export async function onRecordCreatedInTx(params: {
   });
 
   const hasRelationCols = activeColumns.some((c) => c.kind === "relation");
-  const afterRelations = hasRelationCols
-    ? await loadOneHopRelationsInTx(tx, companyId, recordRow.id, activeColumns)
-    : {};
+  const afterRelations =
+    params.afterRelations ??
+    (hasRelationCols
+      ? await loadOneHopRelationsInTx(tx, companyId, recordRow.id, activeColumns)
+      : {});
 
   const selfChanges = await assertRecordMutationAllowedByRequirementsInTx({
     tx,
@@ -91,6 +133,7 @@ export async function onRecordCreatedInTx(params: {
     beforeView: null,
     afterRelations,
     afterView,
+    recordSourceTrust: recordRow.sourceTrust,
   });
 
   return {
@@ -112,6 +155,14 @@ export async function onRecordPatchedInTx(params: {
   beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterRow: CompanyRecordRow;
   activeColumns: readonly RecordColumnRow[];
+  /**
+   * Final document metadata after the write (null when the record has no
+   * document), or "unchanged" when the write did not touch the document body.
+   * Either skips reloading the record view inside the transaction.
+   */
+  afterDocMeta?: RecordDocumentMeta | "unchanged";
+  /** One-hop relations already loaded after the write; skips reloading them. */
+  afterRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
   const {
     tx,
@@ -149,21 +200,26 @@ export async function onRecordPatchedInTx(params: {
     documentMeta: resolvedBeforeDocMeta,
   });
 
-  const loadedAfter = await loadCanonicalRecordViewInTx(tx, companyId, afterRow.id, {
-    includeArchived: true,
+  const afterView = await resolveAfterViewInTx({
+    tx,
+    companyId,
+    database,
+    afterRow,
+    activeColumns,
+    afterDocMeta:
+      params.afterDocMeta === "unchanged"
+        ? afterRow.documentId === beforeRow.documentId
+          ? resolvedBeforeDocMeta
+          : undefined
+        : params.afterDocMeta,
   });
-  const afterView =
-    loadedAfter?.view ??
-    buildCanonicalRecordViewFromParts({
-      recordRow: afterRow,
-      databasePath: database.path,
-      activeColumns,
-    });
 
   const hasRelationCols = activeColumns.some((c) => c.kind === "relation");
-  const afterRelations = hasRelationCols
-    ? await loadOneHopRelationsInTx(tx, companyId, afterRow.id, activeColumns)
-    : {};
+  const afterRelations =
+    params.afterRelations ??
+    (hasRelationCols
+      ? await loadOneHopRelationsInTx(tx, companyId, afterRow.id, activeColumns)
+      : {});
 
   let selfSatisfied: string[] = [];
   let selfChanged: string[] = [];
@@ -211,6 +267,7 @@ export async function onRecordPatchedInTx(params: {
     beforeRelations: beforeRelations ?? afterRelations,
     afterRelations,
     afterView,
+    recordSourceTrust: afterRow.sourceTrust,
   });
 
   return {

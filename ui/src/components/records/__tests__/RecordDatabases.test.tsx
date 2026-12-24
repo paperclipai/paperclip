@@ -2,7 +2,7 @@
 import { act, forwardRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   CompanyRecord,
@@ -23,7 +23,13 @@ import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordDocumentSection } from "@/components/records/RecordDocumentSection";
 import { RecordPropertyCell } from "@/components/records/RecordPropertyCell";
 import { RecordFilesCell, RecordTableView } from "@/components/records/RecordTableView";
-import { RecordDatabases, RecordsExperimentalGate } from "@/pages/RecordDatabases";
+import {
+  RecordDatabases,
+  RecordDetail,
+  RecordPathRoute,
+  RecordsExperimentalGate,
+} from "@/pages/RecordDatabases";
+import { queryKeys } from "@/lib/queryKeys";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,6 +43,8 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 
 const mockRecordsApi = vi.hoisted(() => ({
   listDatabases: vi.fn(),
+  getDatabase: vi.fn(),
+  getRecord: vi.fn(),
   createDatabase: vi.fn(),
   renameFolder: vi.fn(),
   updateDatabase: vi.fn(),
@@ -59,6 +67,26 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
 
 vi.mock("@/api/records", () => ({
   recordsApi: mockRecordsApi,
+  useRecordDetailMutations: () => ({
+    pending: false,
+    uploadingFiles: false,
+    error: null,
+    conflictError: false,
+    reloadConflict: vi.fn(),
+    updateTitle: vi.fn(),
+    updateRecordKey: vi.fn(),
+    updateProperty: vi.fn(),
+    uploadPropertyFiles: vi.fn(),
+    removePropertyAttachment: vi.fn(),
+    uploadInlineAttachment: vi.fn(),
+    removeInlineAttachment: vi.fn(),
+    linkRelation: vi.fn(),
+    unlinkRelation: vi.fn(),
+    linkTask: vi.fn(),
+    unlinkTask: vi.fn(),
+    saveDocumentBody: vi.fn(),
+    toggleArchive: vi.fn(),
+  }),
 }));
 
 vi.mock("@/api/access", () => ({
@@ -95,6 +123,7 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
 }));
 
 vi.mock("@/components/CompanyHomeRedirect", () => ({
@@ -1016,6 +1045,125 @@ describe("Record Databases Web UI", () => {
       }),
     );
   });
+
+  it("reuses fresh listDatabases cache across RecordDatabases -> RecordPathRoute navigation and refreshes on mutation invalidation", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-competitors",
+          path: "aeo/competitors",
+          name: "Competitors",
+          recordCount: 12,
+          columnCount: 5,
+        }),
+      ],
+      folders: [],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    let navigateTo: ((to: string) => void) | null = null;
+    function NavHarness() {
+      const navigate = useNavigate();
+      navigateTo = navigate;
+      return null;
+    }
+
+    await renderWithProviders(
+      <>
+        <NavHarness />
+        <Routes>
+          <Route path="/records" element={<RecordDatabases />} />
+          <Route path="/records/*" element={<RecordPathRoute />} />
+        </Routes>
+      </>,
+      "/records",
+    );
+
+    expect(container.textContent).toContain("Competitors");
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.listDatabases.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+
+    // Navigate from /records -> /records/aeo so RecordPathRoute mounts.
+    await act(async () => {
+      navigateTo!("/records/aeo");
+    });
+    await flushAsync();
+
+    // RecordPathRoute + nested RecordDatabases reuse the fresh cache with 0 extra fetches.
+    expect(container.querySelector("h1")?.textContent).toBe("aeo");
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
+
+    // Mutation invalidation on queryKeys.records.all immediately triggers a fresh refetch.
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.records.all("company-1") });
+    });
+    await flushAsync();
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(2);
+  });
+
+  it("forwards AbortSignal and aborts in-flight RecordDatabases and RecordDetail queries on unmount", async () => {
+    let listSignal: AbortSignal | undefined;
+    mockRecordsApi.listDatabases.mockImplementation(
+      (_companyId: string, params?: { signal?: AbortSignal }) => {
+        listSignal = params?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    await renderWithProviders(<RecordDatabases />, "/records");
+    expect(listSignal).toBeInstanceOf(AbortSignal);
+    expect(listSignal?.aborted).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(listSignal?.aborted).toBe(true);
+
+    // Now mount RecordDetail with pending read queries and verify unmount aborts them.
+    root = createRoot(container);
+    let recordSignal: AbortSignal | undefined;
+    let agentsSignal: AbortSignal | undefined;
+    let membersSignal: AbortSignal | undefined;
+    mockRecordsApi.getRecord.mockImplementation(
+      (_companyId: string, _recordId: string, opts?: { signal?: AbortSignal }) => {
+        recordSignal = opts?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockAgentsApi.list.mockImplementation(
+      (_companyId: string, options?: { signal?: AbortSignal }) => {
+        agentsSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockAccessApi.listUserDirectory.mockImplementation(
+      (_companyId: string, options?: { signal?: AbortSignal }) => {
+        membersSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    await renderWithProviders(
+      <Routes>
+        <Route path="/records/item/:recordId" element={<RecordDetail />} />
+      </Routes>,
+      "/records/item/rec-1",
+    );
+
+    expect(recordSignal).toBeInstanceOf(AbortSignal);
+    expect(agentsSignal).toBeInstanceOf(AbortSignal);
+    expect(membersSignal).toBeInstanceOf(AbortSignal);
+    expect(recordSignal?.aborted).toBe(false);
+    expect(agentsSignal?.aborted).toBe(false);
+    expect(membersSignal?.aborted).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(recordSignal?.aborted).toBe(true);
+    expect(agentsSignal?.aborted).toBe(true);
+    expect(membersSignal?.aborted).toBe(true);
+  });
 });
 
 describe("DatabaseShareDialog & database permission UI states", () => {
@@ -1584,6 +1732,169 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     expect(makePrivateBtn).toBeDefined();
     expect(makePrivateBtn.disabled).toBe(true);
     expect(mockRecordsApi.putPermissions).not.toHaveBeenCalled();
+  });
+
+  it("shows low-trust write-lock warning before opening database to company or adding a standard-trust agent", async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = () => {};
+    try {
+    const privateDb: RecordDatabase = {
+      id: "db-candidates",
+      companyId: "company-1",
+      path: "hiring/candidates",
+      name: "Candidates",
+      singularName: "candidate",
+      description: null,
+      icon: null,
+      instructions: null,
+      useTitleInNaturalKey: false,
+      naturalKeyColumnIds: [],
+      accessMode: "restricted",
+      schemaVersion: 1,
+      createdByUserId: "user-owner",
+      createdByAgentId: null,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: true,
+      },
+    };
+    const permissionsPayload: RecordDatabasePermissionsResponse = {
+      databaseId: "db-candidates",
+      accessMode: "restricted",
+      permissions: [],
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: true,
+      },
+      lowTrustWriteLockWarning: {
+        affectedLowTrustAgentIds: ["agent-triage"],
+        affectedLowTrustAgentNames: ["TriageBot"],
+        blockedByStandardTrustReaders: false,
+      },
+    };
+    mockRecordsApi.getPermissions.mockResolvedValue(permissionsPayload);
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockAgentsApi.list.mockResolvedValue([
+      {
+        id: "agent-codex",
+        companyId: "company-1",
+        name: "CodexCoder",
+        permissions: {},
+      },
+      {
+        id: "agent-low",
+        companyId: "company-1",
+        name: "ReviewBot",
+        permissions: { trustPreset: "low_trust_review" },
+      },
+    ]);
+
+    const flushAsync = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/records/hiring/candidates"]}>
+            <DatabaseShareDialog
+              companyId="company-1"
+              database={privateDb}
+              open
+              onOpenChange={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Not shown before selecting a standard-trust agent or opening to company
+    expect(
+      document.body.querySelector('[data-testid="db-low-trust-write-lock-warning"]'),
+    ).toBeNull();
+
+    // Open the picker and select a standard-trust agent
+    const pickerTrigger = document.body.querySelector(
+      'button[aria-label="Add a person or agent"]',
+    ) as HTMLButtonElement;
+    expect(pickerTrigger).not.toBeNull();
+    await act(async () => {
+      pickerTrigger.focus();
+    });
+    await flushAsync();
+
+    const codexOption = Array.from(
+      document.body.querySelectorAll('[role="option"], [cmdk-item], button'),
+    ).find((el) => el.textContent?.includes("CodexCoder")) as HTMLElement;
+    expect(codexOption).toBeDefined();
+    await act(async () => {
+      codexOption.click();
+    });
+    await flushAsync();
+
+    const addWarning = document.body.querySelector(
+      '[data-testid="db-low-trust-write-lock-warning"]',
+    );
+    expect(addWarning).not.toBeNull();
+    expect(addWarning?.textContent).toContain(
+      "Granting a standard-trust agent read access will block TriageBot from writing to this database.",
+    );
+
+    // Selecting a low-trust agent clears the standard-trust warning
+    await act(async () => {
+      pickerTrigger.blur();
+      pickerTrigger.focus();
+    });
+    await flushAsync();
+    const lowTrustOption = Array.from(
+      document.body.querySelectorAll('[role="option"], [cmdk-item], button'),
+    ).find((el) => el.textContent?.includes("ReviewBot")) as HTMLElement;
+    expect(lowTrustOption).toBeDefined();
+    await act(async () => {
+      lowTrustOption.click();
+    });
+    await flushAsync();
+    expect(
+      document.body.querySelector('[data-testid="db-low-trust-write-lock-warning"]'),
+    ).toBeNull();
+
+    // Clicking "Open to company…" shows the warning in the confirmation dialog before save
+    const openCompanyBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Open to company"),
+    ) as HTMLButtonElement;
+    expect(openCompanyBtn).toBeDefined();
+    await act(async () => {
+      openCompanyBtn.click();
+    });
+    await flushAsync();
+
+    const dialogWarning = document.body.querySelector(
+      '[role="alertdialog"] [data-testid="db-low-trust-write-lock-warning"]',
+    );
+    expect(dialogWarning).not.toBeNull();
+    expect(dialogWarning?.textContent).toContain(
+      "Granting a standard-trust agent read access will block TriageBot from writing to this database.",
+    );
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
   });
 
   it("keeps RecordDocumentSection draft open on save failure and preserves active draft across savedBody refreshes", async () => {

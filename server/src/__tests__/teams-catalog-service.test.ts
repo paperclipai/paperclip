@@ -30,8 +30,31 @@ vi.mock("../services/company-portability.js", () => ({
   companyPortabilityService: () => mockCompanyPortabilityService,
 }));
 
+const mockCompanySkillPolicyService = vi.hoisted(() => ({
+  resolveAgentPrincipal: vi.fn(async (_companyId: string, agentId: string) => ({
+    type: "agent" as const,
+    id: agentId,
+    role: "engineer",
+  })),
+  evaluate: vi.fn(async () => ({
+    allowed: true,
+    action: "skills.install" as const,
+    reason: "no_policy_default" as const,
+    policyRevision: 0,
+    matchedRuleId: null,
+    remediation: null,
+  })),
+}));
+
+vi.mock("../services/company-skill-policy.js", () => ({
+  companySkillPolicyService: () => mockCompanySkillPolicyService,
+  normalizeSkillPolicySourceType: (value: string | null | undefined) => value ?? "unknown",
+}));
+
 vi.mock("../services/company-skills.js", () => ({
   companySkillService: () => mockCompanySkillService,
+  isGitRepoSkillImportSource: (source: string) => source.includes("github.com") || source.endsWith(".git"),
+  parseSkillImportSourceInput: (source: string) => ({ resolvedSource: source }),
 }));
 
 vi.mock("../services/activity-log.js", () => ({
@@ -555,5 +578,46 @@ describe("teamsCatalogService", () => {
       'Skill requirement "missing" is unresolved in catalog manifest.',
     ]);
     expect(result.preparations.map((entry) => entry.action)).toEqual(["blocked", "blocked"]);
+  });
+
+  it("blocks skills_sh requirements even when external sources are allowed", () => {
+    const fakeTeam: CatalogTeam = {
+      id: "paperclipai:optional:test:skills-sh",
+      key: "paperclipai/optional/test/skills-sh",
+      kind: "optional",
+      category: "test",
+      slug: "skills-sh",
+      name: "Legacy Skills.sh Team",
+      description: "Legacy Skills.sh Team",
+      path: "catalog/optional/test/skills-sh",
+      entrypoint: "TEAM.md",
+      schema: "agentcompanies/v1",
+      defaultInstall: false,
+      recommendedForCompanyTypes: [],
+      tags: [],
+      counts: { agents: 0, projects: 0, tasks: 0, routines: 0, localSkills: 0, catalogSkills: 0, externalSkillSources: 1 },
+      rootAgentSlugs: [],
+      agentSlugs: [],
+      projectSlugs: [],
+      requiredSkills: [
+        { type: "skills_sh", ref: "https://skills.sh/vercel-labs/skills", agentSlugs: ["agent"], resolved: true, sourceLocator: "https://skills.sh/vercel-labs/skills" },
+      ],
+      envInputs: [],
+      sourceRefs: [],
+      files: [],
+      trustLevel: "external_sources",
+      compatibility: "compatible",
+      contentHash: "sha256:test",
+    };
+
+    const result = collectCatalogTeamSkillPreparations(fakeTeam, {
+      allowExternalSources: true,
+      allowUnpinnedOptionalSources: true,
+    });
+
+    expect(result.errors).toEqual([
+      'skills.sh skill source "https://skills.sh/vercel-labs/skills" is not supported. Use a GitHub URL, HTTPS URL, or local path instead.',
+    ]);
+    expect(result.preparations.map((entry) => entry.action)).toEqual(["blocked"]);
   });
 });

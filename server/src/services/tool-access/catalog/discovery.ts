@@ -1,5 +1,6 @@
 import { assertSupportedConnection } from "../connections/setup-policy.js";
 import { isAwsMcpConnection } from "../../connectors/aws/mcp-credentials.js";
+import { isGitHubAppConnection } from "../../connectors/github/app-credentials.js";
 import { usesClientCredentials } from "../oauth/client-credentials.js";
 import { vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { destinationsAfterDiscovery, lockConnectionAddress } from "../../connection-credential-destination.js";
@@ -55,7 +56,7 @@ import { saveMcpNegotiation } from "../mcp-protocol-config.js";
 import { secretService } from "../../secrets.js";
 import { agentmailApi } from "../../agentmail-api.js";
 import { createRailwayClient, discoverRailwayWorkspace, isRailwayConnection, normalizeRailwayToolName, RAILWAY_TOOLS, RAILWAY_TOOL_PREFIX, RailwayError } from "../../railway.js";
-import { isPaperclipCloudConnectorStrategy } from "../../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy } from "../../oauth-broker-types.js";
 import { vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { ToolAccessAudit } from "../audit.js";
@@ -355,8 +356,8 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       await response.body?.cancel().catch(() => undefined);
       throw unprocessable(INSUFFICIENT_CONNECTION_SCOPE_MESSAGE, { code: "oauth_insufficient_scope", connectionId: connection.id });
     }
-    if (response.status === 401 && isAwsMcpConnection(connection)) {
-      // A refused AWS token: mint a fresh one and list again (listing has no side effects).
+    if (response.status === 401 && (isAwsMcpConnection(connection) || isGitHubAppConnection(connection))) {
+      // A refused minted token: mint a fresh one and list again (listing has no side effects).
       headers = {
         ...projectedConnectionHeaders(connection),
         ...(await resolveCredentialHeaders(connection, actor, { forceRefresh: true })),
@@ -577,10 +578,12 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     }
     // API interoperability is verified with the actual credential; the presence
     // of an OAuth token alone never enables the additional capability surface.
-    const nextConfig = { ...connection.config, railwayApiStatus: apiStatus, railwayApiMessage: apiMessage };
-    await db.update(toolConnections).set({ config: nextConfig, transportConfig: nextConfig, updatedAt: now() }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
-    connection.config = nextConfig;
-    connection.transportConfig = nextConfig;
+    if (connection.config.railwayApiStatus !== apiStatus || connection.config.railwayApiMessage !== apiMessage) {
+      const nextConfig = { ...connection.config, railwayApiStatus: apiStatus, railwayApiMessage: apiMessage };
+      await db.update(toolConnections).set({ config: nextConfig, transportConfig: nextConfig, updatedAt: now() }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
+      connection.config = nextConfig;
+      connection.transportConfig = nextConfig;
+    }
     return apiStatus === "available" ? [...descriptors, ...RAILWAY_TOOLS] : descriptors;
   }
 

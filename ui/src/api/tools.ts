@@ -7,6 +7,7 @@ import type {
   ConfigureRailwaySsh,
   RailwaySshSetup,
   ToolConnection,
+  ToolConnectionPermissionsView,
   ToolConnectionInstall,
   ToolConnectionInstallSnapshot,
   ToolConnectionRemovalSummary,
@@ -76,6 +77,7 @@ import type {
   ToolAppMetadataPreflightResult,
 } from "@paperclipai/shared";
 import { api, detachInflightGet, type RequestOptions } from "./client";
+import { providerToolIconsApi } from "./provider-tool-icons";
 
 /**
  * Tools & Access API client (Phase 6, PAP-10389).
@@ -96,11 +98,16 @@ export type ToolConnectionsResponse = {
    */
   hiddenCount?: number;
 };
+export type ToolConnectionsPermissionsResponse = {
+  connections: ToolConnectionPermissionsView[];
+  hiddenCount?: number;
+};
 export type ToolCatalogResponse = { catalog: ToolCatalogEntry[] };
 export type ToolRuntimeSlotsResponse = { runtimeSlots: ToolRuntimeSlot[] };
 export type ToolRuntimeHealthResponse = ToolRuntimeHealthSummary;
 export type ToolTrustRulesResponse = { trustRules: ToolPolicy[] };
-export type ToolPoliciesResponse = { policies: ToolPolicy[] };
+export type ToolPolicyWithOrder = ToolPolicy & { order?: number };
+export type ToolPoliciesResponse = { policies: ToolPolicyWithOrder[] };
 export type ToolProfilesResponse = { profiles: ToolProfileWithDetails[] };
 export type ToolGalleryResponse = {
   apps: AppDefinition[];
@@ -122,16 +129,6 @@ export type ToolGalleryResponse = {
   };
 };
 export type ToolMcpGatewaysResponse = { gateways: ToolMcpGatewayWithTokens[] };
-export type CloudConnectorEnrollmentStatus = {
-  configured: boolean;
-  status: "not_configured" | "unenrolled" | "pending" | "active" | "suspended" | "unverified" | "misconfigured" | "unreachable";
-  brokerBaseUrl: string;
-  instanceId: string | null;
-  environment: "development" | "test" | "staging" | "production";
-  origins: string[];
-  verificationUrl?: string;
-  expiresAt?: string;
-};
 export type CreateGatewayTokenInput = Omit<CreateToolMcpGatewayToken, "expiresAt"> & {
   expiresAt?: string | Date | null;
 };
@@ -309,10 +306,6 @@ export type ToolPolicyTestResponse = {
 };
 
 export const toolsApi = {
-  getCloudConnectorEnrollment: () =>
-    api.get<CloudConnectorEnrollmentStatus>("/tools/oauth/cloud-connector/enrollment"),
-  startCloudConnectorEnrollment: (companyId: string, label?: string, returnTo?: string) =>
-    api.post<CloudConnectorEnrollmentStatus>("/tools/oauth/cloud-connector/enrollment", { companyId, label, returnTo }),
   // --- Applications ---
   listGallery: (companyId: string) =>
     api.get<ToolGalleryResponse>(`/companies/${companyId}/tools/gallery`).then((gallery) => {
@@ -399,9 +392,17 @@ export const toolsApi = {
     api.delete<ToolApplication>(`/tool-applications/${applicationId}`),
 
   // --- Connections ---
-  listConnections: (companyId: string, options?: RequestOptions) =>
-    options ? api.get<ToolConnectionsResponse>(`/companies/${companyId}/tools/connections`, options)
-      : api.get<ToolConnectionsResponse>(`/companies/${companyId}/tools/connections`),
+  listConnections: ((companyId: string, options?: RequestOptions & { view?: "permissions" }) => {
+    const { view, ...requestOptions } = options ?? {};
+    const query = view ? `?view=${encodeURIComponent(view)}` : "";
+    const path = `/companies/${companyId}/tools/connections${query}`;
+    return Object.keys(requestOptions).length > 0
+      ? api.get<ToolConnectionsResponse | ToolConnectionsPermissionsResponse>(path, requestOptions)
+      : api.get<ToolConnectionsResponse | ToolConnectionsPermissionsResponse>(path);
+  }) as {
+    (companyId: string, options: RequestOptions & { view: "permissions" }): Promise<ToolConnectionsPermissionsResponse>;
+    (companyId: string, options?: RequestOptions): Promise<ToolConnectionsResponse>;
+  },
   getConnection: (connectionId: string, options?: RequestOptions) =>
     api.get<ToolConnection>(`/tool-connections/${connectionId}`, options),
   // --- Installs (Phase 3b, PAP-13618): which agents carry this connection's
@@ -413,7 +414,7 @@ export const toolsApi = {
     ),
   putConnectionInstalls: (
     connectionId: string,
-    installs: Array<{ targetType: "company" | "agent"; targetId: string }>,
+    installs: Array<{ targetType: "company" | "agent" | "team"; targetId: string }>,
   ) =>
     api.put<ToolConnectionInstallSnapshot>(
       `/tool-connections/${connectionId}/installs`,
@@ -493,7 +494,7 @@ export const toolsApi = {
   refreshCatalog: (connectionId: string) =>
     api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
   listProviderToolIcons: (companyId: string) =>
-    api.get<ProviderToolIconsResponse>(`/companies/${companyId}/tool-icons`),
+    providerToolIconsApi.list(companyId),
   listCatalog: (connectionId: string, options?: RequestOptions) =>
     options
       ? api.get<ToolCatalogResponse>(`/tool-connections/${connectionId}/catalog`, options)
@@ -622,8 +623,14 @@ export const toolsApi = {
     api.get<ToolRuntimeSlot[]>(`/tool-gateway/runtime-slots?companyId=${encodeURIComponent(companyId)}`),
 
   // --- Policies (trust rules + decision simulator) ---
-  listPolicies: (companyId: string, options?: RequestOptions) =>
-    api.get<ToolPoliciesResponse>(`/companies/${companyId}/tools/policies`, options),
+  listPolicies: (companyId: string, options?: RequestOptions & { agentId?: string }) => {
+    const { agentId, ...requestOptions } = options ?? {};
+    const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : "";
+    const path = `/companies/${companyId}/tools/policies${query}`;
+    return Object.keys(requestOptions).length > 0
+      ? api.get<ToolPoliciesResponse>(path, requestOptions)
+      : api.get<ToolPoliciesResponse>(path);
+  },
   createPolicy: (companyId: string, input: CreateToolPolicy) =>
     api.post<ToolPolicy>(`/companies/${companyId}/tools/policies`, input),
   reorderPolicies: (companyId: string, input: ReorderToolPolicies) =>

@@ -6,6 +6,7 @@ import {
   type CompanyRecordRow,
   type Db,
   type RecordColumnRow,
+  type RecordDatabasePermissionRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import {
@@ -15,6 +16,7 @@ import {
   type CompanyRecordDetail,
   type CreateCompanyRecordInput,
   type RecordExternalRef,
+  type RecordDocumentSummary,
   type UpdateCompanyRecordInput,
   type UpsertCompanyRecordInput,
   type UpsertCompanyRecordResponse,
@@ -24,7 +26,7 @@ import { isUniqueViolation } from "../../db-errors.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
-  evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   RecordGenerationConflictError,
@@ -32,6 +34,10 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
+import {
+  isHigherTrustAgentForQuarantineRedaction,
+  resolveRecordWriteSourceTrust,
+} from "./trust-policy.js";
 import { resolveDatabaseOrThrow } from "./databases.js";
 import {
   hydrateCompanyRecordDetailInTx,
@@ -52,6 +58,20 @@ import {
   onRecordPatchedInTx,
   runRecordWriteWithCoordinationFlush,
 } from "../coordination/index.js";
+import {
+  appendRecordChangeInTx,
+  computeRecordCreationChanges,
+  computeRecordPatchChanges,
+  extractRelationTargetIdsByColId,
+} from "./records-history.js";
+
+function documentMetaFromSummary(
+  summary: RecordDocumentSummary | null,
+): { latestBody: string; latestRevisionNumber: number } | null {
+  return summary
+    ? { latestBody: summary.body, latestRevisionNumber: summary.latestRevisionNumber }
+    : null;
+}
 
 async function loadAllColumnsForDatabase(
   tx: DbOrTx,
@@ -100,6 +120,21 @@ export async function findRecordWithDatabaseByIdOrThrow(
     .from(records)
     .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
     .where(and(...conditions));
+
+  if (opts?.forUpdate) {
+    // Always lock record_databases (FOR SHARE) before locking records (FOR UPDATE)
+    // so concurrent database/permission updates (which lock record_databases FOR UPDATE
+    // then records) can never deadlock with record writes.
+    const [prelim] = await tx
+      .select({ databaseId: records.databaseId })
+      .from(records)
+      .where(and(...conditions))
+      .limit(1);
+    if (!prelim) {
+      throw notFound("Record not found");
+    }
+    await lockDatabaseForRecordWriteInTx(tx, companyId, prelim.databaseId, opts);
+  }
 
   const [found] = opts?.forUpdate
     ? await baseQuery.for("update", { of: records }).limit(1)
@@ -239,9 +274,13 @@ async function insertAndFinalizeRecordInTx(params: {
   actor?: RecordServiceActor;
   newlySatisfiedIds: string[];
   translateInsertUnique?: boolean;
+  permissionRows?: readonly RecordDatabasePermissionRow[];
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, activeColumns, title, normalized, actor } = params;
   let documentId: string | null = null;
+  let createdDocRevisionId: string | null = null;
+  let createdDocRevisionNumber: number | null = null;
+  let createdDocument: RecordDocumentSummary | null = null;
   if (typeof params.body === "string" && params.body.length > 0) {
     const createdDoc = await upsertRecordDocumentInTx({
       tx,
@@ -252,9 +291,13 @@ async function insertAndFinalizeRecordInTx(params: {
       actor,
     });
     documentId = createdDoc.documentId;
+    createdDocRevisionId = createdDoc.revisionId;
+    createdDocRevisionNumber = createdDoc.revisionNumber;
+    createdDocument = createdDoc.document;
   }
   const position = params.position ?? (await computeNextRecordPosition(tx, companyId, database.id));
   const now = new Date();
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   let recordRow: CompanyRecordRow;
   try {
     const [inserted] = await tx
@@ -274,6 +317,7 @@ async function insertAndFinalizeRecordInTx(params: {
         createdByAgentId: actor?.agentId ?? null,
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
+        sourceTrust: writeSourceTrust,
         createdAt: now,
         updatedAt: now,
       })
@@ -294,6 +338,7 @@ async function insertAndFinalizeRecordInTx(params: {
     clearedColumnIds: normalized.clearedColumnIds,
     actor,
   });
+  let createdRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
   if (Object.keys(normalized.relations).length > 0) {
     await applyRelationOperationsInTx({
       tx,
@@ -303,22 +348,53 @@ async function insertAndFinalizeRecordInTx(params: {
       relations: normalized.relations,
       actor,
     });
-  }
-  if (params.issueIds && params.issueIds.length > 0) {
-    await linkIssuesToRecordInTx({
+    createdRelations = await loadOneHopRelationsInTx(
       tx,
       companyId,
-      recordId: recordRow.id,
-      items: params.issueIds.map((issueRef) => ({ issueRef })),
-      actor,
-    });
+      recordRow.id,
+      activeColumns,
+    );
   }
+  const createdIssueLinks =
+    params.issueIds && params.issueIds.length > 0
+      ? await linkIssuesToRecordInTx({
+          tx,
+          companyId,
+          recordId: recordRow.id,
+          items: params.issueIds.map((issueRef) => ({ issueRef })),
+          actor,
+        })
+      : undefined;
+  await appendRecordChangeInTx({
+    tx,
+    companyId,
+    databaseId: database.id,
+    recordId: recordRow.id,
+    generation: recordRow.generation,
+    eventKind: "created",
+    changes: computeRecordCreationChanges({
+      title: recordRow.title,
+      values: recordRow.values ?? {},
+      columns: activeColumns,
+      recordKey: recordRow.recordKey,
+      documentRevisionNumber: createdDocRevisionNumber,
+      relations: createdRelations
+        ? extractRelationTargetIdsByColId(createdRelations, activeColumns)
+        : undefined,
+      addedIssues: createdIssueLinks?.added,
+    }),
+    documentRevisionId: createdDocRevisionId,
+    actor,
+    createdAt: now,
+  });
   const createdCoord = await onRecordCreatedInTx({
     tx,
     companyId,
     database,
     recordRow,
     activeColumns,
+    afterDocMeta: documentMetaFromSummary(createdDocument),
+    ...(createdRelations ? { afterRelations: createdRelations } : {}),
   });
   params.newlySatisfiedIds.push(...createdCoord.newlySatisfiedRecordRequirementIds);
   return hydrateCompanyRecordDetailInTx({
@@ -328,6 +404,8 @@ async function insertAndFinalizeRecordInTx(params: {
     recordRow,
     activeColumns,
     actor,
+    permissionRows: params.permissionRows,
+    documentSummary: createdDocument,
   });
 }
 
@@ -341,7 +419,8 @@ export async function createRecord(
   return runRecordWriteWithCoordinationFlush(db, companyId, async (tx, _rawTx, newlySatisfiedIds) => {
     const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
     const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
-    await assertDatabasePermission(tx, database, actor, "create");
+    const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+    await assertDatabasePermission(tx, database, actor, "create", permissionRows);
 
     const allColumns = await loadAllColumnsForDatabase(tx, companyId, database.id);
     const activeColumns = allColumns.filter((c) => c.archivedAt === null);
@@ -395,6 +474,7 @@ export async function createRecord(
       actor,
       newlySatisfiedIds,
       translateInsertUnique: true,
+      permissionRows,
     });
   });
 }
@@ -419,6 +499,7 @@ async function applyRecordPatchToExistingInTx(params: {
   };
   actor?: RecordServiceActor;
   newlySatisfiedIds?: string[];
+  permissionRows?: readonly RecordDatabasePermissionRow[];
 }): Promise<CompanyRecordDetail> {
   const {
     tx,
@@ -442,6 +523,7 @@ async function applyRecordPatchToExistingInTx(params: {
       recordRow: existingRecord,
       activeColumns,
       actor,
+      permissionRows: params.permissionRows,
     });
     throw new RecordGenerationConflictError(currentDetail);
   }
@@ -484,6 +566,14 @@ async function applyRecordPatchToExistingInTx(params: {
   const beforeDocMeta = await loadRecordDocumentMetaInTx(tx, companyId, existingRecord.documentId);
 
   let nextDocumentId = existingRecord.documentId;
+  // The document summary after this write when the body was written; null
+  // means the document body (and revision) is unchanged by this patch.
+  let afterDocument: RecordDocumentSummary | null = null;
+  let docRevisionChange: {
+    revisionId: string | null;
+    fromRevisionNumber: number | null;
+    toRevisionNumber: number;
+  } | null = null;
   if (patch.body !== undefined && patch.body !== null) {
     if (existingRecord.documentId !== null || patch.body.length > 0) {
       const updatedDoc = await upsertRecordDocumentInTx({
@@ -495,6 +585,14 @@ async function applyRecordPatchToExistingInTx(params: {
         actor,
       });
       nextDocumentId = updatedDoc.documentId;
+      afterDocument = updatedDoc.document;
+      if (updatedDoc.changed) {
+        docRevisionChange = {
+          revisionId: updatedDoc.revisionId,
+          fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
+          toRevisionNumber: updatedDoc.revisionNumber,
+        };
+      }
     }
   } else if (patch.body === null && existingRecord.documentId !== null) {
     const updatedDoc = await upsertRecordDocumentInTx({
@@ -506,6 +604,14 @@ async function applyRecordPatchToExistingInTx(params: {
       actor,
     });
     nextDocumentId = updatedDoc.documentId;
+    afterDocument = updatedDoc.document;
+    if (updatedDoc.changed) {
+      docRevisionChange = {
+        revisionId: updatedDoc.revisionId,
+        fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
+        toRevisionNumber: updatedDoc.revisionNumber,
+      };
+    }
   } else if (nextDocumentId && nextTitle !== existingRecord.title) {
     await syncRecordDocumentTitleInTx(tx, companyId, nextDocumentId, nextTitle);
   }
@@ -540,6 +646,7 @@ async function applyRecordPatchToExistingInTx(params: {
     });
   }
 
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   let updatedRow: CompanyRecordRow;
   try {
     const [saved] = await tx
@@ -553,6 +660,7 @@ async function applyRecordPatchToExistingInTx(params: {
         ...(patch.externalRef !== undefined ? externalRefColumns(patch.externalRef) : {}),
         ...(patch.position !== undefined ? { position: patch.position } : {}),
         archivedAt: nextArchivedAt,
+        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         generation: existingRecord.generation + 1,
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
@@ -601,6 +709,7 @@ async function applyRecordPatchToExistingInTx(params: {
   }
 
   let beforeRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
+  let afterRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
   if (Object.keys(relationOps).length > 0) {
     beforeRelations = await loadOneHopRelationsInTx(
       tx,
@@ -616,15 +725,55 @@ async function applyRecordPatchToExistingInTx(params: {
       relations: relationOps,
       actor,
     });
-  }
-
-  if (patch.issueIds && patch.issueIds.length > 0) {
-    await linkIssuesToRecordInTx({
+    afterRelations = await loadOneHopRelationsInTx(
       tx,
       companyId,
+      updatedRow.id,
+      activeColumns,
+    );
+  }
+
+  const issueLinkResult =
+    patch.issueIds && patch.issueIds.length > 0
+      ? await linkIssuesToRecordInTx({
+          tx,
+          companyId,
+          recordId: updatedRow.id,
+          items: patch.issueIds.map((issueRef) => ({ issueRef })),
+          actor,
+        })
+      : undefined;
+
+  const patchDiff = computeRecordPatchChanges({
+    beforeRow: existingRecord,
+    afterRow: updatedRow,
+    allColumns,
+    beforeRelations: beforeRelations
+      ? extractRelationTargetIdsByColId(beforeRelations, activeColumns)
+      : undefined,
+    afterRelations: afterRelations
+      ? extractRelationTargetIdsByColId(afterRelations, activeColumns)
+      : undefined,
+    issueChanges: issueLinkResult,
+    documentChange: docRevisionChange
+      ? {
+          fromRevisionNumber: docRevisionChange.fromRevisionNumber,
+          toRevisionNumber: docRevisionChange.toRevisionNumber,
+        }
+      : null,
+  });
+  if (patchDiff.changes.length > 0) {
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
       recordId: updatedRow.id,
-      items: patch.issueIds.map((issueRef) => ({ issueRef })),
+      generation: updatedRow.generation,
+      eventKind: patchDiff.eventKind,
+      changes: patchDiff.changes,
+      documentRevisionId: docRevisionChange?.revisionId ?? null,
       actor,
+      createdAt: now,
     });
   }
 
@@ -637,6 +786,8 @@ async function applyRecordPatchToExistingInTx(params: {
     beforeRelations,
     afterRow: updatedRow,
     activeColumns,
+    afterDocMeta: afterDocument ? documentMetaFromSummary(afterDocument) : "unchanged",
+    ...(afterRelations ? { afterRelations } : {}),
   });
   params.newlySatisfiedIds?.push(...patchedCoord.newlySatisfiedRecordRequirementIds);
 
@@ -647,6 +798,10 @@ async function applyRecordPatchToExistingInTx(params: {
     recordRow: updatedRow,
     activeColumns,
     actor,
+    permissionRows: params.permissionRows,
+    ...(afterDocument && afterDocument.documentId === updatedRow.documentId
+      ? { documentSummary: afterDocument }
+      : {}),
   });
 }
 
@@ -681,11 +836,12 @@ export async function updateRecord(
     const touchesOtherFields = Object.entries(input).some(
       ([k, v]) => v !== undefined && k !== "archived" && k !== "expectedGeneration",
     );
+    const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
     if (touchesArchive) {
-      await assertDatabasePermission(tx, databaseRow, actor, "delete");
+      await assertDatabasePermission(tx, databaseRow, actor, "delete", permissionRows);
     }
     if (touchesOtherFields || !touchesArchive) {
-      await assertDatabasePermission(tx, databaseRow, actor, "update");
+      await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
     }
 
     const allColumns = await loadAllColumnsForDatabase(tx, companyId, databaseRow.id);
@@ -701,6 +857,7 @@ export async function updateRecord(
       patch: input,
       actor,
       newlySatisfiedIds,
+      permissionRows,
     });
   });
 }
@@ -711,8 +868,12 @@ async function findExistingRecordForUpsertInTx(params: {
   database: RecordDatabaseRow;
   input: UpsertCompanyRecordInput;
   candidateNaturalKeyHash: string | null;
+  actor?: RecordServiceActor;
 }): Promise<CompanyRecordRow | null> {
-  const { tx, companyId, database, input, candidateNaturalKeyHash } = params;
+  const { tx, companyId, database, input, candidateNaturalKeyHash, actor } = params;
+  const nonQuarantinedLookup = isHigherTrustAgentForQuarantineRedaction(actor)
+    ? [sql`coalesce(${records.sourceTrust}->>'disposition', '') <> 'quarantined'`]
+    : [];
 
   // Tier 1: explicit id (strictly scoped to caller's company and target database)
   if (input.id) {
@@ -746,6 +907,7 @@ async function findExistingRecordForUpsertInTx(params: {
           eq(records.databaseId, database.id),
           eq(records.recordKey, input.recordKey),
           isNull(records.archivedAt),
+          ...nonQuarantinedLookup,
         ),
       )
       .for("update")
@@ -772,6 +934,7 @@ async function findExistingRecordForUpsertInTx(params: {
             : isNull(records.externalObjectType),
           eq(records.externalId, externalId),
           isNull(records.archivedAt),
+          ...nonQuarantinedLookup,
         ),
       )
       .for("update")
@@ -790,6 +953,7 @@ async function findExistingRecordForUpsertInTx(params: {
           eq(records.databaseId, database.id),
           eq(records.naturalKeyHash, candidateNaturalKeyHash),
           isNull(records.archivedAt),
+          ...nonQuarantinedLookup,
         ),
       )
       .for("update")
@@ -810,11 +974,13 @@ export async function upsertRecord(
   return runRecordWriteWithCoordinationFlush(db, companyId, async (tx, rawTx, newlySatisfiedIds) => {
     const prelimDb = await resolveDatabaseOrThrow(tx, companyId, dbRef);
     const database = await lockDatabaseForRecordWriteInTx(tx, companyId, prelimDb.id);
+    // Loaded once per write and reused for every permission check and the
+    // response hydration; nothing in this transaction changes the grants.
+    const permRows = await loadDatabasePermissionRows(tx, companyId, database.id);
     if (actor) {
-      const permRows = await loadDatabasePermissionRows(tx, companyId, database.id);
-      const effective = evaluateEffectivePermissions(actor, database, permRows);
+      const effective = await evaluateEffectivePermissionsForActor(tx, actor, database, permRows);
       if (!effective.create && !effective.update) {
-        await assertDatabasePermission(tx, database, actor, "update");
+        await assertDatabasePermission(tx, database, actor, "update", permRows);
       }
     }
     const allColumns = await loadAllColumnsForDatabase(tx, companyId, database.id);
@@ -849,7 +1015,7 @@ export async function upsertRecord(
     });
 
     const updateMatchedRecord = async (matched: CompanyRecordRow): Promise<UpsertCompanyRecordResponse> => {
-      await assertDatabasePermission(tx, database, actor, "update");
+      await assertDatabasePermission(tx, database, actor, "update", permRows);
       const detail = await applyRecordPatchToExistingInTx({
         tx,
         companyId,
@@ -871,6 +1037,7 @@ export async function upsertRecord(
         },
         actor,
         newlySatisfiedIds,
+        permissionRows: permRows,
       });
       return { record: detail, created: false };
     };
@@ -881,6 +1048,7 @@ export async function upsertRecord(
       database,
       input,
       candidateNaturalKeyHash,
+      actor,
     });
     if (existing) {
       return updateMatchedRecord(existing);
@@ -911,6 +1079,7 @@ export async function upsertRecord(
         database,
         input: { ...input, id: undefined, recordKey: undefined, externalRef: undefined },
         candidateNaturalKeyHash: precomputedCreateNaturalKeyHash,
+        actor,
       });
       if (existingByDefaultedNaturalKey) {
         return updateMatchedRecord(existingByDefaultedNaturalKey);
@@ -918,7 +1087,7 @@ export async function upsertRecord(
     }
 
     // Unmatched -> validate full create rules and attempt insert inside a savepoint so concurrent 23505 races retry as update
-    await assertDatabasePermission(tx, database, actor, "create");
+    await assertDatabasePermission(tx, database, actor, "create", permRows);
 
     if (!createNormalized.ok) {
       throw new RecordPropertiesValidationError(createNormalized.errors);
@@ -933,6 +1102,13 @@ export async function upsertRecord(
     });
 
     const createNaturalKeyHash = precomputedCreateNaturalKeyHash;
+
+    await ensureNullObjectTypeExternalRefUniqueInTx({
+      tx,
+      companyId,
+      database,
+      externalRef: input.externalRef,
+    });
 
     try {
       return await rawTx.transaction(async (rawSp) => {
@@ -952,6 +1128,7 @@ export async function upsertRecord(
           issueIds: input.issueIds,
           actor,
           newlySatisfiedIds,
+          permissionRows: permRows,
         });
         return { record: detail, created: true };
       });
@@ -966,6 +1143,7 @@ export async function upsertRecord(
         database,
         input,
         candidateNaturalKeyHash: createNaturalKeyHash ?? candidateNaturalKeyHash,
+        actor,
       });
       if (!racedRecord) {
         translateRecordUniqueViolation(err, database.path);

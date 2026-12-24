@@ -8,32 +8,45 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { listProjectWorkspaceProviders, projectStorageForEnvironment } from "./project-workspace-provider.js";
 
+import type { AuthorizationActor } from "./authorization.js";
+
 export interface ProjectCreationEnvironment {
   userId?: string | null;
   agentId?: string | null;
+  actor?: AuthorizationActor;
   environmentId?: string;
   expectedStorageProviderPluginId?: string | null;
 }
 
 export async function projectEnvironmentOptions(db: Db, companyId: string, actor: ProjectCreationEnvironment = {}): Promise<ProjectEnvironmentOptions> {
   const svc = environmentService(db);
-  const [settings, environments, providers, bindings] = await Promise.all([
+  const actorPreferredEnvironmentPromise = actor.agentId
+    ? db
+      .select({ environmentId: agents.defaultEnvironmentId })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)))
+      .then((rows) => rows[0]?.environmentId ?? null)
+    : actor.userId
+      ? db
+        .select({ environmentId: agents.defaultEnvironmentId })
+        .from(agents)
+        .innerJoin(userCompanyPreferences, and(
+          eq(userCompanyPreferences.primaryAgentId, agents.id),
+          eq(userCompanyPreferences.companyId, companyId),
+          eq(userCompanyPreferences.userId, actor.userId),
+        ))
+        .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["terminated", "pending_approval"])))
+        .then((rows) => rows[0]?.environmentId ?? null)
+      : Promise.resolve(null);
+  const [settings, environments, providers, bindings, actorPreferredEnvironmentId] = await Promise.all([
     instanceSettingsService(db).get(),
     svc.list({ status: "active" }),
     listProjectWorkspaceProviders(db, companyId),
     db.select({ environmentId: builtInManagedResources.resourceId, companyId: builtInManagedResources.companyId })
       .from(builtInManagedResources).where(eq(builtInManagedResources.resourceKind, "environment")),
+    actorPreferredEnvironmentPromise,
   ]);
-  let preferredEnvironmentId = settings.defaultEnvironmentId;
-  if (actor.agentId || actor.userId) {
-    const candidates = db.select({ environmentId: agents.defaultEnvironmentId }).from(agents);
-    const [agent] = actor.agentId
-      ? await candidates.where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)))
-      : await candidates.innerJoin(userCompanyPreferences, and(eq(userCompanyPreferences.primaryAgentId, agents.id),
-        eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, actor.userId!)))
-        .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["terminated", "pending_approval"])));
-    preferredEnvironmentId = agent?.environmentId ?? preferredEnvironmentId;
-  }
+  const preferredEnvironmentId = actorPreferredEnvironmentId ?? settings.defaultEnvironmentId;
   let preferred = environments.find(environment => environment.id === preferredEnvironmentId)
     ?? (!preferredEnvironmentId ? environments.find(environment => environment.driver === "local") : undefined);
   const forcedKubernetes = settings.general.executionMode === "kubernetes";

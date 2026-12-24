@@ -478,7 +478,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     expect(cancelled).toEqual({ status: "cancelled", errorCode: "heartbeat.daily_run_limit" });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("folds chat-control recovery admission into a single heartbeat_runs UPDATE and overlaps recordRunAttempt with Batch 2 on automation reopen wakes", async () => {
+  it("folds chat-control recovery admission into a single heartbeat_runs UPDATE and overlaps listDependencyReadiness with Batch 1 before recordRunAttempt on automation reopen wakes", async () => {
     const companyId = randomUUID();
     createdCompanyIds.push(companyId);
     const projectId = randomUUID();
@@ -540,25 +540,31 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
       return agent!;
     });
     const events: string[] = [];
-    let releaseAttempt!: () => void;
+    let releaseBudgetCheck!: () => void;
     let releaseReadiness!: () => void;
-    const attemptGate = new Promise<void>((resolve) => { releaseAttempt = resolve; });
+    const budgetCheckGate = new Promise<void>((resolve) => { releaseBudgetCheck = resolve; });
     const readinessGate = new Promise<void>((resolve) => { releaseReadiness = resolve; });
 
+    deps.budgets.getInvocationBlock.mockImplementation(async () => {
+      if (inClaimPhase) {
+        events.push("getInvocationBlock:start");
+        if (events.includes("listDependencyReadiness:start")) {
+          releaseBudgetCheck();
+          releaseReadiness();
+        }
+        await budgetCheckGate;
+      }
+      return null;
+    });
     deps.budgets.recordRunAttempt = vi.fn(async () => {
       events.push("recordRunAttempt:start");
-      if (events.includes("listDependencyReadiness:start")) {
-        releaseAttempt();
-        releaseReadiness();
-      }
-      await attemptGate;
       return { allowed: true as const, block: null };
     });
     deps.issuesSvc.listDependencyReadiness.mockImplementation(async () => {
       if (inClaimPhase) {
         events.push("listDependencyReadiness:start");
-        if (events.includes("recordRunAttempt:start")) {
-          releaseAttempt();
+        if (events.includes("getInvocationBlock:start")) {
+          releaseBudgetCheck();
           releaseReadiness();
         }
         await readinessGate;
@@ -574,6 +580,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
       }]]);
     });
 
+    deps.options = { beforeChatControlRecoveryCheck: async () => {} };
     const queue = createHeartbeatQueue(db, deps);
     let maxHeartbeatRunsUpdatesPerTx = 0;
     const originalTransaction = db.transaction.bind(db);
@@ -626,6 +633,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
 
     expect(enqueuedRun).toBeTruthy();
     expect(deps.executeRun).toHaveBeenCalledWith(enqueuedRun!.id);
+    expect(events).toContain("getInvocationBlock:start");
     expect(events).toContain("recordRunAttempt:start");
     expect(events).toContain("listDependencyReadiness:start");
     expect(maxHeartbeatRunsUpdatesPerTx).toBe(1);

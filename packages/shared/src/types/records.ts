@@ -1,4 +1,5 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
+import type { SourceTrustMetadata } from "../trust-policy.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -93,7 +94,7 @@ export type RecordSortDirection = (typeof RECORD_SORT_DIRECTIONS)[number];
 export const RECORD_DATABASE_ACCESS_MODES = ["company_open", "restricted"] as const;
 export type RecordDatabaseAccessMode = (typeof RECORD_DATABASE_ACCESS_MODES)[number];
 
-export const RECORD_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "role"] as const;
+export const RECORD_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "role", "team"] as const;
 export type RecordPermissionPrincipalType = (typeof RECORD_PERMISSION_PRINCIPAL_TYPES)[number];
 
 export const RECORD_PERMISSION_ACTIONS = [
@@ -285,6 +286,7 @@ export interface RecordDatabase {
   useTitleInNaturalKey: boolean;
   naturalKeyColumnIds: string[];
   accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
   schemaVersion: number;
   createdByUserId: string | null;
   createdByAgentId: string | null;
@@ -359,6 +361,7 @@ export interface RecordDocumentSummary {
   body: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
+  sourceTrust?: SourceTrustMetadata | null;
   updatedAt: string;
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
@@ -382,6 +385,8 @@ export interface CompanyRecord {
   relationsByColumnId?: Record<string, RecordHydratedRelationItem[]>;
   /** Hydrated file/media asset attachments keyed by active `files` `column.id`. */
   attachmentsByColumnId?: Record<string, RecordHydratedAttachment[]>;
+  /** All hydrated file/media attachments on this record, including page-level (`columnId === null`) attachments. */
+  attachments?: RecordHydratedAttachment[];
   recordKey: string | null;
   naturalKeyHash: string | null;
   documentId: string | null;
@@ -396,6 +401,7 @@ export interface CompanyRecord {
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
   archivedAt: string | null;
+  sourceTrust?: SourceTrustMetadata | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -542,11 +548,19 @@ export interface PutRecordDatabasePermissionsDto {
   permissions: RecordDatabasePermissionGrantDto[];
 }
 
+export interface RecordDatabaseLowTrustWriteLockWarning {
+  affectedLowTrustAgentIds: string[];
+  affectedLowTrustAgentNames: string[];
+  blockedByStandardTrustReaders: boolean;
+}
+
 export interface RecordDatabasePermissionsResponse {
   databaseId: string;
   accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
   permissions: RecordDatabasePermission[];
   effectivePermissions?: Record<RecordPermissionAction, boolean>;
+  lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
 }
 
 export interface CreateCompanyRecordDto {
@@ -648,4 +662,196 @@ export interface IssueLinkedRecordSummary {
   createdAt: string;
   record: CompanyRecord;
   database: Pick<RecordDatabase, "id" | "path" | "name" | "singularName" | "icon">;
+}
+
+// ---------------------------------------------------------------------------
+// Record Document History & Property Change Audit Log
+// ---------------------------------------------------------------------------
+
+export const RECORD_CHANGE_EVENT_KINDS = [
+  "created",
+  "updated",
+  "archived",
+  "restored",
+  "document_updated",
+  "relations_changed",
+  "attachments_changed",
+  "issues_changed",
+] as const;
+
+export type RecordChangeEventKind = (typeof RECORD_CHANGE_EVENT_KINDS)[number];
+
+export const RECORD_CHANGE_ACTOR_TYPES = ["user", "agent", "system"] as const;
+
+export type RecordChangeActorType = (typeof RECORD_CHANGE_ACTOR_TYPES)[number];
+
+export interface RecordChangeAttachmentRef {
+  assetId: string;
+  filename: string;
+}
+
+export interface RecordChangeIssueRef {
+  issueId: string | null;
+  identifier: string | null;
+  relationship?: RecordIssueLinkRelationship;
+  redacted?: boolean;
+}
+
+export interface RecordChangeIssueUpdateRef {
+  issueId: string | null;
+  identifier: string | null;
+  fromRelationship?: RecordIssueLinkRelationship;
+  toRelationship?: RecordIssueLinkRelationship;
+  noteChanged?: boolean;
+  redacted?: boolean;
+}
+
+export type RecordChangeEntryDiff =
+  | {
+      field: "title" | "recordKey" | "externalRef" | "archived" | "position";
+      from: unknown;
+      to: unknown;
+    }
+  | {
+      colId: string;
+      colKey: string;
+      colName?: string;
+      kind: RecordColumnKind;
+      from?: unknown;
+      to?: unknown;
+      added?: unknown[];
+      removed?: unknown[];
+    }
+  | {
+      field: "attachments";
+      colId: string | null;
+      colKey?: string | null;
+      colName?: string | null;
+      added: RecordChangeAttachmentRef[];
+      removed: RecordChangeAttachmentRef[];
+    }
+  | {
+      field: "issues";
+      added: RecordChangeIssueRef[];
+      removed: RecordChangeIssueRef[];
+      updated?: RecordChangeIssueUpdateRef[];
+    }
+  | {
+      field: "document";
+      fromRevisionNumber: number | null;
+      toRevisionNumber: number;
+      restoredFromRevisionNumber?: number | null;
+      changeSummary?: string | null;
+    };
+
+export interface RecordDocumentRevisionSummary {
+  id: string;
+  documentId: string;
+  revisionNumber: number;
+  title: string | null;
+  format: string;
+  body?: string;
+  bodyLength: number;
+  changeSummary: string | null;
+  createdByAgentId: string | null;
+  createdByUserId: string | null;
+  createdByRunId: string | null;
+  createdAt: string;
+  isLatest: boolean;
+}
+
+export interface ListRecordDocumentRevisionsResponse {
+  documentId: string | null;
+  latestRevisionId: string | null;
+  latestRevisionNumber: number;
+  revisions: RecordDocumentRevisionSummary[];
+  nextCursor: string | null;
+}
+
+export interface RestoreRecordDocumentRevisionDto {
+  expectedGeneration?: number;
+}
+
+export interface RestoreRecordDocumentRevisionResponse {
+  restoredFromRevisionId: string;
+  restoredFromRevisionNumber: number;
+  record: CompanyRecordDetail;
+  document: RecordDocumentSummary;
+}
+
+export interface RecordHistoryRelatedRecordTitle {
+  title: string;
+  redacted: boolean;
+}
+
+export interface RecordHistoryEntry {
+  id: string;
+  companyId: string;
+  databaseId: string;
+  recordId: string;
+  generation: number;
+  eventKind: RecordChangeEventKind;
+  actorType: RecordChangeActorType;
+  actorUserId: string | null;
+  actorAgentId: string | null;
+  actorRunId: string | null;
+  actorLabel: string | null;
+  changes: RecordChangeEntryDiff[];
+  documentRevisionId: string | null;
+  documentRevisionNumber: number | null;
+  createdAt: string;
+  relatedRecordTitles?: Record<string, RecordHistoryRelatedRecordTitle>;
+}
+
+export interface ListRecordHistoryResponse {
+  entries: RecordHistoryEntry[];
+  nextCursor: string | null;
+}
+
+export interface BatchHydrateCompanyRecordsDto {
+  recordIds?: string[];
+  databaseIds?: string[];
+  includeArchived?: boolean;
+}
+
+export interface BatchHydrateCompanyRecordsResponse {
+  records: CompanyRecordDetail[];
+  redactedRecordIds: string[];
+  missingRecordIds: string[];
+  databases: RecordDatabaseDetail[];
+  redactedDatabaseIds: string[];
+  missingDatabaseIds: string[];
+}
+
+export const RECORD_DATABASE_EXPORT_FORMATS = [
+  "markdown_csv",
+  "csv",
+  "json",
+] as const;
+export type RecordDatabaseExportFormat =
+  (typeof RECORD_DATABASE_EXPORT_FORMATS)[number];
+
+export const RECORD_DATABASE_EXPORT_CONTENT_MODES = [
+  "everything",
+  "no_files",
+] as const;
+export type RecordDatabaseExportContentMode =
+  (typeof RECORD_DATABASE_EXPORT_CONTENT_MODES)[number];
+
+export const RECORD_DATABASE_EXPORT_VIEW_SCOPES = [
+  "current_view",
+  "all",
+] as const;
+export type RecordDatabaseExportViewScope =
+  (typeof RECORD_DATABASE_EXPORT_VIEW_SCOPES)[number];
+
+export interface ExportRecordDatabaseDto {
+  format?: RecordDatabaseExportFormat;
+  includeContent?: RecordDatabaseExportContentMode;
+  viewScope?: RecordDatabaseExportViewScope;
+  includeArchived?: boolean;
+  search?: string;
+  filters?: RecordFilterClause[];
+  sorts?: RecordSortClause[];
+  visibleColumnIds?: string[] | null;
 }

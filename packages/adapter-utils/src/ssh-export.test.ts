@@ -334,6 +334,40 @@ describe("Git data in files restored over SSH", () => {
     expect(await readFile(pathOf(localDir, "first"), "utf8")).toBe("changed\n");
   }, 15_000);
 
+  it.each([true, false])("restores changes in a folder that is read-only in the workspace (in Git: %s)", async (inGit) => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "ssh-read-only-")));
+    roots.push(root);
+    const localDir = path.join(root, "local"), target = path.join(root, "target"), locked = path.join(localDir, "library/locked");
+    await mkdir(target);
+    await mkdir(locked, { recursive: true });
+    for (const name of ["changed", "deleted"]) await writeFile(path.join(locked, name), "before");
+    const git = (...args: string[]) => new Promise<string>((resolve, reject) => { execFile("git", ["-C", localDir, "-c", "user.name=Example", "-c", "user.email=example@example.test", ...args], (error, stdout) => error ? reject(error) : resolve(stdout.trim())); });
+    if (inGit) for (const args of [["init", "-q"], ["add", "."], ["commit", "-q", "-m", "first"]]) await git(...args);
+    await chmod(locked, 0o555);
+    const prepare = (runId: string) => prepareRemoteManagedRuntime({
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: target, remoteWorkspacePath: target, privateKey: null, knownHosts: null, strictHostKeyChecking: false },
+      runId, adapterKey: "test", workspaceLocalDir: localDir,
+    });
+    for (const text of ["first", "second"]) {
+      const prepared = await prepare(text);
+      const directory = path.join(prepared.workspaceRemoteDir, "library/locked");
+      await chmod(directory, 0o755);
+      await writeFile(path.join(directory, "changed"), text);
+      await writeFile(path.join(directory, `added-${text}`), text);
+      await rm(path.join(directory, "deleted"), { force: true });
+      await chmod(directory, 0o555);
+      await writeFile(path.join(prepared.workspaceRemoteDir, "zebra.txt"), text);
+      if (inGit) for (const args of [["add", "."], ["commit", "-q", "-m", text]]) await git("-C", prepared.workspaceRemoteDir, ...args);
+      await prepared.restoreWorkspace();
+      for (const file of [path.join(locked, "changed"), path.join(locked, `added-${text}`), path.join(localDir, "zebra.txt")]) expect(await readFile(file, "utf8")).toBe(text);
+      await expect(stat(path.join(locked, "deleted"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(locked)).mode & 0o777).toBe(0o555);
+      if (inGit) expect(await git("log", "-1", "--format=%s")).toBe(text);
+      await chmod(directory, 0o755);
+    }
+    await chmod(locked, 0o755);
+  }, 30_000);
+
   it("keeps a worktree in use on both sides when Git removes the worktrees that it cannot find", async () => {
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "ssh-worktree-")));
     roots.push(root);

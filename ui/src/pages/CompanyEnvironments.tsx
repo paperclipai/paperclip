@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import {
   useCallback,
   useEffect,
@@ -29,6 +30,7 @@ import {
 } from "@/api/environments";
 import { TailscaleSshMachine } from "@/components/TailscaleSshMachine";
 import { useTailscaleConnections } from "@/hooks/useTailscaleConnections";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { agentsApi } from "@/api/agents";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
@@ -47,6 +49,13 @@ import {
 import { QueryErrorState, QueryPlaceholder, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   EnvironmentVariablesEditor,
   type EnvironmentVariablesEditorHandle,
 } from "@/components/environment-variables-editor";
@@ -59,9 +68,12 @@ import {
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
-import { environmentConnectionDetail } from "@/lib/environment-connection-detail";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
+import { describeAzureFoundryConfig, environmentConnectionDetail } from "@/lib/environment-connection-detail";
+import { microsoftFoundryConnectionsQuery } from "@/lib/microsoft-foundry-query";
 import { environmentDisplayLabel, isPlatformManagedEnvironment } from "@/lib/managed-sandbox-environment";
 import { queryKeys } from "@/lib/queryKeys";
+import { companySecretsQueryOptions } from "@/lib/secrets-queries";
 import { Link, useNavigate, useParams } from "@/lib/router";
 import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
 import {
@@ -1368,20 +1380,24 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     queryFn: () => instanceSettingsApi.get(),
   });
 
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
+  const experimentalSettingsQuery = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: () => instanceSettingsApi.getExperimental() });
+  const experimentalSettings = experimentalSettingsQuery.data;
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
-
-  const environmentsQuery = useQuery({
-    queryKey: selectedCompanyId ? queryKeys.environments.list(selectedCompanyId) : ["environments", "none"],
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && environmentsEnabled,
+  const azureFoundryEnabled = experimentalSettings?.enableAzureFoundry === true;
+  const foundryConnectionsQuery = useQuery({
+    ...microsoftFoundryConnectionsQuery(selectedCompanyId ?? ""),
+    enabled:
+      azureFoundryEnabled &&
+      isEnvironmentFormPage &&
+      Boolean(selectedCompanyId) &&
+      environmentForm.driver === "sandbox" &&
+      environmentForm.sandboxProvider === "azure-foundry",
   });
+
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId));
   const { data: environments } = environmentsQuery;
   const environmentsView = useQueryView(environmentsQuery);
+  usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));
   const savedEnvironments = environments ?? [];
   // Delete preflight: the blast radius names what still references the
   // environment, and the agent list identifies which of this company's agents
@@ -1409,7 +1425,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
       ? ["environment-secret-refs", editingEnvironmentId]
       : ["environment-secret-refs", "none"],
     queryFn: () => environmentsApi.secretRefs(editingEnvironmentId!),
-    enabled: Boolean(editingEnvironmentId) && environmentsEnabled,
+    enabled: Boolean(editingEnvironmentId),
   });
   const environmentSecretRefsView = useQueryView(environmentSecretRefsQuery);
   const environmentSecretRefHints = useMemo<SecretRefHintsContextValue>(() => {
@@ -1431,17 +1447,9 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     }
     return { status: "ready", hints };
   }, [editingEnvironmentId, environmentSecretRefsQuery.data, environmentSecretRefsView.kind]);
-  const { data: environmentCapabilities } = useQuery({
-    queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"],
-    queryFn: () => environmentsApi.capabilities(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && environmentsEnabled,
-  });
+  const { data: environmentCapabilities } = useQuery({ queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"], queryFn: () => environmentsApi.capabilities(selectedCompanyId!), enabled: Boolean(selectedCompanyId), staleTime: 60_000, refetchOnWindowFocus: false });
 
-  const { data: secrets } = useQuery({
-    queryKey: selectedCompanyId ? ["company-secrets", selectedCompanyId] : ["company-secrets", "none"],
-    queryFn: () => secretsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-  });
+  const { data: secrets } = useQuery(companySecretsQueryOptions(selectedCompanyId));
   const createSecret = useMutation({
     mutationFn: (input: { name: string; value: string }) => {
       if (!selectedCompanyId) throw new Error("Select an organization to create secrets");
@@ -1833,7 +1841,12 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   }
 
   const discoveredPluginSandboxProviders = Object.entries(environmentCapabilities?.sandboxProviders ?? {})
-    .filter(([provider, capability]) => provider !== "fake" && capability.supportsRunExecution)
+    .filter(
+      ([provider, capability]) =>
+        provider !== "fake" &&
+        capability.supportsRunExecution &&
+        (azureFoundryEnabled || provider !== "azure-foundry"),
+    )
     .map(([provider, capability]) => ({
       provider,
       displayName: capability.displayName || provider,
@@ -1996,16 +2009,6 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     return <div className="text-sm text-muted-foreground">Select an organization context to manage environment secrets and bindings.</div>;
   }
 
-  if (!environmentsEnabled) {
-    return (
-      <div className="max-w-6xl space-y-4">
-        <div className="text-sm text-muted-foreground">
-          Enable Environments in instance experimental settings to manage shared execution targets.
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="max-w-6xl space-y-6" data-testid="instance-settings-environments-section">
       {!isEnvironmentFormPage ? (
@@ -2016,7 +2019,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
             <span>
               <select
                 aria-label="Default environment"
-                className="min-w-(--sz-12rem) max-w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none"
+                className={`min-w-(--sz-12rem) max-w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm font-normal")}`}
                 value={instanceDefaultEnvironmentId}
                 onChange={(event) =>
                   defaultEnvironmentMutation.mutate(event.target.value || null)}
@@ -2083,6 +2086,17 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                           Managed by Paperclip
                         </span>
                       ) : null}
+                      {environment.driver === "sandbox" && environment.config.provider === "azure-foundry" ? (() => {
+                        const foundryInfo = describeAzureFoundryConfig(environment.config);
+                        return (
+                          <span
+                            data-testid={`azure-foundry-topology-badge-${environment.id}`}
+                            className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground"
+                          >
+                            {foundryInfo.badge}
+                          </span>
+                        );
+                      })() : null}
                     </div>
                     {environment.description ? (
                       <div className="text-xs text-muted-foreground">{environment.description}</div>
@@ -2115,7 +2129,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   <div
                     className={
                       probe.ok
-                        ? "mt-3 rounded bg-green-500/5 px-2.5 py-2 text-xs text-green-700"
+                        ? uiStyle("mt-3 rounded bg-green-500/5 px-2.5 py-2 text-xs text-green-700", "mt-3 rounded bg-success-surface px-2.5 py-2 text-xs text-success")
                         : "mt-3 rounded bg-destructive/5 px-2.5 py-2 text-xs text-destructive"
                     }
                   >
@@ -2266,7 +2280,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
             <div className="space-y-4">
               <Field label="Name" hint="Operator-facing name for this execution target.">
                 <input
-                  className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                  className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                   type="text"
                   value={environmentForm.name}
                   onChange={(e) => setEnvironmentForm((current) => ({ ...current, name: e.target.value }))}
@@ -2274,7 +2288,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
               </Field>
               <Field label="Description" hint="Optional note about what this machine is for.">
                 <input
-                  className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                  className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                   type="text"
                   value={environmentForm.description}
                   onChange={(e) => setEnvironmentForm((current) => ({ ...current, description: e.target.value }))}
@@ -2282,7 +2296,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
               </Field>
               <Field label="Driver" hint="Choose where agent tasks run. SSH connects to a machine you own.">
                 <select
-                  className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                  className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                   value={environmentForm.driver}
                   onChange={(e) =>
                     setEnvironmentForm((current) => ({
@@ -2318,7 +2332,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="md:col-span-2">
                     {environmentForm.sshNetwork === "tailscale" || hasConnectedTailnet ? <Field label="Network" hint="Choose how Paperclip reaches this SSH server.">
-                      <select aria-label="SSH network" className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm" value={environmentForm.sshNetwork}
+                      <select aria-label="SSH network" className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`} value={environmentForm.sshNetwork}
                         onChange={event => setEnvironmentForm(current => ({ ...current, sshNetwork: event.target.value === "tailscale" ? "tailscale" : "direct",
                           tailscaleConnectionId: "", tailscaleDeviceId: "", tailscaleAuthKeySecretId: "", sshHost: "", sshPrivateKey: "", sshPrivateKeySecretId: "", sshKnownHosts: "" }))}>
                         <option value="direct">Direct connection</option>
@@ -2341,7 +2355,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   ) : null}
                   <Field label="Host" hint={environmentForm.sshNetwork === "tailscale" ? "Tailscale IP address or MagicDNS name of your machine." : "DNS name or IP address for the remote machine."}>
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="text"
                       value={environmentForm.sshHost}
                       readOnly={environmentForm.sshNetwork === "tailscale" && Boolean(environmentForm.tailscaleConnectionId)}
@@ -2350,7 +2364,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   </Field>
                   <Field label="Port" hint="Defaults to 22.">
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="number"
                       min={1}
                       max={65535}
@@ -2360,7 +2374,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   </Field>
                   <Field label="Username" hint="SSH username.">
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="text"
                       value={environmentForm.sshUsername}
                       onChange={(e) => setEnvironmentForm((current) => ({ ...current, sshUsername: e.target.value }))}
@@ -2375,7 +2389,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   */}
                   <Field label="Remote workspace path" hint="Absolute path that Paperclip will verify during SSH connection tests.">
                     <input
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       type="text"
                       placeholder="/Users/paperclip/workspace"
                       value={environmentForm.sshRemoteWorkspacePath}
@@ -2386,7 +2400,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   <Field label="Private key" hint="Optional PEM private key. Leave blank to rely on the server's SSH agent or default keychain.">
                     <div className="space-y-2">
                       <select
-                        className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                        className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                         value={environmentForm.sshPrivateKeySecretId}
                         onChange={(e) =>
                           setEnvironmentForm((current) => ({
@@ -2401,7 +2415,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                         ))}
                       </select>
                       <textarea
-                        className="h-32 w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none"
+                        className={`h-32 w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-xs font-mono")}`}
                         value={environmentForm.sshPrivateKey}
                         disabled={!!environmentForm.sshPrivateKeySecretId}
                         onChange={(e) => setEnvironmentForm((current) => ({ ...current, sshPrivateKey: e.target.value }))}
@@ -2410,7 +2424,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                   </Field>
                   <Field label="Known hosts" hint="Optional known_hosts block used when strict host key checking is enabled.">
                     <textarea
-                      className="h-32 w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none"
+                      className={`h-32 w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-xs font-mono outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-xs font-mono")}`}
                       value={environmentForm.sshKnownHosts}
                       onChange={(e) => setEnvironmentForm((current) => ({ ...current, sshKnownHosts: e.target.value }))}
                     />
@@ -2442,7 +2456,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 <div className="space-y-3">
                   <Field label="Provider" hint="Installed run-capable sandbox provider plugins appear here.">
                     <select
-                      className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+                      className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
                       value={environmentForm.sandboxProvider}
                       onChange={(e) => {
                         const nextProviderKey = e.target.value;
@@ -2471,6 +2485,108 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                       {selectedSandboxProvider.description}
                     </div>
                   ) : null}
+                  {environmentForm.sandboxProvider === "azure-foundry" ? (() => {
+                    const foundryInfo = describeAzureFoundryConfig(environmentForm.sandboxConfig);
+                    const foundryConns = foundryConnectionsQuery.data?.connections ?? [];
+                    const foundryConnCounts = new Map<string, number>();
+                    for (const conn of foundryConns) {
+                      const key = `${conn.name}::${conn.projectName}::${conn.accountName}`;
+                      foundryConnCounts.set(key, (foundryConnCounts.get(key) ?? 0) + 1);
+                    }
+                    const selectedConnId = typeof environmentForm.sandboxConfig.connectionId === "string"
+                      ? environmentForm.sandboxConfig.connectionId
+                      : "";
+                    return (
+                      <div className="space-y-3">
+                        <div
+                          data-testid="azure-foundry-form-topology-banner"
+                          className="flex flex-wrap items-center gap-2 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs"
+                        >
+                          <span className="font-medium text-foreground">{foundryInfo.modeLabel}</span>
+                          <span className="text-muted-foreground">·</span>
+                          <span
+                            data-testid="azure-foundry-form-topology-badge"
+                            className="inline-flex items-center rounded-full bg-background px-2 py-0.5 font-medium text-foreground ring-1 ring-border"
+                          >
+                            {foundryInfo.badge}
+                          </span>
+                        </div>
+                        <Field
+                          label="Saved Microsoft Foundry Connection"
+                          hint="Select a connected Microsoft Foundry project to supply Project Endpoint, Entra credentials, Blob snapshot storage, and BYO AKS settings automatically."
+                        >
+                          <Select
+                            value={selectedConnId || "__manual__"}
+                            onValueChange={(rawVal) => {
+                              const nextId = rawVal === "__manual__" ? "" : rawVal;
+                              const matched = foundryConns.find((c) => c.id === nextId);
+                              setEnvironmentForm((current) => {
+                                const cleaned = { ...current.sandboxConfig };
+                                for (const ownedKey of [
+                                  "projectEndpoint",
+                                  "authMode",
+                                  "tenantId",
+                                  "clientId",
+                                  "aksResourceId",
+                                  "blobContainerUrl",
+                                ]) {
+                                  delete cleaned[ownedKey];
+                                }
+                                return {
+                                  ...current,
+                                  sandboxConfig: {
+                                    ...cleaned,
+                                    connectionId: nextId,
+                                    ...(matched
+                                      ? {
+                                          projectEndpoint: matched.projectEndpoint,
+                                          authMode: matched.authMode,
+                                          ...(matched.tenantId ? { tenantId: matched.tenantId } : {}),
+                                          ...(matched.clientId ? { clientId: matched.clientId } : {}),
+                                          ...(matched.aksResourceId ? { aksResourceId: matched.aksResourceId } : {}),
+                                          ...(matched.blobAccountUrl && matched.blobContainer
+                                            ? {
+                                                blobContainerUrl: `${matched.blobAccountUrl.replace(/\/+$/, "")}/${matched.blobContainer}`,
+                                              }
+                                            : {}),
+                                        }
+                                      : {}),
+                                  },
+                                };
+                              });
+                            }}
+                          >
+                            <SelectTrigger aria-label="Saved Microsoft Foundry Connection" className="w-full">
+                              <SelectValue
+                                placeholder={
+                                  foundryConns.length > 0
+                                    ? "Configure manually or select a saved Foundry connection..."
+                                    : "No saved Microsoft Foundry connections yet (enter fields below or connect in Connectors)"
+                                }
+                              />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="__manual__">
+                                {foundryConns.length > 0
+                                  ? "Configure manually or select a saved Foundry connection..."
+                                  : "No saved Microsoft Foundry connections yet (enter fields below or connect in Connectors)"}
+                              </SelectItem>
+                              {foundryConns.map((conn) => {
+                                const isDup =
+                                  (foundryConnCounts.get(`${conn.name}::${conn.projectName}::${conn.accountName}`) ?? 0) > 1;
+                                return (
+                                  <SelectItem key={conn.id} value={conn.id}>
+                                    {conn.name} ({conn.projectName} · {conn.accountName}
+                                    {isDup ? ` · ${conn.id.slice(0, 6)}` : ""})
+                                  </SelectItem>
+                                );
+                              })}
+                            </SelectContent>
+                          </Select>
+                        </Field>
+                      </div>
+                    );
+                  })() : null}
                   {selectedSandboxSchema ? (
                     <JsonSchemaForm
                       schema={selectedSandboxSchema as any}
@@ -2539,7 +2655,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                 </div>
               ) : null}
               {draftEnvironmentProbeMutation.data ? (
-                <div className={draftEnvironmentProbeMutation.data.ok ? "text-xs text-green-600" : "text-xs text-destructive"}>
+                <div className={draftEnvironmentProbeMutation.data.ok ? uiStyle("text-xs text-green-600", "text-xs text-success") : "text-xs text-destructive"}>
                   {draftEnvironmentProbeMutation.data.summary}
                 </div>
               ) : null}
@@ -2658,7 +2774,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                         <select
                           aria-label="Reassign agents to environment"
                           data-testid="environment-delete-reassign-select"
-                          className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none"
+                          className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm font-normal outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm font-normal")}`}
                           value={reassignEnvironmentTargetId}
                           onChange={(event) => setReassignEnvironmentTargetId(event.target.value)}
                         >

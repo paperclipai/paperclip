@@ -1,10 +1,11 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
 import type { Issue, ExecutionWorkspace } from "@paperclipai/shared";
 import { useQuery } from "@tanstack/react-query";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
-import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -75,7 +76,7 @@ function CopyableInline({ value, label, mono }: { value: string; label?: string;
         title={copied ? "Copied!" : "Copy"}
         aria-label={copied ? "Copied to clipboard" : `Copy ${label ?? "value"}`}
       >
-        {copied ? <Check className="h-3 w-3 text-green-500" /> : <Copy className="h-3 w-3" />}
+        {copied ? <Check className={uiStyle("h-3 w-3 text-green-500", "h-3 w-3 text-success")} /> : <Copy className="h-3 w-3" />}
       </button>
     </span>
   );
@@ -132,9 +133,9 @@ function workspaceDetailLink(input: {
 
 function statusBadge(status: string) {
   const colors: Record<string, string> = {
-    active: "bg-green-500/15 text-green-700 dark:text-green-400",
+    active: uiStyle("bg-green-500/15 text-green-700 dark:text-green-400", "bg-success-surface text-success"),
     idle: "bg-muted text-muted-foreground",
-    in_review: "bg-blue-500/15 text-blue-700 dark:text-blue-400",
+    in_review: uiStyle("bg-blue-500/15 text-blue-700 dark:text-blue-400", "bg-info-surface text-info"),
     archived: "bg-muted text-muted-foreground",
   };
   return (
@@ -203,7 +204,6 @@ export function IssueWorkspaceCard({
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
 
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   // Managed-sandbox-only policy: the workspace path is a host filesystem path,
   // so the card omits it and keeps branch, repo, and environment. The gate fails
   // closed whenever the policy is unknown — in flight and also on a failed read
@@ -215,13 +215,7 @@ export function IssueWorkspaceCard({
     && Boolean(project?.executionWorkspacePolicy?.enabled);
 
   const workspace = issue.currentExecutionWorkspace as ExecutionWorkspace | null | undefined;
-  const { data: environments } = useQuery({
-    queryKey: queryKeys.environments.list(companyId!),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: Boolean(companyId) && environmentsEnabled,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: environments } = useQuery(companyEnvironmentsQuery(companyId));
 
   const {
     data: reusableExecutionWorkspaces,
@@ -255,12 +249,10 @@ export function IssueWorkspaceCard({
   const [draftSelection, setDraftSelection] = useState(currentSelection);
   const [draftExecutionWorkspaceId, setDraftExecutionWorkspaceId] = useState(issue.executionWorkspaceId ?? "");
   const currentReusableEnvironmentId = selectedReusableExecutionWorkspace?.config?.environmentId ?? null;
-  const currentEnvironmentId = environmentsEnabled
-    ? (
-        (currentSelection === "reuse_existing" && currentReusableEnvironmentId)
-        ?? workspace?.config?.environmentId
-      )
-    : null;
+  const currentEnvironmentId =
+    (currentSelection === "reuse_existing" && currentReusableEnvironmentId)
+    ?? workspace?.config?.environmentId
+    ?? null;
   const currentEnvironment =
     environments?.find((environment) => environment.id === currentEnvironmentId)
     ?? null;
@@ -402,7 +394,7 @@ export function IssueWorkspaceCard({
               <CopyableInline value={workspace.repoUrl} mono />
             </div>
           )}
-          {environmentsEnabled && currentEnvironmentId && (
+          {currentEnvironmentId && (
             <div className="text-muted-foreground" style={{ overflowWrap: "anywhere" }}>
               Environment: <span className="text-foreground">{currentEnvironment?.name ?? currentEnvironmentId}</span>
               {currentSelection === "reuse_existing" && currentReusableEnvironmentId === currentEnvironmentId
@@ -451,7 +443,7 @@ export function IssueWorkspaceCard({
       {editing && workspaceIsolationControlsVisible && (
         <div className="space-y-2 pt-1">
           <select
-            className="w-full rounded border border-border bg-transparent px-2 py-1.5 text-xs outline-none"
+            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1.5 text-xs outline-none", "field-outline bg-transparent px-2 py-1.5 text-xs")}`}
             value={draftSelection}
             onChange={(e) => {
               const nextMode = e.target.value as typeof draftSelection;

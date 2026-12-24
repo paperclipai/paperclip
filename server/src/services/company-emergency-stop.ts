@@ -23,7 +23,6 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -43,22 +42,6 @@ export interface EmergencyStopDependencies {
 
 export async function getCompanyStopStatus(db: Db, companyId: string): Promise<CompanyStopStatus> {
   const checkedAt = new Date();
-  const [company] = await db
-    .select({
-      id: companies.id,
-      status: companies.status,
-      pauseReason: companies.pauseReason,
-      stopReason: companies.stopReason,
-      stoppedAt: companies.stoppedAt,
-    })
-    .from(companies)
-    .where(eq(companies.id, companyId))
-    .limit(1);
-
-  if (!company) {
-    throw notFound("Company not found");
-  }
-
   const unconfirmedLeaseWhere = and(
     eq(environmentLeases.companyId, companyId),
     or(
@@ -71,7 +54,19 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     ),
   );
 
-  const [runCounts, browserSessionRow, controllerLeaseRow, leaseCounts, activeLeaseRows, receiptRow] = await Promise.all([
+  const [company, runCounts, browserSessionRow, controllerLeaseRow, activeLeaseRows, receiptRow] = await Promise.all([
+    db
+      .select({
+        id: companies.id,
+        status: companies.status,
+        pauseReason: companies.pauseReason,
+        stopReason: companies.stopReason,
+        stoppedAt: companies.stoppedAt,
+      })
+      .from(companies)
+      .where(eq(companies.id, companyId))
+      .limit(1)
+      .then((rows) => rows[0]),
     db
       .select({
         queued: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'queued')::int`,
@@ -110,20 +105,14 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
       .then((rows) => rows[0] ?? { value: 0 }),
     db
       .select({
-        total: sql<number>`count(*)::int`,
-        liveProviderSandboxes: sql<number>`count(*) filter (where ${environmentLeases.status} in ('active', 'pending_cleanup', 'retained') or ${environmentLeases.cleanupStatus} = 'failed')::int`,
-      })
-      .from(environmentLeases)
-      .where(unconfirmedLeaseWhere)
-      .then((rows) => rows[0] ?? { total: 0, liveProviderSandboxes: 0 }),
-    db
-      .select({
         id: environmentLeases.id,
         provider: environmentLeases.provider,
         providerLeaseId: environmentLeases.providerLeaseId,
         status: environmentLeases.status,
         cleanupStatus: environmentLeases.cleanupStatus,
         failureReason: environmentLeases.failureReason,
+        total: sql<number>`count(*) over ()::int`,
+        liveProviderSandboxes: sql<number>`count(*) filter (where ${environmentLeases.status} in ('active', 'pending_cleanup', 'retained') or ${environmentLeases.cleanupStatus} = 'failed') over ()::int`,
       })
       .from(environmentLeases)
       .where(unconfirmedLeaseWhere)
@@ -132,6 +121,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     db
       .select({ value: count() })
       .from(environmentLeases)
+      .innerJoin(companies, eq(companies.id, environmentLeases.companyId))
       .where(
         and(
           eq(environmentLeases.companyId, companyId),
@@ -139,20 +129,24 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
           or(
             eq(environmentLeases.cleanupStatus, "success"),
             sql`${environmentLeases.metadata}->'remoteExecutionTermination'->>'state' = 'destroyed'`,
-            company.stoppedAt ? gt(environmentLeases.releasedAt, company.stoppedAt) : undefined,
+            and(isNotNull(companies.stoppedAt), gt(environmentLeases.releasedAt, companies.stoppedAt)),
           ),
         ),
       )
       .then((rows) => rows[0] ?? { value: 0 }),
   ]);
 
+  if (!company) {
+    throw notFound("Company not found");
+  }
+
   const queuedRuns = Number(runCounts.queued ?? 0);
   const scheduledRetryRuns = Number(runCounts.scheduledRetry ?? 0);
   const activeRuns = Number(runCounts.running ?? 0);
   const activeBrowserSessions = Number(browserSessionRow.value ?? 0);
   const activeControllerLeases = Number(controllerLeaseRow.value ?? 0);
-  const unconfirmedLeaseCount = Number(leaseCounts.total ?? 0);
-  const liveProviderSandboxes = Number(leaseCounts.liveProviderSandboxes ?? 0);
+  const unconfirmedLeaseCount = Number(activeLeaseRows[0]?.total ?? 0);
+  const liveProviderSandboxes = Number(activeLeaseRows[0]?.liveProviderSandboxes ?? 0);
   const terminationReceipts = Number(receiptRow.value ?? 0);
   const admissionBlocked = company.status !== "active";
   const emergencyStopped = company.status === "paused" && company.pauseReason === "emergency_stop";
@@ -231,7 +225,6 @@ export async function emergencyStopCompany(
     await notifyExternalObjectRefresh(tx, companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-    await notifyStatusCardIssueChange(tx, companyId);
     await notifyCompanyRetentionWork(tx, companyId);
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);
@@ -476,7 +469,6 @@ export async function emergencyResumeCompany(
     await notifyExternalObjectRefresh(tx, companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-    await notifyStatusCardIssueChange(tx, companyId);
     await notifyCompanyRetentionWork(tx, companyId);
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);

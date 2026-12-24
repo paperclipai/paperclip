@@ -1,3 +1,4 @@
+import { uiRefresh } from "@/lib/ui-refresh";
 import { useState } from "react";
 import { ArrowUpDown, Check, Columns3, Filter, Layers, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -34,6 +35,11 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
 }) {
   const [optionQueries, setOptionQueries] = useState<Record<string, string>>({});
   const activeFilters = routineFilterKeys.reduce((count, key) => count + filters[key].length, 0);
+  const createButton = (
+    <Button variant="outline" className="design-toolbar-button" data-toolbar-primary onClick={onCreateRoutine}>
+      <Plus aria-hidden />New routine
+    </Button>
+  );
   return <FlyoutAppearanceProvider appearance="refreshed"><div data-canonical-toolbar="routines" role="toolbar" aria-label="Routines controls" className="design-page-toolbar">
     {onToggleFolderRail ? (
       <Button
@@ -47,8 +53,8 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
         {folderRailCollapsed ? <><PanelLeftOpen aria-hidden />Folders</> : <PanelLeftClose aria-hidden />}
       </Button>
     ) : null}
-    <Button variant="outline" className="design-toolbar-button" data-toolbar-primary onClick={onCreateRoutine}><Plus aria-hidden />New routine</Button>
-    <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+    {!uiRefresh && createButton}
+    <div className={uiRefresh ? "design-toolbar-controls min-w-0" : "ml-auto flex min-w-0 flex-wrap items-center gap-2"}>
       {showListControls ? <>
       <ToolbarSearch query={query} onQueryChange={onQueryChange} label="Search routines" placeholder="Search routines…" />
       <Popover>
@@ -98,6 +104,7 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
       </DropdownMenu>
       </> : null}
       {tasksHref ? <Button variant="outline" className="design-toolbar-button" asChild><Link to={tasksHref}>View all tasks</Link></Button> : null}
+      {uiRefresh && createButton}
     </div>
   </div></FlyoutAppearanceProvider>;
 }

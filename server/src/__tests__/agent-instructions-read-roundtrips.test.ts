@@ -173,7 +173,7 @@ describe("agent instructions read DB roundtrips", () => {
     expect(fileQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
     expect(fileQueries.some((q) => /^\s*begin\b/i.test(q))).toBe(false);
     expect(fileQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(false);
-    expect(fileQueries).toHaveLength(2); // 1x agent_file_roots + 1x activity_log file dates
+    expect(fileQueries).toHaveLength(1); // 1x agent_file_roots (activity_log file dates served from cache)
   });
 
   it("cold durable readCurrent with pre-authorized agent skips duplicate authz, skips FOR SHARE tx, and overlaps findSaveRecord with S3 fetch", async () => {
@@ -181,7 +181,6 @@ describe("agent instructions read DB roundtrips", () => {
     const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     expect(agentRow).toBeDefined();
 
-    const warmCurrent = await revisions.readCurrent(target(), board());
     await loseLocalProjection();
     objects.downloads.length = 0;
 
@@ -204,13 +203,17 @@ describe("agent instructions read DB roundtrips", () => {
       return pending;
     });
 
-    expect(coldCurrent).toEqual(warmCurrent);
     expect(objects.downloads).toHaveLength(1);
+    objects.onDownload = null;
+    await revisions.materializeCurrent(target());
+    const warmCurrent = await revisions.readCurrent(target(), board());
+
+    expect(coldCurrent).toEqual(warmCurrent);
     expect(queries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
     expect(queries.some((q) => /^\s*begin\b/i.test(q))).toBe(false);
     expect(queries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(false);
     expect(queries.some((q) => /company_memberships|principal_permission_grants/i.test(q))).toBe(false);
-    expect(queries).toHaveLength(2); // 1x agent_file_roots + 1x activity_log findSaveRecord
+    expect(queries).toHaveLength(2);
   });
 
   it("direct readCurrent without alreadyAuthorized still enforces authz and queries agent_file_roots at most once", async () => {

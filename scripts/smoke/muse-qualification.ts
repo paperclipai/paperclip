@@ -7,7 +7,12 @@ import type { MuseConnection, MuseQualificationEvidence } from "@paperclipai/sha
 import { qualificationReport, qualificationCadence } from "./muse-qualification-report.mjs";
 
 const HOUR = 3_600_000;
+function sampleMarker(qualificationId: string, slot: number) {
+  const tag = createHash("sha256").update(`${qualificationId}:${slot}`).digest("hex").slice(0, 12);
+  return `MUSE-${slot}-${tag}`;
+}
 interface Sample {
+  documentMarkerVerified?: boolean;
   slot: number; issueId?: string; assignmentId?: string; queuedAt?: string; offeredAt?: string; claimedAt?: string;
   nativeAcceptedAt?: string; acceptedResultAt?: string; finalizedAt?: string;
   runId?: string; verdict?: "pending" | "succeeded" | "terminal_failure"; terminalFailureAt?: string; nativeSucceeded?: boolean; documentSha256?: string; unattended: true; attempts: number;
@@ -101,7 +106,11 @@ async function collect(state: State, evidence: MuseQualificationEvidence) {
       && !sample.acceptedResultAt && !sample.finalizedAt;
     const finalized = assignment.status === "settled" && !!sample.finalizedAt;
     if (!unclaimedFailure && !finalized) continue;
-    if (finalized && sample.nativeSucceeded && sample.documentSha256) { resolved.add(sample); continue; }
+    // Preserve the first final document, including a misrouted one. A
+    // corrected document on a later check must not repair that verdict.
+    if (finalized && sample.documentSha256 && (sample.nativeSucceeded || sample.documentMarkerVerified === false)) {
+      resolved.add(sample); continue;
+    }
     const run = await request<{ id: string; companyId: string; agentId: string; nativeIssueId: string | null;
       status: string; runtimeMode: string; finishedAt: string | null }>(state, "GET", `/heartbeat-runs/${sample.runId}`);
     if (run.id !== sample.runId || run.companyId !== state.companyId || run.agentId !== state.agentId || run.nativeIssueId !== sample.issueId) {
@@ -119,8 +128,11 @@ async function collect(state: State, evidence: MuseQualificationEvidence) {
     if (issue.status !== "done") continue;
     const document = await request<{ body: string }>(state, "GET", `/issues/${sample.issueId}/documents/report`);
     if (!document.body?.trim()) continue;
-    sample.nativeSucceeded = true; sample.verdict = "succeeded";
     sample.documentSha256 = createHash("sha256").update(document.body).digest("hex");
+    sample.documentMarkerVerified = document.body.includes(sampleMarker(state.qualificationId, sample.slot));
+    sample.nativeSucceeded = sample.documentMarkerVerified;
+    sample.verdict = sample.documentMarkerVerified ? "succeeded" : "terminal_failure";
+    if (!sample.documentMarkerVerified) sample.terminalFailureAt = sample.finalizedAt;
     resolved.add(sample);
   }
   await save(state);
@@ -154,7 +166,7 @@ async function tick(state: State, stop = false) {
   if (creating && !state.stopped && !expired && scheduledHour && creating.slot === hour && healthy) {
     const title = `Muse qualification sample ${creating.slot}`;
     const issue = await request<{ id: string; createdAt: string }>(state, "POST", `/companies/${state.companyId}/issues`, {
-      title, description: `Unattended personal Muse receiver qualification, sample ${creating.slot}. Save a short Markdown task document with key report explaining which sample arrived and that it was received through the installed Paperclip receiver. Use only Paperclip task tools; no external service or unrelated changes. Complete this task through the native runner after saving the document.`,
+      title, description: `Unattended personal Muse receiver qualification, sample ${creating.slot}. Save a short Markdown task document with key report explaining which sample arrived and that it was received through the installed Paperclip receiver. Include this exact text in the document: ${sampleMarker(state.qualificationId, creating.slot)}. Use only Paperclip task tools. Complete this task through the native runner after saving the document.`,
       status: "todo", assigneeAgentId: state.agentId, idempotencyKey: `muse-qualification:${state.qualificationId}:${creating.slot}`,
     });
     creating.issueId = issue.id; creating.queuedAt = issue.createdAt; await save(state);
@@ -194,7 +206,7 @@ async function main() {
   const report = qualificationReport({
     qualification: { startedAt: state.startedAt, expiresAt: state.expiresAt, requestedPollIntervalMs: 5000, deadlineEnforcedAt: result.evidence.deadlineEnforcedAt },
     provenance: { coreRevision: state.coreRevision, runnerRevision: state.runnerRevision, protocolVersion: 1, mode: state.evidenceMode, profile: "muse-personal", environment: state.environment },
-    samples: state.samples, cadence: qualificationCadence(result.evidence), idleWindows: result.evidence.idleWindows.map(window => ({
+    samples: state.samples, assignments: result.evidence.assignments, cadence: qualificationCadence(result.evidence), idleWindows: result.evidence.idleWindows.map(window => ({
       from: window.startedAt, to: window.endedAt, coverageComplete: result.evidence.cadenceEvidenceComplete,
       healthy: result.evidence.cadenceEvidenceComplete, activeAssignments: 0, unconsumedInputs: 0,
     })),

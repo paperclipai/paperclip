@@ -4,9 +4,10 @@ import { createConnectionProfileConfigurationReader } from "./connection-configu
 import { connectionActorUserId } from "../actor.js";
 import { assertProfileEntryInputs } from "../../tool-profile-entry-validation.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, issues, projects, routines, toolApplications, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, issues, projects, routines, teams, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { readCachedCompanyToolApplications } from "../../tool-access-read-cache.js";
 import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, CreateToolProfileWithEntries, DeleteToolProfile, DuplicateToolProfile, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileListItem, ToolProfileNewToolReviewItem, ToolProfileNewToolsReview, ToolProfileNewToolsReviewResult, ToolProfileSummary, ToolProfileWithDetails, ReviewToolProfileNewTools, UpdateToolProfileEntry, UpdateToolProfileWithEntries, UnbindToolProfileBinding } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
@@ -18,6 +19,13 @@ import {
   lockConnectionIntentPolicies,
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
+import {
+  assertAgentCanBindProfile,
+  assertAgentCanCreateProfile,
+  assertAgentCanMutateProfileEntries,
+  assertAgentCanUpdateProfile,
+  assertAgentProfileMutationDoesNotRelaxRestrictions,
+} from "../agent-policy-relaxation-guard.js";
 import { normalizeKey } from "../identifiers.js";
 import { isCompanyManagedProfile } from "./native-assignment.js";
 import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
@@ -134,10 +142,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
           ),
         )
         .orderBy(asc(toolCatalogEntries.toolName)),
-      db
-        .select({ id: toolApplications.id, name: toolApplications.name })
-        .from(toolApplications)
-        .where(eq(toolApplications.companyId, profile.companyId)),
+      readCachedCompanyToolApplications(db, profile.companyId),
       db
         .select({ id: toolConnections.id, name: toolConnections.name })
         .from(toolConnections)
@@ -201,6 +206,10 @@ export function createToolProfileService(db: Db, now: () => Date) {
     const nowAt = now();
     let createdEntries: ToolProfileEntry[] = [];
     if (allowTools.length > 0) {
+      await assertAgentCanMutateProfileEntries(db, {
+        profile, companyId: profile.companyId, profileId: profile.id, actor,
+        addEntries: allowTools.map((tool) => ({ selectorType: "catalog_entry" as const, effect: "include" as const, applicationId: tool.applicationId, connectionId: tool.connectionId, catalogEntryId: tool.catalogEntryId })),
+      });
       const rows = await db
         .insert(toolProfileEntries)
         .values(
@@ -272,10 +281,11 @@ export function createToolProfileService(db: Db, now: () => Date) {
     );
   }
 
-  async function createProfileRow(companyId: string, input: CreateToolProfileWithEntries) {
+  async function createProfileRow(companyId: string, input: CreateToolProfileWithEntries, managementContext?: ConnectionManagementContext) {
     const entries = input.entries ?? [];
     return db.transaction(async (tx) => {
       await assertProfileEntryInputs(tx, companyId, entries);
+      await assertAgentCanCreateProfile(tx, companyId, input, managementContext);
       const [row] = await tx
         .insert(toolProfiles)
         .values({
@@ -369,6 +379,23 @@ export function createToolProfileService(db: Db, now: () => Date) {
       if (!row)
         throw unprocessable(
           "Tool profile issue binding target must belong to the same company",
+        );
+      return;
+    }
+    if (targetType === "team") {
+      const [row] = await dbClient
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.id, targetId),
+            eq(teams.companyId, companyId),
+            isNull(teams.archivedAt),
+          ),
+        );
+      if (!row)
+        throw unprocessable(
+          "Tool profile team binding target must belong to the same company",
         );
       return;
     }
@@ -498,7 +525,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       input: CreateToolProfileWithEntries, managementContext?: ConnectionManagementContext,
     ): Promise<ToolProfileWithDetails> => {
       await managementContext?.reauthorize();
-      const row = await createProfileRow(companyId, input);
+      const row = await createProfileRow(companyId, input, managementContext);
       return profileDetails(row.id, companyId);
     },
 
@@ -532,6 +559,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
             const [current] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, profileId)).for("no key update");
             if (!current) throw notFound("Tool profile not found");
             if (input.entries && JSON.stringify(await readReferences()) !== JSON.stringify(oldReferences)) throw referencesChanged;
+            await assertAgentCanUpdateProfile(tx, current, input, managementContext);
             await db
               .update(toolProfiles)
               .set({
@@ -596,6 +624,10 @@ export function createToolProfileService(db: Db, now: () => Date) {
             asc(toolProfileBindings.createdAt),
           ),
       ]);
+      await assertAgentProfileMutationDoesNotRelaxRestrictions(db, {
+        companyId: existing.companyId, operation: "duplicate", existingProfile: existing,
+        candidateProfile: { status: "active", defaultAction: existing.defaultAction }, candidateEntries: entries, managementContext,
+      });
       const [created] = await db
         .insert(toolProfiles)
         .values({
@@ -661,6 +693,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
       if (intentScope) {
         await lockConnectionIntentPolicies(tx, existing.companyId, intentScope.connectionId, intentScope.agentId);
       }
+      await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
+        companyId: existing.companyId, operation: "delete", existingProfile: existing, managementContext,
+      });
       await lockToolAssignmentAgents(tx, existing.companyId, [{ targetType: "company", targetId: existing.companyId }]);
       if (input.force && input.reassignToProfileId) {
         throw badRequest(
@@ -765,6 +800,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       await assertProfileEntryInputs(tx, profile.companyId, [input]);
       await lockProfileEntryReferences(tx, profile.companyId, [input]);
       await tx.select({ id: toolProfiles.id }).from(toolProfiles).where(eq(toolProfiles.id, profile.id)).for("no key update");
+      await assertAgentCanMutateProfileEntries(tx, { profile, companyId: profile.companyId, profileId: profile.id, addEntries: [input], managementContext });
       const [row] = await db
         .insert(toolProfileEntries)
         .values({
@@ -819,7 +855,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
       };
       await assertProfileEntryInputs(tx, existing.companyId, [next]);
       await lockProfileEntryReferences(tx, existing.companyId, [next]);
-      await tx.select({ id: toolProfiles.id }).from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
+      const [profile] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
+      if (!profile) throw notFound("Tool profile not found");
+      await assertAgentCanMutateProfileEntries(tx, { profile, companyId: existing.companyId, profileId: existing.profileId, replaceEntry: { entryId, next }, managementContext });
       const [row] = await db
         .update(toolProfileEntries)
         .set({
@@ -849,10 +887,13 @@ export function createToolProfileService(db: Db, now: () => Date) {
       if (!existing) throw notFound("Tool profile entry not found");
       const [profile] = await tx.select({
         id: toolProfiles.id,
+        companyId: toolProfiles.companyId,
         profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
         defaultAction: toolProfiles.defaultAction,
         metadata: toolProfiles.metadata,
       }).from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
+      await assertAgentCanMutateProfileEntries(tx, { profile: profile ?? null, companyId: existing.companyId, profileId: existing.profileId, deleteEntryId: entryId, managementContext });
       const [row] = await db
         .delete(toolProfileEntries)
         .where(eq(toolProfileEntries.id, entryId))
@@ -886,6 +927,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         : actor?.actorType === "agent" ? actor.actorId : null;
       await lockToolAssignmentAgents(tx, profile.companyId, [{ targetType: input.targetType, targetId: input.targetId }], sourceAgentId);
       if (input.targetType === "agent") await assertAgentToolAssignmentInteractions(db, sourceAgentId, profile.companyId, [input.targetId]);
+      await assertAgentCanBindProfile(tx, profile, actor);
 
       const [row] = await db
         .insert(toolProfileBindings)

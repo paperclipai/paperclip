@@ -1,5 +1,7 @@
+import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { trackIdleWork } from "./task-admission.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
@@ -22,8 +24,15 @@ import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from ".
 export { classifyRisk, isGmailToolPermanentlyBlocked, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
 import { toCatalogEntry } from "./tool-access/catalog/projection.js";
 import { toConnection, toConnectionInstall } from "./tool-access/connections/projection.js";
+import {
+  listConnectionsPermissionsSnapshot,
+  loadCompanyConnectionInstalls,
+  loadVisibleCompanyConnectionRows,
+  type ToolConnectionPermissionsView,
+} from "./tool-access/connections/permissions-view.js";
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
+import { assertAgentFinishDoesNotRelaxPolicies } from "./tool-access/agent-policy-relaxation-guard.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
 import { createConnectionHealth } from "./tool-access/catalog/health.js";
 import { getToolConnectionReviewCounts } from "./tool-access/catalog/review-counts.js";
@@ -85,7 +94,7 @@ export {
   projectedConnectionToolArguments,
   projectedConnectionToolInputSchema,
 } from "./tool-access/connection-methods.js";
-import { loadGitHubTokenRepositories } from "./tool-access/github-access-discovery.js";
+import { loadGitHubTokenRepositories, mapWithConcurrency } from "./tool-access/github-access-discovery.js";
 export { loadGitHubGrantMetadata, loadGitHubTokenRepositories } from "./tool-access/github-access-discovery.js";
 
 import { stableHash } from "./tool-catalog-hash.js";
@@ -152,6 +161,11 @@ import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
 import { isRailwayConnection } from "./railway.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
+import {
+  ensureToolAccessReadCacheHooks,
+  readCachedCompanyToolApplications,
+  readCachedToolApplicationById,
+} from "./tool-access-read-cache.js";
 
 import { googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
@@ -160,7 +174,9 @@ import { googleWorkspaceCatalogToolTitle } from "./google-workspace-rest-dispatc
 import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
 import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
-import { appWithPaperclipCloudConnectorAvailability, paperclipCloudConnectorCapabilitiesFromEnv, paperclipCloudMcpOAuthRelayFromEnv, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
+import { appWithPaperclipCloudConnectorAvailability, isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./oauth-broker-types.js";
+import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
 
 type ToolAccessServiceOptions = {
@@ -180,6 +196,8 @@ type ToolAccessServiceOptions = {
   composioAppToolkits?: readonly string[];
   /** Test seam for the centrally registered Gmail OAuth broker. */
   paperclipCloudConnector?: PaperclipCloudConnector | null;
+  /** Plugin worker manager used to resolve authorized `oauth.broker.provide` plugins. */
+  pluginWorkerManager?: PluginWorkerManager;
   /** Test seam for Vercel Connect without live vendor traffic. */
   vercelConnectClient?: VercelConnectClient | null;
   /** Test seam for the AWS calls behind minted AWS MCP credentials. */
@@ -743,7 +761,43 @@ async function gitHubReadGrantAccess(db: Db, companyId: string, connectionId: st
 }
 
 const GITHUB_REPOSITORY_CATALOG_TTL_MS = 60_000;
+const GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS = 5 * 60_000;
+const GITHUB_PERSISTED_GRANT_CATALOG_STALE_TTL_MS = 7 * 24 * 60 * 60_000;
+const GITHUB_CATALOG_FETCH_CONCURRENCY = 4;
 const GITHUB_REPOSITORY_CATALOG_MAX_ENTRIES = 256;
+
+type PersistedGitHubGrantCatalogState = "fresh" | "stale_reusable" | "unusable";
+
+function classifyPersistedGitHubGrantCatalog(
+  grant: typeof connectionGrants.$inferSelect,
+  nowMs: number,
+): PersistedGitHubGrantCatalogState {
+  const github = grant.providerTenant?.github;
+  if (!github || !Array.isArray(github.repositories) || github.repositories.length === 0) {
+    return "unusable";
+  }
+  if (github.bindingSync) {
+    return "unusable";
+  }
+  if (typeof github.lastAccessRefreshAt !== "string") {
+    return "unusable";
+  }
+  const refreshedAtMs = Date.parse(github.lastAccessRefreshAt);
+  if (!Number.isFinite(refreshedAtMs)) {
+    return "unusable";
+  }
+  const ageMs = nowMs - refreshedAtMs;
+  if (ageMs < -60_000) {
+    return "unusable";
+  }
+  if (ageMs <= GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS) {
+    return "fresh";
+  }
+  if (ageMs <= GITHUB_PERSISTED_GRANT_CATALOG_STALE_TTL_MS) {
+    return "stale_reusable";
+  }
+  return "unusable";
+}
 
 interface GitHubRepositoryCatalogResult {
   repositories: import("@paperclipai/shared").ProjectRepository[];
@@ -755,12 +809,26 @@ interface GitHubRepositoryCatalogResult {
 interface GitHubRepositoryCatalogCacheEntry {
   companyId: string;
   expiresAt: number;
+  stale: boolean;
   value: GitHubRepositoryCatalogResult;
+}
+
+interface BackgroundGitHubGrantRefreshEntry {
+  companyId: string;
+  revalKey: string;
+  promise: Promise<void>;
+  run: () => Promise<void>;
+  resolve: () => void;
+  cancelled: boolean;
 }
 
 interface GitHubRepositoryCatalogCacheState {
   entries: Map<string, GitHubRepositoryCatalogCacheEntry>;
   inflight: Map<string, { companyId: string; promise: Promise<GitHubRepositoryCatalogResult> }>;
+  backgroundGrantRefreshes: Map<string, BackgroundGitHubGrantRefreshEntry>;
+  backgroundRefreshQueue: BackgroundGitHubGrantRefreshEntry[];
+  activeBackgroundRefreshes: number;
+  shuttingDown: boolean;
   companyGenerations: Map<string, number>;
 }
 
@@ -772,11 +840,74 @@ function getGitHubRepositoryCatalogCache(db: Db): GitHubRepositoryCatalogCacheSt
     state = {
       entries: new Map(),
       inflight: new Map(),
+      backgroundGrantRefreshes: new Map(),
+      backgroundRefreshQueue: [],
+      activeBackgroundRefreshes: 0,
+      shuttingDown: false,
       companyGenerations: new Map(),
     };
     githubRepositoryCatalogCaches.set(db, state);
   }
   return state;
+}
+
+function pumpBackgroundGitHubGrantRefreshes(cache: GitHubRepositoryCatalogCacheState): void {
+  while (
+    !cache.shuttingDown &&
+    cache.activeBackgroundRefreshes < GITHUB_CATALOG_FETCH_CONCURRENCY &&
+    cache.backgroundRefreshQueue.length > 0
+  ) {
+    const entry = cache.backgroundRefreshQueue.shift()!;
+    if (entry.cancelled) continue;
+    cache.activeBackgroundRefreshes += 1;
+    void trackIdleWork(entry.run()).finally(() => {
+      cache.activeBackgroundRefreshes -= 1;
+      if (cache.backgroundGrantRefreshes.get(entry.revalKey) === entry) {
+        cache.backgroundGrantRefreshes.delete(entry.revalKey);
+      }
+      entry.resolve();
+      pumpBackgroundGitHubGrantRefreshes(cache);
+    });
+  }
+}
+
+export async function shutdownGitHubCatalogRevalidations(
+  db: Db,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const cache = githubRepositoryCatalogCaches.get(db);
+  if (!cache) return;
+  cache.shuttingDown = true;
+  const queued = cache.backgroundRefreshQueue.splice(0);
+  for (const entry of queued) {
+    entry.cancelled = true;
+    if (cache.backgroundGrantRefreshes.get(entry.revalKey) === entry) {
+      cache.backgroundGrantRefreshes.delete(entry.revalKey);
+    }
+    entry.resolve();
+  }
+  const activePromises = [...cache.backgroundGrantRefreshes.values()].map((entry) => entry.promise);
+  if (activePromises.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(activePromises),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function awaitPendingGitHubCatalogRevalidationsForTests(db: Db): Promise<void> {
+  const cache = githubRepositoryCatalogCaches.get(db);
+  if (!cache) return;
+  while (cache.backgroundGrantRefreshes.size > 0) {
+    await Promise.allSettled([...cache.backgroundGrantRefreshes.values()].map((entry) => entry.promise));
+  }
 }
 
 function githubRepositoryCatalogCacheKey(
@@ -818,6 +949,7 @@ export function toolAccessService(
   db: Db,
   options: ToolAccessServiceOptions = {},
 ) {
+  ensureToolAccessReadCacheHooks(db);
   const secrets = secretService(db);
   const remoteHttp = createToolRemoteHttp(options);
   const { allowPrivateRemoteEndpoints, assertRemoteHttpUrlAllowed, fetchRemoteHttpUrl, assertRemoteEndpointAllowed, assertRemoteConnectionEndpointsAllowed, requestRemoteHttpEndpoint } = remoteHttp;
@@ -847,30 +979,47 @@ export function toolAccessService(
   const profileDetails = profileService.getProfile;
   const profileResolver = createToolProfileResolver(db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry });
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
-  let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const currentCloudConnector = (): PaperclipCloudConnector | null => {
-    if (cachedCloudConnector || connectorWasProvided)
-      return cachedCloudConnector;
-    const config = paperclipCloudConnectorConfigFromEnv();
-    cachedCloudConnector = config
-      ? createPaperclipCloudConnector({ config, now: () => now().getTime() })
-      : null;
-    return cachedCloudConnector;
+  const providedCloudConnector = options.paperclipCloudConnector ?? null;
+  const currentCloudConnector = (
+    companyId?: string,
+    pinnedBrokerId?: string,
+  ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
+    if (connectorWasProvided) {
+      if (pinnedBrokerId && providedCloudConnector?.brokerId && providedCloudConnector.brokerId !== pinnedBrokerId) {
+        throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return providedCloudConnector;
+    }
+    return resolveOAuthBrokerConnector(db, {
+      companyId,
+      pinnedBrokerId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      now: () => now().getTime(),
+    });
   };
-  async function appForConnectionSetup(app: AppDefinition): Promise<AppDefinition> {
+  async function appForConnectionSetup(app: AppDefinition, companyId?: string): Promise<AppDefinition> {
     if (!app.methods.some((method) => isPaperclipCloudConnectorStrategy(method.oauthStrategy))) {
       return app;
     }
-    const profiles = connectorWasProvided
-      ? (await currentCloudConnector()?.getCapabilities() ?? [])
-      : await paperclipCloudConnectorCapabilitiesFromEnv();
-    return appWithPaperclipCloudConnectorAvailability(app, profiles, paperclipGoogleSignInAvailable());
+    const availability = await resolveOAuthBrokerAvailability(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: providedCloudConnector } : {}),
+    });
+    const isPluginBroker = availability.source === "plugin";
+    return appWithPaperclipCloudConnectorAvailability(
+      app,
+      availability.profiles,
+      isPluginBroker || paperclipGoogleSignInAvailable(),
+      { brokerManagedProfiles: isPluginBroker },
+    );
   }
-  async function currentMcpOAuthRelay(): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
-    if (connectorWasProvided) {
-      return (await currentCloudConnector()?.mcpOAuthRelay?.getConfig()) ?? null;
-    }
-    return await paperclipCloudMcpOAuthRelayFromEnv();
+  async function currentMcpOAuthRelay(companyId: string): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+    return await resolveOAuthBrokerMcpRelayConfig(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: providedCloudConnector } : {}),
+    });
   }
   const vercelConnect =
     options.vercelConnectClient === undefined
@@ -1011,22 +1160,27 @@ export function toolAccessService(
     );
   }
 
-  function assertLocalStdioCanBeEnabled(
+  async function assertLocalStdioCanBeEnabled(
     transport: ToolConnectionTransport,
     enabled: boolean,
     config: Record<string, unknown> = {},
   ) {
     if (config.templateId === "paperclip.cognee-cloud") return;
-    if (
-      transport === "local_stdio" &&
-      enabled &&
-      options.deploymentMode === "authenticated" &&
-      options.deploymentExposure === "public" &&
-      !trustedRuntimeHost()
-    ) {
-      throw unprocessable(
-        "Local stdio MCP connections cannot be enabled in authenticated public deployments without a trusted runtime host",
-      );
+    if (transport === "local_stdio" && enabled) {
+      if (await hostProcessesRestricted()) {
+        throw unprocessable(
+          "Local stdio MCP connections are not allowed when host processes are restricted",
+        );
+      }
+      if (
+        options.deploymentMode === "authenticated" &&
+        options.deploymentExposure === "public" &&
+        !trustedRuntimeHost()
+      ) {
+        throw unprocessable(
+          "Local stdio MCP connections cannot be enabled in authenticated public deployments without a trusted runtime host",
+        );
+      }
     }
   }
 
@@ -1088,13 +1242,14 @@ export function toolAccessService(
     companyId: string,
     agentId: string | null | undefined,
     label: string,
-  ) {
-    if (!agentId) return;
+  ): Promise<{ id: string; permissions: unknown } | undefined> {
+    if (!agentId) return undefined;
     const [row] = await db
-      .select({ id: agents.id })
+      .select({ id: agents.id, permissions: agents.permissions })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
     if (!row) throw unprocessable(`${label} must belong to the same company`);
+    return row;
   }
 
   async function assertOptionalPlugin(pluginId: string | null | undefined) {
@@ -1902,7 +2057,7 @@ export function toolAccessService(
     if (input.galleryKey && !definition)
       throw notFound("Tool app gallery entry not found");
 
-    const galleryEntry = definition ? await appForConnectionSetup(definition) : null;
+    const galleryEntry = definition ? await appForConnectionSetup(definition, companyId) : null;
 
     let existingApplication: typeof toolApplications.$inferSelect | null = null;
     let requestedResumeConnection: typeof toolConnections.$inferSelect | null =
@@ -2198,6 +2353,25 @@ export function toolAccessService(
       !(input.applicationId && retainedConnection.credentialPolicy === "per_user")
     ) {
       retainedConnection = undefined;
+    }
+    if (!requestedResumeConnection && retainedConnection && method) {
+      const retainedMethodKey =
+        typeof asRecord(retainedConnection.config).connectionMethodKey === "string"
+          ? String(asRecord(retainedConnection.config).connectionMethodKey)
+          : null;
+      const retainedPolicyGrantKind: ConnectionGrantKind =
+        retainedConnection.credentialPolicy === "per_user"
+          ? "user"
+          : retainedConnection.credentialPolicy === "per_agent"
+            ? "agent"
+            : "organization";
+      if (
+        retainedConnection.authKind !== method.auth ||
+        (retainedMethodKey !== null && retainedMethodKey !== method.key) ||
+        (method.grantKinds && !method.grantKinds.includes(retainedPolicyGrantKind))
+      ) {
+        retainedConnection = undefined;
+      }
     }
     let applicationName = existingApplication?.name ?? requestedName;
     let name = retainedConnection?.name ?? requestedName;
@@ -2620,7 +2794,7 @@ export function toolAccessService(
           manualClientRedirectUri = retainedOAuth!.clientRedirectUri;
         }
       } else if (!galleryEntry) {
-        const relay = await currentMcpOAuthRelay();
+        const relay = await currentMcpOAuthRelay(companyId);
         if (relay) {
           manualClientRedirectUri = relay.callbackUrl;
         }
@@ -2658,7 +2832,7 @@ export function toolAccessService(
     if (transport === "mcp_remote")
       await assertRemoteConnectionEndpointsAllowed(config);
     if (transport === "local_stdio") await stdioTemplateId(companyId, config);
-    assertLocalStdioCanBeEnabled(transport, false);
+    await assertLocalStdioCanBeEnabled(transport, false);
 
     const credentialValues = input.credentialValues ?? {};
     // A curated method declares its auth kind. A pasted URL declares one only
@@ -2848,7 +3022,7 @@ export function toolAccessService(
       // ever sent to the token endpoint — so it gets a secret ref with no
       // credential ref, keeping it out of `projectedConnectionHeaders`.
       if (input.oauthClient?.clientSecret) {
-        const secret = await secrets.create(
+        const secret = await secrets.createSystemSecret(
           companyId,
           {
             name: `${name} OAuth client secret ${randomUUID().slice(0, 8)}`,
@@ -2857,6 +3031,7 @@ export function toolAccessService(
             value: input.oauthClient.clientSecret,
             description: `OAuth client secret for ${name}.`,
           },
+          "connection_oauth",
           actorForSecret(actor),
         );
         createdSecretIds.push(secret.id);
@@ -2949,10 +3124,17 @@ export function toolAccessService(
         }
       }
 
-      await assertSecretRefs(companyId, [
-        ...credentialRefs,
-        ...credentialSecretRefs,
-      ]);
+      await assertSecretRefs(
+        companyId,
+        [...credentialRefs, ...credentialSecretRefs],
+        {
+          actor,
+          existingSecretIds: [
+            ...createdSecretIds,
+            ...retainedCredentialSecretRefs.map((ref) => ref.secretId),
+          ],
+        },
+      );
       // An explicit reconnect revives the archived connection it names, and a
       // resumed draft keeps its row. Everything else inserts a fresh row.
       // A personal credential never becomes the connection's shared secret: the
@@ -3685,6 +3867,11 @@ export function toolAccessService(
     await assertConnectorConnectionSetupEnabled(connection);
     if (connection.status === "archived")
       throw conflict("Archived app connections cannot be finished");
+    await assertLocalStdioCanBeEnabled(
+      connection.transport,
+      true,
+      asRecord(connection.config),
+    );
     const preservesCustomMcpAccess =
       connection.config.mcpPreserveAccess === true
       && connection.transport === "mcp_remote"
@@ -3860,6 +4047,22 @@ export function toolAccessService(
       );
       const priorEntries = existingProfile ? await tx.select().from(toolProfileEntries)
         .where(and(eq(toolProfileEntries.companyId, companyId), eq(toolProfileEntries.profileId, existingProfile.id))) : [];
+      if (sourceAgentId) {
+        await assertAgentFinishDoesNotRelaxPolicies(tx, {
+          companyId,
+          connectionId: connection.id,
+          hasExistingProfile: Boolean(existingProfile),
+          preserveExistingAccess: Boolean(input.preserveExistingAccess),
+          priorProfile: existingProfile ?? null,
+          requestedEnabledCatalogEntryIds: entries
+            .map((entry) => entry.catalogEntryId)
+            .filter((entryId): entryId is string => typeof entryId === "string"),
+          requestedAskFirstCatalogEntryIds: askFirstRows
+            .filter(isCatalogEntryOffered)
+            .map((entry) => entry.id),
+          priorEntries,
+        });
+      }
       let profileId: string;
       if (existingProfile) {
         if (input.preserveExistingAccess) {
@@ -3972,7 +4175,7 @@ export function toolAccessService(
       // Agent access is also the credential admission boundary. Save its
       // installation and permission targets together for every tool connector.
       if (connection.connectionPurpose === "tool") {
-        const desired = new Map(bindingInputs.flatMap((binding) => binding.targetType === "company" || binding.targetType === "agent"
+        const desired = new Map(bindingInputs.flatMap((binding) => binding.targetType === "company" || binding.targetType === "agent" || binding.targetType === "team"
           ? [[`${binding.targetType}:${binding.targetId}`, { targetType: binding.targetType, targetId: binding.targetId }] as const] : []));
         const removed = input.preserveExistingAccess ? [] : existingInstalls.filter((install) => !desired.has(`${install.targetType}:${install.targetId}`));
         const added = [...desired.values()].filter((binding) => !existingInstalls.some((install) => install.targetType === binding.targetType && install.targetId === binding.targetId));
@@ -4407,14 +4610,13 @@ export function toolAccessService(
     companyId: string,
     viewerUserId?: string,
   ): Promise<{ connections: ToolConnection[]; total: number }> {
-    const allRows = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.companyId, companyId))
-      .orderBy(desc(toolConnections.updatedAt));
-    const total = allRows.length;
-    const pluginApps = await pluginAppCatalogFor(db, allRows);
-    const rows = allRows.filter((row) => pluginApps.isAvailable(connectionSourceSlug(row)));
+    const { rows, total } = await loadVisibleCompanyConnectionRows(db, () =>
+      db
+        .select()
+        .from(toolConnections)
+        .where(eq(toolConnections.companyId, companyId))
+        .orderBy(desc(toolConnections.updatedAt)),
+    );
     const connections = rows.map(toConnection);
     if (connections.length === 0) return { connections, total };
     const toolCallConnectionIds = connections
@@ -4423,15 +4625,8 @@ export function toolAccessService(
     // Enrich with installs, "last used" tool-call timestamp (O(K) top-leaf LATERAL
     // probes on tool_call_events_company_connection_created_idx), and a single shared
     // connection_grants read across all grant annotators to avoid pool saturation.
-    const [installRows, lastUsedRows, annotationGrants] = await Promise.all([
-      db
-        .select()
-        .from(toolConnectionInstalls)
-        .where(eq(toolConnectionInstalls.companyId, companyId))
-        .orderBy(
-          asc(toolConnectionInstalls.targetType),
-          asc(toolConnectionInstalls.targetId),
-        ),
+    const [installsByConnection, lastUsedRows, annotationGrants] = await Promise.all([
+      loadCompanyConnectionInstalls(db, companyId),
       toolCallConnectionIds.length > 0
         ? db
             .select({
@@ -4463,12 +4658,6 @@ export function toolAccessService(
         annotationGrants,
       ),
     ]);
-    const installsByConnection = new Map<string, ToolConnectionInstall[]>();
-    for (const row of installRows) {
-      const installs = installsByConnection.get(row.connectionId) ?? [];
-      installs.push(toConnectionInstall(row));
-      installsByConnection.set(row.connectionId, installs);
-    }
     const lastUsedByConnection = new Map<string, Date | null>(
       lastUsedRows.map((row) => [
         row.connectionId,
@@ -4490,7 +4679,11 @@ export function toolAccessService(
     companyId: string,
     userId: string | null,
     localTrusted = false,
-    options?: { requiredRepositoryIds: readonly string[] },
+    options?: {
+      requiredRepositoryIds?: readonly string[];
+      preferPersistedCatalog?: boolean;
+      onStaleReused?: () => void;
+    },
   ): Promise<GitHubRepositoryCatalogResult> => measureRunPhase("connectors.github.catalog", async () => {
       const [connections, grants, members, memberships] = await Promise.all([
         measureRunPhase("connectors.github.connections", () => db
@@ -4530,8 +4723,12 @@ export function toolAccessService(
       >();
       const usableConnections: Array<{ id: string; name: string }> = [];
       let connectionCount = 0;
-      let failedConnectionCount = 0;
       const unavailable: RepositoryCatalogUnavailableError[] = [];
+      type GrantCatalogTask = {
+        connection: typeof toolConnections.$inferSelect;
+        initialGrant: typeof connectionGrants.$inferSelect | null;
+      };
+      const grantTasks: GrantCatalogTask[] = [];
       for (const connection of connections) {
         if (
           connection.status !== "active" ||
@@ -4565,68 +4762,205 @@ export function toolAccessService(
         if (!availableGrants.length && !legacyShared) continue;
         connectionCount += 1;
         usableConnections.push({ id: connection.id, name: connection.name });
-        const actor: ActorInfo = {
-          actorType: "user",
-          actorId: userId ?? "board",
-        };
-        let failed = false;
         for (const initialGrant of legacyShared ? [null] : availableGrants) {
-          try {
-            let rows: Array<{
-              id: string;
-              fullName: string;
-              private?: boolean;
-            }>;
-            if (
-              initialGrant &&
-              asRecord(asRecord(connection.config).oauth).connectorProfile ===
-                "github.code"
-            ) {
-              const grant = await refreshManagedGitHubGrantAccess(
-                connection,
-                initialGrant,
-                actor,
-              );
-              rows = grant.providerTenant?.github?.repositories ?? [];
-            } else {
-              const headers = await measureRunPhase("connectors.github.credentials", () => initialGrant
-                ? (async () => {
-                    const ref = initialGrant.credentialSecretRefs.find(
-                      (ref) =>
-                        ref.configPath === "oauth.access_token" ||
-                        /authorization|token|api_key/i.test(ref.configPath),
-                    );
-                    if (!ref)
-                      throw unprocessable(
-                        "Reconnect GitHub to load repositories",
-                      );
-                    const secret = await resolveOAuthGrantSecret(
-                      connection,
-                      initialGrant,
-                      ref,
-                      actor,
-                      undefined,
-                    );
-                    return { Authorization: `Bearer ${secret.value}` };
-                  })()
-                : resolveCredentialHeaders(connection, actor));
-              rows = await measureRunPhase("connectors.github.repositories", () => loadGitHubTokenRepositories(headers));
-            }
-            for (const row of rows) {
-              mergeProjectRepository(repositories, row, connection.name, connection.id);
-            }
-          } catch (error) {
-            const catalogFailure = findRepositoryCatalogUnavailableError(error);
-            if (catalogFailure) unavailable.push(catalogFailure);
-            // Credential/provider errors may contain secrets. Only expose an
-            // aggregate failure; successful connections remain usable.
-            failed = true;
-          }
+          grantTasks.push({ connection, initialGrant });
         }
-        if (failed) failedConnectionCount += 1;
       }
-      const availableIds = new Set([...repositories.values()].map(repository => repository.id));
-      if (unavailable.length && options?.requiredRepositoryIds.some(id => !availableIds.has(id))) {
+
+      const actor: ActorInfo = {
+        actorType: "user",
+        actorId: userId ?? "board",
+      };
+      const preferPersistedCatalog = options?.preferPersistedCatalog === true;
+      const nowMs = now().getTime();
+
+      type GrantCatalogOutcome = {
+        task: GrantCatalogTask;
+        rows: Array<{ id: string; fullName: string; private?: boolean }>;
+        reusedPersisted: boolean;
+        staleReused: boolean;
+        failed: boolean;
+        unavailable?: RepositoryCatalogUnavailableError;
+      };
+
+      const scheduleBackgroundGitHubGrantRefresh = (
+        connection: typeof toolConnections.$inferSelect,
+        initialGrant: typeof connectionGrants.$inferSelect,
+      ): void => {
+        const cache = getGitHubRepositoryCatalogCache(db);
+        if (cache.shuttingDown) {
+          return;
+        }
+        const revalKey = JSON.stringify([companyId, initialGrant.id]);
+        if (cache.backgroundGrantRefreshes.has(revalKey)) {
+          return;
+        }
+        let resolveEntry!: () => void;
+        const promise = new Promise<void>((resolve) => {
+          resolveEntry = resolve;
+        });
+        const entry: BackgroundGitHubGrantRefreshEntry = {
+          companyId,
+          revalKey,
+          promise,
+          resolve: resolveEntry,
+          cancelled: false,
+          run: async () => {
+            try {
+              await refreshManagedGitHubGrantAccess(connection, initialGrant, actor);
+              if (!cache.shuttingDown) {
+                invalidateGitHubRepositoryCatalog(db, companyId);
+              }
+            } catch {
+              // Best-effort background refresh: swallow provider/credential errors
+              // (which may contain sensitive details) and allow subsequent reads to retry.
+            }
+          },
+        };
+        cache.backgroundGrantRefreshes.set(revalKey, entry);
+        cache.backgroundRefreshQueue.push(entry);
+        pumpBackgroundGitHubGrantRefreshes(cache);
+      };
+
+      const loadGrantCatalog = async (
+        task: GrantCatalogTask,
+        allowPersisted: boolean,
+      ): Promise<GrantCatalogOutcome> => {
+        const { connection, initialGrant } = task;
+        try {
+          if (
+            initialGrant &&
+            asRecord(asRecord(connection.config).oauth).connectorProfile ===
+              "github.code"
+          ) {
+            if (allowPersisted) {
+              const allowStale = !(options?.requiredRepositoryIds?.length);
+              const catalogState = classifyPersistedGitHubGrantCatalog(initialGrant, nowMs);
+              if (catalogState === "fresh" || (allowStale && catalogState === "stale_reusable")) {
+                return {
+                  task,
+                  rows: initialGrant.providerTenant!.github!.repositories!,
+                  reusedPersisted: true,
+                  staleReused: catalogState === "stale_reusable",
+                  failed: false,
+                };
+              }
+            }
+            const grant = await refreshManagedGitHubGrantAccess(
+              connection,
+              initialGrant,
+              actor,
+            );
+            return {
+              task,
+              rows: grant.providerTenant?.github?.repositories ?? [],
+              reusedPersisted: false,
+              staleReused: false,
+              failed: false,
+            };
+          }
+          const headers = await measureRunPhase("connectors.github.credentials", () => initialGrant
+            ? (async () => {
+                const ref = initialGrant.credentialSecretRefs.find(
+                  (ref) =>
+                    ref.configPath === "oauth.access_token" ||
+                    /authorization|token|api_key/i.test(ref.configPath),
+                );
+                if (!ref)
+                  throw unprocessable(
+                    "Reconnect GitHub to load repositories",
+                  );
+                const secret = await resolveOAuthGrantSecret(
+                  connection,
+                  initialGrant,
+                  ref,
+                  actor,
+                  undefined,
+                );
+                return { Authorization: `Bearer ${secret.value}` };
+              })()
+            : resolveCredentialHeaders(connection, actor));
+          const rows = await measureRunPhase("connectors.github.repositories", () => loadGitHubTokenRepositories(headers));
+          return {
+            task,
+            rows,
+            reusedPersisted: false,
+            staleReused: false,
+            failed: false,
+          };
+        } catch (error) {
+          // Credential/provider errors may contain secrets. Only expose an
+          // aggregate failure; successful connections remain usable.
+          return {
+            task,
+            rows: [],
+            reusedPersisted: false,
+            staleReused: false,
+            failed: true,
+            unavailable: findRepositoryCatalogUnavailableError(error) ?? undefined,
+          };
+        }
+      };
+
+      const outcomes = await mapWithConcurrency(
+        grantTasks,
+        GITHUB_CATALOG_FETCH_CONCURRENCY,
+        (task) => loadGrantCatalog(task, preferPersistedCatalog),
+      );
+
+      const firstPassRepoIds = new Set<string>();
+      const reusedIndices: number[] = [];
+      for (let i = 0; i < outcomes.length; i += 1) {
+        const outcome = outcomes[i]!;
+        if (outcome.reusedPersisted) reusedIndices.push(i);
+        if (!outcome.failed) {
+          for (const row of outcome.rows) firstPassRepoIds.add(row.id);
+        }
+      }
+
+      if (
+        reusedIndices.length > 0 &&
+        options?.requiredRepositoryIds?.some((id) => !firstPassRepoIds.has(id))
+      ) {
+        const refreshOutcomes = await mapWithConcurrency(
+          reusedIndices,
+          GITHUB_CATALOG_FETCH_CONCURRENCY,
+          (taskIndex) => loadGrantCatalog(grantTasks[taskIndex]!, false),
+        );
+        for (let i = 0; i < reusedIndices.length; i += 1) {
+          outcomes[reusedIndices[i]!] = refreshOutcomes[i]!;
+        }
+      }
+
+      for (const outcome of outcomes) {
+        if (outcome.staleReused && outcome.task.initialGrant) {
+          options?.onStaleReused?.();
+          scheduleBackgroundGitHubGrantRefresh(
+            outcome.task.connection,
+            outcome.task.initialGrant,
+          );
+        }
+      }
+
+      const failedConnectionIds = new Set<string>();
+      for (const outcome of outcomes) {
+        if (outcome.failed) {
+          failedConnectionIds.add(outcome.task.connection.id);
+          if (outcome.unavailable) unavailable.push(outcome.unavailable);
+          continue;
+        }
+        for (const row of outcome.rows) {
+          mergeProjectRepository(
+            repositories,
+            row,
+            outcome.task.connection.name,
+            outcome.task.connection.id,
+          );
+        }
+      }
+
+      const failedConnectionCount = failedConnectionIds.size;
+      if (unavailable.length && options?.requiredRepositoryIds?.some(id => !repositories.has(id))) {
         throw unavailable.reduce((latest, failure) => (failure.retryAt ?? 0) > (latest.retryAt ?? 0) ? failure : latest);
       }
       return {
@@ -4643,7 +4977,7 @@ export function toolAccessService(
     companyId: string,
     userId: string | null,
     localTrusted = false,
-    options?: { requiredRepositoryIds: readonly string[] },
+    options?: { requiredRepositoryIds?: readonly string[] },
   ): Promise<GitHubRepositoryCatalogResult> => {
     const cache = getGitHubRepositoryCatalogCache(db);
     const cacheKey = githubRepositoryCatalogCacheKey(companyId, userId, localTrusted);
@@ -4653,10 +4987,13 @@ export function toolAccessService(
     const cached = cache.entries.get(cacheKey);
     if (cached) {
       if (cached.expiresAt > nowMs) {
-        const cachedRepoIds = requiredIds?.length
+        const allowCachedEntry = !(requiredIds?.length && cached.stale);
+        const cachedRepoIds = allowCachedEntry && requiredIds?.length
           ? new Set(cached.value.repositories.map((repository) => repository.id))
           : null;
-        const satisfiesRequired = !requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id));
+        const satisfiesRequired =
+          allowCachedEntry &&
+          (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
         if (satisfiesRequired) {
           // Refresh LRU recency on cache hit.
           cache.entries.delete(cacheKey);
@@ -4677,7 +5014,14 @@ export function toolAccessService(
     }
 
     const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
-    const pending = listGitHubRepositories(companyId, userId, localTrusted, options).then((result) => {
+    let usedStalePersisted = false;
+    const pending = listGitHubRepositories(companyId, userId, localTrusted, {
+      ...options,
+      preferPersistedCatalog: true,
+      onStaleReused: () => {
+        usedStalePersisted = true;
+      },
+    }).then((result) => {
       if (
         result.failedConnectionCount === 0 &&
         (cache.companyGenerations.get(companyId) ?? 0) === startGeneration
@@ -4686,6 +5030,7 @@ export function toolAccessService(
         cache.entries.set(cacheKey, {
           companyId,
           expiresAt: now().getTime() + GITHUB_REPOSITORY_CATALOG_TTL_MS,
+          stale: usedStalePersisted,
           value: result,
         });
         while (cache.entries.size > GITHUB_REPOSITORY_CATALOG_MAX_ENTRIES) {
@@ -4749,6 +5094,7 @@ export function toolAccessService(
       actor?: ActorInfo,
     ): Promise<ToolStdioCommandTemplate> => {
       await actor?.managementContext?.reauthorize();
+      await assertLocalStdioCanBeEnabled("local_stdio", true);
       if (builtInStdioTemplate(input.templateId)) {
         throw conflict(
           "A built-in stdio template already uses this templateId",
@@ -4919,7 +5265,7 @@ export function toolAccessService(
       const definition = findExample(exampleId);
       const blocker = localStdioInstallBlocker();
       if (blocker) throw unprocessable(blocker);
-      assertLocalStdioCanBeEnabled("local_stdio", true);
+      await assertLocalStdioCanBeEnabled("local_stdio", true);
       await stdioTemplateId(companyId, { templateId: definition.templateId });
       const before = await exampleRows(companyId, definition);
       const application = await upsertExampleApplication(
@@ -5077,11 +5423,7 @@ export function toolAccessService(
     },
 
     listApplications: async (companyId: string): Promise<ToolApplication[]> => {
-      const rows = await db
-        .select()
-        .from(toolApplications)
-        .where(eq(toolApplications.companyId, companyId))
-        .orderBy(desc(toolApplications.updatedAt));
+      const rows = await readCachedCompanyToolApplications(db, companyId);
       // A disabled plugin's connectors leave the Connectors page; their rows
       // stay so re-enabling restores them unchanged.
       const pluginApps = await pluginAppCatalogFor(db, rows);
@@ -5122,14 +5464,10 @@ export function toolAccessService(
       applicationId: string,
       companyId?: string,
     ): Promise<ToolApplication> => {
-      const where = companyId
-        ? and(
-            eq(toolApplications.id, applicationId),
-            eq(toolApplications.companyId, companyId),
-          )
-        : eq(toolApplications.id, applicationId);
-      const [row] = await db.select().from(toolApplications).where(where);
-      if (!row) throw notFound("Tool application not found");
+      const row = await readCachedToolApplicationById(db, applicationId);
+      if (!row || (companyId && row.companyId !== companyId)) {
+        throw notFound("Tool application not found");
+      }
       return toApplication(row);
     },
 
@@ -5290,6 +5628,11 @@ export function toolAccessService(
     ): Promise<{ connections: ToolConnection[]; total: number }> =>
       listConnectionsSnapshot(companyId, viewerUserId),
 
+    listConnectionsPermissionsWithTotal: async (
+      companyId: string,
+    ): Promise<{ connections: ToolConnectionPermissionsView[]; total: number }> =>
+      listConnectionsPermissionsSnapshot(db, companyId),
+
     /**
      * Narrow connection projection for visibility checks (such as tool-icons),
      * reading only the fields needed for plugin-availability and draft-owner
@@ -5340,6 +5683,7 @@ export function toolAccessService(
       companyId: string,
       input: CreateToolConnection,
       actor?: ActorInfo,
+      internalOptions?: { trustedSecretIds?: Iterable<string> },
     ): Promise<ToolConnection> => {
       await actor?.managementContext?.reauthorize();
       let applicationId = input.applicationId;
@@ -5360,15 +5704,26 @@ export function toolAccessService(
       // Validate company-scoped references before touching a caller-supplied
       // network endpoint. Besides failing fast, this keeps cross-company
       // authorization errors from being masked by DNS or SSRF validation.
-      await assertSecretRefs(companyId, [
+      const allSecretRefs = [
         ...(input.credentialRefs ?? []),
         ...(input.credentialSecretRefs ?? []),
-      ]);
-      await assertSecretsIssuedForAddress(db, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
+      ];
+      await assertSecretRefs(companyId, allSecretRefs, {
+        actor,
+        existingSecretIds: internalOptions?.trustedSecretIds,
+        stage: "company_only",
+      });
+      await assertSecretsIssuedForAddress(db, companyId, { config }, allSecretRefs);
+      await assertSecretRefs(companyId, allSecretRefs, {
+        actor,
+        existingSecretIds: internalOptions?.trustedSecretIds,
+        stage: "caller_only",
+        allowExistingToolConnectionReuse: true,
+      });
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
-      assertLocalStdioCanBeEnabled(transport, input.enabled ?? false, config);
+      await assertLocalStdioCanBeEnabled(transport, input.enabled ?? false, config);
       await assertGoogleSheetsSpreadsheetOwnership(companyId, config);
       if (applicationId) {
         const app = await assertApplication(companyId, applicationId);
@@ -5502,7 +5857,7 @@ export function toolAccessService(
         await assertRemoteConnectionEndpointsAllowed(config);
       if (existing.transport === "local_stdio")
         await stdioTemplateId(existing.companyId, config);
-      assertLocalStdioCanBeEnabled(
+      await assertLocalStdioCanBeEnabled(
         existing.transport,
         input.enabled ?? existing.enabled,
         config,
@@ -5510,33 +5865,52 @@ export function toolAccessService(
       await assertGoogleSheetsSpreadsheetOwnership(existing.companyId, config, {
         excludeConnectionId: existing.id,
       });
-      await assertSecretRefs(existing.companyId, [
+      const nextSecretRefs = [
         ...(input.credentialRefs ?? existing.credentialRefs),
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
-      ]);
+      ];
+      const existingSecretIds = [
+        ...existing.credentialRefs.map((ref) => ref.secretId),
+        ...existing.credentialSecretRefs.map((ref) => ref.secretId),
+      ];
+      await assertSecretRefs(existing.companyId, nextSecretRefs, {
+        managementContext,
+        existingSecretIds,
+        stage: "company_only",
+      });
       await managementContext?.reauthorize();
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
-      const write = async (database: Db) => database
-        .update(toolConnections)
-        .set({
-          credentialDestinations: await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
-            supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
-            kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
-          }),
-          name: input.name ?? existing.name,
-          status: input.status ?? existing.status,
-          enabled: input.enabled ?? existing.enabled,
-          ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-          config,
-          transportConfig,
-          credentialRefs: input.credentialRefs ?? existing.credentialRefs,
-          credentialSecretRefs:
-            input.credentialSecretRefs ?? existing.credentialSecretRefs,
-          credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
-          updatedAt: new Date(),
-        })
-        .where(eq(toolConnections.id, connectionId))
-        .returning();
+      const write = async (database: Db) => {
+        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
+          supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
+          kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
+        });
+        await assertSecretRefs(existing.companyId, nextSecretRefs, {
+          managementContext,
+          existingSecretIds,
+          stage: "caller_only",
+          allowExistingToolConnectionReuse: true,
+          db: database,
+        });
+        return database
+          .update(toolConnections)
+          .set({
+            credentialDestinations: nextDestinations,
+            name: input.name ?? existing.name,
+            status: input.status ?? existing.status,
+            enabled: input.enabled ?? existing.enabled,
+            ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
+            config,
+            transportConfig,
+            credentialRefs: input.credentialRefs ?? existing.credentialRefs,
+            credentialSecretRefs:
+              input.credentialSecretRefs ?? existing.credentialSecretRefs,
+            credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
+            updatedAt: new Date(),
+          })
+          .where(eq(toolConnections.id, connectionId))
+          .returning();
+      };
       const [row] = existing.transport === "chat_sdk"
         ? await db.transaction(async tx => {
             await notifyChatEndpointWork(tx, existing.id, existing.companyId);

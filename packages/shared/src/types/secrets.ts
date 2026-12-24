@@ -58,6 +58,7 @@ export interface CompanySecret {
   companyId: string;
   scope: SecretScope;
   ownerUserId: string | null;
+  ownerTeamId?: string | null;
   userSecretDefinitionId: string | null;
   key: string;
   name: string;

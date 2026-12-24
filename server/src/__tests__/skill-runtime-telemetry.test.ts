@@ -36,6 +36,10 @@ vi.mock("../services/authorization.js", () => ({
   authorizationService: () => ({
     decide: vi.fn().mockResolvedValue({ allowed: true }),
   }),
+  authorizationServiceWithRetainedRows: () => ({
+    decide: vi.fn().mockResolvedValue({ allowed: true }),
+  }),
+  issueReadPrivacySelection: () => null,
 }));
 
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -72,9 +76,9 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
       contextSnapshot: {},
       resultJson: null,
     },
+    company: { status: "active", issuePrefix: "TST" },
   };
 
-  let skillSelectCall = 0;
   const db = {
     select: vi.fn((shape?: Record<string, unknown>) => ({
       from: vi.fn(() => {
@@ -84,23 +88,21 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
           };
         }
         if ("issue" in shape) {
+          const joined: Record<string, unknown> = {
+            leftJoin: vi.fn(() => joined),
+            where: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue([boundRow]),
+            }),
+          };
           return {
             innerJoin: vi.fn().mockReturnValue({
-              innerJoin: vi.fn().mockReturnValue({
-                where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockResolvedValue([boundRow]),
-                }),
-              }),
+              innerJoin: vi.fn().mockReturnValue(joined),
             }),
           };
         }
         return {
-          where: vi.fn().mockImplementation(async () => {
-            skillSelectCall += 1;
-            return skillSelectCall % 2 === 1
-              ? skills.map((s) => ({ key: s.key }))
-              : skills;
-          }),
+          where: vi.fn().mockImplementation(async () =>
+            skills.map((s) => ({ ...s, visible: true }))),
         };
       }),
     })),

@@ -27,6 +27,16 @@ export const AI_PROVIDERS: Record<
   },
 };
 
+export function aiConnectionProviderName(
+  connection: Pick<AiConnectionMetadata, "provider" | "routing">,
+): string {
+  if (connection.routing?.kind === "youcom-inference") return "You.com Inference Router";
+  if (connection.routing?.kind === "boundless") return "Boundless";
+  if (connection.routing?.kind === "bedrock") return "Amazon Bedrock";
+  if (connection.routing?.kind === "microsoft-foundry") return "Microsoft Foundry";
+  return AI_PROVIDERS[connection.provider].name;
+}
+
 export type AiConnectionSummary = Omit<AiManagedConnectionSummary, "isDefault"> & { isDefault?: boolean };
 
 /** Before model selection, test harness support without excluding multi-provider accounts. */
@@ -67,13 +77,12 @@ export function aiMethodLabel(provider: AiProvider, method: AiAuthMethod) {
 }
 
 export function aiConnectionDisplayLabel(connection: AiConnectionSummary) {
-  const personal = connection.ownership === "personal";
-  return [
-    connection.name,
-    aiMethodLabel(connection.provider, connection.method),
-    personal ? "Personal" : "Company shared",
-    connection.accountLabel || connection.ownerName,
-  ].filter(Boolean).join(" · ");
+  const title = connection.method === "subscription"
+    ? `${aiConnectionProviderName(connection)} subscription`
+    : connection.name;
+  const whose = connection.accountLabel
+    || (connection.ownership === "shared" ? "Company shared" : connection.ownerName);
+  return [title, whose].filter(Boolean).join(" · ");
 }
 
 export function matchesAiRequirement(

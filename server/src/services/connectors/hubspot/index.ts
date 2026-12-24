@@ -14,14 +14,35 @@ const pick = (value: unknown, fields: string[]) =>
 
 const accountFields = ["portalId", "accountType", "timeZone", "companyCurrency", "uiDomain", "dataHostingLocation"];
 const crmObjectFields = ["id", "properties", "createdAt", "updatedAt", "archived"];
+const listFields = ["listId", "listVersion", "name", "objectTypeId", "processingType", "processingStatus", "size", "createdAt", "updatedAt"];
+const listMembershipFields = ["recordId", "membershipTimestamp"];
+const marketingEmailFields = ["id", "name", "subject", "state", "type", "publishDate", "createdAt", "updatedAt", "archived", "stats"];
+const singleSendFields = ["statusId", "requestedAt", "startedAt", "completedAt", "status", "eventId"];
+const emailEventFields = ["id", "created", "type", "recipient", "emailCampaignId", "emailCampaignGroupId", "url", "location", "browser", "deviceType", "filteredEvent", "response", "status", "sentBy"];
+const behavioralEventFields = ["id", "eventType", "objectType", "objectId", "occurredAt", "properties"];
+
 const DEFAULT_CONTACT_PROPERTIES = ["email", "firstname", "lastname", "company", "phone", "jobtitle"];
 const DEFAULT_COMPANY_PROPERTIES = ["name", "domain", "industry", "city", "phone"];
 const DEFAULT_DEAL_PROPERTIES = ["dealname", "dealstage", "pipeline", "amount", "closedate"];
+const DEFAULT_EMAIL_PROPERTIES = ["hs_timestamp", "hs_email_subject", "hs_email_status", "hs_email_direction", "hs_email_from_email", "hs_email_to_email", "hs_email_text"];
+const DEFAULT_TASK_PROPERTIES = ["hs_timestamp", "hs_task_subject", "hs_task_body", "hs_task_status", "hs_task_priority", "hs_task_type", "hubspot_owner_id"];
 
 const NOTE_ASSOCIATION_TYPES = {
   contact: 202,
   company: 190,
   deal: 214,
+} as const;
+
+const EMAIL_ASSOCIATION_TYPES = {
+  contact: 198,
+  company: 186,
+  deal: 210,
+} as const;
+
+const TASK_ASSOCIATION_TYPES = {
+  contact: 204,
+  company: 192,
+  deal: 216,
 } as const;
 
 function asResults(value: Record<string, unknown>): unknown[] {
@@ -49,6 +70,57 @@ function buildProperties(args: Record<string, unknown>, directKeys: string[]): R
     }
   }
   return merged;
+}
+
+function buildAssociations(
+  args: Record<string, unknown>,
+  types: { readonly contact: number; readonly company: number; readonly deal: number },
+) {
+  const associations: Array<{ to: { id: string }; types: Array<{ associationCategory: string; associationTypeId: number }> }> = [];
+  if (typeof args.contactId === "string") {
+    associations.push({
+      to: { id: args.contactId },
+      types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: types.contact }],
+    });
+  }
+  if (typeof args.companyId === "string") {
+    associations.push({
+      to: { id: args.companyId },
+      types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: types.company }],
+    });
+  }
+  if (typeof args.dealId === "string") {
+    associations.push({
+      to: { id: args.dealId },
+      types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: types.deal }],
+    });
+  }
+  return associations;
+}
+
+function unwrapList(value: unknown): Record<string, unknown> {
+  const root = record(value);
+  const candidate = root.list && typeof root.list === "object" && !Array.isArray(root.list)
+    ? record(root.list)
+    : root;
+  if (candidate.listId === undefined) {
+    throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid list record.");
+  }
+  return pick(candidate, listFields);
+}
+
+function unwrapTaskRecord(value: unknown): Record<string, unknown> {
+  const candidate = record(value);
+  if (typeof candidate.id !== "string" || candidate.id.trim().length === 0) {
+    throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid CRM task record.");
+  }
+  if (
+    candidate.properties !== undefined &&
+    (typeof candidate.properties !== "object" || candidate.properties === null || Array.isArray(candidate.properties))
+  ) {
+    throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid CRM task record.");
+  }
+  return pick(candidate, crmObjectFields);
 }
 
 export function hubspotClient(
@@ -88,7 +160,7 @@ export function hubspotClient(
           status,
           "hubspot_request_failed",
           status === 401 || status === 403
-            ? "HubSpot denied access. Check your Private App token scopes (crm.objects.contacts, companies, deals) and reconnect."
+            ? "HubSpot denied access. Check your Private App token scopes (crm.objects.contacts, companies, deals, emails, crm.lists, marketing-email, business-intelligence) and plan tier, then reconnect."
             : status === 429
               ? "HubSpot rate limited this request. Wait before retrying."
               : status === 404
@@ -105,7 +177,7 @@ export function hubspotClient(
 
   async function send(
     path: string,
-    method: "GET" | "POST" | "PATCH" | "DELETE" = "GET",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = "GET",
     body?: unknown,
     query: Record<string, unknown> = {},
   ): Promise<unknown> {
@@ -221,25 +293,7 @@ export function hubspotClient(
         break;
       }
       case "hubspot_create_note": {
-        const associations: Array<{ to: { id: string }; types: Array<{ associationCategory: string; associationTypeId: number }> }> = [];
-        if (typeof args.contactId === "string") {
-          associations.push({
-            to: { id: args.contactId },
-            types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: NOTE_ASSOCIATION_TYPES.contact }],
-          });
-        }
-        if (typeof args.companyId === "string") {
-          associations.push({
-            to: { id: args.companyId },
-            types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: NOTE_ASSOCIATION_TYPES.company }],
-          });
-        }
-        if (typeof args.dealId === "string") {
-          associations.push({
-            to: { id: args.dealId },
-            types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: NOTE_ASSOCIATION_TYPES.deal }],
-          });
-        }
+        const associations = buildAssociations(args, NOTE_ASSOCIATION_TYPES);
         const created = await send("/crm/v3/objects/notes", "POST", {
           properties: {
             hs_note_body: String(args.body),
@@ -248,6 +302,242 @@ export function hubspotClient(
           ...(associations.length > 0 ? { associations } : {}),
         });
         result = pick(created, crmObjectFields);
+        break;
+      }
+      case "hubspot_list_tasks": {
+        const props = Array.isArray(args.properties) && args.properties.length > 0
+          ? (args.properties as string[]).join(",")
+          : DEFAULT_TASK_PROPERTIES.join(",");
+        const value = record(await send("/crm/v3/objects/tasks", "GET", undefined, {
+          limit: args.limit ?? 20,
+          after: args.after,
+          properties: props,
+        }));
+        result = {
+          tasks: asResults(value).map(unwrapTaskRecord),
+          nextAfter: nextCursor(value),
+        };
+        break;
+      }
+      case "hubspot_create_task": {
+        const properties = buildProperties(args, []);
+        properties.hs_timestamp = typeof args.timestamp === "string" ? args.timestamp : new Date().toISOString();
+        properties.hs_task_subject = String(args.subject);
+        properties.hs_task_status = typeof args.status === "string" ? args.status : "NOT_STARTED";
+        properties.hs_task_type = typeof args.type === "string" ? args.type : "TODO";
+        if (typeof args.body === "string") properties.hs_task_body = args.body;
+        if (typeof args.priority === "string") properties.hs_task_priority = args.priority;
+        if (typeof args.ownerId === "string") properties.hubspot_owner_id = args.ownerId;
+        const associations = buildAssociations(args, TASK_ASSOCIATION_TYPES);
+        const created = await send("/crm/v3/objects/tasks", "POST", {
+          properties,
+          ...(associations.length > 0 ? { associations } : {}),
+        });
+        result = unwrapTaskRecord(created);
+        break;
+      }
+      case "hubspot_search_lists": {
+        const value = record(await send("/crm/v3/lists/search", "POST", {
+          ...(typeof args.query === "string" && args.query.length > 0 ? { query: args.query } : {}),
+          ...(typeof args.objectTypeId === "string" ? { objectTypeId: args.objectTypeId } : {}),
+          ...(Array.isArray(args.processingTypes) && args.processingTypes.length > 0 ? { processingTypes: args.processingTypes } : {}),
+          count: args.count ?? 20,
+          offset: args.offset ?? 0,
+        }));
+        if (!Array.isArray(value.lists)) {
+          throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid CRM lists search response.");
+        }
+        result = {
+          lists: value.lists.map(item => pick(item, listFields)),
+          offset: typeof value.offset === "number" ? value.offset : 0,
+          hasMore: Boolean(value.hasMore),
+          total: typeof value.total === "number" ? value.total : undefined,
+        };
+        break;
+      }
+      case "hubspot_get_list": {
+        const listId = String(args.listId);
+        result = unwrapList(await send(`/crm/v3/lists/${encodeURIComponent(listId)}`));
+        break;
+      }
+      case "hubspot_get_list_memberships": {
+        const listId = String(args.listId);
+        const value = record(await send(`/crm/v3/lists/${encodeURIComponent(listId)}/memberships`, "GET", undefined, {
+          limit: args.limit ?? 20,
+          after: args.after,
+        }));
+        result = {
+          listId,
+          memberships: asResults(value).map(item => pick(item, listMembershipFields)),
+          nextAfter: nextCursor(value),
+        };
+        break;
+      }
+      case "hubspot_create_list": {
+        const created = await send("/crm/v3/lists", "POST", {
+          name: String(args.name),
+          objectTypeId: typeof args.objectTypeId === "string" ? args.objectTypeId : "0-1",
+          processingType: typeof args.processingType === "string" ? args.processingType : "MANUAL",
+        });
+        result = unwrapList(created);
+        break;
+      }
+      case "hubspot_add_list_members": {
+        const listId = String(args.listId);
+        const value = record(await send(`/crm/v3/lists/${encodeURIComponent(listId)}/memberships/add`, "PUT", args.recordIds));
+        const added = Array.isArray(value.recordsIdsAdded)
+          ? value.recordsIdsAdded
+          : Array.isArray(value.recordIdsAdded)
+            ? value.recordIdsAdded
+            : [];
+        const missing = Array.isArray(value.recordIdsMissing) ? value.recordIdsMissing : [];
+        result = {
+          listId,
+          recordsIdsAdded: added,
+          recordIdsMissing: missing,
+        };
+        break;
+      }
+      case "hubspot_remove_list_members": {
+        const listId = String(args.listId);
+        const value = record(await send(`/crm/v3/lists/${encodeURIComponent(listId)}/memberships/remove`, "PUT", args.recordIds));
+        const removed = Array.isArray(value.recordsIdsRemoved)
+          ? value.recordsIdsRemoved
+          : Array.isArray(value.recordIdsRemoved)
+            ? value.recordIdsRemoved
+            : [];
+        const missing = Array.isArray(value.recordIdsMissing) ? value.recordIdsMissing : [];
+        result = {
+          listId,
+          recordsIdsRemoved: removed,
+          recordIdsMissing: missing,
+        };
+        break;
+      }
+      case "hubspot_list_emails": {
+        const props = Array.isArray(args.properties) && args.properties.length > 0
+          ? (args.properties as string[]).join(",")
+          : DEFAULT_EMAIL_PROPERTIES.join(",");
+        const value = record(await send("/crm/v3/objects/emails", "GET", undefined, {
+          limit: args.limit ?? 20,
+          after: args.after,
+          properties: props,
+        }));
+        result = {
+          emails: asResults(value).map(item => pick(item, crmObjectFields)),
+          nextAfter: nextCursor(value),
+        };
+        break;
+      }
+      case "hubspot_create_email": {
+        const hasText = typeof args.text === "string" && args.text.length > 0;
+        const hasHtml = typeof args.html === "string" && args.html.length > 0;
+        if (!hasText && !hasHtml) {
+          throw failure(422, "hubspot_arguments_invalid", "Provide at least one of text or html for the email body.");
+        }
+        const properties = buildProperties(args, []);
+        properties.hs_timestamp = typeof args.timestamp === "string" ? args.timestamp : new Date().toISOString();
+        properties.hs_email_direction = typeof args.direction === "string" ? args.direction : "EMAIL";
+        properties.hs_email_status = typeof args.status === "string" ? args.status : "SENT";
+        properties.hs_email_subject = String(args.subject);
+        if (hasText) properties.hs_email_text = String(args.text);
+        if (hasHtml) properties.hs_email_html = String(args.html);
+        if (typeof args.ownerId === "string") properties.hubspot_owner_id = args.ownerId;
+        if (typeof args.fromEmail === "string" || typeof args.toEmail === "string") {
+          properties.hs_email_headers = JSON.stringify({
+            ...(typeof args.fromEmail === "string" ? { from: { email: args.fromEmail } } : {}),
+            ...(typeof args.toEmail === "string" ? { to: [{ email: args.toEmail }] } : {}),
+          });
+        }
+        const associations = buildAssociations(args, EMAIL_ASSOCIATION_TYPES);
+        const created = await send("/crm/v3/objects/emails", "POST", {
+          properties,
+          ...(associations.length > 0 ? { associations } : {}),
+        });
+        result = pick(created, crmObjectFields);
+        break;
+      }
+      case "hubspot_send_single_email": {
+        const numericId = Number(args.emailId);
+        const emailId = Number.isSafeInteger(numericId) ? numericId : String(args.emailId);
+        const message: Record<string, unknown> = { to: args.to };
+        if (typeof args.from === "string") message.from = args.from;
+        if (Array.isArray(args.replyTo) && args.replyTo.length > 0) message.replyTo = args.replyTo;
+        if (Array.isArray(args.cc) && args.cc.length > 0) message.cc = args.cc;
+        if (Array.isArray(args.bcc) && args.bcc.length > 0) message.bcc = args.bcc;
+        const sent = await send("/marketing/v4/email/single-send", "POST", {
+          emailId,
+          message,
+          ...(args.contactProperties ? { contactProperties: args.contactProperties } : {}),
+          ...(args.customProperties ? { customProperties: args.customProperties } : {}),
+        });
+        result = pick(sent, singleSendFields);
+        break;
+      }
+      case "hubspot_list_marketing_emails": {
+        const value = record(await send("/marketing/v3/emails", "GET", undefined, {
+          limit: args.limit ?? 20,
+          after: args.after,
+          includeStats: args.includeStats ?? true,
+          state: args.state,
+        }));
+        result = {
+          total: typeof value.total === "number" ? value.total : undefined,
+          emails: asResults(value).map(item => pick(item, marketingEmailFields)),
+          nextAfter: nextCursor(value),
+        };
+        break;
+      }
+      case "hubspot_get_email_statistics": {
+        const emailIds = Array.isArray(args.emailIds) && args.emailIds.length > 0
+          ? (args.emailIds as string[]).join(",")
+          : undefined;
+        const value = record(await send("/marketing/v3/emails/statistics/list", "GET", undefined, {
+          startTimestamp: args.startTimestamp,
+          endTimestamp: args.endTimestamp,
+          emailIds,
+        }));
+        result = pick(value, ["aggregate", "emails"]);
+        break;
+      }
+      case "hubspot_list_email_events": {
+        const value = record(await send("/email/public/v1/events", "GET", undefined, {
+          eventType: args.eventType,
+          recipient: args.recipient,
+          campaignId: args.campaignId,
+          startTimestamp: args.startTimestamp,
+          endTimestamp: args.endTimestamp,
+          limit: args.limit ?? 20,
+          offset: args.offset,
+          excludeFilteredEvents: args.excludeFilteredEvents,
+        }));
+        if (!Array.isArray(value.events)) {
+          throw failure(502, "hubspot_invalid_response", "HubSpot returned an invalid email events response.");
+        }
+        result = {
+          events: value.events.map(item => pick(item, emailEventFields)),
+          hasMore: Boolean(value.hasMore),
+          offset: typeof value.offset === "string" ? value.offset : null,
+        };
+        break;
+      }
+      case "hubspot_list_events": {
+        if (typeof args.objectId === "string" && typeof args.objectType !== "string") {
+          throw failure(422, "hubspot_arguments_invalid", "Provide objectType whenever objectId is specified.");
+        }
+        const value = record(await send("/events/v3/events", "GET", undefined, {
+          objectType: args.objectType,
+          objectId: args.objectId,
+          eventType: args.eventType,
+          occurredAfter: args.occurredAfter,
+          occurredBefore: args.occurredBefore,
+          limit: args.limit ?? 20,
+          after: args.after,
+        }));
+        result = {
+          events: asResults(value).map(item => pick(item, behavioralEventFields)),
+          nextAfter: nextCursor(value),
+        };
         break;
       }
       default:

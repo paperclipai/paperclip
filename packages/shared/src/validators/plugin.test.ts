@@ -40,6 +40,22 @@ describe("plugin capability constants", () => {
   it("exposes each capability once", () => {
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
   });
+
+  it("includes telemetry.events.subscribe and validates manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("telemetry.events.subscribe");
+    const parsed = pluginManifestV1Schema.parse({
+      id: "example.telemetry-sink",
+      apiVersion: 1,
+      version: "0.1.0",
+      displayName: "Telemetry Sink",
+      description: "Receives host telemetry events.",
+      author: "Tests",
+      categories: ["automation"],
+      capabilities: ["telemetry.events.subscribe"],
+      entrypoints: { worker: "./dist/worker.js" },
+    });
+    expect(parsed.capabilities).toEqual(["telemetry.events.subscribe"]);
+  });
 });
 
 describe("plugin manifest validators", () => {
@@ -349,6 +365,37 @@ describe("plugin UI slot validators", () => {
     if (parsed.success) return;
     expect(parsed.error.issues.some((issue) => issue.message.includes("reserved by the host"))).toBe(true);
   });
+
+  it("accepts mountScope on appShellOverlay slots and rejects it on other slot types", () => {
+    const sessionSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "runtime-analytics",
+      displayName: "Analytics",
+      exportName: "AnalyticsRuntime",
+      mountScope: "session",
+    });
+    expect(sessionSlot.mountScope).toBe("session");
+
+    const shellSlot = pluginUiSlotDeclarationSchema.parse({
+      type: "appShellOverlay",
+      id: "support-chat",
+      displayName: "Support",
+      exportName: "SupportChat",
+      mountScope: "shell",
+    });
+    expect(shellSlot.mountScope).toBe("shell");
+
+    const invalid = pluginUiSlotDeclarationSchema.safeParse({
+      type: "sidebar",
+      id: "bad-scope",
+      displayName: "Bad Scope",
+      exportName: "BadScope",
+      mountScope: "session",
+    });
+    expect(invalid.success).toBe(false);
+    if (invalid.success) return;
+    expect(invalid.error.issues[0]?.message).toBe("mountScope is only supported for appShellOverlay slots");
+  });
 });
 
 describe("sandbox provider capability declaration validators", () => {
@@ -657,6 +704,16 @@ describe("supported adapters", () => {
   });
 });
 
+it("negotiates skill archives only for task drivers implementing version one", () => {
+  const driver = { kind: "environment_driver", supportsTasks: true, runtimeSkillPackagesVersion: 1 };
+  const accepts = (overrides: Record<string, unknown>) =>
+    pluginManifestV1Schema.safeParse(buildSandboxProviderManifest({ ...driver, ...overrides })).success;
+  expect(accepts({})).toBe(true);
+  expect(accepts({ supportsTasks: false })).toBe(false);
+  expect(accepts({ runtimeSkillPackagesVersion: 2 })).toBe(true);
+  expect(accepts({ runtimeSkillPackagesVersion: 3 })).toBe(false);
+});
+
 describe("warm adapters", () => {
   const taskDriver = { kind: "environment_driver", supportsTasks: true, warmTaskVersion: 1 };
   const accepts = (driver: Record<string, unknown>) => pluginManifestV1Schema.safeParse(buildSandboxProviderManifest(driver)).success;
@@ -670,5 +727,105 @@ describe("warm adapters", () => {
     const supportedAdapters = ["antigravity_runtime", "acme_runtime"];
     expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["acme_runtime"] })).toBe(true);
     expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["antigravity"] })).toBe(false);
+  });
+});
+
+describe("webhooks.broker.provide capability", () => {
+  const baseBrokerManifest = {
+    id: "example.webhook-broker",
+    apiVersion: 1 as const,
+    version: "1.0.0",
+    displayName: "Webhook Broker",
+    description: "Generic webhook broker plugin",
+    author: "Tests",
+    categories: ["connector" as const],
+    capabilities: ["webhooks.broker.provide" as const],
+    entrypoints: { worker: "dist/worker.js" },
+  };
+
+  it("accepts webhooks.broker.provide capability with or without webhookBroker channel declaration", () => {
+    expect(pluginManifestV1Schema.safeParse(baseBrokerManifest).success).toBe(true);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-forms", "github-app", "photon-receiver"] },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("requires webhooks.broker.provide when webhookBroker is declared and rejects duplicate or unknown channels", () => {
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        capabilities: ["http.outbound"],
+        webhookBroker: { channels: ["slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["unknown-channel"] },
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("mcp.broker.provide capability", () => {
+  it("includes mcp.broker.provide in PLUGIN_CAPABILITIES and accepts manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("mcp.broker.provide");
+    expect(
+      pluginManifestV1Schema.safeParse({
+        id: "example.mcp-broker",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "MCP Broker",
+        description: "Generic MCP broker plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["mcp.broker.provide"],
+        entrypoints: { worker: "dist/worker.js" },
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("ai.trial.provide capability and trial UI slots", () => {
+  it("includes ai.trial.provide in PLUGIN_CAPABILITIES and accepts manifests declaring it with trial UI slots", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("ai.trial.provide");
+    expect(
+      pluginManifestV1Schema.safeParse({
+        id: "example.trial-provider",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Managed Trial Provider",
+        description: "Generic managed trial inference plugin",
+        author: "Tests",
+        categories: ["connector", "ui"],
+        capabilities: ["ai.trial.provide", "ui.action.register"],
+        entrypoints: { worker: "dist/worker.js", ui: "dist/ui" },
+        ui: {
+          slots: [
+            {
+              type: "trialBlockedBanner",
+              id: "trial-blocked-banner",
+              displayName: "Trial Blocked Banner",
+              exportName: "TrialBlockedBanner",
+            },
+            {
+              type: "trialGateOverlay",
+              id: "trial-gate-overlay",
+              displayName: "Trial Gate Overlay",
+              exportName: "TrialGateOverlay",
+            },
+          ],
+        },
+      }).success,
+    ).toBe(true);
   });
 });

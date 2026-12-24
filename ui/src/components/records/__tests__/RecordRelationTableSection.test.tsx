@@ -794,4 +794,186 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
   });
+
+  it("forwards AbortSignal to getDatabase and queryRecords and aborts in-flight requests on unmount", async () => {
+    let dbSignal: AbortSignal | undefined;
+    let querySignal: AbortSignal | undefined;
+
+    mockRecordsApi.getDatabase.mockImplementation(
+      (_companyId: string, _dbRef: string, params?: { signal?: AbortSignal }) => {
+        dbSignal = params?.signal;
+        return Promise.resolve(WAVES_DATABASE);
+      },
+    );
+    mockRecordsApi.queryRecords.mockImplementation(
+      (_companyId: string, _dbRef: string, _body: unknown, options?: { signal?: AbortSignal }) => {
+        querySignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    const freshClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={freshClient}>
+          <MemoryRouter>
+            <RecordRelationTableSection
+              companyId="company-1"
+              record={CAMPAIGN_RECORD}
+              column={CAMPAIGN_COLUMNS[1]!}
+              items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+              onLink={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(querySignal).toBeInstanceOf(AbortSignal);
+    });
+
+    expect(dbSignal).toBeInstanceOf(AbortSignal);
+    expect(querySignal?.aborted).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    expect(querySignal?.aborted).toBe(true);
+  });
+
+  it("links the relation section header to the target database filtered by the parent record", async () => {
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+        onLink={vi.fn()}
+      />,
+    );
+
+    const headerLink = container.querySelector("h3 a") as HTMLAnchorElement | null;
+    expect(headerLink).not.toBeNull();
+    const href = headerLink!.getAttribute("href") ?? "";
+    const parsed = new URL(href, "https://example.test");
+    expect(parsed.pathname).toBe("/PAP/records/marketing/waves");
+    expect(parsed.searchParams.getAll("filter")).toEqual([
+      `campaign:eq:${CAMPAIGN_RECORD.id}`,
+    ]);
+  });
+
+  it("falls back to pairedColumnId when pairedColumnKey is absent on the relation header link", async () => {
+    const columnWithoutPairedKey: RecordColumn = {
+      ...CAMPAIGN_COLUMNS[1]!,
+      pairedColumnKey: null,
+    };
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={columnWithoutPairedKey}
+        items={[]}
+        onLink={vi.fn()}
+      />,
+    );
+
+    const headerLink = container.querySelector("h3 a") as HTMLAnchorElement | null;
+    expect(headerLink).not.toBeNull();
+    const parsed = new URL(headerLink!.getAttribute("href") ?? "", "https://example.test");
+    expect(parsed.pathname).toBe("/PAP/records/marketing/waves");
+    expect(parsed.searchParams.getAll("filter")).toEqual([
+      `col-wave-campaign:eq:${CAMPAIGN_RECORD.id}`,
+    ]);
+  });
+
+  it("keeps existing relation rows visible without flashing skeletons when a new relation is added", async () => {
+    let resolveUpdatedQuery!: (value: { records: CompanyRecord[]; nextCursor: string | null }) => void;
+    mockRecordsApi.queryRecords
+      .mockResolvedValueOnce({ records: WAVE_RECORDS, nextCursor: null })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUpdatedQuery = resolve;
+          }),
+      );
+
+    const initialItems = CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? [];
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={initialItems}
+        onLink={vi.fn()}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Wave 1: Launch Day");
+      expect(container.textContent).toContain("D+0");
+    });
+
+    // A second linked record arrives, changing visibleIdSignature while the new query is in flight.
+    const nextItems = [
+      ...initialItems,
+      { id: "rec-wave-2", recordKey: "wave-2", title: "Wave 2: Follow-up" },
+    ];
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={nextItems}
+        onLink={vi.fn()}
+      />,
+    );
+
+    // Must keep Wave 1's hydrated property cells rendered rather than flashing back to empty fallback rows.
+    expect(container.textContent).toContain("Wave 1: Launch Day");
+    expect(container.textContent).toContain("D+0");
+
+    await act(async () => {
+      resolveUpdatedQuery({
+        records: [
+          ...WAVE_RECORDS,
+          {
+            ...WAVE_RECORDS[0]!,
+            id: "rec-wave-2",
+            recordKey: "wave-2",
+            title: "Wave 2: Follow-up",
+            properties: { window: "D+7" },
+            rawValues: { "col-wave-window": "D+7" },
+          },
+        ],
+        nextCursor: null,
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Wave 2: Follow-up");
+    });
+
+    // Privatizing all relations must immediately drop retained rows and image candidates.
+    const onImages = vi.fn();
+    await render(
+      <RecordRelationTableSection
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        column={CAMPAIGN_COLUMNS[1]!}
+        items={[
+          { id: "rec-wave-1", recordKey: null, title: "Private record", redacted: true },
+        ]}
+        onLink={vi.fn()}
+        onRelatedImageCandidatesChange={onImages}
+      />,
+    );
+
+    expect(container.textContent).not.toContain("Wave 1: Launch Day");
+    expect(container.textContent).not.toContain("D+0");
+    expect(onImages).toHaveBeenCalledWith("col-camp-waves", []);
+  });
 });

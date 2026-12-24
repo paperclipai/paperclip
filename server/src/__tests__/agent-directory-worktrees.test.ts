@@ -136,6 +136,29 @@ describe.skipIf(!support.supported)("Git worktrees in the folder of an agent", (
     expect(run.notices).toEqual([expect.stringContaining('"project/.git/hooks"')]);
   }, 60_000);
 
+  it.each((["sandbox", "ssh"] as const).flatMap((transport) => ["before the run", "also in the run"].map((when) => ({ transport, when }))))("save changes in a folder that is read-only $when ($transport)", async ({ transport, when }) => {
+    const locked = path.join(root, "library/locked");
+    await fs.mkdir(locked, { recursive: true });
+    for (const name of ["changed", "deleted"]) await fs.writeFile(path.join(locked, name), "before");
+    await fs.chmod(locked, 0o555);
+    const run = await start(transport);
+    const directory = path.join(run.directory, "library/locked");
+    await fs.chmod(directory, 0o755);
+    await fs.writeFile(path.join(directory, "changed"), "after");
+    await fs.writeFile(path.join(directory, "added"), "after");
+    await fs.rm(path.join(directory, "deleted"));
+    if (when === "also in the run") await fs.chmod(directory, 0o555);
+    await fs.writeFile(path.join(run.directory, "zebra.txt"), "after");
+    await run.save();
+    expect((await fs.readdir(locked)).sort()).toEqual(["added", "changed"]);
+    for (const file of [path.join(locked, "changed"), path.join(locked, "added"), path.join(root, "zebra.txt")]) expect(await fs.readFile(file, "utf8")).toBe("after");
+    expect((await fs.stat(locked)).mode & 0o777).toBe(0o555);
+    expect(run.notices).toEqual([]);
+    expect((await execute("find", [home, "-name", "zebra.txt", "-not", "-path", `${run.remoteCwd}/*`])).stdout.trim().split("\n")).toEqual([path.join(root, "zebra.txt")]);
+    const second = await start(transport);
+    expect(await fs.readFile(path.join(second.directory, "library/locked/changed"), "utf8")).toBe("after");
+  }, 60_000);
+
   it.each((["sandbox", "ssh"] as const).flatMap((transport) => (["file", "folder"] as const).map((kind) => ({ transport, kind }))))("do not stop a start when a path $kind is read-only ($transport)", async ({ transport, kind }) => {
     const pathOf = (directory: string, name: string) => path.join(directory, `project/.git/worktrees/${name}/gitdir`);
     for (const name of ["first", "second"]) {

@@ -116,7 +116,12 @@ const agentInstructionsSvc = {
 
 const instanceSettingsSvc = {
   get: vi.fn(async () => ({ general: {}, experimental: {}, defaultEnvironmentId: null })),
-  getExperimental: vi.fn(async (): Promise<{ enableNativeRunner: boolean; enableOpenAiDot?: boolean }> => ({ enableNativeRunner: false })),
+  getGeneral: vi.fn(async (): Promise<{ executionMode?: string }> => ({ executionMode: "local" })),
+  getExperimental: vi.fn(async (): Promise<{ enableNativeRunner: boolean; enableOpenAiDot?: boolean; enableManagedSandboxOnly?: boolean }> => ({ enableNativeRunner: false })),
+};
+
+const environmentSvc = {
+  getById: vi.fn(async (_id: string): Promise<{ id: string; driver: string } | null> => null),
 };
 
 const managedAgentProfileSvc = {
@@ -192,6 +197,10 @@ vi.mock("../services/agent-instructions.js", () => ({
 
 vi.mock("../services/instance-settings.js", () => ({
   instanceSettingsService: () => instanceSettingsSvc,
+}));
+
+vi.mock("../services/environments.js", () => ({
+  environmentService: () => environmentSvc,
 }));
 
 vi.mock("../services/managed-agent-profiles.js", () => ({
@@ -6223,16 +6232,59 @@ describe("company portability", () => {
     instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: false });
     await expect(portability.importBundle(input, "user-1")).rejects.toMatchObject({ status: 422, details: { code: "paperclip_runner_dot_disabled" } });
     expect(agentSvc.create).not.toHaveBeenCalled();
-    instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: false, enableOpenAiDot: true });
-    await expect(portability.importBundle({ ...input, adapterOverrides: { claudecoder: { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.4" } } } }, "user-1"))
-      .rejects.toMatchObject({ status: 422, details: { code: "paperclip_runner_rollout_disabled" } });
-    expect(agentSvc.create).not.toHaveBeenCalled();
+    instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: true });
     await portability.importBundle(input, "user-1");
     expect(agentSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({ adapterType: "paperclip_runner", adapterConfig: expect.objectContaining({ provider: "openai_dot", allowUnmeteredProvider: true }) }), { createdByUserId: "user-1" });
     const createdConfig = agentSvc.create.mock.calls[0]![1].adapterConfig;
     expect(createdConfig.dotBindingId).toBeUndefined();
     const { resolvePaperclipRunnerProviderProfile } = await import("../services/native-runtime/provider-profile.js");
     expect(() => resolvePaperclipRunnerProviderProfile(createdConfig)).toThrow(expect.objectContaining({ code: "paperclip_runner_dot_config_invalid" }));
+  });
+
+  it("rejects importing a Dot agent with dotWorkspaceAccess=true on managed-only, Kubernetes-forced, or sandbox targets", async () => {
+    const portability = companyPortabilityService({} as any);
+    const exported = await portability.exportBundle("company-1", { include: { company: false, agents: true, projects: false, issues: false } });
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({ id: "agent-created", ...input }));
+    const input = {
+      source: { type: "inline" as const, rootPath: exported.rootPath, files: exported.files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: "company-1" },
+      agents: "all" as const, collisionStrategy: "rename" as const,
+      adapterOverrides: {
+        claudecoder: {
+          adapterType: "paperclip_runner",
+          adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true, lifecycleMode: "per_turn", dotWorkspaceAccess: true },
+        },
+      },
+    };
+    try {
+      instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: true, enableManagedSandboxOnly: true });
+      await expect(portability.importBundle(input, "user-1")).rejects.toMatchObject({ status: 422, details: { code: "dot_workspace" } });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+
+      instanceSettingsSvc.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableOpenAiDot: true, enableManagedSandboxOnly: false });
+      instanceSettingsSvc.getGeneral.mockResolvedValue({ executionMode: "kubernetes" });
+      await expect(portability.importBundle(input, "user-1")).rejects.toMatchObject({ status: 422, details: { code: "dot_workspace" } });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+
+      instanceSettingsSvc.getGeneral.mockResolvedValue({ executionMode: "local" });
+      instanceSettingsSvc.get.mockResolvedValue({ general: {}, experimental: {}, defaultEnvironmentId: "sandbox-1" } as never);
+      environmentSvc.getById.mockResolvedValue({ id: "sandbox-1", driver: "sandbox" });
+      await expect(portability.importBundle(input, "user-1")).rejects.toMatchObject({ status: 422, details: { code: "dot_workspace" } });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+
+      instanceSettingsSvc.get.mockResolvedValue({ general: {}, experimental: {}, defaultEnvironmentId: null });
+      await portability.importBundle(input, "user-1");
+      expect(agentSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+        adapterType: "paperclip_runner",
+        adapterConfig: expect.objectContaining({ provider: "openai_dot", dotWorkspaceAccess: true }),
+      }), { createdByUserId: "user-1" });
+    } finally {
+      instanceSettingsSvc.get.mockResolvedValue({ general: {}, experimental: {}, defaultEnvironmentId: null });
+      instanceSettingsSvc.getGeneral.mockResolvedValue({ executionMode: "local" });
+      environmentSvc.getById.mockResolvedValue(null);
+    }
   });
 
   it("imports qualified Grok without the experimental flag and preserves its model and effort", async () => {

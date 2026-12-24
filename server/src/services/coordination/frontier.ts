@@ -37,6 +37,8 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { shouldRedactQuarantinedRecordForActor } from "../records/trust-policy.js";
+import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { assertBatchKeysAcyclic, assertResolvedIssueGraphAcyclicInTx } from "./canonical-record.js";
 import {
   assertCoordinatedTaskItemAuthorizedInTx,
@@ -44,6 +46,7 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
+import { loadCoordinatedTaskTrustContextInTx, resolveCoordinatedTaskCreateTrustFields } from "./task-trust.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
@@ -167,6 +170,7 @@ export async function inspectWorkFrontier(
               recKey: records.recordKey,
               recTitle: records.title,
               recDocId: records.documentId,
+              recSourceTrust: records.sourceTrust,
               dbId: recordDatabases.id,
               dbPath: recordDatabases.path,
             })
@@ -190,6 +194,7 @@ export async function inspectWorkFrontier(
       recKey: string | null;
       recTitle: string;
       recDocId: string | null;
+      recSourceTrust: typeof records.$inferSelect.sourceTrust;
       dbId: string;
       dbPath: string;
     }> = [];
@@ -342,6 +347,9 @@ export async function inspectWorkFrontier(
 
     for (const item of evaluatedRows) {
       const { rr, req } = item;
+      const redactRecord = shouldRedactQuarantinedRecordForActor(item.recSourceTrust, actor);
+      const displayRecordTitle = redactRecord ? LOW_TRUST_QUARANTINED_BODY : item.recTitle;
+      const displayRecordKey = redactRecord ? null : item.recKey;
       if (rr.cachedOutcome === "unmet") {
         unmetRequirements += 1;
       } else {
@@ -365,7 +373,7 @@ export async function inspectWorkFrontier(
           requirementId: req.id,
           requirementTitle: req.title,
           recordId: item.recId,
-          recordTitle: item.recTitle,
+          recordTitle: displayRecordTitle,
           databaseId: item.dbId,
           databasePath: item.dbPath,
           reviewerKind: req.reviewConfig?.reviewerKind ?? "human",
@@ -376,7 +384,11 @@ export async function inspectWorkFrontier(
           requestedAt: (rr.reviewRequestedAt ?? rr.updatedAt).toISOString(),
           requestedByAgentId: rr.reviewRequestedByAgentId ?? null,
           requestedByUserId: rr.reviewRequestedByUserId ?? null,
-          note: rr.lastReviewNote ?? null,
+          note: redactRecord
+            ? rr.lastReviewNote
+              ? LOW_TRUST_QUARANTINED_BODY
+              : null
+            : (rr.lastReviewNote ?? null),
           unblocksTaskIds: blockedTasksByRrId.get(rr.id) ?? [],
           unblocksRequirementCount: (downstreamByRrId.get(rr.id) ?? []).length,
         });
@@ -390,7 +402,7 @@ export async function inspectWorkFrontier(
 
       const horizonDepth = computeHorizonDepth(rr.id);
       if (query.depth !== "all" && horizonDepth > query.depth) {
-        deeperHorizonTitles.push(`${req.title} (${item.recTitle})`);
+        deeperHorizonTitles.push(`${req.title} (${displayRecordTitle})`);
         continue;
       }
 
@@ -402,15 +414,23 @@ export async function inspectWorkFrontier(
         kind: req.kind,
         strength: req.strength,
         recordId: item.recId,
-        recordKey: item.recKey,
-        recordTitle: item.recTitle,
+        recordKey: displayRecordKey,
+        recordTitle: displayRecordTitle,
         databaseId: item.dbId,
         databasePath: item.dbPath,
         outcome: rr.cachedOutcome,
         reviewPhase: effectivePhase,
         isStaleReview: rr.cachedIsStaleReview,
-        reason: rr.cachedReason ?? "",
-        lastReviewNote: rr.lastReviewNote ?? null,
+        reason: redactRecord
+          ? rr.cachedReason
+            ? LOW_TRUST_QUARANTINED_BODY
+            : ""
+          : (rr.cachedReason ?? ""),
+        lastReviewNote: redactRecord
+          ? rr.lastReviewNote
+            ? LOW_TRUST_QUARANTINED_BODY
+            : null
+          : (rr.lastReviewNote ?? null),
         horizonDepth,
         upstreamRecordRequirementIds: upstreamByRrId.get(rr.id) ?? [],
         openFulfillingTaskIds: openTasks,
@@ -490,6 +510,7 @@ export async function inspectWorkFrontier(
               issueId: recordIssueLinks.issueId,
               recordId: records.id,
               recordTitle: records.title,
+              sourceTrust: records.sourceTrust,
               databaseId: records.databaseId,
             })
             .from(recordIssueLinks)
@@ -517,6 +538,7 @@ export async function inspectWorkFrontier(
               issueId: issueRequirementLinks.issueId,
               reqTitle: requirements.title,
               recTitle: records.title,
+              sourceTrust: records.sourceTrust,
               databaseId: records.databaseId,
               outcome: recordRequirements.cachedOutcome,
             })
@@ -559,7 +581,10 @@ export async function inspectWorkFrontier(
         for (const r of linkedRecRows) {
           if (!readableTaskDbIds.has(r.databaseId)) continue;
           const list = recsByIssue.get(r.issueId) ?? [];
-          list.push({ id: r.recordId, title: r.recordTitle });
+          const displayTitle = shouldRedactQuarantinedRecordForActor(r.sourceTrust, actor)
+            ? LOW_TRUST_QUARANTINED_BODY
+            : r.recordTitle;
+          list.push({ id: r.recordId, title: displayTitle });
           recsByIssue.set(r.issueId, list);
         }
 
@@ -578,8 +603,11 @@ export async function inspectWorkFrontier(
         for (const rb of reqBlockerRows) {
           if (rb.outcome === "unmet") {
             const list = waitingByIssue.get(rb.issueId) ?? [];
+            const displayRecTitle = shouldRedactQuarantinedRecordForActor(rb.sourceTrust, actor)
+              ? LOW_TRUST_QUARANTINED_BODY
+              : rb.recTitle;
             const label = readableTaskDbIds.has(rb.databaseId)
-              ? `Waiting on ${rb.reqTitle} (${rb.recTitle})`
+              ? `Waiting on ${rb.reqTitle} (${displayRecTitle})`
               : "Waiting on prerequisite requirement";
             list.push(label);
             waitingByIssue.set(rb.issueId, list);
@@ -685,6 +713,7 @@ export async function createCoordinatedTasks(
 
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
+    const taskTrustContext = await loadCoordinatedTaskTrustContextInTx(tx, companyId, actor, input.tasks);
     const results: Array<{
       result: CreatedCoordinatedTaskResult;
       blockedByKeys: string[];
@@ -775,9 +804,11 @@ export async function createCoordinatedTasks(
         }
       }
 
+      const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
       const createdIssue = await issuesSvc.create(
         companyId,
         {
+          ...(trustCreateFields ?? {}),
           title: item.title,
           description: item.description ?? null,
           status: item.status ?? "todo",

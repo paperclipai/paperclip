@@ -9,7 +9,6 @@ import { coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention
 import { queryKeys } from "@/lib/queryKeys";
 import { useAttentionBadge } from "@/hooks/useAttentionViews";
 import { isAttentionFeedLocation, isAttentionSurfaceLocation } from "@/lib/live-invalidation-policy";
-import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { WhatNeedsMe } from "@/pages/WhatNeedsMe";
@@ -103,6 +102,7 @@ vi.mock("@/api/decisions", () => ({
   decisionsApi: { list: vi.fn(async () => []) },
 }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
   useReducedMotion: () => true,
   motion: {
@@ -319,30 +319,6 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     });
   }
 
-  function startRecorder(nowMs: () => number) {
-    let frames: Array<() => void> = [];
-    const ended: PageLoadMeasurement[] = [];
-    const recorder = createPageLoadRecorder({
-      now: nowMs,
-      requestFrame: (cb) => frames.push(cb),
-      cancelFrame: () => { frames = []; },
-      setTimer: () => 0,
-      clearTimer: () => {},
-      isDocumentHidden: () => false,
-      hasPendingPrimaryData: () => true,
-      readGates: readPageContentGates,
-    });
-    recorder.attachSink({ begin: () => {}, end: (measurement) => ended.push(measurement) });
-    const flushFrames = (count = 3) => {
-      for (let i = 0; i < count; i++) {
-        const due = frames;
-        frames = [];
-        for (const cb of due) cb();
-      }
-    };
-    return { recorder, ended, flushFrames };
-  }
-
   it("renders 25 hydrated interaction cards and opens the plan review side panel with zero listInteractions N+1 calls and zero Loading decision spinners", async () => {
     const items = Array.from({ length: 25 }, (_, i) => buildAttentionCard(i + 1, i === 0));
     mocks.attentionList.mockResolvedValue({
@@ -369,10 +345,10 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     expect(mocks.listInteractions).not.toHaveBeenCalled();
 
     // Opening the plan review panel beside card 1 also reuses item.interaction with zero listInteractions calls.
-    const openPlanButton = container.querySelector<HTMLButtonElement>('button[aria-label*="Open Plan"]');
-    expect(openPlanButton).not.toBeNull();
+    const openPlanLink = container.querySelector<HTMLAnchorElement>('a[aria-label*="Open Plan"]');
+    expect(openPlanLink).not.toBeNull();
     await act(async () => {
-      openPlanButton!.click();
+      openPlanLink!.click();
     });
     await flush();
 
@@ -424,11 +400,6 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       () => new Promise((resolve) => { resolveHistory = resolve; }),
     );
 
-    const { recorder, ended, flushFrames } = startRecorder(() => now);
-    recorder.begin({ routeTemplate: "/:companyPrefix/decisions", loadType: "hard", startTime: 0 });
-
-    // Pre-seed a completed history query for a DIFFERENT scope/filter to prove
-    // readiness waits on DecisionHistoryPanel's active query, not an arbitrary cached entry.
     client.setQueryData(
       ["attention", "company-1", "history", { search: "older", outcome: "", agentId: "", projectId: "", sort: "newest", scope: "all" }],
       { pages: [{ items: [], nextCursor: null }], pageParams: [undefined] },
@@ -445,7 +416,6 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     });
     await flush();
 
-    // Neither the full attention feed nor the duplicate 100-item recent-history query fires on ?folder=history.
     expect(mocks.attentionList).not.toHaveBeenCalled();
     expect(mocks.attentionHistory).toHaveBeenCalledTimes(1);
     expect(mocks.attentionHistory.mock.calls[0]?.[1]).toMatchObject({ limit: 40 });
@@ -454,28 +424,29 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       const next = rafQueue.splice(0);
       for (const cb of next) cb(now);
     }
-    flushFrames(3);
-    expect(ended).toHaveLength(0);
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
 
     await act(async () => {
       resolveHistory({ items: [], nextCursor: null });
     });
     await flush();
 
-    // Waiting tab badge shows summary's waitingCount even though feed was never fetched.
-    const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((btn) =>
-      btn.textContent?.startsWith("Waiting"),
+    const waitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) =>
+      link.textContent?.startsWith("Waiting"),
     );
-    expect(waitingTab?.textContent).toBe("Waiting · 4");
+    expect(waitingTab?.querySelector('[data-slot="badge"]')?.textContent).toBe("4");
 
     now = 360;
     while (rafQueue.length > 0) {
       const next = rafQueue.splice(0);
       for (const cb of next) cb(now);
     }
-    flushFrames(3);
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({ outcome: "ready", readySignal: "content" });
+    expect(readPageContentGates()).toMatchObject({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
+    });
+    expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
 
     // Now visit /decisions with cached summary counts while feed is still loading: tab badge renders immediately.
     await act(async () => root.unmount());
@@ -503,10 +474,10 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     });
     await flush();
 
-    const loadingWaitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((btn) =>
-      btn.textContent?.startsWith("Waiting"),
+    const loadingWaitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) =>
+      link.textContent?.startsWith("Waiting"),
     );
-    expect(loadingWaitingTab?.textContent).toBe("Waiting · 4");
+    expect(loadingWaitingTab?.querySelector('[data-slot="badge"]')?.textContent).toBe("4");
   });
 
   it("passes initialInteraction through ClassicWhatNeedsMe AttentionQueueRow with zero listInteractions calls and signals page content readiness", async () => {
@@ -532,9 +503,6 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     mocks.agentsList.mockImplementation(never);
     mocks.userDirectory.mockImplementation(never);
 
-    const { recorder, ended, flushFrames } = startRecorder(() => now);
-    recorder.begin({ routeTemplate: "/:companyPrefix/decisions", loadType: "hard", startTime: 0 });
-
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -547,11 +515,9 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     await flush();
     await flush();
 
-    // ClassicWhatNeedsMe auto-expands the first inline-resolvable row on initial load.
     expect(container.querySelector(`[data-testid="hydrated-card-${card.subject.id}"]`)).not.toBeNull();
     expect(container.textContent).not.toContain("Loading decision…");
     expect(mocks.listInteractions).not.toHaveBeenCalled();
-    // Default view="mine" with no date bounds shares one attentionApi.list request with useAttentionBadge.
     expect(mocks.attentionList).toHaveBeenCalledTimes(1);
 
     now = 320;
@@ -559,9 +525,12 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       const next = rafQueue.splice(0);
       for (const cb of next) cb(now);
     }
-    flushFrames(3);
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({ outcome: "ready", readySignal: "content" });
+    expect(readPageContentGates()).toMatchObject({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
+    });
+    expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
   });
 
   it("keeps rendered cards visible without flashing Loading decisions during a view switch", async () => {
@@ -771,6 +740,108 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       expect(mocks.attentionHistory).toHaveBeenCalledTimes(3);
       const thirdHistoryParams = mocks.attentionHistory.mock.calls[2]?.[1] as { since?: string };
       expect(Date.parse(thirdHistoryParams.since!)).toBeGreaterThan(Date.parse(secondHistoryParams.since!));
+    } finally {
+      focusManager.setFocused(undefined);
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it("avoids /attention/summary refetches when switching Decisions -> History within 60s and on window focus while keeping invalidation immediate", async () => {
+    let nowMs = Date.parse("2026-12-04T15:00:00.000Z");
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const mineCard = buildAttentionCard(1, false);
+    mocks.attentionList.mockResolvedValue({
+      companyId: "company-1",
+      generatedAt: "2026-12-04T15:00:00.000Z",
+      totalCount: 1,
+      deskBadgeCount: 1,
+      waitingCount: 2,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 1 },
+      countsBySourceKind: {},
+      items: [mineCard],
+      receipts: [],
+    });
+
+    let navigateTo!: ReturnType<typeof useNavigate>;
+    function NavCapture() {
+      navigateTo = useNavigate();
+      return null;
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MemoryRouter initialEntries={["/decisions"]}>
+                <NavCapture />
+                <CoordinatorNeedsYou />
+              </MemoryRouter>
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      nowMs += 15_000;
+      await act(async () => {
+        navigateTo("/decisions?folder=history");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      nowMs += 10_000;
+      await act(async () => {
+        navigateTo("/decisions");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      // Advance 50s (past the old 45s OFF_SURFACE_ATTENTION_SPACING_MS, within 60s staleTime)
+      // and switch to History -> reuses seeded summary with 0x /attention/summary calls.
+      nowMs += 25_000;
+      await act(async () => {
+        navigateTo("/decisions?folder=history");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      // Advance past 60s staleTime and trigger a window focus transition on History ->
+      // refetchOnWindowFocus: false keeps /attention/summary at 0x.
+      nowMs += 15_000;
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(2);
+
+      // Explicit invalidation on History still fetches /attention/summary immediately.
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
+      });
+      await flush();
+      expect(mocks.attentionSummary).toHaveBeenCalledTimes(1);
     } finally {
       focusManager.setFocused(undefined);
       dateNowSpy.mockRestore();

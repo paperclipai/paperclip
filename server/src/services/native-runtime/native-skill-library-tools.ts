@@ -226,12 +226,14 @@ export async function executeSkillLibraryTool(input: {
   }
   const args = parsed.data as z.infer<typeof loadInput>;
   const loadColumns = { ...summaryColumns, metadata: companySkills.metadata };
+  // One visibility condition serves the exact lookup and its slug fallback.
+  const visibility = await access.condition(input.companyId);
   const exact = await input.db.select(loadColumns).from(companySkills).where(and(
-    eq(companySkills.companyId, input.companyId), await access.condition(input.companyId),
+    eq(companySkills.companyId, input.companyId), visibility,
     z.uuid().safeParse(args.skill).success ? eq(companySkills.id, args.skill) : eq(companySkills.key, args.skill),
   )).limit(1);
   const rows = exact.length ? exact : await input.db.select(loadColumns).from(companySkills).where(and(
-    eq(companySkills.companyId, input.companyId), await access.condition(input.companyId), eq(companySkills.slug, args.skill),
+    eq(companySkills.companyId, input.companyId), visibility, eq(companySkills.slug, args.skill),
   )).limit(2);
   const rawSkill = rows.length === 1 ? rows[0] : null;
   if (!rawSkill) return fail("runner_skill_not_found", "Skill not found or its slug is ambiguous. Search skills and use the returned ID.");

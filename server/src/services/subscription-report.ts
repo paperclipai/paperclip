@@ -90,17 +90,16 @@ export async function subscriptionCostReport(db: Db, companyId: string, actor: S
         AND cg.company_id = ${companyId}
         AND cg.kind = 'organization'
         AND cg.status = 'active'
-      LEFT JOIN (
+      LEFT JOIN LATERAL (
         SELECT
-          cgm.grant_id,
-          bool_or(cgm.subject_type = 'user' AND cgm.subject_id = ${actor.userId}) AS has_actor
+          count(*) > 0 AS has_members,
+          coalesce(bool_or(cgm.subject_type = 'user' AND cgm.subject_id = ${actor.userId}), false) AS has_actor
         FROM ${connectionGrantMembers} AS cgm
-        WHERE cgm.company_id = ${companyId}
-        GROUP BY cgm.grant_id
-      ) AS gm
-        ON gm.grant_id = cg.id
+        WHERE cgm.grant_id = cg.id
+          AND cgm.company_id = ${companyId}
+      ) AS gm ON true
       WHERE sc.company_id = ${companyId}
-        AND (gm.grant_id IS NULL OR gm.has_actor)
+        AND (NOT gm.has_members OR gm.has_actor)
     ),
     all_subscriptions AS MATERIALIZED (
       SELECT

@@ -1,10 +1,12 @@
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
+import { documentRevisions, documents, issueDocuments, issues, teams } from "@paperclipai/db";
+import type { AuthorizationActor } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
+import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -15,6 +17,7 @@ import {
   resolveDocumentRestoreSourceTrust,
   resolveDocumentWriteSourceTrust,
 } from "./document-source-trust.js";
+import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -231,13 +234,24 @@ export function documentService(db: Db) {
       return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
     },
 
-    getIssueDocumentByKey: async (issueId: string, rawKey: string) => {
+    getIssueDocumentByKey: async (issueId: string, rawKey: string, options: { companyId?: string } = {}) => {
       const key = normalizeDocumentKey(rawKey);
+      // With companyId the lookup seeks issue_documents_company_issue_key_uq on
+      // its leading column instead of scanning issue_documents.
       const row = await db
         .select(issueDocumentSelect)
         .from(issueDocuments)
-        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
+        .innerJoin(
+          documents,
+          options.companyId
+            ? and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, options.companyId))
+            : eq(issueDocuments.documentId, documents.id),
+        )
+        .where(and(
+          ...(options.companyId ? [eq(issueDocuments.companyId, options.companyId)] : []),
+          eq(issueDocuments.issueId, issueId),
+          eq(issueDocuments.key, key),
+        ))
         .then((rows) => rows[0] ?? null);
       return row ? mapIssueDocumentRow(row, true) : null;
     },
@@ -277,18 +291,24 @@ export function documentService(db: Db) {
         id: documentRevisions.id, companyId: documentRevisions.companyId,
         documentId: documentRevisions.documentId, issueId: issueDocuments.issueId, key: issueDocuments.key,
         revisionNumber: documentRevisions.revisionNumber, title: documentRevisions.title,
-        format: documentRevisions.format, body: documentRevisions.body, changeSummary: documentRevisions.changeSummary,
+        format: documentRevisions.format, body: documentRevisions.body,
+        storageMode: documentRevisions.storageMode, baseRevisionNumber: documentRevisions.baseRevisionNumber,
+        changeSummary: documentRevisions.changeSummary,
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
+        sourceTrust: documents.sourceTrust,
       }).from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .innerJoin(documentRevisions, and(eq(documentRevisions.documentId, documents.id), eq(documentRevisions.companyId, documents.companyId)))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key), eq(documentRevisions.id, revisionId))).limit(1);
-      return revision ? { ...revision, isLatest: revision.latestRevisionId === revision.id } : null;
+      if (!revision) return null;
+      const bodies = await reconstructDocumentRevisionBodiesInTx(db, revision.documentId, [revision]);
+      const { storageMode: _sm, baseRevisionNumber: _brn, ...rest } = revision;
+      return { ...rest, body: bodies.get(revision.id) ?? revision.body, isLatest: revision.latestRevisionId === revision.id };
     },
 
-    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number } = {}) => {
+    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number; companyId?: string } = {}) => {
       const key = normalizeDocumentKey(rawKey);
       const query = db
         .select({
@@ -301,19 +321,32 @@ export function documentService(db: Db) {
           title: documentRevisions.title,
           format: documentRevisions.format,
           body: documentRevisions.body,
+          storageMode: documentRevisions.storageMode,
+          baseRevisionNumber: documentRevisions.baseRevisionNumber,
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
           createdByUserId: documentRevisions.createdByUserId,
           createdByRunId: documentRevisions.createdByRunId,
           createdAt: documentRevisions.createdAt,
+          sourceTrust: documents.sourceTrust,
         })
         .from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .innerJoin(documentRevisions, eq(documentRevisions.documentId, documents.id))
-        .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
+        .where(and(
+          ...(options.companyId ? [eq(issueDocuments.companyId, options.companyId), eq(documents.companyId, options.companyId)] : []),
+          eq(issueDocuments.issueId, issueId),
+          eq(issueDocuments.key, key),
+        ))
         .orderBy(desc(documentRevisions.revisionNumber));
       // Newest first, so a limit keeps the most recent revisions.
-      return options.limit === undefined ? query : query.limit(options.limit);
+      const rows = await (options.limit === undefined ? query : query.limit(options.limit));
+      if (rows.length === 0) return [];
+      const bodies = await reconstructDocumentRevisionBodiesInTx(db, rows[0]!.documentId, rows);
+      return rows.map(({ storageMode: _sm, baseRevisionNumber: _brn, ...row }) => ({
+        ...row,
+        body: bodies.get(row.id) ?? row.body,
+      }));
     },
 
     upsertIssueDocument: async (input: {
@@ -349,7 +382,6 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
-          await notifyStatusCardIssueChange(tx, issue.companyId);
           const now = new Date();
           const existing = await tx
             .select({
@@ -375,7 +407,11 @@ export function documentService(db: Db) {
             })
             .from(issueDocuments)
             .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-            .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key)))
+            .where(and(
+              eq(issueDocuments.companyId, issue.companyId),
+              eq(issueDocuments.issueId, issue.id),
+              eq(issueDocuments.key, key),
+            ))
             .then((rows) => rows[0] ?? null);
 
           await assertAgentInteraction(tx, {
@@ -402,7 +438,7 @@ export function documentService(db: Db) {
                 const issueDocumentKeys = await tx
                   .select({ key: issueDocuments.key })
                   .from(issueDocuments)
-                  .where(eq(issueDocuments.issueId, issue.id));
+                  .where(and(eq(issueDocuments.companyId, issue.companyId), eq(issueDocuments.issueId, issue.id)));
                 const fallbackKey = nextAvailableDocumentKey(key, issueDocumentKeys.map((row) => row.key));
 
                 await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
@@ -736,7 +772,6 @@ export function documentService(db: Db) {
       }
       await db.transaction(async (tx) => {
         for (const companyId of new Set(rows.map(row => row.companyId))) {
-          await notifyStatusCardIssueChange(tx, companyId);
           await notifyIssueRecovery(tx, { companyId });
         }
         await insertRowsInChunks(tx, documents, documentRows);
@@ -783,7 +818,7 @@ export function documentService(db: Db) {
           });
         }
 
-        const revision = await tx
+        const revisionRow = await tx
           .select({
             id: documentRevisions.id,
             companyId: documentRevisions.companyId,
@@ -792,6 +827,8 @@ export function documentService(db: Db) {
             title: documentRevisions.title,
             format: documentRevisions.format,
             body: documentRevisions.body,
+            storageMode: documentRevisions.storageMode,
+            baseRevisionNumber: documentRevisions.baseRevisionNumber,
             createdByAgentId: documentRevisions.createdByAgentId,
             createdByRunId: documentRevisions.createdByRunId,
           })
@@ -799,7 +836,16 @@ export function documentService(db: Db) {
           .where(and(eq(documentRevisions.id, input.revisionId), eq(documentRevisions.documentId, existing.id)))
           .then((rows) => rows[0] ?? null);
 
-        if (!revision) throw notFound("Document revision not found");
+        if (!revisionRow) throw notFound("Document revision not found");
+        const reconstructedBodies = await reconstructDocumentRevisionBodiesInTx(
+          tx as unknown as Db,
+          existing.id,
+          [revisionRow],
+        );
+        const revision = {
+          ...revisionRow,
+          body: reconstructedBodies.get(revisionRow.id) ?? revisionRow.body,
+        };
         await assertAgentInteraction(tx, {
           companyId: existing.companyId, actorAgentId: input.createdByAgentId,
           operation: "edit", issueId: input.issueId, texts: [revision.body, revision.title ?? ""], lock: true,
@@ -840,7 +886,6 @@ export function documentService(db: Db) {
           })
           .returning();
 
-        await notifyStatusCardIssueChange(tx, existing.companyId);
         await tx
           .update(documents)
           .set({
@@ -1013,7 +1058,6 @@ export function documentService(db: Db) {
 
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         await tx.delete(issueDocuments).where(eq(issueDocuments.documentId, existing.id));
-        await notifyStatusCardIssueChange(tx, existing.companyId);
         await tx.delete(documents).where(eq(documents.id, existing.id));
 
         return {
@@ -1022,6 +1066,153 @@ export function documentService(db: Db) {
           latestRevisionId: existing.latestRevisionId ?? null,
         };
       });
+    },
+
+    canActorReadStandaloneDocument: async (
+      companyId: string,
+      doc: Pick<typeof documents.$inferSelect, "id" | "visibility" | "ownerTeamId">,
+      actor?: AuthorizationActor,
+      opts?: { breakGlass?: boolean },
+    ): Promise<boolean> => {
+      if (!actor || doc.visibility !== "private") return true;
+      if (
+        actor.type === "board" &&
+        (actor.source === "local_implicit" ||
+          (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
+      ) {
+        return true;
+      }
+      if (doc.ownerTeamId) {
+        if (actor.type === "agent" && actor.agentId) {
+          const agentTeams = await getActorTeamIds(db, companyId, "agent", actor.agentId);
+          if (agentTeams.includes(doc.ownerTeamId)) {
+            const responsibleUserIds = [
+              ...new Set(
+                [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+                  (id): id is string => Boolean(id),
+                ),
+              ),
+            ];
+            if (responsibleUserIds.length === 0) return true;
+            const respTeamLists = await Promise.all(
+              responsibleUserIds.map((uid) => getActorTeamIds(db, companyId, "user", uid)),
+            );
+            if (respTeamLists.every((list) => list.includes(doc.ownerTeamId!))) {
+              return true;
+            }
+          }
+        } else if (actor.type === "board" && actor.userId) {
+          const userTeams = await getActorTeamIds(db, companyId, "user", actor.userId);
+          if (userTeams.includes(doc.ownerTeamId)) return true;
+        }
+      }
+      if (opts?.breakGlass === true) {
+        await authorizeAndAuditTeamBreakGlass(db, {
+          companyId,
+          teamId: doc.ownerTeamId ?? null,
+          actor,
+          resourceType: "document",
+          resourceId: doc.id,
+        });
+        return true;
+      }
+      return false;
+    },
+
+    createStandaloneDocument: async (input: {
+      companyId: string;
+      title?: string | null;
+      format?: string;
+      body: string;
+      visibility?: "open" | "private";
+      ownerTeamId?: string | null;
+      createdByAgentId?: string | null;
+      createdByUserId?: string | null;
+    }) => {
+      const ownerTeamId = input.ownerTeamId ?? null;
+      let visibility = input.visibility;
+      if (ownerTeamId) {
+        const [ownerTeam] = await db
+          .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, input.companyId),
+              eq(teams.id, ownerTeamId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!ownerTeam) {
+          throw unprocessable("Owner team must be an active team in this company");
+        }
+        if (visibility === undefined) {
+          visibility =
+            ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
+        }
+      }
+      const [created] = await db
+        .insert(documents)
+        .values({
+          companyId: input.companyId,
+          title: input.title ?? null,
+          format: input.format ?? "markdown",
+          latestBody: input.body,
+          latestRevisionNumber: 1,
+          visibility: visibility ?? "open",
+          ownerTeamId,
+          createdByAgentId: input.createdByAgentId ?? null,
+          createdByUserId: input.createdByUserId ?? null,
+          updatedByAgentId: input.createdByAgentId ?? null,
+          updatedByUserId: input.createdByUserId ?? null,
+        })
+        .returning();
+      return created!;
+    },
+
+    getStandaloneDocumentById: async (
+      companyId: string,
+      documentId: string,
+      actor?: AuthorizationActor,
+      opts?: { breakGlass?: boolean },
+    ) => {
+      const [doc] = await db
+        .select()
+        .from(documents)
+        .where(and(eq(documents.companyId, companyId), eq(documents.id, documentId)))
+        .limit(1);
+      if (!doc) return null;
+      const svc = documentService(db);
+      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor, opts))) {
+        return null;
+      }
+      return doc;
+    },
+
+    listStandaloneDocuments: async (
+      companyId: string,
+      actor?: AuthorizationActor,
+      opts?: { breakGlass?: boolean },
+    ) => {
+      const rows = await db
+        .select()
+        .from(documents)
+        .where(
+          and(
+            eq(documents.companyId, companyId),
+            sql`not exists (select 1 from ${issueDocuments} idoc where idoc.document_id = ${documents.id})`,
+          ),
+        )
+        .orderBy(desc(documents.updatedAt), desc(documents.id));
+      if (!actor) return rows;
+      const svc = documentService(db);
+      const visible: Array<typeof documents.$inferSelect> = [];
+      for (const row of rows) {
+        if (await svc.canActorReadStandaloneDocument(companyId, row, actor, opts)) {
+          visible.push(row);
+        }
+      }
+      return visible;
     },
   };
 }

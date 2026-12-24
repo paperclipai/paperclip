@@ -143,10 +143,10 @@ describe("GitHub link preview boundary", () => {
     await provider.resolve(target, scope, new AbortController().signal);
     expect(fetcher.mock.calls.filter(([url]) => url === "https://api.github.com/graphql")).toHaveLength(2);
   });
-  it("assigns 30-minute TTLs to terminal PR states and 5-minute TTLs to active PR states", async () => {
+  it("assigns 24-hour TTL to merged PRs, 2-hour TTL to closed PRs, and 5-minute TTLs to active PR states", async () => {
     for (const [fields, expectedState, expectedMaxAgeMs] of [
-      [{ state: "closed", merged: true }, "merged", 30 * 60_000],
-      [{ state: "closed", merged: false }, "closed", 30 * 60_000],
+      [{ state: "closed", merged: true }, "merged", 24 * 60 * 60_000],
+      [{ state: "closed", merged: false }, "closed", 2 * 60 * 60_000],
       [{ state: "open", draft: false }, "open", 5 * 60_000],
       [{ state: "open", draft: true }, "draft", 5 * 60_000],
       [{ state: "open", mergeable: false }, "conflicts", 5 * 60_000],

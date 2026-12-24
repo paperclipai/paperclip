@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -6,6 +8,7 @@ import {
   agentTaskSessions,
   agents,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
   issues,
@@ -16,6 +19,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../__tests__/helpers/embedded-postgres.js";
 import { captureClientQueries } from "../__tests__/helpers/query-plan.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import {
   applyRunnerGoalPrpEvent,
   isRunnerGoalActionCompleted,
@@ -29,6 +34,52 @@ import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-te
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RUNNER_GOALS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+/**
+ * Wraps a database so that the first awaited `select` whose SQL reads
+ * `heartbeat_runs` rejects with `failure` before it reaches Postgres. Drizzle
+ * reported this shape in production when postgres.js wrote a query to a pooled
+ * socket that the server or a proxy had already closed (`write EPIPE`).
+ */
+function failFirstHeartbeatRunRead(db: ReturnType<typeof createDb>, failure: () => Error) {
+  const state = { failures: 0, armed: true };
+  const wrap = <T extends object>(target: T): T => new Proxy(target, {
+    get(inner, prop) {
+      const value = Reflect.get(inner, prop, inner) as unknown;
+      if (typeof value !== "function") return value;
+      if (prop === "then") {
+        return (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
+          const text = (inner as unknown as { toSQL(): { sql: string } }).toSQL().sql;
+          if (state.armed && text.includes('from "heartbeat_runs"')) {
+            state.armed = false;
+            state.failures += 1;
+            return Promise.reject(failure()).then(resolve, reject);
+          }
+          return (value as (...args: unknown[]) => unknown).call(inner, resolve, reject);
+        };
+      }
+      return (...args: unknown[]) => {
+        const result = (value as (...a: unknown[]) => unknown).apply(inner, args);
+        return result && typeof result === "object" ? wrap(result) : result;
+      };
+    },
+  });
+  const proxied = new Proxy(db, {
+    get(inner, prop) {
+      const value = Reflect.get(inner, prop, inner) as unknown;
+      if (prop === "select" && typeof value === "function") {
+        return (...args: unknown[]) => wrap((value as (...a: unknown[]) => object).apply(inner, args));
+      }
+      return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(inner) : value;
+    },
+  });
+  return { db: proxied, state };
+}
+
+function brokenPooledSocketFailure(): Error {
+  const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+  return new Error('Failed query: select "id" from "heartbeat_runs"', { cause: epipe });
+}
 
 describeEmbeddedPostgres("runner goal service", () => {
   let db!: ReturnType<typeof createDb>;
@@ -45,6 +96,7 @@ describeEmbeddedPostgres("runner goal service", () => {
     await db.delete(issues);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   });
 
@@ -733,5 +785,130 @@ describeEmbeddedPostgres("runner goal service", () => {
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
+  });
+
+  it("skips duplicate issue reads with knownIssue and serves GET /issues/:id/runner-goal without full issue or label queries", async () => {
+    const binding = await seed();
+    const [seededIssue] = await db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, binding.issueId));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      nativeIssueId: binding.issueId,
+      status: "running",
+    });
+    const service = runnerGoalService(db, { enqueueOfflineControl: async () => {} });
+    await service.act(binding.companyId, binding.issueId, {
+      requestId: randomUUID(),
+      agentId: binding.agentId,
+      expectedRevision: 0,
+      action: "create",
+      objective: "Verify single-round knownIssue projection",
+    });
+
+    const connStr = external ?? tempDb!.connectionString;
+    const planDb = createDb(connStr, { maxConnections: 1 });
+    try {
+      const planService = runnerGoalService(planDb);
+      const baseline = await planService.projection(binding.companyId, binding.issueId);
+      const fastAssigned = await captureClientQueries(planDb, () =>
+        planService.projection(binding.companyId, binding.issueId, null, {
+          knownIssue: { id: binding.issueId, companyId: binding.companyId, assigneeAgentId: binding.agentId },
+        }),
+      );
+      expect(fastAssigned.result).toEqual(baseline);
+      expect(fastAssigned.queries).toHaveLength(2);
+      expect(fastAssigned.queries.some((q) => q.query.includes('from "issues"'))).toBe(false);
+
+      const fastUnassigned = await captureClientQueries(planDb, () =>
+        planService.projection(binding.companyId, binding.issueId, null, {
+          knownIssue: { id: binding.issueId, companyId: binding.companyId, assigneeAgentId: null },
+        }),
+      );
+      expect(fastUnassigned.queries).toHaveLength(0);
+      expect(fastUnassigned.result).toMatchObject({
+        issueId: binding.issueId,
+        agentId: null,
+        capability: { availability: "unsupported", reasonCode: "no_agent_selected" },
+      });
+
+      await db.insert(companyMemberships).values({
+        companyId: binding.companyId,
+        principalType: "user",
+        principalId: "goal-viewer",
+        status: "active",
+        membershipRole: "operator",
+      });
+
+      const mountApp = (companyId: string, userId = "goal-viewer") => {
+        const testApp = express();
+        testApp.use(express.json());
+        testApp.use((req, _res, next) => {
+          (req as any).actor = {
+            type: "board",
+            source: "session",
+            userId,
+            companyIds: [companyId],
+            memberships: [{ companyId, status: "active", membershipRole: "operator" }],
+            isInstanceAdmin: false,
+          };
+          next();
+        });
+        testApp.use("/api", issueRoutes(planDb, {} as any, {}));
+        testApp.use(errorHandler);
+        return testApp;
+      };
+
+      const client = mountApp(binding.companyId);
+      const issueQueryCounts: number[] = [];
+      for (const ref of [binding.issueId, seededIssue!.identifier!]) {
+        const routeCaptured = await captureClientQueries(planDb, () =>
+          request(client).get(`/api/issues/${ref}/runner-goal`).expect(200),
+        );
+        expect(routeCaptured.result.body).toEqual(baseline);
+        const sqlText = routeCaptured.queries.map((q) => q.query).join("\n");
+        expect(sqlText).not.toContain('"issue_labels"');
+        expect(sqlText).not.toContain('"description"');
+        expect(sqlText).not.toContain('left join "agents"');
+        issueQueryCounts.push(routeCaptured.queries.filter((q) => q.query.includes('from "issues"')).length);
+      }
+      expect(issueQueryCounts[1]).toBe(issueQueryCounts[0]);
+      await request(client).get(`/api/issues/${randomUUID()}/runner-goal`).expect(404);
+      await request(mountApp(binding.companyId, "no-membership-user")).get(`/api/issues/${seededIssue!.identifier}/runner-goal`).expect(404);
+      await request(mountApp(randomUUID())).get(`/api/issues/${seededIssue!.identifier}/runner-goal`).expect(404);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("replays the read-only goal projection after a write to a broken pooled socket", async () => {
+    // Sentry PAPERCLIP-BACKEND-BY: the active-run lookup failed with `write EPIPE`.
+    const binding = await seed();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      nativeIssueId: binding.issueId,
+      status: "running",
+    });
+    const baseline = await runnerGoalService(db).projection(binding.companyId, binding.issueId);
+    expect(baseline?.activeRunId).toBe(runId);
+    const knownIssue = { id: binding.issueId, companyId: binding.companyId, assigneeAgentId: binding.agentId };
+
+    for (const options of [undefined, { knownIssue }]) {
+      const faulty = failFirstHeartbeatRunRead(db, brokenPooledSocketFailure);
+      const projected = await runnerGoalService(faulty.db as typeof db)
+        .projection(binding.companyId, binding.issueId, null, options);
+      expect(faulty.state.failures).toBe(1);
+      expect(projected).toEqual(baseline);
+    }
+
+    const denied = failFirstHeartbeatRunRead(db, () =>
+      Object.assign(new Error("permission denied for table heartbeat_runs"), { code: "42501" }));
+    await expect(runnerGoalService(denied.db as typeof db).projection(binding.companyId, binding.issueId))
+      .rejects.toThrow("permission denied for table heartbeat_runs");
+    expect(denied.state.failures).toBe(1);
   });
 });
