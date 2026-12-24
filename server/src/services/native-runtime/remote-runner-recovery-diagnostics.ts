@@ -448,6 +448,8 @@ export function formatStoppedPluginTaskStatus(
   ].join("\n");
 }
 
+export const DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS = 1_500;
+
 export async function readStoppedPluginTaskDiagnostics(input: {
   status: StoppedPluginTaskStatusSummary;
   readState: () => Promise<unknown>;
@@ -466,13 +468,14 @@ export async function readStoppedPluginTaskDiagnostics(input: {
   if (input.status.sessionStateAvailable !== true && cleanCompletedExit) {
     return { durableState: "not_retained", exitedDiagnostics: {} };
   }
+  const timeoutMs = input.timeoutMs ?? DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const raw = await (input.timeoutMs !== undefined
+    const raw = await (timeoutMs > 0
       ? Promise.race([
           input.readState(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("read_state_timeout")), input.timeoutMs);
+            timer = setTimeout(() => reject(new Error("read_state_timeout")), timeoutMs);
             timer.unref?.();
           }),
         ])

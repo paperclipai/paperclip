@@ -1859,6 +1859,34 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
 
+  it("bounds stalled read_state diagnostics on reattachment with the short 1500ms timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+        }
+        if (operation.kind === "read_state") {
+          return new Promise(() => {});
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+      await vi.advanceTimersByTimeAsync(1_500);
+      const caught = await pending;
+      expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+      expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=false\ndurableState=not_retained",
+      });
+      expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("records the provider's exit code when a Runner killed mid-turn left no saved state", async () => {
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
