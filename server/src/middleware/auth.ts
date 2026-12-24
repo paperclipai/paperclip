@@ -26,7 +26,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
-import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/run-lifecycle.js";
+import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/terminal-status.js";
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";

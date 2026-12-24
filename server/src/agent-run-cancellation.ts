@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { forbidden } from "./errors.js";
-import { isHeartbeatRunRuntimeStatusActive } from "./services/heartbeat/run-lifecycle.js";
+import { isHeartbeatRunRuntimeStatusActive } from "./services/heartbeat/terminal-status.js";
 
 /** Stop revokes write authority before waiting for the executor to settle.
  * A run that a fresh continuation replaced loses it too: its agent may still
