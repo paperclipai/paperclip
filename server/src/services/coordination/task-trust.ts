@@ -31,7 +31,7 @@ export interface CoordinatedTaskTrustContext {
   run: { companyId: string; executionPolicy: unknown } | null;
   runBoundIssue: { companyId: string; projectId: string | null; executionPolicy: unknown } | null;
   projectPolicyById: Map<string, ProjectPolicyRow>;
-  parentProjectIdByParentId: Map<string, string | null>;
+  parentProjectIdByParentId?: Map<string, string | null>;
 }
 
 export interface CoordinatedTaskCreateTrustFields {

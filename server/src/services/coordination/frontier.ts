@@ -694,7 +694,7 @@ export async function createCoordinatedTasks(
     const precomputedTrustFields = input.tasks.map((item) => {
       const effectiveProjectId =
         item.projectId ??
-        (item.parentId ? (taskTrustContext?.parentProjectIdByParentId.get(item.parentId) ?? null) : null);
+        (item.parentId ? (taskTrustContext?.parentProjectIdByParentId?.get(item.parentId) ?? null) : null);
       const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
       if (trustCreateFields && actor?.actorType === "agent" && actor.agentId) {
         lowTrustCreationBatch.push({

@@ -4378,47 +4378,133 @@ export async function approvalReadSqlCondition(
   } else if (!principal) {
     recordDatabaseReadAllowed = sql<boolean>`false`;
   } else if (principal.type === "agent") {
-    recordDatabaseReadAllowed = sql<boolean>`exists (
-      select 1 from ${recordDatabases} rdb
-      where rdb.id = ${recordDatabaseIdExpr}
-        and rdb.company_id = ${approvals.companyId}
-        and (
-          rdb.access_mode = 'company_open'
-          or exists (
+    const agentMeta = await readOncePerRequest(`approvalAgentMeta:${principal.id}`, async () => {
+      const [row] = await db
+        .select({ companyId: agents.companyId, role: agents.role, permissions: agents.permissions })
+        .from(agents)
+        .where(eq(agents.id, principal.id))
+        .limit(1);
+      return row ?? null;
+    });
+    const isLowTrustAgent = agentMeta ? isAgentLowTrustPreset(agentMeta.companyId, agentMeta.permissions) : false;
+    if (isLowTrustAgent) {
+      recordDatabaseReadAllowed = sql<boolean>`exists (
+        select 1 from ${recordDatabases} rdb
+        where rdb.id = ${recordDatabaseIdExpr}
+          and rdb.company_id = ${approvals.companyId}
+          and exists (
             select 1 from ${recordDatabasePermissions} rdp
             where rdp.company_id = rdb.company_id
               and rdp.database_id = rdb.id
+              and rdp.principal_type = 'agent'
+              and rdp.principal_id = ${principal.id}
               and rdp.can_read = true
-              and (
-                (rdp.principal_type = 'agent' and rdp.principal_id = ${principal.id})
-                or (
-                  rdp.principal_type = 'team'
+          )
+      )`;
+    } else {
+      const candidateRoles = [
+        "*",
+        "agent",
+        ...(agentMeta?.role ? [agentMeta.role.toLowerCase()] : []),
+      ];
+      const candidateRolesSql = sql.join(
+        [...new Set(candidateRoles)].map((role) => sql`${role}`),
+        sql`, `,
+      );
+      recordDatabaseReadAllowed = sql<boolean>`exists (
+        select 1 from ${recordDatabases} rdb
+        where rdb.id = ${recordDatabaseIdExpr}
+          and rdb.company_id = ${approvals.companyId}
+          and (
+            case
+              when exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'agent'
+                  and rdp.principal_id = ${principal.id}
+              ) then exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'agent'
+                  and rdp.principal_id = ${principal.id}
+                  and rdp.can_read = true
+              )
+              when rdb.owner_team_id is not null and exists (
+                select 1 from ${teamMembers} tm
+                join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                where tm.company_id = rdb.company_id
+                  and tm.team_id = rdb.owner_team_id
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                  and t.archived_at is null
+              ) then true
+              when exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                join ${teamMembers} tm
+                  on tm.company_id = rdb.company_id
+                  and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                join ${teams} t
+                  on t.id = tm.team_id
+                  and t.company_id = tm.company_id
+                  and t.archived_at is null
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'team'
+              ) then exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                join ${teamMembers} tm
+                  on tm.company_id = rdb.company_id
+                  and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${principal.id}
+                join ${teams} t
+                  on t.id = tm.team_id
+                  and t.company_id = tm.company_id
+                  and t.archived_at is null
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'team'
+                  and rdp.can_read = true
+              )
+              when exists (
+                select 1 from ${recordDatabasePermissions} rdp
+                where rdp.company_id = rdb.company_id
+                  and rdp.database_id = rdb.id
+                  and rdp.principal_type = 'role'
+                  and lower(rdp.principal_id) in (${candidateRolesSql})
+              ) then (
+                (
+                  rdb.access_mode = 'restricted'
                   and exists (
-                    select 1 from ${teamMembers} tm
-                    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
-                    where tm.company_id = rdb.company_id
-                      and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
-                      and tm.subject_type = 'agent'
-                      and tm.subject_id = ${principal.id}
-                      and t.archived_at is null
+                    select 1 from ${recordDatabasePermissions} rdp
+                    where rdp.company_id = rdb.company_id
+                      and rdp.database_id = rdb.id
+                      and rdp.principal_type = 'role'
+                      and lower(rdp.principal_id) in (${candidateRolesSql})
+                      and rdp.can_read = true
+                  )
+                )
+                or (
+                  rdb.access_mode = 'company_open'
+                  and not exists (
+                    select 1 from ${recordDatabasePermissions} rdp
+                    where rdp.company_id = rdb.company_id
+                      and rdp.database_id = rdb.id
+                      and rdp.principal_type = 'role'
+                      and lower(rdp.principal_id) in (${candidateRolesSql})
+                      and rdp.can_read = false
                   )
                 )
               )
+              else rdb.access_mode = 'company_open'
+            end
           )
-          or (
-            rdb.owner_team_id is not null
-            and exists (
-              select 1 from ${teamMembers} tm
-              join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
-              where tm.company_id = rdb.company_id
-                and tm.team_id = rdb.owner_team_id
-                and tm.subject_type = 'agent'
-                and tm.subject_id = ${principal.id}
-                and t.archived_at is null
-            )
-          )
-        )
-    )`;
+      )`;
+    }
   } else {
     recordDatabaseReadAllowed = sql<boolean>`exists (
       select 1 from ${recordDatabases} rdb
