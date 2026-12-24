@@ -1,8 +1,9 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
-import { and, eq, exists, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, exists, gt, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
@@ -23,7 +24,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     eq(environmentLeases.cleanupStatus, "failed"),
   );
   const blockingRunConditions = and(
-    inArray(heartbeatRuns.agentId, agentIds),
+    inUuidArray(heartbeatRuns.agentId, agentIds),
     or(
       notInArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
       isNotNull(heartbeatRuns.processPid),
@@ -53,7 +54,6 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
       ),
     ),
   );
-  const blockingRunIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(blockingRunConditions);
   const runs = await db.select({
     id: heartbeatRuns.id,
     companyId: heartbeatRuns.companyId,
@@ -93,15 +93,34 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     controllerProcess: heartbeatRuns.controllerProcess,
     runnerInstanceId: heartbeatRuns.runnerInstanceId,
   }).from(heartbeatRuns).where(blockingRunConditions);
-  const leases = await db.select().from(environmentLeases).where(or(
-    inArray(environmentLeases.heartbeatRunId, blockingRunIds),
-    and(inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds), leaseStillBlocksRun),
-  ));
+  const blockingRunIdList = runs.map(run => run.id);
+  const agentIdMetadataMatch = sql`${environmentLeases.metadata}->>'agentId' = any(${sql.param(agentIds)}::text[])`;
+  const [runLeasesRows, unlinkedAgentLeases, liveAgentLeases] = await Promise.all([
+    blockingRunIdList.length > 0
+      ? db.select().from(environmentLeases).where(inUuidArray(environmentLeases.heartbeatRunId, blockingRunIdList))
+      : Promise.resolve([]),
+    db.select().from(environmentLeases).where(and(
+      isNull(environmentLeases.heartbeatRunId),
+      agentIdMetadataMatch,
+      leaseStillBlocksRun,
+    )),
+    db.select().from(environmentLeases).where(and(
+      sql`${environmentLeases.status} not in ('released', 'expired', 'failed')`,
+      agentIdMetadataMatch,
+      leaseStillBlocksRun,
+    )),
+  ]);
+  const leasesById = new Map<string, (typeof runLeasesRows)[number]>();
+  for (const lease of [...runLeasesRows, ...unlinkedAgentLeases, ...liveAgentLeases]) {
+    leasesById.set(lease.id, lease);
+  }
+  const leases = [...leasesById.values()];
   const deferred = leases.find(lease => lease.status === "active" && readLeaseReleaseDeferral(lease.metadata));
   if (deferred) return `environment_lease_release_deferred:${readLeaseReleaseDeferral(deferred.metadata)!.reason}`;
   if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
-  const coordinators = await db.select().from(nativeRunFinalizations)
-    .where(inArray(nativeRunFinalizations.runId, blockingRunIds));
+  const coordinators = blockingRunIdList.length > 0
+    ? await db.select().from(nativeRunFinalizations).where(inUuidArray(nativeRunFinalizations.runId, blockingRunIdList))
+    : [];
   const abandoned = coordinators.filter(row => row.leaseOwner);
   if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
       runs.find(run => run.id === row.runId)?.status !== "cancelled")) return "native_finalization_owned";
