@@ -167,11 +167,45 @@ function isIgnorableAuthor(author: {
   );
 }
 
-function linearControlCommand(text: string): "new" | "close" | "status" | "stop" | null {
-  const match = /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
+type LinearControlCommandOptions = {
+  allowBare?: boolean;
+  allowLeadingMention?: boolean;
+};
+
+function linearControlCommand(
+  text: string,
+  options?: LinearControlCommandOptions,
+): "new" | "close" | "status" | "stop" | null {
+  let candidate = text
+    .trim()
+    .replace(/^(?:<at>[^<]+<\/at>\s*)+/i, "")
+    .trim();
+  if (options?.allowLeadingMention) {
+    const slashAfterMention =
+      /^(?:@[^\s/]+(?:\s+[^\s/]+)*)\s+(\/(?:new|close|status|stop)(?:@[\w.-]+)?)$/i.exec(
+        candidate,
+      );
+    if (slashAfterMention?.[1]) {
+      candidate = slashAfterMention[1];
+    } else if (options.allowBare) {
+      const bareAfterSingleMention =
+        /^@\S+\s+(new|close|status|stop)$/i.exec(candidate);
+      if (bareAfterSingleMention?.[1]) {
+        candidate = bareAfterSingleMention[1];
+      }
+    }
+  }
+  const pattern = options?.allowBare
+    ? /^\/?(new|close|status|stop)(?:@[\w.-]+)?\s*$/i
+    : /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i;
+  const match = pattern.exec(candidate);
   return (
-    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | "stop" | undefined) ??
-    null
+    (match?.[1]?.toLowerCase() as
+      | "new"
+      | "close"
+      | "status"
+      | "stop"
+      | undefined) ?? null
   );
 }
 

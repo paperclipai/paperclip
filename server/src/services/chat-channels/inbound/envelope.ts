@@ -16,6 +16,7 @@ import {
 } from "../slack/messages.js";
 import {
   teamsActivitySentAt,
+  teamsMessageMentionedBot,
 } from "../microsoft-teams/messages.js";
 
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
@@ -104,15 +105,20 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
       endpoint.provider === "slack"
         ? slackMessageMentionedBot(endpoint, trigger, message)
         : null;
+    const teamsMentionedBot =
+      endpoint.provider === "microsoft-teams"
+        ? teamsMessageMentionedBot(endpoint, trigger, message)
+        : null;
+    const providerMentionedBot = slackMentionedBot ?? teamsMentionedBot;
     const effectiveTrigger: ChatSdkMessageCallbackEvent["trigger"] =
-      slackMentionedBot === false && trigger === "mention"
+      providerMentionedBot === false && trigger === "mention"
         ? "unaddressed_message"
         : trigger;
     const addressed =
       endpoint.provider === "imessage-photon" ||
       effectiveTrigger === "mention" ||
       effectiveTrigger === "direct_message" ||
-      (slackMentionedBot ?? message.isMention === true);
+      (providerMentionedBot ?? message.isMention === true);
     const eventKind: ChatEventKind =
       effectiveTrigger === "direct_message"
         ? "direct_message"
@@ -300,7 +306,7 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
         providerUpdateId:
           endpoint.provider === "telegram" ? (providerUpdateId ?? null) : null,
         text: message.text.slice(0, MAX_INBOUND_TEXT),
-        mentionedBot: slackMentionedBot ?? message.isMention === true,
+        mentionedBot: providerMentionedBot ?? message.isMention === true,
         providerSentAt: providerSentAt?.toISOString() ?? null,
         ...(providerSentAtSource ? { providerSentAtSource } : {}),
         ...((endpoint.provider === "github" ||

@@ -1,5 +1,12 @@
-import { teamsThreadRootMessageId } from "../inbound/surfaces.js";
+import {
+  linearControlCommand,
+  teamsThreadRootMessageId,
+  type ChatSurfaceKind,
+} from "../inbound/surfaces.js";
 import { createHash } from "node:crypto";
+import type { Message, Thread } from "chat";
+import type { ChatSdkMessageCallbackEvent } from "../../chat-sdk-runtime.js";
+import type { EndpointRow } from "../runtime-types.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import { MAX_INBOUND_TEXT, lifecycleActorFromAuthor, type LifecycleActor } from "../message-lifecycle.js";
 
@@ -120,4 +127,207 @@ export function teamsRootMentionCanEnableSetupDestination(
   resource: { type: string } | null | undefined,
 ): boolean {
   return resource?.type === "channel";
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function teamsEntityMentionsBot(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  entity: Record<string, unknown>,
+): boolean {
+  if (String(entity.type ?? "").toLowerCase() !== "mention") return false;
+  const mentioned =
+    entity.mentioned &&
+    typeof entity.mentioned === "object" &&
+    !Array.isArray(entity.mentioned)
+      ? (entity.mentioned as { id?: unknown; name?: unknown })
+      : null;
+  const mentionedId =
+    typeof mentioned?.id === "string" ? mentioned.id.trim() : "";
+  const botId = endpoint.botExternalId?.trim() ?? "";
+  if (botId && mentionedId) {
+    if (
+      mentionedId.toLowerCase() === botId.toLowerCase() ||
+      mentionedId.toLowerCase().endsWith(`:${botId.toLowerCase()}`) ||
+      botId.toLowerCase().endsWith(`:${mentionedId.toLowerCase()}`)
+    ) {
+      return true;
+    }
+  }
+  const mentionedName =
+    typeof mentioned?.name === "string" ? mentioned.name.trim() : "";
+  const botUsername = endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
+  if (!botId && botUsername && mentionedName) {
+    return mentionedName.toLowerCase() === botUsername.toLowerCase();
+  }
+  return false;
+}
+
+export function teamsMessageMentionedBot(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  trigger: ChatSdkMessageCallbackEvent["trigger"],
+  message: Pick<Message, "isMention"> & { text?: string; raw?: unknown },
+): boolean {
+  if (trigger === "mention" || message.isMention === true) return true;
+  const raw =
+    message.raw && typeof message.raw === "object" && !Array.isArray(message.raw)
+      ? (message.raw as Record<string, unknown>)
+      : null;
+  const entities = Array.isArray(raw?.entities) ? raw.entities : null;
+  const mentionEntities =
+    entities?.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        !Array.isArray(item) &&
+        String((item as { type?: unknown }).type ?? "").toLowerCase() ===
+          "mention",
+    ) ?? [];
+  if (mentionEntities.length > 0) {
+    return mentionEntities.some((entity) =>
+      teamsEntityMentionsBot(endpoint, entity),
+    );
+  }
+  const rawText = typeof raw?.text === "string" ? raw.text : "";
+  const parsedText = typeof message.text === "string" ? message.text : "";
+  for (const target of [
+    endpoint.botUsername?.replace(/^@/, "").trim(),
+    endpoint.botExternalId?.trim(),
+  ]) {
+    if (!target) continue;
+    const escaped = escapeRegExp(target);
+    if (
+      (rawText && new RegExp(`<at>${escaped}<\\/at>`, "i").test(rawText)) ||
+      (parsedText &&
+        new RegExp(`(?<!\\w)@${escaped}(?![\\w-])`, "i").test(parsedText))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function teamsMessageMeetsMentionRequirement(
+  endpoint: Pick<EndpointRow, "requireAtMention"> &
+    Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  thread: Pick<Thread, "id" | "isDM">,
+  trigger: ChatSdkMessageCallbackEvent["trigger"],
+  message: Pick<Message, "id" | "isMention"> & { text?: string; raw?: unknown },
+): boolean {
+  if (
+    !endpoint.requireAtMention ||
+    thread.isDM ||
+    (Boolean(message.id) && teamsOrphanFollowUp(thread.id, message.id))
+  ) {
+    return true;
+  }
+  return teamsMessageMentionedBot(endpoint, trigger, message);
+}
+
+export function teamsNativeThreadControlResponse(
+  command: "new" | "close",
+  taskLabel: string,
+  hasIssue: boolean,
+  hasConversation: boolean,
+): string {
+  if (command === "new") {
+    return hasIssue
+      ? `${taskLabel} stays bound to this Microsoft Teams thread. Start a new channel post mentioning the agent to create a new Paperclip task.`
+      : "Start a new Microsoft Teams channel post mentioning the agent to create a new Paperclip task.";
+  }
+  return hasConversation
+    ? "This chat conversation is closed. A later reply in this thread will continue the same Paperclip task."
+    : "No task is active. Mention the agent to start one.";
+}
+
+export function teamsInboundControls(
+  endpoint: Partial<Pick<EndpointRow, "botExternalId" | "botUsername">>,
+  message: Pick<Message, "text" | "isMention"> & {
+    raw?: unknown;
+    attachments?: unknown[];
+  },
+  surfaceKind: ChatSurfaceKind,
+) {
+  const isNativeThread = surfaceKind === "native_thread";
+  const hasAttachments = Boolean(message.attachments?.length);
+  const raw =
+    message.raw && typeof message.raw === "object" && !Array.isArray(message.raw)
+      ? (message.raw as Record<string, unknown>)
+      : null;
+  const entities = Array.isArray(raw?.entities) ? raw.entities : null;
+  const mentionEntities =
+    entities?.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        !Array.isArray(item) &&
+        String((item as { type?: unknown }).type ?? "").toLowerCase() ===
+          "mention",
+    ) ?? [];
+
+  let candidate: string | null = null;
+  if (typeof raw?.text === "string") {
+    let working = raw.text.trim();
+    if (mentionEntities.length > 0) {
+      const botTexts = mentionEntities
+        .filter(
+          (entity) =>
+            teamsEntityMentionsBot(endpoint, entity) ||
+            (message.isMention === true && mentionEntities.length === 1),
+        )
+        .map((entity) =>
+          typeof entity.text === "string" ? entity.text.trim() : "",
+        )
+        .filter(Boolean);
+      for (;;) {
+        const matchedPrefix = botTexts.find((tag) =>
+          working.toLowerCase().startsWith(tag.toLowerCase()),
+        );
+        if (!matchedPrefix) break;
+        working = working.slice(matchedPrefix.length).trim();
+      }
+      if (/^<at>[^<]+<\/at>/i.test(working)) {
+        return {
+          controlCommand: null,
+          isNativeThread,
+          bypassesControlChronology: false,
+        };
+      }
+      candidate = working;
+    } else {
+      candidate = working.replace(/^(?:<at>[^<]+<\/at>\s*)+/i, "").trim();
+    }
+  } else {
+    let working = message.text.trim();
+    const botUsername = endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
+    if (botUsername) {
+      const escaped = escapeRegExp(botUsername);
+      working = working
+        .replace(
+          new RegExp(
+            `^(?:(?:<at>${escaped}<\\/at>|@${escaped})(?:\\s+|$))+`,
+            "i",
+          ),
+          "",
+        )
+        .trim();
+    }
+    candidate = working;
+  }
+
+  const controlCommand = linearControlCommand(candidate, {
+    allowBare: !hasAttachments,
+    allowLeadingMention: true,
+  });
+  const bypassesControlChronology =
+    controlCommand === "status" ||
+    controlCommand === "stop" ||
+    (controlCommand === "new" && isNativeThread);
+  return {
+    controlCommand,
+    isNativeThread,
+    bypassesControlChronology,
+  };
 }

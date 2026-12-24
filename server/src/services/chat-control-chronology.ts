@@ -226,6 +226,14 @@ export async function readChatControlChronology(
               sql`${retainedControlText} ~ '^/([nN][eE][wW]|[cC][lL][oO][sS][eE])(@[A-Za-z0-9_.-]+)?$'`,
               sql`substring(lower(${retainedControlText}) from '^/(new|close)') = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
             ),
+            ...(endpoint.provider === "microsoft-teams"
+              ? [
+                  and(
+                    sql`${retainedControlText} ~* '^(?:(?:<at>[^<]+</at>|@[^\r\n/]+)[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$'`,
+                    sql`lower((regexp_match(${retainedControlText}, '/?(new|close)(?:@[A-Za-z0-9_.-]+)?$', 'i'))[1]) = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
+                  ),
+                ]
+              : []),
           ),
           sql`length(${chatDeliveries.normalizedEvent}->'message'->>'providerMessageId') > 0`,
         ),
