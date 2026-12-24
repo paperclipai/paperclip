@@ -26,22 +26,7 @@ import {
   WEBHOOK_BROKER_EVENT_JWS_TYPE,
   WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY,
 } from "./webhook-broker-event-auth.js";
-import type { PaperclipCloudConnector } from "./paperclip-cloud-connector.js";
-
-const mockLegacyConnectors = new Map<string, PaperclipCloudConnector>();
 const mockDispatchedPhotonEvents: Array<Record<string, unknown>> = [];
-
-vi.mock("./paperclip-cloud-connector.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./paperclip-cloud-connector.js")>();
-  return {
-    ...actual,
-    createPaperclipCloudConnector: (input: { config: { instanceId: string } }) => {
-      const fake = mockLegacyConnectors.get(input.config.instanceId);
-      if (fake) return fake;
-      return actual.createPaperclipCloudConnector(input as Parameters<typeof actual.createPaperclipCloudConnector>[0]);
-    },
-  };
-});
 
 vi.mock("./chat-channels/imessage-photon/external-runtime.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./chat-channels/imessage-photon/external-runtime.js")>();
@@ -83,18 +68,6 @@ function makeManifest(id: string, channels: WebhookBrokerChannel[]): PaperclipPl
     capabilities: ["webhooks.broker.provide"],
     webhookBroker: { channels },
     entrypoints: { worker: "dist/worker.js" },
-  };
-}
-
-function makeLegacyEnv(instanceId: string, environment: "staging" | "production" = "production"): NodeJS.ProcessEnv {
-  const signKey = generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-  const sealKey = generateKeyPairSync("x25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-  return {
-    PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: "http://127.0.0.1:1",
-    PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID: instanceId,
-    PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT: environment,
-    PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: signKey,
-    PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: sealKey,
   };
 }
 
@@ -308,19 +281,17 @@ describe("githubConnectionEventService multi-transport drains, wake enrollment, 
   }
 
   beforeEach(async () => {
-    mockLegacyConnectors.clear();
     mockDispatchedPhotonEvents.length = 0;
     root = await mkdtemp(path.join(tmpdir(), "gh-events-drains-"));
     await writeManagedDistributionPlugin(MANAGED_CATALOG_KEY, MANAGED_PLUGIN_KEY);
   });
 
   afterEach(async () => {
-    mockLegacyConnectors.clear();
     mockDispatchedPhotonEvents.length = 0;
     await rm(root, { recursive: true, force: true });
   });
 
-  it("drains BOTH Company A's managed plugin queue and Company B's legacy fallback queue when Company B disables the managed plugin", async () => {
+  it("drains Company A's managed plugin queue and isolates Company B when Company B disables the managed plugin", async () => {
     const nowDate = new Date("2099-07-01T00:00:00.000Z");
     const nowSec = Math.floor(nowDate.getTime() / 1000);
     const signer = makeSigner("inst_plugin_A", nowSec);
@@ -341,11 +312,8 @@ describe("githubConnectionEventService multi-transport drains, wake enrollment, 
 
     const evtA = makeBotEvent("evt_plugin_a", "reg_a", nowDate.toISOString());
     const strayEvtBOnPlugin = makeBotEvent("evt_stray_b_on_plugin", "reg_b", nowDate.toISOString());
-    const evtB = makeBotEvent("evt_legacy_b", "reg_b", nowDate.toISOString());
-    const strayEvtAOnLegacy = makeBotEvent("evt_stray_a_on_legacy", "reg_a", nowDate.toISOString());
 
     const pluginAcks: string[][] = [];
-    const legacyAcks: string[][] = [];
     const workerManager = createWorkerManager(["plug-managed"], async (_id, method, params) => {
       if (method === "runChannelBrokerOperation") return { instanceId: "inst_plugin_A", environment: "production" };
       if (method === "leaseBrokerEvents") {
@@ -366,37 +334,21 @@ describe("githubConnectionEventService multi-transport drains, wake enrollment, 
       throw new Error(`unexpected ${method}`);
     });
 
-    let legacyWake: 1 | null = null;
-    mockLegacyConnectors.set("inst_legacy_B", {
-      instanceIdentity: () => ({ instanceId: "inst_legacy_B", environment: "production" }),
-      eventWakeVersion: () => legacyWake,
-      leaseEvents: vi.fn(async () => {
-        legacyWake = 1;
-        return { leaseId: "lease-legacy-b", events: [evtB, strayEvtAOnLegacy] };
-      }),
-      acknowledgeEvents: vi.fn(async (values: { deliveryIds: string[] }) => {
-        legacyAcks.push(values.deliveryIds);
-        return values.deliveryIds.length;
-      }),
-      acknowledgeEventsWithReceipts: vi.fn(),
-    } as unknown as PaperclipCloudConnector);
-
     const delivered: string[] = [];
     const unregister = registerGitHubBotCloudIngress(db, async (ep) => {
       delivered.push(`${ep.companyId}:${ep.id}`);
     });
     try {
-      const env = managedEnv({ ...makeLegacyEnv("inst_legacy_B", "production"), ...signer.env });
+      const env = managedEnv({ ...signer.env });
       const service = githubConnectionEventService(db, {
         pluginWorkerManager: workerManager,
         env,
         now: () => nowDate,
       });
       const result = await service.pollOnce();
-      expect(result).toEqual({ leased: 4, processed: 2, duplicate: 0, ignored: 0, failed: 2 });
-      expect([...delivered].sort()).toEqual([`${COMPANY_A}:${ENDPOINT_A}`, `${COMPANY_B}:${ENDPOINT_B}`]);
+      expect(result).toEqual({ leased: 2, processed: 1, duplicate: 0, ignored: 0, failed: 1 });
+      expect([...delivered].sort()).toEqual([`${COMPANY_A}:${ENDPOINT_A}`]);
       expect(pluginAcks).toEqual([["evt_plugin_a"]]);
-      expect(legacyAcks).toEqual([["evt_legacy_b"]]);
     } finally {
       unregister();
     }

@@ -133,6 +133,8 @@ export type AuthorizationAction =
   | "decision_queue:manage"
   | "decision_queue:read"
   | "decision_triage:manage"
+  | "goal:read"
+  | "goal:manage"
   | "issue:comment"
   | "issue:mutate"
   | "issue:read"
@@ -234,6 +236,8 @@ function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
     case "secrets:propose": return "propose secrets";
     case "project:read": return "view this project";
     case "project:write_workspace": return "change this project's workspace";
+    case "goal:read": return "view goals";
+    case "goal:manage": return "change goals";
     default: return "do this";
   }
 }
@@ -284,6 +288,8 @@ function permissionForAction(action: AuthorizationAction): PermissionKey | null 
     action === "decision_queue:manage" ||
     action === "decision_queue:read" ||
     action === "decision_triage:manage" ||
+    action === "goal:read" ||
+    action === "goal:manage" ||
     action === "issue:read" ||
     action === "project:read" ||
     action === "runtime:manage" ||
@@ -2469,6 +2475,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
+      input.action === "goal:read" ||
+      input.action === "goal:manage" ||
       input.action === "agent_config:read" ||
       input.action === "agent_config:update" ||
       input.action === "skill_config:update" ||
@@ -2664,6 +2672,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
+      input.action === "goal:read" ||
+      input.action === "goal:manage" ||
       input.action === "agent:read" ||
       input.action === "agent:wake" ||
       input.action === "project:read" ||
@@ -2735,6 +2745,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
+      input.action === "goal:read" ||
+      input.action === "goal:manage" ||
       input.action === "agent:read" ||
       input.action === "agent:wake" ||
       input.action === "project:read" ||
@@ -3217,6 +3229,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             input.action === "agent:read" ||
             input.action === "company_scope:read" ||
             input.action === "decision_queue:read" ||
+            input.action === "goal:read" ||
             input.action === "issue:read" ||
             input.action === "project:read"
           ) {
@@ -3231,7 +3244,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
               input.action === "issue:comment" ||
               input.action === "issue:mutate" ||
               input.action === "decision_queue:manage" ||
-              input.action === "decision_triage:manage"
+              input.action === "decision_triage:manage" ||
+              input.action === "goal:manage"
             ) &&
             membership.membershipRole !== "viewer"
           ) {
@@ -3363,6 +3377,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           input.action === "decision_queue:manage" ||
           input.action === "decision_queue:read" ||
           input.action === "decision_triage:manage" ||
+          input.action === "goal:read" ||
+          input.action === "goal:manage" ||
           input.action === "issue:read" ||
           input.action === "project:read" ||
           input.action === "runtime:manage" ||
@@ -3377,7 +3393,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             input.action === "runtime:manage" ||
             input.action === "secrets:read" ||
             input.action === "decision_queue:manage" ||
-            input.action === "decision_triage:manage";
+            input.action === "decision_triage:manage" ||
+            input.action === "goal:manage";
           if (membership && (!requiresNonViewer || membership.membershipRole !== "viewer")) {
             return allow({
               action: input.action,
@@ -3686,6 +3703,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "agent:read" ||
       input.action === "company_scope:read" ||
       input.action === "decision_queue:read" ||
+      input.action === "goal:read" ||
       input.action === "issue:read" ||
       input.action === "project:read" ||
       input.action === "runtime:manage" ||
@@ -3699,7 +3717,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    if (input.action === "decision_queue:manage" || input.action === "decision_triage:manage") {
+    if (
+      input.action === "decision_queue:manage" ||
+      input.action === "decision_triage:manage" ||
+      input.action === "goal:manage"
+    ) {
       if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
         return deny({
           action: input.action,

@@ -316,12 +316,10 @@ import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import {
-  createPaperclipCloudConnector,
   isPaperclipCloudConnectorStrategy,
-  paperclipCloudConnectorConfigFromEnv,
   PaperclipCloudConnectorError,
   type PaperclipCloudConnector,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID, resolveOAuthBrokerConnector } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -2012,31 +2010,21 @@ export function createToolGatewayService(
     }
   >();
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
-  let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const legacyCloudConnector = (): PaperclipCloudConnector | null => {
-    if (cachedCloudConnector || connectorWasProvided)
-      return cachedCloudConnector;
-    const config = paperclipCloudConnectorConfigFromEnv();
-    cachedCloudConnector = config
-      ? createPaperclipCloudConnector({ config, now: options.now })
-      : null;
-    return cachedCloudConnector;
-  };
+  const providedCloudConnector = options.paperclipCloudConnector ?? null;
   const currentCloudConnector = (
     companyId?: string,
     pinnedBrokerId?: string,
   ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
     if (connectorWasProvided) {
-      if (pinnedBrokerId && cachedCloudConnector?.brokerId && cachedCloudConnector.brokerId !== pinnedBrokerId) {
+      if (pinnedBrokerId && providedCloudConnector?.brokerId && providedCloudConnector.brokerId !== pinnedBrokerId) {
         throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
       }
-      return cachedCloudConnector;
+      return providedCloudConnector;
     }
     return resolveOAuthBrokerConnector(db, {
       companyId,
       pinnedBrokerId,
       pluginWorkerManager: options.pluginWorkerManager,
-      getLegacyConnector: legacyCloudConnector,
       now: options.now,
     });
   };

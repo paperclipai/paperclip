@@ -21,7 +21,7 @@ import { credentialDestinations } from "../services/connection-credential-destin
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
 import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
-import { appWithPaperclipCloudConnectorAvailability } from "../services/paperclip-cloud-connector.js";
+import { appWithPaperclipCloudConnectorAvailability } from "../services/oauth-broker-types.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createOAuthAuthorizationStart } from "../services/tool-access/oauth/authorization-start.js";
 import { createOAuthGrantRefresh } from "../services/tool-access/oauth/grant-refresh.js";

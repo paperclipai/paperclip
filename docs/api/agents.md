@@ -579,4 +579,20 @@ If a request exceeds the configured provider's hard limit, the endpoint rejects 
 }
 ```
 
+## Team Catalog Installation
 
+Company-scoped team catalog endpoints enforce centralized authorization, source-policy, board hire-approval, and company skill-policy checks:
+
+```
+GET  /api/companies/{companyId}/teams/catalog/installed
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/install
+```
+
+Authorization and error responses:
+
+- `GET .../installed` and `POST .../preview` require company access and `company_scope:read`. Restricted agent keys (`low_trust_review`, `skill_test`, `task_bridge`) receive `403`.
+- `POST .../install` requires company access and `agents:create`. Viewers, agents without hiring permission, and restricted agent keys receive `403`.
+- Agents cannot set relaxed `sourcePolicy` flags (`allowExternalSources`, `allowUnpinnedOptionalSources`, `allowLocalPathSources`) on `preview` or `install` (`403`).
+- When a company enables `requireBoardApprovalForNewAgents` and the install would create or update agents, `POST .../install` returns `403` (`code: "board_hire_approval_required"`).
+- Every catalog, external, or bundled package skill written by the install (including inline package skills imported alongside agents when `include.skills` is `false`) is evaluated against the company skill policy (`403`, `code: "skill_policy_denied"`).

@@ -182,17 +182,19 @@ export function companySkillPolicyService(db: Db) {
     return Boolean(row);
   }
 
-  async function evaluate(input: {
+  async function evaluateMany(input: {
     companyId: string;
     principal: SkillPolicyPrincipal;
-    action: SkillPolicyAction;
-    resource?: SkillPolicyEvaluationResource;
-  }): Promise<SkillPolicyDecision> {
+    checks: Array<{
+      action: SkillPolicyAction;
+      resource?: SkillPolicyEvaluationResource;
+    }>;
+  }): Promise<SkillPolicyDecision[]> {
+    if (input.checks.length === 0) return [];
     const policy = await get(input.companyId);
     if (!policy.materialized) {
-      return decision(true, input.action, "no_policy_default", policy.revision);
+      return input.checks.map((check) => decision(true, check.action, "no_policy_default", policy.revision));
     }
-    const resource = input.resource ?? {};
     let principal = input.principal;
     if (
       principal.teamIds === undefined
@@ -222,27 +224,55 @@ export function companySkillPolicyService(db: Db) {
         principal = { ...principal, teamIds, denyTeamIds: teamIds };
       }
     }
-    const matchingRule = [...policy.rules]
-      .sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id))
-      .find((rule) => rule.actions.includes(input.action)
+    const sortedRules = [...policy.rules].sort(
+      (left, right) => left.priority - right.priority || left.id.localeCompare(right.id),
+    );
+    let legacyBroadGrant: boolean | null = null;
+    const decisions: SkillPolicyDecision[] = [];
+    for (const check of input.checks) {
+      const resource = check.resource ?? {};
+      const matchingRule = sortedRules.find((rule) => rule.actions.includes(check.action)
         && subjectMatches(rule, principal)
         && resourceMatches(rule, resource));
-    if (matchingRule) {
-      return decision(
-        matchingRule.effect === "allow",
-        input.action,
-        "explicit_rule",
-        policy.revision,
-        matchingRule.id,
-      );
+      if (matchingRule) {
+        decisions.push(decision(
+          matchingRule.effect === "allow",
+          check.action,
+          "explicit_rule",
+          policy.revision,
+          matchingRule.id,
+        ));
+        continue;
+      }
+      // These grants historically authorized the full company-skill mutation surface.
+      // Preserve that broad scope only as a default-deny compatibility fallback;
+      // explicit policy rules and platform invariants still take precedence.
+      if (policy.defaultEffect === "deny") {
+        if (legacyBroadGrant === null) {
+          legacyBroadGrant = await hasLegacyBroadMutationGrant(input.companyId, principal);
+        }
+        if (legacyBroadGrant) {
+          decisions.push(decision(true, check.action, "legacy_compatibility", policy.revision));
+          continue;
+        }
+      }
+      decisions.push(decision(policy.defaultEffect === "allow", check.action, "policy_default", policy.revision));
     }
-    // These grants historically authorized the full company-skill mutation surface.
-    // Preserve that broad scope only as a default-deny compatibility fallback;
-    // explicit policy rules and platform invariants still take precedence.
-    if (policy.defaultEffect === "deny" && await hasLegacyBroadMutationGrant(input.companyId, input.principal)) {
-      return decision(true, input.action, "legacy_compatibility", policy.revision);
-    }
-    return decision(policy.defaultEffect === "allow", input.action, "policy_default", policy.revision);
+    return decisions;
+  }
+
+  async function evaluate(input: {
+    companyId: string;
+    principal: SkillPolicyPrincipal;
+    action: SkillPolicyAction;
+    resource?: SkillPolicyEvaluationResource;
+  }): Promise<SkillPolicyDecision> {
+    const [result] = await evaluateMany({
+      companyId: input.companyId,
+      principal: input.principal,
+      checks: [{ action: input.action, resource: input.resource }],
+    });
+    return result!;
   }
 
   async function replace(input: {
@@ -347,5 +377,5 @@ export function companySkillPolicyService(db: Db) {
     });
   }
 
-  return { get, resolveAgentPrincipal, evaluate, replace, reset };
+  return { get, resolveAgentPrincipal, evaluate, evaluateMany, replace, reset };
 }
