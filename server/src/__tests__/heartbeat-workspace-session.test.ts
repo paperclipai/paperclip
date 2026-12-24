@@ -240,17 +240,18 @@ function standardTrustResolution(): TrustPresetResolution {
   };
 }
 
-function buildIssueAncestryDb(rows: Array<{ id: string; companyId: string; parentId: string | null }>) {
-  const queue = [...rows];
+function buildIssueAncestryDb(
+  rows: Array<{ id: string; companyId: string; parentId: string | null }>,
+  rootIssueId = "issue-1",
+) {
+  // Answers the single recursive ancestry query: walk from the first row.
+  const byId = new Map(rows.map((row) => [row.id, row]));
   return {
-    select: () => ({
-      from: () => ({
-        where: () => {
-          const row = queue.shift();
-          return Promise.resolve(row ? [row] : []);
-        },
-      }),
-    }),
+    execute: async () => {
+      let cursor = rows[0];
+      while (cursor && cursor.id !== rootIssueId) cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+      return [{ is_descendant: Boolean(cursor) }];
+    },
   };
 }
 

@@ -35,6 +35,7 @@ import { deliverReconciledExecutions } from "../services/execution-recovery-reso
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resolveAndRetainRunTrustPreset } from "../services/run-trust-preset.js";
+import { issueWithinResolvedLowTrustBoundary } from "../services/low-trust-runtime-containment.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 // These process fixtures do not consume skills. Keep the real scheduler,
@@ -495,6 +496,27 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     }
+  });
+
+  it("covers root-issue descendants for a low-trust self-wake in one bounded ancestry query", async () => {
+    const { companyId, issueId: rootIssueId } = await seedFixture();
+    const prefix = (await db.select().from(companies).where(eq(companies.id, companyId)))[0]!.issuePrefix;
+    const childId = randomUUID();
+    const grandchildId = randomUUID();
+    const siblingId = randomUUID();
+    await db.insert(issues).values([
+      { id: childId, companyId, title: "Child", parentId: rootIssueId, issueNumber: 2, identifier: `${prefix}-2` },
+      { id: grandchildId, companyId, title: "Grandchild", parentId: childId, issueNumber: 3, identifier: `${prefix}-3` },
+      { id: siblingId, companyId, title: "Unrelated", issueNumber: 4, identifier: `${prefix}-4` },
+    ]);
+    const boundary = { mode: "low_trust_review", companyId, rootIssueId } as Parameters<
+      typeof issueWithinResolvedLowTrustBoundary>[0]["boundary"];
+    const covers = (id: string, scope = boundary) =>
+      issueWithinResolvedLowTrustBoundary({ db, boundary: scope, issue: { companyId, id, projectId: null } });
+    await expect(covers(grandchildId)).resolves.toBe(true);
+    await expect(covers(childId)).resolves.toBe(true);
+    await expect(covers(siblingId)).resolves.toBe(false);
+    await expect(covers(grandchildId, { ...boundary, companyId: randomUUID() })).resolves.toBe(false);
   });
 
   it.each(["replaced", "cleared", "reassigned", "completed"] as const)("fences a monitor %s after claim but before wake admission", async (change) => {
