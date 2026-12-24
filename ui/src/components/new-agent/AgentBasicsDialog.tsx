@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/shared";
 import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
+import { adapterAvailabilityQueryOptions } from "@/adapters/adapters-query";
 import { adaptersApi } from "@/api/adapters";
 import { agentsApi } from "@/api/agents";
 import { environmentsApi } from "@/api/environments";
@@ -152,8 +153,7 @@ export function AgentBasicsDialog({
   );
 
   const adaptersQuery = useQuery({
-    queryKey: queryKeys.adapters.availability(companyId ?? "none", null),
-    queryFn: () => adaptersApi.list({ companyId: companyId! }),
+    ...adapterAvailabilityQueryOptions(companyId ?? "none", null),
     enabled: open && Boolean(companyId),
   });
   const adaptersView = useQueryView(adaptersQuery);
@@ -317,8 +317,7 @@ export function AgentBasicsDialog({
   ]);
 
   const envAdaptersQuery = useQuery({
-    queryKey: queryKeys.adapters.availability(companyId ?? "none", environmentId),
-    queryFn: () => adaptersApi.list({ companyId: companyId!, environmentId }),
+    ...adapterAvailabilityQueryOptions(companyId ?? "none", environmentId),
     enabled: connectStepActive && Boolean(companyId),
   });
   const envNativeRunner = (envAdaptersQuery.data ?? adapters)?.find(

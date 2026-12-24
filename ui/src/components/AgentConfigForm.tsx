@@ -11,6 +11,7 @@ import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
 import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
 import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
@@ -796,8 +797,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     return selected?.driver === "local" ? "" : rawCurrentDefaultEnvironmentId;
   }, [environments, rawCurrentDefaultEnvironmentId]);
   const runnerDiscovery = useQuery({
-    queryKey: queryKeys.adapters.availability(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
-    queryFn: () => adaptersApi.list({ companyId: selectedCompanyId!, environmentId: rawCurrentDefaultEnvironmentId || null }),
+    ...adapterAvailabilityQueryOptions(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
     enabled: Boolean(selectedCompanyId),
   });
   const runnerDiscoveryView = useQueryView(runnerDiscovery);

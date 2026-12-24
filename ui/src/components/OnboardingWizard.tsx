@@ -8,6 +8,7 @@ import { blocksAgentCreate, resolveOnboardingRunner, resolveOnboardingUpdateRunn
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
 import { agentHarnessType, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
+import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { useAgentPrewarm } from "../hooks/useAgentPrewarm";
 import { healthApi } from "@/api/health";
@@ -1024,8 +1025,7 @@ function OnboardingWizardInner({
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
   const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
   const runnerDiscovery = useQuery({
-    queryKey: queryKeys.adapters.availability(createdCompanyId, resolvedLoginEnvironmentId),
-    queryFn: () => adaptersApi.list({ companyId: createdCompanyId!, environmentId: resolvedLoginEnvironmentId }),
+    ...adapterAvailabilityQueryOptions(createdCompanyId, resolvedLoginEnvironmentId),
     enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4
       && loginEnvironmentSettingsReady,
   });

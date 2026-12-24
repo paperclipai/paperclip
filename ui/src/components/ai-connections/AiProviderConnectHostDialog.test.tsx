@@ -230,10 +230,13 @@ describe("AiProviderConnectHostDialog", () => {
     // Dialog header should not render a boxed Sparkles icon next to the title.
     const dialogTitle = document.body.querySelector("[role='dialog'] h2");
     expect(dialogTitle?.parentElement?.querySelector("svg")).toBeNull();
-    expect(mockAdaptersList).toHaveBeenCalledWith({
-      companyId: "company-1",
-      environmentId: "env-agent-1",
-    });
+    expect(mockAdaptersList).toHaveBeenCalledWith(
+      {
+        companyId: "company-1",
+        environmentId: "env-agent-1",
+      },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(document.body.querySelector("[data-testid='mock-gateway-setup']")).not.toBeNull();
     expect(capturedGatewayProps.agentId).toBe("agent-1");
     expect(capturedGatewayProps.environmentId).toBe("env-agent-1");
@@ -522,5 +525,48 @@ describe("AiProviderConnectHostDialog", () => {
         b.textContent?.includes("Antigravity"),
       ),
     ).toBe(false);
+  });
+
+  it("shows an error with retry instead of offering unchecked providers when scoped adapter discovery fails", async () => {
+    mockAdaptersList
+      .mockRejectedValueOnce(new Error("Environment offline"))
+      .mockResolvedValueOnce([
+        { type: "claude_local", loaded: true, disabled: false },
+        {
+          type: "paperclip_runner",
+          loaded: true,
+          disabled: false,
+          supportedRunners: ["paperclip"],
+          supportedAdapters: ["claude_local", "antigravity_runtime"],
+        },
+      ]);
+
+    await renderDialog();
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Could not check available model providers");
+    expect(document.body.querySelector("button[role='radio']")).toBeNull();
+
+    const retryBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Try again"),
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Claude");
+    expect(document.body.textContent).toContain("Antigravity");
   });
 });

@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Loader2, RotateCcw, Sparkles } from "lucide-react";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import type { AiConnectionBinding, AiProvider } from "@paperclipai/shared";
-import { adaptersApi } from "@/api/adapters";
+import { adapterAvailabilityQueryOptions } from "@/adapters/adapters-query";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -123,23 +123,15 @@ function Step2ConnectModelContent({
   const resolvedLoginAgentId = targetAgent ? targetAgent.id : undefined;
 
   const adaptersQuery = useQuery({
-    queryKey: queryKeys.adapters.availability(companyId, targetEnvironmentId ?? null),
-    queryFn: () =>
-      adaptersApi.list({
-        companyId,
-        environmentId: targetEnvironmentId ?? null,
-      }),
+    ...adapterAvailabilityQueryOptions(companyId, targetEnvironmentId ?? null),
     enabled: !primaryAgentId || !agentsQuery.isPending,
   });
+  const adaptersView = useQueryView(adaptersQuery);
 
   const recommendedSources = useMemo(() => {
-    const listed = adaptersQuery.data;
+    const listed = adaptersView.data;
     if (!listed) {
-      return STEP2_CORE_ADAPTERS.filter((entry) =>
-        entry.type === "antigravity_runtime"
-          ? !cloud || harnessPolicy.isCloudRunnerProviderAllowed("antigravity")
-          : !cloud || harnessPolicy.isCloudHarnessAllowed(entry.type),
-      );
+      return [];
     }
     const enabledTypes = new Set(
       listed
@@ -181,14 +173,14 @@ function Step2ConnectModelContent({
         (!cloud || harnessPolicy.isCloudHarnessAllowed(entry.type))
       );
     });
-  }, [adaptersQuery.data, cloud, harnessPolicy]);
+  }, [adaptersView.data, cloud, harnessPolicy]);
 
   const selectedEntry = selectedAdapter
     ? STEP2_CORE_ADAPTERS.find((entry) => entry.type === selectedAdapter) ?? null
     : null;
 
   if (
-    (adaptersQuery.isPending && !adaptersQuery.data) ||
+    ((adaptersView.kind === "loading" || adaptersView.kind === "reconnecting") && !adaptersView.data) ||
     ((accountsView.kind === "loading" || accountsView.kind === "reconnecting") && !accountsView.data) ||
     (Boolean(primaryAgentId) && agentsQuery.isPending && !agentsQuery.data)
   ) {
@@ -196,6 +188,25 @@ function Step2ConnectModelContent({
       <div className="flex items-center justify-center py-8 text-sm text-muted-foreground" role="status">
         <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" />
         Loading model providers…
+      </div>
+    );
+  }
+
+  if (adaptersView.kind === "error" && !adaptersView.data) {
+    return (
+      <div className="space-y-4 py-2">
+        <p className="text-sm text-muted-foreground">
+          Could not check available model providers. Try again before connecting a provider.
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="ghost" onClick={onCancel}>
+            Close
+          </Button>
+          <Button type="button" onClick={adaptersView.retry}>
+            <RotateCcw className="mr-1.5 size-3.5" aria-hidden="true" />
+            Try again
+          </Button>
+        </div>
       </div>
     );
   }
