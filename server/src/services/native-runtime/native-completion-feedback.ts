@@ -377,6 +377,45 @@ export async function nativeCompletionFeedback(
   if (issue.executionState?.status === "pending") {
     return `Completion report accepted; the task's configured review stage is still pending. Explain the required review on [this task](${await boardPath(db, run.companyId, `/issues/${issue.identifier ?? issue.id}`)}); do not say the task is done.`;
   }
+  // An approval request can be a governed action card, so only a review
+  // request duplicates the configured stage.
+  const reviewStage = !isConversation(issue) &&
+    completionReviewStageEntry(issue, run.agentId).kind === "starts";
+  // Only a review of finished work belongs to the configured stage; a review
+  // needed before the work can continue keeps its own request path.
+  const workFinished = result.completionClaim.objectiveSatisfied &&
+    result.completionClaim.criteria.every(entry => entry.status === "satisfied");
+  if (reviewStage && workFinished && result.reportedWorkDisposition === "needs_review" &&
+      (signals.actionableAttentionRequests.length === 0 ||
+        signals.actionableAttentionRequests.some(request => request.kind === "review"))) {
+    throw new Error(
+      configuredReviewStageCorrection,
+    );
+  }
+  if (result.reportedWorkDisposition === "needs_review") {
+    if (
+      signals.actionableAttentionRequests.some(
+        (request) => request.ownerClass === "human" && request.kind === "human_input",
+      )
+    ) {
+      throw new Error(
+        "Do not use needs_review to ask a human for input or next-step choices. Call request_human_input with the exact question or choices (continuationPolicy:wake_assignee), cite interaction:<id> in evidence, and wait for the answer; otherwise continue the remaining authorized work or report done when complete.",
+      );
+    }
+    if (
+      !isConversation(issue) &&
+      !reviewStage &&
+      workFinished &&
+      signals.actionableAttentionRequests.length > 0 &&
+      signals.actionableAttentionRequests.every(
+        (request) => request.ownerClass === "human" && request.kind === "review",
+      )
+    ) {
+      throw new Error(
+        "Do not use needs_review to ask a human to confirm completed work or choose a next track. If the task is complete, report done. If you genuinely need a human choice before continuing unfinished work, call request_human_input first; otherwise continue the remaining authorized work.",
+      );
+    }
+  }
   const readiness = await getDependencyReadiness();
   if (readiness.unresolvedBlockerCount > 0) {
     return `Completion report accepted; this task still has unresolved dependencies. Explain the blockers on [this task](${await boardPath(db, run.companyId, `/issues/${issue.identifier ?? issue.id}`)}); do not say the task is done.`;
@@ -431,21 +470,6 @@ export async function nativeCompletionFeedback(
       );
     }
   }
-  // An approval request can be a governed action card, so only a review
-  // request duplicates the configured stage.
-  const reviewStage = issue.executionState?.status !== "pending" && !isConversation(issue) &&
-    completionReviewStageEntry(issue, run.agentId).kind === "starts";
-  // Only a review of finished work belongs to the configured stage; a review
-  // needed before the work can continue keeps its own request path.
-  const workFinished = result.completionClaim.objectiveSatisfied &&
-    result.completionClaim.criteria.every(entry => entry.status === "satisfied");
-  if (reviewStage && workFinished && result.reportedWorkDisposition === "needs_review" &&
-      (signals.actionableAttentionRequests.length === 0 ||
-        signals.actionableAttentionRequests.some(request => request.kind === "review"))) {
-    throw new Error(
-      configuredReviewStageCorrection,
-    );
-  }
   if (
     result.reportedWorkDisposition === "needs_review" &&
     signals.actionableAttentionRequests.length === 0
@@ -453,29 +477,6 @@ export async function nativeCompletionFeedback(
     throw new Error(
       "needs_review requires a concrete decision and a named reviewer in attentionRequests. Continue unfinished work or checks; report done when complete. Paperclip will not create an automatic completion approval.",
     );
-  }
-  if (result.reportedWorkDisposition === "needs_review") {
-    if (
-      signals.actionableAttentionRequests.some(
-        (request) => request.ownerClass === "human" && request.kind === "human_input",
-      )
-    ) {
-      throw new Error(
-        "Do not use needs_review to ask a human for input or next-step choices. Call request_human_input with the exact question or choices (continuationPolicy:wake_assignee), cite interaction:<id> in evidence, and wait for the answer; otherwise continue the remaining authorized work or report done when complete.",
-      );
-    }
-    if (
-      !isConversation(issue) &&
-      !reviewStage &&
-      workFinished &&
-      signals.actionableAttentionRequests.every(
-        (request) => request.ownerClass === "human" && request.kind === "review",
-      )
-    ) {
-      throw new Error(
-        "Do not use needs_review to ask a human to confirm completed work or choose a next track. If the task is complete, report done. If you genuinely need a human choice before continuing unfinished work, call request_human_input first; otherwise continue the remaining authorized work.",
-      );
-    }
   }
   for (const request of signals.actionableAttentionRequests) {
     if (request.ownerClass !== "agent") continue;

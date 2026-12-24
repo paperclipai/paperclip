@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LOW_TRUST_REVIEW_PRESET, type SchemaBlock, type SourceTrustMetadata } from "@paperclipai/shared";
-import { activityLog, agents, approvals, companies, companySchemas, completionContracts, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
+import { activityLog, agents, approvals, companies, companySchemas, completionContracts, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issueRelations, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
@@ -754,6 +754,33 @@ describe("native final-response feedback", () => {
       completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
       attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Review the draft layout before I build the remaining pages." }],
     })).resolves.toContain("Completion report accepted");
+
+    // Unresolved dependencies must not let unsaved human_input or performative human review bypass these checks
+    const blockerId = randomUUID();
+    await db.insert(issues).values({
+      id: blockerId,
+      companyId: value.companyId,
+      title: "Unresolved blocker",
+      status: "in_progress",
+      priority: "medium",
+    });
+    await db.insert(issueRelations).values({
+      companyId: value.companyId,
+      issueId: blockerId,
+      relatedIssueId: value.issueId,
+      type: "blocks",
+    });
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
+      attentionRequests: [{ kind: "human_input", ownerClass: "human", summary: "Which option should I pick?" }],
+    })).rejects.toThrow("request_human_input");
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Confirm completion." }],
+    })).rejects.toThrow(/report done|request_human_input/i);
   });
 
   it("gates completion on resultSchemaRef across summary, report_progress, description, agentMessage, and persisted final comments", async () => {

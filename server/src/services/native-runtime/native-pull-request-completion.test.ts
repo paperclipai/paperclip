@@ -240,7 +240,7 @@ describe("native PR completion GitHub authorization", () => {
     expect(vault.getByName).not.toHaveBeenCalled();
   });
 
-  it("verifies more than 20 merged PR deliverables on a long-running task in bounded batches", async () => {
+  it("verifies more than 20 merged PR deliverables in concurrency-10 batches and enforces later-batch failures and timeouts", async () => {
     const binding = await seed();
     await fixture.grant(binding, "A");
     const count = 25;
@@ -255,13 +255,71 @@ describe("native PR completion GitHub authorization", () => {
         url: `https://github.com/example/private-repo/pull/${100 + idx}`,
       })),
     );
-    const fetcher = vi.spyOn(githubFetch, "ghFetch").mockImplementation(async () =>
-      Response.json({ state: "closed", merged: true }),
-    );
-    const verified = await verifyNativePullRequestCompletion(db, binding, {});
+
+    // 1. Hold requests open per batch to prove max concurrency is exactly 10 (not 25 and not 1)
+    let active = 0;
+    let maxActive = 0;
+    const pendingResolvers: Array<() => void> = [];
+    const seenSignals = new Set<AbortSignal>();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    const fetcher = vi.spyOn(githubFetch, "ghFetch").mockImplementation((_url, init) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      if (init?.signal) seenSignals.add(init.signal);
+      return new Promise<Response>((resolve) => {
+        pendingResolvers.push(() => {
+          active -= 1;
+          resolve(Response.json({ state: "closed", merged: true }));
+        });
+      });
+    });
+
+    const verification = verifyNativePullRequestCompletion(db, binding, {});
+    const flushBatch = async (expectedSize: number) => {
+      await vi.waitFor(() => expect(pendingResolvers.length).toBe(expectedSize));
+      const batch = pendingResolvers.splice(0, pendingResolvers.length);
+      for (const release of batch) release();
+    };
+    await flushBatch(10);
+    await flushBatch(10);
+    await flushBatch(5);
+
+    const verified = await verification;
     expect(verified.size).toBe(count);
+    expect(maxActive).toBe(10);
+    expect(seenSignals.size).toBe(count);
     expect(fetcher).toHaveBeenCalledTimes(count);
     expect(vault.resolveUserSecretValue).toHaveBeenCalledTimes(1);
+
+    // 2. A failure (unmerged PR) in a later batch rejects completion and names the failing PR
+    fetcher.mockImplementation(async (url) =>
+      String(url).endsWith("/pulls/122")
+        ? Response.json({ state: "open", merged: false })
+        : Response.json({ state: "closed", merged: true }),
+    );
+    await expect(verifyNativePullRequestCompletion(db, binding, {})).rejects.toThrow("example/private-repo#122");
+
+    // 3. A batch timeout aborts in-flight requests in a later batch and rejects completion
+    const controllers: AbortController[] = [];
+    timeoutSpy.mockImplementation(() => {
+      const controller = new AbortController();
+      controllers.push(controller);
+      return controller.signal;
+    });
+    fetcher.mockImplementation((url, init) => {
+      if (String(url).endsWith("/pulls/123")) {
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => reject(init?.signal?.reason ?? new DOMException("Timed out", "TimeoutError"));
+          if (init?.signal?.aborted) return onAbort();
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+          for (const controller of controllers) {
+            if (!controller.signal.aborted) controller.abort(new DOMException("Timed out", "TimeoutError"));
+          }
+        });
+      }
+      return Promise.resolve(Response.json({ state: "closed", merged: true }));
+    });
+    await expect(verifyNativePullRequestCompletion(db, binding, {})).rejects.toThrow("example/private-repo#123");
   });
 
   it("still rejects tasks exceeding the bounded 100-PR verification cap", async () => {
