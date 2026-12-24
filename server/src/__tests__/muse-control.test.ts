@@ -464,6 +464,10 @@ describe("personal Muse control plane",()=>{
       expect((await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()})).status).toBe("accepted");
       const executionPolicy={authorizationPolicy:{trustBoundary:{mode:"low_trust_review",companyId:f.company.id,rootIssueId:f.issue.id}}};
       const writerContext={issueId:f.issue.id,...(lowTrust?{executionPolicy}:{})};
+      if(lowTrust){
+        await db.update(agents).set({permissions:{trustPreset:"low_trust_review"}}).where(eq(agents.id,f.agent.id));
+        await db.update(issues).set({visibility:"private",privacyRootIssueId:f.issue.id}).where(eq(issues.id,f.issue.id));
+      }
       await db.update(heartbeatRuns).set({contextSnapshot:writerContext}).where(eq(heartbeatRuns.id,f.runId));
       const execution={binding:{companyId:f.company.id,agentId:f.agent.id,runId:f.runId},provider:{binding:f.ref}};
       const checks:string[]=[],authority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,agentId:f.agent.id,issueId:f.issue.id,runId:f.runId,

@@ -298,7 +298,8 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
-    const query = getRecordDatabaseQuerySchema.parse(req.query);
+    const { breakGlass: _breakGlass, ...restQuery } = req.query;
+    const query = getRecordDatabaseQuerySchema.parse(restQuery);
     const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getDatabase(companyId, dbRef, query, actor));
   });

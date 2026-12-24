@@ -2090,6 +2090,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         if (!plugin.definition.onNotifyTrialAgentsMigrated) throw methodNotImplemented("notifyTrialAgentsMigrated");
         return plugin.definition.onNotifyTrialAgentsMigrated(params as TrialInferenceOnAgentsMigratedParams);
 
+      case "teams.policy.evaluate":
+        if (!plugin.definition.onEvaluateTeamPolicy) throw methodNotImplemented("teams.policy.evaluate");
+        return plugin.definition.onEvaluateTeamPolicy(params as Record<string, unknown>);
+
       default:
         throw Object.assign(
           new Error(`Unknown method: ${method}`),
@@ -2206,6 +2210,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onResolveTrialInferenceCredentials) supportedMethods.push("resolveTrialInferenceCredentials");
     if (plugin.definition.onMarkTrialInferenceExhausted) supportedMethods.push("markTrialInferenceExhausted");
     if (plugin.definition.onNotifyTrialAgentsMigrated) supportedMethods.push("notifyTrialAgentsMigrated");
+    if (plugin.definition.onEvaluateTeamPolicy) supportedMethods.push("teams.policy.evaluate");
 
     return { ok: true, supportedMethods };
   }

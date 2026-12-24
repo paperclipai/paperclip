@@ -6,6 +6,7 @@ import {
   readSeededActorAgent,
   readSeededActorRunPolicy,
   readSeededActorRunRow,
+  safeTeamUuidSql,
 } from "./authorization-read-scope.js";
 import {
   readCachedActiveMembership,
@@ -40,6 +41,8 @@ import {
   principalPermissionGrants,
   projectAccessMembers,
   projects,
+  teamMembers,
+  teams,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
 import type {
@@ -62,7 +65,9 @@ import {
 import { isLowTrustQuarantined } from "./source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
+  isAgentLowTrustPreset,
   isIssueWithinLowTrustBoundary,
+  loadTeamDerivedLowTrustBoundary,
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
@@ -128,6 +133,8 @@ export type AuthorizationAction =
   | "decision_queue:manage"
   | "decision_queue:read"
   | "decision_triage:manage"
+  | "goal:read"
+  | "goal:manage"
   | "issue:comment"
   | "issue:mutate"
   | "issue:read"
@@ -230,6 +237,8 @@ function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
     case "secrets:propose": return "propose secrets";
     case "project:read": return "view this project";
     case "project:write_workspace": return "change this project's workspace";
+    case "goal:read": return "view goals";
+    case "goal:manage": return "change goals";
     default: return "do this";
   }
 }
@@ -281,6 +290,8 @@ function permissionForAction(action: AuthorizationAction): PermissionKey | null 
     action === "decision_queue:manage" ||
     action === "decision_queue:read" ||
     action === "decision_triage:manage" ||
+    action === "goal:read" ||
+    action === "goal:manage" ||
     action === "issue:read" ||
     action === "project:read" ||
     action === "runtime:manage" ||
@@ -708,10 +719,33 @@ function singleActorPrivacyBinding(actor: AuthorizationActor): {
 }
 
 function projectPrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalSpec | null): SQL<boolean> {
-  return sql<boolean>`(${projects.visibility} = 'open' or ${principal ? sql`exists (
-    select 1 from ${projectAccessMembers} m where m.company_id = "projects"."company_id"
-      and m.project_id = "projects"."id" and m.subject_type = ${principal.type}
-      and m.subject_id = ${privacyTextExpr(principal.id)})` : sql`false`})`;
+  return sql<boolean>`(${projects.visibility} = 'open' or ${principal ? sql`(
+    exists (
+      select 1 from ${projectAccessMembers} m where m.company_id = "projects"."company_id"
+        and m.project_id = "projects"."id" and m.subject_type = ${principal.type}
+        and m.subject_id = ${privacyTextExpr(principal.id)})
+    or (
+      "projects"."owner_team_id" is not null
+      and exists (
+        select 1 from ${teamMembers} tm
+        join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+        where tm.company_id = "projects"."company_id"
+          and tm.team_id = "projects"."owner_team_id"
+          and tm.subject_type = ${principal.type}
+          and tm.subject_id = ${privacyTextExpr(principal.id)}
+          and t.archived_at is null)
+    )
+    or exists (
+      select 1 from ${projectAccessMembers} m
+      join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${safeTeamUuidSql(sql`m.subject_id`)}
+      join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+      where m.company_id = "projects"."company_id"
+        and m.project_id = "projects"."id"
+        and m.subject_type = 'team'
+        and tm.subject_type = ${principal.type}
+        and tm.subject_id = ${privacyTextExpr(principal.id)}
+        and t.archived_at is null)
+  )` : sql`false`})`;
 }
 
 function projectPrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
@@ -782,16 +816,54 @@ function issuePrivacyPrincipalConditionForPrincipal(
     assigneeUserId: sql`n.assignee_user_id`,
     assigneeAgentId: sql`n.assignee_agent_id`,
   }, principal);
-  const grant = principal ? sql`exists (
+  const grant = principal ? sql`(exists (
     select 1 from ${issueAccessGrants} g where g.issue_id = n.id
       and g.subject_type = ${principal.type} and g.subject_id = ${privacyTextExpr(principal.id)}
       and g.revoked_at is null
-  )` : sql`false`;
+  ) or exists (
+    select 1 from ${issueAccessGrants} g
+    join ${teamMembers} tm on tm.company_id = n.company_id and tm.team_id = ${safeTeamUuidSql(sql`g.subject_id`)}
+    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+    where g.issue_id = n.id
+      and g.subject_type = 'team'
+      and g.revoked_at is null
+      and tm.subject_type = ${principal.type}
+      and tm.subject_id = ${privacyTextExpr(principal.id)}
+      and t.archived_at is null
+  ))` : sql`false`;
   const projectMember = principal ? sql`exists (
-    select 1 from ${projectAccessMembers} m
-    join ${projects} p on p.id = m.project_id and p.company_id = m.company_id
+    select 1 from ${projects} p
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
-      and m.subject_type = ${principal.type} and m.subject_id = ${privacyTextExpr(principal.id)}
+      and (
+        exists (
+          select 1 from ${projectAccessMembers} m
+          where m.company_id = p.company_id and m.project_id = p.id
+            and m.subject_type = ${principal.type} and m.subject_id = ${privacyTextExpr(principal.id)}
+        )
+        or (
+          p.owner_team_id is not null
+          and exists (
+            select 1 from ${teamMembers} tm
+            join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+            where tm.company_id = p.company_id
+              and tm.team_id = p.owner_team_id
+              and tm.subject_type = ${principal.type}
+              and tm.subject_id = ${privacyTextExpr(principal.id)}
+              and t.archived_at is null
+          )
+        )
+        or exists (
+          select 1 from ${projectAccessMembers} m
+          join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${safeTeamUuidSql(sql`m.subject_id`)}
+          join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where m.company_id = p.company_id
+            and m.project_id = p.id
+            and m.subject_type = 'team'
+            and tm.subject_type = ${principal.type}
+            and tm.subject_id = ${privacyTextExpr(principal.id)}
+            and t.archived_at is null
+        )
+      )
   )` : sql`false`;
   const issueChannelMember = principal ? sql`exists (
     select 1 from ${channels} ch
@@ -801,6 +873,28 @@ function issuePrivacyPrincipalConditionForPrincipal(
         or exists (
           select 1 from ${channelAccessMembers} cm
           where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${privacyTextExpr(principal.id)}
+        )
+        or (
+          ch.owner_team_id is not null
+          and exists (
+            select 1 from ${teamMembers} tm
+            join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+            where tm.company_id = ch.company_id
+              and tm.team_id = ch.owner_team_id
+              and tm.subject_type = ${principal.type}
+              and tm.subject_id = ${privacyTextExpr(principal.id)}
+              and t.archived_at is null
+          )
+        )
+        or exists (
+          select 1 from ${channelAccessMembers} cm
+          join ${teamMembers} tm on tm.company_id = cm.company_id and tm.team_id = ${safeTeamUuidSql(sql`cm.subject_id`)}
+          join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where cm.channel_id = ch.id
+            and cm.subject_type = 'team'
+            and tm.subject_type = ${principal.type}
+            and tm.subject_id = ${privacyTextExpr(principal.id)}
+            and t.archived_at is null
         )
       )
   )` : sql`false`;
@@ -2107,6 +2201,32 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: `Allowed by the ${membership.membershipRole ?? "operator"} membership role.`,
         });
       }
+      if (
+        input.principalType === "user"
+        && input.permissionKey === "teams:create"
+        && membership.membershipRole !== "viewer"
+        && grantsForHumanRole(normalizeHumanRole(membership.membershipRole, "operator"))
+          .some((defaultGrant) => defaultGrant.permissionKey === "teams:create")
+      ) {
+        const anyExplicitGrant = await db
+          .select({ id: principalPermissionGrants.id })
+          .from(principalPermissionGrants)
+          .where(
+            and(
+              eq(principalPermissionGrants.companyId, input.companyId),
+              eq(principalPermissionGrants.principalType, input.principalType),
+              eq(principalPermissionGrants.principalId, input.principalId),
+            ),
+          )
+          .limit(1);
+        if (anyExplicitGrant.length === 0) {
+          return allow({
+            action: input.action,
+            reason: "allow_role_default",
+            explanation: `Allowed by the default ${membership.membershipRole ?? "operator"} membership role.`,
+          });
+        }
+      }
       return deny({
         action: input.action,
         reason: "deny_missing_grant",
@@ -2326,12 +2446,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
       : input.resource);
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id, input.actor);
+    const teamBoundary = isAgentLowTrustPreset(input.companyId, input.actorAgent.permissions)
+      ? await loadTeamDerivedLowTrustBoundary(db, {
+          companyId: input.companyId,
+          agentId: input.actorAgent.id,
+        })
+      : null;
     const resolution = resolveCoreTrustPreset({
       companyId: input.companyId,
       agent: input.actorAgent,
       project,
       issue,
       run,
+      teamBoundary,
     });
     if (!input.actor.runId || resolution.kind !== "low_trust_review") return resolution;
     return withHumanDirectedWork(db, resolution, {
@@ -2465,9 +2592,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // the effective execution context (agent, project, issue, or run
       // policy) resolves to low trust.
       input.action === "agents:create" ||
+      input.action === "teams:create" ||
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
+      input.action === "goal:read" ||
+      input.action === "goal:manage" ||
       input.action === "agent_config:read" ||
       input.action === "agent_config:update" ||
       input.action === "skill_config:update" ||
@@ -2663,6 +2793,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
+      input.action === "goal:read" ||
+      input.action === "goal:manage" ||
       input.action === "agent:read" ||
       input.action === "agent:wake" ||
       input.action === "project:read" ||
@@ -2734,6 +2866,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
+      input.action === "goal:read" ||
+      input.action === "goal:manage" ||
       input.action === "agent:read" ||
       input.action === "agent:wake" ||
       input.action === "project:read" ||
@@ -3216,6 +3350,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             input.action === "agent:read" ||
             input.action === "company_scope:read" ||
             input.action === "decision_queue:read" ||
+            input.action === "goal:read" ||
             input.action === "issue:read" ||
             input.action === "project:read"
           ) {
@@ -3230,7 +3365,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
               input.action === "issue:comment" ||
               input.action === "issue:mutate" ||
               input.action === "decision_queue:manage" ||
-              input.action === "decision_triage:manage"
+              input.action === "decision_triage:manage" ||
+              input.action === "goal:manage"
             ) &&
             membership.membershipRole !== "viewer"
           ) {
@@ -3362,6 +3498,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           input.action === "decision_queue:manage" ||
           input.action === "decision_queue:read" ||
           input.action === "decision_triage:manage" ||
+          input.action === "goal:read" ||
+          input.action === "goal:manage" ||
           input.action === "issue:read" ||
           input.action === "project:read" ||
           input.action === "runtime:manage" ||
@@ -3376,7 +3514,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             input.action === "runtime:manage" ||
             input.action === "secrets:read" ||
             input.action === "decision_queue:manage" ||
-            input.action === "decision_triage:manage";
+            input.action === "decision_triage:manage" ||
+            input.action === "goal:manage";
           if (membership && (!requiresNonViewer || membership.membershipRole !== "viewer")) {
             return allow({
               action: input.action,
@@ -3727,6 +3866,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "agent:read" ||
       input.action === "company_scope:read" ||
       input.action === "decision_queue:read" ||
+      input.action === "goal:read" ||
       input.action === "issue:read" ||
       input.action === "project:read" ||
       input.action === "runtime:manage" ||
@@ -3740,7 +3880,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    if (input.action === "decision_queue:manage" || input.action === "decision_triage:manage") {
+    if (
+      input.action === "decision_queue:manage" ||
+      input.action === "decision_triage:manage" ||
+      input.action === "goal:manage"
+    ) {
       if (!isSimpleAssignableAgentStatus(actorAgent.status)) {
         return deny({
           action: input.action,
@@ -4297,7 +4441,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const agent = await loadAgent(actor.agentId, actor);
     if (!agent || agent.companyId !== companyId) return [];
     const run = await loadRunPolicy(actor.runId, companyId, agent.id, actor);
-    const resolution = resolveCoreTrustPreset({ companyId, agent, run });
+    const teamBoundary = isAgentLowTrustPreset(companyId, agent.permissions)
+      ? await loadTeamDerivedLowTrustBoundary(db, { companyId, agentId: agent.id })
+      : null;
+    const resolution = resolveCoreTrustPreset({ companyId, agent, run, teamBoundary });
     // A project can supply a missing boundary; never prefilter that case.
     if (resolution.kind !== "low_trust_review") return null;
     const ids = new Set(resolution.boundary.projectIds ?? []);
@@ -4343,7 +4490,42 @@ export async function approvalReadSqlCondition(
   precomputedReadCondition?: SQL<boolean>,
 ): Promise<SQL<boolean>> {
   const readable = precomputedReadCondition ?? await issueReadSqlCondition(db, actor);
-  return sql<boolean>`not exists (
+  const principal = issuePrivacyPrincipal(actor);
+  const teamScopeIdExpr = safeTeamUuidSql(sql`${approvals.payload}->>'scopeId'`);
+  const teamMemberSqlFor = (subjectType: "user" | "agent", subjectId: string) => sql<boolean>`exists (
+    select 1 from ${teamMembers} tm
+    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+    where tm.company_id = ${approvals.companyId}
+      and tm.team_id = ${teamScopeIdExpr}
+      and tm.subject_type = ${subjectType}
+      and tm.subject_id = ${subjectId}
+      and t.archived_at is null
+  )`;
+  let teamBudgetAllowed: SQL<boolean>;
+  if (!principal) {
+    teamBudgetAllowed = sql<boolean>`false`;
+  } else if (principal.type === "user") {
+    teamBudgetAllowed = teamMemberSqlFor("user", principal.id);
+  } else {
+    const responsibleUserIds = [
+      ...new Set(
+        [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        ),
+      ),
+    ];
+    teamBudgetAllowed = responsibleUserIds.reduce<SQL<boolean>>(
+      (acc, userId) => sql<boolean>`(${acc} and ${teamMemberSqlFor("user", userId)})`,
+      teamMemberSqlFor("agent", principal.id),
+    );
+  }
+  const teamBudgetGate = sql<boolean>`(
+    ${approvals.type} <> 'budget_override_required'
+    or coalesce(${approvals.payload}->>'scopeType', '') <> 'team'
+    or ${approvals.payload}->>'scopeId' is null
+    or ${teamBudgetAllowed}
+  )`;
+  return sql<boolean>`${teamBudgetGate} and not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
         select 1 from ${issues}

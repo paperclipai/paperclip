@@ -460,4 +460,20 @@ describeEmbeddedPostgres("POST /api/companies/:companyId/onboarding-seed", () =>
       setDefaultCloudTrialInferenceController(originalController);
     }
   });
+
+  it("rejects agent actors on onboarding-seed", async () => {
+    const { companyId } = await seedCompany();
+    const agentApp = routeApp(
+      ctx.db,
+      {
+        type: "agent",
+        agentId: randomUUID(),
+        companyId,
+        source: "agent_key",
+      } as unknown as BoardActor,
+      onboardingSeedRoutes,
+    );
+    const response = await post(agentApp, companyId, SEED);
+    expect(response.status).toBe(403);
+  });
 });

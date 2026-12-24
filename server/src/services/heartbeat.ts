@@ -597,7 +597,7 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 
 import { environmentService } from "./environments.js";
@@ -3956,6 +3956,7 @@ export function heartbeatService(
         appendRunEvent, appendRunEventBatch, getCurrentUserRedactionOptions,
         assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
         runtimeLogSecretValues: observabilitySecretValues(observability),
+        retainedOutputSecretValues: () => createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id),
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
         signal: executionControl.controller.signal,
       });

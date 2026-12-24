@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, aiProviderForAdapterType } from "@paperclipai/shared";
+import { captureClientOnlyConnectionError } from "@/lib/analytics/connection-error-analytics";
 import {
   normalizeSubmittedBrowserCode,
   validateSubmittedBrowserCode,
@@ -9,7 +10,8 @@ import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAda
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
 import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
-import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessName, agentHarnessType, agentRunner, isProviderApiRunnerProvider, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
@@ -795,8 +797,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     return selected?.driver === "local" ? "" : rawCurrentDefaultEnvironmentId;
   }, [environments, rawCurrentDefaultEnvironmentId]);
   const runnerDiscovery = useQuery({
-    queryKey: queryKeys.adapters.availability(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
-    queryFn: () => adaptersApi.list({ companyId: selectedCompanyId!, environmentId: rawCurrentDefaultEnvironmentId || null }),
+    ...adapterAvailabilityQueryOptions(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
     enabled: Boolean(selectedCompanyId),
   });
   const runnerDiscoveryView = useQueryView(runnerDiscovery);
@@ -806,11 +807,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     ? (runner === "paperclip" || (runner === "auto" && runnerAvailability?.defaultRunner === "paperclip") ? "paperclip_runner" : harnessType)
     : adapterType;
   const isCursorCloudRunner = harnessType === "cursor_cloud" && fieldsAdapterType === "paperclip_runner";
-  useEffect(() => {
-    if (props.mode !== "create" || !isCursorCloudRunner || !props.values.defaultEnvironmentId) return;
-    props.onChange({ defaultEnvironmentId: "" });
-  }, [props.mode, isCursorCloudRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
-    isCreate ? props.onChange : undefined]);
   useEffect(() => {
     if (props.mode !== "create" || !isRunnerHarness) return;
     const resolvedRunner = runner === "auto" ? runnerAvailability?.defaultRunner : runner;
@@ -837,6 +833,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isGrokBotRunner = runnerProvider === "grok_bot";
   const isMuseRunner = runnerProvider === "muse";
   const isAzureFoundryRunner = runnerProvider === "azure_foundry";
+  const isProviderApiRunner = isCursorCloudRunner || isProviderApiRunnerProvider(runnerProvider);
+  useEffect(() => {
+    if (props.mode !== "create" || !isProviderApiRunner || !props.values.defaultEnvironmentId) return;
+    props.onChange({ defaultEnvironmentId: "" });
+  }, [props.mode, isProviderApiRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
+    isCreate ? props.onChange : undefined]);
   const productHarnessName = agentHarnessName(adapterType, effectiveConfig);
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
@@ -1161,10 +1163,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Only applies in create mode and only once the K8s environment is loaded; if
   // none is available the UI surfaces a notice instead of silently selecting it.
   useEffect(() => {
-    if (!isCreate || !set || isCursorCloudRunner || !forcedKubernetes || !kubernetesEnvironment) return;
+    if (!isCreate || !set || isProviderApiRunner || !forcedKubernetes || !kubernetesEnvironment) return;
     if (currentDefaultEnvironmentId === kubernetesEnvironment.id) return;
     set({ defaultEnvironmentId: kubernetesEnvironment.id });
-  }, [isCreate, set, isCursorCloudRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
+  }, [isCreate, set, isProviderApiRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
 
   const runnableEnvironments = useMemo(
     () => environments.filter((environment) => {
@@ -2176,7 +2178,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       )}
 
       {/* ---- Execution ---- */}
-      {isCursorCloudRunner ? null : forcedKubernetes ? (
+      {isProviderApiRunner ? null : forcedKubernetes ? (
         // Instance execution policy forces the managed Kubernetes sandbox
         // (executionMode=kubernetes): never offer local / non-Kubernetes targets.
         // Render the environment read-only instead of the selectable picker.
@@ -3304,6 +3306,16 @@ function DisplayedCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "device_login_start_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -3580,7 +3592,19 @@ function DisplayedCodeLoginPanel({
       setStartError(null);
       setLatchedPrompt(null);
     },
-    onError: error => setStartError(describeError(error).body),
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "device_login_retry_failed",
+      });
+      setStartError(describeError(error).body);
+    },
     onSettled: () => {
       retryingRef.current = false;
       setRetrying(false);
@@ -3975,6 +3999,16 @@ function SubmittedBrowserCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_start_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -4169,6 +4203,16 @@ function SubmittedBrowserCodeLoginPanel({
       agentsApi.submitClaudeSetupTokenBrowserCode(companyId, sessionId!, code),
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "callback",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_code_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -4182,7 +4226,17 @@ function SubmittedBrowserCodeLoginPanel({
       setStoredSessionId(result.storedSessionId);
       onStored?.(result.storedSessionId);
     },
-    onError: () => {
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "finalize",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_complete_failed",
+      });
       setCompletionFailed(true);
     },
   });
@@ -4444,7 +4498,19 @@ function SubmittedBrowserCodeLoginPanel({
       setCodeValidationError(null);
       setSubmittedAttemptFailed(false);
     },
-    onError: error => setStartError(describeError(error).body),
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_retry_failed",
+      });
+      setStartError(describeError(error).body);
+    },
     onSettled: () => {
       retryingRef.current = false;
       setRetrying(false);

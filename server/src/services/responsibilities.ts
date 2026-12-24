@@ -13,6 +13,7 @@ import {
   routineRuns,
   routines,
   routineTriggers,
+  teams,
 } from "@paperclipai/db";
 import {
   COMPANY_ARTIFACTS_MAX_LIMIT,
@@ -1561,6 +1562,14 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       }
       if (input.areaId) await assertAreaUsable(companyId, ownerUserId, input.areaId);
       if (input.runByAgentId) await assertAgentInCompany(companyId, input.runByAgentId);
+      if (input.ownerTeamId) {
+        const [teamRow] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(and(eq(teams.companyId, companyId), eq(teams.id, input.ownerTeamId), isNull(teams.archivedAt)))
+          .limit(1);
+        if (!teamRow) throw unprocessable("Owner team not found in company");
+      }
       const now = new Date();
       // The schema guarantees a metric is either whole or absent; without one
       // every metric column stays empty and the row reads as not measured.
@@ -1577,6 +1586,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       const common = {
         companyId,
         ownerUserId,
+        ownerTeamId: input.ownerTeamId ?? null,
         areaId: input.areaId ?? null,
         title: input.title,
         description: input.description ?? null,
@@ -1693,6 +1703,14 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       }
       if (patch.areaId) await assertAreaUsable(existing.companyId, existing.ownerUserId, patch.areaId);
       if (patch.runByAgentId) await assertAgentInCompany(existing.companyId, patch.runByAgentId);
+      if (patch.ownerTeamId) {
+        const [teamRow] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(and(eq(teams.companyId, existing.companyId), eq(teams.id, patch.ownerTeamId), isNull(teams.archivedAt)))
+          .limit(1);
+        if (!teamRow) throw unprocessable("Owner team not found in company");
+      }
 
       const nextStatus = patch.status ?? existing.status;
       // A person's responsibility may be active with no bar at all (it reads as
@@ -1719,7 +1737,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
       const set: Partial<typeof responsibilities.$inferInsert> = { updatedAt: new Date(), ...bar.set };
       for (const key of [
         "title", "description", "standard", "evidence", "sortOrder", "healthOverride", "healthNote", "status",
-        "areaId", "runByAgentId",
+        "areaId", "runByAgentId", "ownerTeamId",
       ] as const) {
         if (patch[key] !== undefined) (set as Record<string, unknown>)[key] = patch[key];
       }

@@ -271,6 +271,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableMuse: parsed.data.enableMuse ?? false,
       enableGrokBot: parsed.data.enableGrokBot ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
+      enableMicrosoftTeamsBot: parsed.data.enableMicrosoftTeamsBot ?? false,
       // GitHub review bots graduated from Experimental; ignore historical off values.
       enableGitHubReviewBots: true,
       // Memory connectors graduated from Experimental; ignore historical off values.
@@ -346,6 +347,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMuse: false,
     enableGrokBot: false,
     enableChatConnectors: false,
+    enableMicrosoftTeamsBot: false,
     enableGitHubReviewBots: true,
     enableMemoryConnectors: true,
     enablePaperclipNotebook: false,

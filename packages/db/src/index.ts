@@ -1,6 +1,7 @@
 export {
   createDb,
   DEFAULT_DATABASE_POOL_MAX,
+  DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
   databaseClientOptionsFromEnv,
   type DatabaseClientOptions,
   withDedicatedDbConnection,

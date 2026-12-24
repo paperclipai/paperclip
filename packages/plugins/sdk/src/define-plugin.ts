@@ -813,6 +813,12 @@ export interface PluginDefinition {
   onNotifyTrialAgentsMigrated?(
     params: TrialInferenceOnAgentsMigratedParams,
   ): Promise<TrialInferenceAckResult>;
+  /**
+   * Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin.
+   */
+  onEvaluateTeamPolicy?(
+    params: Record<string, unknown>,
+  ): Promise<{ allowed?: boolean; reason?: string; code?: string } | null>;
 }
 
 // ---------------------------------------------------------------------------

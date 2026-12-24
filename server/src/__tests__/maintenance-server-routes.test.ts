@@ -488,6 +488,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       } });
         await server.settled(); expect(requests).toEqual([]);
         const company = await server.api<{ id: string }>("POST", "/companies", { name: "GitHub event ingress" });
+        await server.enableQualificationConnector(company.id);
         const [application] = await fixture.insert(toolApplications).values({ companyId: company.id, applicationKey: randomUUID(), name: "GitHub", type: "mcp_http", status: "active" }).returning();
         const [connection] = await fixture.insert(toolConnections).values({ companyId: company.id, applicationId: application!.id,
           uid: randomUUID(), name: "GitHub", status: "active", enabled: false, transport: "mcp_remote", authKind: "oauth", credentialPolicy: "per_user",
@@ -509,9 +510,13 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         expect(delivery).toMatchObject({ company_id: company.id, status: "processed", attempts: 1, processed: true,
           normalized_payload: expect.objectContaining({ repository: "maintenance/example", number: 7, merged: true }) });
         expect(acknowledgements).toHaveLength(1);
-        const baseline = server.proxy.queries.length, requestCount = requests.length;
+        const baseline = server.proxy.queries.length, requestCount = requests.length, beforeQuiet = await server.snapshot();
+        expect(beforeQuiet.outgoingHttpRequests).toBeGreaterThanOrEqual(requestCount);
         for (let step = 0; step < 4; step++) { await server.advance(30_000); await server.settled(10); }
+        const afterQuiet = await server.snapshot();
         expect(server.proxy.queries.length).toBe(baseline); expect(requests).toHaveLength(requestCount);
+        expect(afterQuiet.outgoingHttpRequests).toBe(beforeQuiet.outgoingHttpRequests);
+        expect(afterQuiet.network.nonDatabaseBytesWritten).toBe(beforeQuiet.network.nonDatabaseBytesWritten);
         await writeFile(path.join(server.directory, "github-measurement.json"), JSON.stringify({ phase: "ordinary-connection-activation-sealed-event",
           companyId: company.id, connectionId: connection!.id, grantId: grant!.id, delivery, requests, acknowledgements,
           quietClockMs: 120_000, quietQueries: 0, frames: server.proxy.frames,
@@ -732,16 +737,34 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
     const pair = generateKeyPairSync("ed25519");
     const publicJwk = { ...pair.publicKey.export({ format: "jwk" }), kid: "maintenance-test-key", use: "sig", alg: "EdDSA" };
     const storageRequests: string[] = [];
-    const storage = createServer((req, res) => { storageRequests.push(req.url!); res.statusCode = 500; res.end("Unexpected S3 request in empty standby fixture"); });
+    const claimedStorage: string[] = [];
+    let claimSent = false;
+    // Standby must not reach storage. After the claim, the standby company's
+    // skill packages are promoted, as a claim-created company's would be.
+    const storage = createServer((req, res) => {
+      if (!claimSent) { storageRequests.push(req.url!); res.statusCode = 500; res.end("Unexpected S3 request in empty standby fixture"); return; }
+      claimedStorage.push(`${req.method} ${req.url}`);
+      req.resume(); req.on("end", () => { res.statusCode = req.method === "GET" || req.method === "HEAD" ? 404 : 200; res.setHeader("ETag", "\"claimed\""); res.end(); });
+    });
     await withMaintenanceProvider(storage, async origin => {
       let runtime: Awaited<ReturnType<typeof startMaintenanceServer>> | undefined;
       try {
         const server = runtime = await startMaintenanceServer(databaseUrl, { clock: true,
         cloud: { jwks: JSON.stringify({ keys: [publicJwk] }), s3Origin: origin, standby: true } });
-        const standby = await server.settled(500, 1); await server.freeze();
-        expect(standby.idle.active).toBe(1);
+        // Held until the claim: the stranded-import recovery intent, and the
+        // package promotion queued when the standby company published its skills.
+        const standby = await server.settled(500, 2); await server.freeze();
+        expect(standby.idle.active).toBe(2);
+        const seeded = createDb(databaseUrl, { maxConnections: 1 });
+        try {
+          const rows = await seeded.$client`select c.name, c.issue_prefix, count(s.id)::integer as skills
+            from companies c left join company_skills s on s.company_id = c.id group by c.id`;
+          expect(rows).toHaveLength(1);
+          expect(rows[0]!.issue_prefix).toMatch(/^PC[0-9A-F]{4}$/);
+          expect(rows[0]!.skills).toBeGreaterThan(0);
+        } finally { await seeded.$client.end(); }
         const before = server.proxy.queries.length;
-        for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10, 1); }
+        for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10, 2); }
         const health = await fetch(`http://127.0.0.1:${server.port}/api/health`, { signal: AbortSignal.timeout(10_000) });
         expect(health.status).toBe(200); expect(await health.json()).toMatchObject({ warmStandby: true });
         expect(server.proxy.queries.length).toBe(before);
@@ -753,6 +776,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
           sub: "maintenance-stack", claimId: "maintenance-claim", previousOrigin: "https://pool-maintenance.staging.paperclip.app",
           canonicalOrigin: "https://claimed-maintenance.staging.paperclip.app", stackSlug: "claimed-maintenance", iat: now, exp: now + 300 })).toString("base64url");
         const assertion = `${header}.${payload}.${sign(null, Buffer.from(`${header}.${payload}`, "ascii"), pair.privateKey).toString("base64url")}`;
+        claimSent = true;
         const claimed = await fetch(`http://127.0.0.1:${server.port}/api/health`, {
           headers: { "x-paperclip-cloud-runtime-identity": assertion }, signal: AbortSignal.timeout(10_000),
         });
@@ -771,7 +795,10 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
           cloudBoundary: "actual managed configuration, local S3 HTTP guard, generated Ed25519 trust root; no production Cloud claim",
           clockMs: 7_200_000, standbyQueries: 0,
           deferredStartupIntent: { count: 1, queue: "import-spool-cleanup", producer: "companyTransferRunService.recoverStrandedApplyingRuns",
-            reason: "Cloud standby disables both reconciliation and dispatch", releasedAfterSignedClaim: true, boundedResumeMs: 30_000, sleepEligibleWhileHeld: false }, storageRequests, beforeClaimQueries: before, afterClaimQueries: server.proxy.queries.length,
+            reason: "Cloud standby disables both reconciliation and dispatch", releasedAfterSignedClaim: true, boundedResumeMs: 30_000, sleepEligibleWhileHeld: false },
+          standbyCompanyIntent: { count: 1, queue: "local-skills", producer: "seedCloudStandbyCompany",
+            reason: "skill packages of the company created before the claim are promoted after it", releasedAfterSignedClaim: true },
+          storageRequests, claimedStorage, beforeClaimQueries: before, afterClaimQueries: server.proxy.queries.length,
           frames: server.proxy.frames, network: await server.snapshot() }, null, 2));
       } finally {
         await runtime?.stop();

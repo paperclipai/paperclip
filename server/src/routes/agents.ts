@@ -7,20 +7,22 @@ import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
 import { composeConnectionInstructions } from "../services/connection-instructions.js";
-import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
+import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import { assertAgentAuthorizedSecretRefs } from "../services/agent-secret-bindings.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId, aiLoginUserAction } from "./connection-management-authz.js";
+import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
-import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, isProviderApiPlacementAgent, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
 import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
@@ -4758,9 +4760,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ? rows.filter((issue) => new Date(issue.createdAt) >= new Date(worktreeActivation.cutoff))
       : [];
     const issueIds = eligibleRows.map((issue) => issue.id);
-    const [dependencyReadiness, recoveryActionByIssue] = await Promise.all([
+    const [dependencyReadiness, recoveryActionByIssue, standardTrust] = await Promise.all([
       issuesSvc.listDependencyReadiness(req.actor.companyId, issueIds),
       recoveryActionsSvc.listActiveForIssues(req.actor.companyId, issueIds),
+      isStandardTrustRequest(db, req, req.actor.companyId),
     ]);
 
     res.json(
@@ -4771,7 +4774,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         status: issue.status,
         priority: issue.priority,
         projectId: issue.projectId,
-        goalId: issue.goalId,
+        goalId: standardTrust ? issue.goalId : null,
         parentId: issue.parentId,
         updatedAt: issue.updatedAt,
         activeRun: issue.activeRun,
@@ -4798,18 +4801,25 @@ function inlineAgentFileMimeType(filename: string): string | null {
       status: query.status,
       limit: ISSUE_LIST_DEFAULT_LIMIT,
     });
-    const decisions = await access.decideReads(req.actor, rows.map((issue) => ({
-      type: "issue" as const,
-      companyId: issue.companyId,
-      issueId: issue.id,
-      projectId: issue.projectId,
-      parentIssueId: issue.parentId,
-      assigneeAgentId: issue.assigneeAgentId,
-      assigneeUserId: issue.assigneeUserId,
-      status: issue.status,
-    })));
+    const [decisions, standardTrust] = await Promise.all([
+      access.decideReads(req.actor, rows.map((issue) => ({
+        type: "issue" as const,
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        status: issue.status,
+      }))),
+      isStandardTrustRequest(db, req, req.actor.companyId),
+    ]);
 
-    res.json(rows.filter((_, index) => decisions[index]?.allowed));
+    res.json(
+      rows
+        .filter((_, index) => decisions[index]?.allowed)
+        .map((issue) => (standardTrust ? issue : { ...issue, goalId: null })),
+    );
   });
 
   router.get("/agents/:id/identity", async (req, res) => {
@@ -4976,6 +4986,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (req.actor.type === "agent" && rollbackAdapterConfig.homeMode !== asRecord(existing.adapterConfig)?.homeMode)
       throw forbidden("Only an operator can configure Runner homeMode.");
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
+    if (req.actor.type === "agent") {
+      await assertAgentAuthorizedSecretRefs(db, {
+        companyId: existing.companyId,
+        callerAgentId: req.actor.agentId,
+        nextAdapterConfig: rollbackAdapterConfig,
+        existingTargetAdapterConfig: existing.adapterConfig,
+      });
+    }
     assertNoAgentProcessAdapterMutation(
       req,
       rollbackAdapterType,
@@ -5216,6 +5234,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     );
     assertNoAgentAdapterConfigMutation(req, rawHireAdapterConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType, rawHireAdapterConfig, await callerUsesAiConnectionPool(req, companyId));
+    if (req.actor.type === "agent") {
+      await assertAgentAuthorizedSecretRefs(db, {
+        companyId,
+        callerAgentId: req.actor.agentId,
+        nextAdapterConfig: rawHireAdapterConfig,
+      });
+    }
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType, Object.keys(rawHireAdapterConfig).length > 0);
     const authInheritance = await applyHiringAgentAuthInheritance(
       req,
@@ -5586,6 +5611,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     );
     assertNoAgentAdapterConfigMutation(req, rawCreateAdapterConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType, rawCreateAdapterConfig, await callerUsesAiConnectionPool(req, companyId));
+    if (req.actor.type === "agent") {
+      await assertAgentAuthorizedSecretRefs(db, {
+        companyId,
+        callerAgentId: req.actor.agentId,
+        nextAdapterConfig: rawCreateAdapterConfig,
+      });
+    }
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType, Object.keys(rawCreateAdapterConfig).length > 0);
     const requestedAdapterConfig = applyCodexLocalKeyIsolation(
       companyId,
@@ -5747,10 +5779,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(403).json({ error: "Forbidden" });
         return;
       }
+      if (actorAgent.id === existing.id) {
+        res.status(403).json({ error: "Agents cannot modify their own permissions" });
+        return;
+      }
       if (actorAgent.role !== "ceo") {
         res.status(403).json({ error: "Only CEO can manage permissions" });
         return;
       }
+      await assertCanUpdateAgent(req, existing);
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
@@ -6489,6 +6526,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
           false,
           rawEffectiveAdapterConfig,
         );
+        if (req.actor.type === "agent") {
+          await assertAgentAuthorizedSecretRefs(db, {
+            companyId: existing.companyId,
+            callerAgentId: req.actor.agentId,
+            nextAdapterConfig: rawEffectiveAdapterConfig,
+            existingTargetAdapterConfig: existingAdapterConfig,
+          });
+        }
       }
       const existingRunnerProvider =
         existing.adapterType === "paperclip_runner"
@@ -6536,6 +6581,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }, existing, requestedAdapterType, existing.adapterType);
     }
     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
+    if (
+      isProviderApiPlacementAgent({
+        adapterType: requestedAdapterType,
+        adapterConfig: nextAiConfig,
+      }) &&
+      (hasOwn(patchData, "defaultEnvironmentId") ||
+        existing.defaultEnvironmentId !== null)
+    ) {
+      patchData.defaultEnvironmentId = null;
+    }
     if (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId")) {
       await assertAntigravityCandidateCoversEnvironment(existing.companyId, requestedAdapterType, nextAiConfig,
         hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId);
@@ -6630,9 +6685,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const profileOnlyChange = touchesProfileFields && Object.keys(patchData).every((key) =>
       (AGENT_PROFILE_CHANGE_CONSENT_FIELDS as readonly string[]).includes(key),
     );
-    if (profileOnlyChange) {
+    if (touchesProfileFields) {
       await assertCanApplyAgentProfileChange(req, existing);
-    } else {
+    }
+    if (!profileOnlyChange) {
       await assertCanConfigureAgentSetup(req, existing);
     }
 
