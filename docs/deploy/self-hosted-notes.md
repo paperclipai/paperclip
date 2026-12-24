@@ -23,7 +23,7 @@ but not UI-bound values. Issue #19887 closed as completed on 2026-11-07.
 ### Workaround
 
 Put the provider variables in the server container environment through a Compose
-`env_file`:
+`env_file` on the service that runs Paperclip:
 
 ```yaml
 services:
@@ -31,6 +31,11 @@ services:
     env_file:
       - /opt/paperclip/server.env
 ```
+
+The service is named `server` in `docker/docker-compose.yml`. The quickstart
+file `docker/docker-compose.quickstart.yml` names its service `paperclip`; use
+`paperclip` in place of `server` in the commands below and pass the quickstart
+file to `docker compose`.
 
 Put the provider variables in `/opt/paperclip/server.env`:
 
