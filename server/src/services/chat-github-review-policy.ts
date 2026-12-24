@@ -1,3 +1,4 @@
+import { patchCoordinates } from "@mattbusel/throng-review/coordinates";
 import { badRequest, conflict } from "../errors.js";
 import {
   GITHUB_REVIEW_RUBRIC,
@@ -56,36 +57,25 @@ export function githubReviewPathIsExcluded(
   );
 }
 
-/** GitHub review comments must address a line present in a returned diff hunk. */
-export function githubReviewLineIsInPatch(
-  patch: string | undefined,
-  line: number,
-  side: "LEFT" | "RIGHT",
-): boolean {
-  if (!patch) return false;
-  let left: number | null = null;
-  let right: number | null = null;
-  for (const text of patch.split("\n")) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
-    if (hunk) {
-      left = Number(hunk[1]);
-      right = Number(hunk[2]);
-      continue;
+/** Index each reviewed file once. GitHub anchors context on RIGHT only. */
+export function githubReviewLineMatcher(
+  files: ReadonlyMap<string, { patch?: string }>,
+) {
+  const indexes = new Map<string, Record<"LEFT" | "RIGHT", Set<number>>>();
+  return (path: string, line: number, side: "LEFT" | "RIGHT"): boolean => {
+    let index = indexes.get(path);
+    if (!index) {
+      const patch = files.get(path)?.patch;
+      if (!patch) return false;
+      index = { LEFT: new Set(), RIGHT: new Set() };
+      for (const row of patchCoordinates(patch)) {
+        if (row.type === "removed") index.LEFT.add(row.oldLine);
+        else index.RIGHT.add(row.newLine);
+      }
+      indexes.set(path, index);
     }
-    if (left === null || right === null) continue;
-    if (text.startsWith(" ")) {
-      if ((side === "LEFT" ? left : right) === line) return true;
-      left++;
-      right++;
-    } else if (text.startsWith("-")) {
-      if (side === "LEFT" && left === line) return true;
-      left++;
-    } else if (text.startsWith("+")) {
-      if (side === "RIGHT" && right === line) return true;
-      right++;
-    }
-  }
-  return false;
+    return index[side].has(line);
+  };
 }
 
 type GitHubReviewFinding = GitHubReviewAssessment["findings"][number];

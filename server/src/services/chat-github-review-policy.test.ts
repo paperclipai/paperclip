@@ -18,7 +18,7 @@ import {
   githubReviewPrompt,
   githubReviewConfigurationPrompt,
   githubReviewConclusion,
-  githubReviewLineIsInPatch,
+  githubReviewLineMatcher,
   githubReviewSchedulingDecision,
   matchesGitHubReviewPattern,
   validateGitHubReviewAssessment,
@@ -96,13 +96,22 @@ describe("configured GitHub instruction skills", () => {
 it("validates inline findings against the correct side of each diff hunk", () => {
   const patch =
     "@@ -4,3 +8,3 @@\n context\n-old\n+new\n context\n@@ -40,1 +90,1 @@\n-removed\n+added";
-  expect(githubReviewLineIsInPatch(patch, 5, "LEFT")).toBe(true);
-  expect(githubReviewLineIsInPatch(patch, 9, "RIGHT")).toBe(true);
-  expect(githubReviewLineIsInPatch(patch, 40, "LEFT")).toBe(true);
-  expect(githubReviewLineIsInPatch(patch, 90, "RIGHT")).toBe(true);
-  expect(githubReviewLineIsInPatch(patch, 5, "RIGHT")).toBe(false);
-  expect(githubReviewLineIsInPatch(patch, 11, "RIGHT")).toBe(false);
-  expect(githubReviewLineIsInPatch(undefined, 1, "RIGHT")).toBe(false);
+  const isAnchored = githubReviewLineMatcher(new Map([
+    ["first.ts", { patch }],
+    ["second.ts", { patch: "@@ -4 +8 @@\n-old\n+new" }],
+    ["binary", {}],
+  ]));
+  expect(isAnchored("second.ts", 4, "LEFT")).toBe(true);
+  expect(isAnchored("binary", 1, "RIGHT")).toBe(false);
+  expect(isAnchored("first.ts", 4, "LEFT")).toBe(false);
+  expect(isAnchored("first.ts", 8, "RIGHT")).toBe(true);
+  expect(isAnchored("first.ts", 5, "LEFT")).toBe(true);
+  expect(isAnchored("first.ts", 9, "RIGHT")).toBe(true);
+  expect(isAnchored("first.ts", 40, "LEFT")).toBe(true);
+  expect(isAnchored("first.ts", 90, "RIGHT")).toBe(true);
+  expect(isAnchored("first.ts", 5, "RIGHT")).toBe(false);
+  expect(isAnchored("first.ts", 11, "RIGHT")).toBe(false);
+  expect(isAnchored("missing", 1, "RIGHT")).toBe(false);
 });
 function configuration(): GitHubChatConfiguration {
   return {
