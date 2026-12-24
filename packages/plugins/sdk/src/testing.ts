@@ -1949,8 +1949,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           .flat()
           .find((entry) => entry.id === attachmentId);
         if (!attachment || attachment.companyId !== companyId) return null;
-        const maxBytes = typeof options?.maxBytes === "number" && options.maxBytes > 0 ? options.maxBytes : null;
-        if (maxBytes !== null && attachment.byteSize > maxBytes) {
+        const hostMaxBytes = 10 * 1024 * 1024;
+        const requestedMaxBytes =
+          typeof options?.maxBytes === "number" && options.maxBytes > 0 ? options.maxBytes : null;
+        const maxBytes =
+          requestedMaxBytes !== null ? Math.min(requestedMaxBytes, hostMaxBytes) : hostMaxBytes;
+        if (attachment.byteSize > maxBytes) {
           throw new Error(`attachment ${attachment.id} is ${attachment.byteSize} bytes, over the ${maxBytes}-byte cap`);
         }
         const contentBase64 = attachmentContentById.get(attachment.id) ?? "";

@@ -836,6 +836,19 @@ export const queryKeys = {
     forAgent: (companyId: string | null | undefined, agentId: string) =>
       ["ai-connections", companyId, agentId] as const,
   },
+  teams: {
+    all: (companyId: string) => ["teams", companyId] as const,
+    list: (companyId: string, opts?: { includeArchived?: boolean; breakGlass?: boolean }) =>
+      [
+        "teams",
+        companyId,
+        "list",
+        opts?.includeArchived ? "archived" : "active",
+        opts?.breakGlass ? "break-glass" : "normal",
+      ] as const,
+    detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
+      ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
+  },
 };
 
 export const ISSUE_LIST_OLDER_PAGE_SEGMENT = "older" as const;

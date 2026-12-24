@@ -85,8 +85,8 @@ import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunner
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { issueWithinResolvedLowTrustBoundary } from "../low-trust-runtime-containment.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
-import { buildLowTrustSourceTrust, isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
 import { callProjectTool } from "../project-tools.js";
@@ -172,7 +172,7 @@ import {
   type RemoteWorkspaceFileReader,
   type StagedNativeRunnerFileUpload,
 } from "./native-runner-file-handoff.js";
-import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
 import type { StreamedWorkspaceFile } from "./remote-deliverable-file.js";
 import {
@@ -340,10 +340,6 @@ const codeModeDisabledError = () =>
   forbidden(
     "Code Mode is not enabled on this instance. Enable Code Mode in Experimental settings to use run_paperclip_script.",
   );
-
-type NativeIssueDocument = NonNullable<Awaited<ReturnType<ReturnType<typeof documentService>["getIssueDocumentByKey"]>>>;
-type NativeDocumentContent = { id: string | null; documentId: string; body: string; changeSummary?: string | null };
-const UNKNOWN_DOCUMENT_REVISION_BODY = "[Document revision content omitted: historical source trust could not be established.]";
 
 type Binding = {
   /** Server-derived scope for one addressed native completion review. */
@@ -735,7 +731,7 @@ export class PaperclipRunnerToolAuthority {
                     byteSize: {
                       ...(descriptor.inputSchema.properties?.byteSize ?? {}),
                       minimum: 1,
-                      maximum: MAX_ATTACHMENT_BYTES,
+                      maximum: MAX_BUFFERED_ATTACHMENT_BYTES,
                     },
                     contentRef: {
                       ...(descriptor.inputSchema.properties?.contentRef ?? {}),
@@ -1508,12 +1504,10 @@ export class PaperclipRunnerToolAuthority {
       }
       case "get_task_history": {
         const limit = boundedLimit(input.limit);
-        // The reader's trust and the page of comments are independent reads.
-        const [readerIsLowTrust, comments] = await Promise.all([this.#isLowTrustReader(context.issue), this.db.select({
+        const comments = await this.db.select({
           id: issueComments.id,
           body: issueComments.body,
           origin: issueComments.origin,
-          sourceTrust: issueComments.sourceTrust,
           authorAgentId: issueComments.authorAgentId,
           authorUserId: issueComments.authorUserId,
           actorProfile: issueComments.actorProfile,
@@ -1528,7 +1522,7 @@ export class PaperclipRunnerToolAuthority {
             isNull(issueComments.deletedAt),
           ))
           .orderBy(desc(issueComments.createdAt))
-          .limit(limit)]);
+          .limit(limit);
         // Recording the read and classifying arrivals touch different rows.
         const [, arrived] = await Promise.all([
           recordTaskHistoryRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
@@ -1543,20 +1537,16 @@ export class PaperclipRunnerToolAuthority {
         const historyBlocksBudget = createSchemaBlocksResponseBudget();
         const includeCommentRevision = this.binding.dotRuntime && context.actor.adapterConfig.provider === "grok_bot";
         const projectedNewestFirst = comments.map(({ updatedAt, ...comment }) => {
-          const redactQuarantined = !readerIsLowTrust && isLowTrustQuarantined(comment.sourceTrust);
-          const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
-          const projectedBlocks = redactQuarantined
-            ? { schemaBlocks: [] }
-            : projectBoundedSchemaBlocks(visible.schemaBlocks, {
-                responseBudget: historyBlocksBudget,
-                fullReadHint: `Use call_api with GET /api/issues/${this.binding.issueId}/comments to read all saved schemaBlocks.`,
-              });
+          const projectedBlocks = projectBoundedSchemaBlocks(comment.schemaBlocks, {
+            responseBudget: historyBlocksBudget,
+            fullReadHint: `Use call_api with GET /api/issues/${this.binding.issueId}/comments to read all saved schemaBlocks.`,
+          });
           return {
-            ...visible,
-            body: fastResponseHistoryBody(visible),
+            ...comment,
+            body: fastResponseHistoryBody(comment),
             ...(includeCommentRevision ? { updatedAt: updatedAt.toISOString() } : {}),
-            actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
-            kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
+            actorProfile: comment.actorProfile ?? null,
+            kvLabels: comment.kvLabels ?? {},
             ...projectedBlocks,
           };
         });
@@ -1636,14 +1626,12 @@ export class PaperclipRunnerToolAuthority {
         };
       }
       case "list_documents":
-        return boundedDocumentRead(call.tool, { documents: await this.#visibleMuseDocuments(context.issue,
-          await documentService(this.db).listIssueDocuments(this.binding.issueId, { companyId: this.binding.companyId })) });
+        return boundedDocumentRead(call.tool, { documents: await documentService(this.db).listIssueDocuments(this.binding.issueId, { companyId: this.binding.companyId }) });
       case "read_document": {
         const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, requiredString(input.key),
           { companyId: this.binding.companyId });
         if (!document) throw new Error("paperclip_runner_document_not_found");
-        const [visible] = await this.#visibleMuseDocuments(context.issue, [document]);
-        return boundedDocumentRead(call.tool, { document: visible });
+        return boundedDocumentRead(call.tool, { document });
       }
       case "list_document_revisions": {
         const key = requiredString(input.key);
@@ -1651,10 +1639,7 @@ export class PaperclipRunnerToolAuthority {
         // Honor the advertised limit (default 50, maximum 200), newest first.
         const revisions = await service.listIssueDocumentRevisions(this.binding.issueId, key,
           { limit: boundedLimit(input.limit, 50, 200), companyId: this.binding.companyId });
-        if (revisions.length === 0) return boundedDocumentRead(call.tool, { revisions });
-        const document = await service.getIssueDocumentByKey(this.binding.issueId, key, { companyId: this.binding.companyId });
-        return boundedDocumentRead(call.tool,
-          { revisions: await this.#projectDocumentContent(context.issue, revisions, document ? [document] : []) });
+        return boundedDocumentRead(call.tool, { revisions });
       }
       case "write_document": return this.#writeDocument(input);
       case "list_agents":
@@ -3241,13 +3226,11 @@ export class PaperclipRunnerToolAuthority {
           this.binding.companyId,
           { explicitBlocks: input.schemaBlocks, body },
         );
-        const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
-          actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } });
         const comment = await issueService(tx).addComment(
           this.binding.issueId,
           body,
           { agentId: this.binding.agentId, runId: this.binding.runId },
-          { authorizationReason: "paperclip_runner_protocol", sourceTrust },
+          { authorizationReason: "paperclip_runner_protocol" },
           tx,
         );
         await tx
@@ -3271,9 +3254,7 @@ export class PaperclipRunnerToolAuthority {
           entityId: this.binding.issueId,
           details: {
             commentId: comment.id,
-            bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-              ? LOW_TRUST_QUARANTINED_BODY
-              : comment.body.slice(0, 120),
+            bodySnippet: comment.body.slice(0, 120),
             identifier: context.issue.identifier,
             issueTitle: context.issue.title,
             authorizationReason: "paperclip_runner_protocol",
@@ -3285,6 +3266,9 @@ export class PaperclipRunnerToolAuthority {
       },
     );
     if (publication) publishActivity(publication);
+    if (result && typeof result === "object" && "commentId" in result && typeof result.commentId === "string") {
+      await externalObjectService(this.db).syncCommentSafely(result.commentId);
+    }
     return result;
   }
 
@@ -3298,8 +3282,6 @@ export class PaperclipRunnerToolAuthority {
       if (recovering && !nativeToolAllowedInMode("write_document", context.issue.workMode)) {
         throw new Error("paperclip_runner_tool_mode_denied");
       }
-      const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
-        actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId } });
       const write = await documentService(tx).upsertIssueDocument({
         issueId: this.binding.issueId,
         key: requiredString(input.key),
@@ -3312,7 +3294,6 @@ export class PaperclipRunnerToolAuthority {
           : requiredString(input.changeSummary),
         createdByAgentId: this.binding.agentId,
         createdByRunId: this.binding.runId,
-        sourceTrust,
       });
       const activity = await persistActivity(tx, {
         companyId: this.binding.companyId,
@@ -3602,7 +3583,6 @@ export class PaperclipRunnerToolAuthority {
         ...(createExecutionPolicy !== undefined ? { executionPolicy: createExecutionPolicy } : {}),
         ...(trust.kind === "low_trust_review" ? {
           visibility: "private" as const,
-          sourceTrust: buildLowTrustSourceTrust({ issueId, runId: this.binding.runId, agentId: this.binding.agentId }),
         } : {}),
         initialPlan: nullableProviderId(input.initialPlan),
         title: requiredString(input.title),
@@ -4046,8 +4026,12 @@ export class PaperclipRunnerToolAuthority {
       const taskTrust = resolveCoreTrustPreset(taskSources);
       const runTrust = resolveCoreTrustPreset({ ...taskSources,
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy } });
+      // The woken run carries no human request, so only a task the boundary
+      // itself covers may schedule a wake. A human-directed exception would
+      // fail setup. Clearing schedules no wake, so it keeps the ownership check.
       const wakeKeepsTrust = taskTrust.kind === "low_trust_review" && runTrust.kind === "low_trust_review"
-        && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary);
+        && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary)
+        && (!input.monitor || await issueWithinResolvedLowTrustBoundary({ db: tx, boundary: taskTrust.boundary, issue: target }));
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
       if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||
@@ -4403,144 +4387,8 @@ export class PaperclipRunnerToolAuthority {
     }
   }
 
-  async #isLowTrustReader(issue: typeof issues.$inferSelect): Promise<boolean> {
-    return isPositivelyLowTrustReaderForIssue({
-      db: this.db,
-      issue,
-      actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId },
-    });
-  }
-
-  async #visibleMuseDocuments(issue: typeof issues.$inferSelect, documents: NativeIssueDocument[]) {
-    if (!this.binding.museRuntime) {
-      if (!documents.some(document => isLowTrustQuarantined(document.sourceTrust))) return documents;
-      if (await this.#isLowTrustReader(issue)) return documents;
-      return documents.map(document =>
-        isLowTrustQuarantined(document.sourceTrust)
-          ? { ...redactQuarantinedBodyForHigherTrust(document), title: null }
-          : document);
-    }
-    const visible = await this.#projectDocumentContent(issue, documents.map(document => ({
-      id: document.latestRevisionId, documentId: document.id, body: document.body ?? "", title: document.title,
-    })), documents);
-    return documents.map((document, index) => ({ ...document, body: visible[index]!.body, title: visible[index]!.title }));
-  }
-
-  async #projectDocumentContent<T extends NativeDocumentContent>(
-    readerIssue: typeof issues.$inferSelect,
-    entries: T[],
-    currentDocuments: NativeIssueDocument[],
-    sourceIssueId = this.binding.issueId,
-  ): Promise<T[]> {
-    if (entries.length === 0) return entries;
-    if (await this.#isLowTrustReader(readerIssue)) return entries;
-    const ids = entries.flatMap(entry => entry.id ? [entry.id] : []);
-    const [provenance, sourceIssue] = await Promise.all([
-      ids.length === 0 ? Promise.resolve([]) : this.db.select({
-        id: documentRevisions.id, documentId: documentRevisions.documentId,
-        createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
-        createdByRunId: documentRevisions.createdByRunId, userId: authUsers.id,
-        writerCompanyId: agents.companyId, writerPermissions: agents.permissions,
-        runId: heartbeatRuns.id, runCompanyId: heartbeatRuns.companyId, runAgentId: heartbeatRuns.agentId,
-        runIssueId: heartbeatRuns.nativeIssueId, runExecutionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-      }).from(documentRevisions)
-        .leftJoin(authUsers, eq(authUsers.id, documentRevisions.createdByUserId))
-        .leftJoin(agents, and(eq(agents.id, documentRevisions.createdByAgentId), eq(agents.companyId, this.binding.companyId)))
-        .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, documentRevisions.createdByRunId), eq(heartbeatRuns.companyId, this.binding.companyId)))
-        .where(and(eq(documentRevisions.companyId, this.binding.companyId), inArray(documentRevisions.id, ids))),
-      sourceIssueId === readerIssue.id
-        ? Promise.resolve({ companyId: readerIssue.companyId, projectId: readerIssue.projectId, executionPolicy: readerIssue.executionPolicy })
-        : this.db.select({
-          companyId: issues.companyId, projectId: issues.projectId, executionPolicy: issues.executionPolicy,
-        }).from(issues)
-          .where(and(eq(issues.id, sourceIssueId), eq(issues.companyId, this.binding.companyId)))
-          .then(rows => rows[0] ?? null),
-    ]);
-    const sourceProject = sourceIssue?.projectId
-      ? await this.db.select({
-        companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy,
-      }).from(projects)
-        .where(and(eq(projects.id, sourceIssue.projectId), eq(projects.companyId, this.binding.companyId)))
-        .then(rows => rows[0] ?? null)
-      : null;
-    const byRevision = new Map(provenance.map(row => [row.id, row]));
-    const byDocument = new Map(currentDocuments.filter(document => document.companyId === this.binding.companyId
-      && document.issueId === sourceIssueId).map(document => [document.id, document]));
-    const withhold = (entry: T, body: string): T => ({ ...entry, body,
-      ...("title" in entry ? { title: null } : {}),
-      ...("changeSummary" in entry ? { changeSummary: null } : {}) });
-    return entries.map(entry => {
-      const document = byDocument.get(entry.documentId);
-      const original = entry.id ? byRevision.get(entry.id) : undefined;
-      const current = Boolean(document && document.latestRevisionId === entry.id);
-      if (current && document && isLowTrustQuarantined(document.sourceTrust)) return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-      if (current && document && document.sourceTrust?.disposition === "promoted"
-        && document.sourceTrust.promotedFrom?.artifactKind === "document"
-        && document.sourceTrust.promotedFrom.artifactId === document.id) return entry;
-      if (this.binding.museRuntime) {
-        if (!document || !original || original.documentId !== document.id) return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-        if (original.createdByUserId && original.userId === original.createdByUserId
-          && !original.createdByAgentId && !original.createdByRunId) return entry;
-        if (!original.createdByAgentId || !original.createdByRunId || original.runId !== original.createdByRunId
-          || original.writerCompanyId !== this.binding.companyId || original.runCompanyId !== this.binding.companyId
-          || original.runAgentId !== original.createdByAgentId
-          || original.runIssueId !== sourceIssueId) return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-        const policy = original.runExecutionPolicy;
-        if (policy !== null && policy !== undefined && (typeof policy !== "object" || Array.isArray(policy))) {
-          return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-        }
-        const trust = resolveCoreTrustPreset({
-          companyId: this.binding.companyId,
-          agent: original.writerCompanyId ? { companyId: original.writerCompanyId, permissions: original.writerPermissions } : null,
-          project: sourceProject,
-          issue: sourceIssue ? { companyId: sourceIssue.companyId, executionPolicy: sourceIssue.executionPolicy } : null,
-          run: { companyId: original.runCompanyId, executionPolicy: policy },
-        });
-        if (trust.kind === "low_trust_review") return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-        if (trust.kind === "standard" && ((current && document.sourceTrust === null)
-          || trust.sourcePresets.run === trust.preset)) return entry;
-        return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-      }
-      if (!original) {
-        return document && isLowTrustQuarantined(document.sourceTrust) ? withhold(entry, LOW_TRUST_QUARANTINED_BODY) : entry;
-      }
-      if (original.createdByUserId && original.userId === original.createdByUserId
-        && !original.createdByAgentId && !original.createdByRunId) return entry;
-      if (original.createdByRunId && (
-        original.runId !== original.createdByRunId
-        || original.runCompanyId !== this.binding.companyId
-        || (original.createdByAgentId && original.runAgentId !== original.createdByAgentId)
-      )) {
-        return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-      }
-      if (original.createdByAgentId || original.createdByRunId) {
-        const policy = original.runExecutionPolicy;
-        if (policy !== null && policy !== undefined && (typeof policy !== "object" || Array.isArray(policy))) {
-          return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-        }
-        const trust = resolveCoreTrustPreset({
-          companyId: this.binding.companyId,
-          agent: original.writerCompanyId ? { companyId: original.writerCompanyId, permissions: original.writerPermissions } : null,
-          project: sourceProject,
-          issue: sourceIssue ? { companyId: sourceIssue.companyId, executionPolicy: sourceIssue.executionPolicy } : null,
-          run: original.runId && original.runCompanyId ? { companyId: original.runCompanyId, executionPolicy: policy } : null,
-        });
-        if (trust.kind === "low_trust_review" || trust.kind === "denied") {
-          return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-        }
-      }
-      return entry;
-    });
-  }
-
   async #sourcePlanApproval(context: { issue: typeof issues.$inferSelect; run: Pick<typeof heartbeatRuns.$inferSelect, "responsibleUserId"> }) {
-    const plan = await handoffPlanContext(this.db, context.issue, this.#privacyActor(context.run));
-    if (!plan) return plan;
-    const document = await documentService(this.db).getIssueDocumentByKey(plan.sourceIssueId, "plan", { companyId: this.binding.companyId });
-    const [visible] = await this.#projectDocumentContent(context.issue, [{
-      id: plan.revisionId, documentId: document?.id ?? "", body: plan.markdown,
-    }], document ? [document] : [], plan.sourceIssueId);
-    return { ...plan, markdown: visible!.body };
+    return handoffPlanContext(this.db, context.issue, this.#privacyActor(context.run));
   }
 
   async #acceptedPlan(contextSnapshot: unknown, issue: typeof issues.$inferSelect): Promise<{
@@ -4579,12 +4427,7 @@ export class PaperclipRunnerToolAuthority {
       ))
       .limit(1);
     if (!revision) return null;
-    const acceptedRevision = { ...revision, ...(approval?.approvedOptions ? { approvedOptions: approval.approvedOptions } : {}) };
-    const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, "plan", { companyId: this.binding.companyId });
-    const [visible] = await this.#projectDocumentContent(issue, [{
-      id: revision.revisionId, documentId: revision.documentId, body: revision.markdown,
-    }], document ? [document] : []);
-    return { ...acceptedRevision, markdown: visible!.body };
+    return { ...revision, ...(approval?.approvedOptions ? { approvedOptions: approval.approvedOptions } : {}) };
   }
 
   async #latestAcceptedPlanApproval(revisionId: string | null): Promise<{

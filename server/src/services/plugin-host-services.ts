@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
@@ -2846,8 +2847,13 @@ export function buildHostServices(
         // plugin: gate on the parent issue's visibility, same null response.
         if (!(await pluginCanReadIssue(await issues.getById(attachment.issueId)))) return null;
 
-        const maxBytes = typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
-        if (maxBytes !== null && attachment.byteSize > maxBytes) {
+        const requestedMaxBytes =
+          typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
+        const maxBytes =
+          requestedMaxBytes !== null
+            ? Math.min(requestedMaxBytes, MAX_BUFFERED_ATTACHMENT_BYTES)
+            : MAX_BUFFERED_ATTACHMENT_BYTES;
+        if (attachment.byteSize > maxBytes) {
           throw new Error(
             `attachment ${attachment.id} is ${attachment.byteSize} bytes, over the ${maxBytes}-byte cap`,
           );
@@ -2861,7 +2867,7 @@ export function buildHostServices(
           total += buf.length;
           // Defense in depth: enforce the cap during streaming too, so a
           // metadata/object size mismatch can never exceed the requested cap.
-          if (maxBytes !== null && total > maxBytes) {
+          if (total > maxBytes) {
             object.stream.destroy();
             throw new Error(`attachment ${attachment.id} exceeded the ${maxBytes}-byte cap while reading`);
           }

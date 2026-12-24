@@ -272,6 +272,7 @@ export function InstanceExperimentalSettings() {
   const enableBuiltInAgents = experimentalQuery.data?.enableBuiltInAgents === true;
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
   const enableRecords = experimentalQuery.data?.enableRecords === true;
+  const enableTeams = experimentalQuery.data?.enableTeams === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -546,6 +547,28 @@ export function InstanceExperimentalSettings() {
           settingKey="enableRecords"
           managed={managedKeys.enableRecords}
           ariaLabel="Toggle Record Databases experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Teams"
+          description="Create teams of people and agents, manage team membership and privacy, and share private record databases, projects, and tasks with whole teams."
+          footnote="Turning this off hides the Teams UI; existing team memberships and security boundaries stay enforced."
+          action={
+            enableTeams ? (
+              <Button asChild variant="outline" size="sm">
+                <Link to="/company/settings/teams">
+                  Open Teams
+                  <ArrowUpRight className="size-3.5" />
+                </Link>
+              </Button>
+            ) : null
+          }
+          checked={enableTeams}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableTeams: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableTeams"
+          managed={managedKeys.enableTeams}
+          ariaLabel="Toggle Teams experimental setting"
         />
 
         <ExperimentalToggleCard

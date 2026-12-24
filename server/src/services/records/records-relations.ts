@@ -28,11 +28,7 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
-import {
-  isLowTrustRecordActor,
-  resolveRecordWriteSourceTrust,
-  shouldRedactQuarantinedRecordForActor,
-} from "./trust-policy.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
@@ -190,7 +186,6 @@ export async function resolveTargetRecordIdsInTx(params: {
             id: records.id,
             recordKey: records.recordKey,
             title: records.title,
-            sourceTrust: records.sourceTrust,
           })
           .from(records)
           .where(
@@ -209,9 +204,6 @@ export async function resolveTargetRecordIdsInTx(params: {
 
   for (const row of candidates) {
     byId.set(row.id.toLowerCase(), row.id);
-    if (shouldRedactQuarantinedRecordForActor(row.sourceTrust, actor)) {
-      continue;
-    }
     if (row.recordKey) {
       byRecordKey.set(row.recordKey, row.id);
     }
@@ -775,12 +767,10 @@ export async function modifyRecordRelationsInTx(params: {
   });
 
   const now = new Date();
-  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   const [updatedRecord] = await tx
     .update(records)
     .set({
       generation: recordRow.generation + 1,
-      ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
       updatedByUserId: actor?.userId ?? null,
       updatedByAgentId: actor?.agentId ?? null,
       updatedAt: now,

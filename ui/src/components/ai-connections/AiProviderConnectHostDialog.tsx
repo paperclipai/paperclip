@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Loader2, RotateCcw } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Loader2, RotateCcw } from "lucide-react";
 import type { AiConnectionBinding } from "@paperclipai/shared";
 import { adapterAvailabilityQueryOptions } from "@/adapters/adapters-query";
 import { agentsApi } from "@/api/agents";
@@ -189,19 +189,22 @@ function Step2ConnectModelContent({
   companyId,
   agentIds,
   submitLabel,
+  selectedAdapter,
+  onSelectAdapter,
   onCancel,
   onComplete,
 }: {
   companyId: string;
   agentIds?: string[];
   submitLabel?: string;
+  selectedAdapter: ProviderAuthAdapterType | null;
+  onSelectAdapter: (adapter: ProviderAuthAdapterType | null) => void;
   onCancel: () => void;
   onComplete: (
     binding: ConnectableAiBinding,
     context: { antigravityCandidateModel?: string },
   ) => void;
 }) {
-  const [selectedAdapter, setSelectedAdapter] = useState<ProviderAuthAdapterType | null>(null);
   const cloud = useCloudInstance();
   const harnessPolicy = useCloudHarnessPolicy();
 
@@ -250,6 +253,12 @@ function Step2ConnectModelContent({
   const selectedEntry = selectedAdapter
     ? recommendedSources.find((entry) => entry.type === selectedAdapter) ?? null
     : null;
+
+  useEffect(() => {
+    if (adaptersView.data && selectedAdapter && !selectedEntry) {
+      onSelectAdapter(null);
+    }
+  }, [adaptersView.data, selectedAdapter, selectedEntry, onSelectAdapter]);
 
   if (
     ((adaptersView.kind === "loading" || adaptersView.kind === "reconnecting") && !adaptersView.data) ||
@@ -335,8 +344,7 @@ function Step2ConnectModelContent({
         agentIds={targetAgentIds}
         environmentId={targetEnvironmentId}
         loginAgentId={resolvedLoginAgentId}
-        onOtherModels={() => setSelectedAdapter(null)}
-        onCancel={() => setSelectedAdapter(null)}
+        onCancel={() => onSelectAdapter(null)}
         onComplete={(result) => {
           onComplete(
             {
@@ -363,7 +371,7 @@ function Step2ConnectModelContent({
         collapsed={false}
         onSelect={(id) => {
           const match = recommendedSources.find((entry) => entry.type === id);
-          if (match) setSelectedAdapter(match.type);
+          if (match) onSelectAdapter(match.type);
         }}
       />
       <OnboardingCloudProviderSetup
@@ -389,6 +397,7 @@ export function AiProviderConnectHostDialog() {
     detail: ConnectAiProviderEventDetail;
   } | null>(null);
   const [phase, setPhase] = useState<DialogPhase>("connect");
+  const [selectedAdapter, setSelectedAdapter] = useState<ProviderAuthAdapterType | null>(null);
   const [completion, setCompletion] = useState<ConnectAiProviderCompletionResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastBinding, setLastBinding] = useState<{
@@ -416,6 +425,7 @@ export function AiProviderConnectHostDialog() {
       activeRequestRef.current = detail;
       setRequestState({ id: nextId, detail });
       setPhase("connect");
+      setSelectedAdapter(null);
       setCompletion(null);
       setErrorMessage(null);
       setLastBinding(null);
@@ -435,6 +445,7 @@ export function AiProviderConnectHostDialog() {
     requestIdRef.current += 1;
     setRequestState(null);
     setPhase("connect");
+    setSelectedAdapter(null);
     setCompletion(null);
     setErrorMessage(null);
     setLastBinding(null);
@@ -552,6 +563,18 @@ export function AiProviderConnectHostDialog() {
         {phase === "connect" && (
           <>
             <DialogHeader className="space-y-2 text-left">
+              {selectedAdapter && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="-ml-2 -mt-1 w-fit text-muted-foreground hover:text-foreground"
+                  onClick={() => setSelectedAdapter(null)}
+                >
+                  <ArrowLeft className="size-4" aria-hidden="true" />
+                  Back
+                </Button>
+              )}
               <DialogTitle className="text-lg font-semibold tracking-tight">
                 {title}
               </DialogTitle>
@@ -567,6 +590,8 @@ export function AiProviderConnectHostDialog() {
                 companyId={request.companyId}
                 agentIds={request.agentIds}
                 submitLabel={request.submitLabel}
+                selectedAdapter={selectedAdapter}
+                onSelectAdapter={setSelectedAdapter}
                 onCancel={closeDialog}
                 onComplete={(binding, context) => {
                   void runOnConnected(requestState.id, request, binding, context);

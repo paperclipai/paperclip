@@ -1,5 +1,4 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
-import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD,
@@ -51,6 +50,7 @@ import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-ta
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
+import { externalObjectService } from "../external-objects.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
@@ -120,6 +120,7 @@ import { findPendingTaskWorkspaceRecoveryHoldError } from "../execution-workspac
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -1156,48 +1157,84 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               issueId,
               runId: livenessRun.id,
             }));
-          const comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
-            issueId!,
-            resolved.text!,
-            { agentId: agent.id, runId: livenessRun.id },
-            { authorizationReason: presentationAuthorizationReason, completionReply: true },
-          ));
-          await persistValidFencedSchemaBlocksOnComment(
-            db,
-            livenessRun.companyId,
-            comment.id,
-            resolved.text!,
-          );
-          presentationDecision = {
-            ...presentationDecision,
-            commentId: comment.id,
-            reasonCodes: [
-              ...presentationDecision.reasonCodes,
-              "resolved_response_materialized",
-            ],
-          };
-          await measureRunPhase("response.activity", () => logActivity(db, {
-            companyId: livenessRun.companyId,
-            actorType: "agent",
-            actorId: agent.id,
-            agentId: agent.id,
-            runId: livenessRun.id,
-            issueId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: issueId,
-            details: {
+          let comment: Awaited<ReturnType<typeof issuesSvc.addComment>> | null = null;
+          try {
+            comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
+              issueId!,
+              resolved.text!,
+              { agentId: agent.id, runId: livenessRun.id },
+              {
+                authorizationReason: presentationAuthorizationReason,
+                completionReply: true,
+                beforeLockedWrite: async (tx) => {
+                  await assertLowTrustTaskWriteAllowed(
+                    tx,
+                    livenessRun.companyId,
+                    { id: issueId!, companyId: livenessRun.companyId },
+                    { type: "agent", agentId: agent.id, runId: livenessRun.id },
+                  );
+                },
+              },
+            ));
+          } catch (err) {
+            if (
+              err instanceof HttpError &&
+              err.status === 403 &&
+              (err.details as { code?: string } | undefined)?.code === "low_trust_mixed_trust_write_blocked"
+            ) {
+              logger.warn(
+                { issueId, runId: livenessRun.id, agentId: agent.id },
+                "suppressed low-trust completion reply on shared or open task",
+              );
+              presentationDecision = {
+                ...presentationDecision,
+                commentAction: "none",
+                reasonCodes: [
+                  ...presentationDecision.reasonCodes,
+                  "issue_comment_suppressed",
+                ],
+              };
+            } else {
+              throw err;
+            }
+          }
+          if (comment) {
+            await persistValidFencedSchemaBlocksOnComment(
+              db,
+              livenessRun.companyId,
+              comment.id,
+              resolved.text!,
+            );
+            await externalObjectService(db).syncCommentSafely(comment.id);
+            presentationDecision = {
+              ...presentationDecision,
               commentId: comment.id,
-              bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-                ? LOW_TRUST_QUARANTINED_BODY
-                : comment.body.slice(0, 120),
-              identifier: issueRef?.identifier ?? null,
-              issueTitle: issueRef?.title ?? null,
-              authorizationReason: presentationAuthorizationReason,
-              source: "run_presentation_resolver",
-              presentationSource: presentationDecision.chosenSource,
-            },
-          }));
+              reasonCodes: [
+                ...presentationDecision.reasonCodes,
+                "resolved_response_materialized",
+              ],
+            };
+            await measureRunPhase("response.activity", () => logActivity(db, {
+              companyId: livenessRun.companyId,
+              actorType: "agent",
+              actorId: agent.id,
+              agentId: agent.id,
+              runId: livenessRun.id,
+              issueId,
+              action: "issue.comment_added",
+              entityType: "issue",
+              entityId: issueId,
+              details: {
+                commentId: comment.id,
+                bodySnippet: comment.body.slice(0, 120),
+                identifier: issueRef?.identifier ?? null,
+                issueTitle: issueRef?.title ?? null,
+                authorizationReason: presentationAuthorizationReason,
+                source: "run_presentation_resolver",
+                presentationSource: presentationDecision.chosenSource,
+              },
+            }));
+          }
         } else if (presentationDecision.commentAction === "create") {
           presentationDecision = {
             ...presentationDecision,
