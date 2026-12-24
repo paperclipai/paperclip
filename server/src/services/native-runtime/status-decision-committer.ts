@@ -2665,27 +2665,35 @@ export async function commitNativeStatusDecision(input: {
               : null;
           }),
         issue.parentId
-          ? resolveActorSourceTrustForIssue({
-              db: tx as unknown as Db,
-              issue: {
-                id: issue.id,
-                companyId: input.companyId,
-                projectId: issue.projectId,
-                executionPolicy: issue.executionPolicy,
-              },
-              actor: {
-                actorType: "agent",
-                actorId: input.agentId,
-                agentId: input.agentId,
-                runId: input.runId,
-              },
-            }).catch(() =>
-              buildLowTrustSourceTrust({
-                issueId: issue.id,
-                runId: input.runId,
-                agentId: input.agentId,
-              }),
-            )
+          ? originRun?.agentId
+            ? resolveActorSourceTrustForIssue({
+                db: tx as unknown as Db,
+                issue: {
+                  id: issue.id,
+                  companyId: input.companyId,
+                  projectId: issue.projectId,
+                  executionPolicy: issue.executionPolicy,
+                },
+                actor: {
+                  actorType: "agent",
+                  actorId: originRun.agentId,
+                  agentId: originRun.agentId,
+                  runId: input.runId,
+                },
+              }).catch(() =>
+                buildLowTrustSourceTrust({
+                  issueId: issue.id,
+                  runId: input.runId,
+                  agentId: originRun.agentId,
+                }),
+              )
+            : Promise.resolve(
+                buildLowTrustSourceTrust({
+                  issueId: issue.id,
+                  runId: input.runId,
+                  agentId: issue.assigneeAgentId,
+                }),
+              )
           : Promise.resolve(null),
       ]);
       const parent = issue.parentId
