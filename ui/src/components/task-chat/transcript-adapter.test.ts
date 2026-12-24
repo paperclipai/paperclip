@@ -906,10 +906,14 @@ describe("transcriptToTaskChatItems protocol surfaces", () => {
       ts: new Date(Date.parse(TS) + index).toISOString(),
       family,
       eventType: `${family}.fixture`,
-      status: index % 2 === 0 ? "running" : "completed",
+      status: family === "hook" ? "completed" : index % 2 === 0 ? "running" : "completed",
       title: family,
       summary: `Visible ${family}`,
-      payload: { [`${family}Id`]: `${family}-1`, ...(family === "provider_notice" ? { userActionable: true } : {}) },
+      payload: {
+        [`${family}Id`]: `${family}-1`,
+        ...(family === "hook" ? { outcome: "blocked", message: "Visible hook" } : {}),
+        ...(family === "provider_notice" ? { userActionable: true } : {}),
+      },
     }));
     const items = transcriptToTaskChatItems(entries, {
       ...opts,

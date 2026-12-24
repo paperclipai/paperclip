@@ -372,4 +372,39 @@ describe("RunTranscriptView", () => {
     // Existing blocks keep their identity when a new block appends after them.
     expect(nextKeys.slice(0, baseKeys.length)).toEqual(baseKeys);
   });
+
+  it("hides uneventful passed hooks in nice mode while keeping them in raw mode", () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: "provider_activity",
+        ts: "2026-03-12T00:00:00.000Z",
+        family: "hook",
+        eventType: "hook.started",
+        status: "running",
+        title: "Hook",
+        summary: "",
+        payload: { schema: "paperclip.hook.v1", hookId: "quiet-1", event: "PreToolUse", status: "running", outcome: "running" },
+      },
+      {
+        kind: "provider_activity",
+        ts: "2026-03-12T00:00:01.000Z",
+        family: "hook",
+        eventType: "hook.completed",
+        status: "completed",
+        title: "Hook",
+        summary: "",
+        payload: { schema: "paperclip.hook.v1", hookId: "quiet-1", event: "PreToolUse", status: "completed", outcome: "passed", message: null, summary: null },
+      },
+    ];
+
+    expect(normalizeTranscript(entries, false)).toEqual([]);
+
+    const rawHtml = renderToStaticMarkup(<RunTranscriptView entries={entries} mode="raw" />);
+    expect(rawHtml).toContain("hook.started");
+    expect(rawHtml).toContain("hook.completed");
+
+    const niceHtml = renderToStaticMarkup(<RunTranscriptView entries={entries} mode="nice" />);
+    expect(niceHtml).not.toContain("hook.started");
+    expect(niceHtml).not.toContain("hook.completed");
+  });
 });

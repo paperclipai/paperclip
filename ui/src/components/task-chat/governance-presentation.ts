@@ -89,7 +89,7 @@ function hookPresentation(item: TaskChatProviderActivityItem): GovernancePresent
   if (outcome === "context") {
     return { icon: Webhook, label: `${subject} added context`, detail: joined(message, source), tone: "neutral" };
   }
-  return { icon: Webhook, label: `${subject} ran`, detail: joined(tool, source, duration), tone: "neutral" };
+  return { icon: Webhook, label: `${subject} ran`, detail: joined(message, tool, source, duration), tone: "neutral" };
 }
 
 function safetyPresentation(item: TaskChatProviderActivityItem): GovernancePresentation {

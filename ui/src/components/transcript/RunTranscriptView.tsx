@@ -15,6 +15,7 @@ import {
   User,
 } from "lucide-react";
 import { toolTaxonomy } from "../task-chat/tool-taxonomy";
+import { filterVisibleHookEntries } from "@/lib/hook-visibility";
 import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
 /** Family glyph for a tool block/row; the taxonomy falls back to Wrench. */
@@ -555,8 +556,9 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
   const blocks: TranscriptBlock[] = [];
   const pendingToolBlocks = new Map<string, Extract<TranscriptBlock, { type: "tool" }>>();
   const pendingActivityBlocks = new Map<string, Extract<TranscriptBlock, { type: "activity" }>>();
+  const visibleEntries = filterVisibleHookEntries(entries, { live: streaming });
 
-  for (const entry of entries) {
+  for (const entry of visibleEntries) {
     const previous = blocks[blocks.length - 1];
 
     if (entry.kind === "assistant" || entry.kind === "user") {

@@ -9,6 +9,7 @@ import { foldApprovedAutoReviews } from "./fold-auto-reviews";
 import { isFatalProviderError, isStatusNotice, isStatusNoticePayload, statusNoticeCategory } from "./status-notice-presentation";
 import type { TranscriptEntry } from "@/adapters";
 import { formatContextTokens } from "@/lib/context-tokens";
+import { filterVisibleHookEntries } from "@/lib/hook-visibility";
 import { turnChangesFromEditRows } from "./turn-file-changes";
 import type {
   TaskChatDiff,
@@ -827,7 +828,8 @@ export function transcriptToTaskChatItems(
     messageItemId = undefined;
   };
 
-  for (const [i, entry] of entries.entries()) {
+  const visibleEntries = filterVisibleHookEntries(entries, { live: running });
+  for (const [i, entry] of visibleEntries.entries()) {
     switch (entry.kind) {
       case "thinking": {
         const lifecycleOnly = !entry.text;
