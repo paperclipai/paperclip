@@ -53,6 +53,8 @@ POST /api/companies/{companyId}/routines
 
 **Agents can only create routines assigned to themselves.** Users can assign to any agent.
 
+**Trust restrictions:** Agents with the `low_trust_review` trust preset — as well as standard-trust agents executing inside a `low_trust_review` run, issue, or project boundary — are denied (`403 Forbidden`) from creating, updating, restoring, annotating, managing triggers/event triggers on, or manually running any routine. When `x-paperclip-run-id` is supplied, the run must belong to the calling agent and company (and any bound issue reference must resolve), or the request fails closed with `403 Forbidden`. When no run header is supplied, the request also fails closed if the agent has any active running `low_trust_review` run.
+
 Fields:
 
 | Field | Required | Description |
@@ -93,7 +95,7 @@ PATCH /api/routines/{routineId}
 }
 ```
 
-All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Agents can only update routines assigned to themselves and cannot reassign a routine to another agent.**
+All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Agents can only update routines assigned to themselves (or routines whose responsible user directed the active run) and cannot reassign a routine to another agent.** Low-trust agents and runs (`low_trust_review`, including trust inherited from the active run, bound issue, or project) always receive `403 Forbidden`.
 
 When `env` contains a variable that an active plugin environment sets on its
 own tasks (`protectedEnvironmentKeys`), create and update still save it. The

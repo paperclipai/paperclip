@@ -1,9 +1,9 @@
 import type { Request } from "express";
 import { and, eq, inArray } from "drizzle-orm";
-import { agents, heartbeatRuns, issueComments, issues, projects, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, projects, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { forbidden, unauthorized } from "../errors.js";
-import { loadRunBoundIssue } from "../services/issue-creation-source.js";
+import { loadRunBoundIssue, runBoundIssueReference } from "../services/issue-creation-source.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 
 const directedRuns = new WeakMap<Request, Promise<boolean>>();
@@ -99,16 +99,66 @@ export const AGENT_PERSON_RULE =
 const LOW_TRUST_ROUTINE_MUTATION_ERROR =
   "Low-trust agents cannot create, edit, or run routines";
 
-function readRunIssueId(run: {
-  issueId?: string | null;
-  nativeIssueId?: string | null;
-  contextSnapshot?: unknown;
-}): string | null {
-  if (typeof run.issueId === "string" && isUuidLike(run.issueId)) return run.issueId;
-  if (typeof run.nativeIssueId === "string" && isUuidLike(run.nativeIssueId)) return run.nativeIssueId;
-  const ctx = asRecord(run.contextSnapshot);
-  const candidate = ctx.issueId ?? ctx.taskId;
-  return typeof candidate === "string" && isUuidLike(candidate) ? candidate : null;
+const UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR =
+  "Routine mutations by agents require a verified heartbeat run";
+
+async function resolveRunTrustIsStandard(
+  db: Db,
+  companyId: string,
+  agent: { companyId: string; permissions: unknown },
+  run: {
+    companyId: string;
+    agentId: string;
+    issueId: string | null;
+    nativeIssueId: string | null;
+    contextSnapshot: Record<string, unknown> | null;
+  },
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const runContext = asRecord(run.contextSnapshot);
+  const runExecutionPolicy =
+    runContext.executionPolicy &&
+    typeof runContext.executionPolicy === "object" &&
+    !Array.isArray(runContext.executionPolicy)
+      ? runContext.executionPolicy
+      : null;
+
+  const boundIssueRef = runBoundIssueReference(run, { includeTaskKey: false });
+  const boundIssue = boundIssueRef ? await loadRunBoundIssue(db, run) : null;
+  if (boundIssueRef && !boundIssue) {
+    return { ok: false, message: UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR };
+  }
+
+  const boundProject = boundIssue?.projectId
+    ? await db
+        .select({
+          companyId: projects.companyId,
+          executionWorkspacePolicy: projects.executionWorkspacePolicy,
+        })
+        .from(projects)
+        .where(and(eq(projects.id, boundIssue.projectId), eq(projects.companyId, companyId)))
+        .limit(1)
+        .then((rows) => rows[0] ?? null)
+    : null;
+
+  const resolution = resolveCoreTrustPreset({
+    companyId,
+    agent,
+    run: runExecutionPolicy ? { companyId: run.companyId, executionPolicy: runExecutionPolicy } : null,
+    issue: boundIssue
+      ? { companyId: boundIssue.companyId, executionPolicy: boundIssue.executionPolicy }
+      : null,
+    project: boundProject
+      ? {
+          companyId: boundProject.companyId,
+          executionWorkspacePolicy: boundProject.executionWorkspacePolicy,
+        }
+      : null,
+  });
+
+  if (resolution.kind !== "standard") {
+    return { ok: false, message: LOW_TRUST_ROUTINE_MUTATION_ERROR };
+  }
+  return { ok: true };
 }
 
 async function resolveStandardTrustAgentForRoutineMutation(
@@ -131,71 +181,70 @@ async function resolveStandardTrustAgentForRoutineMutation(
     throw forbidden(LOW_TRUST_ROUTINE_MUTATION_ERROR);
   }
 
-  const run =
-    req.actor.runId && isUuidLike(req.actor.runId)
-      ? await db
-          .select({
-            companyId: heartbeatRuns.companyId,
-            agentId: heartbeatRuns.agentId,
-            issueId: heartbeatRuns.issueId,
-            nativeIssueId: heartbeatRuns.nativeIssueId,
-            contextSnapshot: heartbeatRuns.contextSnapshot,
-          })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.id, req.actor.runId),
-              eq(heartbeatRuns.companyId, companyId),
-              eq(heartbeatRuns.agentId, req.actor.agentId),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null)
-      : null;
-
-  const runContext = run ? asRecord(run.contextSnapshot) : null;
-  const runExecutionPolicy =
-    runContext && runContext.executionPolicy && typeof runContext.executionPolicy === "object" && !Array.isArray(runContext.executionPolicy)
-      ? runContext.executionPolicy
-      : null;
-
-  const runIssueId = run ? readRunIssueId(run) : null;
-  const runScopedIssue = runIssueId
-    ? await db
-        .select({
-          companyId: issues.companyId,
-          executionPolicy: issues.executionPolicy,
-          projectCompanyId: projects.companyId,
-          projectExecutionWorkspacePolicy: projects.executionWorkspacePolicy,
-        })
-        .from(issues)
-        .leftJoin(
-          projects,
-          and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId)),
-        )
-        .where(and(eq(issues.id, runIssueId), eq(issues.companyId, companyId)))
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
-    : null;
-
-  const resolution = resolveCoreTrustPreset({
-    companyId,
-    agent,
-    run: run && runExecutionPolicy ? { companyId: run.companyId, executionPolicy: runExecutionPolicy } : null,
-    issue: runScopedIssue
-      ? { companyId: runScopedIssue.companyId, executionPolicy: runScopedIssue.executionPolicy }
-      : null,
-    project:
-      runScopedIssue && runScopedIssue.projectCompanyId
-        ? {
-            companyId: runScopedIssue.projectCompanyId,
-            executionWorkspacePolicy: runScopedIssue.projectExecutionWorkspacePolicy,
-          }
-        : null,
-  });
-
-  if (resolution.kind !== "standard") {
+  // Evaluate agent-level trust first so low_trust_review agents always receive
+  // the clear low-trust denial even without a run header.
+  const agentOnlyResolution = resolveCoreTrustPreset({ companyId, agent });
+  if (agentOnlyResolution.kind !== "standard") {
     throw forbidden(LOW_TRUST_ROUTINE_MUTATION_ERROR);
+  }
+
+  // When a runId is supplied, verify ownership and fail closed if malformed,
+  // unknown, owned by another agent, or bound to an unresolved issue.
+  if (req.actor.runId !== undefined && req.actor.runId !== null && req.actor.runId !== "") {
+    if (!isUuidLike(req.actor.runId)) {
+      throw forbidden(UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR);
+    }
+    const [run] = await db
+      .select({
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+      })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.id, req.actor.runId),
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.agentId, req.actor.agentId),
+        ),
+      )
+      .limit(1);
+    if (!run) {
+      throw forbidden(UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR);
+    }
+    const check = await resolveRunTrustIsStandard(db, companyId, agent, run);
+    if (!check.ok) {
+      throw forbidden(check.message);
+    }
+    return;
+  }
+
+  // When no runId header is present (e.g. an agent API key call), still fail
+  // closed if this agent has any active running heartbeat whose run/issue/project
+  // boundary is non-standard, preventing x-paperclip-run-id header stripping.
+  const activeRuns = await db
+    .select({
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      issueId: heartbeatRuns.issueId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, req.actor.agentId),
+        eq(heartbeatRuns.status, "running"),
+      ),
+    );
+  for (const activeRun of activeRuns) {
+    const check = await resolveRunTrustIsStandard(db, companyId, agent, activeRun);
+    if (!check.ok) {
+      throw forbidden(check.message);
+    }
   }
 }
 

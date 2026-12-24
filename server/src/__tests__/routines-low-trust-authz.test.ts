@@ -384,11 +384,15 @@ describeEmbeddedPostgres("low-trust routine mutation containment", () => {
       .send({ source: "manual" });
     expect(runRes.status).toBe(403);
 
-    // 7. Routine event triggers (coordination routes)
+    // 7. Routine event triggers (coordination routes — create and delete)
     const eventTrig = await request(lowTrustApp)
       .post(`/api/routines/${f.codieRoutine.id}/event-triggers`)
       .send({ kind: "record_changed", watchDatabaseId: randomUUID() });
     expect(eventTrig.status).toBe(403);
+
+    const deleteEventTrig = await request(lowTrustApp)
+      .delete(`/api/routines/${f.codieRoutine.id}/event-triggers/${randomUUID()}`);
+    expect(deleteEventTrig.status).toBe(403);
 
     // 8. Routine description annotation mutations
     const annotateRes = await request(lowTrustApp)
@@ -397,7 +401,7 @@ describeEmbeddedPostgres("low-trust routine mutation containment", () => {
     expect(annotateRes.status).toBe(403);
   });
 
-  it("also blocks a standard-trust agent whose active run/issue is scoped to low_trust_review", async () => {
+  it("also blocks a standard-trust agent whose active run/issue is scoped to low_trust_review (including legacy paperclipIssue.id binding)", async () => {
     const f = await seedFixture();
     const lowTrustRunApp = createApp(f.standardActorOnLowTrustIssue);
 
@@ -405,6 +409,97 @@ describeEmbeddedPostgres("low-trust routine mutation containment", () => {
       .patch(`/api/routines/${f.codieRoutine.id}`)
       .send({ description: "Attempt from low-trust issue run" });
     expect(patchRes.status).toBe(403);
+
+    // Legacy contextSnapshot.paperclipIssue.id binding (with null issueId/nativeIssueId)
+    const legacyLowTrustIssueId = randomUUID();
+    const legacyRunId = randomUUID();
+    await db.insert(issues).values({
+      id: legacyLowTrustIssueId,
+      companyId: f.companyId,
+      projectId: f.projectId,
+      title: "Legacy bound low-trust issue",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: f.standardAgentId,
+      createdByUserId: f.ownerUserId,
+      executionPolicy: {
+        mode: "normal",
+        stages: [],
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: f.companyId,
+            projectIds: [f.projectId],
+          },
+        },
+      },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: legacyRunId,
+      companyId: f.companyId,
+      agentId: f.standardAgentId,
+      issueId: null,
+      nativeIssueId: null,
+      invocationSource: "on_demand",
+      status: "running",
+      contextSnapshot: { paperclipIssue: { id: legacyLowTrustIssueId } },
+    });
+
+    const legacyApp = createApp({
+      ...f.standardActor,
+      runId: legacyRunId,
+    });
+    const legacyPatch = await request(legacyApp)
+      .patch(`/api/routines/${f.codieRoutine.id}`)
+      .send({ description: "Attempt via legacy paperclipIssue.id" });
+    expect(legacyPatch.status).toBe(403);
+  });
+
+  it("fails closed when a standard-trust agent has a missing, malformed, unknown, foreign, or dangling-issue runId", async () => {
+    const f = await seedFixture();
+
+    // Missing runId while the agent has an active running low_trust_review run
+    // (blocks stripping x-paperclip-run-id on an agent API key call)
+    const noRunApp = createApp({ ...f.standardActor, runId: undefined });
+    expect(
+      (await request(noRunApp).patch(`/api/routines/${f.codieRoutine.id}`).send({ title: "No run" })).status,
+    ).toBe(403);
+
+    // Malformed non-UUID runId
+    const badRunApp = createApp({ ...f.standardActor, runId: "not-a-uuid" });
+    expect(
+      (await request(badRunApp).patch(`/api/routines/${f.codieRoutine.id}`).send({ title: "Bad run" })).status,
+    ).toBe(403);
+
+    // Unknown UUID runId
+    const unknownRunApp = createApp({ ...f.standardActor, runId: randomUUID() });
+    expect(
+      (await request(unknownRunApp).patch(`/api/routines/${f.codieRoutine.id}`).send({ title: "Unknown run" })).status,
+    ).toBe(403);
+
+    // Foreign runId owned by another agent (Wario's run)
+    const foreignRunApp = createApp({ ...f.standardActor, runId: f.lowTrustActor.runId });
+    expect(
+      (await request(foreignRunApp).patch(`/api/routines/${f.codieRoutine.id}`).send({ title: "Foreign run" })).status,
+    ).toBe(403);
+
+    // Run referencing a missing/cross-company bound issue
+    const danglingRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: danglingRunId,
+      companyId: f.companyId,
+      agentId: f.standardAgentId,
+      issueId: null,
+      nativeIssueId: null,
+      invocationSource: "on_demand",
+      status: "running",
+      contextSnapshot: { issueId: randomUUID() },
+    });
+    const danglingApp = createApp({ ...f.standardActor, runId: danglingRunId });
+    expect(
+      (await request(danglingApp).patch(`/api/routines/${f.codieRoutine.id}`).send({ title: "Dangling issue" })).status,
+    ).toBe(403);
   });
 
   it("still allows standard-trust agents and board users to edit routines", async () => {
