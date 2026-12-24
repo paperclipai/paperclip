@@ -5,7 +5,7 @@ import {
   withDedicatedDbConnection,
   type Db,
 } from "@paperclipai/db";
-import { appSupportsCatalogSetup, APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isConnectorFeatureEnabled } from "@paperclipai/shared";
+import { appSupportsCatalogSetup, APP_STORE_DEFINITIONS, CONNECTABLE_APP_DEFINITIONS, isChatProviderEnabled, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity } from "@paperclipai/shared/aggregator-app-catalog";
 import { instanceSettingsService } from "./instance-settings.js";
 import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
@@ -25,11 +25,8 @@ export async function availablePluginNames(db: Db, options?: PluginAvailabilityO
   const settings = await instanceSettingsService(db).getExperimental();
   const native = APP_STORE_DEFINITIONS.filter(app => isConnectorFeatureEnabled(app, settings)
     // Match Browse's channel exceptions and keep dual-purpose tool integrations visible.
-    && (["agentmail", "github", "github-code-review-bot", "speko"].includes(app.slug)
-      || !app.methods.some(method => method.purpose === "channel")
-      || app.methods.some(method => method.purpose === "channel" && (
-        method.provider === "microsoft-teams" ? settings.enableMicrosoftTeamsBot : settings.enableChatConnectors
-      ))
+    && (!app.methods.some(method => method.purpose === "channel")
+      || app.methods.some(method => method.purpose === "channel" && isChatProviderEnabled(method.provider, settings))
       || appSupportsCatalogSetup({
         ...app,
         methods: app.methods.filter(method => method.purpose !== "channel" && method.transport !== "chat_sdk"),

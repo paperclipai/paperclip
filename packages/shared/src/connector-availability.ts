@@ -6,6 +6,35 @@ import {
 import type { AppDefinition, ConnectionMethodDef } from "./types/app-definition.js";
 import type { InstanceExperimentalSettings } from "./types/instance.js";
 
+export type ExperimentalChatFeatureKey = "enableChatConnectors" | "enableMicrosoftTeamsBot";
+
+const ALWAYS_ENABLED_CHAT_PROVIDERS = new Set([
+  "agentmail",
+  "github",
+  "github-code-review-bot",
+  "speko",
+]);
+
+const DEDICATED_CHAT_PROVIDER_FEATURES: Readonly<Record<string, ExperimentalChatFeatureKey>> = {
+  "microsoft-teams": "enableMicrosoftTeamsBot",
+  "microsoft-teams-bot": "enableMicrosoftTeamsBot",
+};
+
+export function chatProviderExperimentalFeatureKey(
+  providerOrSlug: string | null | undefined,
+): ExperimentalChatFeatureKey | null {
+  if (!providerOrSlug || ALWAYS_ENABLED_CHAT_PROVIDERS.has(providerOrSlug)) return null;
+  return DEDICATED_CHAT_PROVIDER_FEATURES[providerOrSlug] ?? "enableChatConnectors";
+}
+
+export function isChatProviderEnabled(
+  providerOrSlug: string | null | undefined,
+  settings: Partial<InstanceExperimentalSettings> | null | undefined,
+): boolean {
+  const featureKey = chatProviderExperimentalFeatureKey(providerOrSlug);
+  return featureKey === null || settings?.[featureKey] === true;
+}
+
 export function isConnectorFeatureEnabled(
   app: Pick<AppDefinition, "experimentalFeatureKey"> | null | undefined,
   settings: Partial<InstanceExperimentalSettings> | null | undefined,
@@ -17,9 +46,7 @@ function channelMethodEnabled(
   method: ConnectionMethodDef,
   settings: Partial<InstanceExperimentalSettings> | null | undefined,
 ): boolean {
-  if (method.provider === "agentmail" || method.provider === "github" || method.provider === "speko") return true;
-  if (method.provider === "microsoft-teams") return settings?.enableMicrosoftTeamsBot === true;
-  return settings?.enableChatConnectors === true;
+  return isChatProviderEnabled(method.provider, settings);
 }
 
 /** Deployment-owned per-slug override for Cloud aggregator yielding. */

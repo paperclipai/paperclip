@@ -1,5 +1,7 @@
 import { APP_STORE_DEFINITIONS, aiConnectionRouterAppDefinition, aiProviderPluginAppDefinition, appSupportsCatalogSetup, pluginAppSlug } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
+import { resolveKnownAppSlugHref } from "./AppSlugRedirect";
+import { microsoftTeamsChatConnectHref } from "./AppsConnect";
 import {
   MCP_DIRECT_OAUTH_CONNECT_SLUGS,
   appSourceConnectHref,
@@ -190,5 +192,21 @@ describe("app connect policy", () => {
         source,
       ).toBe(true);
     }
+
+    expect(
+      microsoftTeamsChatConnectHref(
+        "microsoft-teams",
+        new URLSearchParams("source=microsoft-teams&agentId=agent-1&intent=intent-1"),
+      ),
+    ).toBe("/apps/chat/connect?agentId=agent-1&intent=intent-1&provider=microsoft-teams&purpose=chat");
+    expect(
+      microsoftTeamsChatConnectHref(
+        "microsoft-teams-bot",
+        new URLSearchParams("source=microsoft-teams-bot&resume=endpoint-1"),
+      ),
+    ).toBe("/apps/chat/connect?resume=endpoint-1&provider=microsoft-teams&purpose=chat");
+    expect(microsoftTeamsChatConnectHref("slack", new URLSearchParams("source=slack"))).toBeNull();
+    expect(resolveKnownAppSlugHref("microsoft-teams")).toBe("/apps/plugin/gallery%3Amicrosoft-teams-bot");
+    expect(resolveKnownAppSlugHref("microsoft-teams-bot")).toBe("/apps/plugin/gallery%3Amicrosoft-teams-bot");
   });
 });

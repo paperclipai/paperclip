@@ -597,4 +597,17 @@ describe("Browse aggregator connect dialog navigation", () => {
       "/PAP/apps/chat/connect?provider=microsoft-teams&purpose=chat",
     );
   });
+
+  it("opens legacy gallery:microsoft-teams plugin URLs as Microsoft Teams Bot when enableMicrosoftTeamsBot is enabled", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = false;
+    fixtures.microsoftTeamsBotEnabled = true;
+
+    await renderBrowseAt("/PAP/apps/plugin/gallery%3Amicrosoft-teams");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("header")?.textContent).toContain("Microsoft Teams Bot");
+      expect(findButton("Connect Microsoft Teams Bot", host)).toBeDefined();
+    });
+  });
 });

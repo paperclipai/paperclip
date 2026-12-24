@@ -24,7 +24,7 @@ import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
-import { connectionInstructionsConfig } from "@paperclipai/shared";
+import { connectionInstructionsConfig, normalizeCatalogAppSlug } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
@@ -261,18 +261,14 @@ export function requestedConnectionEntry(input: {
   const application = input.applications.find(
     (candidate) => candidate.id === input.reconnectConnection?.applicationId,
   );
-  if (appApplicationSourceSlug(application) !== input.requestedAppKey) return null;
+  if (!application || !retainedApplicationMatches(application, input.reconnectConnection, input.requestedAppKey)) return null;
   return getConnectableAppDefinition(input.requestedAppKey);
-}
-
-function normalizeLegacyAppSlug(slug: string | null | undefined): string | null | undefined {
-  return slug === "microsoft-teams" ? "microsoft-teams-bot" : slug;
 }
 
 // AI accounts saved before their provider had its own catalog entry stay on
 // the earlier application, so their AI metadata also identifies the source.
 function retainedApplicationMatches(application: ToolApplication, connection: ToolConnection, requestedAppKey: string) {
-  return normalizeLegacyAppSlug(appApplicationSourceSlug(application)) === requestedAppKey
+  return normalizeCatalogAppSlug(appApplicationSourceSlug(application)) === requestedAppKey
     || aiConnectionSourceSlug(connection) === requestedAppKey;
 }
 
@@ -293,7 +289,7 @@ export function retainedResumeMatches(input: {
     && resumeConnection.applicationId === resumeApplication.id
     && resumeConnection.companyId === resumeApplication.companyId
     && retainedApplicationMatches(resumeApplication, resumeConnection, requestedAppKey)
-    && normalizeLegacyAppSlug(appConnectionSourceSlug(resumeConnection)) === requestedAppKey,
+    && normalizeCatalogAppSlug(appConnectionSourceSlug(resumeConnection)) === requestedAppKey,
   );
 }
 
@@ -646,7 +642,7 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const availability = useConnectorAvailability();
   const interactionId = props.interactionId || searchParams.get("intent") || undefined;
   const rawSource = (props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey"))?.trim() || undefined;
-  const source = normalizeLegacyAppSlug(rawSource) || undefined;
+  const source = normalizeCatalogAppSlug(rawSource) || undefined;
   const draftId = useMemo(() => {
     if (interactionId && isRemoteMcpConnectorId(source)) {
       try { return sessionStorage.getItem(`paperclip:mcp-intent-draft:${selectedCompanyId}:${interactionId}`); } catch { /* Storage may be disabled. */ }

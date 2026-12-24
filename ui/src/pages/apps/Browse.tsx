@@ -12,6 +12,7 @@ import {
   getConnectableAppDefinition,
   isGoogleWorkspaceConnectionConfig,
   isRetiredComposioConnection,
+  normalizeCatalogAppSlug,
   RETIRED_COMPOSIO_MESSAGE,
 } from "@paperclipai/shared";
 import { AssistantConnectionTile, useAssistantConnections } from "./AssistantConnection";
@@ -619,7 +620,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const applicationsView = useQueryView(applicationsQuery);
   const connectionsView = useQueryView(connectionsQuery);
   const chatEndpointsView = useQueryView(chatEndpointsQuery);
-  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
+  const rawGalleryOpenSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1];
+  const openRowSlug = rawGalleryOpenSlug ? normalizeCatalogAppSlug(rawGalleryOpenSlug) : pluginKey;
   const openEntryName = useMemo(() => {
     if (!openRowSlug) return undefined;
     const galleryEntry = (galleryQuery.data?.apps ?? []).find((entry) => appDefinitionSlug(entry) === openRowSlug);
@@ -844,8 +846,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
 
     const customRows: ConnectorRowModel[] = [];
     for (const application of activeApplications) {
-      const rawApplicationSlug = appApplicationSourceSlug(application);
-      const applicationSlug = rawApplicationSlug === "microsoft-teams" ? "microsoft-teams-bot" : rawApplicationSlug;
+      const applicationSlug = normalizeCatalogAppSlug(appApplicationSourceSlug(application));
       const savedAppConnections =
         connectionsByApplicationId.get(application.id) ?? [];
       if (applicationSlug === "gateway" && savedAppConnections.length === 0) continue;

@@ -20,7 +20,7 @@ import { useToast } from "@/context/ToastContext";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
-import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
+import { useIssueChatBinding } from "./useIssueChatBinding";
 import { issuesApi } from "@/api/issues";
 import { describeError } from "@/api/errors";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
@@ -122,22 +122,7 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
   conflict: "File delivery needs review",
 };
 
-export function useIssueChatBinding(companyId: string, issueId: string, skipExternalBinding = false) {
-  const { enabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
-  const queryEnabled = !skipExternalBinding && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
-  const query = useQuery({
-    queryKey: ["issue-chat-binding", companyId, issueId],
-    queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
-    enabled: queryEnabled,
-  });
-  return {
-    binding:
-      queryEnabled && chatProviderVisible(query.data?.provider, enabled, microsoftTeamsBotEnabled)
-        ? (query.data ?? null)
-        : null,
-    isLoading: queryEnabled && query.isLoading,
-  };
-}
+export { useIssueChatBinding } from "./useIssueChatBinding";
 
 export type ExternalComposerDraft = {
   storageKey: string;

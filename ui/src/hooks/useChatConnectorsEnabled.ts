@@ -1,3 +1,4 @@
+import { isChatProviderEnabled } from "@paperclipai/shared";
 import { useQueryView } from "@/components/QueryView";
 import { useContext } from "react";
 import {
@@ -15,6 +16,7 @@ export function useChatConnectorsEnabled(): {
   enabled: boolean;
   microsoftTeamsBotEnabled: boolean;
   loaded: boolean;
+  isProviderVisible: (provider: string | null | undefined) => boolean;
 } {
   const contextClient = useContext(QueryClientContext);
   const query = useQuery(
@@ -27,14 +29,21 @@ export function useChatConnectorsEnabled(): {
   );
   const { data, isFetched } = query;
   const view = useQueryView(query);
-  if (!contextClient)
-    return { enabled: false, microsoftTeamsBotEnabled: false, loaded: true };
-  // Derive the gate from data, not `isError`: cached settings stay visible while a
-  // refetch is failing; only a no-data failure reports `loaded` without the flag.
+  if (!contextClient) {
+    return {
+      enabled: false,
+      microsoftTeamsBotEnabled: false,
+      loaded: true,
+      isProviderVisible: (provider) => chatProviderVisible(provider, false, false),
+    };
+  }
+  const enabled = view.kind !== "error" && data?.enableChatConnectors === true;
+  const microsoftTeamsBotEnabled = view.kind !== "error" && data?.enableMicrosoftTeamsBot === true;
   return {
-    enabled: view.kind !== "error" && data?.enableChatConnectors === true,
-    microsoftTeamsBotEnabled: view.kind !== "error" && data?.enableMicrosoftTeamsBot === true,
+    enabled,
+    microsoftTeamsBotEnabled,
     loaded: isFetched,
+    isProviderVisible: (provider) => chatProviderVisible(provider, enabled, microsoftTeamsBotEnabled),
   };
 }
 
@@ -44,16 +53,8 @@ export function chatProviderVisible(
   chatEnabled: boolean,
   microsoftTeamsBotEnabled = false,
 ) {
-  if (
-    provider === "agentmail" ||
-    provider === "github" ||
-    provider === "github-code-review-bot" ||
-    provider === "speko"
-  ) {
-    return true;
-  }
-  if (provider === "microsoft-teams" || provider === "microsoft-teams-bot") {
-    return microsoftTeamsBotEnabled;
-  }
-  return chatEnabled;
+  return isChatProviderEnabled(provider, {
+    enableChatConnectors: chatEnabled,
+    enableMicrosoftTeamsBot: microsoftTeamsBotEnabled,
+  });
 }

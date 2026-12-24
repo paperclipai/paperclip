@@ -5,7 +5,9 @@ import {
   getAvailableConnectionMethods,
   getAppStoreDefinition,
   getConnectableAppDefinition,
+  isChatProviderEnabled,
   isPluginAppSlug,
+  normalizeCatalogAppSlug,
   type AppDefinition,
 } from "@paperclipai/shared";
 
@@ -52,7 +54,7 @@ export function resolveAppsConnectRouteKey(input: {
   sourceSlug?: string | null;
 }): string | undefined {
   const resolved = input.serviceSlug ?? input.appKey ?? input.sourceSlug ?? undefined;
-  return resolved === "microsoft-teams" ? "microsoft-teams-bot" : resolved;
+  return normalizeCatalogAppSlug(resolved);
 }
 
 export function canEnterAppsConnect(
@@ -67,51 +69,31 @@ export function canEnterAppsConnect(
 ): boolean {
   if (searchParams.get("aiLogin")?.trim()) return true;
   if (searchParams.get("byo") === "1") {
-    // The old BYO discovery page has moved to the Connectors list. Keep only
-    // exact custom-connection reconnects using this legacy query contract.
     return Boolean(
       searchParams.get("reconnect")?.trim()
       && searchParams.get("applicationId")?.trim()
       && searchParams.get("link")?.trim(),
     );
   }
-  const rawSource = searchParams.get("source") ?? "";
-  const source = rawSource === "microsoft-teams" ? "microsoft-teams-bot" : rawSource;
+  const source = normalizeCatalogAppSlug(searchParams.get("source") ?? "");
   if (["google", "google-ai", "gateway"].includes(source)) return true;
-  // Router connectors are registered by installed plugins, not the static
-  // catalog. AppsConnect resolves this reserved slug against the host gallery
-  // before rendering the pool wizard; unknown/uninstalled routers show its
-  // actionable unavailable state rather than bouncing back to the catalog.
   if (/^ai-router-(?:[a-f0-9]{2})+$/.test(source)) return true;
-  // Plugin-provided AI providers follow the same reserved slug pattern:
-  // AppsConnect resolves them against the host gallery and shows an actionable
-  // unavailable state when the plugin is missing or disabled.
   if (/^ai-provider-(?:[a-f0-9]{2})+$/.test(source)) return true;
-  // Plugin-provided connectors are resolved the same way: AppsConnect loads
-  // the host gallery first and shows an unavailable state for a disabled
-  // plugin instead of bouncing back to the catalog.
   if (isPluginAppSlug(source)) return true;
+  const experimentalSettings = {
+    enableChatConnectors: chatConnectorsEnabled,
+    enableMicrosoftTeamsBot: microsoftTeamsBotEnabled,
+  };
   const entry = getAppStoreDefinition(source);
-  if (entry?.experimentalFeatureKey === "enableMicrosoftTeamsBot" && !microsoftTeamsBotEnabled) {
-    return false;
-  }
-  const alwaysAvailableChannel = source === "agentmail" || source === "github-code-review-bot" || source === "speko";
-  const channelEnabled =
-    alwaysAvailableChannel ||
-    (source === "microsoft-teams-bot" ? microsoftTeamsBotEnabled : chatConnectorsEnabled);
-  if (
-    !channelEnabled &&
+  const channelEnabled = isChatProviderEnabled(source, experimentalSettings);
+  const chatOnly = Boolean(
     entry?.methods.some((method) => method.purpose === "channel") &&
-    !entry.methods.some((method) => (method.purpose ?? "tool") !== "channel" && method.transport !== "chat_sdk")
-  ) return false;
-  // A retained connection may belong to a provider hidden from fresh catalog
-  // setup. Admit only known providers here; the setup flow then proves the
-  // exact reconnect or incomplete-draft target belongs to the selected company
-  // and matches this provider before resolving the hidden definition.
+    !entry.methods.some((method) => (method.purpose ?? "tool") !== "channel" && method.transport !== "chat_sdk"),
+  );
+  if (chatOnly && !channelEnabled) return false;
   const connectable = getConnectableAppDefinition(source);
   if (
     connectable
-    && (connectable.experimentalFeatureKey !== "enableMicrosoftTeamsBot" || microsoftTeamsBotEnabled)
     && (searchParams.get("reconnect")?.trim() || searchParams.get("resume")?.trim())
   ) return true;
   return channelEnabled ? appSupportsCatalogSetup(entry) : appSupportsToolCatalogSetup(entry);
