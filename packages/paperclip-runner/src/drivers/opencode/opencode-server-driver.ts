@@ -128,7 +128,7 @@ import {
   mergeOpenCodeWorkspaceChange,
   openCodeWorkspaceFilesFromPart,
 } from "./workspace-changes.js";
-import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
+import { isToolCallDeliberation, controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
   releaseMaterializedNativeRuntimeSkills,
@@ -666,6 +666,12 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #messageUsageFingerprints = new Map<string, string>();
   /** Assistant messages OpenCode stopped at the model output limit. */
   readonly #outputLimitedMessageIds = new Set<string>();
+  /** Internal OpenCode compaction summary assistant messages whose prose must not stream or become a reply. */
+  readonly #compactionMessageIds = new Set<string>();
+  /** Compaction identifiers already emitted as canonical `context.compacted` events. */
+  readonly #emittedCompactionIds = new Set<string>();
+  #pendingCompactionId: string | null = null;
+  #compactionSequence = 0;
   readonly #workspaceChangesByTurn = new Map<string, Record<string, unknown>>();
   #reportedSseCompaction = false;
   readonly #emittedFileReferences = new Set<string>();
@@ -689,6 +695,8 @@ class OpenCodeHarnessSession implements HarnessSession {
   #acceptedReceipt: { turnId: string; feedback: string } | null = null;
   #resultCallId: string | null;
   #resultTurnId: string | null;
+  #discardedToolDebate: { partId: string; sourceSeq: number } | null = null;
+  #terminalBoundaryAligned = false;
   #semanticResultTextBoundary: number | null = null;
   #semanticResultProviderMessageId: string | null = null;
   #lastNonTerminalToolSourceSeq = 0;
@@ -895,6 +903,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#acceptedReceipt = null;
     this.#resultCallId = null;
     this.#resultTurnId = null;
+    this.#discardedToolDebate = null;
+    this.#terminalBoundaryAligned = false;
     this.#semanticResultTextBoundary = null;
     this.#semanticResultProviderMessageId = null;
     this.#lastNonTerminalToolSourceSeq = 0;
@@ -960,9 +970,14 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#streamingParts.clear();
     this.#activeTurnId = turnId;
     this.#turnStartSourceSeq = this.#sourceSequence;
+    this.#terminalBoundaryAligned = false;
+    this.#semanticResultTextBoundary = null;
+    this.#semanticResultProviderMessageId = null;
+    this.#discardedToolDebate = null;
     this.#turnReasoningMode = reasoningMode;
     this.#emptyResponseRecovery = null;
     this.#interruptedTurnId = null;
+    this.#pendingCompactionId = null;
     this.#runningNativeToolParts.clear();
     for (const id of this.#messageRoles.keys()) this.#priorTurnMessageIds.add(id);
     this.#liveness.onTurnStarted(turnId);
@@ -1163,6 +1178,15 @@ class OpenCodeHarnessSession implements HarnessSession {
     return names !== null && names.length > 0 && names.every(terminal) ? answer : "";
   }
 
+  #responseBoundary(): number {
+    return Math.max(
+      this.#turnStartSourceSeq,
+      this.#lastNonTerminalToolSourceSeq,
+      this.#lastToolCallMarkupSourceSeq,
+      this.#discardedToolDebate?.sourceSeq ?? 0,
+    );
+  }
+
   #recoverEmptyResponse(turnId: string): boolean {
     if (this.#result !== null || this.#pendingRuntimeRequests.size > 0) return false;
     if (this.#pendingToolCalls > 0 || this.#runningNativeToolParts.size > 0) return true;
@@ -1170,7 +1194,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     // request. Keep in-flight tool work gated by the checks above.
     if (this.#interruptedTurnId === turnId) return false;
     const recovery = this.#emptyResponseRecovery;
-    const boundary = Math.max(this.#turnStartSourceSeq, this.#lastNonTerminalToolSourceSeq, this.#lastToolCallMarkupSourceSeq);
+    const boundary = this.#responseBoundary();
     if (this.#completedTextParts.some(part => part.observedSourceSeq > boundary && !this.#isOutputLimited(part) && !this.#isReasoningEcho(part))) return false;
     // Both idle event forms can remain queued from the empty response. Wait
     // for correction evidence. A completed answer part is sufficient even
@@ -1212,7 +1236,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       ? { code: "opencode_empty_response_correction", message: "Requesting one final response after an empty OpenCode completion." }
       : { code: "opencode_empty_response_text_correction", message: "Requesting a plain-text final answer after the correction also came back empty." }, { turnId });
     this.#armEmptyResponseAckTimer(turnId, "OpenCode did not start its requested final response.");
-    const opening = this.#turnHitOutputLimit(turnId)
+    const opening = this.#discardedToolDebate
+      ? "Keep tool-call deliberation private. State the confirmed result or explain the blocker in plain language."
+      : this.#turnHitOutputLimit(turnId)
       ? "Your previous response reached the output limit and was discarded as incomplete."
       : this.#lastToolCallMarkupSourceSeq > this.#turnStartSourceSeq
         ? "Your previous response wrote a tool call as plain text, so the tool did not run. Call tools only through the tool-calling interface, never as text."
@@ -2376,6 +2402,18 @@ class OpenCodeHarnessSession implements HarnessSession {
       // must stay attributed to the turn that created that message.
       const owningTurnId = this.#messageTurnIds.get(messageId) ?? turnId;
       if (!owningTurnId) return;
+      if (["compaction", "context-compaction"].includes(text(part.type))) {
+        this.#pendingCompactionId = messageId || text(part.id) || this.#pendingCompactionId;
+        if (this.#emptyResponseRecovery?.turnId === owningTurnId && this.#emptyResponseAckTimer) {
+          this.#clearEmptyResponseAckTimer();
+        }
+      }
+      if (this.#compactionMessageIds.has(messageId)) {
+        if (this.#emptyResponseRecovery?.turnId === owningTurnId && this.#emptyResponseAckTimer) {
+          this.#clearEmptyResponseAckTimer();
+        }
+        return;
+      }
       if (owningTurnId === turnId && text(part.id) && ["text", "reasoning"].includes(text(part.type))) {
         this.#streamingParts.set(text(part.id), part);
       }
@@ -2418,8 +2456,20 @@ class OpenCodeHarnessSession implements HarnessSession {
         }
         return;
       }
+      const isCompactionSummary =
+        role === "assistant" &&
+        (isOpenCodeCompactionSummaryMessage(info) ||
+          (Boolean(messageId) && this.#compactionMessageIds.has(messageId)));
+      if (isCompactionSummary && messageId) {
+        this.#compactionMessageIds.add(messageId);
+        for (const [partId, streamingPart] of this.#streamingParts) {
+          if (text(streamingPart.messageID, text(streamingPart.messageId)) === messageId) {
+            this.#streamingParts.delete(partId);
+          }
+        }
+      }
       const recovery = this.#emptyResponseRecovery;
-      if (recovery?.turnId === turnId && role === "assistant" && messageId && !recovery.priorMessages.has(messageId)) {
+      if (recovery?.turnId === turnId && role === "assistant" && !isCompactionSummary && messageId && !recovery.priorMessages.has(messageId)) {
         const toolCalls = ["tool-calls", "tool_calls"].includes(text(info.finish));
         const finished = !!(Number.isFinite(record(info.time).completed) || text(info.finish)) && !toolCalls;
         if (!recovery.responseStarted || finished) this.#clearEmptyResponseAckTimer();
@@ -2431,7 +2481,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       // legitimately reclaims ownership; a stale message never sees this
       // branch again, so its recorded owner never changes.
       if (messageId && role && turnId) this.#messageTurnIds.set(messageId, turnId);
-      if (role === "assistant" && messageId && text(info.finish) === "length" && !this.#outputLimitedMessageIds.has(messageId)) {
+      if (role === "assistant" && !isCompactionSummary && messageId && text(info.finish) === "length" && !this.#outputLimitedMessageIds.has(messageId)) {
         this.#outputLimitedMessageIds.add(messageId);
         const limitedTurnId = this.#messageTurnIds.get(messageId) ?? turnId;
         if (limitedTurnId) this.#emit("harness.diagnostic", { code: "opencode_output_limit_reached",
@@ -2445,16 +2495,53 @@ class OpenCodeHarnessSession implements HarnessSession {
         this.#messageRoles.set(messageId, role);
         const pending = this.#pendingMessageParts.get(messageId) ?? [];
         this.#pendingMessageParts.delete(messageId);
-        if (role === "assistant")
+        if (role === "assistant" && !isCompactionSummary)
           for (const part of pending)
             this.#emitAssistantPart(part, owningTurnId);
       }
       if (role === "assistant") {
         this.#recordAssistantUsage(info, messageId, owningTurnId);
       }
+      if (isCompactionSummary) {
+        const compactionId =
+          text(info.parentID, text(info.parentId)) ||
+          messageId ||
+          this.#pendingCompactionId ||
+          `${owningTurnId}:compaction:${++this.#compactionSequence}`;
+        this.#pendingCompactionId = compactionId;
+        const compactionFinished =
+          Number.isFinite(record(info.time).completed) || Boolean(text(info.finish));
+        if (recovery?.turnId === owningTurnId && !recovery.responseStarted) {
+          this.#clearEmptyResponseAckTimer();
+          if (compactionFinished) {
+            this.#armEmptyResponseAckTimer(
+              owningTurnId,
+              "OpenCode did not start its requested final response.",
+            );
+          }
+        }
+        if (compactionFinished) {
+          this.#emitContextCompacted(compactionId, owningTurnId);
+        }
+      }
       return;
     }
     if (isChildSession) return;
+    if (type === "session.compacted" && turnId) {
+      const compactionId =
+        this.#pendingCompactionId ??
+        `${turnId}:compaction:${++this.#compactionSequence}`;
+      this.#pendingCompactionId = null;
+      if (this.#emptyResponseRecovery?.turnId === turnId && !this.#emptyResponseRecovery.responseStarted) {
+        this.#clearEmptyResponseAckTimer();
+        this.#armEmptyResponseAckTimer(
+          turnId,
+          "OpenCode did not start its requested final response.",
+        );
+      }
+      this.#emitContextCompacted(compactionId, turnId);
+      return;
+    }
     if (
       (type === "session.idle" ||
         (type === "session.status" &&
@@ -2802,6 +2889,27 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
   }
 
+  #emitContextCompacted(compactionId: string, turnId: string): void {
+    const cleaned = compactionId.trim().replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 160);
+    const id = /^[A-Za-z0-9]/.test(cleaned)
+      ? cleaned
+      : `${turnId}:compaction:${++this.#compactionSequence}`;
+    if (this.#emittedCompactionIds.has(id)) return;
+    this.#emittedCompactionIds.add(id);
+    this.#emit(
+      "context.compacted",
+      {
+        schema: "paperclip.context.compacted.v1",
+        compactionId: id,
+        reason: "provider",
+        preTokens: null,
+        postTokens: null,
+        sameSession: true,
+      },
+      { turnId, itemId: id },
+    );
+  }
+
   #emitAssistantPart(part: Record<string, unknown>, turnId: string): void {
     const partId = text(part.id, `${turnId}:part`);
     const partType = text(part.type, "unknown");
@@ -2829,7 +2937,16 @@ class OpenCodeHarnessSession implements HarnessSession {
       // part from the same assistant message complete. Correlating by native
       // message identity selects that response while excluding both earlier
       // commentary messages and later acknowledgement-only messages.
-      this.#semanticResultProviderMessageId = messageId;
+      // The MCP receipt can outrun earlier SSE frames. Use the first
+      // completed terminal part in stream order to include that earlier
+      // prose in the pre-call range. Duplicate calls must not move it.
+      if (!this.#terminalBoundaryAligned) {
+        this.#semanticResultProviderMessageId = messageId;
+        if (this.#resultTurnId === turnId && record(part.state).status === "completed") {
+          this.#semanticResultTextBoundary = this.#completedTextParts.length;
+          this.#terminalBoundaryAligned = true;
+        }
+      }
     }
     const receipt = record(record(part.state).metadata)[OPEN_CODE_STOP_RECEIPT];
     for (const canonical of canonicalProviderEventsFromOpenCodePart(part)) {
@@ -3023,6 +3140,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       );
     }
     if (
+      turnId === this.#activeTurnId &&
       partType === "text" &&
       content.trim().length > 0 &&
       completed &&
@@ -3040,6 +3158,16 @@ class OpenCodeHarnessSession implements HarnessSession {
         return;
       }
       const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart, controlStart) : "";
+      if ((markupStart < 0 || textFirstAnswer) && isToolCallDeliberation(visible)) {
+        // Earlier planning cannot substitute for this failed response. Only
+        // a subsequent answer or an accepted summary can settle the turn.
+        this.#discardedToolDebate = { partId, sourceSeq: this.#sourceSequence };
+        this.#emit("harness.diagnostic", {
+          code: "opencode_tool_deliberation_discarded",
+          message: "OpenCode returned tool instructions to itself instead of a final answer.",
+        }, { turnId });
+        return;
+      }
       if (textFirstAnswer) {
         // The turn's final correction asked for an answer and the completion
         // call. Only the completion call was written as text, and it runs no
@@ -3109,7 +3237,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     // be a final response. When no such text exists, emit no final agentMessage
     // and let the accepted semantic summary resolve the durable reply.
     const afterLastWorkTool = (part: { observedSourceSeq: number }) =>
-      part.observedSourceSeq > Math.max(this.#lastNonTerminalToolSourceSeq, this.#lastToolCallMarkupSourceSeq);
+      part.observedSourceSeq > this.#responseBoundary();
     const eligibleText = this.#completedTextParts.filter(part => afterLastWorkTool(part) && !this.#isOutputLimited(part) && !this.#isReasoningEcho(part));
     // OpenCode exposes no prose channel, so final selection must use provider
     // structure rather than text length or content. When OpenCode reports the
@@ -3152,7 +3280,21 @@ class OpenCodeHarnessSession implements HarnessSession {
       beforeResult.at(-1)?.part ??
       afterResult[0]?.part ??
       null;
-    if (!selected) return;
+    if (!selected) {
+      // Never infer success from prose or a rejected call. Only the accepted
+      // report for this turn can supply a replacement for discarded text.
+      const summary = this.#resultTurnId === turnId ? this.#result?.summary : null;
+      if (this.#discardedToolDebate && summary && !isToolCallDeliberation(summary)) {
+        this.#emit("item.completed", {
+          kind: "agentMessage",
+          channel: "final",
+          providerPhase: "final_answer",
+          text: summary,
+          item: { type: "agentMessage", phase: "final_answer", text: summary },
+        }, { turnId, itemId: this.#discardedToolDebate.partId });
+      }
+      return;
+    }
     // The completion tool asks for the final response after the call, so a
     // later message is the reply. The prose written between the last work tool
     // and that call stays in the reply only when the later message is a short
@@ -4467,6 +4609,16 @@ function createOpenCodeListeningWake(child: {
     hasListeningBanner: () => listeningSignaled,
     preBannerSignal: preBannerAbort.signal,
   });
+}
+
+function isOpenCodeCompactionSummaryMessage(
+  info: Record<string, unknown>,
+): boolean {
+  return (
+    info.summary === true ||
+    text(info.mode).trim().toLowerCase() === "compaction" ||
+    text(info.agent).trim().toLowerCase() === "compaction"
+  );
 }
 
 export const openCodeServerDriverInternals = {

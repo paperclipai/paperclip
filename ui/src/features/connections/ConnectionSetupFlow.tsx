@@ -40,7 +40,6 @@ import {
   Building2,
   Check,
   ChevronRight,
-  Cloud,
   Copy,
   Link2,
   Loader2,
@@ -151,66 +150,9 @@ import {
   useGenericDraftResume,
 } from "./useGenericDraftResume";
 import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload } from "@/lib/tool-installs";
-import { settleEnrollmentWindow } from "./enrollment-window";
 
 type Step = "gallery" | "key" | "success";
 export type OAuthConnectPhase = "entry" | "starting" | "redirecting" | "error";
-
-type EnrollmentAccessState = {
-  companyId: string;
-  grantKind: ConnectionGrantKind;
-  installChoice: "specific" | "all";
-  agentIds: string[];
-};
-
-function enrollmentAccessStorageKey(appKey: string): string {
-  return `paperclip.connector-enrollment-access:${appKey}`;
-}
-
-function validEnrollmentAccessState(value: unknown): value is EnrollmentAccessState {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.companyId !== "string" || !candidate.companyId.trim()) return false;
-  if (!(candidate.grantKind === "user" || candidate.grantKind === "agent" || candidate.grantKind === "organization")) {
-    return false;
-  }
-  if (candidate.installChoice !== "specific" && candidate.installChoice !== "all") return false;
-  if (!Array.isArray(candidate.agentIds) || candidate.agentIds.some((id) => typeof id !== "string" || !id.trim())) {
-    return false;
-  }
-  const agentIds = new Set(candidate.agentIds);
-  if (agentIds.size !== candidate.agentIds.length) return false;
-  if (candidate.grantKind === "agent") {
-    return candidate.installChoice === "specific" && agentIds.size === 1;
-  }
-  return candidate.installChoice === "all" ? agentIds.size === 0 : agentIds.size > 0;
-}
-
-function saveEnrollmentAccessState(
-  companyId: string,
-  appKey: string,
-  state: Omit<EnrollmentAccessState, "companyId">,
-): void {
-  try {
-    window.sessionStorage.setItem(enrollmentAccessStorageKey(appKey), JSON.stringify({ ...state, companyId }));
-  } catch {
-    // Browser storage can be unavailable under restrictive privacy settings.
-    // The callback will safely use the provider's defaults in that case.
-  }
-}
-
-function consumeEnrollmentAccessState(appKey: string): EnrollmentAccessState | null {
-  const key = enrollmentAccessStorageKey(appKey);
-  try {
-    const raw = window.sessionStorage.getItem(key);
-    window.sessionStorage.removeItem(key);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    return validEnrollmentAccessState(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
 
 function githubRecoveryUrl(value: string | null): string | null {
   if (!value) return null;
@@ -715,7 +657,7 @@ function StandardConnectionSetupFlow({
     else routeNavigate(to);
   }, [host, routeNavigate]);
   const routeParams = useParams<{ appKey?: string }>();
-  const { selectedCompany, selectedCompanyId } = useCompany();
+  const { selectedCompanyId } = useCompany();
   const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -755,13 +697,6 @@ function StandardConnectionSetupFlow({
   const zapierSource = (serviceSlug ?? sourceSlug ?? appKey) === "zapier";
   const requestedAppKey = zapierSource ? undefined : routeAppKey;
   const byo = Boolean(configuredConnection) || (host === "page" && (byoOnly || searchParams.get("byo") === "1"));
-  const [restoredEnrollmentAccess] = useState<EnrollmentAccessState | null>(() =>
-    host === "page"
-      && searchParams.get("cloud_connector") === "enrolled"
-      && requestedAppKey
-      ? consumeEnrollmentAccessState(requestedAppKey)
-      : null,
-  );
 
   // Prefill arrives from the app page for reconnects; read once so later
   // wizard navigation doesn't fight the URL.
@@ -815,7 +750,7 @@ function StandardConnectionSetupFlow({
   const [access, setAccess] = useState<"all" | "specific">("all");
   const [agentIds, setAgentIds] = useState<Set<string>>(new Set());
   const [installAgentIds, setInstallAgentIds] = useState<Set<string>>(
-    () => new Set(restoredEnrollmentAccess?.agentIds ?? (requestedAgentId ? [requestedAgentId] : [])),
+    () => new Set(requestedAgentId ? [requestedAgentId] : []),
   );
   /**
    * Access-step selections (PAP-17835). These are chosen before the credential
@@ -823,10 +758,10 @@ function StandardConnectionSetupFlow({
    * backwards through the wizard.
    */
   const [grantKind, setGrantKind] = useState<ConnectionGrantKind>(
-    restoredEnrollmentAccess?.grantKind ?? reconnectGrantKindHint ?? (requestedAgentId ? "user" : "organization"),
+    reconnectGrantKindHint ?? (requestedAgentId ? "user" : "organization"),
   );
   const [installChoice, setInstallChoice] = useState<"specific" | "all">(
-    restoredEnrollmentAccess?.installChoice ?? (requestedAgentId ? "specific" : "all"),
+    requestedAgentId ? "specific" : "all",
   );
   const resumingAfterOAuthFailure = Boolean(
     resumeConnectionId
@@ -1342,100 +1277,12 @@ function StandardConnectionSetupFlow({
   const entryAdvertisesManagedConnector = Boolean(
     entry?.methods.some(connectionMethodUsesManagedConnector),
   );
-  // Before a self-hosted instance enrolls, the server intentionally withholds
-  // platform-managed methods from the advertised gallery. The setup route still
-  // needs the managed method's identity model, labels, and defaults because the
-  // next step is enrollment for that exact method—not the visible PAT/BYO
-  // compatibility fallback.
-  const preEnrollmentManagedMethod = entry
+  const unavailableManagedMethod = entry
     && requestedDefinitionUsesManagedConnector
     && !entryAdvertisesManagedConnector
     ? recommendedManagedConnectorMethod(fullRequestedDefinition)
     : null;
-  const [enrollmentAuthorizationUrl, setEnrollmentAuthorizationUrl] = useState<string | null>(null);
-  const connectorEnrollmentQuery = useQuery({
-    queryKey: ["cloud-connector", "enrollment"],
-    queryFn: () => toolsApi.getCloudConnectorEnrollment(),
-    refetchInterval: enrollmentAuthorizationUrl ? 2_000 : false,
-    enabled: Boolean(
-      selectedCompanyId
-      && requestedDefinitionUsesManagedConnector
-      && !entryAdvertisesManagedConnector
-    ),
-  });
-  const connectorEnrollmentView = useQueryView(connectorEnrollmentQuery);
-  const [connectorEnrollmentError, setConnectorEnrollmentError] = useState<string | null>(null);
-  const [connectorEnrollmentAdvancedOpen, setConnectorEnrollmentAdvancedOpen] = useState(false);
-  const closeEnrollmentPopup = useCallback(() => {
-    oauthPopupRef.current?.close();
-    oauthPopupRef.current = null;
-    setEnrollmentAuthorizationUrl(null);
-  }, []);
-  const preserveEnrollmentAccess = useCallback(() => {
-    if (!selectedCompanyId || !requestedAppKey) return;
-    saveEnrollmentAccessState(selectedCompanyId, requestedAppKey, {
-      grantKind,
-      installChoice,
-      agentIds: installChoice === "specific" ? [...installAgentIds] : [],
-    });
-  }, [grantKind, installAgentIds, installChoice, requestedAppKey, selectedCompanyId]);
-  const openConnectorEnrollment = useCallback((verificationUrl: string) => {
-    const target = resolveAuthorizationTarget(verificationUrl);
-    if (!target.ok) {
-      closeEnrollmentPopup();
-      setConnectorEnrollmentError(target.message);
-      return;
-    }
-    setEnrollmentAuthorizationUrl(target.url);
-    const popup = oauthPopupRef.current;
-    if (popup && !popup.closed) {
-      popup.location.assign(target.url);
-      popup.focus();
-    } else {
-      setConnectorEnrollmentError("Open authorization in a new tab to continue.");
-    }
-  }, [host, closeEnrollmentPopup]);
-  useEffect(() => {
-    if (!enrollmentAuthorizationUrl || connectorEnrollmentQuery.data?.status !== "active") return;
-    // Enrollment is only a prerequisite. Re-read the server catalog and keep
-    // the task's access selection and interaction binding in this dialog.
-    // The enrollment window is released, not reused: it closes if it came
-    // back here and stays open if the provider still shows its own page.
-    // The next sign-in opens a new window.
-    const enrollmentWindow = oauthPopupRef.current;
-    oauthPopupRef.current = null;
-    setEnrollmentAuthorizationUrl(null);
-    settleEnrollmentWindow(enrollmentWindow, window.location.origin);
-    setConnectorEnrollmentError(null);
-    void galleryQuery.refetch();
-  }, [enrollmentAuthorizationUrl, connectorEnrollmentQuery.data?.status, galleryQuery.refetch]);
-  const startConnectorEnrollment = useMutation({
-    mutationFn: () => toolsApi.startCloudConnectorEnrollment(
-      selectedCompanyId!,
-      selectedCompany?.name,
-      requestedAppKey
-        ? appConnectHref(requestedAppKey, "key", credentialSource, {
-            resumeConnectionId,
-            reconnectConnectionId,
-            interactionId: connectionIntentId,
-          }) + (host === "dialog" ? "&enrollment_host=dialog" : "")
-        : undefined,
-    ),
-    onSuccess: (status) => {
-      if (!status.verificationUrl) {
-        closeEnrollmentPopup();
-        setConnectorEnrollmentError("Paperclip Cloud did not return an enrollment link. Try again.");
-        return;
-      }
-      openConnectorEnrollment(status.verificationUrl);
-    },
-    onError: (error) => {
-      closeEnrollmentPopup();
-      setConnectorEnrollmentError(
-        describeError(error).body,
-      );
-    },
-  });
+  const [connectorFallbackOpen, setConnectorFallbackOpen] = useState(false);
   const applicationsQuery = useQuery({
     ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && (!!directOAuthSource || !!resumeConnectionId || !!reconnectConnectionId),
@@ -2085,15 +1932,6 @@ function StandardConnectionSetupFlow({
     const requestedEntryAdvertisesManagedConnector = Boolean(
       requestedEntry?.methods.some(connectionMethodUsesManagedConnector),
     );
-    // The enrollment lookup decides whether a hidden managed method means
-    // "enroll this instance" or "that Cloud profile is unavailable here".
-    // Preserve managed sign-in intent in both cases; the setup screen explains
-    // unavailable profiles rather than downgrading to a credential form.
-    if (
-      requestedDefinitionUsesManagedConnector
-      && !requestedEntryAdvertisesManagedConnector
-      && connectorEnrollmentQuery.isLoading
-    ) return;
     const methods = connectionMethodsForCredentialSource(requestedEntry, credentialSource);
     const requestedAi = aiConnection ?? (reconnectConnection?.connectionPurpose === "ai"
       ? aiConnectionMetadataSchema.safeParse(reconnectConnection.config?.ai).data
@@ -2163,14 +2001,9 @@ function StandardConnectionSetupFlow({
       setGoogleSheetsLinks("");
       setGoogleSheetsError(null);
       setConnectResult(null);
-      const matchingEnrollmentAccess = restoredEnrollmentAccess?.companyId === selectedCompanyId
-        ? restoredEnrollmentAccess
-        : null;
-      setGrantKind(reconnectGrantKind ?? matchingEnrollmentAccess?.grantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
-      setInstallAgentIds(new Set(
-        matchingEnrollmentAccess?.agentIds ?? (requestedAgentId ? [requestedAgentId] : []),
-      ));
-      setInstallChoice(matchingEnrollmentAccess?.installChoice ?? defaultInstallChoiceFor(initialMethod, requestedAgentId));
+      setGrantKind(reconnectGrantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
+      setInstallAgentIds(new Set(requestedAgentId ? [requestedAgentId] : []));
+      setInstallChoice(defaultInstallChoiceFor(initialMethod, requestedAgentId));
       // Route/service selection initializes the wizard once. Later renders must
       // preserve the user's current step in both hosts instead of snapping back
       // to Access after they continue.
@@ -2208,8 +2041,6 @@ function StandardConnectionSetupFlow({
     applicationsQuery.data,
     connectionsView.kind,
     connectionsQuery.isFetchedAfterMount,
-    connectorEnrollmentQuery.data?.configured,
-    connectorEnrollmentQuery.isLoading,
     connectionMethodKey,
     credentialSource,
     entry?.slug,
@@ -2231,7 +2062,6 @@ function StandardConnectionSetupFlow({
     fullRequestedDefinition,
     requestedAppKey,
     requestedAgentId,
-    restoredEnrollmentAccess,
     routeStage,
     zapierSource,
   ]);
@@ -2730,8 +2560,8 @@ function StandardConnectionSetupFlow({
     setConfigValues(defaultMethodConfig(nextMethod));
     setPluginSettings({});
   };
-  const setupCredentialSourceMethods = preEnrollmentManagedMethod
-    ? [preEnrollmentManagedMethod]
+  const setupCredentialSourceMethods = unavailableManagedMethod
+    ? [unavailableManagedMethod]
     : credentialSourceMethods;
 
   // The stated default's identity line only makes sense when there *is* a
@@ -2836,33 +2666,11 @@ function StandardConnectionSetupFlow({
     && (directOAuthEntry || oauthPhase !== "entry"),
   );
 
-  // "unreachable" means Cloud did not answer the check, not that this instance
-  // is unenrolled. Offering enrollment there sends a Cloud workspace (or an
-  // already-enrolled instance) into a flow that cannot succeed; a retry can.
-  const cloudConnectorUnreachable = connectorEnrollmentQuery.data?.status === "unreachable";
-  // Incomplete managed identity settings: registration cannot run here, and
-  // only an administrator can finish the settings.
-  const cloudConnectorMisconfigured = connectorEnrollmentQuery.data?.status === "misconfigured";
   const managedConnectorUnavailable = Boolean(
     step === "key"
     && entry
     && requestedDefinitionUsesManagedConnector
     && !entryAdvertisesManagedConnector
-    && (connectorEnrollmentQuery.data?.configured === true || cloudConnectorUnreachable || cloudConnectorMisconfigured)
-  );
-
-  const showConnectorEnrollmentStep = Boolean(
-    step === "key"
-    && entry
-    && requestedDefinitionUsesManagedConnector
-    && !entryAdvertisesManagedConnector
-    && !cloudConnectorUnreachable
-    && !cloudConnectorMisconfigured
-    && (
-      connectorEnrollmentQuery.isLoading
-      || connectorEnrollmentView.kind === "error"
-      || connectorEnrollmentQuery.data?.configured !== true
-    )
   );
 
   if (workspaceConsent) return <GoogleWorkspaceServicesDialog
@@ -3108,8 +2916,7 @@ function StandardConnectionSetupFlow({
     step === "key" &&
     entry?.slug === "github" &&
     activeMethod?.key === "github-app" &&
-    !managedConnectorUnavailable &&
-    !showConnectorEnrollmentStep ? (
+    !managedConnectorUnavailable ? (
       <GitHubAppAgentSetup
         companyId={selectedCompanyId}
         appId={typeof configValues.appId === "string" ? configValues.appId : ""}
@@ -3143,7 +2950,7 @@ function StandardConnectionSetupFlow({
   const customCredentialStep = awsRoleStep ?? githubAppStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) : undefined);
   const openAiPageIntro = host === "page" && step === "key" && aiMethod?.provider === "openai"
     && Boolean(selectedCompanyId) && customCredentialStep == null
-    && !managedConnectorUnavailable && !showConnectorEnrollmentStep;
+    && !managedConnectorUnavailable;
   const cancelSetup = onCancel ?? (() => navigate("/apps"));
   const credentialStep = customCredentialStep ?? (entry && aiMethod && selectedCompanyId ? <AiConnectionCredentialStep
     connectPage
@@ -3250,96 +3057,28 @@ function StandardConnectionSetupFlow({
         <div className="mx-auto max-w-xl rounded-xl border border-border bg-card p-6">
           <h2 className="text-lg font-semibold text-foreground">{entry.name} sign-in is unavailable</h2>
           <p className="mt-2 text-sm text-muted-foreground">
-            {cloudConnectorUnreachable
-              ? `Paperclip couldn’t reach Paperclip Cloud to start ${entry.name} sign-in. Try again in a moment.`
-              : cloudConnectorMisconfigured
-              ? `${entry.name} sign-in through Paperclip Cloud isn’t set up on this instance. Ask your instance administrator to finish the Paperclip Cloud settings.`
-              : `This instance is connected to Paperclip, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
+            {entry.name} sign-in is not currently available on this instance. Try again shortly or contact your instance administrator.
           </p>
           <FallbackConnectionMethods
             appName={entry.name}
             methods={fallbackNonManagedMethods}
-            open={connectorEnrollmentAdvancedOpen}
-            onOpenChange={setConnectorEnrollmentAdvancedOpen}
+            open={connectorFallbackOpen}
+            onOpenChange={setConnectorFallbackOpen}
             onSelectMethod={changeConnectionMethod}
           />
+          {connectionDefaults}
           <div className="mt-6 flex items-center justify-between gap-3">
             <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
             <Button
               type="button"
-              disabled={galleryQuery.isFetching || connectorEnrollmentQuery.isFetching}
+              disabled={galleryQuery.isFetching}
               onClick={() => {
                 void galleryQuery.refetch();
-                void connectorEnrollmentQuery.refetch();
               }}
             >
-              {galleryQuery.isFetching || connectorEnrollmentQuery.isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+              {galleryQuery.isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
               Try again
             </Button>
-          </div>
-        </div>
-      ) : step === "key" && entry && showConnectorEnrollmentStep ? (
-        <div className="mx-auto max-w-xl">
-          <div className="rounded-xl border border-border bg-card p-6">
-            <div className="flex items-start gap-3">
-              <div className="rounded-lg bg-muted p-2 text-muted-foreground">
-                <Cloud className="h-5 w-5" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-lg font-semibold text-foreground">
-                  Connect with Paperclip
-                </h2>
-                <p className="mt-2 text-sm text-muted-foreground">
-                  You must connect this instance to Paperclip to connect to {entry.name} (you only need to do this once).
-                </p>
-              </div>
-            </div>
-
-            <FallbackConnectionMethods
-              appName={entry.name}
-              methods={fallbackNonManagedMethods}
-              open={connectorEnrollmentAdvancedOpen}
-              onOpenChange={setConnectorEnrollmentAdvancedOpen}
-              onSelectMethod={changeConnectionMethod}
-            />
-
-            {connectorEnrollmentView.kind === "error" || connectorEnrollmentError ? (
-              <InlineBanner tone="danger" className="mt-4">
-                {connectorEnrollmentError ?? "Paperclip couldn’t check Cloud registration. Try again."}
-              </InlineBanner>
-            ) : null}
-
-            {enrollmentAuthorizationUrl ? (
-              <p className="mt-4 text-sm text-muted-foreground">
-                Finish authorization in the opened window.{' '}
-                <a className="underline" href={enrollmentAuthorizationUrl} target="_blank" rel="noopener noreferrer">
-                  Open authorization in a new tab
-                </a>
-              </p>
-            ) : null}
-            {connectionDefaults}
-            <div className="mt-6 flex items-center justify-between gap-3">
-              <Button type="button" variant="ghost" onClick={backToGallery}>
-                Back
-              </Button>
-              <Button
-                type="button"
-                disabled={connectorEnrollmentQuery.isLoading || startConnectorEnrollment.isPending}
-                onClick={() => {
-                  setConnectorEnrollmentError(null);
-                  reserveOAuthPopup();
-                  preserveEnrollmentAccess();
-                  // Let the server reuse a live enrollment or replace an expired
-                  // one. A cached verification URL may expire while this page is open.
-                  startConnectorEnrollment.mutate();
-                }}
-              >
-                {startConnectorEnrollment.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                {connectorEnrollmentQuery.data?.status === "pending"
-                  ? "Continue"
-                  : "Connect with Paperclip"}
-              </Button>
-            </div>
           </div>
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (

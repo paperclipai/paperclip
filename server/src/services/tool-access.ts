@@ -32,6 +32,7 @@ import {
 } from "./tool-access/connections/permissions-view.js";
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
+import { assertAgentFinishDoesNotRelaxPolicies } from "./tool-access/agent-policy-relaxation-guard.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
 import { createConnectionHealth } from "./tool-access/catalog/health.js";
 import { getToolConnectionReviewCounts } from "./tool-access/catalog/review-counts.js";
@@ -173,7 +174,7 @@ import { googleWorkspaceCatalogToolTitle } from "./google-workspace-rest-dispatc
 import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
 import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
-import { appWithPaperclipCloudConnectorAvailability, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
+import { appWithPaperclipCloudConnectorAvailability, isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./oauth-broker-types.js";
 import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
@@ -978,31 +979,21 @@ export function toolAccessService(
   const profileDetails = profileService.getProfile;
   const profileResolver = createToolProfileResolver(db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry });
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
-  let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const legacyCloudConnector = (): PaperclipCloudConnector | null => {
-    if (cachedCloudConnector || connectorWasProvided)
-      return cachedCloudConnector;
-    const config = paperclipCloudConnectorConfigFromEnv();
-    cachedCloudConnector = config
-      ? createPaperclipCloudConnector({ config, now: () => now().getTime() })
-      : null;
-    return cachedCloudConnector;
-  };
+  const providedCloudConnector = options.paperclipCloudConnector ?? null;
   const currentCloudConnector = (
     companyId?: string,
     pinnedBrokerId?: string,
   ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
     if (connectorWasProvided) {
-      if (pinnedBrokerId && cachedCloudConnector?.brokerId && cachedCloudConnector.brokerId !== pinnedBrokerId) {
+      if (pinnedBrokerId && providedCloudConnector?.brokerId && providedCloudConnector.brokerId !== pinnedBrokerId) {
         throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
       }
-      return cachedCloudConnector;
+      return providedCloudConnector;
     }
     return resolveOAuthBrokerConnector(db, {
       companyId,
       pinnedBrokerId,
       pluginWorkerManager: options.pluginWorkerManager,
-      getLegacyConnector: legacyCloudConnector,
       now: () => now().getTime(),
     });
   };
@@ -1013,7 +1004,7 @@ export function toolAccessService(
     const availability = await resolveOAuthBrokerAvailability(db, {
       companyId,
       pluginWorkerManager: options.pluginWorkerManager,
-      ...(connectorWasProvided ? { explicitConnector: cachedCloudConnector } : {}),
+      ...(connectorWasProvided ? { explicitConnector: providedCloudConnector } : {}),
     });
     const isPluginBroker = availability.source === "plugin";
     return appWithPaperclipCloudConnectorAvailability(
@@ -1027,7 +1018,7 @@ export function toolAccessService(
     return await resolveOAuthBrokerMcpRelayConfig(db, {
       companyId,
       pluginWorkerManager: options.pluginWorkerManager,
-      ...(connectorWasProvided ? { explicitConnector: cachedCloudConnector } : {}),
+      ...(connectorWasProvided ? { explicitConnector: providedCloudConnector } : {}),
     });
   }
   const vercelConnect =
@@ -3031,7 +3022,7 @@ export function toolAccessService(
       // ever sent to the token endpoint — so it gets a secret ref with no
       // credential ref, keeping it out of `projectedConnectionHeaders`.
       if (input.oauthClient?.clientSecret) {
-        const secret = await secrets.create(
+        const secret = await secrets.createSystemSecret(
           companyId,
           {
             name: `${name} OAuth client secret ${randomUUID().slice(0, 8)}`,
@@ -3040,6 +3031,7 @@ export function toolAccessService(
             value: input.oauthClient.clientSecret,
             description: `OAuth client secret for ${name}.`,
           },
+          "connection_oauth",
           actorForSecret(actor),
         );
         createdSecretIds.push(secret.id);
@@ -3132,10 +3124,17 @@ export function toolAccessService(
         }
       }
 
-      await assertSecretRefs(companyId, [
-        ...credentialRefs,
-        ...credentialSecretRefs,
-      ]);
+      await assertSecretRefs(
+        companyId,
+        [...credentialRefs, ...credentialSecretRefs],
+        {
+          actor,
+          existingSecretIds: [
+            ...createdSecretIds,
+            ...retainedCredentialSecretRefs.map((ref) => ref.secretId),
+          ],
+        },
+      );
       // An explicit reconnect revives the archived connection it names, and a
       // resumed draft keeps its row. Everything else inserts a fresh row.
       // A personal credential never becomes the connection's shared secret: the
@@ -4048,6 +4047,22 @@ export function toolAccessService(
       );
       const priorEntries = existingProfile ? await tx.select().from(toolProfileEntries)
         .where(and(eq(toolProfileEntries.companyId, companyId), eq(toolProfileEntries.profileId, existingProfile.id))) : [];
+      if (sourceAgentId) {
+        await assertAgentFinishDoesNotRelaxPolicies(tx, {
+          companyId,
+          connectionId: connection.id,
+          hasExistingProfile: Boolean(existingProfile),
+          preserveExistingAccess: Boolean(input.preserveExistingAccess),
+          priorProfile: existingProfile ?? null,
+          requestedEnabledCatalogEntryIds: entries
+            .map((entry) => entry.catalogEntryId)
+            .filter((entryId): entryId is string => typeof entryId === "string"),
+          requestedAskFirstCatalogEntryIds: askFirstRows
+            .filter(isCatalogEntryOffered)
+            .map((entry) => entry.id),
+          priorEntries,
+        });
+      }
       let profileId: string;
       if (existingProfile) {
         if (input.preserveExistingAccess) {
@@ -5668,6 +5683,7 @@ export function toolAccessService(
       companyId: string,
       input: CreateToolConnection,
       actor?: ActorInfo,
+      internalOptions?: { trustedSecretIds?: Iterable<string> },
     ): Promise<ToolConnection> => {
       await actor?.managementContext?.reauthorize();
       let applicationId = input.applicationId;
@@ -5688,11 +5704,22 @@ export function toolAccessService(
       // Validate company-scoped references before touching a caller-supplied
       // network endpoint. Besides failing fast, this keeps cross-company
       // authorization errors from being masked by DNS or SSRF validation.
-      await assertSecretRefs(companyId, [
+      const allSecretRefs = [
         ...(input.credentialRefs ?? []),
         ...(input.credentialSecretRefs ?? []),
-      ]);
-      await assertSecretsIssuedForAddress(db, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
+      ];
+      await assertSecretRefs(companyId, allSecretRefs, {
+        actor,
+        existingSecretIds: internalOptions?.trustedSecretIds,
+        stage: "company_only",
+      });
+      await assertSecretsIssuedForAddress(db, companyId, { config }, allSecretRefs);
+      await assertSecretRefs(companyId, allSecretRefs, {
+        actor,
+        existingSecretIds: internalOptions?.trustedSecretIds,
+        stage: "caller_only",
+        allowExistingToolConnectionReuse: true,
+      });
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
@@ -5838,33 +5865,52 @@ export function toolAccessService(
       await assertGoogleSheetsSpreadsheetOwnership(existing.companyId, config, {
         excludeConnectionId: existing.id,
       });
-      await assertSecretRefs(existing.companyId, [
+      const nextSecretRefs = [
         ...(input.credentialRefs ?? existing.credentialRefs),
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
-      ]);
+      ];
+      const existingSecretIds = [
+        ...existing.credentialRefs.map((ref) => ref.secretId),
+        ...existing.credentialSecretRefs.map((ref) => ref.secretId),
+      ];
+      await assertSecretRefs(existing.companyId, nextSecretRefs, {
+        managementContext,
+        existingSecretIds,
+        stage: "company_only",
+      });
       await managementContext?.reauthorize();
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
-      const write = async (database: Db) => database
-        .update(toolConnections)
-        .set({
-          credentialDestinations: await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
-            supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
-            kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
-          }),
-          name: input.name ?? existing.name,
-          status: input.status ?? existing.status,
-          enabled: input.enabled ?? existing.enabled,
-          ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-          config,
-          transportConfig,
-          credentialRefs: input.credentialRefs ?? existing.credentialRefs,
-          credentialSecretRefs:
-            input.credentialSecretRefs ?? existing.credentialSecretRefs,
-          credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
-          updatedAt: new Date(),
-        })
-        .where(eq(toolConnections.id, connectionId))
-        .returning();
+      const write = async (database: Db) => {
+        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
+          supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
+          kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
+        });
+        await assertSecretRefs(existing.companyId, nextSecretRefs, {
+          managementContext,
+          existingSecretIds,
+          stage: "caller_only",
+          allowExistingToolConnectionReuse: true,
+          db: database,
+        });
+        return database
+          .update(toolConnections)
+          .set({
+            credentialDestinations: nextDestinations,
+            name: input.name ?? existing.name,
+            status: input.status ?? existing.status,
+            enabled: input.enabled ?? existing.enabled,
+            ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
+            config,
+            transportConfig,
+            credentialRefs: input.credentialRefs ?? existing.credentialRefs,
+            credentialSecretRefs:
+              input.credentialSecretRefs ?? existing.credentialSecretRefs,
+            credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
+            updatedAt: new Date(),
+          })
+          .where(eq(toolConnections.id, connectionId))
+          .returning();
+      };
       const [row] = existing.transport === "chat_sdk"
         ? await db.transaction(async tx => {
             await notifyChatEndpointWork(tx, existing.id, existing.companyId);

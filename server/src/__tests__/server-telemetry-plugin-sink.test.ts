@@ -191,6 +191,7 @@ describe("server telemetry plugin sink", () => {
         distinctId: "user-42",
         companyId: "co-1",
         properties: {
+          version: serverVersion,
           company_id: "co-1",
           user_id: "user-42",
           provider: "anthropic",

@@ -49,6 +49,11 @@ import type {
 } from "@paperclipai/shared";
 import { toolPolicyConditionsSchema } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
+import {
+  assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies,
+  assertAgentCannotMutateRestrictivePolicy,
+  assertAgentReorderDoesNotRelaxRestrictivePolicies,
+} from "./tool-access/agent-policy-relaxation-guard.js";
 import { isUniqueViolation } from "../db-errors.js";
 import {
   effectiveToolProfileBindings,
@@ -836,6 +841,14 @@ function riskRank(value: ToolRiskLevel | null): number {
   if (value === "destructive" || value === "high") return 3;
   if (value === "critical") return 4;
   return 0;
+}
+
+function isLowTrustReadOnlyTool(
+  riskLevel: ToolRiskLevel | null,
+  sideEffecting?: boolean,
+): boolean {
+  if (sideEffecting === true) return false;
+  return riskLevel === "read" || riskLevel === "low";
 }
 
 function boolCondition(value: unknown): boolean | null {
@@ -1642,6 +1655,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .orderBy(asc(toolPolicies.priority), desc(toolPolicies.updatedAt));
   }
 
+  async function lockCompanyToolPolicies(tx: Pick<Db, "execute">, companyId: string) {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`tool_policies:${companyId}`}, 0))`,
+    );
+  }
+
   async function reorderPolicies(companyId: string, body: ReorderToolPolicies, managementContext?: ConnectionManagementContext) {
     const uniquePolicyIds = [...new Set(body.policyIds)];
     if (uniquePolicyIds.length !== body.policyIds.length) {
@@ -1650,6 +1669,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     await managementContext?.reauthorize();
     return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, companyId);
       const rows = await tx
         .select()
         .from(toolPolicies)
@@ -1670,6 +1690,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           receivedPolicyCount: uniquePolicyIds.length,
         });
       }
+      assertAgentReorderDoesNotRelaxRestrictivePolicies(
+        uniquePolicyIds.map((id) => byId.get(id)!),
+        managementContext,
+      );
 
       const now = new Date();
       await tx.execute(sql`UPDATE tool_policies
@@ -1737,26 +1761,38 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ) {
     assertSupportedGenericPolicyShape(body.policyType, body.conditions ?? null, body.config ?? null);
     await managementContext?.reauthorize();
-    const now = new Date();
-    const [policy] = await db
-      .insert(toolPolicies)
-      .values({
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, companyId);
+      await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(tx, {
         companyId,
-        name: body.name,
-        description: body.description ?? null,
         policyType: body.policyType,
-        priority: body.priority ?? 100,
         enabled: body.enabled ?? true,
+        priority: body.priority ?? 100,
         selectors: body.selectors ?? {},
-        conditions: body.conditions ?? null,
-        config: body.config ?? null,
-        createdByAgentId: actor?.agentId ?? null,
-        createdByUserId: actor?.userId ?? null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-    return policy;
+        managementContext,
+        actor,
+      });
+      const now = new Date();
+      const [policy] = await tx
+        .insert(toolPolicies)
+        .values({
+          companyId,
+          name: body.name,
+          description: body.description ?? null,
+          policyType: body.policyType,
+          priority: body.priority ?? 100,
+          enabled: body.enabled ?? true,
+          selectors: body.selectors ?? {},
+          conditions: body.conditions ?? null,
+          config: body.config ?? null,
+          createdByAgentId: actor?.agentId ?? null,
+          createdByUserId: actor?.userId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      return policy;
+    });
   }
 
   async function updatePolicy(input: {
@@ -1765,39 +1801,56 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     body: UpdateToolPolicy;
     managementContext?: ConnectionManagementContext;
   }) {
-    const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
-    const nextPolicyType = input.body.policyType ?? existing.policyType;
-    const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
-    const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
-    assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
     await input.managementContext?.reauthorize();
-    const now = new Date();
-    const [policy] = await db
-      .update(toolPolicies)
-      .set({
-        ...(input.body.name !== undefined ? { name: input.body.name } : {}),
-        ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
-        ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
-        ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
-        ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
-        ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
-        ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
-        ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
-        updatedAt: now,
-      })
-      .where(eq(toolPolicies.id, existing.id))
-      .returning();
-    return policy;
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, input.companyId);
+      const existing = await getGenericPolicyRow(tx as unknown as Db, input.companyId, input.policyId);
+      assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
+      const nextPolicyType = input.body.policyType ?? existing.policyType;
+      const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
+      const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
+      assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
+      await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(tx, {
+        companyId: input.companyId,
+        policyType: nextPolicyType,
+        enabled: input.body.enabled ?? existing.enabled,
+        priority: input.body.priority ?? existing.priority,
+        selectors: input.body.selectors !== undefined ? (input.body.selectors ?? {}) : existing.selectors,
+        excludePolicyId: existing.id,
+        managementContext: input.managementContext,
+      });
+      const now = new Date();
+      const [policy] = await tx
+        .update(toolPolicies)
+        .set({
+          ...(input.body.name !== undefined ? { name: input.body.name } : {}),
+          ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
+          ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
+          ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
+          ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
+          ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
+          ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
+          ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
+          updatedAt: now,
+        })
+        .where(eq(toolPolicies.id, existing.id))
+        .returning();
+      return policy;
+    });
   }
 
   async function deletePolicy(input: { companyId: string; policyId: string; managementContext?: ConnectionManagementContext }) {
-    const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
     await input.managementContext?.reauthorize();
-    const [deleted] = await db
-      .delete(toolPolicies)
-      .where(eq(toolPolicies.id, existing.id))
-      .returning();
-    return deleted;
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, input.companyId);
+      const existing = await getGenericPolicyRow(tx as unknown as Db, input.companyId, input.policyId);
+      assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
+      const [deleted] = await tx
+        .delete(toolPolicies)
+        .where(eq(toolPolicies.id, existing.id))
+        .returning();
+      return deleted;
+    });
   }
 
   async function loadCatalogEntry(
@@ -3104,6 +3157,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
+          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+            return decision(
+              "require_approval",
+              "requires_approval_policy",
+              "Low-trust executions require human approval before running write or destructive app tools.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
+            );
+          }
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction);
           }
@@ -3139,6 +3202,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
         if (policy.policyType === "allow") {
           if (ctx.lowTrust && blockedByConnectionInstall) continue;
+          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+            return decision(
+              "require_approval",
+              "requires_approval_policy",
+              "Low-trust executions require human approval before running write or destructive app tools.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
+            );
+          }
           return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
       }
@@ -3191,6 +3264,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
+      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+        return decision(
+          "require_approval",
+          "requires_approval_policy",
+          "Low-trust executions require human approval before running write or destructive app tools.",
+          effectiveProfileIds,
+          [],
+          { redactionPlan: redaction.redactionPlan },
+        );
+      }
       return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
     if (blockedByConnectionInstall) {
@@ -3202,6 +3285,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
+      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+        return decision(
+          "require_approval",
+          "requires_approval_policy",
+          "Low-trust executions require human approval before running write or destructive app tools.",
+          effectiveProfileIds,
+          [],
+          { redactionPlan: redaction.redactionPlan },
+        );
+      }
       return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 

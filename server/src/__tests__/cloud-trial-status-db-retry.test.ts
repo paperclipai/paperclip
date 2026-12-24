@@ -1,10 +1,24 @@
-import { describe, expect, it } from "vitest";
-import { agents, heartbeatRuns, instanceSettings, issues, toolConnections } from "@paperclipai/db";
-import { createCloudTrialKeyStore } from "../services/cloud-trial-key-store.js";
-import { getCompanyCloudTrialStatus } from "../services/cloud-trial-status.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agents,
+  heartbeatRuns,
+  issues,
+  pluginCompanySettings,
+  plugins,
+  toolConnections,
+} from "@paperclipai/db";
+import { createCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { createManagedTrialPluginEnv } from "./helpers/trial-inference-plugin-fixture.js";
 
 const companyId = "00000000-0000-0000-0000-000000000030";
 const agentId = "00000000-0000-0000-0000-000000000040";
+const pluginId = "00000000-0000-0000-0000-000000000050";
+const catalogKey = "managed-trial-provider";
+const pluginKey = "example.managed-trial-provider";
+
+let managedEnv: Record<string, string> = {};
+let cleanupManagedCatalog: (() => Promise<void>) | undefined;
 
 /**
  * The hosted failure: every resolved database address failed to connect, so
@@ -37,22 +51,33 @@ function trialAgentRow() {
 function fakeDb(options: {
   agentsReads: Array<() => Promise<unknown[]>>;
   runsReads: Array<() => Promise<unknown[]>>;
+  includePlugin?: boolean;
 }) {
   const calls = { agents: 0, runs: 0 };
+  const pluginRows =
+    options.includePlugin === false
+      ? []
+      : [
+          {
+            id: pluginId,
+            pluginKey,
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ];
   const db = {
     select: () => ({
       from: (table: unknown) => {
-        if (table === instanceSettings) {
-          const rows = [
-            {
-              id: "00000000-0000-0000-0000-000000000001",
-              singletonKey: "default",
-              general: {},
-              experimental: { enableCloudTrialInference: true },
-            },
-          ];
-          const result = Object.assign(Promise.resolve(rows), { limit: async () => rows });
-          return { limit: async () => rows, where: () => result };
+        if (table === plugins) {
+          return {
+            where: () => ({
+              orderBy: async () => pluginRows,
+            }),
+          };
+        }
+        if (table === pluginCompanySettings) {
+          return {
+            where: async () => [],
+          };
         }
         if (table === agents) {
           return {
@@ -92,23 +117,53 @@ function fakeDb(options: {
   return { db, calls };
 }
 
-function trialKeyStore() {
-  return createCloudTrialKeyStore({
-    env: {
-      PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-      PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-test-key",
-    },
+function createPluginController() {
+  const workerManager = {
+    isRunning: vi.fn((id: string) => id === pluginId),
+    getWorker: vi.fn((id: string) =>
+      id === pluginId
+        ? { supportedMethods: ["getTrialInferenceStatus", "resolveTrialInferenceCredentials"] }
+        : undefined,
+    ),
+    call: vi.fn(async (_id: string, method: string) => {
+      if (method === "getTrialInferenceStatus") {
+        return {
+          enabled: true,
+          exhausted: false,
+          model: "openrouter/openai/gpt-6-luna",
+          remainingBudgetUsd: 1.0,
+          limitUsd: 1.0,
+          usageUsd: 0,
+        };
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    }),
+  } as unknown as PluginWorkerManager;
+
+  return createCloudTrialInferenceController({
+    env: managedEnv,
+    workerManager,
   });
 }
 
-describe("getCompanyCloudTrialStatus database connection replay", () => {
+describe("getCompanyStatus database connection replay", () => {
+  beforeAll(async () => {
+    const catalog = await createManagedTrialPluginEnv(catalogKey, pluginKey);
+    managedEnv = catalog.env;
+    cleanupManagedCatalog = catalog.cleanup;
+  });
+
+  afterAll(async () => {
+    await cleanupManagedCatalog?.();
+  });
+
   it("replays the company agents read after a socket-level connect timeout", async () => {
     const { db, calls } = fakeDb({
       agentsReads: [() => Promise.reject(connectTimeoutQueryError()), async () => [trialAgentRow()]],
       runsReads: [async () => []],
     });
 
-    const status = await getCompanyCloudTrialStatus(db, companyId, trialKeyStore());
+    const status = await createPluginController().getCompanyStatus(db, companyId);
 
     expect(calls.agents).toBe(2);
     expect(status.enabled).toBe(true);
@@ -121,10 +176,27 @@ describe("getCompanyCloudTrialStatus database connection replay", () => {
       runsReads: [() => Promise.reject(connectTimeoutQueryError()), async () => []],
     });
 
-    const status = await getCompanyCloudTrialStatus(db, companyId, trialKeyStore());
+    const status = await createPluginController().getCompanyStatus(db, companyId);
 
     expect(calls.runs).toBe(2);
     expect(status.blockedRun).toBeNull();
+  });
+
+  it("replays the agents read when no trial inference plugin is active", async () => {
+    const { db, calls } = fakeDb({
+      agentsReads: [() => Promise.reject(connectTimeoutQueryError()), async () => [trialAgentRow()]],
+      runsReads: [async () => []],
+      includePlugin: false,
+    });
+
+    const status = await createCloudTrialInferenceController({ workerManager: null }).getCompanyStatus(
+      db,
+      companyId,
+    );
+
+    expect(calls.agents).toBe(2);
+    expect(status.enabled).toBe(false);
+    expect(status.status).toBe("disabled");
   });
 
   it("does not replay the agents read after a non-connection failure", async () => {
@@ -134,7 +206,7 @@ describe("getCompanyCloudTrialStatus database connection replay", () => {
       runsReads: [async () => []],
     });
 
-    await expect(getCompanyCloudTrialStatus(db, companyId, trialKeyStore())).rejects.toBe(failure);
+    await expect(createPluginController().getCompanyStatus(db, companyId)).rejects.toBe(failure);
     expect(calls.agents).toBe(1);
   });
 });
