@@ -109,6 +109,34 @@ describe("CoordinatorTaskViews redirect & view switching", () => {
     expect(container.querySelector('[data-testid="mock-coordinator-tasks"]')).not.toBeNull();
   });
 
+  it.each(["updated=7d", "updatedFrom=2026-01-01", "updatedTo=2026-01-31"])(
+    "redirects date-filtered /TST/issues?%s to ?view=all instead of Mine",
+    async (query) => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={[`/TST/issues?${query}`]}>
+              <Routes>
+                <Route
+                  path="/:companyPrefix/issues"
+                  element={
+                    <>
+                      <LocationDisplay />
+                      <CoordinatorTaskViews />
+                    </>
+                  }
+                />
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(container.querySelector('[data-testid="location"]')?.textContent).toBe(`/TST/issues?${query}&view=all`);
+      expect(container.querySelector('[data-testid="mock-coordinator-tasks"]')).not.toBeNull();
+    },
+  );
+
   it("redirects legacy ?view=inbox to ?view=mine without hook-order errors", async () => {
     await act(async () => {
       root.render(

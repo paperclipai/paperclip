@@ -146,6 +146,9 @@ describe("resolveStoredBareIssuesView & Mine route detection", () => {
     expect(isLikelyMineRoute("/ACME/issues", "?label=urgent", { storage: mineStorage })).toBe(false);
     expect(isLikelyMineRoute("/ACME/issues", "?sortField=updated", { storage: mineStorage })).toBe(false);
     expect(isLikelyMineRoute("/ACME/issues", "?sortDir=asc", { storage: mineStorage })).toBe(false);
+    expect(isLikelyMineRoute("/ACME/issues", "?updated=7d", { storage: mineStorage })).toBe(false);
+    expect(isLikelyMineRoute("/ACME/issues", "?updatedFrom=2026-01-01", { storage: mineStorage })).toBe(false);
+    expect(isLikelyMineRoute("/ACME/issues", "?updatedTo=2026-01-31", { storage: mineStorage })).toBe(false);
 
     // Switching from coordinator (where Mine was saved) to classic/organization or streamlined All must NOT report Mine.
     const switchedToClassic = makeStorage({

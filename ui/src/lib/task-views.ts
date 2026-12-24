@@ -148,6 +148,9 @@ export const ORGANIZATION_SCOPED_PARAMS = [
   "participantAgentId",
   "originKind",
   "q",
+  "updated",
+  "updatedFrom",
+  "updatedTo",
 ] as const;
 
 export const COORDINATOR_ORGANIZATION_SCOPED_PARAMS = [
