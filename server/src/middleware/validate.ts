@@ -13,7 +13,7 @@ export interface ValidateOptions {
 export function validate(schema: ZodSchema, options?: ValidateOptions) {
   return (req: Request, _res: Response, next: NextFunction) => {
     if (!options?.allowUnauthenticated && req.actor?.type === "none") {
-      throw unauthorized();
+      throw unauthorized("Authentication required");
     }
     req.body = schema.parse(req.body);
     next();
@@ -44,7 +44,7 @@ export function isExistingBranchSemanticsZodIssue(issue: Pick<ZodIssue, "path">)
 export function validateIssueMutationBody(schema: ZodSchema) {
   return (req: Request, _res: Response, next: NextFunction) => {
     if (req.actor?.type === "none") {
-      throw unauthorized();
+      throw unauthorized("Authentication required");
     }
     try {
       req.body = schema.parse(req.body);

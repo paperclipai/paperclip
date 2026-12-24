@@ -20,6 +20,7 @@ import {
   postgresJsOptions,
   resolveDatabaseClientOptions,
   runEventsDb,
+  withDedicatedDbConnection,
   type Db,
 } from "./client.js";
 
@@ -371,6 +372,23 @@ describe("createDb container pool wiring", () => {
     try {
       expect(db.$client.options.max).toBe(3);
       expect(db.$client.options.prepare).toBe(false);
+    } finally {
+      await db.$client.end();
+    }
+  });
+
+  it("disables idle_in_transaction_session_timeout on dedicated lock connections while keeping the pooled default", async () => {
+    const db = createDb("postgresql://runtime@localhost:5433/example");
+    try {
+      expect(db.$client.options.connection?.idle_in_transaction_session_timeout).toBe(
+        String(DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS),
+      );
+      await withDedicatedDbConnection(db, async (dedicated) => {
+        expect(dedicated.$client.options.connection?.application_name).toBe(
+          "paperclip-workspace-finalization-lock",
+        );
+        expect(dedicated.$client.options.connection?.idle_in_transaction_session_timeout).toBe("0");
+      });
     } finally {
       await db.$client.end();
     }

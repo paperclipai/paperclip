@@ -567,11 +567,11 @@ export function projectRoutes(db: Db) {
           const current = await projectToolContext(tx as unknown as Db, museActor, true, "Project", { includeExecutionInput: true });
           try {
             const execution = parseNativeExecutionInput(current.run.runnerProfileJson?.nativeExecutionInput);
-            const broker = museExternalAgents(tx as unknown as Db);
+            const broker = museExternalAgents(db);
             if (current.run.runtimeMode !== "native" || execution.schema !== "paperclip.native-execution-input.v8"
               || execution.binding.companyId !== actorCompanyId || execution.binding.agentId !== agentId
               || execution.binding.runId !== runId || execution.binding.issueId !== current.issue.id
-              || await broker.authorizingUserIdForBinding(execution.provider.binding) !== authorizingUserId) {
+              || await broker.authorizingUserIdForBinding(execution.provider.binding, { database: tx as unknown as Db }) !== authorizingUserId) {
               throw new Error("Muse internal tool authority mismatch");
             }
             await broker.assertRunAuthority(execution, tx as unknown as Db);

@@ -104,6 +104,8 @@ import { badRequest, forbidden, notFound, unauthorized, unprocessable } from "..
 import { logger } from "../middleware/logger.js";
 import {
   createPluginWebhookRateLimiter,
+  DEFAULT_PLUGIN_WEBHOOK_CLIENT_RATE_LIMIT_MAX_REQUESTS,
+  DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
   type PluginWebhookRateLimitOptions,
 } from "./plugin-webhook-rate-limit.js";
 
@@ -426,8 +428,10 @@ export interface PluginRouteJobDeps {
 export interface PluginRouteWebhookDeps {
   /** The worker manager for dispatching handleWebhook RPC calls. */
   workerManager: PluginWorkerManager;
-  /** Optional rate limit overrides for public webhook ingestion. */
+  /** Optional canonical per-endpoint rate limit overrides for public webhook ingestion. */
   rateLimit?: PluginWebhookRateLimitOptions;
+  /** Optional pre-DB per-client-IP rate limit overrides for public webhook ingestion. */
+  clientRateLimit?: PluginWebhookRateLimitOptions;
 }
 
 /**
@@ -568,6 +572,18 @@ export function pluginRoutes(
   });
   const issuesSvc = issueService(db);
   const webhookRateLimiter = createPluginWebhookRateLimiter(webhookDeps?.rateLimit);
+  const webhookClientRateLimiter = createPluginWebhookRateLimiter(
+    webhookDeps?.clientRateLimit ?? {
+      ...webhookDeps?.rateLimit,
+      maxRequests:
+        webhookDeps?.rateLimit?.maxRequests !== undefined
+          ? Math.max(1, Math.floor(webhookDeps.rateLimit.maxRequests) * 2)
+          : Math.max(
+              DEFAULT_PLUGIN_WEBHOOK_CLIENT_RATE_LIMIT_MAX_REQUESTS,
+              DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_REQUESTS * 2,
+            ),
+    },
+  );
   const configSyncQueues = new Map<string, Promise<void>>();
   function enqueueConfigSync(pluginId: string, run: () => Promise<void>): Promise<void> {
     const prev = configSyncQueues.get(pluginId) ?? Promise.resolve();
@@ -2839,9 +2855,9 @@ export function pluginRoutes(
 
     const { pluginId, endpointKey } = req.params;
     const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-    const rateDecision = webhookRateLimiter.consume(`${pluginId}:${endpointKey}:${clientIp}`);
-    if (!rateDecision.allowed) {
-      res.setHeader("Retry-After", String(rateDecision.retryAfterSeconds));
+    const clientRateDecision = webhookClientRateLimiter.consume(clientIp);
+    if (!clientRateDecision.allowed) {
+      res.setHeader("Retry-After", String(clientRateDecision.retryAfterSeconds));
       res.status(429).json({ error: "Webhook rate limit exceeded" });
       return;
     }
@@ -2885,6 +2901,15 @@ export function pluginRoutes(
       res.status(404).json({
         error: `Webhook endpoint '${endpointKey}' is not declared by this plugin`,
       });
+      return;
+    }
+
+    const endpointRateDecision = webhookRateLimiter.consume(
+      `${plugin.id}:${webhookDecl.endpointKey}:${clientIp}`,
+    );
+    if (!endpointRateDecision.allowed) {
+      res.setHeader("Retry-After", String(endpointRateDecision.retryAfterSeconds));
+      res.status(429).json({ error: "Webhook rate limit exceeded" });
       return;
     }
 

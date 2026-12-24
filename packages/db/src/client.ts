@@ -789,7 +789,13 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     const validDirectUrl = parseNonPooledPostgresUrl(resolved.directConnectionUrl);
     const dedicatedUrl = validDirectUrl ?? url;
     const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(dedicatedUrl, {
-      ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+      ...resolved,
+      maxConnections: 1,
+      applicationName: "paperclip-workspace-finalization-lock",
+      // Dedicated lock transactions legitimately stay idle in transaction across
+      // long external steps (such as restore-point uploads), so disable the
+      // pooled idle-in-transaction cutoff on these connections.
+      idleInTransactionSessionTimeoutMs: 0,
     }, db, set), resolved, validDirectUrl !== null);
     dedicatedConnectionSets.set(db, set);
     trackClientEnd(db, timeoutSeconds => Promise.all([

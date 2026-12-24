@@ -6,6 +6,7 @@ export interface PluginWebhookRateLimitOptions {
 }
 
 export const DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_REQUESTS = 60;
+export const DEFAULT_PLUGIN_WEBHOOK_CLIENT_RATE_LIMIT_MAX_REQUESTS = 120;
 export const DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_WINDOW_MS = 60_000;
 export const DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_TRACKED_KEYS = 10_000;
 
@@ -19,9 +20,10 @@ interface Bucket {
 }
 
 /**
- * Bounded per-key fixed-window rate limiter for public plugin webhook ingress.
- * Evicts expired entries before capping tracked keys so spoofed client IPs
- * cannot grow memory unboundedly.
+ * Bounded O(1) per-key fixed-window rate limiter for public plugin webhook
+ * ingress. Because every bucket shares the same fixed windowMs and renewed
+ * keys are reinserted at the tail, the front of the Map is always the oldest
+ * (and earliest-expiring) entry, so capping capacity evicts in O(1) time.
  */
 export function createPluginWebhookRateLimiter(
   options: PluginWebhookRateLimitOptions = {},
@@ -48,14 +50,8 @@ export function createPluginWebhookRateLimiter(
       if (!existing || current - existing.windowStart >= windowMs) {
         if (existing) buckets.delete(key);
         if (buckets.size >= maxTrackedKeys) {
-          for (const [entryKey, entry] of buckets) {
-            if (current - entry.windowStart >= windowMs) {
-              buckets.delete(entryKey);
-            }
-          }
-          while (buckets.size >= maxTrackedKeys) {
-            const oldestKey = buckets.keys().next().value;
-            if (oldestKey === undefined) break;
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey !== undefined) {
             buckets.delete(oldestKey);
           }
         }

@@ -4,6 +4,7 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb, pluginWebhookDeliveries, plugins } from "@paperclipai/db";
 import { pluginRoutes, pluginWebhookJsonbValue } from "../routes/plugins.js";
+import { createPluginWebhookRateLimiter } from "../routes/plugin-webhook-rate-limit.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -21,6 +22,29 @@ describe("pluginWebhookJsonbValue", () => {
     expect(pluginWebhookJsonbValue({ path: "C:\\u0000", both: "\\\u0000" })).toEqual({ path: "C:\\u0000", both: "\\" });
     const clean = { a: "b", c: [1, null] };
     expect(pluginWebhookJsonbValue(clean)).toBe(clean);
+  });
+});
+
+describe("createPluginWebhookRateLimiter", () => {
+  it("caps tracked keys in O(1) by evicting the oldest entry", () => {
+    let clock = 1_000;
+    const limiter = createPluginWebhookRateLimiter({
+      maxRequests: 1,
+      windowMs: 60_000,
+      maxTrackedKeys: 2,
+      now: () => clock,
+    });
+
+    expect(limiter.consume("a")).toEqual({ allowed: true });
+    clock += 100;
+    expect(limiter.consume("b")).toEqual({ allowed: true });
+    expect(limiter.consume("b").allowed).toBe(false);
+
+    // Adding a third key evicts the oldest entry ("a") while keeping "b".
+    clock += 100;
+    expect(limiter.consume("c")).toEqual({ allowed: true });
+    expect(limiter.consume("b").allowed).toBe(false);
+    expect(limiter.consume("a")).toEqual({ allowed: true });
   });
 });
 
@@ -64,10 +88,13 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
       status: "ready",
       installOrder: 1,
     } as never);
-    return id;
+    return { id, key };
   }
 
-  function app(rateLimit?: { maxRequests?: number; windowMs?: number; maxTrackedKeys?: number }) {
+  function app(
+    rateLimit?: { maxRequests?: number; windowMs?: number; maxTrackedKeys?: number },
+    clientRateLimit?: { maxRequests?: number; windowMs?: number; maxTrackedKeys?: number },
+  ) {
     const a = express();
     a.use(express.json({ verify: (req, _res, buf) => { (req as unknown as { rawBody: Buffer }).rawBody = buf; } }));
     a.use(
@@ -75,13 +102,14 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
       pluginRoutes(db, {} as never, undefined, {
         workerManager: { call: workerCall },
         ...(rateLimit ? { rateLimit } : {}),
+        ...(clientRateLimit ? { clientRateLimit } : {}),
       } as never),
     );
     return a;
   }
 
   it("records a delivery whose body holds NUL and an unpaired surrogate, and passes the body to the worker as sent", async () => {
-    const id = await seedPlugin();
+    const { id } = await seedPlugin();
     const body = '{"text":"a\\u0000b","bad\\u0000key":"\\ud800"}';
     const res = await request(app())
       .post(`/api/plugins/${id}/webhooks/hook`)
@@ -99,7 +127,7 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
   });
 
   it("redacts sensitive headers and caps stored payloads while forwarding raw values to the worker", async () => {
-    const id = await seedPlugin();
+    const { id } = await seedPlugin();
     const expandedNumbers = Array.from({ length: 7000 }, () => 1e9);
     const body = JSON.stringify({ data: expandedNumbers }).replace(/1000000000/g, "1e9");
     expect(Buffer.byteLength(body, "utf-8")).toBeLessThan(64 * 1024);
@@ -142,7 +170,7 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
   });
 
   it("does not persist delivery rows when handleWebhook rejects an unverified request", async () => {
-    const id = await seedPlugin();
+    const { id } = await seedPlugin();
     workerCall.mockRejectedValueOnce(new Error("Invalid webhook signature"));
     const res = await request(app())
       .post(`/api/plugins/${id}/webhooks/hook`)
@@ -155,24 +183,46 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
     expect(rows).toHaveLength(0);
   });
 
-  it("rate limits excessive webhook traffic before invoking the worker or database", async () => {
-    const id = await seedPlugin();
-    const limitedApp = app({ maxRequests: 2, windowMs: 60_000 });
-    for (let i = 0; i < 2; i += 1) {
-      const ok = await request(limitedApp)
-        .post(`/api/plugins/${id}/webhooks/hook`)
-        .set("Content-Type", "application/json")
-        .send({ seq: i });
-      expect(ok.status).toBe(200);
-    }
-    const limited = await request(limitedApp)
+  it("rate limits excessive webhook traffic across alternate pluginId spellings and blocks path-spray floods before DB work", async () => {
+    const { id, key } = await seedPlugin();
+    const limitedApp = app({ maxRequests: 2, windowMs: 60_000 }, { maxRequests: 10, windowMs: 60_000 });
+
+    const first = await request(limitedApp)
       .post(`/api/plugins/${id}/webhooks/hook`)
       .set("Content-Type", "application/json")
+      .send({ seq: 1 });
+    expect(first.status).toBe(200);
+
+    const secondViaUppercaseUuid = await request(limitedApp)
+      .post(`/api/plugins/${id.toUpperCase()}/webhooks/hook`)
+      .set("Content-Type", "application/json")
+      .send({ seq: 2 });
+    expect(secondViaUppercaseUuid.status).toBe(200);
+
+    // Same canonical plugin via pluginKey shares the canonical endpoint bucket.
+    const thirdViaPluginKey = await request(limitedApp)
+      .post(`/api/plugins/${key}/webhooks/hook`)
+      .set("Content-Type", "application/json")
       .send({ seq: 3 });
-    expect(limited.status).toBe(429);
-    expect(Number(limited.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    expect(thirdViaPluginKey.status).toBe(429);
+    expect(Number(thirdViaPluginKey.headers["retry-after"])).toBeGreaterThanOrEqual(1);
     expect(workerCall).toHaveBeenCalledTimes(2);
     const rows = await db.select().from(pluginWebhookDeliveries);
     expect(rows).toHaveLength(2);
+
+    // Varying unknown pluginId / endpointKey paths still hit the pre-DB per-IP cap.
+    const ipLimitedApp = app({ maxRequests: 10, windowMs: 60_000 }, { maxRequests: 2, windowMs: 60_000 });
+    const spray1 = await request(ipLimitedApp).post("/api/plugins/unknown-a/webhooks/hook-1").send({});
+    const spray2 = await request(ipLimitedApp).post("/api/plugins/unknown-b/webhooks/hook-2").send({});
+    expect(spray1.status).toBe(404);
+    expect(spray2.status).toBe(404);
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      const spray3 = await request(ipLimitedApp).post("/api/plugins/unknown-c/webhooks/hook-3").send({});
+      expect(spray3.status).toBe(429);
+      expect(selectSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
+    }
   });
 });
