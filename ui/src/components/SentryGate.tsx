@@ -27,11 +27,12 @@ export function SentryGate() {
   const overlaySlotsResult = usePluginSlots({
     slotTypes: ["appShellOverlay"],
   });
+  const slotsPending = overlaySlotsResult?.isLoading === true;
   const handledByPlugin =
     !overlaySlotsResult?.errorMessage &&
     (overlaySlotsResult?.slots ?? []).some((slot) => slot.id === "cloud-observability");
 
-  const dsn = handledByPlugin ? null : session?.sentryDsn;
+  const dsn = slotsPending || handledByPlugin ? null : session?.sentryDsn;
   const environment = session?.sentryEnvironment ?? undefined;
 
   useEffect(() => {

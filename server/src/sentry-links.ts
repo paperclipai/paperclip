@@ -1,22 +1,13 @@
-import type { TaskCreationProvenance } from "./services/task-creation-provenance.js";
+import {
+  getRegisteredServerErrorReporter,
+  type ServerErrorRunLinks,
+  type ServerErrorRunLinkResolver,
+  type ServerErrorRunReference,
+} from "./error-reporter.js";
 
-export interface SentryRunReference {
-  runId: string;
-  companyId?: string;
-  agentId?: string;
-  includeCreationProvenance?: boolean;
-}
-
-export interface SentryRunLinks {
-  companyId: string;
-  companyPrefix: string;
-  agentId: string;
-  taskId: string | null;
-  taskIdentifier: string | null;
-  creationProvenance?: TaskCreationProvenance;
-}
-
-export type SentryRunLinkResolver = (reference: SentryRunReference) => Promise<SentryRunLinks | null>;
+export type SentryRunReference = ServerErrorRunReference;
+export type SentryRunLinks = ServerErrorRunLinks;
+export type SentryRunLinkResolver = ServerErrorRunLinkResolver;
 
 interface LinkableEvent {
   tags?: Record<string, string | number | boolean | bigint | symbol | null | undefined>;
@@ -31,6 +22,14 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /** The database is supplied after startup; no run identity lives on an SDK scope. */
 export function setSentryRunLinkResolver(resolver: SentryRunLinkResolver | null) {
   resolveRunLinks = resolver;
+  const external = getRegisteredServerErrorReporter();
+  if (!external?.setRunLinkResolver) return;
+  try {
+    external.setRunLinkResolver(resolver);
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error("[paperclip] External error reporter setRunLinkResolver failed", err);
+  }
 }
 
 /** Enrich only events already associated with a run. Never read a request URL or body. */

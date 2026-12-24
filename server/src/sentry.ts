@@ -71,15 +71,18 @@
 // `instrumentation.ts`.
 
 import os from "node:os";
-import type { HeartbeatRunStatus } from "@paperclipai/shared";
 import { AdapterStopTimeoutError } from "./services/adapter-stop-timeout.js";
 import { SecretSensitiveRequestError } from "./middleware/secret-sensitive-request-error.js";
 import { storageFailureDiagnosticsFor } from "./storage/failure-diagnostics.js";
 import { oauthProviderFailureDiagnosticsFor } from "./services/tool-access/oauth/provider-failure-diagnostics.js";
 import { directoryMergeLockTimeoutDiagnosticsFor } from "@paperclipai/adapter-utils/directory-merge-lock-diagnostics";
-import type { RunFailureDiagnostics } from "./services/run-failure-diagnostics.js";
 import { readBuildCommit } from "./build-commit.js";
 import { checkExactPeerVersions } from "./peer-version-check.js";
+import {
+  getRegisteredServerErrorReporter,
+  type ServerRunFailureEvent,
+  type ServerTaskInterruptionFailureEvent,
+} from "./error-reporter.js";
 import { resolveSentryDsns } from "./sentry-dsn.js";
 import { readRunFailureReportingMode } from "./sentry-run-failure-policy.js";
 import { addSentryRunLinks, type SentryRunReference } from "./sentry-links.js";
@@ -87,7 +90,10 @@ import { addDynamicImportProvenance, type ProvenanceHint } from "./sentry-dynami
 import { redactSensitiveText } from "./redaction.js";
 import { redactCredentialQueryParameters, stripSecretBearingUrlParts } from "./credential-names.js";
 
-const { backend: dsn, legacyFallbackUsed } = resolveSentryDsns();
+const externalReporterAtLoad = getRegisteredServerErrorReporter();
+const { backend: dsn, legacyFallbackUsed } = externalReporterAtLoad
+  ? { backend: null, legacyFallbackUsed: false }
+  : resolveSentryDsns();
 
 if (legacyFallbackUsed) {
   // eslint-disable-next-line no-console
@@ -122,7 +128,14 @@ let shutdownPromise: Promise<void> | null = null;
  * until ready — but `index.ts` awaits it at startup so the first real error
  * has a live client.
  */
-export const sentryReady: Promise<void> = dsn ? bootstrapSentry(dsn) : Promise.resolve();
+export const sentryReady: Promise<void> = externalReporterAtLoad
+  ? Promise.resolve(externalReporterAtLoad.ready).catch((err) => {
+      // eslint-disable-next-line no-console
+      console.warn("[paperclip] External error reporter ready promise rejected; continuing.", err);
+    })
+  : dsn
+    ? bootstrapSentry(dsn)
+    : Promise.resolve();
 
 /**
  * Report an error to Sentry. A no-op before the gate opens, when the gate
@@ -130,6 +143,16 @@ export const sentryReady: Promise<void> = dsn ? bootstrapSentry(dsn) : Promise.r
  * failed. Never throws — observability must not change control flow.
  */
 export function captureException(error: unknown, reference?: SentryRunReference): void {
+  const external = getRegisteredServerErrorReporter();
+  if (external) {
+    try {
+      external.captureException(error, reference);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[paperclip] External error reporter captureException failed", err);
+    }
+    return;
+  }
   if (!sentryHandle) return;
   try {
     const tags = reference ? {
@@ -214,29 +237,7 @@ export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
  * The diagnostic values `captureRunFailure` sends with a terminal-failure
  * event. `errorCode` is `null` when the run holds no error code.
  */
-export interface RunFailureEvent {
-  taskId: string | null;
-  companyId?: string;
-  agentId?: string;
-  /** The `heartbeat_runs` row id. */
-  runId: string;
-  /** The redacted error message. */
-  errorMessage: string;
-  /** The run's error code, or `null` when the run holds none. */
-  errorCode: string | null;
-  /** The agent's adapter type, or `"unknown"` when the agent row is absent. */
-  agentAdapter: string;
-  /** The run status that triggered this report. */
-  runStatus: HeartbeatRunStatus;
-  failureSource?: "task_interruption";
-  /** A task-state event's observed run error code. It is a tag, not a fingerprint part. */
-  runErrorCode?: string | null;
-  /** Bounded, redacted diagnostics selected by the run failure reporter. */
-  diagnostics?: RunFailureDiagnostics;
-  /** Recorded process exit evidence, when available. Validated before capture. */
-  exitCode?: number | null;
-  signal?: string | null;
-}
+export type RunFailureEvent = ServerRunFailureEvent;
 
 function normalizeRunExitCode(value: unknown): number | null {
   // Match the persisted PostgreSQL integer. Do not coerce adapter-supplied text.
@@ -264,6 +265,17 @@ function normalizeRunSignal(value: unknown): string | null {
  *
  */
 export function captureRunFailure(event: RunFailureEvent): boolean {
+  const external = getRegisteredServerErrorReporter();
+  if (external) {
+    if (!external.captureRunFailure) return false;
+    try {
+      return Boolean(external.captureRunFailure(event));
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[paperclip] External error reporter captureRunFailure failed", err);
+      return false;
+    }
+  }
   return captureRunFailureEvent(event) !== null;
 }
 
@@ -417,8 +429,18 @@ function confirmTaskInterruptionDelivery(eventId: string | undefined, statusCode
   }
 }
 
-export function captureTaskInterruptionFailure(event: Pick<RunFailureEvent,
-  "companyId" | "agentId" | "taskId" | "runId" | "runStatus" | "agentAdapter" | "runErrorCode"> & { intentId: string | null }): void {
+export function captureTaskInterruptionFailure(event: ServerTaskInterruptionFailureEvent): void {
+  const external = getRegisteredServerErrorReporter();
+  if (external) {
+    if (!external.captureTaskInterruptionFailure) return;
+    try {
+      external.captureTaskInterruptionFailure(event);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[paperclip] External error reporter captureTaskInterruptionFailure failed", err);
+    }
+    return;
+  }
   const key = JSON.stringify([event.companyId, event.taskId, event.runId, event.intentId]);
   if (reportedTaskInterruptions.has(key)) return;
   const now = Date.now();
@@ -454,6 +476,15 @@ export function captureTaskInterruptionFailure(event: Pick<RunFailureEvent,
 export function shutdownSentry(): Promise<void> {
   shutdownPromise ??= (async () => {
     await sentryReady;
+    const external = getRegisteredServerErrorReporter();
+    if (external?.flush) {
+      try {
+        await external.flush(5_000);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error("[paperclip] External error reporter flush failed", err);
+      }
+    }
     if (!sentryHandle) return;
     try {
       // Awaiting matters: the client flushes buffered events to Sentry

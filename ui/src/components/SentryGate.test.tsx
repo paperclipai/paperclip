@@ -8,11 +8,16 @@ import { queryKeys } from "@/lib/queryKeys";
 import { SentryGate } from "./SentryGate";
 
 const getSessionMock = vi.hoisted(() => vi.fn());
+const usePluginSlotsMock = vi.hoisted(() => vi.fn());
 const initBrowserErrorMonitoringMock = vi.hoisted(() => vi.fn(async (_dsn: string, _environment?: string) => {}));
 const teardownBrowserErrorMonitoringMock = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("@/api/auth", () => ({
   authApi: { getSession: () => getSessionMock() },
+}));
+
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: (...args: unknown[]) => usePluginSlotsMock(...args),
 }));
 
 vi.mock("@/lib/sentry", () => ({
@@ -38,6 +43,11 @@ describe("SentryGate", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    usePluginSlotsMock.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      errorMessage: null,
+    });
   });
 
   afterEach(() => {
@@ -186,5 +196,76 @@ describe("SentryGate", () => {
     root.unmount();
 
     expect(teardownBrowserErrorMonitoringMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses fallback Sentry initialization when the cloud-observability slot is active", async () => {
+    usePluginSlotsMock.mockReturnValue({
+      slots: [{ id: "cloud-observability", type: "appShellOverlay" }],
+      isLoading: false,
+      errorMessage: null,
+    });
+    getSessionMock.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "a@b.com", name: "Jane", image: null },
+      sentryDsn: "https://public@o0.ingest.sentry.io/1",
+    });
+
+    const root = await renderGate();
+
+    expect(initBrowserErrorMonitoringMock).not.toHaveBeenCalled();
+    root.unmount();
+  });
+
+  it("waits while appShellOverlay slots are loading before opening fallback Sentry", async () => {
+    usePluginSlotsMock.mockReturnValue({
+      slots: [],
+      isLoading: true,
+      errorMessage: null,
+    });
+    getSessionMock.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "a@b.com", name: "Jane", image: null },
+      sentryDsn: "https://public@o0.ingest.sentry.io/1",
+    });
+
+    const root = await renderGate();
+    expect(initBrowserErrorMonitoringMock).not.toHaveBeenCalled();
+
+    usePluginSlotsMock.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      errorMessage: null,
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <SentryGate />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledTimes(1);
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledWith("https://public@o0.ingest.sentry.io/1", undefined);
+    root.unmount();
+  });
+
+  it("fails open to fallback Sentry when appShellOverlay slot loading errors", async () => {
+    usePluginSlotsMock.mockReturnValue({
+      slots: [{ id: "cloud-observability", type: "appShellOverlay" }],
+      isLoading: false,
+      errorMessage: "Failed to load plugin contributions",
+    });
+    getSessionMock.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "a@b.com", name: "Jane", image: null },
+      sentryDsn: "https://public@o0.ingest.sentry.io/1",
+    });
+
+    const root = await renderGate();
+
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledTimes(1);
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledWith("https://public@o0.ingest.sentry.io/1", undefined);
+    root.unmount();
   });
 });
