@@ -2775,7 +2775,7 @@ export function accessRoutes(
   router.post(
     "/cli-auth/challenges",
     limitCliAuth(cliAuthCreateRateLimiter),
-    validate(createCliAuthChallengeBodySchema),
+    validate(createCliAuthChallengeBodySchema, { allowUnauthenticated: true }),
     async (req, res) => {
       const created = await boardAuth.createCliAuthChallenge(req.body);
       const approvalPath = buildCliAuthApprovalPath(
@@ -2909,7 +2909,7 @@ export function accessRoutes(
 
   router.post(
     "/cli-auth/challenges/:id/cancel",
-    validate(resolveCliAuthChallengeSchema),
+    validate(resolveCliAuthChallengeSchema, { allowUnauthenticated: true }),
     async (req, res) => {
       const id = (req.params.id as string).trim();
       if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
@@ -3831,7 +3831,7 @@ export function accessRoutes(
 
   router.post(
     "/invites/:token/accept",
-    validate(acceptInviteSchema),
+    validate(acceptInviteSchema, { allowUnauthenticated: true }),
     async (req, res) => {
       const token = (req.params.token as string).trim();
       if (!token) throw notFound("Invite not found");
@@ -4588,7 +4588,7 @@ export function accessRoutes(
 
   router.post(
     "/join-requests/:requestId/claim-api-key",
-    validate(claimJoinRequestApiKeySchema),
+    validate(claimJoinRequestApiKeySchema, { allowUnauthenticated: true }),
     async (req, res) => {
       assertSupportSessionMayMintCredentials(req.actor);
       const requestId = req.params.requestId as string;
