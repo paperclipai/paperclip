@@ -43,12 +43,12 @@ export interface FeatureCatalogEntry {
 
 export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalogEntry> = {
   enableEnvironments: {
-    title: "Environments",
+    title: "Environments (Deprecated)",
     description:
-      "Show environment management in company settings and allow project and agent environment assignment controls.",
+      "Compatibility-only key retained for older stored settings and managed configs. Environments are always enabled.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableAiConnectionRouters: {
     title: "AI connection routers",
@@ -56,14 +56,11 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed", cloudDefault: false, selfHostedDefault: false,
   },
   enableNativeRunner: {
-    title: "Paperclip Runner",
+    title: "Paperclip Runner (Deprecated)",
     description:
-      "Allow explicitly configured local Codex, OpenCode, and qualified ACPX agents to use the experimental Rust Paperclip Runner, including authenticated sandbox ingress when required. Onboarding remains on legacy adapters.",
+      "Compatibility-only key retained for older stored settings and managed configs. Paperclip Runner is always enabled.",
     tier: "managed",
-    cloudDefault: false,
-    // On by default for self-hosted instances. Requires a Rust toolchain (or
-    // PAPERCLIP_RUNNER_BINARY) for `pnpm dev`, which builds runnerd whenever
-    // this is on.
+    cloudDefault: true,
     selfHostedDefault: true,
   },
   enableManagedSandboxOnly: {
@@ -105,9 +102,9 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: true,
   },
   enableStreamlinedUi: {
-    title: "Streamlined UI",
+    title: "Streamlined UI (compatibility)",
     description:
-      "Use the streamlined application shell, shared task collections, focused task detail layout, contextual navigation, and simplified main sidebar.",
+      "Deprecated compatibility key. Streamlined UI is always enabled; stored and managed values are ignored.",
     tier: "preference",
     cloudDefault: true,
     selfHostedDefault: true,
@@ -145,7 +142,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   },
   enableGrokBot: {
     title: "Grok Bot",
-    description: "Connect an existing Grok Bot as an experimental Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",
+    description: "Connect an existing Grok Bot as a Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -164,11 +161,11 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableMemoryConnectors: {
-    title: "Memory connectors",
-    description: "Show experimental Mem0, Zep, Supermemory, Cognee, and Honcho setup. Existing connections keep running when hidden.",
+    title: "Memory connectors (compatibility)",
+    description: "Deprecated compatibility key. Memory connectors are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enablePaperclipNotebook: {
     title: "Paperclip Notebook",
@@ -184,6 +181,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableDreamdataConnector: {
+    title: "Dreamdata connector (compatibility)",
+    description: "Deprecated compatibility key. The Dreamdata connector is always enabled; stored and managed values are ignored.",
+    tier: "managed",
+    cloudDefault: true,
+    selfHostedDefault: true,
+  },
   enableGoogleWorkspaceSelfManagedConnector: {
     title: "Google Workspace Paperclip Closed Beta",
     description: "Show and allow the self-managed Google Workspace Closed Beta connector using your own Google OAuth client while Paperclip's official Google connector is in review.",
@@ -197,6 +201,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: true,
+  },
+  enableAzureFoundry: {
+    title: "Azure Foundry",
+    description:
+      "Show Microsoft Foundry project connections in Onboarding and Connectors, allow hiring custom Foundry agents, and enable Azure Foundry Hosted Agents and BYO AKS sandbox environments.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
   },
   enableMcpAggregators: {
     title: "MCP aggregators (compatibility)",
@@ -268,9 +280,9 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableStatusCards: {
-    title: "Status Cards",
+    title: "Status Cards (compatibility)",
     description:
-      "Enable the experimental shared status-card board, update engine, and gated API.",
+      "Deprecated compatibility key. Status Cards have been removed; stored and managed values are ignored.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -292,12 +304,12 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableExternalObjects: {
-    title: "External Objects",
+    title: "External Objects (compatibility)",
     description:
-      "Detect external URLs in issues and show resolved status for pull requests, tickets, and other referenced work objects.",
+      "Deprecated compatibility key. External Objects are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableSmokeLab: {
     title: "Smoke Lab",
@@ -323,33 +335,41 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableSummaries: {
-    title: "Summaries",
+    title: "Summaries (compatibility)",
     description:
-      "Show Summarizer-generated status slots on project and workspace pages, with on-demand refresh and revision history.",
+      "Deprecated compatibility key. Summaries have been removed; stored and managed values are ignored.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
   },
   enableDecisions: {
-    title: "Decisions",
+    title: "Decisions (compatibility)",
     description:
-      "Show the Decisions item in the main sidebar — the attention home that surfaces tasks awaiting input.",
+      "Deprecated compatibility key. The Decisions sidebar link is retired; stored values are ignored.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
   },
   enableInteractiveDecisionViews: {
-    title: "Interactive Decision Views",
+    title: "Interactive Decision Views (compatibility)",
     description:
-      "Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled.",
+      "Deprecated compatibility key. Interactive Decision Views are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableFastResponses: {
-    title: "Experimental fast responses",
+    title: "Fast responses (compatibility)",
     description:
-      "Allow short acknowledgements while agents begin work. Configure them in Settings → Connections.",
+      "Deprecated compatibility key. Fast responses are always enabled; stored and managed values are ignored.",
+    tier: "managed",
+    cloudDefault: true,
+    selfHostedDefault: true,
+  },
+  enableDecisionPrioritization: {
+    title: "Personalized Decisions Prioritization",
+    description:
+      "Prioritize /decisions for each user using a daily learned preference profile and the company Decision Model. Requires a Decision Model in Settings → Connections.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -444,7 +464,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableRunnerPreviewIngress: {
     title: "Runner Preview Ingress (Deprecated)",
     description:
-      "Compatibility-only key retained for older managed configs. Runner ingress follows the Paperclip Runner setting.",
+      "Compatibility-only key retained for older managed configs. Runner ingress is always enabled with Paperclip Runner.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -457,18 +477,18 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
-  enableFirstTaskPlanProposal: {
-    title: "First task: propose with a plan document",
-    description:
-      "When the user's first request is a single task, the chief of staff writes a short plan document and a checkbox card instead of a one-card confirmation. Applies to organizations created after the toggle is flipped.",
-    tier: "preference",
-    cloudDefault: false,
-    selfHostedDefault: false,
-  },
   enableCloudTrialInference: {
     title: "Cloud starter inference",
     description:
       "Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableCodeMode: {
+    title: "Code Mode",
+    description:
+      "Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

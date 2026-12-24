@@ -1,3 +1,4 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -54,6 +55,36 @@ function gitCacheExpirationRemovedWorkspace(workspace: Parameters<typeof readGit
   const expiration = parseObject(workspace.metadata?.gitCacheExpiration);
   return expiration.schema === "paperclip.git-cache-expiration.v1" && expiration.workspaceRemoved === true
     && Number.isSafeInteger(expiration.generation) && expiration.generation === workspace.metadata?.lifecycleGeneration;
+}
+
+function shouldReopenClosedBoundExecutionWorkspace(
+  workspace: ExecutionWorkspace,
+  issueId: string,
+): boolean {
+  if (workspace.status !== "archived" && workspace.status !== "cleanup_failed") {
+    return false;
+  }
+  if (
+    gitCacheExpirationRemovedWorkspace(
+      workspace as Parameters<typeof readGitCacheExpiration>[0],
+    ) ||
+    readTaskDirectoryRetention(workspace) !== null
+  ) {
+    return true;
+  }
+  if (workspace.sourceIssueId !== issueId) {
+    return false;
+  }
+  if (workspace.cleanupReason?.startsWith("issue_terminal") === true) {
+    return true;
+  }
+  return (
+    workspace.providerType === "plugin" &&
+    workspace.mode === "isolated_workspace" &&
+    workspace.cleanupReason === null &&
+    workspace.metadata?.workspaceProviderRetired !== true &&
+    !workspace.metadata?.workspaceProviderRemoval
+  );
 }
 
 export async function resolveSshAuthenticationBeforeRouting(input: {
@@ -136,15 +167,9 @@ export function applyConcurrentWorkspaceNoteToContext(
   context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
     context.paperclipTaskMarkdownAssignment,
   );
-  if (typeof context.paperclipTaskMarkdownCompact === "string") {
-    context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(
-      context.paperclipTaskMarkdownCompact,
-    );
-  }
-  if (typeof context.paperclipTaskMarkdownAssignmentCompact === "string") {
-    context.paperclipTaskMarkdownAssignmentCompact = appendConcurrentWorkspaceNote(
-      context.paperclipTaskMarkdownAssignmentCompact,
-    );
+  for (const key of RENDERED_TASK_MARKDOWN_KEYS) {
+    if (key === "paperclipTaskMarkdown" || key === "paperclipTaskMarkdownAssignment") continue;
+    if (typeof context[key] === "string") context[key] = appendConcurrentWorkspaceNote(context[key]);
   }
 }
 
@@ -187,7 +212,8 @@ export async function executeParallelTaskAndEnvironmentPreparation<
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
   let concurrentWorkspaceNote: string | null = null;
   const { run, agent } = input;
-  const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
+  const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
+  let boundSourceWorkspace = input.task.boundSourceWorkspace;
   let taskWorkspaceIntent = input.task.taskWorkspaceIntent;
   const {
     trustPreset, requestedExecutionWorkspaceMode, isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
@@ -312,7 +338,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   };
   const executionForcedToKubernetes =
     isExecutionForcedToKubernetes(executionPolicy);
-  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
+  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy, providerApiPlacement.provider);
   let selectedEnvironmentId = environmentResolution.environmentId;
   let kubernetesEnvironment: Awaited<ReturnType<typeof environmentsSvc.findKubernetesEnvironment>> = null;
   if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
@@ -451,11 +477,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   }
   if (existingExecutionWorkspace && issueId && !controllerOnly && !fresh
     && existingExecutionWorkspace.id === readNonEmptyString(issueRef?.executionWorkspaceId)
-    && (existingExecutionWorkspace.status === "archived" || existingExecutionWorkspace.status === "cleanup_failed")
-    && (gitCacheExpirationRemovedWorkspace(existingExecutionWorkspace as Parameters<typeof readGitCacheExpiration>[0])
-      || readTaskDirectoryRetention(existingExecutionWorkspace) !== null
-      || (existingExecutionWorkspace.sourceIssueId === issueId
-        && existingExecutionWorkspace.cleanupReason?.startsWith("issue_terminal") === true))) {
+    && shouldReopenClosedBoundExecutionWorkspace(existingExecutionWorkspace, issueId)) {
     const [boundIssue] = await db.select({ id: issues.id, companyId: issues.companyId, projectId: issues.projectId })
       .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)));
     if (!boundIssue) throw new Error("Execution workspace issue is unavailable");
@@ -467,7 +489,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       authorizationActor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_jwt", runId: run.id,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
     });
-    if (!reopened.ok) throw new Error(reopened.message);
+    if (!reopened.ok) throw new Error(reopened.message, { cause: reopened.cause });
     if (reopened.reopened) {
       await executionWorkspacesSvc.clearReopenPendingConsumptionForUnconsumedReopen({
         workspaceId: existingExecutionWorkspace.id, issue: boundIssue, actor, expectedGeneration: reopened.generation,
@@ -484,6 +506,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       if (taskWorkspaceIntent?.selection.kind === "existing" && taskWorkspaceIntent.selection.workspaceId === detachedWorkspaceId) {
         taskWorkspaceIntent = null;
       }
+      if (boundSourceWorkspace?.id === detachedWorkspaceId) boundSourceWorkspace = null;
     } else {
       existingExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, existingExecutionWorkspace.id);
     }
@@ -730,6 +753,41 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   if (retainedDirectory && !boundTaskDirectory) throw new WorkspaceValidationFailure("The saved Retry task directory is unavailable.", {
     workspaceValidation: { reason: "isolated_task_directory_binding_mismatch", issueId },
   });
+  // When preparation will detach and replace the retained plugin task workspace
+  // (for example, a peer review or reassignment in the same plugin environment),
+  // the new run starts without a retained workspace and must select a repository-free
+  // task directory instead of inheriting a default git_worktree strategy.
+  const canReplaceTaskDirectory = Boolean(
+    issueRef &&
+    issueContext?.assigneeAgentId === agent.id &&
+    !executionProjectId &&
+    !issueRef.projectWorkspaceId &&
+    !taskWorkspaceIntent &&
+    !input.task.freshWorkspace &&
+    !nativeRecoveryExecutionWorkspaceId &&
+    !persistedNativeExecutionInput,
+  );
+  let detachedPluginWorkspaceId: string | null = null;
+  if (!controllerOnly && !detachedCrossStorageReview && selectedEnvironmentForConfig) {
+    for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
+      if (!workspace) continue;
+      if (
+        evaluateRetainedPluginTaskWorkspaceOwnership({
+          workspace,
+          agentId: agent.id,
+          adapterType: agent.adapterType,
+          environment: selectedEnvironmentForConfig,
+          allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
+          canReplaceTaskDirectory,
+          issueId,
+          issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
+        }) === "detach_and_replace"
+      ) {
+        detachedPluginWorkspaceId = workspace.id;
+        break;
+      }
+    }
+  }
   const useIsolatedTaskDirectory = !controllerOnly && issueRef !== null && (detachedCrossStorageReview || reuseTaskDirectory || (fresh && !workspaceProjectContext?.hasWorkspace && !issueRef.projectWorkspaceId) || shouldUseIsolatedTaskDirectory({
     trustPreset: trustPreset.kind,
     environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
@@ -737,8 +795,17 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     mode: requestedExecutionWorkspaceMode,
     hasProjectWorkspace: workspaceProjectContext?.hasWorkspace ?? false,
     projectWorkspaceId: issueRef.projectWorkspaceId,
-    hasSelectedExecutionWorkspace: Boolean(issueRef.executionWorkspaceId || boundSourceWorkspace) ||
-      requestedShouldReuseExisting || taskWorkspaceIntent?.selection.kind === "existing",
+    hasSelectedExecutionWorkspace:
+      Boolean(
+        (issueRef.executionWorkspaceId && issueRef.executionWorkspaceId !== detachedPluginWorkspaceId) ||
+        (boundSourceWorkspace && boundSourceWorkspace.id !== detachedPluginWorkspaceId),
+      ) ||
+      (requestedShouldReuseExisting &&
+        (!detachedPluginWorkspaceId ||
+          (reusableExistingExecutionWorkspace?.id !== detachedPluginWorkspaceId &&
+            existingExecutionWorkspace?.id !== detachedPluginWorkspaceId))) ||
+      (taskWorkspaceIntent?.selection.kind === "existing" &&
+        taskWorkspaceIntent.selection.workspaceId !== detachedPluginWorkspaceId),
     workspaceStrategies: [
       config.workspaceStrategy,
       issueAssigneeOverrides?.adapterConfig?.workspaceStrategy,

@@ -1,3 +1,4 @@
+import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { trackIdleWork } from "./task-admission.js";
@@ -159,6 +160,11 @@ import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
 import { isRailwayConnection } from "./railway.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
+import {
+  ensureToolAccessReadCacheHooks,
+  readCachedCompanyToolApplications,
+  readCachedToolApplicationById,
+} from "./tool-access-read-cache.js";
 
 import { googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
@@ -167,7 +173,9 @@ import { googleWorkspaceCatalogToolTitle } from "./google-workspace-rest-dispatc
 import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
 import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
-import { appWithPaperclipCloudConnectorAvailability, paperclipCloudConnectorCapabilitiesFromEnv, paperclipCloudMcpOAuthRelayFromEnv, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
+import { appWithPaperclipCloudConnectorAvailability, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
+import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
 
 type ToolAccessServiceOptions = {
@@ -187,6 +195,8 @@ type ToolAccessServiceOptions = {
   composioAppToolkits?: readonly string[];
   /** Test seam for the centrally registered Gmail OAuth broker. */
   paperclipCloudConnector?: PaperclipCloudConnector | null;
+  /** Plugin worker manager used to resolve authorized `oauth.broker.provide` plugins. */
+  pluginWorkerManager?: PluginWorkerManager;
   /** Test seam for Vercel Connect without live vendor traffic. */
   vercelConnectClient?: VercelConnectClient | null;
   /** Test seam for the AWS calls behind minted AWS MCP credentials. */
@@ -938,6 +948,7 @@ export function toolAccessService(
   db: Db,
   options: ToolAccessServiceOptions = {},
 ) {
+  ensureToolAccessReadCacheHooks(db);
   const secrets = secretService(db);
   const remoteHttp = createToolRemoteHttp(options);
   const { allowPrivateRemoteEndpoints, assertRemoteHttpUrlAllowed, fetchRemoteHttpUrl, assertRemoteEndpointAllowed, assertRemoteConnectionEndpointsAllowed, requestRemoteHttpEndpoint } = remoteHttp;
@@ -968,7 +979,7 @@ export function toolAccessService(
   const profileResolver = createToolProfileResolver(db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry });
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
   let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const currentCloudConnector = (): PaperclipCloudConnector | null => {
+  const legacyCloudConnector = (): PaperclipCloudConnector | null => {
     if (cachedCloudConnector || connectorWasProvided)
       return cachedCloudConnector;
     const config = paperclipCloudConnectorConfigFromEnv();
@@ -977,20 +988,47 @@ export function toolAccessService(
       : null;
     return cachedCloudConnector;
   };
-  async function appForConnectionSetup(app: AppDefinition): Promise<AppDefinition> {
+  const currentCloudConnector = (
+    companyId?: string,
+    pinnedBrokerId?: string,
+  ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
+    if (connectorWasProvided) {
+      if (pinnedBrokerId && cachedCloudConnector?.brokerId && cachedCloudConnector.brokerId !== pinnedBrokerId) {
+        throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return cachedCloudConnector;
+    }
+    return resolveOAuthBrokerConnector(db, {
+      companyId,
+      pinnedBrokerId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      getLegacyConnector: legacyCloudConnector,
+      now: () => now().getTime(),
+    });
+  };
+  async function appForConnectionSetup(app: AppDefinition, companyId?: string): Promise<AppDefinition> {
     if (!app.methods.some((method) => isPaperclipCloudConnectorStrategy(method.oauthStrategy))) {
       return app;
     }
-    const profiles = connectorWasProvided
-      ? (await currentCloudConnector()?.getCapabilities() ?? [])
-      : await paperclipCloudConnectorCapabilitiesFromEnv();
-    return appWithPaperclipCloudConnectorAvailability(app, profiles, paperclipGoogleSignInAvailable());
+    const availability = await resolveOAuthBrokerAvailability(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: cachedCloudConnector } : {}),
+    });
+    const isPluginBroker = availability.source === "plugin";
+    return appWithPaperclipCloudConnectorAvailability(
+      app,
+      availability.profiles,
+      isPluginBroker || paperclipGoogleSignInAvailable(),
+      { brokerManagedProfiles: isPluginBroker },
+    );
   }
-  async function currentMcpOAuthRelay(): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
-    if (connectorWasProvided) {
-      return (await currentCloudConnector()?.mcpOAuthRelay?.getConfig()) ?? null;
-    }
-    return await paperclipCloudMcpOAuthRelayFromEnv();
+  async function currentMcpOAuthRelay(companyId: string): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+    return await resolveOAuthBrokerMcpRelayConfig(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: cachedCloudConnector } : {}),
+    });
   }
   const vercelConnect =
     options.vercelConnectClient === undefined
@@ -1131,22 +1169,27 @@ export function toolAccessService(
     );
   }
 
-  function assertLocalStdioCanBeEnabled(
+  async function assertLocalStdioCanBeEnabled(
     transport: ToolConnectionTransport,
     enabled: boolean,
     config: Record<string, unknown> = {},
   ) {
     if (config.templateId === "paperclip.cognee-cloud") return;
-    if (
-      transport === "local_stdio" &&
-      enabled &&
-      options.deploymentMode === "authenticated" &&
-      options.deploymentExposure === "public" &&
-      !trustedRuntimeHost()
-    ) {
-      throw unprocessable(
-        "Local stdio MCP connections cannot be enabled in authenticated public deployments without a trusted runtime host",
-      );
+    if (transport === "local_stdio" && enabled) {
+      if (await hostProcessesRestricted()) {
+        throw unprocessable(
+          "Local stdio MCP connections are not allowed when host processes are restricted",
+        );
+      }
+      if (
+        options.deploymentMode === "authenticated" &&
+        options.deploymentExposure === "public" &&
+        !trustedRuntimeHost()
+      ) {
+        throw unprocessable(
+          "Local stdio MCP connections cannot be enabled in authenticated public deployments without a trusted runtime host",
+        );
+      }
     }
   }
 
@@ -1208,13 +1251,14 @@ export function toolAccessService(
     companyId: string,
     agentId: string | null | undefined,
     label: string,
-  ) {
-    if (!agentId) return;
+  ): Promise<{ id: string; permissions: unknown } | undefined> {
+    if (!agentId) return undefined;
     const [row] = await db
-      .select({ id: agents.id })
+      .select({ id: agents.id, permissions: agents.permissions })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
     if (!row) throw unprocessable(`${label} must belong to the same company`);
+    return row;
   }
 
   async function assertOptionalPlugin(pluginId: string | null | undefined) {
@@ -2022,7 +2066,7 @@ export function toolAccessService(
     if (input.galleryKey && !definition)
       throw notFound("Tool app gallery entry not found");
 
-    const galleryEntry = definition ? await appForConnectionSetup(definition) : null;
+    const galleryEntry = definition ? await appForConnectionSetup(definition, companyId) : null;
 
     let existingApplication: typeof toolApplications.$inferSelect | null = null;
     let requestedResumeConnection: typeof toolConnections.$inferSelect | null =
@@ -2318,6 +2362,25 @@ export function toolAccessService(
       !(input.applicationId && retainedConnection.credentialPolicy === "per_user")
     ) {
       retainedConnection = undefined;
+    }
+    if (!requestedResumeConnection && retainedConnection && method) {
+      const retainedMethodKey =
+        typeof asRecord(retainedConnection.config).connectionMethodKey === "string"
+          ? String(asRecord(retainedConnection.config).connectionMethodKey)
+          : null;
+      const retainedPolicyGrantKind: ConnectionGrantKind =
+        retainedConnection.credentialPolicy === "per_user"
+          ? "user"
+          : retainedConnection.credentialPolicy === "per_agent"
+            ? "agent"
+            : "organization";
+      if (
+        retainedConnection.authKind !== method.auth ||
+        (retainedMethodKey !== null && retainedMethodKey !== method.key) ||
+        (method.grantKinds && !method.grantKinds.includes(retainedPolicyGrantKind))
+      ) {
+        retainedConnection = undefined;
+      }
     }
     let applicationName = existingApplication?.name ?? requestedName;
     let name = retainedConnection?.name ?? requestedName;
@@ -2740,7 +2803,7 @@ export function toolAccessService(
           manualClientRedirectUri = retainedOAuth!.clientRedirectUri;
         }
       } else if (!galleryEntry) {
-        const relay = await currentMcpOAuthRelay();
+        const relay = await currentMcpOAuthRelay(companyId);
         if (relay) {
           manualClientRedirectUri = relay.callbackUrl;
         }
@@ -2778,7 +2841,7 @@ export function toolAccessService(
     if (transport === "mcp_remote")
       await assertRemoteConnectionEndpointsAllowed(config);
     if (transport === "local_stdio") await stdioTemplateId(companyId, config);
-    assertLocalStdioCanBeEnabled(transport, false);
+    await assertLocalStdioCanBeEnabled(transport, false);
 
     const credentialValues = input.credentialValues ?? {};
     // A curated method declares its auth kind. A pasted URL declares one only
@@ -3805,6 +3868,11 @@ export function toolAccessService(
     await assertConnectorConnectionSetupEnabled(connection);
     if (connection.status === "archived")
       throw conflict("Archived app connections cannot be finished");
+    await assertLocalStdioCanBeEnabled(
+      connection.transport,
+      true,
+      asRecord(connection.config),
+    );
     const preservesCustomMcpAccess =
       connection.config.mcpPreserveAccess === true
       && connection.transport === "mcp_remote"
@@ -5011,6 +5079,7 @@ export function toolAccessService(
       actor?: ActorInfo,
     ): Promise<ToolStdioCommandTemplate> => {
       await actor?.managementContext?.reauthorize();
+      await assertLocalStdioCanBeEnabled("local_stdio", true);
       if (builtInStdioTemplate(input.templateId)) {
         throw conflict(
           "A built-in stdio template already uses this templateId",
@@ -5181,7 +5250,7 @@ export function toolAccessService(
       const definition = findExample(exampleId);
       const blocker = localStdioInstallBlocker();
       if (blocker) throw unprocessable(blocker);
-      assertLocalStdioCanBeEnabled("local_stdio", true);
+      await assertLocalStdioCanBeEnabled("local_stdio", true);
       await stdioTemplateId(companyId, { templateId: definition.templateId });
       const before = await exampleRows(companyId, definition);
       const application = await upsertExampleApplication(
@@ -5339,11 +5408,7 @@ export function toolAccessService(
     },
 
     listApplications: async (companyId: string): Promise<ToolApplication[]> => {
-      const rows = await db
-        .select()
-        .from(toolApplications)
-        .where(eq(toolApplications.companyId, companyId))
-        .orderBy(desc(toolApplications.updatedAt));
+      const rows = await readCachedCompanyToolApplications(db, companyId);
       // A disabled plugin's connectors leave the Connectors page; their rows
       // stay so re-enabling restores them unchanged.
       const pluginApps = await pluginAppCatalogFor(db, rows);
@@ -5384,14 +5449,10 @@ export function toolAccessService(
       applicationId: string,
       companyId?: string,
     ): Promise<ToolApplication> => {
-      const where = companyId
-        ? and(
-            eq(toolApplications.id, applicationId),
-            eq(toolApplications.companyId, companyId),
-          )
-        : eq(toolApplications.id, applicationId);
-      const [row] = await db.select().from(toolApplications).where(where);
-      if (!row) throw notFound("Tool application not found");
+      const row = await readCachedToolApplicationById(db, applicationId);
+      if (!row || (companyId && row.companyId !== companyId)) {
+        throw notFound("Tool application not found");
+      }
       return toApplication(row);
     },
 
@@ -5635,7 +5696,7 @@ export function toolAccessService(
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
-      assertLocalStdioCanBeEnabled(transport, input.enabled ?? false, config);
+      await assertLocalStdioCanBeEnabled(transport, input.enabled ?? false, config);
       await assertGoogleSheetsSpreadsheetOwnership(companyId, config);
       if (applicationId) {
         const app = await assertApplication(companyId, applicationId);
@@ -5769,7 +5830,7 @@ export function toolAccessService(
         await assertRemoteConnectionEndpointsAllowed(config);
       if (existing.transport === "local_stdio")
         await stdioTemplateId(existing.companyId, config);
-      assertLocalStdioCanBeEnabled(
+      await assertLocalStdioCanBeEnabled(
         existing.transport,
         input.enabled ?? existing.enabled,
         config,

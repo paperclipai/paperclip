@@ -3,6 +3,7 @@ import { readCodexThreadState, readCodexTurnMetadata, readCodexTurnItems } from 
 import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.js";
 import { codexRunUsage, codexUsageBaselineForNextRun, observeCodexUsage } from "./codex-usage-baseline.js";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { NativeProviderTerminalFailure, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
 
 import type {
@@ -62,11 +63,15 @@ import { boundedText, record, text, userInput } from "./codex-driver-values.js";
 /** TurnStartParams.summary: provider-written reasoning summaries for every turn. */
 export const CODEX_REASONING_SUMMARY = "auto";
 
+/** Bounded backoff for transient Codex history flush lag when reconciling a persisted active turn. */
+const MISSING_TURN_RECONCILE_RETRY_DELAYS_MS = [100, 250, 500] as const;
+
 export class CodexHarnessSession
   extends CodexSessionState
   implements HarnessSession
 {
   #deferredNotificationPump = false;
+  #reconcileRetryAbort = new AbortController();
 
   constructor(input: CodexSessionStateInput) {
     super(input);
@@ -265,6 +270,7 @@ export class CodexHarnessSession
       this.dispositionOnlyRecoveryConsumed = true;
       this.dispositionOnlyRecoveryTurnId = null;
     }
+    this.awaitingProviderTurn = false;
     // The submitted text is part of the canonical record so a tracer can show
     // the operator's own message without keeping shadow state next to the
     // reducer. A compaction turn submits no message.
@@ -478,6 +484,7 @@ export class CodexHarnessSession
       return;
     }
     if (this.awaitingProviderTurn && this.activeTurnId === null && !this.turnStartPending) {
+      this.awaitingProviderTurn = false;
       this.emit(
         "item.completed",
         {
@@ -761,13 +768,13 @@ export class CodexHarnessSession
     }
   }
 
-  reconcile(): Promise<Record<string, unknown>> {
-    const reconciled = this.#reconcile();
+  reconcile(options?: { signal?: AbortSignal }): Promise<Record<string, unknown>> {
+    const reconciled = this.#reconcile(options?.signal);
     this.recoveryReconciled = reconciled.then(() => undefined, () => undefined);
     return reconciled;
   }
 
-  async #reconcile(): Promise<Record<string, unknown>> {
+  async #reconcile(signal?: AbortSignal): Promise<Record<string, unknown>> {
     this.assertProtocolIntegrity();
     this.requireCapability("reconciliation");
     const duringRead = watchTurnChanges(this);
@@ -787,7 +794,41 @@ export class CodexHarnessSession
         "thread/read returned a different provider session",
       );
     }
-    const turns = await readCodexTurnMetadata(this.transport, this.opened.threadId);
+    let turns = await readCodexTurnMetadata(this.transport, this.opened.threadId);
+    const retrySignal = signal
+      ? AbortSignal.any([this.#reconcileRetryAbort.signal, signal])
+      : this.#reconcileRetryAbort.signal;
+    for (const delayMs of MISSING_TURN_RECONCILE_RETRY_DELAYS_MS) {
+      const pendingTurnId = this.activeTurnId;
+      if (
+        pendingTurnId === null ||
+        duringRead.started(pendingTurnId) ||
+        (this.result !== null && this.resultTurnId === pendingTurnId) ||
+        turns.some((turn) => text(turn.id) === pendingTurnId) ||
+        retrySignal.aborted
+      ) {
+        break;
+      }
+      try {
+        await delay(delayMs, undefined, { signal: retrySignal });
+      } catch {
+        if (signal?.aborted) signal.throwIfAborted();
+        break;
+      }
+      if (signal?.aborted) signal.throwIfAborted();
+      this.assertProtocolIntegrity();
+      const currentTurnId = this.activeTurnId;
+      if (
+        currentTurnId === null ||
+        duringRead.started(currentTurnId) ||
+        (this.result !== null && this.resultTurnId === currentTurnId)
+      ) {
+        break;
+      }
+      turns = await readCodexTurnMetadata(this.transport, this.opened.threadId);
+      if (signal?.aborted) signal.throwIfAborted();
+      this.assertProtocolIntegrity();
+    }
     thread.turns = turns;
     for (const turn of turns) {
       if ((text(turn.id) === this.activeTurnId || this.terminalTurns.has(text(turn.id)))
@@ -949,6 +990,9 @@ export class CodexHarnessSession
       goal:
         this.currentGoal === null ? null : structuredClone(this.currentGoal),
       lineage: this.lineage(),
+      ...(this.descendantOwnerTurnByThread.size > 0
+        ? { descendantOwnerTurns: Object.fromEntries(this.descendantOwnerTurnByThread) }
+        : {}),
       lastSourceSequence: this.sourceSequence,
       ...(this.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}),
     };
@@ -969,6 +1013,7 @@ export class CodexHarnessSession
 
   // `force` is part of the contract. Codex closes the same way with or without it.
   async close(input: { reason: string; force?: boolean; retainUnsettledRemoteRunner?: boolean }): Promise<void> {
+    this.#reconcileRetryAbort.abort();
     this.cancelPendingRequests("session_closed");
     this.eventQueue.close();
     // Untyped callers (for example generated scripts) may still omit the input.
@@ -986,6 +1031,7 @@ export class CodexHarnessSession
   }
 
   async detachControllerForRestart(): Promise<void> {
+    this.#reconcileRetryAbort.abort();
     if (this.transport.detachControllerForRestart === undefined) return;
     await this.transport.detachControllerForRestart();
     // The next controller replays the runner journal. End this controller's

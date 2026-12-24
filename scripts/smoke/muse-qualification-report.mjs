@@ -1,10 +1,24 @@
 /** Secret-free interpretation of a bounded personal-Muse probe, not a Product E2E campaign. */
-export const MUSE_QUALIFICATION_GRADER = "paperclip.muse-qualification.v4";
+export const MUSE_QUALIFICATION_GRADER = "paperclip.muse-qualification.v5";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const timestamp = value => typeof value === "string" ? Date.parse(value) : NaN;
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
-const sha = value => typeof value === "string" && /^[a-f0-9]{40,64}$/.test(value);
+const sha256 = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const sha = value => typeof value === "string" && (/^[a-f0-9]{40}$/.test(value) || sha256(value));
+const receiptTimes = ["offeredAt", "claimedAt", "nativeAcceptedAt", "acceptedResultAt", "finalizedAt"];
+function assignmentsMatch(samples, assignments) {
+  if (samples.length !== assignments.length) return false;
+  const byId = new Map(assignments.map(a => [a.id, a]));
+  const unique = key => new Set(samples.map(sample => sample[key])).size === samples.length;
+  if (!unique("issueId") || !unique("runId") || !unique("assignmentId")) return false;
+  return samples.every(sample => {
+    const a = byId.get(sample.assignmentId);
+    return sample.assignmentId && sample.runId && sample.issueId && a?.status === "settled"
+      && a.issueId === sample.issueId && a.runId === sample.runId
+      && receiptTimes.every(key => a[key] === sample[key]);
+  });
+}
 const duration = (from, to) => {
   const value = timestamp(to) - timestamp(from);
   return Number.isFinite(value) && value >= 0 ? value : null;
@@ -22,13 +36,19 @@ export function qualificationReport(evidence, now = Date.now()) {
   const start = timestamp(run.startedAt), expiry = timestamp(run.expiresAt);
   const bounded = Number.isFinite(start) && expiry - start === DAY && run.requestedPollIntervalMs === 5000;
   const samples = Array.isArray(evidence.samples) ? evidence.samples : [];
+  const assignments = Array.isArray(evidence.assignments) ? evidence.assignments : [];
+  const timings = (from, to) => distribution(samples.map(sample => duration(sample[from], sample[to])));
   const uniqueSlots = new Set(samples.map(sample => sample.slot)).size === samples.length;
+  const slotsMatchDispatchTimes = samples.every(sample => Number.isInteger(sample.slot) && sample.slot >= 0 && sample.slot < 24
+    && !(sample.slot >= 6 && sample.slot < 9)
+    && timestamp(sample.queuedAt) >= start + sample.slot * HOUR
+    && timestamp(sample.queuedAt) < start + (sample.slot + 1) * HOUR);
   const ordered = sample => {
     const times = [sample.queuedAt, sample.offeredAt, sample.claimedAt, sample.nativeAcceptedAt, sample.acceptedResultAt, sample.finalizedAt].map(timestamp);
     return times.every((value, index) => Number.isFinite(value) && value >= start && value <= expiry && (index === 0 || value >= times[index - 1]));
   };
   const successful = samples.filter(sample => ordered(sample) && sample.unattended === true && sample.attempts === 1
-    && sample.nativeSucceeded === true && sha(sample.documentSha256));
+    && sample.nativeSucceeded === true && sample.documentMarkerVerified === true && sha256(sample.documentSha256));
   const cadence = evidence.cadence ?? {};
   const intervalsValid = nonnegative(cadence.observedIntervals) && cadence.observedIntervals > 0
     && nonnegative(cadence.withinSevenSeconds) && cadence.withinSevenSeconds <= cadence.observedIntervals;
@@ -65,12 +85,15 @@ export function qualificationReport(evidence, now = Date.now()) {
   if (!bounded || now < expiry) reasons.push("twenty_four_hours_not_elapsed");
   if (!stopped) reasons.push("deadline_cleanup_not_verified");
   if (!uniqueSlots || samples.some(sample => !Number.isInteger(sample.slot) || sample.slot < 0 || sample.slot >= 24)) reasons.push("invalid_or_duplicate_slots");
+  if (!slotsMatchDispatchTimes) reasons.push("sample_slot_time_mismatch");
   if (successful.length < 20 || successful.length !== samples.length) reasons.push("insufficient_unattended_native_document_samples");
   if (!cadenceComplete) reasons.push("incomplete_receiver_cadence_evidence");
   if (fraction === null || fraction < 0.9) reasons.push("five_second_cadence_not_qualified");
   if (!idleVerified) reasons.push("sustained_idle_not_verified");
   if (!noUncertainty) reasons.push("unresolved_remote_work");
-  if ((evidence.interventions ?? []).length) reasons.push("intervened_samples");
+  if (!assignmentsMatch(samples, assignments)) reasons.push("server_assignment_set_mismatch");
+  if (assignments.some(a => typeof a.interventionObserved !== "boolean")) reasons.push("intervention_evidence_incomplete");
+  if ((evidence.interventions ?? []).length || assignments.some(a => a.interventionObserved === true)) reasons.push("intervened_samples");
   const workflowNames = ["researchDocument", "clarification", "followUp", "freshConversationProactive"];
   const workflows = Object.fromEntries(workflowNames.map(name => [name, evidence.workflows?.[name]?.verified === true]));
   const passed = reasons.length === 0;
@@ -87,11 +110,14 @@ export function qualificationReport(evidence, now = Date.now()) {
       queueToOfferMs: duration(sample.queuedAt, sample.offeredAt), queueToClaimMs: duration(sample.queuedAt, sample.claimedAt),
       queueToNativeAcceptMs: duration(sample.queuedAt, sample.nativeAcceptedAt),
       queueToAcceptedResultMs: duration(sample.queuedAt, sample.acceptedResultAt), fullResponseMs: duration(sample.queuedAt, sample.finalizedAt),
-      nativeSucceeded: sample.nativeSucceeded === true, unattended: sample.unattended === true,
-      attempts: nonnegative(sample.attempts) ? sample.attempts : null, documentSha256: sha(sample.documentSha256) ? sample.documentSha256 : null })),
+      nativeSucceeded: sample.nativeSucceeded === true, documentMarkerVerified: sample.documentMarkerVerified === true,
+      unattended: sample.unattended === true,
+      attempts: nonnegative(sample.attempts) ? sample.attempts : null, documentSha256: sha256(sample.documentSha256) ? sample.documentSha256 : null })),
     successfulNativeTasks: successful.length,
-    queueToClaim: distribution(samples.map(sample => duration(sample.queuedAt, sample.claimedAt))),
-    fullResponse: distribution(samples.map(sample => duration(sample.queuedAt, sample.finalizedAt))),
+    queueToOffer: timings("queuedAt", "offeredAt"), offerToClaim: timings("offeredAt", "claimedAt"),
+    queueToClaim: timings("queuedAt", "claimedAt"), claimToNativeAccept: timings("claimedAt", "nativeAcceptedAt"),
+    nativeAcceptToResult: timings("nativeAcceptedAt", "acceptedResultAt"),
+    resultToFinalization: timings("acceptedResultAt", "finalizedAt"), fullResponse: timings("queuedAt", "finalizedAt"),
     receiverIntervals: intervalsValid ? cadence.observedIntervals : null, fractionWithinSevenSeconds: fraction,
     requestedPollIntervalMs: 5000, cadenceEvidenceComplete: cadenceComplete, sustainedIdleVerified: idleVerified,
     authorityRevoked, detectorRemovalRequested, detectorRemovalReported, detectorEvidenceSource,

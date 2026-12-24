@@ -22,11 +22,17 @@ import {
   evaluateEffectivePermissions,
   isUuid,
   loadDatabasePermissionRows,
+  loadDatabasePermissionRowsByDatabaseIds,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
+import {
+  isLowTrustRecordActor,
+  resolveRecordWriteSourceTrust,
+  shouldRedactQuarantinedRecordForActor,
+} from "./trust-policy.js";
 import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
@@ -151,8 +157,9 @@ export async function resolveTargetRecordIdsInTx(params: {
   rawTargets: readonly string[];
   col: Pick<RecordColumnRow, "id" | "key" | "name">;
   fieldPath?: string;
+  actor?: RecordServiceActor;
 }): Promise<string[]> {
-  const { tx, companyId, targetDatabaseId, rawTargets, col } = params;
+  const { tx, companyId, targetDatabaseId, rawTargets, col, actor } = params;
   if (rawTargets.length === 0) return [];
   const basePath = params.fieldPath ?? `properties.${col.key}`;
 
@@ -183,6 +190,7 @@ export async function resolveTargetRecordIdsInTx(params: {
             id: records.id,
             recordKey: records.recordKey,
             title: records.title,
+            sourceTrust: records.sourceTrust,
           })
           .from(records)
           .where(
@@ -201,6 +209,9 @@ export async function resolveTargetRecordIdsInTx(params: {
 
   for (const row of candidates) {
     byId.set(row.id.toLowerCase(), row.id);
+    if (shouldRedactQuarantinedRecordForActor(row.sourceTrust, actor)) {
+      continue;
+    }
     if (row.recordKey) {
       byRecordKey.set(row.recordKey, row.id);
     }
@@ -278,6 +289,36 @@ export async function resolveTargetRecordIdsInTx(params: {
   return resolvedIds;
 }
 
+type CrossDbRelationAccessMode = "none" | "assert_read" | "evaluate_read";
+
+function classifyCrossDbRelationAccess(
+  col: RecordColumnRow | undefined,
+  op: RecordRelationInputOperation,
+  actor: RecordServiceActor | undefined,
+): CrossDbRelationAccessMode {
+  if (!actor || !col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
+    return "none";
+  }
+  if (col.relationTargetDatabaseId === col.databaseId) {
+    return "none";
+  }
+  if (isLowTrustRecordActor(actor)) {
+    return "assert_read";
+  }
+  const hasOutgoingTargetLookup =
+    (op.mode === "replace" && op.targets.length > 0) ||
+    (op.mode === "patch" && op.add.length > 0);
+  const hasNonUuidRemovalLookup =
+    op.mode === "patch" && op.remove.some((r) => !isUuid(r.trim()));
+  if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
+    return "assert_read";
+  }
+  if (op.mode === "patch" && op.remove.length > 0) {
+    return "evaluate_read";
+  }
+  return "none";
+}
+
 export async function applyRelationOperationsInTx(params: {
   tx: DbOrTx;
   companyId: string;
@@ -291,8 +332,42 @@ export async function applyRelationOperationsInTx(params: {
   if (entries.length === 0) return;
 
   const colById = new Map(activeColumns.map((c) => [c.id, c]));
+  const entryAccessModes = entries.map(([columnId, op]) =>
+    classifyCrossDbRelationAccess(colById.get(columnId), op, actor),
+  );
+  const crossDbTargetIds = [
+    ...new Set(
+      entries.flatMap(([columnId], idx) => {
+        if (entryAccessModes[idx] === "none") return [];
+        const targetDbId = colById.get(columnId)?.relationTargetDatabaseId;
+        return targetDbId ? [targetDbId] : [];
+      }),
+    ),
+  ];
 
-  for (const [columnId, op] of entries) {
+  const targetDbById = new Map<string, RecordDatabaseRow>();
+  let targetPermRowsByDbId = new Map<string, Awaited<ReturnType<typeof loadDatabasePermissionRows>>>();
+  if (crossDbTargetIds.length > 0) {
+    const [targetDbRows, loadedPermRowsByDbId] = await Promise.all([
+      tx
+        .select()
+        .from(recordDatabases)
+        .where(
+          and(
+            eq(recordDatabases.companyId, companyId),
+            inArray(recordDatabases.id, crossDbTargetIds),
+          ),
+        ),
+      loadDatabasePermissionRowsByDatabaseIds(tx, companyId, crossDbTargetIds),
+    ]);
+    for (const row of targetDbRows) {
+      targetDbById.set(row.id, row);
+    }
+    targetPermRowsByDbId = loadedPermRowsByDbId;
+  }
+
+  for (let entryIdx = 0; entryIdx < entries.length; entryIdx += 1) {
+    const [columnId, op] = entries[entryIdx]!;
     const col = colById.get(columnId);
     if (!col || col.kind !== "relation" || !col.relationTargetDatabaseId) {
       throw badRequest(`Invalid relation column "${columnId}"`);
@@ -353,33 +428,27 @@ export async function applyRelationOperationsInTx(params: {
           )
           .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt));
 
-    const hasOutgoingTargetLookup =
-      (op.mode === "replace" && op.targets.length > 0) ||
-      (op.mode === "patch" && op.add.length > 0);
-    const hasNonUuidRemovalLookup =
-      op.mode === "patch" && op.remove.some((r) => !isUuid(r.trim()));
-
+    const accessMode = entryAccessModes[entryIdx]!;
     let canReadTargetDatabase = true;
-    if (actor && col.relationTargetDatabaseId !== col.databaseId) {
-      const [targetDb] = await tx
-        .select()
-        .from(recordDatabases)
-        .where(
-          and(
-            eq(recordDatabases.companyId, companyId),
-            eq(recordDatabases.id, col.relationTargetDatabaseId),
-          ),
-        )
-        .limit(1);
+    if (accessMode !== "none") {
+      const targetDb = targetDbById.get(col.relationTargetDatabaseId);
       if (targetDb) {
-        if (hasOutgoingTargetLookup || hasNonUuidRemovalLookup) {
-          await assertDatabasePermission(tx, targetDb, actor, "read");
-        } else if (op.mode === "patch" && op.remove.length > 0) {
-          const permRows = await loadDatabasePermissionRows(tx, companyId, targetDb.id);
+        const targetPermRows = targetPermRowsByDbId.get(targetDb.id);
+        if (targetPermRows === undefined) {
+          throw new Error(
+            `Missing preloaded permission rows for relation target database "${targetDb.id}"`,
+          );
+        }
+        if (isLowTrustRecordActor(actor)) {
+          await assertDatabasePermission(tx, targetDb, actor, "read", targetPermRows);
+          await assertDatabasePermission(tx, targetDb, actor, "update", targetPermRows);
+        } else if (accessMode === "assert_read") {
+          await assertDatabasePermission(tx, targetDb, actor, "read", targetPermRows);
+        } else {
           canReadTargetDatabase = evaluateEffectivePermissions(
             actor,
             targetDb,
-            permRows,
+            targetPermRows,
           ).read;
         }
       }
@@ -395,6 +464,7 @@ export async function applyRelationOperationsInTx(params: {
         targetDatabaseId: col.relationTargetDatabaseId,
         rawTargets: op.targets,
         col,
+        actor,
       });
     } else {
       const addIds =
@@ -406,6 +476,7 @@ export async function applyRelationOperationsInTx(params: {
               rawTargets: op.add,
               col,
               fieldPath: `properties.${col.key}.add`,
+              actor,
             })
           : [];
       let removeSet: Set<string>;
@@ -439,6 +510,7 @@ export async function applyRelationOperationsInTx(params: {
             rawTargets: op.remove,
             col,
             fieldPath: `properties.${col.key}.remove`,
+            actor,
           }),
         );
       }
@@ -648,9 +720,11 @@ export async function modifyRecordRelationsInTx(params: {
   newlySatisfiedIds?: string[];
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, action, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
-
-  const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, database.id);
+  const [permissionRows, activeColumns] = await Promise.all([
+    loadDatabasePermissionRows(tx, companyId, database.id),
+    loadActiveColumnsForDatabase(tx, companyId, database.id),
+  ]);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   if (
     input.expectedGeneration !== undefined &&
@@ -701,10 +775,12 @@ export async function modifyRecordRelationsInTx(params: {
   });
 
   const now = new Date();
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   const [updatedRecord] = await tx
     .update(records)
     .set({
       generation: recordRow.generation + 1,
+      ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
       updatedByUserId: actor?.userId ?? null,
       updatedByAgentId: actor?.agentId ?? null,
       updatedAt: now,
@@ -779,6 +855,8 @@ export async function modifyRecordRelationsInTx(params: {
     beforeRelations,
     afterRow: updatedRecord,
     activeColumns,
+    afterDocMeta: "unchanged",
+    afterRelations,
   });
   const targetUuids = input.targetRecords.filter((id) => isUuid(id));
   const targetDepRes =
@@ -801,5 +879,6 @@ export async function modifyRecordRelationsInTx(params: {
     recordRow: updatedRecord,
     activeColumns,
     actor,
+    permissionRows,
   });
 }

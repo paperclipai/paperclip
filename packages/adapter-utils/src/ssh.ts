@@ -21,6 +21,7 @@ import {
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
+import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
@@ -248,6 +249,7 @@ async function execFileText(
   options: {
     timeout?: number;
     maxBuffer?: number;
+    env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<SshCommandResult> {
   return await new Promise<SshCommandResult>((resolve, reject) => {
@@ -257,6 +259,7 @@ async function execFileText(
       {
         timeout: options.timeout ?? 15_000,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
+        env: options.env,
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -391,7 +394,8 @@ async function runLocalGit(
     maxBuffer?: number;
   } = {},
 ): Promise<SshCommandResult> {
-  return await execFileText("git", ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-C", localDir, ...args], options);
+  return await withServerGit({ args: ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-C", localDir, ...args] },
+    (prepared, env) => execFileText("git", prepared, env ? { ...options, env } : options));
 }
 
 async function commandExists(command: string): Promise<boolean> {
@@ -700,7 +704,8 @@ async function readLocalGitWorkspaceSnapshot(localDir: string): Promise<LocalGit
         .map((entry) => entry.trim())
         .filter(Boolean),
     };
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return null;
   }
 }
@@ -1334,6 +1339,7 @@ async function integrateImportedGitHead(input: {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     }).catch((error: unknown) => {
+      throwIfRepositoryUnavailable(error);
       noCommonAncestor = (error as { code?: unknown } | null)?.code === 1;
       return null;
     });
@@ -1385,6 +1391,7 @@ async function integrateImportedGitHead(input: {
         maxBuffer: 256 * 1024,
       });
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(
         `Failed to merge concurrent SSH git histories for ${currentHead.slice(0, 12)} and ${input.importedHead.slice(0, 12)}: ${reason}`,
@@ -1474,7 +1481,8 @@ async function isLocalGitRepositoryRoot(localDir: string): Promise<boolean> {
       fs.realpath(toplevel.stdout.trim()),
     ]);
     return directory === repository;
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return false;
   }
 }
@@ -2122,6 +2130,15 @@ export async function restoreWorkspaceFromSshExecution(input: {
   ) {
     throw new Error(`Workspace baseline must exclude ${PROJECT_REPOSITORIES_DIR} when project repositories are restored separately`);
   }
+  const folders = [input.localDir, ...repositories.map((repository) => path.join(input.localDir, repository.path))];
+  await withRepositoryNotices((message) => (input.onNotice ?? input.onProgress)?.(message), () => withServerRepositoriesHeld(folders, () => restoreRepositoriesFromSsh(input, repositories, remoteDir)));
+}
+
+async function restoreRepositoriesFromSsh(
+  input: Parameters<typeof restoreWorkspaceFromSshExecution>[0],
+  repositories: NonNullable<Parameters<typeof restoreWorkspaceFromSshExecution>[0]["repositories"]>,
+  remoteDir: string,
+): Promise<void> {
   for (const repository of repositories) {
     await restoreWorkspaceRootFromSsh({
       spec: input.spec,

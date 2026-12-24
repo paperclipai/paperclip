@@ -1,10 +1,11 @@
 import { Router } from "express";
 import { eq } from "drizzle-orm";
 import { companies, type Db } from "@paperclipai/db";
-import { ANNOUNCEMENT_ANIMATION_CSP, announcementIdSchema, dismissAnnouncementSchema } from "@paperclipai/shared";
+import { ANNOUNCEMENT_ANIMATION_CSP, announcementIdSchema, currentAnnouncementQuerySchema, dismissAnnouncementSchema, isConnectorAnnouncement } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { assertAuthenticated, assertBoard, hasCompanyAccess } from "./authz.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { announcementService } from "../services/announcements.js";
 import { announcementFeedService, type AnnouncementFeedOptions } from "../services/announcement-feed.js";
 
@@ -20,9 +21,19 @@ export function announcementRoutes(db: Db, options: AnnouncementFeedOptions) {
     next();
   });
   router.get("/announcements/current", async (req, res) => {
+    const query = currentAnnouncementQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid announcement company");
+    const { companyId } = query.data;
+    const userId = req.actor.userId!;
     const announcement = await feed.current();
-    if (announcement) await service.registerPublication(announcement.id);
-    res.json(announcement && !await service.isDismissed(req.actor.userId!, announcement.id) ? announcement : null);
+    if (!announcement) return res.json(null);
+    if (isConnectorAnnouncement(announcement)) {
+      if (!companyId || !hasCompanyAccess(req, companyId)) return res.json(null);
+      const readCondition = await issueReadSqlCondition(db, req.actor);
+      if (!await service.hasCreatedManualTask(companyId, userId, readCondition)) return res.json(null);
+    }
+    await service.registerPublication(announcement.id);
+    return res.json(await service.isDismissed(userId, announcement.id) ? null : announcement);
   });
   router.get("/announcements/:id/image", async (req, res) => {
     const id = announcementIdSchema.safeParse(req.params.id);

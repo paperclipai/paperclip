@@ -1946,6 +1946,128 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     } finally { fetcher.mockRestore(); }
   });
 
+  it("does not fence recovery when a prior Slack write failed with a definite rejection code", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await createRemoteMcpTool(db, company.id);
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const [source] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "failed",
+      createdAt: new Date(Date.now() - 60_000),
+    }).returning();
+    const intentId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: intentId,
+      companyId: company.id,
+      agentId: agent.id,
+      runId: run.id,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "coalesced",
+      requestedByActorType: "user",
+      requestedByActorId: "board",
+      payload: {
+        issueId: issue.id,
+        taskRetry: {
+          schema: "paperclip.task-retry.v1",
+          generationId: intentId,
+          sourceRunId: source.id,
+          actorId: "board",
+          strategy: "fresh_isolated_workspace",
+        },
+      },
+    });
+    await db.insert(toolInvocations).values({
+      companyId: company.id,
+      issueId: issue.id,
+      runId: source.id,
+      agentId: agent.id,
+      connectionId: remote.connection.id,
+      toolName: "slack-bot.ep-1:slack_post_message",
+      riskLevel: "write",
+      status: "failed",
+      errorCode: "slack_write_requires_standard_mode",
+      startedAt: new Date(),
+    });
+    const { unresolvedRecoveryToolInvocation } = await import("../services/recovery-effect-receipts.js");
+    await expect(
+      unresolvedRecoveryToolInvocation(db, {
+        companyId: company.id,
+        issueId: issue.id,
+        runId: run.id,
+        connectionId: remote.connection.id,
+        toolName: "slack-bot.ep-1:slack_post_message",
+        risk: "write",
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it.each(["slack_operation_rejected", "slack_unclassified_future_error"] as const)(
+    "still fences recovery when a prior Slack write failed with %s",
+    async (errorCode) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await createRemoteMcpTool(db, company.id);
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const [source] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "failed",
+      createdAt: new Date(Date.now() - 60_000),
+    }).returning();
+    const intentId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: intentId,
+      companyId: company.id,
+      agentId: agent.id,
+      runId: run.id,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "coalesced",
+      requestedByActorType: "user",
+      requestedByActorId: "board",
+      payload: {
+        issueId: issue.id,
+        taskRetry: {
+          schema: "paperclip.task-retry.v1",
+          generationId: intentId,
+          sourceRunId: source.id,
+          actorId: "board",
+          strategy: "fresh_isolated_workspace",
+        },
+      },
+    });
+    const [prior] = await db.insert(toolInvocations).values({
+      companyId: company.id,
+      issueId: issue.id,
+      runId: source.id,
+      agentId: agent.id,
+      connectionId: remote.connection.id,
+      toolName: "slack-bot.ep-1:slack_post_message",
+      riskLevel: "write",
+      status: "failed",
+      errorCode,
+      startedAt: new Date(),
+    }).returning();
+    const { unresolvedRecoveryToolInvocation } = await import("../services/recovery-effect-receipts.js");
+    await expect(
+      unresolvedRecoveryToolInvocation(db, {
+        companyId: company.id,
+        issueId: issue.id,
+        runId: run.id,
+        connectionId: remote.connection.id,
+        toolName: "slack-bot.ep-1:slack_post_message",
+        risk: "write",
+      }),
+    ).resolves.toBe(prior.id);
+  });
+
   it("filters discovery, executes a remote HTTP fixture, and audits run and issue links", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -2119,6 +2241,31 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     expect((await gateway.listToolsForSession(session.token)).some((entry) => entry.connectionId === remote.connection.id)).toBe(false);
     await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} })).rejects.toThrow();
     expect(remoteHttpRequest).not.toHaveBeenCalled();
+  });
+
+  it("checks a versioned local stdio approval before accepting it and before automatic dispatch", async () => {
+    const { id: companyId } = await createCompany(db);
+    const { id: agentId } = await createAgent(db, companyId);
+    const { run, issue } = await createIssueAndRun(db, companyId, agentId);
+    const { connection, catalogEntry } = await createLocalStdioMcpTool(db, companyId);
+    const connectionId = connection.id;
+    await allowAllToolsForAgent(db, companyId, agentId);
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agentId });
+    await db.insert(toolPolicies).values({ companyId, name: "Ask before lookup", policyType: "require_approval", selectors: { connectionId } });
+    const gateway = createTestToolGatewayService(db);
+    const binding = { companyId, agentId, runId: run.id, issueId: issue.id };
+    const { token: sessionToken } = await gateway.createSession(binding);
+    const [tool] = await gateway.resolveRunTools({ ...binding, sessionToken, catalogEntryIds: [catalogEntry.id] });
+    await expect(gateway.executeTool({ sessionToken, runTarget: { ...binding, ref: tool!.ref }, parameters: { message: "echo" } }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+    const review = { companyId, actionRequestId: request!.id, actor: { userId: "reviewer" } };
+    await db.update(toolCatalogEntries).set({ inputSchema: { type: "object" } }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+    await expect(gateway.approveActionRequest(review)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await db.update(toolActionRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(toolActionRequests.id, request!.id));
+    await gateway.approveActionRequest({ ...review, recoveringApprovedReview: true });
+    const [stored] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, request!.invocationId));
+    expect(stored).toMatchObject({ status: "failed", errorCode: "tool_definition_changed", startedAt: null });
   });
 
   it("lists and executes connected local stdio MCP catalog tools through the gateway", async () => {
@@ -3041,7 +3188,10 @@ rl.on("line", (line) => {
       expect(catalogRead).toBeGreaterThanOrEqual(0);
       expect(recorded.statements[catalogRead]).toContain("regexp_replace");
       expect(recorded.statementParams[catalogRead]).toEqual(expect.arrayContaining([
-        connectionPrefix, "read-item", collidingName.split(":")[1],
+        `${connectionPrefix.toLowerCase()}-0000-0000-0000-000000000000`,
+        `${connectionPrefix.toLowerCase()}-ffff-ffff-ffff-ffffffffffff`,
+        "read-item",
+        collidingName.split(":")[1],
       ]));
       for (const entry of [unicode, natural]) {
         await expect(call(list.find((tool) => tool.catalogEntryId === entry.id)!.name))
@@ -3132,6 +3282,21 @@ rl.on("line", (line) => {
       query.includes('order by "tool_connections"."name", "tool_catalog_entries"."name"'));
     const gateway = createTestToolGatewayService(recorded.db, { oauthGrantRefresher: refresh, remoteHttpRequest });
     const session = await gateway.createSession({ companyId, agentId, runId, issueId });
+    // A run reference pins the connection even when the same account has a fallback.
+    const sessionToken = session.token;
+    const [entry] = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, newer.connectionId));
+    const [action] = await gateway.resolveRunTools({ ...context, sessionToken, catalogEntryIds: [entry!.id] });
+    await expect(gateway.executeTool({
+      sessionToken, runTarget: { ...context, ref: action!.ref }, parameters: {},
+    })).rejects.toMatchObject({ status: 403, reasonCode: "run_tool_unavailable", details: {} });
+    const audit = await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, companyId));
+    expect(audit.find(row => row.reasonCode === "run_tool_unavailable")?.details).toMatchObject({
+      referencedCatalogEntryId: entry!.id, denialCause: "binding_mismatch",
+    });
+    expect(remoteHttpRequest).not.toHaveBeenCalled();
+    refresh.mockClear();
+    recorded.statements.length = 0;
+
     const result = await gateway.executeTool({ sessionToken: session.token, tool: requestedName, parameters: {} });
 
     expect(result).toMatchObject({ status: "completed", result: { content: "alternate ok" } });

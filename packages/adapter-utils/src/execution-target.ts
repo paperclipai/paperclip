@@ -42,6 +42,7 @@ import {
   createSandboxCallbackBridgeToken,
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_MAX_BODY_BYTES,
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
+  parseCanonicalSandboxBridgePath,
   runSandboxBridgeControlCommand,
   SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT,
   SANDBOX_CALLBACK_BRIDGE_HTTP2_MODE,
@@ -147,6 +148,13 @@ export interface AdapterSshExecutionTarget extends AdapterExecutionTargetWorkspa
   transport: "ssh";
   environmentId?: string | null;
   leaseId?: string | null;
+  sshLeaseBinding?: {
+    readonly providerLeaseId: string;
+    readonly host: string;
+    readonly port: number;
+    readonly username: string;
+    readonly remoteWorkspacePath: string;
+  };
   remoteCwd: string;
   spec: SshRemoteExecutionSpec;
 }
@@ -1733,6 +1741,10 @@ async function githubOperationLauncherBasePath(
   const configuredPath = sanitizeRemoteExecutionEnv(env).PATH;
   if (configuredPath !== undefined) return configuredPath;
 
+  const remotePathCacheKey = sandboxRemotePathCacheKey(target);
+  const cachedRemotePath = readCachedSandboxRemotePath(remotePathCacheKey);
+  if (cachedRemotePath !== null) return cachedRemotePath;
+
   // The provider owns login/profile setup. Query its effective PATH before
   // staging BASH_ENV, rather than substituting the controller's toolchain or
   // a minimal PATH that hides legacy NVM/user-local agent installations.
@@ -1747,6 +1759,7 @@ async function githubOperationLauncherBasePath(
   if (result.timedOut || result.exitCode !== 0 || !remotePath) {
     throw new Error("Could not resolve remote PATH for managed GitHub launchers");
   }
+  writeCachedSandboxRemotePath(remotePathCacheKey, remotePath);
   return remotePath;
 }
 
@@ -1767,9 +1780,39 @@ function gitContextProbeFailureReason(result: Pick<RunProcessResult, "exitCode" 
 const SANDBOX_GITHUB_ENV_CACHE_TTL_MS = 5 * 60_000;
 const MAX_CACHED_SANDBOX_GITHUB_ENVS = 256;
 const sandboxGitHubEnvCache = new Map<string, { discovered: Record<string, string>; cachedAtMs: number }>();
+const sandboxRemotePathCache = new Map<string, { remotePath: string; cachedAtMs: number }>();
+
+function sandboxRemotePathCacheKey(target: AdapterCommandCapableExecutionTarget | null): string | null {
+  if (!target || target.transport !== "sandbox" || target.runnerTask) return null;
+  const sandboxInstanceId = target.sandboxLeaseAcquisition?.providerLeaseId || target.leaseId || null;
+  if (!sandboxInstanceId) return null;
+  return `sandbox:${target.environmentId ?? ""}:${sandboxInstanceId}:${target.remoteCwd}`;
+}
+
+function readCachedSandboxRemotePath(key: string | null): string | null {
+  if (!key) return null;
+  const cached = sandboxRemotePathCache.get(key);
+  if (!cached) return null;
+  if (Date.now() - cached.cachedAtMs >= SANDBOX_GITHUB_ENV_CACHE_TTL_MS) {
+    sandboxRemotePathCache.delete(key);
+    return null;
+  }
+  sandboxRemotePathCache.delete(key);
+  sandboxRemotePathCache.set(key, cached);
+  return cached.remotePath;
+}
+
+function writeCachedSandboxRemotePath(key: string | null, remotePath: string): void {
+  if (!key || !remotePath) return;
+  while (sandboxRemotePathCache.size >= MAX_CACHED_SANDBOX_GITHUB_ENVS) {
+    sandboxRemotePathCache.delete(sandboxRemotePathCache.keys().next().value!);
+  }
+  sandboxRemotePathCache.set(key, { remotePath, cachedAtMs: Date.now() });
+}
 
 export function clearSandboxGitHubExecutionEnvironmentCacheForTests(): void {
   sandboxGitHubEnvCache.clear();
+  sandboxRemotePathCache.clear();
 }
 
 /** Read only execution-target Git context; never import the controller's credentials into SSH. */
@@ -1826,6 +1869,7 @@ process.stdout.write("\0" + JSON.stringify(env) + "\0");
     // only the shell and Git, and emit bounded, NUL-framed environment records.
     const probe = String.raw`
 printf '\0PAPERCLIP_GIT_CONTEXT_V1\0'
+[ -z "${"$"}{PATH-}" ] || printf 'PAPERCLIP_INTERNAL_REMOTE_PATH\0%s\0' "$PATH"
 if [ "$1" = host ]; then
   for key in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN PAPERCLIP_GIT_TOKEN GH_CONFIG_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_ASKPASS SSH_ASKPASS SSH_AUTH_SOCK GIT_SSH_COMMAND GIT_SSH; do
     eval 'value=${"$"}{'"$key"'-}'
@@ -1879,12 +1923,17 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
     const records = payload.split("\0");
     const roots: string[] = [];
     const networkRoots: string[] = [];
+    let probedRemotePath: string | null = null;
     for (let index = 0; index + 1 < records.length; index += 2) {
       const key = records[index]!;
       const value = records[index + 1]!;
-      if (key === "PAPERCLIP_GIT_METADATA_ROOT") roots.push(value);
+      if (key === "PAPERCLIP_INTERNAL_REMOTE_PATH") probedRemotePath = value;
+      else if (key === "PAPERCLIP_GIT_METADATA_ROOT") roots.push(value);
       else if (key === "PAPERCLIP_RUNNER_NETWORK_ROOT") networkRoots.push(value);
       else discovered[key] = value;
+    }
+    if (probedRemotePath) {
+      writeCachedSandboxRemotePath(sandboxRemotePathCacheKey(remote), probedRemotePath);
     }
     discovered.PAPERCLIP_GIT_METADATA_ROOTS = JSON.stringify([...new Set(roots)]);
     discovered.PAPERCLIP_RUNNER_NETWORK_ROOTS = JSON.stringify([...new Set(networkRoots)]);
@@ -1979,7 +2028,15 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
 }
 
 function buildBridgeForwardUrl(baseUrl: string, request: { path: string; query: string }): URL {
-  const url = new URL(request.path, baseUrl);
+  const canonicalPath = parseCanonicalSandboxBridgePath(request.path);
+  if (!canonicalPath) {
+    throw new Error(`Invalid bridge forward path: ${request.path}`);
+  }
+  const base = new URL(baseUrl);
+  const url = new URL(canonicalPath, base);
+  if (url.origin !== base.origin) {
+    throw new Error(`Bridge forward path escapes base origin: ${request.path}`);
+  }
   const query = request.query.trim();
   url.search = query.startsWith("?") ? query.slice(1) : query;
   return url;

@@ -241,18 +241,6 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
 
-export const SUMMARY_SLOT_SCOPE_KINDS = [
-  "project",
-  "workspaces_overview",
-  "project_workspace",
-  "execution_workspace",
-] as const;
-export type SummarySlotScopeKind = (typeof SUMMARY_SLOT_SCOPE_KINDS)[number];
-export const SUMMARY_SLOT_KEYS = ["header"] as const;
-export type SummarySlotKey = (typeof SUMMARY_SLOT_KEYS)[number];
-export const SUMMARY_SLOT_STATUSES = ["idle", "generating", "failed"] as const;
-export type SummarySlotStatus = (typeof SUMMARY_SLOT_STATUSES)[number];
-
 export const ISSUE_COMMENT_AUTHOR_TYPES = ["user", "agent", "system"] as const;
 export type IssueCommentAuthorType = (typeof ISSUE_COMMENT_AUTHOR_TYPES)[number];
 
@@ -1187,6 +1175,7 @@ export const LIVE_EVENT_TYPES = [
   "plugin.worker.crashed",
   "plugin.worker.restarted",
   "agent_setup_progress.updated",
+  "ai_provider.budget_exhausted",
   "cloud_trial.status.updated",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
@@ -1562,6 +1551,13 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
   "ai.providers.provide",
+  /**
+   * Provide managed starter-trial inference status, ephemeral upstream
+   * credentials, exhaustion notifications, and migration callbacks. Core
+   * validates upstream URLs, enforces model allowlists and per-run proxy
+   * isolation, and restricts selection strictly to operator-trusted plugins.
+   */
+  "ai.trial.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1635,6 +1631,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1649,15 +1646,32 @@ export const PLUGIN_CAPABILITIES = [
   "events.emit",
   "jobs.schedule",
   "webhooks.receive",
+  /**
+   * Provide an untrusted transport/crypto broker for outbound webhook bindings,
+   * leased event batches, acknowledgements, and channel broker operations.
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  "webhooks.broker.provide",
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
   // Connectors
   "connectors.provide",
+  "oauth.broker.provide",
+  /**
+   * Provide a transport/crypto broker for hosted MCP control-plane operations
+   * (client mirror sync, revocation index sync, subscription authority
+   * verification, and broker instance identity). Core validates all receipts,
+   * digests, and authority bindings locally and restricts selection strictly
+   * to operator-trusted plugins.
+   */
+  "mcp.broker.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1668,6 +1682,15 @@ export const PLUGIN_CAPABILITIES = [
   "ui.action.register",
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** Generic channel identifiers supported by `webhooks.broker.provide` plugins. */
+export const WEBHOOK_BROKER_CHANNELS = [
+  "slack-events",
+  "slack-forms",
+  "github-app",
+  "photon-receiver",
+] as const;
+export type WebhookBrokerChannel = (typeof WEBHOOK_BROKER_CHANNELS)[number];
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;
 export type PluginDatabaseNamespaceMode = (typeof PLUGIN_DATABASE_NAMESPACE_MODES)[number];
@@ -1735,6 +1758,11 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "companyMembersHeaderAction",
   "sidebarFooterAction",
   "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
+  "onboardingStepBanner",
+  "trialBlockedBanner",
+  "trialGateOverlay",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",

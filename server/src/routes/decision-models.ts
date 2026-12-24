@@ -6,6 +6,7 @@ import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { decisionModelService, settingsDecisionTest } from "../services/decision-models.js";
+import { decisionPrioritizationService } from "../services/decision-prioritization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { parseCostDateRange, parseCostLimit } from "./costs.js";
 
@@ -29,7 +30,11 @@ export function decisionModelRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId); assertBoard(req);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden("Manage connections permission is required");
-    res.json(await service.configure(companyId, getActorInfo(req).actorId, req.body));
+    const updated = await service.configure(companyId, getActorInfo(req).actorId, req.body);
+    if (updated.enabled && updated.allowBackground) {
+      void decisionPrioritizationService(db).rearmConfigFailedScores(companyId).catch(() => {});
+    }
+    res.json(updated);
   });
   router.get("/companies/:companyId/decision-model/availability", async (req, res) => {
     const companyId = req.params.companyId as string;

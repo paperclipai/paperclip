@@ -69,6 +69,11 @@ export const environmentLeases = pgTable(
       .on(table.status, table.id)
       .where(sql`${table.status} not in ('released', 'expired', 'failed')`)
       .concurrently(),
+    // Idle-sleep-safety failed-lease proof branch (complements liveStatusIdIdx).
+    failedStatusIdIdx: index("environment_leases_failed_status_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} = 'failed'`)
+      .concurrently(),
     retainedOrphanCandidateIdx: index("environment_leases_retained_orphan_candidate_idx")
       .on(table.id)
       .where(sql`${table.cleanupStatus} = 'success'

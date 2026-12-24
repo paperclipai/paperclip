@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ActivityEvent,
+  BatchHydrateCompanyRecordsResponse,
   CompanyRecordDetail,
   RecordDatabaseDetail,
 } from "@paperclipai/shared";
@@ -18,6 +19,7 @@ vi.mock("@/api/records", () => ({
   recordsApi: {
     getRecord: vi.fn(),
     getDatabase: vi.fn(),
+    batchHydrate: vi.fn(),
   },
 }));
 
@@ -108,6 +110,20 @@ function makeEvent(id: string, recordId: string, msOffset = 0): ActivityEvent {
   };
 }
 
+function makeBatchResponse(
+  partial: Partial<BatchHydrateCompanyRecordsResponse>,
+): BatchHydrateCompanyRecordsResponse {
+  return {
+    records: [],
+    redactedRecordIds: [],
+    missingRecordIds: [],
+    databases: [],
+    redactedDatabaseIds: [],
+    missingDatabaseIds: [],
+    ...partial,
+  };
+}
+
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
@@ -143,17 +159,96 @@ afterEach(() => {
 });
 
 describe("useRecordActivityItems", () => {
+  it("collapses 9 records across 2 databases into 1 batchHydrate call and seeds detail & database caches", async () => {
+    const dbB: RecordDatabaseDetail = {
+      ...DATABASE,
+      id: "db-2",
+      path: "marketing/assets",
+      name: "Assets",
+      singularName: "Asset",
+    };
+
+    const events: ActivityEvent[] = [
+      ...Array.from({ length: 5 }, (_, i) => makeEvent(`evt-a-${i}`, `rec-a-${i}`, i * 100)),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        ...makeEvent(`evt-b-${i}`, `rec-b-${i}`, (5 + i) * 100),
+        details: {
+          sourceIssueId: "issue-1",
+          databaseId: dbB.id,
+          databasePath: dbB.path,
+        },
+      })),
+    ];
+
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async (_companyId, body) =>
+      makeBatchResponse({
+        records: (body.recordIds ?? []).map((id) => ({
+          ...makeRecord(id, `Title ${id}`),
+          databaseId: id.startsWith("rec-b-") ? dbB.id : DATABASE.id,
+          databasePath: id.startsWith("rec-b-") ? dbB.path : DATABASE.path,
+        })),
+        databases: [DATABASE, dbB],
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems(events, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    // 9 records + 2 databases collapsed into 1 single batch request!
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(recordsApi.getRecord)).not.toHaveBeenCalled();
+    expect(vi.mocked(recordsApi.getDatabase)).not.toHaveBeenCalled();
+
+    // Individual detail & database caches were seeded for downstream readers.
+    expect(queryClient.getQueryData(queryKeys.records.detail(COMPANY_ID, "rec-a-0"))).toBeDefined();
+    expect(queryClient.getQueryData(queryKeys.records.detail(COMPANY_ID, "rec-b-0"))).toBeDefined();
+    expect(
+      queryClient.getQueryData(queryKeys.records.database(COMPANY_ID, DATABASE.id, false)),
+    ).toEqual(DATABASE);
+    expect(
+      queryClient.getQueryData(queryKeys.records.database(COMPANY_ID, dbB.id, false)),
+    ).toEqual(dbB);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("bulk");
+  });
+
   it.each([403, 404] as const)(
-    "gives redaction precedence over previously loaded cached details when a refetch returns HTTP %i",
+    "gives redaction precedence over previously loaded cached details when a refetch marks the record %i",
     async (status) => {
       const recordId = `rec-${status}`;
       const loadedRecord = makeRecord(recordId, `Secret Plan ${status}`);
       const events = [makeEvent(`evt-${status}`, recordId)];
 
-      vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
-      vi.mocked(recordsApi.getRecord)
-        .mockResolvedValueOnce(loadedRecord)
-        .mockRejectedValueOnce(new ApiError("Denied", status, null));
+      vi.mocked(recordsApi.batchHydrate)
+        .mockResolvedValueOnce(
+          makeBatchResponse({
+            records: [loadedRecord],
+            databases: [DATABASE],
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeBatchResponse({
+            records: [],
+            redactedRecordIds: status === 403 ? [recordId] : [],
+            missingRecordIds: status === 404 ? [recordId] : [],
+            databases: [DATABASE],
+          }),
+        );
 
       const queryClient = new QueryClient({
         defaultOptions: {
@@ -184,7 +279,7 @@ describe("useRecordActivityItems", () => {
         expect(latestItems[0].presentation.record.title).toBe(`Secret Plan ${status}`);
       }
 
-      // Trigger background refetch that fails with 403/404 while cached data still exists.
+      // Trigger background refetch via per-record invalidation while cached detail still exists.
       await act(async () => {
         await queryClient.invalidateQueries({
           queryKey: queryKeys.records.detail(COMPANY_ID, recordId),
@@ -192,7 +287,7 @@ describe("useRecordActivityItems", () => {
       });
       await flushMicrotasks();
 
-      // Cached data is still present in TanStack Query, yet redaction must hide it immediately.
+      // Cached detail is still present in TanStack Query, yet redaction must hide it immediately.
       expect(queryClient.getQueryData(queryKeys.records.detail(COMPANY_ID, recordId))).toBeDefined();
       expect(latestItems).toHaveLength(1);
       expect(latestItems[0]?.presentation.variant).toBe("redacted");
@@ -201,7 +296,7 @@ describe("useRecordActivityItems", () => {
     },
   );
 
-  it("caps record fetches at 40 unique IDs, preserves full unique receipt totals, and omits denied records", async () => {
+  it("caps record fetches at 40 unique IDs in a single batch, preserves full unique receipt totals, and omits denied records", async () => {
     // 50 receipts touching 45 unique records (5 records have duplicate receipts).
     const events: ActivityEvent[] = [];
     for (let i = 1; i <= 45; i += 1) {
@@ -212,15 +307,22 @@ describe("useRecordActivityItems", () => {
     }
 
     // Two of the fetched latest records are denied (403 and 404).
-    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
-    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) => {
-      if (recordId === "rec-45") {
-        throw new ApiError("Forbidden", 403, null);
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async (_companyId, body) => {
+      const requested = body.recordIds ?? [];
+      const records: CompanyRecordDetail[] = [];
+      const redactedRecordIds: string[] = [];
+      const missingRecordIds: string[] = [];
+      for (const id of requested) {
+        if (id === "rec-45") redactedRecordIds.push(id);
+        else if (id === "rec-44") missingRecordIds.push(id);
+        else records.push(makeRecord(id, `Deliverable ${id}`));
       }
-      if (recordId === "rec-44") {
-        throw new ApiError("Not Found", 404, null);
-      }
-      return makeRecord(recordId, `Deliverable ${recordId}`);
+      return makeBatchResponse({
+        records,
+        redactedRecordIds,
+        missingRecordIds,
+        databases: [DATABASE],
+      });
     });
 
     const queryClient = new QueryClient({
@@ -245,8 +347,9 @@ describe("useRecordActivityItems", () => {
 
     await flushMicrotasks(10);
 
-    // Fetch cap enforced at 40 unique record IDs.
-    expect(vi.mocked(recordsApi.getRecord)).toHaveBeenCalledTimes(40);
+    // Fetch cap enforced at 40 unique record IDs in 1 batch request.
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(recordsApi.batchHydrate).mock.calls[0]?.[1].recordIds).toHaveLength(40);
 
     // Table shows only viewer-accessible hydrated records (38), while totalCount
     // counts all unique non-redacted record IDs across all receipts (45 - 2 denied = 43).
@@ -285,14 +388,16 @@ describe("useRecordActivityItems", () => {
       });
     }
 
-    vi.mocked(recordsApi.getDatabase).mockImplementation(async (_companyId, dbId) =>
-      dbId === dbB.id ? dbB : DATABASE,
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async (_companyId, body) =>
+      makeBatchResponse({
+        records: (body.recordIds ?? []).map((recordId) => ({
+          ...makeRecord(recordId, `Record ${recordId}`),
+          databaseId: recordId.startsWith("dbb-") ? dbB.id : DATABASE.id,
+          databasePath: recordId.startsWith("dbb-") ? dbB.path : DATABASE.path,
+        })),
+        databases: (body.databaseIds ?? []).map((dbId) => (dbId === dbB.id ? dbB : DATABASE)),
+      }),
     );
-    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) => ({
-      ...makeRecord(recordId, `Record ${recordId}`),
-      databaseId: recordId.startsWith("dbb-") ? dbB.id : DATABASE.id,
-      databasePath: recordId.startsWith("dbb-") ? dbB.path : DATABASE.path,
-    }));
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -365,9 +470,11 @@ describe("useRecordActivityItems", () => {
 
   it("keeps returned record activity items referentially stable across unrelated parent re-renders", async () => {
     const events: ActivityEvent[] = [makeEvent("evt-stable-1", "rec-stable-1", 100)];
-    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
-    vi.mocked(recordsApi.getRecord).mockResolvedValue(
-      makeRecord("rec-stable-1", "Stable Record"),
+    vi.mocked(recordsApi.batchHydrate).mockResolvedValue(
+      makeBatchResponse({
+        records: [makeRecord("rec-stable-1", "Stable Record")],
+        databases: [DATABASE],
+      }),
     );
 
     const queryClient = new QueryClient({
@@ -401,7 +508,7 @@ describe("useRecordActivityItems", () => {
     expect(afterRerender).toBe(beforeRerender);
   });
 
-  it("redacts cached record details when an older receipt omits databaseId and the record's database returns 403", async () => {
+  it("redacts cached record details when an older receipt omits databaseId and the record is redacted by the server", async () => {
     const legacyEvent: ActivityEvent = {
       ...makeEvent("evt-legacy-db-deny", "rec-legacy-deny", 100),
       details: { sourceIssueId: "issue-1" },
@@ -409,15 +516,17 @@ describe("useRecordActivityItems", () => {
     const restrictedRecord = makeRecord("rec-legacy-deny", "Secret Cached Title");
     restrictedRecord.databaseId = "db-restricted-legacy";
 
-    vi.mocked(recordsApi.getRecord).mockResolvedValue(restrictedRecord);
-    vi.mocked(recordsApi.getDatabase).mockRejectedValue(
-      new ApiError("Forbidden", 403, { error: "Forbidden" }),
+    vi.mocked(recordsApi.batchHydrate).mockResolvedValue(
+      makeBatchResponse({
+        records: [],
+        redactedRecordIds: [restrictedRecord.id],
+      }),
     );
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    // Pre-populate cached record detail before database denial arrives.
+    // Pre-populate cached record detail before batch denial arrives.
     queryClient.setQueryData(
       queryKeys.records.detail(COMPANY_ID, restrictedRecord.id),
       restrictedRecord,
@@ -441,12 +550,18 @@ describe("useRecordActivityItems", () => {
     expect(JSON.stringify(latestItems)).not.toContain("Secret Cached Title");
   });
 
-  it("emits an inline error card when a record fetch fails with a non-403/404 server error", async () => {
+  it("emits an inline error card when batch hydration fails with a non-403/404 server error and recovers on per-record retry", async () => {
     const event = makeEvent("evt-server-err", "rec-server-err", 100);
-    vi.mocked(recordsApi.getRecord).mockRejectedValue(
-      new ApiError("Service Unavailable", 503, { error: "Service Unavailable" }),
-    );
-    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
+    let failTemp = true;
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async () => {
+      if (failTemp) {
+        throw new ApiError("Service Unavailable", 503, { error: "Service Unavailable" });
+      }
+      return makeBatchResponse({
+        records: [makeRecord("rec-server-err", "Recovered Record")],
+        databases: [DATABASE],
+      });
+    });
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -472,6 +587,188 @@ describe("useRecordActivityItems", () => {
       expect(latestItems[0].presentation.notice.kind).toBe("error");
       expect(latestItems[0].presentation.notice.message).toBe("Couldn’t load record");
     }
+
+    failTemp = false;
+    await act(async () => {
+      await latestItems[0]?.onRetry?.();
+    });
+    await flushMicrotasks(10);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.title).toBe("Recovered Record");
+    }
+  });
+
+  it("retries the batch immediately on the first click even when the detail cache was prefilled", async () => {
+    const recordId = "rec-prefilled-err";
+    const event = makeEvent("evt-prefilled-err", recordId, 100);
+    let failTemp = true;
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async () => {
+      if (failTemp) {
+        throw new ApiError("Service Unavailable", 503, { error: "Service Unavailable" });
+      }
+      return makeBatchResponse({
+        records: [makeRecord(recordId, "Fresh After Retry")],
+        databases: [DATABASE],
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Pre-populate the individual detail cache before the batch request fails.
+    queryClient.setQueryData(
+      queryKeys.records.detail(COMPANY_ID, recordId),
+      makeRecord(recordId, "Stale Prefilled Record"),
+    );
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([event], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(1);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    failTemp = false;
+    await act(async () => {
+      await latestItems[0]?.onRetry?.();
+    });
+    await flushMicrotasks(10);
+
+    // Recovered on the very first Retry click with 1 additional batchHydrate call.
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(2);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.title).toBe("Fresh After Retry");
+    }
+  });
+
+  it("does not trigger extra automatic batch refetches from retry wrappers when QueryClient retries are enabled", async () => {
+    const events = [
+      makeEvent("evt-retry-1", "rec-retry-1", 0),
+      makeEvent("evt-retry-2", "rec-retry-2", 100),
+    ];
+    let failTemp = true;
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async () => {
+      if (failTemp) {
+        throw new ApiError("Service Unavailable", 503, { error: "Service Unavailable" });
+      }
+      return makeBatchResponse({
+        records: [
+          makeRecord("rec-retry-1", "Recovered 1"),
+          makeRecord("rec-retry-2", "Recovered 2"),
+        ],
+        databases: [DATABASE],
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: 1,
+          retryDelay: 1,
+        },
+      },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems(events, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(20);
+
+    // Only batchQuery itself retried once (1 initial + 1 retry = 2 total);
+    // the synthetic per-record retry wrappers must NOT auto-refetch the batch.
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(2);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    failTemp = false;
+    await act(async () => {
+      await latestItems[0]?.onRetry?.();
+    });
+    await flushMicrotasks(10);
+
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(3);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("table");
+  });
+
+  it("retries immediately on the second Retry click after two consecutive 5xx batch failures", async () => {
+    const recordId = "rec-double-fail";
+    const event = makeEvent("evt-double-fail", recordId, 100);
+    let attempts = 0;
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async () => {
+      attempts += 1;
+      if (attempts <= 2) {
+        throw new ApiError("Service Unavailable", 503, { error: "Service Unavailable" });
+      }
+      return makeBatchResponse({
+        records: [makeRecord(recordId, "Recovered On Third Attempt")],
+        databases: [DATABASE],
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([event], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    // Initial load failed (attempt 1).
+    expect(attempts).toBe(1);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    // First Retry click fails again (attempt 2, updating batchQuery.errorUpdatedAt).
+    await act(async () => {
+      await latestItems[0]?.onRetry?.();
+    });
+    await flushMicrotasks(10);
+    expect(attempts).toBe(2);
+    expect(latestItems[0]?.presentation.variant).toBe("error");
+
+    // Second Retry click must immediately call batchHydrate (attempt 3) — never swallowed.
+    await act(async () => {
+      await latestItems[0]?.onRetry?.();
+    });
+    await flushMicrotasks(10);
+    expect(attempts).toBe(3);
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.title).toBe("Recovered On Third Attempt");
+    }
   });
 
   it("keeps earlier run bursts visible as receipt summaries when later runs exceed the 40-record fetch cap", async () => {
@@ -484,9 +781,13 @@ describe("useRecordActivityItems", () => {
       runId: "run-late",
     }));
 
-    vi.mocked(recordsApi.getDatabase).mockResolvedValue(DATABASE);
-    vi.mocked(recordsApi.getRecord).mockImplementation(async (_companyId, recordId) =>
-      makeRecord(recordId, `Record ${recordId}`),
+    vi.mocked(recordsApi.batchHydrate).mockImplementation(async (_companyId, body) =>
+      makeBatchResponse({
+        records: (body.recordIds ?? []).map((recordId) =>
+          makeRecord(recordId, `Record ${recordId}`),
+        ),
+        databases: [DATABASE],
+      }),
     );
 
     const queryClient = new QueryClient({
@@ -506,8 +807,9 @@ describe("useRecordActivityItems", () => {
     );
     await flushMicrotasks(10);
 
-    // Fetch cap is still enforced at 40 unique records (the latest run).
-    expect(vi.mocked(recordsApi.getRecord)).toHaveBeenCalledTimes(40);
+    // Fetch cap is still enforced at 40 unique records (the latest run) in 1 batch call.
+    expect(vi.mocked(recordsApi.batchHydrate)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(recordsApi.batchHydrate).mock.calls[0]?.[1].recordIds).toHaveLength(40);
     // Both the earlier capped burst and the later hydrated burst remain visible.
     expect(latestItems).toHaveLength(2);
     expect(latestItems[0]?.presentation.variant).toBe("bulk");
@@ -517,5 +819,52 @@ describe("useRecordActivityItems", () => {
       expect(latestItems[0].presentation.groups[0]?.rows).toHaveLength(0);
     }
     expect(latestItems[1]?.presentation.variant).toBe("table");
+  });
+
+  it("keeps readable records visible alongside restricted notices in a mixed burst", async () => {
+    const events = [
+      makeEvent("evt-mix-ok", "rec-mix-ok", 0),
+      makeEvent("evt-mix-403", "rec-mix-403", 200),
+    ];
+
+    vi.mocked(recordsApi.batchHydrate).mockResolvedValue(
+      makeBatchResponse({
+        records: [makeRecord("rec-mix-ok", "Loaded rec-mix-ok")],
+        redactedRecordIds: ["rec-mix-403"],
+        databases: [DATABASE],
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems(events, COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("single");
+    if (latestItems[0]?.presentation.variant === "single") {
+      expect(latestItems[0].presentation.record.id).toBe("rec-mix-ok");
+    }
+    expect(latestItems[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "redacted",
+        notice: expect.objectContaining({
+          kind: "redacted",
+          databasePath: "Restricted database",
+        }),
+      }),
+    ]);
   });
 });

@@ -4,19 +4,25 @@ export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/ma
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
+import { type Db, aiProviderDefaults, companySecrets, connectionGrants, environmentLeases } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
-  aiConnectionMetadataSchema, aiRoutingHarness,
+  aiConnectionMetadataSchema,
+  aiRoutingBaseUrl,
+  aiRoutingHarness,
+  parseMicrosoftFoundryProjectEndpoint,
+  supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
+import { resolveOpenCodeModelLimits } from "./opencode-model-limits.js";
+import { resolveOpenRouterModelLimits } from "./openrouter-models.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
@@ -33,6 +39,16 @@ import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigrav
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
 import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
+import type { ManagedAiRuntimeCleanupOptions } from "./plugin-ai-lease-handover.js";
+import {
+  defaultEntraTokenCache,
+  EntraTokenError,
+  FOUNDRY_INFERENCE_TOKEN_SCOPE,
+  hashSecretForTokenCache,
+  resolvePublicPaperclipBaseUrl,
+  startFoundryEntraInferenceProxy,
+  type EntraTokenCache,
+} from "./microsoft-foundry/index.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -57,7 +73,7 @@ function projectAuthConflict(files: string[]) {
 // Blank values intentionally override inherited credentials in CLI child environments.
 export const AI_AUTH_ENV_KEYS = [
   "COPILOT_GITHUB_TOKEN",
-  "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS",
+  "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT", "PAPERCLIP_CODEX_PROVIDERS",
   "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
   "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
   "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
@@ -70,6 +86,9 @@ export const AI_AUTH_ENV_KEYS = [
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
+  "BOUNDLESS_API_KEY",
+  "YDC_API_KEY",
+  "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
   "XAI_API_KEY",
   "GROK_API_KEY",
   "GROQ_API_KEY",
@@ -143,6 +162,12 @@ export async function assertManagedAiProjectAuth(
   const pattern =
     "apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider[[:space:]]*=|env_key[[:space:]]*=|experimental_bearer_token|cli_auth_credentials_store";
   if (target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && files.length) {
+    const routing = config.managedAiRouting as { kind?: unknown } | undefined;
+    if (routing?.kind === "youcom-inference" &&
+        !supportsYouComInference(aiRoutingHarness("paperclip_runner", config.provider, config.acpxAgent), true)) {
+      throw unprocessable("You.com requires OpenCode in this plugin environment. Select OpenCode or change the environment.",
+        { code: "ai_connection_incompatible" });
+    }
     if (options.deferRunnerTaskCapabilityCheck) return;
     const description = environmentTaskResultSchema.parse(await target.runnerTask({ kind: "describe" }));
     if (description.kind !== "description" || description.projectAuthCheckVersion !== 1) {
@@ -259,6 +284,12 @@ export async function prepareManagedAiRuntime(
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
     pluginWorkerManager?: PluginWorkerManager;
+    foundryTokenCache?: EntraTokenCache;
+    foundryProxyUpstreamFetch?: typeof fetch;
+    executionTarget?: AdapterExecutionTarget | null;
+    isRemoteTarget?: boolean;
+    runId?: string | null;
+    skipModelLimitFetch?: boolean;
     config: Record<string, unknown>;
   },
 ) {
@@ -308,6 +339,7 @@ export async function prepareManagedAiRuntime(
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
   let releasePluginAi: (() => Promise<void>) | undefined;
+  let releaseFoundryProxy: (() => Promise<void>) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
@@ -538,12 +570,148 @@ export async function prepareManagedAiRuntime(
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
-    const effectiveRouting = preparedPluginAi && routing
+    let effectiveRouting = preparedPluginAi && routing
       ? { ...routing, baseUrl: preparedPluginAi.baseUrl }
       : routing;
     const effectiveModel = preparedPluginAi?.model
       ?? (typeof input.config.model === "string" ? input.config.model : "");
-    const projected = effectiveRouting ? managedProviderRouting(effectiveRouting, harness, value, effectiveModel) : undefined;
+    let runtimeRoutingCredential = value;
+    if (
+      effectiveRouting?.kind === "microsoft-foundry" &&
+      effectiveRouting.foundry?.authMode === "entra_service_principal"
+    ) {
+      const tokenCache = input.foundryTokenCache ?? defaultEntraTokenCache;
+      const parsedFoundry = parseMicrosoftFoundryProjectEndpoint(
+        effectiveRouting.foundry.projectEndpoint,
+        {
+          allowLoopbackHttpForTest:
+            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
+            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true",
+        },
+      );
+      if (!parsedFoundry) {
+        throw unprocessable("Microsoft Foundry connection has an invalid project endpoint.");
+      }
+      const pathPrefix = harness === "claude_local" ? "/anthropic" : "/openai/v1";
+      const upstreamBaseUrl =
+        harness === "claude_local"
+          ? `${parsedFoundry.accountOrigin}/anthropic`
+          : parsedFoundry.openAiBaseUrl;
+      const isRemoteTarget =
+        input.isRemoteTarget ?? input.executionTarget?.kind === "remote";
+      let publicServerBaseUrl: string | null = null;
+      if (isRemoteTarget) {
+        const serverRunEnv = await serverEnvironmentForRuns();
+        const fallbackApiUrl =
+          (typeof configuredEnv.PAPERCLIP_API_URL === "string" &&
+            configuredEnv.PAPERCLIP_API_URL.trim()) ||
+          process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() ||
+          process.env.PUBLIC_BASE_URL?.trim() ||
+          serverRunEnv.PAPERCLIP_API_URL?.trim() ||
+          null;
+        publicServerBaseUrl = resolvePublicPaperclipBaseUrl(fallbackApiUrl);
+        if (!publicServerBaseUrl) {
+          throw unprocessable(
+            "Remote execution with Microsoft Foundry Entra Service Principal requires PAPERCLIP_PUBLIC_URL or PAPERCLIP_API_URL so Paperclip can renew short-lived Entra tokens during runs.",
+            { code: "microsoft_foundry_remote_callback_missing" },
+          );
+        }
+      }
+      let probeLeaseId: string | null = null;
+      let releaseProbeLease: (() => Promise<void>) | undefined;
+      if (isRemoteTarget && !input.runId) {
+        probeLeaseId = randomUUID();
+        await db.insert(environmentLeases).values({
+          id: probeLeaseId,
+          companyId: input.companyId,
+          environmentId: null,
+          status: "active",
+          leasePolicy: "ephemeral",
+          provider: "foundry-ai-probe",
+          providerLeaseId: `foundry-probe:${probeLeaseId}`,
+          expiresAt: new Date(Date.now() + 5 * 60_000),
+        });
+        let probeLeaseDeleted = false;
+        const createdProbeLeaseId = probeLeaseId;
+        releaseProbeLease = async () => {
+          if (probeLeaseDeleted) return;
+          await db
+            .delete(environmentLeases)
+            .where(
+              and(
+                eq(environmentLeases.companyId, input.companyId),
+                eq(environmentLeases.id, createdProbeLeaseId),
+              ),
+            );
+          probeLeaseDeleted = true;
+        };
+        releaseFoundryProxy = releaseProbeLease;
+      }
+      const targetLeaseId =
+        input.executionTarget?.kind === "remote" &&
+        typeof input.executionTarget.leaseId === "string" &&
+        input.executionTarget.leaseId.trim().length > 0
+          ? input.executionTarget.leaseId.trim()
+          : null;
+      try {
+        const foundryProxy = await startFoundryEntraInferenceProxy({
+          tokenCache,
+          tokenRequest: {
+            companyId: input.companyId,
+            connectionId: selection.connection.id,
+            secretRevisionOrHash: freshness
+              ? `v${freshness.version}-e${freshness.epoch}`
+              : hashSecretForTokenCache(value),
+            tenantId: effectiveRouting.foundry.tenantId!,
+            clientId: effectiveRouting.foundry.clientId!,
+            clientSecret: value,
+            scope: FOUNDRY_INFERENCE_TOKEN_SCOPE,
+          },
+          upstreamBaseUrl,
+          pathPrefix,
+          isRemoteTarget,
+          publicServerBaseUrl,
+          remoteBinding: {
+            grantId: selection.grant.id,
+            secretId: credentialRef?.secretId ?? null,
+            secretEpoch: freshness?.epoch ?? null,
+            runId: input.runId ?? null,
+            probeLeaseId,
+            targetLeaseId,
+          },
+          upstreamFetch: input.foundryProxyUpstreamFetch,
+        });
+        releaseFoundryProxy = async () => {
+          await foundryProxy.release();
+          await releaseProbeLease?.();
+        };
+        runtimeRoutingCredential = foundryProxy.apiKey;
+        effectiveRouting = { ...effectiveRouting, baseUrl: foundryProxy.baseUrl };
+      } catch (error) {
+        if (error instanceof EntraTokenError) {
+          throw unprocessable(error.message, { code: error.code });
+        }
+        throw error;
+      }
+    }
+    const routingLimits =
+      effectiveRouting && harness === "opencode_local" && !input.skipModelLimitFetch
+        ? await resolveOpenCodeModelLimits({
+            route: effectiveRouting,
+            baseUrl: aiRoutingBaseUrl(effectiveRouting, harness),
+            credential: runtimeRoutingCredential,
+            model: effectiveModel,
+          })
+        : undefined;
+    const projected = effectiveRouting
+      ? managedProviderRouting(
+          effectiveRouting,
+          harness,
+          runtimeRoutingCredential,
+          effectiveModel,
+          routingLimits,
+        )
+      : undefined;
     if (projected) {
       const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
@@ -556,6 +724,18 @@ export async function prepareManagedAiRuntime(
       }
       if (projected.hermesConfig) await writeFile(path.join(providerHome, "config.yaml"), projected.hermesConfig, { mode: 0o600 });
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
+    } else if (
+      harness === "opencode_local"
+      && !input.skipModelLimitFetch
+      && (selection.attribution.provider === "openrouter" || effectiveModel.startsWith("openrouter/"))
+    ) {
+      const openRouterLimits = await resolveOpenRouterModelLimits(effectiveModel);
+      if (openRouterLimits) {
+        env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW = String(openRouterLimits.contextWindow);
+        if (openRouterLimits.outputLimit !== undefined) {
+          env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT = String(openRouterLimits.outputLimit);
+        }
+      }
     }
     const attribution = { ...selection.attribution } as typeof selection.attribution & { subscriptionId?: string };
     if (attribution.method === "subscription") {
@@ -575,21 +755,30 @@ export async function prepareManagedAiRuntime(
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
     const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPluginManaged ? `plugin-ai:${routing!.pluginKey}:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
+    let pluginLeaseReleased = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
-    const removeHome = async () => {
-      await releasePluginAi?.();
-      if (home) await rm(home, { recursive: true, force: true });
-      homeRemoved = true;
-      releaseCredentialHome?.();
+    const removeHome = async (options?: ManagedAiRuntimeCleanupOptions) => {
+      if (!options?.preservePluginLease && !pluginLeaseReleased) {
+        await releasePluginAi?.();
+        pluginLeaseReleased = true;
+      }
+      if (!homeRemoved) {
+        await releaseFoundryProxy?.();
+        if (home) await rm(home, { recursive: true, force: true });
+        homeRemoved = true;
+        releaseCredentialHome?.();
+      }
     };
     let cleanupRunning: Promise<void> | undefined;
-    const cleanupRuntime = (): Promise<void> => cleanupRunning ??= (async () => {
-      if (homeRemoved) return;
-      const cleanup = async () => {
-        if (removalOnly) {
-          await removeHome();
+    const cleanupRuntime = async (options?: ManagedAiRuntimeCleanupOptions): Promise<void> => {
+      while (cleanupRunning) await cleanupRunning;
+      if (homeRemoved && (options?.preservePluginLease || pluginLeaseReleased || !releasePluginAi)) return;
+      cleanupRunning = (async () => {
+        const cleanup = async () => {
+        if (removalOnly || homeRemoved) {
+          await removeHome(options);
           return;
         }
         let googleRecovery: ReturnType<typeof quotaCredentialRecovery> | undefined;
@@ -597,7 +786,9 @@ export async function prepareManagedAiRuntime(
         try {
           if (subscriptionFile) {
             const incoming = antigravitySubscription
-              ? sanitizeAntigravityCredential(await readLocalAiCredentialFile(authFile)) : undefined;
+              ? await readLocalAiCredentialFile(authFile).then(sanitizeAntigravityCredential)
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)))
+              : undefined;
             if (antigravitySubscription && incoming !== originalCredential) {
               const accountEmail = selection.grant.providerTenant?.name;
               if (!credentialRef || !freshness || !accountEmail) throw new Error("The selected Google credential recovery authority is unavailable");
@@ -626,7 +817,8 @@ export async function prepareManagedAiRuntime(
                   refreshedCredential: incoming!, managedHome: providerHome,
                   accountEmail: selection.grant.providerTenant?.name,
                 })
-              : await readFile(authFile, "utf8");
+              : await readFile(authFile, "utf8")
+                  .catch((error: NodeJS.ErrnoException) => (error?.code === "ENOENT" ? originalCredential : Promise.reject(error)));
             if (googleRecovery) {
               const pending = await googleRecovery.read();
               if (!pending?.google) throw new Error("The Google credential recovery journal is unavailable");
@@ -723,7 +915,7 @@ export async function prepareManagedAiRuntime(
           // A committed save, intentional generation discard, or encrypted
           // recovery handoff must own the refresh before deleting its home.
           removalOnly = true;
-          await removeHome();
+          await removeHome(options);
         } catch (error) {
           if (!durableGoogleRefresh && !removalOnly) throw error;
           // Once native retirement and encrypted fsync transfer ownership, the
@@ -732,7 +924,7 @@ export async function prepareManagedAiRuntime(
             removalOnly = true;
             deferredWriteback = { cause: error };
           }
-          await removeHome();
+          await removeHome(options);
           if (deferredWriteback) throw new RetiredCredentialRecoveryError(deferredWriteback.cause);
         }
       };
@@ -741,10 +933,13 @@ export async function prepareManagedAiRuntime(
         return await (antigravitySubscription
           ? withAccountHomeSecretMutationLock(undefined, input.companyId, cleanup) : cleanup());
       } catch (error) {
-        if (retainedCleanupScope && !homeRemoved) retainAiCredentialCleanup({ scope: retainedCleanupScope, home: providerHome, cleanup: cleanupRuntime });
+        if (retainedCleanupScope && !homeRemoved) retainAiCredentialCleanup({ scope: retainedCleanupScope, home: providerHome, cleanup: options?.preservePluginLease ? cleanupPreservingPluginLease : cleanupRuntime });
         throw error;
       }
-    })().finally(() => { cleanupRunning = undefined; });
+      })().finally(() => { cleanupRunning = undefined; });
+      return cleanupRunning;
+    };
+    const cleanupPreservingPluginLease = () => cleanupRuntime({ preservePluginLease: true });
     return {
       sessionIdentity,
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
@@ -771,10 +966,19 @@ export async function prepareManagedAiRuntime(
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
       ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,
+      ...(input.isRemoteTarget !== undefined || input.executionTarget !== undefined
+        ? {
+            preparedForRemoteTarget: Boolean(
+              input.isRemoteTarget ?? input.executionTarget?.kind === "remote",
+            ),
+          }
+        : {}),
+      ...(input.runId !== undefined ? { boundRunId: input.runId } : {}),
       home,
       cleanup: cleanupRuntime,
     };
   } catch (error) {
+    await releaseFoundryProxy?.();
     await releasePluginAi?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();
@@ -794,7 +998,7 @@ export async function withManagedAiProbe<T>(
   input: Parameters<typeof prepareManagedAiRuntime>[1],
   probe: (runtime: Awaited<ReturnType<typeof prepareManagedAiRuntime>>) => Promise<T>,
 ): Promise<T> {
-  const runtime = await prepareManagedAiRuntime(db, input);
+  const runtime = await prepareManagedAiRuntime(db, { ...input, skipModelLimitFetch: true });
   let retained = false;
   try {
     return await probe(runtime);

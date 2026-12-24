@@ -18,6 +18,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
@@ -159,7 +160,7 @@ function AuditEntityNode({ record }: { record: AuditActionRecord }) {
   if (issueRef) {
     return (
       <Link to={`/issues/${issueRef}`} className="font-medium text-primary hover:underline">
-        {issue?.identifier ? `${issue.identifier}${issue.title ? ` · ${issue.title}` : ""}` : "the task"}
+        {issue?.identifier ? <>{issue.identifier}{issue.title ? <> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span></> : null}</> : "the task"}
       </Link>
     );
   }
@@ -282,6 +283,7 @@ export function AuditFeed({
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: Boolean(companyId),
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const lacksAgentAuditPermission =
     evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
@@ -292,13 +294,17 @@ export function AuditFeed({
 
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId, { signal }),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const agentMap = useMemo(
@@ -351,11 +357,17 @@ export function AuditFeed({
       from: filters.from,
       to: filters.to,
     }),
-    queryFn: ({ pageParam }) =>
-      auditApi.listAgentActions(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
+    queryFn: ({ pageParam, signal }) =>
+      auditApi.listAgentActions(
+        companyId,
+        { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined },
+        { signal },
+      ),
     enabled: Boolean(companyId) && !boardAccessPendingForPrivileged && !clientPermissionDenied,
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     // The shared retry policy already covers this: a 403 never retries, a
     // transient failure pauses across an outage and retries with backoff.
   });

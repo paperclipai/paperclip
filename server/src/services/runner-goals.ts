@@ -21,6 +21,7 @@ import type {
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { dispatchLiveRunnerGoalControl } from "./runner-goal-control-broker.js";
 import { publishLiveEvent } from "./live-events.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
 const OPEN_ACTION_STATUSES = ["pending", "delivering", "delivered"] as const;
@@ -312,35 +313,169 @@ export function runnerGoalService(
     return { issue, agent };
   }
 
-  async function projection(companyId: string, issueId: string, requestedAgentId?: string | null): Promise<RunnerGoalProjection | null> {
+  function noAgentProjection(issueId: string): RunnerGoalProjection {
+    return {
+      issueId,
+      agentId: null,
+      adapterType: null,
+      sessionId: null,
+      capability: {
+        availability: "unsupported",
+        verified: true,
+        actions: [],
+        autonomousUpdates: false,
+        persistentAcrossResume: false,
+        maxObjectiveChars: 4_000,
+        tokenBudgetControl: false,
+        usageReporting: false,
+        reasonCode: "no_agent_selected",
+        reason: "Select an agent to use session goals.",
+      },
+      goal: null,
+      workingNow: false,
+      activeRunId: null,
+      pendingAction: null,
+      revision: 0,
+      observedAt: null,
+    };
+  }
+
+  function buildGoalProjection(
+    issueId: string,
+    agent: AgentBinding,
+    session: {
+      id: string;
+      goalJson: TaskSession["goalJson"];
+      goalCapabilityJson: TaskSession["goalCapabilityJson"];
+      goalRevision: number;
+      goalObservedAt: Date | null;
+      pendingAction: string | null;
+    } | null,
+    activeRun: { id: string } | null,
+  ): RunnerGoalProjection {
+    const goal = storedGoal(session);
+    const projectedPendingAction = pendingAction(session?.pendingAction ?? null) ?? (
+      goal?.status === "active" && !goal.workingNow && activeRun
+        ? "continuing"
+        : null
+    );
+    return {
+      issueId,
+      agentId: agent.id,
+      adapterType: agent.adapterType,
+      sessionId: session?.id ?? null,
+      capability: storedCapability(session, capabilityForAgent(agent)),
+      goal,
+      workingNow: goal?.workingNow ?? false,
+      activeRunId: activeRun?.id ?? null,
+      pendingAction: projectedPendingAction,
+      revision: session?.goalRevision ?? 0,
+      observedAt: session?.goalObservedAt?.toISOString() ?? null,
+    };
+  }
+
+  type ProjectionOptions = {
+    knownIssue?: { id: string; companyId: string; assigneeAgentId: string | null };
+  };
+
+  /**
+   * Every statement in `readProjection` is a read-only select, so a replay after
+   * a dropped pooled connection (for example `write EPIPE`) is safe.
+   */
+  function projection(
+    companyId: string,
+    issueId: string,
+    requestedAgentId?: string | null,
+    options?: ProjectionOptions,
+  ): Promise<RunnerGoalProjection | null> {
+    return retryIdempotentDatabaseOperation(() => readProjection(companyId, issueId, requestedAgentId, options));
+  }
+
+  async function readProjection(
+    companyId: string,
+    issueId: string,
+    requestedAgentId?: string | null,
+    options?: ProjectionOptions,
+  ): Promise<RunnerGoalProjection | null> {
+    const knownIssue = options?.knownIssue;
+    if (knownIssue && knownIssue.id === issueId && knownIssue.companyId === companyId) {
+      const hasRequestedAgentId = requestedAgentId !== undefined && requestedAgentId !== null;
+      const targetAgentId = hasRequestedAgentId
+        ? (requestedAgentId.length > 0 ? requestedAgentId : null)
+        : knownIssue.assigneeAgentId;
+      if (!targetAgentId) return noAgentProjection(issueId);
+
+      const fromAgents = db
+        .select({
+          agentId: agents.id,
+          agentCompanyId: agents.companyId,
+          agentAdapterType: agents.adapterType,
+          agentAdapterConfig: agents.adapterConfig,
+          sessionId: agentTaskSessions.id,
+          goalJson: agentTaskSessions.goalJson,
+          goalCapabilityJson: agentTaskSessions.goalCapabilityJson,
+          goalRevision: agentTaskSessions.goalRevision,
+          goalObservedAt: agentTaskSessions.goalObservedAt,
+          pendingAction: sql<string | null>`case
+            when "agent_task_sessions"."id" is null then null
+            else (
+              select ${agentSessionGoalActions.action}
+              from ${agentSessionGoalActions}
+              where ${agentSessionGoalActions.sessionId} = "agent_task_sessions"."id"
+                and ${inArray(agentSessionGoalActions.status, [...OPEN_ACTION_STATUSES])}
+              order by ${agentSessionGoalActions.createdAt} desc
+              limit 1
+            )
+          end`,
+        })
+        .from(agents);
+      if (typeof (fromAgents as { leftJoin?: unknown }).leftJoin === "function") {
+        const [agentSessionRow, activeRun] = await Promise.all([
+          fromAgents
+            .leftJoin(
+              agentTaskSessions,
+              and(
+                eq(agentTaskSessions.companyId, agents.companyId),
+                eq(agentTaskSessions.agentId, agents.id),
+                eq(agentTaskSessions.adapterType, agents.adapterType),
+                eq(agentTaskSessions.taskKey, issueId),
+              ),
+            )
+            .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)))
+            .orderBy(desc(agentTaskSessions.updatedAt))
+            .limit(1)
+            .then((rows) => rows[0] ?? null),
+          db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, targetAgentId),
+            eq(heartbeatRuns.nativeIssueId, issueId),
+            inArray(heartbeatRuns.status, [...ACTIVE_RUN_STATUSES]),
+          )).orderBy(desc(heartbeatRuns.createdAt)).limit(1).then((rows) => rows[0] ?? null),
+        ]);
+        if (!agentSessionRow) return noAgentProjection(issueId);
+        const agent: AgentBinding = {
+          id: agentSessionRow.agentId,
+          companyId: agentSessionRow.agentCompanyId,
+          adapterType: agentSessionRow.agentAdapterType,
+          adapterConfig: agentSessionRow.agentAdapterConfig ?? {},
+        };
+        const session = agentSessionRow.sessionId
+          ? {
+              id: agentSessionRow.sessionId,
+              goalJson: agentSessionRow.goalJson,
+              goalCapabilityJson: agentSessionRow.goalCapabilityJson,
+              goalRevision: agentSessionRow.goalRevision ?? 0,
+              goalObservedAt: agentSessionRow.goalObservedAt,
+              pendingAction: agentSessionRow.pendingAction,
+            }
+          : null;
+        return buildGoalProjection(issueId, agent, session, activeRun);
+      }
+    }
+
     const binding = await readBinding(companyId, issueId, requestedAgentId);
     if (!binding) return null;
-    if (!binding.agent) {
-      return {
-        issueId,
-        agentId: null,
-        adapterType: null,
-        sessionId: null,
-        capability: {
-          availability: "unsupported",
-          verified: true,
-          actions: [],
-          autonomousUpdates: false,
-          persistentAcrossResume: false,
-          maxObjectiveChars: 4_000,
-          tokenBudgetControl: false,
-          usageReporting: false,
-          reasonCode: "no_agent_selected",
-          reason: "Select an agent to use session goals.",
-        },
-        goal: null,
-        workingNow: false,
-        activeRunId: null,
-        pendingAction: null,
-        revision: 0,
-        observedAt: null,
-      };
-    }
+    if (!binding.agent) return noAgentProjection(issueId);
     const [session, activeRun] = await Promise.all([
       db.select({
         id: agentTaskSessions.id,
@@ -369,25 +504,7 @@ export function runnerGoalService(
         inArray(heartbeatRuns.status, [...ACTIVE_RUN_STATUSES]),
       )).orderBy(desc(heartbeatRuns.createdAt)).limit(1).then((rows) => rows[0] ?? null),
     ]);
-    const goal = storedGoal(session);
-    const projectedPendingAction = pendingAction(session?.pendingAction ?? null) ?? (
-      goal?.status === "active" && !goal.workingNow && activeRun
-        ? "continuing"
-        : null
-    );
-    return {
-      issueId,
-      agentId: binding.agent.id,
-      adapterType: binding.agent.adapterType,
-      sessionId: session?.id ?? null,
-      capability: storedCapability(session, capabilityForAgent(binding.agent)),
-      goal,
-      workingNow: goal?.workingNow ?? false,
-      activeRunId: activeRun?.id ?? null,
-      pendingAction: projectedPendingAction,
-      revision: session?.goalRevision ?? 0,
-      observedAt: session?.goalObservedAt?.toISOString() ?? null,
-    };
+    return buildGoalProjection(issueId, binding.agent, session, activeRun);
   }
 
   async function act(

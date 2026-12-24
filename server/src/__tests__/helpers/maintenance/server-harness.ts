@@ -160,7 +160,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
     let settledDiagnosticId = 0;
     const child = fork(fileURLToPath(options.childEntry ?? new URL("./server-child.ts", import.meta.url)), [], {
       cwd: fileURLToPath(new URL("../../../../..", import.meta.url)),
-      execArgv: [...(options.childPreload ? ["--require", fileURLToPath(options.childPreload)] : []), ...((configuration?.announcements || options.captureIdleWork || options.childEntry) ? ['--experimental-test-module-mocks'] : []), "--import", fileURLToPath(new URL("../../../../node_modules/tsx/dist/loader.mjs", import.meta.url))],
+      execArgv: [...(options.childPreload ? ["--require", fileURLToPath(options.childPreload)] : []), ...((configuration?.announcements || options.captureIdleWork || options.childEntry || options.githubOrigin) ? ['--experimental-test-module-mocks'] : []), "--import", fileURLToPath(new URL("../../../../node_modules/tsx/dist/loader.mjs", import.meta.url))],
       env: {
         ...(captureStartedAt === undefined ? {} : {
           PAPERCLIP_MAINTENANCE_IDLE_WORK_CAPTURE: '1',
@@ -305,11 +305,17 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
       },
       freeze: () => request<Snapshot>("freeze"),
       get output() { return output; },
-      async settled(quietMs = 500, deferredStartupHolds = 0, settleOptions: { managedSetupRecovery?: true } = {}) {
+      async settled(quietMs = 500, deferredStartupHolds = 0, settleOptions: {
+        managedSetupRecovery?: true;
+        retentionPassMs?: number;
+      } = {}) {
         // A successful managed health check self-notifies, then reconciles its
         // future deadline on the next existing 30s pass. Observe both passes +
         // 500ms quiet + 500ms margin without changing worker timing/admission.
-        const settleTimeoutMs = settleOptions.managedSetupRecovery ? 61_000 : 30_000;
+        const settleTimeoutMs = Math.max(
+          settleOptions.managedSetupRecovery ? 61_000 : 30_000,
+          settleOptions.retentionPassMs === undefined ? 0 : settleOptions.retentionPassMs + quietMs + 1_000,
+        );
         const diagnostic = options.captureIdleWork ? (await import('./idle-work-capture.js')).createSettledWorkSamples(
           () => [...captureSources!].map(([id, callers]) => ({ id, callers }))) : undefined;
         const diagnosticId = diagnostic ? ++settledDiagnosticId : undefined;

@@ -336,8 +336,9 @@ function trailingAntigravityWarning(text: string): string | null {
 
 /**
  * The CLI reports some provider refusals as assistant text and then ends the
- * turn normally (seen live with 402 credits, 429 quota, and individual quota
- * reached warnings). These are failures.
+ * turn normally (seen live with 402 credits, 429 quota, individual quota
+ * reached, low AI credits, verification required, and missing license
+ * warnings). These are failures.
  */
 export function classifyAntigravityRefusalText(text: string): AntigravityRefusal | null {
   const warning = trailingAntigravityWarning(text);
@@ -382,6 +383,19 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
   }
   if (/⚠.*Authentication required/i.test(warning)) {
     return { kind: "authentication", message: "The Antigravity CLI on this computer is not signed in to Google." };
+  }
+  if (/^⚠\uFE0F?\s*(?:verification\s+required(?:\s*[.!]?$|\s*[:\-–—]\s*.*\b(?:google|account)\b)|account\s+verification\s+required\b|VALIDATION_REQUIRED\b)/i.test(warning)) {
+    return {
+      kind: "authentication",
+      status: "VALIDATION_REQUIRED",
+      message: "Google Antigravity requires account verification before continuing. Complete Google account verification and try again.",
+    };
+  }
+  if (/^⚠\uFE0F?\s*(?:agent\s+executor\s+error:\s*(?:error\s+\d+[:\s]+)?)?you\s+do\s+not\s+have\s+a\s+valid\s+license\s+of\s+this\s+product\b/i.test(warning)) {
+    return {
+      kind: "authentication",
+      message: "This Google account does not have a valid Google Antigravity license. Reconnect with a licensed Google account and try again.",
+    };
   }
   return null;
 }

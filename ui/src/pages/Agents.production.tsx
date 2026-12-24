@@ -23,7 +23,7 @@ import { relativeTime, cn, agentRouteRef, agentUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Bot, Plus, List, GitBranch } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
+import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -200,9 +200,9 @@ export function Agents() {
 
   const {
     agentsQuery,
+    orgTreeQuery,
     builtInAgentsEnabled,
     builtInAgents,
-    environmentsEnabled,
     environments,
     environmentCapabilities,
     instanceDefaultEnvironmentId,
@@ -225,6 +225,8 @@ export function Agents() {
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
+  const orgTreeView = useQueryView(orgTreeQuery);
+  useAgentsPageReadiness({ selectedCompanyId, requestedTab, effectiveView, agentsView, orgTreeView });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -303,8 +305,8 @@ export function Agents() {
 
   const filtered = filterAgents(agents ?? [], tab, builtInAgentIds).filter(rosterFilters.matches);
   const filteredOrg = filterOrgTree(orgTree ?? [], tab, builtInAgentIds, rosterFilters.activeCount ? new Set(filtered.map(agent => agent.id)) : undefined);
-  const environmentDataLoading = environmentsEnabled && environments === undefined;
-  const showEnvironmentColumn = environmentsEnabled && (environments === undefined || environments.length > 1);
+  const environmentDataLoading = environments === undefined;
+  const showEnvironmentColumn = environments === undefined || environments.length > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor
@@ -478,6 +480,14 @@ export function Agents() {
         <p className="text-sm text-muted-foreground text-center py-8">
           No organizational hierarchy defined.
         </p>
+      )}
+      {effectiveView === "org" && orgTreeView.kind === "error" && (
+        <QueryErrorState
+          error={orgTreeView.error}
+          action="load the org chart"
+          onRetry={orgTreeView.retry}
+          retrying={orgTreeView.isFetching}
+        />
       )}
       {configureState && selectedCompanyId && (
         <Suspense fallback={null}>

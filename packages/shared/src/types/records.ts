@@ -1,4 +1,5 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
+import type { SourceTrustMetadata } from "../trust-policy.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -359,6 +360,7 @@ export interface RecordDocumentSummary {
   body: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
+  sourceTrust?: SourceTrustMetadata | null;
   updatedAt: string;
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
@@ -382,6 +384,8 @@ export interface CompanyRecord {
   relationsByColumnId?: Record<string, RecordHydratedRelationItem[]>;
   /** Hydrated file/media asset attachments keyed by active `files` `column.id`. */
   attachmentsByColumnId?: Record<string, RecordHydratedAttachment[]>;
+  /** All hydrated file/media attachments on this record, including page-level (`columnId === null`) attachments. */
+  attachments?: RecordHydratedAttachment[];
   recordKey: string | null;
   naturalKeyHash: string | null;
   documentId: string | null;
@@ -396,6 +400,7 @@ export interface CompanyRecord {
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
   archivedAt: string | null;
+  sourceTrust?: SourceTrustMetadata | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -792,4 +797,52 @@ export interface RecordHistoryEntry {
 export interface ListRecordHistoryResponse {
   entries: RecordHistoryEntry[];
   nextCursor: string | null;
+}
+
+export interface BatchHydrateCompanyRecordsDto {
+  recordIds?: string[];
+  databaseIds?: string[];
+  includeArchived?: boolean;
+}
+
+export interface BatchHydrateCompanyRecordsResponse {
+  records: CompanyRecordDetail[];
+  redactedRecordIds: string[];
+  missingRecordIds: string[];
+  databases: RecordDatabaseDetail[];
+  redactedDatabaseIds: string[];
+  missingDatabaseIds: string[];
+}
+
+export const RECORD_DATABASE_EXPORT_FORMATS = [
+  "markdown_csv",
+  "csv",
+  "json",
+] as const;
+export type RecordDatabaseExportFormat =
+  (typeof RECORD_DATABASE_EXPORT_FORMATS)[number];
+
+export const RECORD_DATABASE_EXPORT_CONTENT_MODES = [
+  "everything",
+  "no_files",
+] as const;
+export type RecordDatabaseExportContentMode =
+  (typeof RECORD_DATABASE_EXPORT_CONTENT_MODES)[number];
+
+export const RECORD_DATABASE_EXPORT_VIEW_SCOPES = [
+  "current_view",
+  "all",
+] as const;
+export type RecordDatabaseExportViewScope =
+  (typeof RECORD_DATABASE_EXPORT_VIEW_SCOPES)[number];
+
+export interface ExportRecordDatabaseDto {
+  format?: RecordDatabaseExportFormat;
+  includeContent?: RecordDatabaseExportContentMode;
+  viewScope?: RecordDatabaseExportViewScope;
+  includeArchived?: boolean;
+  search?: string;
+  filters?: RecordFilterClause[];
+  sorts?: RecordSortClause[];
+  visibleColumnIds?: string[] | null;
 }

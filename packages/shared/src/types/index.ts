@@ -19,6 +19,7 @@ export {
 } from "./native-finalization.js";
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,
@@ -35,19 +36,6 @@ export type {
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
 } from "./company.js";
-export type {
-  GenerateSummarySlotRequest,
-  GenerateSummarySlotResponse,
-  GetSummarySlotResponse,
-  ListSummarySlotRevisionsResponse,
-  SummarySlot,
-  SummarySlotDocument,
-  SummarySlotIssueRef,
-  SummarySlotRevision,
-  SummarySlotScopeSelector,
-  WriteSummarySlotRequest,
-  WriteSummarySlotResponse,
-} from "./summary-slot.js";
 export type {
   AttentionAudience,
   AttentionAudienceKind,
@@ -85,6 +73,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -167,21 +157,6 @@ export type {
   ManagedSettingMetadata,
   BackupRetentionPolicy,
 } from "./instance.js";
-export type {
-  SmokeLabServiceStatus,
-  SmokeRun,
-  SmokeRunStatus,
-  SmokeRunStep,
-  SmokeRunStepPath,
-  SmokeRunStepStatus,
-  SmokeRunTrigger,
-} from "./smoke-lab.js";
-export {
-  SMOKE_RUN_STATUSES,
-  SMOKE_RUN_STEP_PATHS,
-  SMOKE_RUN_STEP_STATUSES,
-  SMOKE_RUN_TRIGGERS,
-} from "./smoke-lab.js";
 export {
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,
@@ -195,7 +170,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -549,6 +526,7 @@ export type {
   ToolAppMetadataPreflightResult,
   FinishToolAppResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolTrustRuleArgumentFilters,
   ToolTrustRuleBatchApprovalConfig,
@@ -1039,6 +1017,7 @@ export type {
   RoutineRevisionSnapshotV1,
   RoutineRevisionSnapshot,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineTrigger,
   RoutineWebhookDelivery,
   RoutineRun,

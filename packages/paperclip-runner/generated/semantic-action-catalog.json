@@ -4141,7 +4141,7 @@
           ]
         },
         "kvLabels": {
-          "description": "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+          "description": "Optional array of up to 64 label entries, for example [{\"key\":\"stage\",\"value\":\"implement\"}]. Each entry has a string key and value. Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
           "items": {
             "additionalProperties": false,
             "properties": {

@@ -81,6 +81,22 @@ export function workContentClassForCompany(
   return contentCompanyId && contentCompanyId === selectedCompanyId ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS;
 }
 
+/**
+ * Shared replay marker for breadcrumb items across both BreadcrumbBar
+ * implementations: masks task titles and Record database/record sub-crumbs as
+ * work content while leaving top-level navigation chrome unmarked.
+ */
+export function breadcrumbWorkContentClass(
+  breadcrumbs: ReadonlyArray<{ href?: string; identifier?: string }>,
+  crumb: { href?: string; identifier?: string },
+  options?: { isTask?: boolean },
+): string | undefined {
+  const isRecordsSubCrumb = breadcrumbs[0]?.href === "/records" && crumb.href !== "/records";
+  return options?.isTask || Boolean(crumb.identifier) || isRecordsSubCrumb
+    ? ANALYTICS_WORK_CONTENT_CLASS
+    : undefined;
+}
+
 /** Markers that always mask, wherever they sit. */
 const STRICT_MASK_SELECTOR = [
   ...ANALYTICS_MASK_CLASS.split(" "),

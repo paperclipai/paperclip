@@ -1,12 +1,11 @@
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
-import { isMemoryConnectorId } from "@paperclipai/shared";
 import { instanceSettingsService } from "../../instance-settings.js";
-import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { toolApplications, toolConnections } from "@paperclipai/db";
+import { toolConnections } from "@paperclipai/db";
 import { getConnectableAppDefinition } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../../../errors.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
+import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 
 export function assertSupportedConnection(connection: typeof toolConnections.$inferSelect) {
   if (isRetiredComposioConnection(connection)) {
@@ -20,25 +19,23 @@ export function connectionSetupApp(applicationKey: unknown, sourceTemplateKey: u
 }
 
 export function createConnectionSetupPolicy(db: Db) {
-  async function assertExperimentalConnectorSetupEnabled(provider: unknown, existing = false) {
+  async function assertExperimentalConnectorSetupEnabled(provider: unknown, _existing = false) {
     const app = typeof provider === "string" ? getConnectableAppDefinition(provider) : null;
-    if (!app?.experimentalFeatureKey && (existing || !isMemoryConnectorId(provider))) return;
+    if (!app?.experimentalFeatureKey) return;
     const settings = await instanceSettingsService(db).getExperimental();
-    if (app && !isConnectorFeatureEnabled(app, settings)) {
+    if (!isConnectorFeatureEnabled(app, settings)) {
       throw forbidden(`${app.name} is unavailable on this instance`, { code: "connector_disabled" });
-    }
-    if (!existing && isMemoryConnectorId(provider) && !settings.enableMemoryConnectors) {
-      throw forbidden("Enable memory connectors in Settings → Experimental to set up this connection", { code: "memory_connectors_disabled" });
     }
   }
 
   async function assertConnectorConnectionSetupEnabled(connection: { config?: Record<string, unknown>; transportConfig?: Record<string, unknown>; applicationId?: string; companyId?: string; status?: string }, applicationKey?: unknown) {
     let resolvedApplicationKey = applicationKey;
     if (resolvedApplicationKey == null && connection.applicationId && connection.companyId) {
-      const [application] = await db.select({ applicationKey: toolApplications.applicationKey })
-        .from(toolApplications).where(and(eq(toolApplications.id, connection.applicationId),
-          eq(toolApplications.companyId, connection.companyId))).limit(1);
-      resolvedApplicationKey = application?.applicationKey;
+      const application = await readCachedToolApplicationById(db, connection.applicationId);
+      resolvedApplicationKey =
+        application && application.companyId === connection.companyId
+          ? application.applicationKey
+          : undefined;
     }
     const marker = connection.config?.sourceTemplateKey ?? connection.transportConfig?.sourceTemplateKey;
     const app = connectionSetupApp(resolvedApplicationKey, marker);

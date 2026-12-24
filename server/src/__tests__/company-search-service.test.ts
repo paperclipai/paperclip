@@ -25,7 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import {
   COMPANY_SEARCH_BRANCH_FETCH_LIMIT,
   companySearchBranchFetchLimit,
@@ -1229,9 +1229,8 @@ describeEmbeddedPostgres("companySearchService", () => {
       },
     ]);
 
-    const captured = await captureClientQueries(db, () =>
-      svc.search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 })),
-    );
+    const { queries: clientQueries, result: txCaptured } = await captureClientQueries(db, () => captureTransactionQueries(db, (txDb) => companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 }))));
+    const captured = { result: txCaptured.result, queries: [...clientQueries, ...txCaptured.queries] };
 
     expect(captured.result.countsByType.issue).toBe(2);
     expect(captured.result.countsByType.artifact).toBe(3);
@@ -1254,12 +1253,22 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(matchedScanCount).toBeLessThanOrEqual(4);
     expect(issueSearchSql).toContain("INNER JOIN issues issue_text");
 
-    const artifactCountQueries = captured.queries.filter(
-      (q) => q.query.includes("count(*)::int") && q.query.includes("ESCAPE"),
+    const artifactSearchQueries = captured.queries.filter(
+      (q) =>
+        q.query.includes("count(*) OVER()::int") &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
     );
-    expect(artifactCountQueries.length).toBeGreaterThanOrEqual(3);
-    for (const q of artifactCountQueries) {
+    expect(artifactSearchQueries).toHaveLength(3);
+    for (const q of artifactSearchQueries) {
       expect(q.query).not.toMatch(/coalesce\([^)]+\)\s+ILIKE/i);
+      expect(q.query).not.toMatch(/\bESCAPE\b/i);
+      expect(q.query).not.toMatch(/\blimit\s+\$\d+/i);
     }
+    const separateArtifactCountQueries = captured.queries.filter(
+      (q) =>
+        /select\s+count\(\*\)::int/i.test(q.query) &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(separateArtifactCountQueries).toHaveLength(0);
   });
 });

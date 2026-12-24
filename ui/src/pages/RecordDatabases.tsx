@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Database,
+  Download,
   Globe,
   Lock,
   MoreHorizontal,
@@ -22,7 +23,7 @@ import {
 import { describeError } from "@/api/errors";
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
 import { Button } from "@/components/ui/button";
@@ -38,18 +39,21 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToastActions } from "@/context/ToastContext";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import {
   buildCompanyUserLabelMap,
   buildMarkdownMentionOptions,
 } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { Link, Navigate, useNavigate, useParams } from "@/lib/router";
-import { formatNumber, relativeTime } from "@/lib/utils";
+import { cn, formatNumber, relativeTime } from "@/lib/utils";
 import {
   DatabaseShareDialog,
   OpenDatabaseConfirmDialog,
   permissionRowToGrantDto,
 } from "@/components/records/DatabaseShareDialog";
+import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
 import { EditDatabaseDialog, RenameFolderDialog } from "@/components/records/RecordDatabaseDialogs";
 import {
   RecordFolderTreeRail,
@@ -82,6 +86,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
   const [editingDatabase, setEditingDatabase] = useState<RecordDatabase | null>(null);
   const [sharingDatabase, setSharingDatabase] = useState<RecordDatabase | null>(null);
+  const [exportingDatabase, setExportingDatabase] = useState<RecordDatabase | null>(null);
   const [confirmOpenDatabase, setConfirmOpenDatabase] = useState<RecordDatabase | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -102,6 +107,11 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     recordsDatabasesQueryOptions(selectedCompanyId),
   );
   const queryView = useQueryView(databasesQuery);
+  usePageContentReady(
+    isQueryViewSettled(queryView.kind),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   const allDatabases = databasesQuery.data?.databases ?? [];
 
@@ -238,7 +248,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   }
 
   return (
-    <div className="space-y-5 pb-16 md:pb-8">
+    <div className={cn("space-y-5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       <div className="space-y-1">
         <h1 className="text-xl font-semibold text-foreground">
           {normalizedFolder ? normalizedFolder.split("/").pop() : "Databases"}
@@ -376,7 +386,16 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                                 <MoreHorizontal className="size-4" />
                               </Button>
                             </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
+                            <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setMutationError(null);
+                                  setExportingDatabase(db);
+                                }}
+                              >
+                                <Download className="size-3.5" />
+                                Export…
+                              </DropdownMenuItem>
                               <DropdownMenuItem
                                 onClick={() => {
                                   setMutationError(null);
@@ -497,6 +516,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
         }}
       />
 
+      <ExportDatabaseDialog
+        companyId={selectedCompanyId ?? ""}
+        database={exportingDatabase}
+        open={Boolean(exportingDatabase)}
+        onOpenChange={(open) => {
+          if (!open) setExportingDatabase(null);
+        }}
+      />
+
       <OpenDatabaseConfirmDialog
         databaseName={confirmOpenDatabase?.name ?? "database"}
         open={Boolean(confirmOpenDatabase)}
@@ -610,12 +638,13 @@ export function RecordDetail() {
   const database = databaseQuery.data ?? null;
 
   return (
-    <div className="pb-20 md:pb-10">
+    <div className={cn("pb-20 md:pb-10", ANALYTICS_WORK_CONTENT_CLASS)}>
       <RecordDetailContent
         mode="page"
         companyId={selectedCompanyId!}
         record={record}
         database={database}
+        databaseLoading={Boolean(dbRef) && databaseQuery.isPending}
         columns={database?.columns ?? []}
         userLabels={userLabels}
         agentLabels={agentLabels}
@@ -644,6 +673,7 @@ export function RecordDetail() {
         onUnlinkTask={mutations.unlinkTask}
         onSaveDocumentBody={mutations.saveDocumentBody}
         onRestoreDocumentRevision={mutations.restoreDocumentRevision}
+        onPromoteRecord={mutations.promoteRecord}
         onToggleArchive={mutations.toggleArchive}
       />
     </div>
@@ -691,6 +721,19 @@ export function RecordPathRoute() {
     return { kind: "not_found" as const };
   }, [databasesQuery.data, normalizedSplat]);
 
+  usePageContentReady(
+    isQueryViewSettled(queryView.kind),
+    null,
+    {
+      enabled: Boolean(
+        selectedCompanyId
+        && normalizedSplat
+        && resolution?.kind !== "database"
+        && resolution?.kind !== "folder",
+      ),
+    },
+  );
+
   useEffect(() => {
     if (resolution?.kind === "not_found") {
       setBreadcrumbs([
@@ -734,7 +777,7 @@ export function RecordPathRoute() {
   }
 
   return (
-    <div className="space-y-4 py-8">
+    <div className={cn("space-y-4 py-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       <EmptyState
         icon={Database}
         title="Database or folder not found"

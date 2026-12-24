@@ -21,6 +21,7 @@ import {
   type CloudTrialInferenceStatus,
   type OnboardingVariant,
 } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { accessService } from "./access.js";
@@ -30,11 +31,11 @@ import { instanceSettingsService } from "./instance-settings.js";
 import {
   getResolvedCloudTrialInferenceEnabled,
   getResolvedOnboardingVariant,
+  resolveOnboardingVariant,
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
-} from "./cloud-posthog-cohort.js";
+} from "./cloud-onboarding-state.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
-import { resolveOnboardingVariant } from "./cloud-posthog-config.js";
 import { publishLiveEvent } from "./live-events.js";
 import { trackCloudPostHogEvent } from "../telemetry.js";
 import {
@@ -678,7 +679,8 @@ export async function findLatestExhaustedTrialRun(
 ): Promise<CloudTrialBlockedRunSummary | null> {
   if (trialAgentIds.length === 0) return null;
 
-  const recentRuns = await db
+  // Read-only, so a replay after a transient connection failure is safe.
+  const recentRuns = await retryIdempotentDatabaseOperation(() => db
     .select({
       id: heartbeatRuns.id,
       agentId: heartbeatRuns.agentId,
@@ -696,7 +698,7 @@ export async function findLatestExhaustedTrialRun(
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt))
-    .limit(Math.max(trialAgentIds.length * 4, 20));
+    .limit(Math.max(trialAgentIds.length * 4, 20)));
 
   const seenAgents = new Set<string>();
   for (const run of recentRuns) {
@@ -720,32 +722,34 @@ export async function getCompanyCloudTrialStatus(
   keyStore: CloudTrialKeyStore,
   options: { refreshUsage?: boolean; actor?: AuthorizationActor } = {},
 ): Promise<CloudTrialInferenceStatus> {
-  const effective = await resolveEffectiveOnboardingConfig(db, keyStore, {
-    forceRefresh: Boolean(options.refreshUsage),
-  });
+  const [effective, companyAgents] = await Promise.all([
+    resolveEffectiveOnboardingConfig(db, keyStore, {
+      forceRefresh: Boolean(options.refreshUsage),
+    }),
+    // Read-only, so a replay after a transient connection failure is safe.
+    retryIdempotentDatabaseOperation(() => db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        role: agents.role,
+        title: agents.title,
+        runtimeConfig: agents.runtimeConfig,
+        createdByUserId: agents.createdByUserId,
+        lifecycleState: agents.lifecycleState,
+        pauseReason: agents.pauseReason,
+      })
+      .from(agents)
+      .where(
+        and(
+          eq(agents.companyId, companyId),
+          ne(agents.status, "terminated"),
+          ne(agents.status, "pending_approval"),
+        ),
+      )),
+  ]);
   const enabled = effective.trialInferenceEnabled;
   const onboardingVariant = effective.onboardingVariant;
-
-  const companyAgents = await db
-    .select({
-      id: agents.id,
-      companyId: agents.companyId,
-      name: agents.name,
-      role: agents.role,
-      title: agents.title,
-      runtimeConfig: agents.runtimeConfig,
-      createdByUserId: agents.createdByUserId,
-      lifecycleState: agents.lifecycleState,
-      pauseReason: agents.pauseReason,
-    })
-    .from(agents)
-    .where(
-      and(
-        eq(agents.companyId, companyId),
-        ne(agents.status, "terminated"),
-        ne(agents.status, "pending_approval"),
-      ),
-    );
 
   const trialAgentRows = companyAgents.filter((a) => isAgentUsingCloudTrialInference(a.runtimeConfig));
   const trialAgents = trialAgentRows.map((a) => ({
@@ -756,38 +760,81 @@ export async function getCompanyCloudTrialStatus(
   }));
   const trialAgentIds = trialAgents.map((a) => a.id);
 
-  let canMigrate = true;
-  if (options.actor) {
-    if (options.actor.type !== "board" || !options.actor.userId) {
-      canMigrate = false;
-    } else if (!options.actor.isInstanceAdmin) {
-      const membership = options.actor.memberships?.find(
-        (m) => m.companyId === companyId && m.status === "active",
+  const canMigratePromise = (async (): Promise<boolean> => {
+    if (!options.actor) return true;
+    if (options.actor.type !== "board" || !options.actor.userId) return false;
+    if (options.actor.isInstanceAdmin) return true;
+    const membership = options.actor.memberships?.find(
+      (m) => m.companyId === companyId && m.status === "active",
+    );
+    if (membership?.membershipRole === "viewer") return false;
+    if (trialAgentRows.length > 0) {
+      const checks = await Promise.all(
+        trialAgentRows.map((agent) => canActorConfigureTrialAgent(db, options.actor!, agent)),
       );
-      if (membership?.membershipRole === "viewer") {
-        canMigrate = false;
-      } else if (trialAgentRows.length > 0) {
-        const checks = await Promise.all(
-          trialAgentRows.map((agent) => canActorConfigureTrialAgent(db, options.actor!, agent)),
-        );
-        canMigrate = checks.every(Boolean);
-      } else {
-        const decision = await accessService(db).decide({
-          actor: options.actor,
-          action: "agent_config:update",
-          resource: { type: "company", companyId },
-        });
-        canMigrate = decision.allowed;
-      }
+      return checks.every(Boolean);
     }
-  }
+    const decision = await accessService(db).decide({
+      actor: options.actor,
+      action: "agent_config:update",
+      resource: { type: "company", companyId },
+    });
+    return decision.allowed;
+  })();
 
-  const blockedRun = await findLatestExhaustedTrialRun(db, companyId, trialAgentIds);
-  const allHeldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, trialAgentIds.length > 0);
-  const heldIssues = await filterReadableHeldIssues(db, companyId, allHeldIssues, options.actor);
+  const heldIssuesPromise =
+    trialAgentIds.length > 0
+      ? (async () => {
+          const allHeldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+          if (!enabled) {
+            return { allHeldIssues, heldIssues: [] as CloudTrialHeldIssueSummary[] };
+          }
+          const heldIssues = await filterReadableHeldIssues(db, companyId, allHeldIssues, options.actor);
+          return { allHeldIssues, heldIssues };
+        })()
+      : Promise.resolve({
+          allHeldIssues: [] as CloudTrialHeldIssueSummary[],
+          heldIssues: [] as CloudTrialHeldIssueSummary[],
+        });
+
+  const keyStatePromise = enabled
+    ? (async () => {
+        let state = keyStore.getCached();
+        if (!state || options.refreshUsage) {
+          try {
+            state = await keyStore.fetchKeyFromCloudOrLocal(Boolean(options.refreshUsage));
+            if (options.refreshUsage && state.status === "active") {
+              await keyStore.probeOpenRouterUsage(companyId, true);
+              state = keyStore.getCached() ?? state;
+            }
+          } catch (err) {
+            logger.warn({ err, companyId }, "Failed to fetch Cloud trial inference status");
+            state = {
+              status: "unavailable",
+              reason: "cloud_unavailable",
+              apiKey: null,
+              limitUsdCents: 0,
+              spentUsdCents: 0,
+              remainingUsdCents: 0,
+              defaultModel: keyStore.configuredDefaultModel(),
+              fetchedAtMs: keyStore.now(),
+              lastUsageProbeAtMs: 0,
+            };
+          }
+        }
+        return state;
+      })()
+    : Promise.resolve(null);
+
+  const [canMigrate, blockedRun, { allHeldIssues, heldIssues }, keyState] = await Promise.all([
+    canMigratePromise,
+    findLatestExhaustedTrialRun(db, companyId, trialAgentIds),
+    heldIssuesPromise,
+    keyStatePromise,
+  ]);
   const heldIssueIds = heldIssues.map((h) => h.id);
 
-  if (!enabled) {
+  if (!enabled || !keyState) {
     return {
       enabled: false,
       onboardingVariant,
@@ -809,29 +856,7 @@ export async function getCompanyCloudTrialStatus(
     };
   }
 
-  let state = keyStore.getCached();
-  if (!state || options.refreshUsage) {
-    try {
-      state = await keyStore.fetchKeyFromCloudOrLocal(Boolean(options.refreshUsage));
-      if (options.refreshUsage && state.status === "active") {
-        await keyStore.probeOpenRouterUsage(companyId, true);
-        state = keyStore.getCached() ?? state;
-      }
-    } catch (err) {
-      logger.warn({ err, companyId }, "Failed to fetch Cloud trial inference status");
-      state = {
-        status: "unavailable",
-        reason: "cloud_unavailable",
-        apiKey: null,
-        limitUsdCents: 0,
-        spentUsdCents: 0,
-        remainingUsdCents: 0,
-        defaultModel: keyStore.configuredDefaultModel(),
-        fetchedAtMs: keyStore.now(),
-        lastUsageProbeAtMs: 0,
-      };
-    }
-  }
+  const state = keyState;
 
   // If the user already migrated every trial agent to their own subscription, report migrated.
   const effectiveStatus: CloudTrialInferenceState =

@@ -15,7 +15,7 @@ const DesignSandboxTasks = lazy(() =>
   import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
 );
 import { issuesApi } from "../api/issues";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { heartbeatsApi } from "../api/heartbeats";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -24,9 +24,11 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSha
 import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { EmptyState } from "../components/EmptyState";
+import { AgentAvatar } from "../components/AgentAvatar";
 import { IssuesList } from "../components/IssuesList";
 import { readIssueSortParams, type IssueSort } from "../lib/issue-sort";
-import { readIssueUpdatedParams, writeIssueUpdatedParams, type IssueUpdatedFilter } from "../lib/issue-filters";
+import { readIssueUpdatedParams, resolveFilteredTaskAgent, writeIssueUpdatedParams, type IssueUpdatedFilter } from "../lib/issue-filters";
+import { uiRefresh } from "../lib/ui-refresh";
 import { TaskViewsMenu } from "../components/TaskViewsMenu";
 import { Button } from "@/components/ui/button";
 import { CircleDot, Plus } from "lucide-react";
@@ -264,6 +266,15 @@ function OrganizationIssues({
     });
   }, [writeTaskParams]);
   const participantAgentId = searchParams.get("participantAgentId") ?? undefined;
+  const handleParticipantAgentIdChange = useCallback((nextAgentId: string | null) => {
+    writeTaskParams(next => {
+      if (nextAgentId) next.set("participantAgentId", nextAgentId);
+      else next.delete("participantAgentId");
+    });
+  }, [writeTaskParams]);
+  const [activeAssignees, setActiveAssignees] = useState<string[]>(() =>
+    searchParams.get("assignee") ? [searchParams.get("assignee")!] : [],
+  );
   const initialWorkspaces = searchParams.getAll("workspace").filter((workspaceId) => workspaceId.length > 0);
   const workspaceIdFilter = initialWorkspaces.length === 1 ? initialWorkspaces[0] : undefined;
   const handleSearchChange = useCallback((search: string) => {
@@ -277,8 +288,7 @@ function OrganizationIssues({
   }, []);
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
 
@@ -305,19 +315,36 @@ function OrganizationIssues({
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
 
+  const filteredAgent = useMemo(
+    () => resolveFilteredTaskAgent(agents, participantAgentId, activeAssignees),
+    [agents, participantAgentId, activeAssignees],
+  );
+  const pageTitle = filteredAgent ? `${filteredAgent.name}'s Tasks` : "Tasks";
+  const filteredAgentLeadingKey = filteredAgent
+    ? JSON.stringify([filteredAgent.id, filteredAgent.avatarUrl ?? null, filteredAgent.appearance ?? null])
+    : undefined;
+
   const issueLinkState = useMemo(
     () =>
       createIssueDetailLocationState(
-        "Tasks",
+        pageTitle,
         `${location.pathname}${location.search}${location.hash}`,
         "issues",
       ),
-    [location.pathname, location.search, location.hash],
+    [pageTitle, location.pathname, location.search, location.hash],
   );
 
   useEffect(() => {
-    setBreadcrumbs([{ label: "Tasks" }]);
-  }, [setBreadcrumbs]);
+    setBreadcrumbs([
+      filteredAgent
+        ? {
+            label: `${filteredAgent.name}'s Tasks`,
+            leading: <AgentAvatar agent={filteredAgent} size={uiRefresh ? 32 : 24} />,
+            leadingKey: `agent-tasks:${filteredAgentLeadingKey}`,
+          }
+        : { label: "Tasks" },
+    ]);
+  }, [setBreadcrumbs, filteredAgent?.id, filteredAgent?.name, filteredAgentLeadingKey]);
 
   const issuePageSize = workspaceIdFilter ? WORKSPACE_FILTER_ISSUE_LIMIT : ISSUES_PAGE_SIZE;
 
@@ -370,8 +397,12 @@ function OrganizationIssues({
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;
   const issuesView = useQueryView({ ...issuesQuery, ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}) });
-  // The task list is loaded once its first page of rows has rendered.
-  usePageContentReady(!selectedCompanyId || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"));
+  const isFilterUpdating = Boolean(issuesQuery.isPlaceholderData);
+  usePageContentReady(
+    !selectedCompanyId
+      || (archiveView === "archived" && identitySettled && !userId)
+      || (issuesView.kind !== "loading" && issuesView.kind !== "reconnecting"),
+  );
   const issues = useMemo(() => mergeIssuePagesStable(issuePages?.pages ?? []) as Issue[], [issuePages]);
   const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
   const hasMoreServerIssues = hasNextPage === true;
@@ -404,44 +435,61 @@ function OrganizationIssues({
   if (issuesView.kind === "error") return <QueryErrorState size="page" error={issuesView.error} action="load tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
 
   return (
-    <IssuesList
-      key={archiveView === "archived" ? "archived" : undefined}
-      issues={issues ?? []}
-      getArchiveAction={getArchiveAction}
-      preloadTaskChats
-      pagedIssuesProvided
-      isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
-      isLoadingMoreIssues={isFetchingNextPage}
-      agents={agents}
-      projects={projects}
-      liveIssueIds={liveIssueIds}
-      viewStateKey="paperclip:issues-view"
-      rowPresentation={issuesPresentation.rowPresentation}
-      toolbarPresentation={issuesPresentation.toolbarPresentation}
-      issueLinkState={issueLinkState}
-      initialAssignees={searchParams.get("assignee") ? [searchParams.get("assignee")!] : undefined}
-      initialWorkspaces={initialWorkspaces.length > 0 ? initialWorkspaces : undefined}
-      initialStatuses={initialStatuses}
-      toolbarContext={toolbarContext}
-      initialSearch={syncedSearch}
-      onSearchChange={handleSearchChange}
-      enableAgentCreatedVisibilityFilter
-      routineTasksOnly={routineTasksOnly}
-      onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
-      sort={sort}
-      onSortChange={handleSortChange}
-      onUpdatedBeforeChange={setUpdatedBefore}
-      updatedFilter={updatedFilter}
-      onUpdatedFilterChange={handleUpdatedFilterChange}
-      hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
-      onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
-      loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
-      onRetryLoadMoreIssues={loadMoreServerIssues}
-      onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-      searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
-        participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
-        ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
-      } : undefined}
-    />
+    <div>
+      {isFilterUpdating ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="issues-filter-updating"
+          className="mb-2 text-xs text-muted-foreground"
+        >
+          Updating tasks…
+        </div>
+      ) : null}
+      <div aria-busy={isFilterUpdating || undefined}>
+        <IssuesList
+        key={archiveView === "archived" ? "archived" : undefined}
+        issues={issues ?? []}
+        getArchiveAction={getArchiveAction}
+        preloadTaskChats
+        pagedIssuesProvided
+        isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
+        isLoadingMoreIssues={isFetchingNextPage}
+        agents={agents}
+        projects={projects}
+        liveIssueIds={liveIssueIds}
+        viewStateKey="paperclip:issues-view"
+        rowPresentation={issuesPresentation.rowPresentation}
+        toolbarPresentation={issuesPresentation.toolbarPresentation}
+        issueLinkState={issueLinkState}
+        initialAssignees={searchParams.get("assignee") ? [searchParams.get("assignee")!] : undefined}
+        initialWorkspaces={initialWorkspaces.length > 0 ? initialWorkspaces : undefined}
+        initialStatuses={initialStatuses}
+        toolbarContext={toolbarContext}
+        initialSearch={syncedSearch}
+        onSearchChange={handleSearchChange}
+        enableAgentCreatedVisibilityFilter
+        participantAgentId={participantAgentId ?? null}
+        onParticipantAgentIdChange={handleParticipantAgentIdChange}
+        onAssigneesChange={setActiveAssignees}
+        routineTasksOnly={routineTasksOnly}
+        onRoutineTasksOnlyChange={handleRoutineTasksOnlyChange}
+        sort={sort}
+        onSortChange={handleSortChange}
+        onUpdatedBeforeChange={setUpdatedBefore}
+        updatedFilter={updatedFilter}
+        onUpdatedFilterChange={handleUpdatedFilterChange}
+        hasMoreIssues={hasMoreServerIssues && !issuesQuery.isFetchNextPageError}
+        onLoadMoreIssues={issuesQuery.isFetchNextPageError ? undefined : loadMoreServerIssues}
+        loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
+        onRetryLoadMoreIssues={loadMoreServerIssues}
+        onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
+        searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {
+          participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
+          ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
+        } : undefined}
+        />
+      </div>
+    </div>
   );
 }

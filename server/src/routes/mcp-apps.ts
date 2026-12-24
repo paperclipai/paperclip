@@ -19,6 +19,7 @@ import { mcpAppViewsService, toMcpAppViewSummary } from "../services/mcp-app-vie
 import { listToolCallProgress } from "../services/tool-call-progress.js";
 import {
   DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+  preloadDeclaredAgentSlotActivations,
   readIssuePluginChatEmbeds,
 } from "../services/plugin-task-panels.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
@@ -47,15 +48,37 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
       return;
     }
     const [issue] = await db.select({
-      id: issues.id, companyId: issues.companyId, status: issues.status,
-      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+      id: issues.id,
+      companyId: issues.companyId,
+      status: issues.status,
+      projectId: issues.projectId,
+      parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+      originKind: issues.originKind,
+      originId: issues.originId,
+      responsibleUserId: issues.responsibleUserId,
     }).from(issues)
       .where(eq(issues.id, req.params.issueId as string)).limit(1);
     if (!(await getAccessibleResource(req, res, issue, "Task not found"))) return;
     // Company access is not enough: private tasks also need task read access.
-    const readable = await authorizationService(db).decide({ actor: req.actor, action: "issue:read", resource: {
-      type: "issue", companyId: issue.companyId, issueId: issue.id,
-    } });
+    const readable = await authorizationService(db).decide({
+      actor: req.actor,
+      action: "issue:read",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        originKind: issue.originKind,
+        originId: issue.originId,
+        responsibleUserId: issue.responsibleUserId,
+        status: issue.status,
+      },
+    });
     if (!readable.allowed) {
       res.status(404).json({ error: "Task not found" });
       return;
@@ -66,7 +89,16 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
   };
   router.use("/issues/:issueId/mcp-app-views", readableTask);
   router.use("/issues/:issueId/tool-call-progress", readableTask);
-  router.use("/issues/:issueId/plugin-chat-embeds", readableTask);
+  router.use("/issues/:issueId/plugin-chat-embeds", (req, res, next) => {
+    if (req.actor.type === "board" && uuidSchema.safeParse(req.params.issueId).success) {
+      void preloadDeclaredAgentSlotActivations(
+        db,
+        "chatEmbed",
+        DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+      );
+    }
+    return readableTask(req, res, next);
+  });
 
   async function viewFor(req: Request, res: Response) {
     const issue = res.locals.mcpAppIssue as { id: string; companyId: string };

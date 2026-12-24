@@ -57,6 +57,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE: Record<string, string> = {
   workspace_validation_failed: "Workspace validation failed",
   configuration_incomplete: "Configuration incomplete",
   execution_review_participant_recovery: "Review recovery stalled",
+  context_window_exhausted: "Context window full — session reset",
 };
 
 // Titles keyed by the source run's classified error code. The raw failure text
@@ -68,6 +69,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   provider_quota: "Error: usage limit reached",
   claude_auth_required: "Error: not logged in to Claude",
   acpx_auth_required: "Error: agent login required",
+  context_window_exhausted: "Context window full — session reset",
 };
 
 const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so no agent work started. "
@@ -77,15 +79,21 @@ const AUTOMATIC_RETRY_SENTENCE = "Paperclip tries again automatically.";
 const MANUAL_RETRY_SENTENCE = "Press Retry to start it again.";
 
 const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed",
-  "managed_project_auth_check_unavailable"]);
+  "plugin_runner_task_cleanup_pending",
+  "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable"]);
 
 const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string }> = {
   workspace_git_scan_timeout: { title: "Workspace scan timed out", nextAction: "Reading the task's files took too long, so no agent work started. Press Retry to start it again." },
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
+  workspace_repository_busy: { title: "Task files were in use", nextAction: "Paperclip could not use the task's Git repository in time, so no agent work started. "
+    + "Paperclip tries again automatically." },
+  workspace_repository_not_writable: { title: "Task files could not be prepared", nextAction: "The server could not write the task's Git repository, so no agent work started. "
+    + "Paperclip tries again automatically." },
   managed_project_auth_check_unavailable: { title: "Environment check did not finish", nextAction: "Paperclip could not reach the environment "
     + "to check its project authentication settings, so no agent work started. Paperclip tries again automatically." },
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
+  plugin_runner_task_cleanup_pending: { title: "Previous sandbox cleanup was still finishing", nextAction: "The previous sandbox for this task was still finishing cleanup, so no agent work started. Paperclip tries again automatically." },
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
   workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
   workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },

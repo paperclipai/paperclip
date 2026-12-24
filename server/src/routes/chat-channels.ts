@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { requiredConnectionUserAction, filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
+import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
 import {
   Router,
   type Request as ExpressRequest,
@@ -202,10 +203,13 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       const companyId = req.params.companyId as string;
       await assertConnectionManager(req, companyId);
       assertChatProviderEnabledForCreate(req.body.provider, await instanceSettingsService(db).getExperimental());
-      if (req.body.provider === "slack" && !req.body.slackSetupMethod) {
-        req.body.slackSetupMethod = service.slackRegistration.managerGrants.defaultMethod();
+      if (req.body.provider === "slack") {
+        const defaultSlackMethod = await service.slackRegistration.managerGrants.defaultMethod(companyId);
+        if (!req.body.slackSetupMethod) {
+          req.body.slackSetupMethod = defaultSlackMethod;
+        }
+        if (req.body.slackSetupMethod === "managed" && defaultSlackMethod !== "managed") throw forbidden("Managed Slack setup is unavailable");
       }
-      if (req.body.slackSetupMethod === "managed" && service.slackRegistration.managerGrants.defaultMethod() !== "managed") throw forbidden("Managed Slack setup is unavailable");
       res
         .status(201)
         .json(await service.create(companyId, req.body, actorUserId(req), connectionRequestContext(req)));
@@ -263,10 +267,26 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (req.get("accept")?.includes("text/html") && isCrossSiteOAuthCallbackNavigation(req)) {
       res.type("html").send(oauthCallbackInterstitialHtml()); return;
     }
-    const id = await service.slackRegistration.managerGrants.complete(state,
-      typeof req.query.claim_id === "string" ? req.query.claim_id : null,
-      typeof req.query.error === "string" ? req.query.error : null, actor,
-      typeof req.query.code === "string" ? req.query.code : null);
+    const callbackError = typeof req.query.error === "string" ? req.query.error : null;
+    let id: string;
+    try {
+      id = await service.slackRegistration.managerGrants.complete(state,
+        typeof req.query.claim_id === "string" ? req.query.claim_id : null,
+        callbackError, actor,
+        typeof req.query.code === "string" ? req.query.code : null);
+    } catch (error) {
+      emitConnectionError({
+        companyId: pending.current.endpoint.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(error, "slack_oauth_callback_failed"),
+      });
+      throw error;
+    }
     res.redirect(303, await service.slackRegistration.returnPath(id));
   });
   router.post("/chat-endpoints/:endpointId/slack/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/slack/test-message"), validate(slackTestMessageSchema), async (req, res) => {
@@ -311,9 +331,25 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       res.type("html").send(oauthCallbackInterstitialHtml());
       return;
     }
-    const endpoint = await service.slackRegistration.complete(state,
-      typeof req.query.code === "string" ? req.query.code : null,
-      typeof req.query.error === "string" ? req.query.error : null, actor);
+    const callbackError = typeof req.query.error === "string" ? req.query.error : null;
+    let endpoint: Awaited<ReturnType<typeof service.slackRegistration.complete>>;
+    try {
+      endpoint = await service.slackRegistration.complete(state,
+        typeof req.query.code === "string" ? req.query.code : null,
+        callbackError, actor);
+    } catch (error) {
+      emitConnectionError({
+        companyId: pending.row.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(error, "slack_oauth_callback_failed"),
+      });
+      throw error;
+    }
     res.redirect(303, await service.slackRegistration.returnPath(endpoint));
   });
 
@@ -747,7 +783,8 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (issueId !== issueId.trim() || !isUuidLike(issueId)) {
       throw badRequest("Task ID must be a UUID");
     }
-    const resourceContext = connectionRequestContext(req)!.resource;
+    const requestContext = connectionRequestContext(req)!;
+    const resourceContext = requestContext.resource;
     let binding: Awaited<ReturnType<ChatChannelService["getIssueBinding"]>>;
     let endpointPromise: Promise<{ companyId: string; connectionId: string; assignedAgentId: string } | null> | null = null;
     if (typeof service.getIssueBindingWithEndpointAuth === "function") {
@@ -769,9 +806,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (binding && endpointPromise) {
       const endpoint = await getAccessibleResource(req, res, endpointPromise, "Issue not found");
       if (!endpoint) return;
-      await connectionManagementService(db).authorize(req.actor, "connections:read", {
-        ...resourceContext, connectionId: endpoint.connectionId, targetAgentId: endpoint.assignedAgentId,
-      }, { mutation: false });
+      await connectionManagementService(db).authorize(
+        req.actor,
+        "connections:read",
+        {
+          ...resourceContext,
+          connectionId: endpoint.connectionId,
+          targetAgentId: endpoint.assignedAgentId,
+        },
+        { mutation: false, readContext: requestContext },
+      );
     }
     res.json(binding);
   });

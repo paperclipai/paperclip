@@ -1,3 +1,4 @@
+import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
@@ -15,6 +16,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -42,11 +44,14 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
+  options?: { codeModeEnabled?: boolean; interactiveDecisionViewsEnabled?: boolean; liveApps?: boolean },
 ): string {
+  const codeModeEnabled = options?.codeModeEnabled === true;
+  const interactiveDecisionViewsEnabled = options?.interactiveDecisionViewsEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v21",
+        schema: options?.liveApps ? "paperclip.native-tool-contract.v23" : "paperclip.native-tool-contract.v22",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -63,10 +68,78 @@ export function nativeToolContractFingerprintForTarget(
           structuredHumanInput:
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
-          runPaperclipScript: "always_advertised_standard_planning_ask.v1",
+          runPaperclipScript: "experimental_enable_code_mode_gated.v1",
+          codeModeEnabled,
+          ...(interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
+          connectorTools: "assigned_resources_and_pinned_skill_bundle.v1",
+          chatTaskTools: "durable_task_binding_and_accepted_origin.v1",
+          githubResponses: "bound_working_comment_progress_and_final.v1",
+          githubInstructionSkills: "trusted_configuration_native_selection.v1",
+          assignedMcpTools: "codex_server_gateway_prp_relay.v1",
+        },
+        tools: [
+          { name: "register_deliverable", version: 2 },
+          { name: "generate_image", semanticContract: "paperclip.server-openai-image-generation.v1", version: 1 },
+          {
+            name: "read_current_wake_comments",
+            semanticContract: "paperclip.server-current-wake-comments.v1",
+            version: 1,
+          },
+          {
+            name: "list_chat_attachments",
+            semanticContract: "paperclip.server-chat-attachment-reuse.v1",
+            version: 1,
+          },
+          {
+            name: "reuse_chat_attachment",
+            semanticContract: "paperclip.server-chat-attachment-reuse.v1",
+            version: 1,
+          },
+          {
+            name: "read_chat_attachment",
+            semanticContract: "paperclip.server-chat-attachment-read.v1",
+            version: 1,
+          },
+          { name: "request_human_input", version: 1 },
+          ...(codeModeEnabled ? [{ name: "run_paperclip_script", version: 1 }] : []),
+        ],
+      }),
+    )
+    .digest("hex")}`;
+}
+
+/** Default local-target fingerprint retained for callers and test fixtures. */
+export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
+  nativeToolContractFingerprintForTarget("local");
+
+/**
+ * Previous-release Codex tool contract fingerprint (`v21`) retained for
+ * cleanup, stopped-session replacement verification, and mid-run recovery
+ * when an already-started run locked `v21` in `runnerProfileJson` prior to deploy
+ * while new turns rotate onto `v22`.
+ */
+export function legacyV21CodexToolContractFingerprintForTarget(
+  executionTargetKind: NativeToolExecutionTargetKind,
+): string {
+  return `sha256:${createHash("sha256")
+    .update(
+      JSON.stringify({
+        schema: "paperclip.native-tool-contract.v21",
+        executionTargetKind,
+        advertisementPolicy: {
+          readCurrentWakeComments: "always_advertised_binding_gated.v2",
+          historicalChatAttachments:
+            "always_advertised_conversation_binding_gated.v1",
+          registerDeliverable: "verified_local_or_remote_workspace.v2",
+          generateImage: "codex_openai_api_key_connection_server_key.v1",
+          readChatAttachment: "always_advertised_run_scope_local_staging.v2",
+          structuredHumanInput:
+            "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
+          semanticCompletion: "finish_accessible_deliverable_evidence.v4",
+          runPaperclipScript: "always_advertised_standard_planning_ask.v1",
           connectorTools: "assigned_resources_and_pinned_skill_bundle.v1",
           chatTaskTools: "durable_task_binding_and_accepted_origin.v1",
           githubResponses: "bound_working_comment_progress_and_final.v1",
@@ -104,9 +177,42 @@ export function nativeToolContractFingerprintForTarget(
     .digest("hex")}`;
 }
 
-/** Default local-target fingerprint retained for callers and test fixtures. */
-export const NATIVE_TOOL_CONTRACT_FINGERPRINT =
-  nativeToolContractFingerprintForTarget("local");
+export const LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT =
+  legacyV21CodexToolContractFingerprintForTarget("local");
+
+export const LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT =
+  legacyV21CodexToolContractFingerprintForTarget("remote");
+
+/**
+ * Returns `lockedFingerprint` when it is one of the server's valid native
+ * tool-contract fingerprints for `(executionTargetKind, providerKind)` — either
+ * `v22` (`codeModeEnabled: false | true`) or, for Codex, the previous-release
+ * `v21` contract. Rejects unrecognized, foreign-target, or foreign-provider
+ * fingerprints by returning `undefined`.
+ */
+export function resolveValidLockedToolContractFingerprint(input: {
+  executionTargetKind: NativeToolExecutionTargetKind;
+  providerKind: NativeExecutionInput["provider"]["kind"];
+  lockedFingerprint: unknown;
+}): string | undefined {
+  if (typeof input.lockedFingerprint !== "string" || input.lockedFingerprint.length === 0) {
+    return undefined;
+  }
+  const allowed = new Set<string>();
+  for (const liveApps of [false, true]) {
+    for (const codeModeEnabled of [false, true]) {
+      for (const interactiveDecisionViewsEnabled of [false, true]) {
+        allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+          codeModeEnabled, interactiveDecisionViewsEnabled, liveApps,
+        }));
+      }
+    }
+  }
+  if (input.providerKind === "codex") {
+    allowed.add(legacyV21CodexToolContractFingerprintForTarget(input.executionTargetKind));
+  }
+  return allowed.has(input.lockedFingerprint) ? input.lockedFingerprint : undefined;
+}
 
 /** The runner proved that this run's saved provider session cannot be
  * restored by the current runner build. Its checkpoint is not resumable. */
@@ -306,6 +412,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
+  "native_continuation_requires_reconciliation",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...WORKSPACE_STORAGE_RETRY_CODES,
 ]);
@@ -315,14 +422,18 @@ const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; processPid: number | null;
+  run: { id: string; runtimeMode: string | null; status: string; supersededByFreshContinuation: boolean; processPid: number | null;
     processGroupId: number | null; processStartedAt: Date | null; runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
 ): Promise<boolean> {
+  if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) || run.processPid !== null ||
       run.processGroupId !== null || run.processStartedAt !== null || run.runnerProfileJson.nativeControllerRecovery != null ||
       identity.runId !== run.id || identity.sessionId !== input.normalizedSessionId || checkpoint.cursor !== null) return false;
+  const noOpenRequests = !Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0;
+  if (run.status === "failed" && checkpoint.activeTurnId == null && checkpoint.terminal == null && noOpenRequests
+    && await nativeRunNeverOpened(db, { ...input, runId: run.id })) return true;
   const [evidence] = await db.select({
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,
@@ -348,7 +459,7 @@ async function isUnstartedInheritedFollowUp(
     evidence?.sessionIdAfter === null &&
     checkpoint.activeTurnId == null &&
     checkpoint.terminal == null &&
-    (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
+    noOpenRequests &&
     PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence?.failureCode ?? "") &&
     !(await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: run.id }));
   const unstarted = run.status === "cancelled"
@@ -605,6 +716,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -632,6 +745,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -643,6 +758,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
         executionTargetKind: input.executionTargetKind,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       })
     : null;
   if (checkpoint)
@@ -669,6 +786,10 @@ export function nativeRuntimeContextsMatch(
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
 ): boolean {
+  if (liveAppContext(previous) !== liveAppContext(current)) return false;
+  // A live snapshot pins the contract only. A driver that retains yesterday's
+  // declarations cannot safely resume it without refreshing the tools.
+  if (liveAppContext(current) && !toolRefreshOnResume) return false;
   return previous.aggregateDigest === current.aggregateDigest ||
     (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
 }
@@ -692,6 +813,9 @@ export function rebindNativeSessionCheckpoint(input: {
   executionTargetKind?: NativeToolExecutionTargetKind;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
+  lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
   if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
   // The source is still the progress barrier. Its provider session cannot be
@@ -715,10 +839,23 @@ export function rebindNativeSessionCheckpoint(input: {
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
   if (isNativeProviderStateUnsaved(previousProfile)) return null;
-  if (
-    previousProfile.nativeToolContractFingerprint !==
-    nativeToolContractFingerprintForTarget(input.executionTargetKind ?? "local", input.currentExecution.provider.kind)
-  ) {
+  const executionTargetKind = input.executionTargetKind ?? "local";
+  const expectedToolContractFingerprint =
+    resolveValidLockedToolContractFingerprint({
+      executionTargetKind,
+      providerKind: input.currentExecution.provider.kind,
+      lockedFingerprint: input.lockedCurrentToolContractFingerprint,
+    }) ??
+    nativeToolContractFingerprintForTarget(
+      executionTargetKind,
+      input.currentExecution.provider.kind,
+      {
+        codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
+        liveApps: usesLiveApps(input.currentExecution),
+      },
+    );
+  if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     return null;
   }
   const rawCheckpoint = record(previousProfile.sessionCheckpoint);

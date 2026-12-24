@@ -121,8 +121,14 @@ interface MarkdownBodyProps {
    * status icon prefix used by §2 of the UX spec.
    */
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Optional resolver for relative image paths (e.g. within export packages) */
+  /** Optional resolver for relative image paths (e.g. within export packages or records) */
   resolveImageSrc?: (src: string) => string | null;
+  /**
+   * Optional fallback renderer when `resolveImageSrc` returns `null` for a
+   * non-empty `src` (e.g. an unresolved relative path that must not fire a
+   * same-origin `<img>` request). Returning `null` falls back to rendering `<img>`.
+   */
+  renderUnresolvedImage?: (info: { src: string; alt: string; title?: string }) => ReactNode | null;
   /** Resolve file links to app routes; null leaves the label without a link. */
   resolveLinkHref?: (href: string) => string | null;
   documentIssueId?: string;
@@ -741,6 +747,7 @@ interface MarkdownRenderContextValue {
   linkIssueReferences: boolean;
   externalReferenceLookup: MarkdownExternalReferenceMap | null;
   resolveImageSrc?: (src: string) => string | null;
+  renderUnresolvedImage?: (info: { src: string; alt: string; title?: string }) => ReactNode | null;
   resolveLinkHref?: (href: string) => string | null;
   onImageClick?: (src: string, image: HTMLImageElement) => void;
   mediaMode: "render" | "reference" | "omit";
@@ -1001,12 +1008,19 @@ const MarkdownCustomImg: NonNullable<Components["img"]> = ({
   node: _node,
   src,
   alt,
+  title,
   loading,
   decoding,
   ...imgProps
 }) => {
-  const { resolveImageSrc, onImageClick } = useContext(MarkdownRenderContext);
+  const { resolveImageSrc, renderUnresolvedImage, onImageClick } = useContext(MarkdownRenderContext);
   const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
+  if (resolved === null && src && renderUnresolvedImage) {
+    const fallback = renderUnresolvedImage({ src, alt: alt ?? "", title });
+    if (fallback !== null) {
+      return <>{fallback}</>;
+    }
+  }
   const finalSrc = resolved ?? src;
   const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
   return (
@@ -1014,6 +1028,7 @@ const MarkdownCustomImg: NonNullable<Components["img"]> = ({
       {...imgProps}
       src={finalSrc}
       alt={alt ?? ""}
+      title={title}
       loading={loading ?? "lazy"}
       decoding={decoding ?? "async"}
       data-markdown-image="true"
@@ -1074,6 +1089,7 @@ function MarkdownBodyImpl({
   resolveWikiLinkHref,
   externalReferences,
   resolveImageSrc,
+  renderUnresolvedImage,
   resolveLinkHref,
   documentIssueId,
   onImageClick,
@@ -1141,6 +1157,7 @@ function MarkdownBodyImpl({
       linkIssueReferences,
       externalReferenceLookup,
       resolveImageSrc,
+      renderUnresolvedImage,
       resolveLinkHref,
       onImageClick,
       mediaMode,
@@ -1154,6 +1171,7 @@ function MarkdownBodyImpl({
       linkIssueReferences,
       externalReferenceLookup,
       resolveImageSrc,
+      renderUnresolvedImage,
       resolveLinkHref,
       onImageClick,
       mediaMode,
@@ -1167,7 +1185,7 @@ function MarkdownBodyImpl({
       ? MARKDOWN_COMPONENTS_OMIT_IMG
       : mediaMode === "reference"
         ? MARKDOWN_COMPONENTS_REFERENCE_IMG
-        : resolveImageSrc || onImageClick
+        : resolveImageSrc || renderUnresolvedImage || onImageClick
           ? MARKDOWN_COMPONENTS_CUSTOM_IMG
           : BASE_MARKDOWN_COMPONENTS;
 

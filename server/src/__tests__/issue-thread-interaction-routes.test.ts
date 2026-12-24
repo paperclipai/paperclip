@@ -1,4 +1,5 @@
 import express from "express";
+import { requestHumanInputExamples } from "../../../packages/paperclip-runner/src/protocol-actions/request-human-input.js";
 import { probeReviewApproval } from "../../../tests/runner-e2e/chat-catalog-domains/external-app-review-probe.js";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1538,7 +1539,7 @@ describe("issue thread interaction routes", () => {
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       interactionId: "interaction-tool-action",
       actionRequestId: "action-request-1",
-      actor: { agentId: null, userId: "local-board" },
+      actor: { agentId: null, userId: "local-board", canApproveFormalApproval: true },
     });
     const expectedToolAction = {
       toolName: "google_sheets_add_row",
@@ -2396,25 +2397,22 @@ describe("issue thread interaction routes", () => {
     );
   });
 
-  it("delivers generic confirmation rejection feedback as the next turn message", async () => {
+  it("delivers pull request confirmation rejection feedback as the next turn message", async () => {
+    const { prompt, payload, continuationPolicy } = requestHumanInputExamples.pullRequestConfirmation;
     mockInteractionService.rejectInteraction.mockResolvedValueOnce({
       id: "interaction-warm-turn",
       companyId: "company-1",
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       kind: "request_confirmation",
       status: "rejected",
-      continuationPolicy: "wake_assignee",
+      continuationPolicy,
       idempotencyKey: "warm-turn-1",
       sourceCommentId: null,
       sourceRunId: RUN_3,
       payload: {
         version: 1,
-        prompt: "Continue to turn two?",
-        target: {
-          type: "custom",
-          key: "warm_turn_1",
-          revisionId: "turn-1",
-        },
+        prompt,
+        ...payload,
       },
       result: {
         version: 1,
@@ -4116,7 +4114,7 @@ describe("issue thread interaction routes", () => {
     });
   });
 
-  describe("request_decision_view experimental gate (enableInteractiveDecisionViews)", () => {
+  describe("request_decision_view interaction creation and submission", () => {
     const decisionViewBody = {
       kind: "request_decision_view",
       title: "Review Wave 1 copy",
@@ -4127,25 +4125,7 @@ describe("issue thread interaction routes", () => {
       },
     };
 
-    it("rejects creating request_decision_view with 404 when enableInteractiveDecisionViews is disabled", async () => {
-      mockGetExperimental.mockResolvedValueOnce({ enableInteractiveDecisionViews: false });
-      const app = await createApp({
-        type: "agent",
-        agentId: CREATED_AGENT_ID,
-        companyId: "company-1",
-        runId: RUN_1,
-      });
-
-      const res = await request(app)
-        .post(`/api/issues/${ISSUE_ID}/interactions`)
-        .send(decisionViewBody);
-
-      expect(res.status).toBe(404);
-      expect(mockInteractionService.create).not.toHaveBeenCalled();
-    });
-
-    it("allows creating request_decision_view when enableInteractiveDecisionViews is enabled", async () => {
-      mockGetExperimental.mockResolvedValueOnce({ enableInteractiveDecisionViews: true });
+    it("allows creating request_decision_view without an experimental flag gate", async () => {
       mockInteractionService.create.mockResolvedValueOnce({
         id: "dv-created-1",
         companyId: "company-1",

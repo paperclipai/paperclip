@@ -91,4 +91,47 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: "success", payload: { text: "ab", badkey: "\ufffd" } });
   });
+
+  it("redacts sensitive headers and caps stored payloads while forwarding raw values to the worker", async () => {
+    const id = await seedPlugin();
+    const expandedNumbers = Array.from({ length: 7000 }, () => 1e9);
+    const body = JSON.stringify({ data: expandedNumbers }).replace(/1000000000/g, "1e9");
+    expect(Buffer.byteLength(body, "utf-8")).toBeLessThan(64 * 1024);
+    const res = await request(app())
+      .post(`/api/plugins/${id}/webhooks/hook`)
+      .set("Content-Type", "application/json")
+      .set("Authorization", "Bearer top-secret")
+      .set("X-Hub-Signature-256", "sha256=deadbeef")
+      .set("X-Auth", "custom-auth")
+      .set("X-Webhook-Key", "webhook-key-value")
+      .set("X-Credential", "cred-value")
+      .set("X-Custom-Header", "public-value")
+      .send(body);
+    expect(res.status).toBe(200);
+    expect(workerCall).toHaveBeenCalledWith(
+      id,
+      "handleWebhook",
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          authorization: "Bearer top-secret",
+          "x-hub-signature-256": "sha256=deadbeef",
+        }),
+        rawBody: body,
+      }),
+    );
+    const rows = await db.select().from(pluginWebhookDeliveries);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.headers).toMatchObject({
+      authorization: "[Redacted]",
+      "x-hub-signature-256": "[Redacted]",
+      "x-auth": "[Redacted]",
+      "x-webhook-key": "[Redacted]",
+      "x-credential": "[Redacted]",
+      "x-custom-header": "public-value",
+    });
+    expect(rows[0]?.payload).toMatchObject({
+      _truncated: true,
+    });
+    expect((rows[0]?.payload as { originalBytes: number }).originalBytes).toBeGreaterThan(64 * 1024);
+  });
 });

@@ -40,6 +40,13 @@ describe("connector availability", () => {
       expect(getConnectableAppDefinition(slug)?.experimentalFeatureKey).toBeUndefined();
     }
   });
+
+  it("keeps Dreamdata ungated and always enabled", () => {
+    const dreamdata = getConnectableAppDefinition("dreamdata")!;
+    expect(dreamdata.experimentalFeatureKey).toBeUndefined();
+    expect(isConnectorFeatureEnabled(dreamdata, instanceExperimentalSettingsSchema.parse({}))).toBe(true);
+    expect(isConnectorFeatureEnabled(dreamdata, { enableDreamdataConnector: false })).toBe(true);
+  });
 });
 
 describe("Slack tool connection guidance", () => {

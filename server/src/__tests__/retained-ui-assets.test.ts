@@ -12,7 +12,7 @@ import { staticUiFiles } from "../middleware/static-ui.js";
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "../middleware/idle-admission.js";
 import { createHttpLogger } from "../middleware/logger.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
-import { postHogRequestContextMiddleware } from "../services/posthog-direct/request-context.js";
+import { telemetryRequestContextMiddleware } from "../telemetry-request-context.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
 const roots: string[] = [];
@@ -208,7 +208,7 @@ it("streams retained assets through the global request middleware chain without 
   const app = express();
   app.use(idleAdmissionMiddleware);
   app.use(createHttpLogger(pino({ level: "silent" })));
-  app.use(postHogRequestContextMiddleware());
+  app.use(telemetryRequestContextMiddleware());
   app.use(authorizationReadScope);
   app.use("/assets", retained.serve);
   const warnings: Error[] = [];

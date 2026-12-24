@@ -26,7 +26,9 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pluginApiUpgrade, proxyPluginApiWebSocket } from "../realtime/plugin-api-ws.js";
 import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.js";
+import { isCredentialHeaderName, REDACTED_HEADER_VALUE } from "../middleware/http-log-redaction.js";
 import { authorizationService } from "../services/authorization.js";
+import { clearDeclaredAgentSlotActivationsCache } from "../services/plugin-task-panels.js";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -558,6 +560,18 @@ export function pluginRoutes(
     workerManager: bridgeDeps?.workerManager ?? webhookDeps?.workerManager,
   });
   const issuesSvc = issueService(db);
+  const configSyncQueues = new Map<string, Promise<void>>();
+  function enqueueConfigSync(pluginId: string, run: () => Promise<void>): Promise<void> {
+    const prev = configSyncQueues.get(pluginId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(run);
+    const tracked = next.finally(() => {
+      if (configSyncQueues.get(pluginId) === tracked) {
+        configSyncQueues.delete(pluginId);
+      }
+    });
+    configSyncQueues.set(pluginId, tracked);
+    return next;
+  }
 
   function matchScopedApiRoute(route: PluginApiRouteDeclaration, method: string, requestPath: string) {
     if (route.method !== method) return null;
@@ -1289,6 +1303,7 @@ export function pluginRoutes(
           version: updated?.version ?? existingPlugin.version,
           source: isLocalPath ? "local_path" : "npm",
         });
+        clearDeclaredAgentSlotActivationsCache();
         publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: existingPlugin.id, action: "installed" } });
         res.json(updated);
       } else {
@@ -2094,6 +2109,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         purge,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "uninstalled" } });
       res.json(result);
     } catch (err) {
@@ -2130,6 +2146,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         version: result?.version ?? plugin.version,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "enabled" } });
       res.json(result);
     } catch (err) {
@@ -2171,6 +2188,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         reason: reason ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "disabled" } });
       res.json(result);
     } catch (err) {
@@ -2350,6 +2368,7 @@ export function pluginRoutes(
         version: result?.version ?? plugin.version,
         targetVersion: version ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "upgraded" } });
       res.json(result);
     } catch (err) {
@@ -2461,6 +2480,7 @@ export function pluginRoutes(
         companyId,
         configJson: body.configJson,
       });
+      bridgeDeps?.workerManager.markConfigPersisted?.(plugin.id);
       await logPluginMutationActivity(req, "plugin.config.updated", plugin.id, {
         pluginId: plugin.id,
         pluginKey: plugin.pluginKey,
@@ -2470,45 +2490,53 @@ export function pluginRoutes(
       });
 
       // Notify the running worker about the config change (PLUGIN_SPEC §25.4.4).
-      // If the worker implements onConfigChanged, send the new config via RPC.
-      // If it doesn't (METHOD_NOT_IMPLEMENTED), restart the worker so it picks
-      // up the new config on re-initialize. If no worker is running, skip.
-      if (bridgeDeps?.workerManager.isRunning(plugin.id)) {
-        // Refresh the worker's authorized proactive company scopes so the
-        // just-configured company can be acted on from proactive loops (e.g.
-        // the chat gateway's notifier drain) without requiring a restart
-        // (LOOA-629). The set is exactly the plugin's configured companies.
-        try {
-          const configRows = await registry.listConfigs(plugin.id);
-          bridgeDeps.workerManager.setProactiveCompanyScopes(
-            plugin.id,
-            configRows.map((row) => row.companyId),
-          );
-        } catch {
-          // Non-fatal: the set is rebuilt from the DB on the next worker start.
-        }
-
-        try {
-          await bridgeDeps.workerManager.call(
-            plugin.id,
-            "configChanged",
-            { config: body.configJson, companyId },
-          );
-        } catch (rpcErr) {
-          if (
-            rpcErr instanceof JsonRpcCallError &&
-            rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
-          ) {
-            // Worker doesn't handle live config — restart it.
-            try {
-              await lifecycle.restartWorker(plugin.id);
-            } catch {
-              // Restart failure is non-fatal for the config save response.
+      // Serialize per-plugin notifications and re-read the persisted config row
+      // inside the serialized step so overlapping HTTP saves never push an older
+      // payload over a newer saved configuration.
+      if (bridgeDeps) {
+        await enqueueConfigSync(plugin.id, async () => {
+          if (!bridgeDeps.workerManager.isRunning(plugin.id)) return;
+          // Refresh the worker's authorized proactive company scopes so the
+          // just-configured company can be acted on from proactive loops (e.g.
+          // the chat gateway's notifier drain) without requiring a restart
+          // (LOOA-629). The set is exactly the plugin's configured companies.
+          let latestConfigJson: Record<string, unknown> = body.configJson ?? {};
+          try {
+            const configRows = await registry.listConfigs(plugin.id);
+            bridgeDeps.workerManager.setProactiveCompanyScopes(
+              plugin.id,
+              configRows.map((row) => row.companyId),
+            );
+            const storedRow = configRows.find((row) => row.companyId === companyId);
+            if (storedRow) {
+              latestConfigJson = (storedRow.configJson ?? {}) as Record<string, unknown>;
             }
+          } catch {
+            // Non-fatal: the set is rebuilt from the DB on the next worker start.
           }
-          // Other RPC errors (timeout, unavailable) are non-fatal — config is
-          // already persisted and will take effect on next worker restart.
-        }
+
+          try {
+            await bridgeDeps.workerManager.call(
+              plugin.id,
+              "configChanged",
+              { config: latestConfigJson, companyId },
+            );
+          } catch (rpcErr) {
+            if (
+              rpcErr instanceof JsonRpcCallError &&
+              rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+            ) {
+              // Worker doesn't handle live config — restart it.
+              try {
+                await lifecycle.restartWorker(plugin.id);
+              } catch {
+                // Restart failure is non-fatal for the config save response.
+              }
+            }
+            // Other RPC errors (timeout, unavailable) are non-fatal — config is
+            // already persisted and will take effect on next worker restart.
+          }
+        });
       }
 
       res.json(result);
@@ -2847,12 +2875,13 @@ export function pluginRoutes(
 
     // Step 5: Extract request data
     const requestId = randomUUID();
-    const rawHeaders: Record<string, string> = {};
+    const storedHeaders: Record<string, string> = {};
     for (const [key, value] of Object.entries(req.headers)) {
+      const redact = isCredentialHeaderName(key) || /signature/i.test(key);
       if (typeof value === "string") {
-        rawHeaders[key] = value;
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value;
       } else if (Array.isArray(value)) {
-        rawHeaders[key] = value.join(", ");
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value.join(", ");
       }
     }
 
@@ -2863,6 +2892,15 @@ export function pluginRoutes(
     const rawBody = stashedRaw ? stashedRaw.toString("utf-8") : "";
     const parsedBody = req.body as unknown;
     const payload = (req.body as Record<string, unknown> | undefined) ?? {};
+    const MAX_STORED_WEBHOOK_PAYLOAD_BYTES = 64 * 1024;
+    const sanitizedPayload = pluginWebhookJsonbValue(payload);
+    const rawByteLength = stashedRaw ? stashedRaw.byteLength : Buffer.byteLength(rawBody, "utf-8");
+    const serializedSanitizedBytes = Buffer.byteLength(JSON.stringify(sanitizedPayload), "utf-8");
+    const storedPayload =
+      rawByteLength > MAX_STORED_WEBHOOK_PAYLOAD_BYTES ||
+      serializedSanitizedBytes > MAX_STORED_WEBHOOK_PAYLOAD_BYTES
+        ? { _truncated: true, originalBytes: Math.max(rawByteLength, serializedSanitizedBytes) }
+        : sanitizedPayload;
 
     // Step 6: Record the delivery in the database
     const startedAt = new Date();
@@ -2872,8 +2910,8 @@ export function pluginRoutes(
         pluginId: plugin.id,
         webhookKey: endpointKey,
         status: "pending",
-        payload: pluginWebhookJsonbValue(payload),
-        headers: pluginWebhookJsonbValue(rawHeaders),
+        payload: storedPayload,
+        headers: pluginWebhookJsonbValue(storedHeaders),
         startedAt,
       })
       .returning({ id: pluginWebhookDeliveries.id });

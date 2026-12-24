@@ -30,13 +30,17 @@ export function TaskChatRecordActivityCard({
     if (!companyId || recordIds.length === 0 || retryingLoad) return;
     setRetryingLoad(true);
     try {
-      await Promise.all(
-        recordIds.map((recordId) =>
-          queryClient.refetchQueries({
-            queryKey: queryKeys.records.detail(companyId, recordId),
-          }),
-        ),
-      );
+      if (item.onRetry) {
+        await item.onRetry();
+      } else {
+        await Promise.all(
+          recordIds.map((recordId) =>
+            queryClient.refetchQueries({
+              queryKey: queryKeys.records.detail(companyId, recordId),
+            }),
+          ),
+        );
+      }
     } finally {
       setRetryingLoad(false);
     }
@@ -73,56 +77,83 @@ export function TaskChatRecordActivityCard({
     }
   };
 
-  switch (presentation.variant) {
-    case "single":
-      return <SingleRecordCard record={presentation.record} />;
-    case "updated":
-      return (
-        <UpdatedRecordDiffCard
-          record={presentation.record}
-          diffs={presentation.diffs}
-          notesSummary={presentation.notesSummary}
-        />
-      );
-    case "table":
-      return (
-        <CreatedRecordsTableCard
-          database={presentation.database}
-          columns={presentation.columns}
-          rows={presentation.rows}
-          totalCreated={presentation.totalCount}
-          headline={presentation.headline}
-          chipLabel={presentation.chipLabel}
-          chipCssVar={presentation.chipCssVar}
-          showMutationBadge={presentation.showMutationBadge}
-        />
-      );
-    case "bulk":
-      return (
-        <BulkMutationSummaryCard
-          headline={presentation.headline}
-          groups={presentation.groups}
-        />
-      );
-    case "cleanup":
-      return (
-        <CleanupArchiveCard
-          items={presentation.items}
-          totalCount={presentation.totalCount}
-          onToggleRestore={companyId ? handleToggleRestore : undefined}
-          pendingIds={pendingIds}
-          errorsById={errorsById}
-        />
-      );
-    case "redacted":
-      return <RecordEdgeNoticeCard notice={presentation.notice} />;
-    case "error":
-      return (
-        <RecordEdgeNoticeCard
-          notice={presentation.notice}
-          retrying={retryingLoad}
-          onRetry={companyId ? () => void handleRetryLoad(presentation.recordIds) : undefined}
-        />
-      );
-  }
+  const primaryCard = (() => {
+    switch (presentation.variant) {
+      case "single":
+        return <SingleRecordCard record={presentation.record} />;
+      case "updated":
+        return (
+          <UpdatedRecordDiffCard
+            record={presentation.record}
+            diffs={presentation.diffs}
+            notesSummary={presentation.notesSummary}
+          />
+        );
+      case "table":
+        return (
+          <CreatedRecordsTableCard
+            database={presentation.database}
+            tableHref={presentation.tableHref}
+            columns={presentation.columns}
+            rows={presentation.rows}
+            totalCreated={presentation.totalCount}
+            headline={presentation.headline}
+            chipLabel={presentation.chipLabel}
+            chipCssVar={presentation.chipCssVar}
+            showMutationBadge={presentation.showMutationBadge}
+          />
+        );
+      case "bulk":
+        return (
+          <BulkMutationSummaryCard
+            headline={presentation.headline}
+            groups={presentation.groups}
+          />
+        );
+      case "cleanup":
+        return (
+          <CleanupArchiveCard
+            items={presentation.items}
+            totalCount={presentation.totalCount}
+            onToggleRestore={companyId ? handleToggleRestore : undefined}
+            pendingIds={pendingIds}
+            errorsById={errorsById}
+          />
+        );
+      case "redacted":
+        return <RecordEdgeNoticeCard notice={presentation.notice} />;
+      case "error":
+        return (
+          <RecordEdgeNoticeCard
+            notice={presentation.notice}
+            retrying={retryingLoad}
+            onRetry={companyId ? () => void handleRetryLoad(presentation.recordIds) : undefined}
+          />
+        );
+    }
+  })();
+
+  const supplementaryNotices = item.supplementaryNotices ?? [];
+  const hasSupplementaryNotices = supplementaryNotices.length > 0;
+
+  return (
+    <div
+      className={hasSupplementaryNotices ? "space-y-2" : undefined}
+      data-testid={hasSupplementaryNotices ? "chat-record-activity-group" : undefined}
+    >
+      {primaryCard}
+      {supplementaryNotices.map((supp, idx) =>
+        supp.variant === "redacted" ? (
+          <RecordEdgeNoticeCard key={`redacted-${idx}`} notice={supp.notice} />
+        ) : (
+          <RecordEdgeNoticeCard
+            key={`error-${idx}`}
+            notice={supp.notice}
+            retrying={retryingLoad}
+            onRetry={companyId ? () => void handleRetryLoad(supp.recordIds) : undefined}
+          />
+        ),
+      )}
+    </div>
+  );
 }

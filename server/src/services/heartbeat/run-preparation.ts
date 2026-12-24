@@ -2,6 +2,7 @@ import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
+import { inUuidArray } from "../../database-id-filter.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -94,7 +95,9 @@ import {
   type MissingRuntimeBinding,
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
+import { withIgnoredAssignedMcpNewUnboundProfileInsert } from "../assigned-mcp-invalidation-guard.js";
 import { toolAccessService } from "../tool-access.js";
+import { readCachedToolProfileEntriesByProfileIds } from "../tool-access-read-cache.js";
 import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
 import {
   buildDocumentReviewContext,
@@ -230,6 +233,9 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 //    the run env like any non-prefixed binding.
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
   "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR",
+  "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT", "ENV", "CDPATH",
   CONFIGURED_ENVIRONMENT_KEYS,
   "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
   "PAPERCLIP_RUNNER_NETWORK_ACCESS",
@@ -254,7 +260,7 @@ export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
   "PAPERCLIP_GIT_TOKEN",
 ]);
 
-function stripForbiddenEnvBindings(
+export function stripForbiddenEnvBindings(
   envValue: unknown,
   managedGitHubCredentials = false,
 ): Record<string, unknown> | null {
@@ -696,14 +702,14 @@ export function applyRunScopedMentionedSkillKeys(
   ]);
 }
 
-export async function resolveRunScopedMentionedSkillKeys(input: {
+export async function resolveRunScopedMentionedSkills(input: {
   db: Db;
   companyId: string;
   issueId: string | null;
   commentIds?: string[];
   actor?: AuthorizationActor;
-}): Promise<string[]> {
-  if (!input.issueId) return [];
+}): Promise<{ skillKeys: string[]; userAuthorizedSkillIds: string[] }> {
+  if (!input.issueId) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   const issue = await input.db
     .select({
@@ -715,9 +721,21 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)),
     )
     .then((rows) => rows[0] ?? null);
-  if (!issue) return [];
+  if (!issue) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   let sources: string[];
+  const invokingUserIdsBySkillId = new Map<string, Set<string>>();
+  const recordUserInvocations = (userId: string | null | undefined, texts: string[]) => {
+    if (!userId) return;
+    for (const skillId of extractMentionedSkillIdsFromSources(texts)) {
+      let set = invokingUserIdsBySkillId.get(skillId);
+      if (!set) {
+        set = new Set<string>();
+        invokingUserIdsBySkillId.set(skillId, set);
+      }
+      set.add(userId);
+    }
+  };
   const githubConversations = await input.db.select({ id: chatConversations.id })
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(
@@ -753,41 +771,100 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       .orderBy(desc(chatDeliveries.createdAt), desc(chatDeliveries.id)).limit(1);
     sources = rows.flatMap((row) => githubConfiguredInstructionSources(row.event));
   } else {
-    const comments = await input.db.select({ body: issueComments.body }).from(issueComments)
+    const comments = await input.db.select({
+      body: issueComments.body,
+      authorUserId: issueComments.authorUserId,
+      authorAgentId: issueComments.authorAgentId,
+      authorType: issueComments.authorType,
+    }).from(issueComments)
       .where(and(
         eq(issueComments.issueId, input.issueId),
         eq(issueComments.companyId, input.companyId),
         isNull(issueComments.deletedAt),
       ));
     sources = [issue.title, issue.description ?? "", ...comments.map((comment) => comment.body)];
+    // Only attribute skill invocations from immutable user-authored comments; mutable issue
+    // title/description fields can be edited by other actors without changing createdByUserId.
+    for (const comment of comments) {
+      if (comment.authorUserId && !comment.authorAgentId && comment.authorType === "user") {
+        recordUserInvocations(comment.authorUserId, [comment.body]);
+      }
+    }
   }
   const mentionedSkillIds = extractMentionedSkillIdsFromSources(sources);
-  if (mentionedSkillIds.length === 0) return [];
+  if (mentionedSkillIds.length === 0) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
-  const skillRows = await input.db
-    .select({
-      id: companySkillsTable.id,
-      key: companySkillsTable.key,
-    })
-    .from(companySkillsTable)
-    .where(
-      and(
-        eq(companySkillsTable.companyId, input.companyId),
-        inArray(companySkillsTable.id, mentionedSkillIds),
+  // Evaluate the agent's standing skill access without any saved grant on the current run so
+  // restart recovery re-verifies human comment invocations instead of mistaking the saved grant
+  // for ordinary agent access and clearing it, while still keeping input.actor.runId so run-scoped
+  // execution policies (such as a low-trust run policy on a standard agent) remain enforced.
+  const [skillRows, agentReadableRows] = await Promise.all([
+    input.db
+      .select({
+        id: companySkillsTable.id,
+        key: companySkillsTable.key,
+      })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+        ),
       ),
-    );
+    input.db
+      .select({ id: companySkillsTable.id })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+          await skillAccessService(input.db, input.actor).condition(input.companyId, { includeRunGrants: false }),
+        ),
+      ),
+  ]);
+  const agentReadableIds = new Set(agentReadableRows.map((row) => row.id));
+  const missingInvokingUsersBySkillId = new Map<string, Set<string>>();
   for (const skillId of mentionedSkillIds) {
-    try { await skillAccessService(input.db, input.actor).assertSkill(input.companyId, skillId); }
-    catch {
+    if (agentReadableIds.has(skillId)) continue;
+    const invokers = invokingUserIdsBySkillId.get(skillId);
+    if (invokers && invokers.size > 0) {
+      missingInvokingUsersBySkillId.set(skillId, invokers);
+    }
+  }
+  const userAuthorizedIds = new Set(
+    missingInvokingUsersBySkillId.size > 0
+      ? await skillAccessService(input.db, input.actor).filterUserReadableSkillIds(
+          input.companyId,
+          missingInvokingUsersBySkillId,
+        )
+      : [],
+  );
+
+  for (const skillId of mentionedSkillIds) {
+    if (!agentReadableIds.has(skillId) && !userAuthorizedIds.has(skillId)) {
       throw new ConfigurationIncompleteFailure("A referenced skill is unavailable or you do not have project access. Update the task's skill reference or project access.", {
         configurationIncomplete: { reason: "skill_unavailable", companyId: input.companyId, actionUrl: "/skills" },
       });
     }
   }
   const skillKeyById = new Map(skillRows.map((row) => [row.id, row.key]));
-  return mentionedSkillIds
-    .map((skillId) => skillKeyById.get(skillId) ?? null)
-    .filter((skillKey): skillKey is string => Boolean(skillKey));
+  return {
+    skillKeys: mentionedSkillIds
+      .map((skillId) => skillKeyById.get(skillId) ?? null)
+      .filter((skillKey): skillKey is string => Boolean(skillKey)),
+    userAuthorizedSkillIds: mentionedSkillIds.filter((skillId) => userAuthorizedIds.has(skillId)),
+  };
+}
+
+export async function resolveRunScopedMentionedSkillKeys(input: {
+  db: Db;
+  companyId: string;
+  issueId: string | null;
+  commentIds?: string[];
+  actor?: AuthorizationActor;
+}): Promise<string[]> {
+  const { skillKeys } = await resolveRunScopedMentionedSkills(input);
+  return skillKeys;
 }
 
 
@@ -912,6 +989,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "name">;
   runId: string;
   expectedAssignmentDigest?: string | null;
+  lowTrust?: boolean;
   runIdentity?: {
     issueId: string | null;
     responsibleUserId: string | null;
@@ -919,10 +997,37 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   };
 }): Promise<AdapterRuntimeMcpServer[]> {
   const access = toolAccessService(input.db);
-  const [effective, runIdentity, prefetchedGithubBotConnectionIds] = await Promise.all([
+  const findProfileWithGateways = (targetProfileKey: string) =>
+    input.db
+      .select({
+        profile: toolProfiles,
+        gateway: toolMcpGateways,
+      })
+      .from(toolProfiles)
+      .leftJoin(
+        toolMcpGateways,
+        and(
+          eq(toolMcpGateways.companyId, input.agent.companyId),
+          eq(toolMcpGateways.profileId, toolProfiles.id),
+          eq(toolMcpGateways.status, "active"),
+          isNull(toolMcpGateways.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, input.agent.companyId),
+          eq(toolProfiles.profileKey, targetProfileKey),
+        ),
+      );
+  const expectedProfileKey =
+    typeof input.expectedAssignmentDigest === "string" && input.expectedAssignmentDigest.length > 0
+      ? `native:${input.agent.id}:${input.expectedAssignmentDigest}`
+      : null;
+  const [effective, runIdentity, prefetchedGithubBotConnectionIds, prefetchedProfileGatewayRows] = await Promise.all([
     access.getEffectiveToolAssignmentsForAgent(
       input.agent.companyId,
       input.agent.id,
+      input.lowTrust ? { lowTrust: true } : undefined,
     ),
     input.runIdentity !== undefined
       ? Promise.resolve(input.runIdentity)
@@ -951,6 +1056,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
           input.runIdentity.issueId,
         )
       : Promise.resolve(null),
+    expectedProfileKey ? findProfileWithGateways(expectedProfileKey) : Promise.resolve(null),
   ]);
   const [resolvedInstalledConnections, githubBotConnectionIds, spekoConnectionIds] = await Promise.all([
     runIdentity?.activeIdentityContextId
@@ -1069,29 +1175,10 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     return [];
   }
   const profileKey = `native:${input.agent.id}:${assignmentDigest}`;
-  const findProfileWithGateways = () =>
-    input.db
-      .select({
-        profile: toolProfiles,
-        gateway: toolMcpGateways,
-      })
-      .from(toolProfiles)
-      .leftJoin(
-        toolMcpGateways,
-        and(
-          eq(toolMcpGateways.companyId, input.agent.companyId),
-          eq(toolMcpGateways.profileId, toolProfiles.id),
-          eq(toolMcpGateways.status, "active"),
-          isNull(toolMcpGateways.archivedAt),
-        ),
-      )
-      .where(
-        and(
-          eq(toolProfiles.companyId, input.agent.companyId),
-          eq(toolProfiles.profileKey, profileKey),
-        ),
-      );
-  const profileGatewayRows = await findProfileWithGateways();
+  const profileGatewayRows =
+    prefetchedProfileGatewayRows !== null && expectedProfileKey === profileKey
+      ? prefetchedProfileGatewayRows
+      : await findProfileWithGateways(profileKey);
   let profile = profileGatewayRows[0]?.profile;
   let gateway = profileGatewayRows
     .map((row) => row.gateway)
@@ -1139,23 +1226,25 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     // selector here: truncating or replacing them with connection-wide grants
     // would either lose assigned tools or authorize tools outside this snapshot.
     try {
-      profile = await access.createProfileRow(input.agent.companyId, {
-        profileKey,
-        name: `Native ${input.agent.id.slice(0, 8)} ${assignmentDigest.slice(0, 12)}`,
-        description: "Immutable Paperclip Runner MCP assignment profile.",
-        status: "active",
-        defaultAction: "deny",
-        metadata: {
-          source: "paperclip_runner",
-          agentId: input.agent.id,
-          assignmentDigest,
-        },
-        entries,
-      });
+      profile = await withIgnoredAssignedMcpNewUnboundProfileInsert(() =>
+        access.createProfileRow(input.agent.companyId, {
+          profileKey,
+          name: `Native ${input.agent.id.slice(0, 8)} ${assignmentDigest.slice(0, 12)}`,
+          description: "Immutable Paperclip Runner MCP assignment profile.",
+          status: "active",
+          defaultAction: "deny",
+          metadata: {
+            source: "paperclip_runner",
+            agentId: input.agent.id,
+            assignmentDigest,
+          },
+          entries,
+        }),
+      );
     } catch (error) {
       if (!isUniqueViolation(error, "tool_profiles_company_key_uq") &&
           !isUniqueViolation(error, "tool_profiles_company_name_uq")) throw error;
-      const retryRows = await findProfileWithGateways();
+      const retryRows = await findProfileWithGateways(profileKey);
       profile = retryRows[0]?.profile;
       gateway = retryRows
         .map((row) => row.gateway)
@@ -1392,15 +1481,11 @@ async function gatewayConnectionIds(input: {
         ),
       )
       .then((rows) => rows[0] ?? null),
-    input.db
-      .select()
-      .from(toolProfileEntries)
-      .where(
-        and(
-          eq(toolProfileEntries.companyId, input.companyId),
-          eq(toolProfileEntries.profileId, input.gateway.profileId),
-        ),
-      ),
+    readCachedToolProfileEntriesByProfileIds(
+      input.db,
+      input.companyId,
+      [input.gateway.profileId],
+    ),
     input.db
       .select({
         id: toolCatalogEntries.id,
@@ -3163,6 +3248,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         projectId: issues.projectId,
         projectWorkspaceId: issues.projectWorkspaceId,
         executionWorkspaceId: issues.executionWorkspaceId,
+        sourceTrust: issues.sourceTrust,
         executionWorkspacePreference: issues.executionWorkspacePreference,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
@@ -3300,10 +3386,11 @@ export function createHeartbeatRunPreparation(db: Db) {
   const getRoutineEnvForExecutionIssue = (
     companyId: string,
     issueContext: Parameters<typeof readRoutineExecutionEnvironment>[2],
-  ) => readRoutineExecutionEnvironment(db, companyId, issueContext);
+    reader: Pick<Db, "select"> = db,
+  ) => readRoutineExecutionEnvironment(reader, companyId, issueContext);
 
-  async function resolveCompanyDefaultResponsibleUserId(companyId: string) {
-    const company = await db
+  async function resolveCompanyDefaultResponsibleUserId(reader: Pick<Db, "select">, companyId: string) {
+    const company = await reader
       .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
       .from(companies)
       .where(eq(companies.id, companyId))
@@ -3313,7 +3400,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     );
     if (explicitDefault) return explicitDefault;
 
-    const owner = await db
+    const owner = await reader
       .select({ userId: companyMemberships.principalId })
       .from(companyMemberships)
       .where(
@@ -3329,7 +3416,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       .then((rows) => rows[0] ?? null);
     if (owner?.userId) return owner.userId;
 
-    const firstUser = await db
+    const firstUser = await reader
       .select({ userId: companyMemberships.principalId })
       .from(companyMemberships)
       .where(
@@ -3346,11 +3433,12 @@ export function createHeartbeatRunPreparation(db: Db) {
   }
 
   async function resolveParentIssueResponsibleUserId(
+    reader: Pick<Db, "select">,
     companyId: string,
     parentId: string | null | undefined,
   ) {
     if (!parentId) return null;
-    const parent = await db
+    const parent = await reader
       .select({
         responsibleUserId: issues.responsibleUserId,
         createdByUserId: issues.createdByUserId,
@@ -3374,19 +3462,30 @@ export function createHeartbeatRunPreparation(db: Db) {
     return input.source === "on_demand" || input.triggerDetail === "manual";
   }
 
-  async function resolveResponsibleUserIdForRunSeed(input: {
-    companyId: string;
-    contextSnapshot: Record<string, unknown>;
-    issueContext: { id: string; responsibleUserId: string | null; parentId: string | null } | null;
-    routineEnvContext: Awaited<
-      ReturnType<typeof getRoutineEnvForExecutionIssue>
-    >;
-    requestedByActorType?: "user" | "agent" | "system" | null;
-    requestedByActorId?: string | null;
-    source?: WakeupOptions["source"] | null;
-    triggerDetail?: WakeupOptions["triggerDetail"] | null;
-    existingRunResponsibleUserId?: string | null;
-  }) {
+  async function resolveResponsibleUserIdForRunSeed(
+    input: {
+      companyId: string;
+      contextSnapshot: Record<string, unknown>;
+      issueContext: { id: string; responsibleUserId: string | null; parentId: string | null } | null;
+      requestedByActorType?: "user" | "agent" | "system" | null;
+      requestedByActorId?: string | null;
+      source?: WakeupOptions["source"] | null;
+      triggerDetail?: WakeupOptions["triggerDetail"] | null;
+      existingRunResponsibleUserId?: string | null;
+    } & (
+      | {
+          routineEnvContext: Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>;
+          loadRoutineEnvContext?: never;
+        }
+      | {
+          routineEnvContext?: never;
+          loadRoutineEnvContext: () => Promise<
+            Awaited<ReturnType<typeof getRoutineEnvForExecutionIssue>>
+          >;
+        }
+    ),
+    reader: Pick<Db, "select"> = db,
+  ) {
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
     );
@@ -3406,7 +3505,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       messageIds.length &&
       !input.contextSnapshot.retryOfRunId
     ) {
-      const messages = await db
+      const messages = await reader
         .select({
           id: issueComments.id,
           authorUserId: issueComments.authorUserId,
@@ -3431,7 +3530,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     }
     const retryOfRunId = readNonEmptyString(input.contextSnapshot.retryOfRunId);
     if (retryOfRunId) {
-      const [origin] = await db
+      const [origin] = await reader
         .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
         .from(heartbeatRuns)
         .where(
@@ -3445,19 +3544,23 @@ export function createHeartbeatRunPreparation(db: Db) {
     if (contextResponsibleUserId) return contextResponsibleUserId;
     if (input.existingRunResponsibleUserId)
       return input.existingRunResponsibleUserId;
-    if (input.routineEnvContext.responsibleUserId)
-      return input.routineEnvContext.responsibleUserId;
+    const routineEnvContext =
+      input.routineEnvContext ??
+      (input.loadRoutineEnvContext ? await input.loadRoutineEnvContext() : null);
+    if (routineEnvContext?.responsibleUserId)
+      return routineEnvContext.responsibleUserId;
     if (isManualUserRun(input) && requestedUserId) return requestedUserId;
     if (input.issueContext?.responsibleUserId)
       return input.issueContext.responsibleUserId;
     const parentResponsibleUserId = await resolveParentIssueResponsibleUserId(
+      reader,
       input.companyId,
       input.issueContext?.parentId,
     );
     if (parentResponsibleUserId) return parentResponsibleUserId;
     if (!input.issueContext && requestedUserId) return requestedUserId;
     input.contextSnapshot.executionIdentityCause = "company_default";
-    return resolveCompanyDefaultResponsibleUserId(input.companyId);
+    return resolveCompanyDefaultResponsibleUserId(reader, input.companyId);
   }
 
   async function resolveResponsibleUserIdForRun(input: {

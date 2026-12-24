@@ -5,7 +5,7 @@ import {
   type OnboardingTelemetryEventInput,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { isPostHogDirectTelemetryActive, trackCloudPostHogEvent } from "../telemetry.js";
+import { isServerTelemetryActive, trackCloudPostHogEvent } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -34,15 +34,15 @@ export interface OnboardingTelemetryRouteOptions {
  *
  * Events are validated against a strict allowlist schema (enums, booleans,
  * bounded integers, and safe slugs only — never free-form text or secrets)
- * and forwarded straight to PostHog via `posthog-node` on Paperclip Cloud.
- * Routing onboarding funnel events through the server avoids adblockers and
- * browser `posthog-js` lazy-load races.
+ * and dispatched through `server/src/telemetry.ts` to active telemetry plugin
+ * subscribers (`telemetry.events.subscribe`).
  *
- * The response sets `X-Paperclip-Telemetry-Delivered: 1` when direct PostHog
- * delivery is active and `0` when it is inactive (self-hosted installs,
- * `PAPERCLIP_POSTHOG_DIRECT=0`, or missing `PAPERCLIP_POSTHOG_ENVIRONMENT`).
- * Browser callers can fall back to `posthog-js` only when the header is `0`,
- * guaranteeing single-sender delivery with no silent loss in hybrid configs.
+ * The response sets `X-Paperclip-Telemetry-Delivered: 1` when an active
+ * server-side telemetry plugin subscriber accepts the event, and `0` when
+ * server-side delivery is inactive or refused (self-hosted installs without a
+ * telemetry plugin, sleeping/unavailable plugin workers, or telemetry opted
+ * out). Browser callers can fall back to client-side analytics only when the
+ * header is `0`, guaranteeing single-sender delivery with no silent loss.
  */
 export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptions = {}) {
   const router = Router();
@@ -75,7 +75,7 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
   router.post(
     "/onboarding/telemetry",
     validate(onboardingTelemetryEventSchema),
-    (req, res) => {
+    async (req, res) => {
       assertBoard(req);
       const body = req.body as OnboardingTelemetryEventInput;
       if (body.companyId) {
@@ -86,18 +86,20 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
         res.status(429).json({ error: "Too many onboarding telemetry events" });
         return;
       }
-      const delivered = isPostHogDirectTelemetryActive();
-      if (delivered) {
+      let delivered = false;
+      if (isServerTelemetryActive()) {
         const properties = onboardingTelemetryEventToPostHogProperties(body);
         const occurredAt = resolveSafeOccurredAt(body.occurredAt, now());
-        trackCloudPostHogEvent(
-          body.event,
-          properties,
-          {
-            userId: actor.actorId,
-            companyId: body.companyId ?? null,
-          },
-          occurredAt ? { occurredAt } : undefined,
+        delivered = Boolean(
+          await trackCloudPostHogEvent(
+            body.event,
+            properties,
+            {
+              userId: actor.actorId,
+              companyId: body.companyId ?? null,
+            },
+            occurredAt ? { occurredAt } : undefined,
+          ),
         );
       }
       res.setHeader(TELEMETRY_DELIVERED_HEADER, delivered ? "1" : "0");

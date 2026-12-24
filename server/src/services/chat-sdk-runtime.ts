@@ -2124,6 +2124,7 @@ export class ChatSdkEndpointRuntime {
   private discordGatewayTask: Promise<void> | null = null;
   private discordGatewayFatal = false;
   private initialization: Promise<void> | null = null;
+  private pendingInitialize: Promise<void> | null = null;
   private retired = false;
   private photonReceiver?: PhotonReceiver;
   private telegramPollingLoop?: TelegramPollingLoop;
@@ -2364,64 +2365,78 @@ export class ChatSdkEndpointRuntime {
   }
 
   async initialize(): Promise<void> {
-    await this.initializeChat();
     this.assertNotRetired();
-    if (this.adapter instanceof PhotonChatAdapter && !this.photonReceiver) {
-      const options = this.runtimeOptions;
-      const config = options.providerConfig as ResolvedPhotonChatConfig;
-      if (!options.callbacks.onPhotonCheckpoint || !options.callbacks.onPhotonAssertOwned || !options.callbacks.onPhotonEvent || !options.callbacks.onPhotonFailure) throw new Error("Photon receiver requires durable admission callbacks");
-      this.adapter.typingGuard = async (activeThreadId) => { this.assertNotRetired(); await options.callbacks.onPhotonAssertOwned!(activeThreadId); };
-      const placement = await options.callbacks.onPhotonIntakePlacement?.() ?? { kind: "local" };
-      if (placement.kind === "cloud") {
-        this.adapter.onUsefulClientDebt = options.callbacks.onPhotonUsefulClientDebt;
-        await this.adapter.useExternalIntake();
+    if (this.pendingInitialize) return await this.pendingInitialize;
+    const run = (async () => {
+      await this.initializeChat();
+      this.assertNotRetired();
+      if (this.adapter instanceof PhotonChatAdapter && !this.photonReceiver) {
+        const options = this.runtimeOptions;
+        const config = options.providerConfig as ResolvedPhotonChatConfig;
+        if (!options.callbacks.onPhotonCheckpoint || !options.callbacks.onPhotonAssertOwned || !options.callbacks.onPhotonEvent || !options.callbacks.onPhotonFailure) throw new Error("Photon receiver requires durable admission callbacks");
+        this.adapter.typingGuard = async (activeThreadId) => { this.assertNotRetired(); await options.callbacks.onPhotonAssertOwned!(activeThreadId); };
+        const placement = await options.callbacks.onPhotonIntakePlacement?.() ?? { kind: "local" };
+        this.assertNotRetired();
+        if (placement.kind === "cloud") {
+          this.adapter.onUsefulClientDebt = options.callbacks.onPhotonUsefulClientDebt;
+          await this.adapter.useExternalIntake();
+          this.assertNotRetired();
+        }
+        if (placement.kind === "local" && this.discordGatewayEnabled) {
+        this.photonReceiver = new PhotonReceiver({ client: this.adapter.client, state: this.adapter.state,
+          lineId: config.credentials.lineId, intakeAfter: config.intakeAfter, allocation: config.credentials.allocation,
+          catchUp: (sequence) => (this.adapter as PhotonChatAdapter).recoveryStream(sequence),
+          assertOwned: async () => { this.assertNotRetired(); await (this.adapter as PhotonChatAdapter).authentication.token(); await options.callbacks.onPhotonAssertOwned!(); },
+          commitCheckpoint: options.callbacks.onPhotonCheckpoint, admit: options.callbacks.onPhotonEvent, failure: options.callbacks.onPhotonFailure });
+        this.photonReceiver.start();
+        }
       }
-      if (placement.kind === "local" && this.discordGatewayEnabled) {
-      this.photonReceiver = new PhotonReceiver({ client: this.adapter.client, state: this.adapter.state,
-        lineId: config.credentials.lineId, intakeAfter: config.intakeAfter, allocation: config.credentials.allocation,
-        catchUp: (sequence) => (this.adapter as PhotonChatAdapter).recoveryStream(sequence),
-        assertOwned: async () => { this.assertNotRetired(); await (this.adapter as PhotonChatAdapter).authentication.token(); await options.callbacks.onPhotonAssertOwned!(); },
-        commitCheckpoint: options.callbacks.onPhotonCheckpoint, admit: options.callbacks.onPhotonEvent, failure: options.callbacks.onPhotonFailure });
-      this.photonReceiver.start();
+      if (this.provider === "discord" && this.discordGatewayEnabled) {
+        this.startDiscordGateway();
       }
-    }
-    if (this.provider === "discord" && this.discordGatewayEnabled) {
-      this.startDiscordGateway();
-    }
-    if (
-      this.provider === "telegram" &&
-      this.runtimeOptions.providerConfig.provider === "telegram" &&
-      this.runtimeOptions.providerConfig.transport === "long_polling" &&
-      this.discordGatewayEnabled &&
-      this.runtimeOptions.callbacks.onTelegramPolledUpdate &&
-      !this.telegramPollingLoop
-    ) {
-      const config = this.runtimeOptions.providerConfig;
-      const assertOwned = this.runtimeOptions.callbacks.onTelegramAssertOwned;
-      const onFatalError = this.runtimeOptions.callbacks.onTelegramFatalError;
-      const pollingLoop = new TelegramPollingLoop({
-        apiBaseUrl: config.credentials.apiUrl,
-        botToken: config.credentials.botToken,
-        companyId: this.companyId,
-        endpointId: this.endpointId,
-        persistence: this.runtimeOptions.persistence,
-        assertOwned: async () => {
-          if (this.retired) return false;
-          return assertOwned ? await assertOwned() : true;
-        },
-        onUpdate: this.runtimeOptions.callbacks.onTelegramPolledUpdate,
-        onFatalError: async (status, description) => {
-          try {
-            await onFatalError?.(status, description);
-          } finally {
-            if (this.telegramPollingLoop === pollingLoop) {
-              this.telegramPollingLoop = undefined;
+      if (
+        this.provider === "telegram" &&
+        this.runtimeOptions.providerConfig.provider === "telegram" &&
+        this.runtimeOptions.providerConfig.transport === "long_polling" &&
+        this.discordGatewayEnabled &&
+        this.runtimeOptions.callbacks.onTelegramPolledUpdate &&
+        !this.telegramPollingLoop
+      ) {
+        const config = this.runtimeOptions.providerConfig;
+        const assertOwned = this.runtimeOptions.callbacks.onTelegramAssertOwned;
+        const onFatalError = this.runtimeOptions.callbacks.onTelegramFatalError;
+        const pollingLoop = new TelegramPollingLoop({
+          apiBaseUrl: config.credentials.apiUrl,
+          botToken: config.credentials.botToken,
+          companyId: this.companyId,
+          endpointId: this.endpointId,
+          persistence: this.runtimeOptions.persistence,
+          assertOwned: async () => {
+            if (this.retired) return false;
+            return assertOwned ? await assertOwned() : true;
+          },
+          onUpdate: this.runtimeOptions.callbacks.onTelegramPolledUpdate,
+          onFatalError: async (status, description) => {
+            try {
+              await onFatalError?.(status, description);
+            } finally {
+              if (this.telegramPollingLoop === pollingLoop) {
+                this.telegramPollingLoop = undefined;
+              }
             }
-          }
-        },
-      });
-      this.telegramPollingLoop = pollingLoop;
-      pollingLoop.start();
+          },
+        });
+        this.telegramPollingLoop = pollingLoop;
+        pollingLoop.start();
+      }
+    })();
+    this.pendingInitialize = run;
+    try {
+      await run;
+    } finally {
+      if (this.pendingInitialize === run) {
+        this.pendingInitialize = null;
+      }
     }
   }
 
@@ -3274,14 +3289,17 @@ export class ChatSdkEndpointRuntime {
     if (this.shutdownCompleted) return;
     if (this.shutdownTask) return await this.shutdownTask;
     this.discordGatewayAbort?.abort();
+    const photonClose = this.photonReceiver?.close();
+    void photonClose?.catch(() => undefined);
     const task = (async () => {
       // Even a rejected initialization may have connected state or partially
       // initialized an adapter. Join it before disconnecting that ownership.
       await this.initialization?.catch(() => undefined);
+      await this.pendingInitialize?.catch(() => undefined);
       await this.discordGatewayTask?.catch(() => undefined);
       this.discordGatewayAbort = null;
       const failures: unknown[] = [];
-      try { await this.photonReceiver?.close(); } catch (error) { failures.push(error); }
+      try { await (photonClose ?? this.photonReceiver?.close()); } catch (error) { failures.push(error); }
       try { await this.telegramPollingLoop?.stop(); } catch (error) { failures.push(error); }
       // Receiver admission has joined (including its failure path) before the
       // independently owned normal SDK/adapter teardown is attempted.

@@ -12,6 +12,7 @@ const GRANT_ID = "00000000-0000-4000-8000-000000000004";
 const mocks = vi.hoisted(() => ({
   canManageAiConnections: vi.fn(),
   listOpenRouterModels: vi.fn(),
+  warmOpenRouterModelsCache: vi.fn(),
   aiMembership: vi.fn(),
   aiList: vi.fn(),
   aiSelectPromptInjectionPrevention: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock("../routes/ai-connections.js", () => ({
 
 vi.mock("../services/openrouter-models.js", () => ({
   listOpenRouterModels: mocks.listOpenRouterModels,
+  warmOpenRouterModelsCache: mocks.warmOpenRouterModelsCache,
 }));
 
 vi.mock("../services/ai-connections.js", () => ({
@@ -119,6 +121,7 @@ describe("GET /api/companies/:companyId/prompt-injection-prevention/models perfo
       .get(`/api/companies/${COMPANY_ID}/prompt-injection-prevention/models?connectionId=${CONNECTION_ID}`);
 
     expect(res.status).toBe(403);
+    expect(res.headers["cache-control"]).toBeUndefined();
     expect(db.select).not.toHaveBeenCalled();
     expect(mocks.aiMembership).not.toHaveBeenCalled();
     expect(mocks.aiList).not.toHaveBeenCalled();
@@ -225,6 +228,7 @@ describe("GET /api/companies/:companyId/prompt-injection-prevention/models perfo
 
     const res = await responsePromise;
     expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("private, max-age=300");
     expect(res.body).toEqual([
       { id: "openai/gpt-4.1-mini", label: "GPT-4.1 Mini" },
     ]);
@@ -283,6 +287,7 @@ describe("GET /api/companies/:companyId/prompt-injection-prevention/models perfo
       .get(`/api/companies/${COMPANY_ID}/prompt-injection-prevention/models?connectionId=${CONNECTION_ID}`);
 
     expect(res.status).toBe(422);
+    expect(res.headers["cache-control"]).toBeUndefined();
     expect(res.body.error).toContain("Reconnect or enable this connection");
   });
 
