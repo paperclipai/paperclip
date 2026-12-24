@@ -27,6 +27,7 @@ import {
   pluginRunnerStateMatchesIdentity,
   recordSettledPluginRunnerTaskExitState,
 } from "./predecessor-retirement.js";
+import { createSameTaskRetirementTransport } from "./plugin-runner-task-retirement.js";
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
 
@@ -236,11 +237,13 @@ export function createPluginRunnerTaskOwner(input: {
   const configuredEnvironmentFields = (launchesRunner: boolean) =>
     input.configuredEnvironmentVersion === 1 && launchesRunner ? { configuredEnvironment: { ...input.configuredEnvironment } } : {};
   let configuredEnvironmentDelivered: boolean | undefined = launched ? undefined : false;
+  const retirementTransport = createSameTaskRetirementTransport(taskId);
   const call = async (operation: PluginEnvironmentTaskOperation) => {
     const phase = ({ prepare: "execution.plugin_prepare", check_project_auth: "execution.plugin_project_auth",
       submit: "execution.plugin_submit", connection: "execution.plugin_connection" } as const)[operation.kind as "prepare" | "check_project_auth" | "submit" | "connection"];
+    const taskFn = retirementTransport.resolve(operation.kind, input.task);
     return parseEnvironmentTaskResult(operation, taskId, await (phase
-      ? measureRunPhase(phase, () => input.task(operation, { expectedTaskId: taskId })) : input.task(operation, { expectedTaskId: taskId })));
+      ? measureRunPhase(phase, () => taskFn(operation, { expectedTaskId: taskId })) : taskFn(operation, { expectedTaskId: taskId })));
   };
   const sendStopOnce = (): Promise<void> => {
     if (stopSent) return Promise.resolve();
@@ -959,6 +962,7 @@ export function createPluginRunnerTaskOwner(input: {
     return stoppedState?.executionStopped === true && completed && !detached;
   };
   return { launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, retireSupersededTask,
+    withSameTaskRetirementTransport: retirementTransport.runWith,
     // A warm transport outlives its first lease and invocation's private home.
     credentialsUpdated: async (event: PrpEvent) => { await input.onCredentialsUpdated?.(event); },
     // This is a lease-bound Launcher receipt, not a terminal phase or a sent

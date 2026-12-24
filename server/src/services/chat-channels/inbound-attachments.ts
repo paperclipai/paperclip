@@ -44,6 +44,7 @@ import {
   identifyTelegramMedia,
   telegramMediaNeedsIdentification,
 } from "../chat-telegram-media-intake.js";
+import { isTelegramTransientMediaDownloadError } from "./telegram/attachment-failure.js";
 
 import {
   HttpError,
@@ -681,6 +682,9 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
         )
           throw error;
         if (slackForwardedFile && isSlackTransientLookupError(error)) {
+          throw error;
+        }
+        if (input.endpoint.provider === "telegram" && isTelegramTransientMediaDownloadError(error)) {
           throw error;
         }
         // Use the closed current-input omission vocabulary consumed by native

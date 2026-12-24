@@ -15,6 +15,7 @@ import type { createProviderEffects } from "../provider-effects.js";
 import { resolveTeamsFilePublication } from "../microsoft-teams/file-resolution.js";
 import { recordPhotonPublicationRetry } from "../imessage-photon/publication-retry.js";
 import { resolveSlackFileReceipt } from "../slack/file-receipt-resolution.js";
+import { resolveMicrosoftTeamsToolWriteAction } from "../../connectors/microsoft-teams-tool-file-recovery.js";
 type ResolutionOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
@@ -334,6 +335,16 @@ export function createChatPublicationResolution(db: Db, options: ResolutionOptio
   ) {
     const initialRecord = await endpointRecord(endpointId);
     if (!initialRecord) throw notFound("Chat endpoint not found");
+    if (
+      await resolveMicrosoftTeamsToolWriteAction(db, {
+        endpointId,
+        actionId,
+        resolution,
+        userId,
+      })
+    ) {
+      return;
+    }
 
     if (resolution === "retry_anyway") {
       await withCredentialMutationLease(

@@ -1740,23 +1740,36 @@ pub fn normalize_codex_notification_with_subagents(
                 );
             }
         }
-        "thread/compacted" => push(
-            &mut events,
-            "context.compacted",
-            EventPriority::P1,
-            json!({
-                "schema": "paperclip.context.compacted.v1",
-                // One thread compacts many times; its turn names each compaction.
-                "compactionId": stable_id(
-                    &format!("{}:{}", string(params.get("threadId")), string(params.get("turnId"))),
-                    "codex-compaction",
-                ),
-                "reason": "provider",
-                "preTokens": Value::Null,
-                "postTokens": Value::Null,
-                "sameSession": true,
-            }),
-        ),
+        "thread/compacted" => {
+            let explicit_id = string(params.get("itemId").or_else(|| params.get("compactionId")));
+            let fallback_id = format!(
+                "{}:{}",
+                string(params.get("threadId")),
+                string(params.get("turnId"))
+            );
+            push(
+                &mut events,
+                "context.compacted",
+                EventPriority::P1,
+                json!({
+                    "schema": "paperclip.context.compacted.v1",
+                    // Preserve a provider-supplied compaction identity when present;
+                    // otherwise fall back to thread+turn for Codex notifications.
+                    "compactionId": stable_id(
+                        if explicit_id.is_empty() {
+                            &fallback_id
+                        } else {
+                            explicit_id
+                        },
+                        "codex-compaction",
+                    ),
+                    "reason": "provider",
+                    "preTokens": Value::Null,
+                    "postTokens": Value::Null,
+                    "sameSession": true,
+                }),
+            );
+        }
         "turn/started" => push(
             &mut events,
             "turn.started",
