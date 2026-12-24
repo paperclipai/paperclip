@@ -155,12 +155,14 @@ function maxAgeForPullRequestState(state: LinkPreviewState): number {
 
 export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternalObjectProviderOptions): LinkPreviewProvider {
   const mergeQueueCache = options?.mergeQueueCache ?? new Map<string, PullRequestMergeQueueCacheEntry>();
+  const rateLimitBackoff = options?.rateLimitBackoff ?? new Map<string, number>();
   const cacheHost: object = db !== null && typeof db === "object" ? db : {};
   const scopeStorage = new AsyncLocalStorage<LinkPreviewScope>();
   const createPullRequestResolver = () =>
     createGitHubExternalObjectProvider(db, {
       ...options,
       mergeQueueCache,
+      rateLimitBackoff,
       credentialProvider: options?.credentialProvider ?? ((companyId) => {
         const activeScope = scopeStorage.getStore() ?? { companyId, userId: null };
         return resolveCoalescedCredential(cacheHost, db, activeScope);
