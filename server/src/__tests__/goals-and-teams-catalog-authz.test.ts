@@ -479,4 +479,40 @@ describeDatabase("goals and teams-catalog authorization", () => {
       .send({ include: { skills: false } });
     expect(allowedInstall.status, JSON.stringify(allowedInstall.body)).toBe(201);
   });
+
+  it("allows project-only selectedFiles catalog install without triggering hire-approval or excluded-skill denials", async () => {
+    const company = await seedCompany({ requireBoardApprovalForNewAgents: true });
+    const ownerId = await seedUser(company.id, "owner");
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: ownerId,
+      permissionKey: "agents:create",
+    });
+    await db
+      .update(companies)
+      .set({ defaultResponsibleUserId: ownerId })
+      .where(eq(companies.id, company.id));
+    await db.insert(companySkillPolicies).values({
+      companyId: company.id,
+      schemaVersion: 1,
+      revision: 1,
+      defaultEffect: "deny",
+      rules: [],
+    });
+
+    const ownerApp = createApp({
+      type: "board",
+      userId: ownerId,
+      companyIds: [company.id],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+    const partialRes = await request(ownerApp)
+      .post(`/api/companies/${company.id}/teams/catalog/content-machine/install`)
+      .send({ selectedFiles: ["projects/content-operations/PROJECT.md"] });
+    expect(partialRes.status, JSON.stringify(partialRes.body)).toBe(201);
+    expect(await db.select().from(agents).where(eq(agents.companyId, company.id))).toHaveLength(0);
+    expect(await db.select().from(companySkills).where(eq(companySkills.companyId, company.id))).toHaveLength(0);
+  });
 });

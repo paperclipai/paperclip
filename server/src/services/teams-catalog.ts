@@ -56,6 +56,8 @@ export interface CatalogTeamActorContext {
   agentId?: string | null;
   runId?: string | null;
   userId?: string | null;
+  onBehalfOfUserId?: string | null;
+  authorizingUserId?: string | null;
 }
 
 export interface CatalogTeamImportOptions {
@@ -778,7 +780,10 @@ export function teamsCatalogService(db: Db) {
     if (!actor) return null;
     if (actor.actorType === "agent") {
       const agentId = actor.agentId ?? actor.actorId;
-      return skillPolicies.resolveAgentPrincipal(companyId, agentId);
+      return skillPolicies.resolveAgentPrincipal(companyId, agentId, {
+        onBehalfOfUserId: actor.onBehalfOfUserId ?? null,
+        authorizingUserId: actor.authorizingUserId ?? null,
+      });
     }
     if (actor.actorType === "user") {
       return { type: "board", id: actor.userId ?? actor.actorId, role: "board" };
@@ -786,18 +791,35 @@ export function teamsCatalogService(db: Db) {
     return null;
   }
 
+  function filterSelectedPackageFiles(
+    files: Record<string, CompanyPortabilityFileEntry>,
+    selectedFiles: string[] | undefined,
+  ): Record<string, CompanyPortabilityFileEntry> {
+    if (!selectedFiles) return files;
+    const normalizedSelection = new Set(
+      selectedFiles
+        .map((entry) => normalizePortablePath(entry))
+        .filter((entry) => entry.length > 0),
+    );
+    const filtered: Record<string, CompanyPortabilityFileEntry> = {};
+    for (const [filePath, content] of Object.entries(files)) {
+      const normalizedPath = normalizePortablePath(filePath);
+      if (normalizedSelection.has(normalizedPath)) {
+        filtered[normalizedPath] = content;
+      }
+    }
+    return filtered;
+  }
+
   async function assertSkillPolicyAllowsCatalogInstall(
     companyId: string,
     prepared: CatalogTeamPreparedSource,
-    includeSkills: boolean,
-    includeAgents: boolean,
+    installsExternalOrCatalogSkills: boolean,
+    importsPackageSkills: boolean,
+    selectedFiles: string[] | undefined,
     actor: CatalogTeamActorContext | null | undefined,
   ) {
-    // company-portability.importBundle imports inline package skill files whenever
-    // include.skills OR include.agents is enabled, whereas prepareSkillInstalls
-    // runs external/catalog skill installs only when include.skills is enabled.
-    const importsPackageSkills = includeSkills || includeAgents;
-    if (!includeSkills && !importsPackageSkills) return;
+    if (!installsExternalOrCatalogSkills && !importsPackageSkills) return;
     const principal = await resolveSkillPolicyPrincipal(companyId, actor);
     if (!principal) return;
 
@@ -810,7 +832,7 @@ export function teamsCatalogService(db: Db) {
       checks.push({ action, resource });
     };
 
-    if (includeSkills) {
+    if (installsExternalOrCatalogSkills) {
       for (const skill of prepared.skillPreparations) {
         if (skill.action === "blocked") continue;
         if (skill.action === "catalog_install_required" && skill.catalogSkillId) {
@@ -827,7 +849,8 @@ export function teamsCatalogService(db: Db) {
     }
 
     if (importsPackageSkills && prepared.source.type === "inline") {
-      for (const resource of listPackageSkillPolicyResources(companyId, prepared.source.files)) {
+      const effectivePackageFiles = filterSelectedPackageFiles(prepared.source.files, selectedFiles);
+      for (const resource of listPackageSkillPolicyResources(companyId, effectivePackageFiles)) {
         addCheck("skills.install", resource);
       }
     }
@@ -1050,10 +1073,7 @@ export function teamsCatalogService(db: Db) {
     const includeAgents = importInput.include?.agents !== false;
     const mutatesAgents =
       includeAgents
-      && (
-        importPreview.plan.agentPlans.some((plan) => plan.action !== "skip")
-        || (importPreview.plan.agentPlans.length === 0 && prepared.team.agentSlugs.length > 0)
-      );
+      && importPreview.plan.agentPlans.some((plan) => plan.action !== "skip");
     if (company.requireBoardApprovalForNewAgents && mutatesAgents) {
       throw forbidden(
         "Company requires board approval for new agents; catalog team installation cannot directly create or update agents.",
@@ -1061,7 +1081,22 @@ export function teamsCatalogService(db: Db) {
       );
     }
     const includeSkills = importInput.include?.skills !== false;
-    await assertSkillPolicyAllowsCatalogInstall(companyId, prepared, includeSkills, includeAgents, options.actor);
+    const installsExternalOrCatalogSkills =
+      includeSkills
+      && (
+        importInput.selectedFiles === undefined
+        || importPreview.manifest.agents.length > 0
+        || (importPreview.manifest.skills?.length ?? 0) > 0
+      );
+    const importsPackageSkills = includeSkills || includeAgents;
+    await assertSkillPolicyAllowsCatalogInstall(
+      companyId,
+      prepared,
+      installsExternalOrCatalogSkills,
+      importsPackageSkills,
+      importInput.selectedFiles,
+      options.actor,
+    );
     const defaultedAdapterSlugs = prepared.team.agentSlugs.filter(
       (slug) => !options.adapterOverrides?.[slug],
     );
@@ -1082,7 +1117,7 @@ export function teamsCatalogService(db: Db) {
         sourceCompanyId: companyId,
       },
     );
-    if (includeSkills) {
+    if (installsExternalOrCatalogSkills) {
       warnings.push(...await prepareSkillInstalls(companyId, prepared));
     }
     result.warnings.push(...warnings);

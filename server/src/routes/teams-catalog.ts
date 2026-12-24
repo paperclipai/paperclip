@@ -95,6 +95,18 @@ export function teamsCatalogRoutes(db: Db) {
     res.json(await svc.listInstalledCatalogTeams(companyId));
   });
 
+  function catalogActorContext(req: Request) {
+    const actor = getActorInfo(req);
+    if (req.actor.type === "agent") {
+      return {
+        ...actor,
+        onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+        authorizingUserId: req.actor.authorizingUserId ?? null,
+      };
+    }
+    return actor;
+  }
+
   router.post(
     "/companies/:companyId/teams/catalog/:catalogId/preview",
     validate(catalogTeamPreviewSchema),
@@ -105,7 +117,7 @@ export function teamsCatalogRoutes(db: Db) {
       assertActorCanUseSourcePolicy(req, req.body.sourcePolicy);
       const result = await svc.previewCatalogTeamImport(companyId, catalogRef, {
         ...req.body,
-        actor: getActorInfo(req),
+        actor: catalogActorContext(req),
       });
       res.json(result);
     },
@@ -121,7 +133,7 @@ export function teamsCatalogRoutes(db: Db) {
       assertActorCanUseSourcePolicy(req, req.body.sourcePolicy);
       const result = await svc.installCatalogTeam(companyId, catalogRef, {
         ...req.body,
-        actor: getActorInfo(req),
+        actor: catalogActorContext(req),
       });
       res.status(201).json(result);
     },
