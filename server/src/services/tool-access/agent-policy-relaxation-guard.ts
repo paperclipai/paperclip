@@ -1,11 +1,52 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { toolCatalogEntries, toolPolicies, type Db } from "@paperclipai/db";
+import { and, eq, like, sql } from "drizzle-orm";
+import {
+  toolCatalogEntries,
+  toolPolicies,
+  toolProfileEntries,
+  toolProfiles,
+  type Db,
+} from "@paperclipai/db";
+import { inUuidArray } from "../../database-id-filter.js";
 import { forbidden } from "../../errors.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
+import { connectionIntentProfileScope } from "./connection-intent-policies.js";
+import { policySelectorsMayOverlap } from "./policy-selector-index.js";
+
+export { policySelectorsMayOverlap };
 
 const RESTRICTIVE_POLICY_TYPES = new Set(["block", "require_approval", "rate_limit"]);
 
 type GuardDb = Pick<Db, "select">;
+
+type GuardActor = {
+  agentId?: string | null;
+  userId?: string | null;
+  actorType?: string | null;
+  actorId?: string | null;
+  managementContext?: ConnectionManagementContext;
+} | null;
+
+type ProfileEntryLike = {
+  selectorType: string;
+  effect: string;
+  applicationId?: string | null;
+  connectionId?: string | null;
+  catalogEntryId?: string | null;
+  toolName?: string | null;
+  riskLevel?: string | null;
+  conditions?: unknown;
+};
+
+type CatalogEntryLike = {
+  id: string;
+  applicationId: string | null;
+  connectionId: string | null;
+  name?: string | null;
+  toolName: string;
+  riskLevel: string | null;
+  status?: string;
+  quarantineReason?: string | null;
+};
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -13,57 +54,244 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function stringList(value: unknown): string[] | null {
-  if (typeof value === "string" && value.trim()) return [value.trim()];
-  if (Array.isArray(value)) {
-    const items = value
-      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-      .map((item) => item.trim());
-    return items.length > 0 ? items : null;
-  }
-  return null;
+function hasActiveConditions(conditions: unknown): boolean {
+  const record = asRecord(conditions);
+  return Object.keys(record).length > 0;
 }
 
-function selectorValues(
-  selectors: Record<string, unknown>,
-  singularKey: string,
-  pluralKey?: string,
-): string[] | null {
-  const single = stringList(selectors[singularKey]);
-  const plural = pluralKey ? stringList(selectors[pluralKey]) : null;
-  if (!single && !plural) return null;
-  return [...new Set([...(single ?? []), ...(plural ?? [])])];
+function isCatalogEntryOffered(entry: {
+  status?: string;
+  quarantineReason?: string | null;
+}): boolean {
+  return (
+    entry.status !== "removed" &&
+    entry.status !== "disabled" &&
+    !(entry.status === "quarantined" && entry.quarantineReason === "removed_by_provider")
+  );
+}
+
+function profileEntryMatchesCatalogEntry(
+  entry: ProfileEntryLike,
+  catalogEntry: CatalogEntryLike,
+): boolean {
+  if (entry.selectorType === "application") {
+    return entry.applicationId !== null && entry.applicationId === catalogEntry.applicationId;
+  }
+  if (entry.selectorType === "connection") {
+    return entry.connectionId !== null && entry.connectionId === catalogEntry.connectionId;
+  }
+  if (entry.selectorType === "catalog_entry") {
+    return entry.catalogEntryId !== null && entry.catalogEntryId === catalogEntry.id;
+  }
+  if (entry.selectorType === "tool_name") {
+    if (!entry.toolName) return false;
+    return (
+      entry.toolName === catalogEntry.toolName ||
+      (typeof catalogEntry.name === "string" && entry.toolName === catalogEntry.name)
+    );
+  }
+  if (entry.selectorType === "risk_level") {
+    return entry.riskLevel !== null && entry.riskLevel === catalogEntry.riskLevel;
+  }
+  return false;
 }
 
 /**
- * Returns false only when two policy selectors are provably disjoint on a
- * shared concrete dimension; otherwise returns true (fail-closed).
+ * True only when `profile` + `entries` unconditionally permit `catalogEntry`
+ * (matching the runtime semantics in `profilePermitsTool`, while treating any
+ * matching exclude as blocking and any conditioned include as non-unconditional).
  */
-export function policySelectorsMayOverlap(
-  left: Record<string, unknown> | null | undefined,
-  right: Record<string, unknown> | null | undefined,
+export function profileUnconditionallyPermitsCatalogEntry(
+  profile: { defaultAction: string },
+  entries: ReadonlyArray<ProfileEntryLike>,
+  catalogEntry: CatalogEntryLike,
 ): boolean {
-  const a = asRecord(left);
-  const b = asRecord(right);
-  const dimensions: Array<[string, string?]> = [
-    ["agentId", "agentIds"],
-    ["connectionId", "connectionIds"],
-    ["applicationId", "applicationIds"],
-    ["catalogEntryId", "catalogEntryIds"],
-    ["toolName", "toolNames"],
-    ["riskLevel", "riskLevels"],
-    ["issueId"],
-    ["projectId"],
-    ["routineId"],
-  ];
-  for (const [singular, plural] of dimensions) {
-    const aVals = selectorValues(a, singular, plural);
-    const bVals = selectorValues(b, singular, plural);
-    if (aVals && bVals && !aVals.some((value) => bVals.includes(value))) {
-      return false;
+  let included = profile.defaultAction === "allow";
+  for (const entry of entries) {
+    if (!profileEntryMatchesCatalogEntry(entry, catalogEntry)) continue;
+    if (entry.effect === "exclude") return false;
+    if (entry.effect === "include" && !hasActiveConditions(entry.conditions)) {
+      included = true;
     }
   }
-  return true;
+  return included;
+}
+
+/**
+ * Fail-closed check used for candidate agent profile mutations: returns true if
+ * `profile` + `entries` could permit `catalogEntry` under any runtime context.
+ */
+export function profileMayPermitCatalogEntry(
+  profile: { defaultAction: string },
+  entries: ReadonlyArray<ProfileEntryLike>,
+  catalogEntry: CatalogEntryLike,
+): boolean {
+  let included = profile.defaultAction === "allow";
+  for (const entry of entries) {
+    if (!profileEntryMatchesCatalogEntry(entry, catalogEntry)) continue;
+    if (entry.effect === "exclude" && !hasActiveConditions(entry.conditions)) {
+      return false;
+    }
+    if (entry.effect === "include") {
+      included = true;
+    }
+  }
+  return included;
+}
+
+function selectorMayMatchCatalogEntry(
+  selectors: Record<string, unknown> | null | undefined,
+  catalogEntry: CatalogEntryLike,
+): boolean {
+  const catalogSelector: Record<string, unknown> = {
+    catalogEntryId: catalogEntry.id,
+  };
+  if (catalogEntry.connectionId) catalogSelector.connectionId = catalogEntry.connectionId;
+  if (catalogEntry.applicationId) catalogSelector.applicationId = catalogEntry.applicationId;
+  if (catalogEntry.riskLevel) catalogSelector.riskLevel = catalogEntry.riskLevel;
+  // Fail-closed on toolName/toolNames: policySelectorsMayOverlap intentionally
+  // does not treat distinct toolName values as disjoint because runtime also
+  // matches upstreamToolName aliases.
+  return policySelectorsMayOverlap(selectors, catalogSelector);
+}
+
+function managedAppProfileConnectionId(profile: {
+  profileKey: string;
+  metadata?: unknown;
+}): string | null {
+  if (profile.profileKey.startsWith("app:")) {
+    const fromKey = profile.profileKey.slice("app:".length).trim();
+    if (fromKey) return fromKey;
+  }
+  const meta = asRecord(profile.metadata);
+  return typeof meta.connectionId === "string" && meta.connectionId.trim()
+    ? meta.connectionId.trim()
+    : null;
+}
+
+async function loadManagedAppOffActions(
+  db: GuardDb,
+  companyId: string,
+): Promise<CatalogEntryLike[]> {
+  const appProfiles = await db
+    .select({
+      id: toolProfiles.id,
+      profileKey: toolProfiles.profileKey,
+      defaultAction: toolProfiles.defaultAction,
+      metadata: toolProfiles.metadata,
+    })
+    .from(toolProfiles)
+    .where(and(eq(toolProfiles.companyId, companyId), like(toolProfiles.profileKey, "app:%")));
+
+  if (appProfiles.length === 0) return [];
+
+  const profileIds = appProfiles.map((profile) => profile.id);
+  const connectionByProfileId = new Map<string, string>();
+  const connectionIds: string[] = [];
+  for (const profile of appProfiles) {
+    const connectionId = managedAppProfileConnectionId(profile);
+    if (connectionId) {
+      connectionByProfileId.set(profile.id, connectionId);
+      connectionIds.push(connectionId);
+    }
+  }
+  const uniqueConnectionIds = [...new Set(connectionIds)];
+  if (uniqueConnectionIds.length === 0) return [];
+
+  const [entries, catalogRows] = await Promise.all([
+    db
+      .select({
+        profileId: toolProfileEntries.profileId,
+        selectorType: toolProfileEntries.selectorType,
+        effect: toolProfileEntries.effect,
+        applicationId: toolProfileEntries.applicationId,
+        connectionId: toolProfileEntries.connectionId,
+        catalogEntryId: toolProfileEntries.catalogEntryId,
+        toolName: toolProfileEntries.toolName,
+        riskLevel: toolProfileEntries.riskLevel,
+        conditions: toolProfileEntries.conditions,
+      })
+      .from(toolProfileEntries)
+      .where(
+        and(
+          eq(toolProfileEntries.companyId, companyId),
+          inUuidArray(toolProfileEntries.profileId, profileIds),
+        ),
+      ),
+    db
+      .select({
+        id: toolCatalogEntries.id,
+        applicationId: toolCatalogEntries.applicationId,
+        connectionId: toolCatalogEntries.connectionId,
+        name: toolCatalogEntries.name,
+        toolName: toolCatalogEntries.toolName,
+        riskLevel: toolCatalogEntries.riskLevel,
+        status: toolCatalogEntries.status,
+        quarantineReason: toolCatalogEntries.quarantineReason,
+      })
+      .from(toolCatalogEntries)
+      .where(
+        and(
+          eq(toolCatalogEntries.companyId, companyId),
+          inUuidArray(toolCatalogEntries.connectionId, uniqueConnectionIds),
+        ),
+      ),
+  ]);
+
+  const entriesByProfile = new Map<string, ProfileEntryLike[]>();
+  for (const entry of entries) {
+    const list = entriesByProfile.get(entry.profileId);
+    if (list) list.push(entry);
+    else entriesByProfile.set(entry.profileId, [entry]);
+  }
+
+  const catalogByConnection = new Map<string, CatalogEntryLike[]>();
+  for (const row of catalogRows) {
+    if (!row.connectionId || !isCatalogEntryOffered(row)) continue;
+    const list = catalogByConnection.get(row.connectionId);
+    if (list) list.push(row);
+    else catalogByConnection.set(row.connectionId, [row]);
+  }
+
+  const offActions: CatalogEntryLike[] = [];
+  for (const profile of appProfiles) {
+    const connectionId = connectionByProfileId.get(profile.id);
+    if (!connectionId) continue;
+    const connectionCatalog = catalogByConnection.get(connectionId) ?? [];
+    const profileEntries = entriesByProfile.get(profile.id) ?? [];
+    for (const catalogEntry of connectionCatalog) {
+      if (!profileUnconditionallyPermitsCatalogEntry(profile, profileEntries, catalogEntry)) {
+        offActions.push(catalogEntry);
+      }
+    }
+  }
+  return offActions;
+}
+
+/**
+ * Returns true if evaluating `earlierPolicyType` before an overlapping
+ * `laterPolicyType` can relax or short-circuit the stricter later policy.
+ *
+ * Runtime evaluates enabled policies in ascending priority order:
+ * - `allow` immediately allows (bypassing `block`, `require_approval`, `rate_limit`)
+ * - `require_approval` immediately returns approval-required (bypassing later
+ *   `block` and `rate_limit` rules unless blocked by connection-intent checks)
+ */
+export function policyCanRelaxOverlappingPolicy(
+  earlierPolicyType: string,
+  laterPolicyType: string,
+): boolean {
+  if (earlierPolicyType === "allow") {
+    return (
+      laterPolicyType === "block" ||
+      laterPolicyType === "require_approval" ||
+      laterPolicyType === "rate_limit"
+    );
+  }
+  if (earlierPolicyType === "require_approval") {
+    return laterPolicyType === "block" || laterPolicyType === "rate_limit";
+  }
+  return false;
 }
 
 export function isRestrictiveToolPolicyType(policyType: string): boolean {
@@ -72,16 +300,18 @@ export function isRestrictiveToolPolicyType(policyType: string): boolean {
 
 export function isAgentToolPolicyCaller(
   managementContext?: ConnectionManagementContext,
-  actor?: { agentId?: string | null; userId?: string | null } | null,
+  actor?: GuardActor,
 ): boolean {
-  if (managementContext) return managementContext.actor.type === "agent";
+  const effectiveContext = managementContext ?? actor?.managementContext;
+  if (effectiveContext) return effectiveContext.actor.type === "agent";
+  if (actor?.actorType === "agent") return true;
   return Boolean(actor?.agentId);
 }
 
 export function assertAgentCannotMutateRestrictivePolicy(
   policyType: string,
   managementContext?: ConnectionManagementContext,
-  actor?: { agentId?: string | null; userId?: string | null } | null,
+  actor?: GuardActor,
 ): void {
   if (!isAgentToolPolicyCaller(managementContext, actor)) return;
   if (!isRestrictiveToolPolicyType(policyType)) return;
@@ -100,15 +330,17 @@ export async function assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(
     selectors: Record<string, unknown> | null | undefined;
     excludePolicyId?: string;
     managementContext?: ConnectionManagementContext;
-    actor?: { agentId?: string | null; userId?: string | null } | null;
+    actor?: GuardActor;
   },
 ): Promise<void> {
   if (!isAgentToolPolicyCaller(input.managementContext, input.actor)) return;
-  if (input.policyType !== "allow" || !input.enabled) return;
+  if (!input.enabled) return;
+  if (input.policyType !== "allow" && input.policyType !== "require_approval") return;
 
   const restrictiveRows = await db
     .select({
       id: toolPolicies.id,
+      policyType: toolPolicies.policyType,
       priority: toolPolicies.priority,
       selectors: toolPolicies.selectors,
     })
@@ -117,19 +349,31 @@ export async function assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(
       and(
         eq(toolPolicies.companyId, input.companyId),
         eq(toolPolicies.enabled, true),
-        inArray(toolPolicies.policyType, ["block", "require_approval", "rate_limit"]),
+        sql`${toolPolicies.policyType} in ('block', 'require_approval', 'rate_limit')`,
       ),
     );
 
   for (const row of restrictiveRows) {
     if (input.excludePolicyId && row.id === input.excludePolicyId) continue;
     if (
+      policyCanRelaxOverlappingPolicy(input.policyType, row.policyType) &&
       input.priority <= row.priority &&
       policySelectorsMayOverlap(input.selectors, asRecord(row.selectors))
     ) {
       throw forbidden(
-        "Agents cannot create or prioritize allow policies ahead of restrictive tool policies; a board user must make this change.",
+        "Agents cannot create or prioritize permissive tool policies ahead of stricter tool policies; a board user must make this change.",
       );
+    }
+  }
+
+  if (input.policyType === "allow") {
+    const offActions = await loadManagedAppOffActions(db, input.companyId);
+    for (const offAction of offActions) {
+      if (selectorMayMatchCatalogEntry(input.selectors, offAction)) {
+        throw forbidden(
+          "Agents cannot create or enable allow policies that bypass disabled app actions; a board user must make this change.",
+        );
+      }
     }
   }
 }
@@ -145,14 +389,17 @@ export function assertAgentReorderDoesNotRelaxRestrictivePolicies(
 ): void {
   if (!isAgentToolPolicyCaller(managementContext)) return;
   for (let i = 0; i < orderedPolicies.length; i += 1) {
-    const allow = orderedPolicies[i]!;
-    if (allow.policyType !== "allow" || !allow.enabled) continue;
+    const earlier = orderedPolicies[i]!;
+    if (!earlier.enabled) continue;
     for (let j = i + 1; j < orderedPolicies.length; j += 1) {
-      const restrictive = orderedPolicies[j]!;
-      if (!restrictive.enabled || !isRestrictiveToolPolicyType(restrictive.policyType)) continue;
-      if (policySelectorsMayOverlap(allow.selectors, restrictive.selectors)) {
+      const later = orderedPolicies[j]!;
+      if (!later.enabled) continue;
+      if (
+        policyCanRelaxOverlappingPolicy(earlier.policyType, later.policyType) &&
+        policySelectorsMayOverlap(earlier.selectors, later.selectors)
+      ) {
         throw forbidden(
-          "Agents cannot reorder allow policies ahead of restrictive tool policies; a board user must make this change.",
+          "Agents cannot reorder tool policies to bypass stricter tool policies; a board user must make this change.",
         );
       }
     }
@@ -164,16 +411,12 @@ export async function assertAgentFinishDoesNotRelaxPolicies(
   input: {
     companyId: string;
     connectionId: string;
-    connectionActive: boolean;
     hasExistingProfile: boolean;
     preserveExistingAccess: boolean;
+    priorProfile?: { defaultAction: string } | null;
     requestedEnabledCatalogEntryIds: readonly string[];
     requestedAskFirstCatalogEntryIds: readonly string[];
-    priorEntries: ReadonlyArray<{
-      selectorType: string;
-      effect: string;
-      catalogEntryId: string | null;
-    }>;
+    priorEntries: ReadonlyArray<ProfileEntryLike>;
   },
 ): Promise<void> {
   if (!input.preserveExistingAccess) {
@@ -215,15 +458,10 @@ export async function assertAgentFinishDoesNotRelaxPolicies(
           and(
             eq(toolCatalogEntries.companyId, input.companyId),
             eq(toolCatalogEntries.connectionId, input.connectionId),
-            inArray(toolCatalogEntries.id, missingAskFirstEntryIds),
+            inUuidArray(toolCatalogEntries.id, missingAskFirstEntryIds),
           ),
         );
-      const stillOffered = offeredRows.some(
-        (entry) =>
-          entry.status !== "removed" &&
-          entry.status !== "disabled" &&
-          !(entry.status === "quarantined" && entry.quarantineReason === "removed_by_provider"),
-      );
+      const stillOffered = offeredRows.some(isCatalogEntryOffered);
       if (stillOffered) {
         throw forbidden(
           "Agents cannot relax or remove ask-first approval policies; a board user must make this change.",
@@ -232,26 +470,113 @@ export async function assertAgentFinishDoesNotRelaxPolicies(
     }
   }
 
-  if (input.hasExistingProfile && input.connectionActive) {
-    const hasBroadInclude = input.priorEntries.some(
-      (entry) =>
-        entry.effect === "include" &&
-        (entry.selectorType === "connection" || entry.selectorType === "application"),
-    );
-    if (!hasBroadInclude) {
-      const priorIncludedIds = new Set(
-        input.priorEntries
-          .filter((entry) => entry.effect === "include" && typeof entry.catalogEntryId === "string")
-          .map((entry) => entry.catalogEntryId!),
+  if (input.hasExistingProfile && input.requestedEnabledCatalogEntryIds.length > 0) {
+    const priorProfile = input.priorProfile ?? { defaultAction: "deny" };
+    const uniqueRequestedIds = [...new Set(input.requestedEnabledCatalogEntryIds)];
+    const requestedCatalogRows = await tx
+      .select({
+        id: toolCatalogEntries.id,
+        applicationId: toolCatalogEntries.applicationId,
+        connectionId: toolCatalogEntries.connectionId,
+        name: toolCatalogEntries.name,
+        toolName: toolCatalogEntries.toolName,
+        riskLevel: toolCatalogEntries.riskLevel,
+      })
+      .from(toolCatalogEntries)
+      .where(
+        and(
+          eq(toolCatalogEntries.companyId, input.companyId),
+          eq(toolCatalogEntries.connectionId, input.connectionId),
+          inUuidArray(toolCatalogEntries.id, uniqueRequestedIds),
+        ),
       );
-      const newlyEnabledOffAction = input.requestedEnabledCatalogEntryIds.some(
-        (entryId) => !priorIncludedIds.has(entryId),
-      );
-      if (newlyEnabledOffAction) {
+    const catalogById = new Map(requestedCatalogRows.map((row) => [row.id, row]));
+    for (const entryId of uniqueRequestedIds) {
+      const catalogEntry = catalogById.get(entryId);
+      if (
+        !catalogEntry ||
+        !profileUnconditionallyPermitsCatalogEntry(
+          priorProfile,
+          input.priorEntries,
+          catalogEntry,
+        )
+      ) {
         throw forbidden(
-          "Agents cannot enable previously disabled actions on an active connection; a board user must make this change.",
+          "Agents cannot enable previously disabled actions on a configured connection; a board user must make this change.",
         );
       }
+    }
+  }
+}
+
+export async function assertAgentProfileMutationDoesNotRelaxRestrictions(
+  db: GuardDb,
+  input: {
+    companyId: string;
+    operation: "create" | "update" | "duplicate" | "delete" | "entries_change" | "bind";
+    existingProfile?: {
+      profileKey: string;
+      status: string;
+      defaultAction: string;
+      metadata?: unknown;
+    } | null;
+    candidateProfile?: {
+      status?: string | null;
+      defaultAction: string;
+    } | null;
+    candidateEntries?: ReadonlyArray<ProfileEntryLike>;
+    managementContext?: ConnectionManagementContext;
+    actor?: GuardActor;
+  },
+): Promise<void> {
+  if (!isAgentToolPolicyCaller(input.managementContext, input.actor)) return;
+
+  if (input.existingProfile) {
+    const isManagedAppProfile = input.existingProfile.profileKey.startsWith("app:");
+    const intentScope = connectionIntentProfileScope(input.existingProfile);
+    if (input.operation === "delete" && (isManagedAppProfile || intentScope)) {
+      throw forbidden(
+        "Agents cannot delete managed app or connection-intent tool profiles; a board user must make this change.",
+      );
+    }
+    if (
+      intentScope &&
+      (input.operation === "update" || input.operation === "entries_change")
+    ) {
+      const [activeIntentPolicy] = await db
+        .select({ id: toolPolicies.id })
+        .from(toolPolicies)
+        .where(
+          and(
+            eq(toolPolicies.companyId, input.companyId),
+            eq(toolPolicies.policyType, "require_approval"),
+            eq(toolPolicies.enabled, true),
+            sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
+            sql`${toolPolicies.config}->>'connectionId' = ${intentScope.connectionId}`,
+            sql`${toolPolicies.config}->>'agentId' = ${intentScope.agentId}`,
+          ),
+        )
+        .limit(1);
+      if (activeIntentPolicy) {
+        throw forbidden(
+          "Agents cannot modify connection-intent profiles with active approval policies; a board user must make this change.",
+        );
+      }
+    }
+  }
+
+  if (!input.candidateProfile || input.operation === "delete") return;
+  if (input.candidateProfile.status && input.candidateProfile.status !== "active") return;
+
+  const offActions = await loadManagedAppOffActions(db, input.companyId);
+  if (offActions.length === 0) return;
+
+  const entries = input.candidateEntries ?? [];
+  for (const offAction of offActions) {
+    if (profileMayPermitCatalogEntry(input.candidateProfile, entries, offAction)) {
+      throw forbidden(
+        "Agents cannot create, modify, or bind tool profiles to enable disabled app actions; a board user must make this change.",
+      );
     }
   }
 }

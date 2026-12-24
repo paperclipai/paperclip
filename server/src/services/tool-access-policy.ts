@@ -1647,6 +1647,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .orderBy(asc(toolPolicies.priority), desc(toolPolicies.updatedAt));
   }
 
+  async function lockCompanyToolPolicies(tx: Pick<Db, "execute">, companyId: string) {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`tool_policies:${companyId}`}, 0))`,
+    );
+  }
+
   async function reorderPolicies(companyId: string, body: ReorderToolPolicies, managementContext?: ConnectionManagementContext) {
     const uniquePolicyIds = [...new Set(body.policyIds)];
     if (uniquePolicyIds.length !== body.policyIds.length) {
@@ -1655,6 +1661,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     await managementContext?.reauthorize();
     return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, companyId);
       const rows = await tx
         .select()
         .from(toolPolicies)
@@ -1746,35 +1753,38 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ) {
     assertSupportedGenericPolicyShape(body.policyType, body.conditions ?? null, body.config ?? null);
     await managementContext?.reauthorize();
-    await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(db, {
-      companyId,
-      policyType: body.policyType,
-      enabled: body.enabled ?? true,
-      priority: body.priority ?? 100,
-      selectors: body.selectors ?? {},
-      managementContext,
-      actor,
-    });
-    const now = new Date();
-    const [policy] = await db
-      .insert(toolPolicies)
-      .values({
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, companyId);
+      await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(tx, {
         companyId,
-        name: body.name,
-        description: body.description ?? null,
         policyType: body.policyType,
-        priority: body.priority ?? 100,
         enabled: body.enabled ?? true,
+        priority: body.priority ?? 100,
         selectors: body.selectors ?? {},
-        conditions: body.conditions ?? null,
-        config: body.config ?? null,
-        createdByAgentId: actor?.agentId ?? null,
-        createdByUserId: actor?.userId ?? null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-    return policy;
+        managementContext,
+        actor,
+      });
+      const now = new Date();
+      const [policy] = await tx
+        .insert(toolPolicies)
+        .values({
+          companyId,
+          name: body.name,
+          description: body.description ?? null,
+          policyType: body.policyType,
+          priority: body.priority ?? 100,
+          enabled: body.enabled ?? true,
+          selectors: body.selectors ?? {},
+          conditions: body.conditions ?? null,
+          config: body.config ?? null,
+          createdByAgentId: actor?.agentId ?? null,
+          createdByUserId: actor?.userId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      return policy;
+    });
   }
 
   async function updatePolicy(input: {
@@ -1783,50 +1793,56 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     body: UpdateToolPolicy;
     managementContext?: ConnectionManagementContext;
   }) {
-    const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
     await input.managementContext?.reauthorize();
-    assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
-    const nextPolicyType = input.body.policyType ?? existing.policyType;
-    const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
-    const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
-    assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
-    await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(db, {
-      companyId: input.companyId,
-      policyType: nextPolicyType,
-      enabled: input.body.enabled ?? existing.enabled,
-      priority: input.body.priority ?? existing.priority,
-      selectors: input.body.selectors !== undefined ? (input.body.selectors ?? {}) : existing.selectors,
-      excludePolicyId: existing.id,
-      managementContext: input.managementContext,
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, input.companyId);
+      const existing = await getGenericPolicyRow(tx as unknown as Db, input.companyId, input.policyId);
+      assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
+      const nextPolicyType = input.body.policyType ?? existing.policyType;
+      const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
+      const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
+      assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
+      await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(tx, {
+        companyId: input.companyId,
+        policyType: nextPolicyType,
+        enabled: input.body.enabled ?? existing.enabled,
+        priority: input.body.priority ?? existing.priority,
+        selectors: input.body.selectors !== undefined ? (input.body.selectors ?? {}) : existing.selectors,
+        excludePolicyId: existing.id,
+        managementContext: input.managementContext,
+      });
+      const now = new Date();
+      const [policy] = await tx
+        .update(toolPolicies)
+        .set({
+          ...(input.body.name !== undefined ? { name: input.body.name } : {}),
+          ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
+          ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
+          ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
+          ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
+          ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
+          ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
+          ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
+          updatedAt: now,
+        })
+        .where(eq(toolPolicies.id, existing.id))
+        .returning();
+      return policy;
     });
-    const now = new Date();
-    const [policy] = await db
-      .update(toolPolicies)
-      .set({
-        ...(input.body.name !== undefined ? { name: input.body.name } : {}),
-        ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
-        ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
-        ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
-        ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
-        ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
-        ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
-        ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
-        updatedAt: now,
-      })
-      .where(eq(toolPolicies.id, existing.id))
-      .returning();
-    return policy;
   }
 
   async function deletePolicy(input: { companyId: string; policyId: string; managementContext?: ConnectionManagementContext }) {
-    const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
     await input.managementContext?.reauthorize();
-    assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
-    const [deleted] = await db
-      .delete(toolPolicies)
-      .where(eq(toolPolicies.id, existing.id))
-      .returning();
-    return deleted;
+    return db.transaction(async (tx) => {
+      await lockCompanyToolPolicies(tx, input.companyId);
+      const existing = await getGenericPolicyRow(tx as unknown as Db, input.companyId, input.policyId);
+      assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
+      const [deleted] = await tx
+        .delete(toolPolicies)
+        .where(eq(toolPolicies.id, existing.id))
+        .returning();
+      return deleted;
+    });
   }
 
   async function loadCatalogEntry(

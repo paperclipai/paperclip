@@ -4053,9 +4053,9 @@ export function toolAccessService(
         await assertAgentFinishDoesNotRelaxPolicies(tx, {
           companyId,
           connectionId: connection.id,
-          connectionActive: lockedConnection.status === "active" && lockedConnection.enabled,
           hasExistingProfile: Boolean(existingProfile),
           preserveExistingAccess: Boolean(input.preserveExistingAccess),
+          priorProfile: existingProfile ?? null,
           requestedEnabledCatalogEntryIds: entries
             .map((entry) => entry.catalogEntryId)
             .filter((entryId): entryId is string => typeof entryId === "string"),
