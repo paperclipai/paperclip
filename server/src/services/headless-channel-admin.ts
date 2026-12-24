@@ -557,6 +557,7 @@ export async function addChannelMember(
               agentId: actor.agentId,
               companyId,
               source: "agent_key" as const,
+              ...(actor.responsibleUserId ? { onBehalfOfUserId: actor.responsibleUserId } : {}),
             }
           : {
               type: "board" as const,

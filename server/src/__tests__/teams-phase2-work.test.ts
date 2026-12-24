@@ -536,7 +536,24 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       company.id,
     );
 
-    // Low-trust A creates a record in teamDb; Low-trust B reads it unredacted
+    // Mixed-trust team: while stdAgentInTeam is on podTeam, low-trust writes to teamDb are blocked
+    await expect(
+      recSvc.createRecord(
+        company.id,
+        teamDb.id,
+        { title: "Blocked while standard agent can read", properties: {} },
+        lowRecActorA,
+      ),
+    ).rejects.toThrow(/standard-trust agents/i);
+
+    // Once podTeam has only low-trust agents (removing stdAgentInTeam), Low-trust A creates & Low-trust B reads
+    await teamsSvc.removeTeamMember(
+      company.id,
+      podTeam.id,
+      "agent",
+      stdAgentInTeam.id,
+      teamHumanActor,
+    );
     const createdRec = await recSvc.createRecord(
       company.id,
       teamDb.id,
@@ -551,7 +568,13 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       recSvc.getDatabase(company.id, orgOpenDb.id, {}, lowRecActorA),
     ).rejects.toThrow(/Permission denied/i);
 
-    // Standard-trust agent in SAME team sees quarantined record redacted
+    // Re-adding stdAgentInTeam: standard-trust agent in SAME team sees quarantined record redacted
+    await teamsSvc.addTeamMember(
+      company.id,
+      podTeam.id,
+      { subjectType: "agent", subjectId: stdAgentInTeam.id, role: "member" },
+      teamHumanActor,
+    );
     const stdRecActor = await resolveRecordServiceActorFromAuthorizationActor(
       db,
       stdTeamActor,

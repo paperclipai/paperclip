@@ -1,4 +1,5 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -157,7 +158,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       .where(
         and(
           eq(teamMembers.companyId, companyId),
-          inArray(teamMembers.teamId, archivedTeamIds),
+          inUuidArray(teamMembers.teamId, archivedTeamIds),
           eq(teamMembers.subjectType, subjectType),
           eq(teamMembers.subjectId, subjectId),
         ),
@@ -363,7 +364,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
           count: sql<number>`count(*)::int`,
         })
         .from(teamMembers)
-        .where(and(eq(teamMembers.companyId, companyId), inArray(teamMembers.teamId, teamIds)))
+        .where(and(eq(teamMembers.companyId, companyId), inUuidArray(teamMembers.teamId, teamIds)))
         .groupBy(teamMembers.teamId),
       principal
         ? db
@@ -375,7 +376,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
             .where(
               and(
                 eq(teamMembers.companyId, companyId),
-                inArray(teamMembers.teamId, teamIds),
+                inUuidArray(teamMembers.teamId, teamIds),
                 eq(teamMembers.subjectType, principal.subjectType),
                 eq(teamMembers.subjectId, principal.subjectId),
               ),

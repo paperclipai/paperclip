@@ -252,7 +252,21 @@ export function folderService(db: Db, mutationLockHeld = false) {
   ): Promise<Folder | null> {
     const folder = await getFolder(companyId, folderId);
     if (!folder) return null;
+    if (!actor) return folder;
     if (!(await canActorReadFolder(companyId, folder, actor, opts))) return null;
+    if (folder.parentId) {
+      const folderRows = await getRows(companyId, folder.kind);
+      const views = buildFolderViews(folderRows);
+      const visited = new Set<string>([folder.id]);
+      let ancestorId: string | null = folder.parentId;
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const ancestor = views.get(ancestorId);
+        if (!ancestor) break;
+        if (!(await canActorReadFolder(companyId, ancestor, actor, opts))) return null;
+        ancestorId = ancestor.parentId;
+      }
+    }
     return folder;
   }
 
@@ -269,10 +283,33 @@ export function folderService(db: Db, mutationLockHeld = false) {
     const views = buildFolderViews(folderRows);
     const countsByFolderId = new Map<string | null, number>();
     for (const row of countRows) countsByFolderId.set(row.folderId ?? null, Number(row.count ?? 0));
+    const readableCache = new Map<string, boolean>();
+    const isFolderChainReadable = async (folderId: string): Promise<boolean> => {
+      if (!actor) return true;
+      const visited = new Set<string>();
+      let currentId: string | null = folderId;
+      while (currentId && !visited.has(currentId)) {
+        visited.add(currentId);
+        const cached = readableCache.get(currentId);
+        if (cached !== undefined) {
+          if (!cached) return false;
+          const curView = views.get(currentId);
+          currentId = curView?.parentId ?? null;
+          continue;
+        }
+        const curView = views.get(currentId);
+        if (!curView) break;
+        const allowed = await canActorReadFolder(companyId, curView, actor, opts);
+        readableCache.set(currentId, allowed);
+        if (!allowed) return false;
+        currentId = curView.parentId;
+      }
+      return true;
+    };
     const visibleFolders: Array<Folder & { itemCount: number }> = [];
     for (const row of folderRows) {
       const view = views.get(row.id)!;
-      if (actor && !(await canActorReadFolder(companyId, view, actor, opts))) continue;
+      if (actor && !(await isFolderChainReadable(row.id))) continue;
       visibleFolders.push({
         ...view,
         itemCount: countsByFolderId.get(row.id) ?? 0,
@@ -373,8 +410,13 @@ export function folderService(db: Db, mutationLockHeld = false) {
     }
     await assertNoSlugConflict(companyId, input.kind, parentId, slug);
     const position = input.position ?? await nextPosition(companyId, input.kind, parentId);
-    const ownerTeamId = input.ownerTeamId ?? null;
-    let visibility: "open" | "private" | undefined = input.visibility;
+    const hasPrivateParent = parent?.visibility === "private";
+    if (hasPrivateParent && input.visibility === "open") {
+      throw forbidden("Cannot create an open folder under a private folder");
+    }
+    const ownerTeamId = input.ownerTeamId ?? (hasPrivateParent ? parent?.ownerTeamId ?? null : null);
+    let visibility: "open" | "private" | undefined =
+      hasPrivateParent ? "private" : input.visibility;
     if (ownerTeamId) {
       const [ownerTeam] = await db
         .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
@@ -469,6 +511,12 @@ export function folderService(db: Db, mutationLockHeld = false) {
     }
     const nextVisibility = patch.visibility ?? existing.visibility;
     const nextOwnerTeamId = patch.ownerTeamId === undefined ? existing.ownerTeamId : patch.ownerTeamId;
+    if (nextVisibility === "open" && existing.parentId) {
+      const parent = await getFolder(companyId, existing.parentId);
+      if (parent?.visibility === "private") {
+        throw forbidden("Cannot expose an open folder under a private folder");
+      }
+    }
     if (nextVisibility === "private" && !nextOwnerTeamId) {
       throw unprocessable("Private folders require an ownerTeamId");
     }

@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   companyMemberships,
   recordDatabasePermissions,
   recordDatabases,
+  teamMembers,
   teams,
   type Db,
   type RecordColumnRow,
@@ -1038,15 +1039,16 @@ export async function evaluateEffectivePermissionsForActor(
 export async function computeHasStandardTrustReadersByDatabaseId(
   tx: DbOrTx,
   companyId: string,
-  databases: ReadonlyArray<Pick<RecordDatabaseRow, "id" | "accessMode">>,
+  databases: ReadonlyArray<Pick<RecordDatabaseRow, "id" | "accessMode"> & { ownerTeamId?: string | null }>,
   permsByDbId: ReadonlyMap<string, readonly EvaluableRecordDatabasePermission[]>,
 ): Promise<Map<string, boolean>> {
   const result = new Map<string, boolean>();
-  const restrictedNeedingAgentCheck: Array<{
+  const restrictedEntries: Array<{
     dbId: string;
-    readerAgentIds: string[];
+    directAgentIds: string[];
+    readerTeamIds: string[];
   }> = [];
-  const allReaderAgentIds = new Set<string>();
+  const allReaderTeamIds = new Set<string>();
 
   for (const dbRow of databases) {
     if (dbRow.accessMode !== "restricted") {
@@ -1064,22 +1066,80 @@ export async function computeHasStandardTrustReadersByDatabaseId(
       result.set(dbRow.id, true);
       continue;
     }
-    const readerAgentIds = readableRows
+    const directAgentIds = readableRows
       .filter((row) => row.principalType === "agent")
       .map((row) => row.principalId);
-    if (readerAgentIds.length === 0) {
+    const readerTeamIds = [
+      ...new Set(
+        [
+          ...(dbRow.ownerTeamId ? [dbRow.ownerTeamId] : []),
+          ...readableRows
+            .filter((row) => row.principalType === "team")
+            .map((row) => row.principalId),
+        ].filter((id) => isUuid(id)),
+      ),
+    ];
+    if (directAgentIds.length === 0 && readerTeamIds.length === 0) {
       result.set(dbRow.id, false);
       continue;
     }
+    for (const teamId of readerTeamIds) {
+      allReaderTeamIds.add(teamId);
+    }
+    restrictedEntries.push({ dbId: dbRow.id, directAgentIds, readerTeamIds });
+  }
+
+  const agentsByTeamId = new Map<string, string[]>();
+  if (allReaderTeamIds.size > 0) {
+    const teamIdArray = [...allReaderTeamIds];
+    const teamAgentRows = await tx
+      .select({ teamId: teamMembers.teamId, subjectId: teamMembers.subjectId })
+      .from(teamMembers)
+      .innerJoin(
+        teams,
+        and(
+          eq(teams.id, teamMembers.teamId),
+          eq(teams.companyId, teamMembers.companyId),
+          isNull(teams.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(teamMembers.companyId, companyId),
+          eq(teamMembers.subjectType, "agent"),
+          sql`${teamMembers.teamId} = any(${sql.param(teamIdArray)}::uuid[])`,
+        ),
+      );
+    for (const row of teamAgentRows) {
+      const list = agentsByTeamId.get(row.teamId) ?? [];
+      list.push(row.subjectId);
+      agentsByTeamId.set(row.teamId, list);
+    }
+  }
+
+  const allReaderAgentIds = new Set<string>();
+  const resolvedEntries: Array<{ dbId: string; readerAgentIds: string[] }> = [];
+  for (const entry of restrictedEntries) {
+    const agentSet = new Set<string>(entry.directAgentIds);
+    for (const teamId of entry.readerTeamIds) {
+      for (const agentId of agentsByTeamId.get(teamId) ?? []) {
+        agentSet.add(agentId);
+      }
+    }
+    if (agentSet.size === 0) {
+      result.set(entry.dbId, false);
+      continue;
+    }
+    const readerAgentIds = [...agentSet];
     for (const agentId of readerAgentIds) {
       allReaderAgentIds.add(agentId);
     }
-    restrictedNeedingAgentCheck.push({ dbId: dbRow.id, readerAgentIds });
+    resolvedEntries.push({ dbId: entry.dbId, readerAgentIds });
   }
 
-  if (restrictedNeedingAgentCheck.length > 0) {
+  if (resolvedEntries.length > 0) {
     const lowTrustMap = await areAgentsPositivelyLowTrust(tx, companyId, [...allReaderAgentIds]);
-    for (const entry of restrictedNeedingAgentCheck) {
+    for (const entry of resolvedEntries) {
       result.set(
         entry.dbId,
         entry.readerAgentIds.some((agentId) => !lowTrustMap.get(agentId)),
