@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { CompanyTeams } from "./CompanyTeams";
+import { CreateEditTeamDialog } from "@/components/teams/CreateEditTeamDialog";
 import { TeamsGate } from "@/components/TeamsGate";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
 import { canShareWithTeam } from "@/lib/teams-query";
@@ -474,5 +475,71 @@ describe("Live Teams UI integration", () => {
     // O(N) map-backed resolution: bounded linear reads per directory entry, never O(members * directory).
     expect(userLookupReads).toBeLessThanOrEqual(USER_COUNT * 4);
     expect(agentLookupReads).toBeLessThanOrEqual(AGENT_COUNT * 4);
+  });
+
+  it("explains what team privacy controls via tooltip in both create dialog and team settings", async () => {
+    root = createRoot(container);
+
+    // 1. Create team dialog
+    await act(async () => {
+      root!.render(
+        <CreateEditTeamDialog
+          open
+          onOpenChange={vi.fn()}
+          mode="create"
+          onSubmit={vi.fn()}
+        />,
+      );
+    });
+    await flushUi();
+
+    const createTooltipTrigger = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="What team privacy controls"]',
+    );
+    expect(createTooltipTrigger).not.toBeNull();
+    await act(async () => {
+      createTooltipTrigger!.focus();
+    });
+    await flushUi();
+
+    expect(document.body.textContent).toContain("Team visibility:");
+    expect(document.body.textContent).toContain("Default for new resources:");
+
+    // 2. Team detail Settings tab
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/PAP/company/settings/teams/team-sales"]}>
+            <Routes>
+              <Route path="/PAP/company/settings/teams" element={<CompanyTeams />} />
+              <Route path="/PAP/company/settings/teams/:teamId" element={<CompanyTeams />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+
+    const settingsTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+      (tab) => tab.textContent?.trim() === "Settings",
+    );
+    expect(settingsTab).toBeDefined();
+    await act(async () => {
+      settingsTab!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      settingsTab!.click();
+    });
+    await flushUi();
+
+    const settingsTooltipTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="What team privacy controls"]',
+    );
+    expect(settingsTooltipTrigger).not.toBeNull();
+    await act(async () => {
+      settingsTooltipTrigger!.focus();
+    });
+    await flushUi();
+
+    expect(document.body.textContent).toContain("Team visibility:");
+    expect(document.body.textContent).toContain("Default for new resources:");
   });
 });
