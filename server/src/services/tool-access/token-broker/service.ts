@@ -4,7 +4,7 @@ import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, teamMembers, teams, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import type { ConnectionTokenIssuanceOutcome, ConnectionTokenRequest, ConnectionTokenResponse } from "@paperclipai/shared";
 import { forbidden, HttpError, notFound, unprocessable } from "../../../errors.js";
 import { connectionSourceSlug } from "@paperclipai/shared";
@@ -12,7 +12,7 @@ import { agentLowTrustPermissionsSql } from "../connection-access-boundary.js";
 import { pluginAppCatalogFor } from "../../plugin-app-catalog.js";
 import { secretService } from "../../secrets.js";
 import { toolAccessPolicyService } from "../../tool-access-policy.js";
-import { getActorTeamIds } from "../../authorization-read-scope.js";
+import { getActorTeamIds, safeTeamUuidSql } from "../../authorization-read-scope.js";
 import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 import type { ToolAccessAudit } from "../audit.js";
 import { createTokenBrokerAdmission, lockAuthorizedBrokerResponsibleMembership } from "./admission.js";
@@ -156,6 +156,18 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
             eq(toolConnectionInstalls.connectionId, connection.id),
             sql`(
               (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${input.agentId})
+              or (
+                ${toolConnectionInstalls.targetType} = 'team'
+                and exists (
+                  select 1 from ${teamMembers} tm
+                  inner join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                  where tm.company_id = ${connection.companyId}
+                    and tm.team_id = ${safeTeamUuidSql(sql`${toolConnectionInstalls.targetId}`)}
+                    and tm.subject_type = 'agent'
+                    and tm.subject_id = ${input.agentId}
+                    and t.archived_at is null
+                )
+              )
               or (
                 ${toolConnectionInstalls.targetType} = 'company'
                 and ${toolConnectionInstalls.targetId} = ${connection.companyId}

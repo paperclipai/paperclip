@@ -278,11 +278,10 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       installRows = await installRowsQuery;
     }
     if (lowTrust) {
-      const agentTeamIdSet = new Set(agentTeamIds);
       installRows = installRows.filter(
         (install) =>
           (install.targetType === "agent" && install.targetId === agentId)
-          || (install.targetType === "team" && agentTeamIdSet.has(install.targetId)),
+          || install.targetType === "team",
       );
     }
     if (installRows.length === 0) return [];

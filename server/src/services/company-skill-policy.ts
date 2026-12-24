@@ -14,13 +14,15 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, type LogActivityInput } from "./activity-log.js";
-import { getActorTeamIds } from "./authorization-read-scope.js";
+import { getActorTeamIds, getEffectiveActorTeamIds } from "./authorization-read-scope.js";
 
 export type SkillPolicyPrincipal = {
   type: "agent" | "board";
   id: string;
   role: string | null;
   teamIds?: string[];
+  onBehalfOfUserId?: string | null;
+  authorizingUserId?: string | null;
 };
 
 const OPEN_DEFAULT_POLICY: EffectiveSkillPolicy = {
@@ -128,7 +130,14 @@ export function companySkillPolicyService(db: Db) {
     return row ? effectivePolicyFromRow(row) : { ...OPEN_DEFAULT_POLICY };
   }
 
-  async function resolveAgentPrincipal(companyId: string, agentId: string): Promise<SkillPolicyPrincipal> {
+  async function resolveAgentPrincipal(
+    companyId: string,
+    agentId: string,
+    actorContext?: {
+      onBehalfOfUserId?: string | null;
+      authorizingUserId?: string | null;
+    },
+  ): Promise<SkillPolicyPrincipal> {
     const agent = await db
       .select({ id: agents.id, companyId: agents.companyId, role: agents.role })
       .from(agents)
@@ -140,7 +149,17 @@ export function companySkillPolicyService(db: Db) {
         code: "skill_company_boundary_denied",
       });
     }
-    return { type: "agent", id: agent.id, role: agent.role };
+    return {
+      type: "agent",
+      id: agent.id,
+      role: agent.role,
+      ...(actorContext?.onBehalfOfUserId !== undefined
+        ? { onBehalfOfUserId: actorContext.onBehalfOfUserId }
+        : {}),
+      ...(actorContext?.authorizingUserId !== undefined
+        ? { authorizingUserId: actorContext.authorizingUserId }
+        : {}),
+    };
   }
 
   async function hasLegacyBroadMutationGrant(companyId: string, principal: SkillPolicyPrincipal) {
@@ -176,7 +195,12 @@ export function companySkillPolicyService(db: Db) {
       && policy.rules.some((rule) => rule.subject.type === "teams")
     ) {
       const teamIds = principal.type === "agent"
-        ? await getActorTeamIds(db, input.companyId, "agent", principal.id)
+        ? await getEffectiveActorTeamIds(db, input.companyId, {
+            type: "agent",
+            agentId: principal.id,
+            onBehalfOfUserId: principal.onBehalfOfUserId ?? null,
+            authorizingUserId: principal.authorizingUserId ?? null,
+          })
         : principal.id && principal.id !== "board"
           ? await getActorTeamIds(db, input.companyId, "user", principal.id)
           : [];

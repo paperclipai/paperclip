@@ -145,7 +145,7 @@ function buildChannelCountsCtesSql(
   `;
 }
 
-function buildPrincipalPrivateChannelCondition(
+function buildDirectPrincipalPrivateChannelCondition(
   companyId: string,
   subjectType: "user" | "agent",
   subjectId: string,
@@ -164,6 +164,17 @@ function buildPrincipalPrivateChannelCondition(
         AND cam.subject_type = ${subjectType}
         AND cam.subject_id = ${subjectId}
     )
+  )`;
+}
+
+function buildPrincipalPrivateChannelCondition(
+  companyId: string,
+  subjectType: "user" | "agent",
+  subjectId: string,
+): SQL {
+  const directBranch = buildDirectPrincipalPrivateChannelCondition(companyId, subjectType, subjectId);
+  return sql`(
+    ${directBranch}
     OR (
       c.owner_team_id IS NOT NULL
       AND EXISTS (
@@ -182,7 +193,7 @@ function buildPrincipalPrivateChannelCondition(
       FROM channel_access_members cam
       INNER JOIN team_members tm
         ON tm.company_id = cam.company_id
-        AND tm.team_id = (CASE WHEN cam.subject_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN cam.subject_id::uuid ELSE NULL END)
+        AND tm.team_id = (CASE WHEN octet_length(cam.subject_id) = 36 AND (cam.subject_id COLLATE "C") LIKE '________-____-____-____-____________' AND translate(lower(cam.subject_id), '0123456789abcdef', '') = '----' THEN cam.subject_id::uuid ELSE NULL END)
       INNER JOIN teams t ON t.id = tm.team_id AND t.company_id = tm.company_id
       WHERE cam.company_id = ${companyId}::uuid
         AND cam.channel_id = c.id
@@ -203,6 +214,11 @@ function buildChannelPrivacySqlCondition(
   }
   const branches: SQL[] = [sql`c.visibility <> 'private'`];
   if (actor.agentId) {
+    const directAgentCond = buildDirectPrincipalPrivateChannelCondition(
+      companyId,
+      "agent",
+      actor.agentId,
+    );
     const agentCond = buildPrincipalPrivateChannelCondition(companyId, "agent", actor.agentId);
     if (actor.responsibleUserId) {
       const respCond = buildPrincipalPrivateChannelCondition(
@@ -210,7 +226,9 @@ function buildChannelPrivacySqlCondition(
         "user",
         actor.responsibleUserId,
       );
-      branches.push(sql`(${agentCond} AND ${respCond})`);
+      branches.push(
+        sql`((c.owner_team_id IS NULL AND ${directAgentCond}) OR (${agentCond} AND ${respCond}))`,
+      );
     } else {
       branches.push(agentCond);
     }

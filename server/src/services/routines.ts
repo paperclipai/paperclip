@@ -2137,7 +2137,6 @@ export function routineService(
             await txDb
               .insert(issueAccessGrants)
               .values({
-                companyId: input.routine.companyId,
                 issueId: createdIssue.id,
                 subjectType: "team",
                 subjectId: input.routine.ownerTeamId,
@@ -2924,6 +2923,7 @@ export function routineService(
 
       return {
         ...row,
+        visibility: row.visibility as Routine["visibility"],
         managedByPlugin: managedByRoutine.get(row.id) ?? null,
         project,
         assignee,
@@ -3174,7 +3174,10 @@ export function routineService(
         }
         return routine;
       });
-      return createdRoutine;
+      return {
+        ...createdRoutine,
+        visibility: createdRoutine.visibility as Routine["visibility"],
+      };
     },
 
     update: async (
@@ -3429,7 +3432,13 @@ export function routineService(
         }
         return { ...routine, previousRevisionId, previousRevisionNumber };
       });
-      return updatedRoutine ? { ...updatedRoutine, previousResponsibleUserId } : null;
+      return updatedRoutine
+        ? {
+            ...updatedRoutine,
+            visibility: updatedRoutine.visibility as Routine["visibility"],
+            previousResponsibleUserId,
+          }
+        : null;
     },
 
     createTrigger: async (
@@ -4115,7 +4124,10 @@ export function routineService(
           { db: tx },
         );
         return {
-          routine: appended.routine,
+          routine: {
+            ...appended.routine,
+            visibility: appended.routine.visibility as Routine["visibility"],
+          },
           revision: appended.revision,
           restoredFromRevisionId: targetRevision.id,
           restoredFromRevisionNumber: targetRevision.revisionNumber,

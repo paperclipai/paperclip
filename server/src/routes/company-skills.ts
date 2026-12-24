@@ -239,7 +239,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
 
   async function skillPolicyPrincipal(req: Request, companyId: string, database: Db = db): Promise<SkillPolicyPrincipal> {
     if (req.actor.type === "agent" && req.actor.agentId) {
-      return companySkillPolicyService(database).resolveAgentPrincipal(companyId, req.actor.agentId);
+      return companySkillPolicyService(database).resolveAgentPrincipal(companyId, req.actor.agentId, {
+        onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+        authorizingUserId: req.actor.authorizingUserId ?? null,
+      });
     }
     if (req.actor.type === "board") {
       return { type: "board", id: req.actor.userId ?? "board", role: "board" };

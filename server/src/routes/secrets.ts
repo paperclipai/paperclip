@@ -23,7 +23,7 @@ import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
-import { getActorTeamIds } from "../services/authorization-read-scope.js";
+import { getActorTeamIds, getEffectiveActorTeamIds } from "../services/authorization-read-scope.js";
 import { accessService } from "../services/access.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
@@ -644,10 +644,9 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     await assertSecretCatalogReadAllowed(req, companyId);
-    const actorTeamIds = req.actor.type === "agent" && req.actor.agentId
-      ? await resolveActorTeamIds(companyId, "agent", req.actor.agentId)
-      : req.actor.type === "board" && req.actor.userId
-        ? await resolveActorTeamIds(companyId, "user", req.actor.userId)
+    const actorTeamIds =
+      typeof (db as { select?: unknown })?.select === "function"
+        ? await getEffectiveActorTeamIds(db, companyId, req.actor)
         : [];
     const secrets = actorTeamIds.length > 0
       ? await svc.listCatalog(companyId, { actorTeamIds })

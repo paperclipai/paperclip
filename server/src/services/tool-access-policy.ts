@@ -91,6 +91,7 @@ export type ToolAccessContext = {
   actorType: "agent" | "user" | "system" | "plugin";
   actorId: string;
   agentId: string | null;
+  responsibleUserId?: string | null;
   heartbeatRunId: string | null;
   issueId: string | null;
   projectId: string | null;
@@ -240,6 +241,7 @@ type DecisionCacheState = {
   lastRunRows: Array<{
     companyId: string;
     agentId: string;
+    responsibleUserId?: string | null;
     issueId: string | null;
     projectId: string | null;
     routineId: string | null;
@@ -273,6 +275,7 @@ type DecisionCacheState = {
   lastBoundaryValue: ConnectionAccessBoundary | null | undefined;
   lastEffCompanyId: string | null;
   lastEffAgentId: string | null;
+  lastEffResponsibleUserId: string | null;
   lastEffProjectId: string | null;
   lastEffRoutineId: string | null;
   lastEffIssueId: string | null;
@@ -316,6 +319,7 @@ function resetDecisionCacheState(state: DecisionCacheState): void {
   state.lastBoundaryValue = undefined;
   state.lastEffCompanyId = null;
   state.lastEffAgentId = null;
+  state.lastEffResponsibleUserId = null;
   state.lastEffProjectId = null;
   state.lastEffRoutineId = null;
   state.lastEffIssueId = null;
@@ -361,6 +365,7 @@ function getDecisionCacheState(cache: ToolAccessDecisionCache | undefined): Deci
       lastBoundaryValue: undefined,
       lastEffCompanyId: null,
       lastEffAgentId: null,
+      lastEffResponsibleUserId: null,
       lastEffProjectId: null,
       lastEffRoutineId: null,
       lastEffIssueId: null,
@@ -1893,11 +1898,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (originatingAgentId && (input.actor.actorType !== "agent" || input.actor.actorId !== originatingAgentId)) {
       return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Run origin does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
     }
+    let responsibleUserId: string | null = null;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       let runRows: Array<{
         companyId: string;
         agentId: string;
+        responsibleUserId?: string | null;
         issueId: string | null;
         projectId: string | null;
         routineId: string | null;
@@ -1915,6 +1922,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                 .select({
                   companyId: heartbeatRuns.companyId,
                   agentId: heartbeatRuns.agentId,
+                  responsibleUserId: heartbeatRuns.responsibleUserId,
                   issueId: boundRunIssueIdSql(),
                   projectId: runContextSnapshotString("projectId"),
                   routineId: runContextSnapshotString("routineId"),
@@ -1932,6 +1940,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Supplied run context does not match the authenticated actor.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       agentId = originatingAgentId ? agentId : run.agentId;
+      responsibleUserId = nonBlankString(run.responsibleUserId);
       runExecutionPolicy = run.executionPolicy;
       const runIssueId = nonBlankString(run.issueId);
       const runProjectId = nonBlankString(run.projectId);
@@ -2225,6 +2234,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         actorType: input.actor.actorType,
         actorId: input.actor.actorId,
         agentId,
+        responsibleUserId,
         heartbeatRunId,
         issueId,
         projectId,
@@ -2305,7 +2315,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                 where ${teamMembers.companyId} = ${ctx.companyId}
                   and ${teamMembers.subjectType} = 'agent'
                   and ${teamMembers.subjectId} = ${ctx.agentId}
-                  and ${teamMembers.teamId} = ${safeTeamUuidSql(toolProfileBindings.targetId)}
+                  and ${teamMembers.teamId} = ${safeTeamUuidSql(sql`${toolProfileBindings.targetId}`)}
               )`,
             ),
           ]
@@ -2371,15 +2381,31 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                 .limit(1)),
     ]);
     const hasTeamBinding = bindingRows.some((row) => row.binding.targetType === "team");
-    const agentTeamIds =
-      hasTeamBinding && ctx.agentId
-        ? await cachedRead(
-            cache,
-            cacheState,
-            `agent-team-ids:${ctx.companyId}:${ctx.agentId}`,
-            () => getActorTeamIds(db, ctx.companyId, "agent", ctx.agentId!),
-          )
-        : [];
+    let agentTeamIds: string[] = [];
+    if (hasTeamBinding && ctx.agentId) {
+      const [rawAgentTeamIds, responsibleUserTeamIds] = await Promise.all([
+        cachedRead(
+          cache,
+          cacheState,
+          `agent-team-ids:${ctx.companyId}:${ctx.agentId}`,
+          () => getActorTeamIds(db, ctx.companyId, "agent", ctx.agentId!),
+        ),
+        ctx.responsibleUserId
+          ? cachedRead(
+              cache,
+              cacheState,
+              `user-team-ids:${ctx.companyId}:${ctx.responsibleUserId}`,
+              () => getActorTeamIds(db, ctx.companyId, "user", ctx.responsibleUserId!),
+            )
+          : Promise.resolve<string[] | null>(null),
+      ]);
+      if (responsibleUserTeamIds) {
+        const userTeamSet = new Set(responsibleUserTeamIds);
+        agentTeamIds = rawAgentTeamIds.filter((id) => userTeamSet.has(id));
+      } else {
+        agentTeamIds = rawAgentTeamIds;
+      }
+    }
     const agentTeamIdSet = new Set(agentTeamIds);
     const matchingBindings: Array<typeof toolProfileBindings.$inferSelect> = [];
     const profilesById = new Map<string, typeof toolProfiles.$inferSelect>();
@@ -2933,6 +2959,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       cacheState
       && cacheState.lastEffCompanyId === ctx.companyId
       && cacheState.lastEffAgentId === ctx.agentId
+      && cacheState.lastEffResponsibleUserId === (ctx.responsibleUserId ?? null)
       && cacheState.lastEffProjectId === ctx.projectId
       && cacheState.lastEffRoutineId === ctx.routineId
       && cacheState.lastEffIssueId === ctx.issueId
@@ -2943,7 +2970,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     ) {
       profileState = cacheState.lastEffState;
     } else if (cacheState) {
-      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}\0${ctx.lowTrust ? "lt" : "std"}`;
+      effectiveProfileKey = `${ctx.companyId}\0${ctx.agentId ?? "\x01"}\0${ctx.responsibleUserId ?? "\x01"}\0${ctx.projectId ?? "\x01"}\0${ctx.routineId ?? "\x01"}\0${ctx.issueId ?? "\x01"}\0${ctx.gatewayId ?? "\x01"}\0${ctx.connectionId ?? "\x01"}\0${ctx.lowTrust ? "lt" : "std"}`;
       profileState = cacheState.effectiveProfilesResolved.get(effectiveProfileKey);
     }
     const enabledPoliciesKey = `enabled-policies:${ctx.companyId}`;
@@ -2970,6 +2997,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (effectiveProfileKey !== undefined) {
         cacheState.lastEffCompanyId = ctx.companyId;
         cacheState.lastEffAgentId = ctx.agentId;
+        cacheState.lastEffResponsibleUserId = ctx.responsibleUserId ?? null;
         cacheState.lastEffProjectId = ctx.projectId;
         cacheState.lastEffRoutineId = ctx.routineId;
         cacheState.lastEffIssueId = ctx.issueId;

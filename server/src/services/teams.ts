@@ -23,7 +23,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { getActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
+import { getEffectiveActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
 import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
 import { publishLiveEvent } from "./live-events.js";
 import {
@@ -144,24 +144,62 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
     return row ?? null;
   }
 
+  async function getArchivedMemberTeamIdsForPrincipal(
+    companyId: string,
+    archivedTeamIds: string[],
+    subjectType: "user" | "agent",
+    subjectId: string,
+  ): Promise<Set<string>> {
+    if (archivedTeamIds.length === 0) return new Set();
+    const rows = await db
+      .select({ teamId: teamMembers.teamId })
+      .from(teamMembers)
+      .where(
+        and(
+          eq(teamMembers.companyId, companyId),
+          inArray(teamMembers.teamId, archivedTeamIds),
+          eq(teamMembers.subjectType, subjectType),
+          eq(teamMembers.subjectId, subjectId),
+        ),
+      );
+    return new Set(rows.map((r) => r.teamId));
+  }
+
+  async function getEffectiveArchivedMemberTeamIds(
+    companyId: string,
+    archivedTeamIds: string[],
+    actor: AuthorizationActor,
+  ): Promise<Set<string>> {
+    const principal = getActorPrincipal(actor);
+    if (!principal || archivedTeamIds.length === 0) return new Set();
+    const primarySet = await getArchivedMemberTeamIdsForPrincipal(
+      companyId,
+      archivedTeamIds,
+      principal.subjectType,
+      principal.subjectId,
+    );
+    if (primarySet.size === 0 || actor.type !== "agent") return primarySet;
+    const responsibleUserIds = resolveActorResponsibleUserIds(actor);
+    if (responsibleUserIds.length === 0) return primarySet;
+    const userSets = await Promise.all(
+      responsibleUserIds.map((uid) =>
+        getArchivedMemberTeamIdsForPrincipal(companyId, [...primarySet], "user", uid),
+      ),
+    );
+    return new Set([...primarySet].filter((teamId) => userSets.every((s) => s.has(teamId))));
+  }
+
   async function isActorTeamMember(
     companyId: string,
     team: typeof teams.$inferSelect,
     actor: AuthorizationActor,
   ): Promise<boolean> {
-    const principal = getActorPrincipal(actor);
-    if (!principal) return false;
     if (!team.archivedAt) {
-      const activeTeamIds = await getActorTeamIds(
-        db,
-        companyId,
-        principal.subjectType,
-        principal.subjectId,
-      );
+      const activeTeamIds = await getEffectiveActorTeamIds(db, companyId, actor);
       return activeTeamIds.includes(team.id);
     }
-    const row = await getActorMembershipRow(companyId, team.id, actor);
-    return row !== null;
+    const archivedSet = await getEffectiveArchivedMemberTeamIds(companyId, [team.id], actor);
+    return archivedSet.has(team.id);
   }
 
   async function assertActionAuthorized(input: TeamPolicyHookInput): Promise<void> {
@@ -379,30 +417,14 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
 
       if (rows.length === 0) return [];
 
-      const principal = getActorPrincipal(actor);
-      const activeTeamIdSet = new Set(
-        principal
-          ? await getActorTeamIds(db, companyId, principal.subjectType, principal.subjectId)
-          : [],
-      );
-      let archivedMemberTeamIdSet = new Set<string>();
-      if (includeArchived && principal) {
-        const archivedIds = rows.filter((row) => row.archivedAt !== null).map((row) => row.id);
-        if (archivedIds.length > 0) {
-          const archivedMemberships = await db
-            .select({ teamId: teamMembers.teamId })
-            .from(teamMembers)
-            .where(
-              and(
-                eq(teamMembers.companyId, companyId),
-                inArray(teamMembers.teamId, archivedIds),
-                eq(teamMembers.subjectType, principal.subjectType),
-                eq(teamMembers.subjectId, principal.subjectId),
-              ),
-            );
-          archivedMemberTeamIdSet = new Set(archivedMemberships.map((r) => r.teamId));
-        }
-      }
+      const activeTeamIdSet = new Set(await getEffectiveActorTeamIds(db, companyId, actor));
+      const archivedIds = includeArchived
+        ? rows.filter((row) => row.archivedAt !== null).map((row) => row.id)
+        : [];
+      const archivedMemberTeamIdSet =
+        archivedIds.length > 0
+          ? await getEffectiveArchivedMemberTeamIds(companyId, archivedIds, actor)
+          : new Set<string>();
 
       const visibleRows: Array<typeof teams.$inferSelect> = [];
       const breakGlassRows: Array<typeof teams.$inferSelect> = [];
