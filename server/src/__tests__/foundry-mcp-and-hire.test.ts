@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { randomUUID } from "node:crypto";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 import {
   agents,
   environmentLeases,
@@ -24,6 +26,7 @@ import * as agentFileDurabilityModule from "../services/agent-file-durability.js
 import * as agentIdentityModule from "../services/agent-identity.js";
 import * as agentCredentialsModule from "../services/agent-credentials.js";
 import {
+  applyDeferredFoundryMcpCompletion,
   authenticateFoundryRunMcpToken,
   clearAllFoundryRunMcpTokensForTest,
   executeFoundryMcpJsonRpc,
@@ -43,15 +46,20 @@ import {
   PAPERCLIP_EXECUTION_PROMPT_REVISION,
   canonicalNativeRuntimeContextDigest,
   nativeRuntimePromptDigest,
+  validatePrpStructuredRunResult,
+  type PrpStructuredRunResult,
+  type PrpTerminalState,
 } from "../vendor/paperclip-runner/index.js";
 import {
   authorizeCompanyMicrosoftFoundryConnection,
   FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
   hydrateAzureFoundryEnvironmentConfigForPersistence,
   hydrateAzureFoundryLinkedConnectionConfig,
+  isLoopbackFoundryEndpointAllowedForTest,
   resolveCompanyMicrosoftFoundryConnection,
   stampPersistedFoundryBindingAuthority,
 } from "../services/microsoft-foundry/index.js";
+import * as configFileModule from "../config-file.js";
 import * as aiConnectionsModule from "../services/ai-connections.js";
 import * as authorizationModule from "../services/authorization.js";
 import * as issuesModule from "../services/issues.js";
@@ -95,6 +103,11 @@ function createMockMcpDb(options: {
           limit: async () =>
             options.foreignLockRun ? [options.foreignLockRun] : runs,
         }),
+      }),
+    }),
+    update: () => ({
+      set: () => ({
+        where: async () => runs.map((r) => ({ id: r.id })),
       }),
     }),
   } as unknown as Db;
@@ -2175,10 +2188,18 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
         }),
       }),
       update: () => ({
-        set: (patch: { resultJson?: Record<string, unknown> }) => ({
+        set: (patch: { resultJson?: unknown }) => ({
           where: async () => {
             if (patch.resultJson && typeof patch.resultJson === "object") {
-              storedRunResultJson = { ...storedRunResultJson, ...patch.resultJson };
+              const query = new PgDialect().sqlToQuery(patch.resultJson as SQL);
+              if (query.sql.includes("- 'foundryMcpRequestedStatus'")) {
+                delete storedRunResultJson.foundryMcpRequestedStatus;
+                delete storedRunResultJson.foundryMcpRequestedStatusAt;
+                delete storedRunResultJson.foundryMcpRequestedSummary;
+              } else if (query.sql.includes("||") && typeof query.params[0] === "string") {
+                delete storedRunResultJson.foundryMcpRequestedSummary;
+                Object.assign(storedRunResultJson, JSON.parse(query.params[0]));
+              }
             }
             return [{ id: runId }];
           },
@@ -2300,24 +2321,38 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       expect.objectContaining({ status: "done" }),
     );
 
-    // 3. Native run finalizer disposition helper honors deferred in_review and blocked requests (even after stripRunnerFallbackMarker removes runnerFallback)
-    const { applyFoundryMcpRequestedDisposition } = await import(
-      "../services/native-runtime/native-run-finalizer.js"
-    );
-    const strippedFallbackDone = {
+    // 3. Pre-acceptance Foundry MCP completion helper updates BOTH result and terminal, passes PRP schema validation,
+    //    and clears deferred terminal state when the agent withdraws it with status: "in_progress"!
+    const strippedFallbackDone: PrpStructuredRunResult = {
       schema: "paperclip.run_result.v1",
       reportedWorkDisposition: "done",
       summary: "Foundry turn completed.",
-      completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+      completionClaim: {
+        contractRevision: "1",
+        objectiveSatisfied: true,
+        criteria: [],
+        remainingWork: [],
+      },
+      evidence: [],
+      verification: [],
       attentionRequests: [],
+      artifacts: [],
     };
-    expect(
-      applyFoundryMcpRequestedDisposition(
-        strippedFallbackDone,
-        { foundryMcpRequestedStatus: "in_review", foundryMcpRequestedSummary: "Please review PR" },
-        "succeeded",
-      ),
-    ).toMatchObject({
+    const succeededTerminal: PrpTerminalState = {
+      schema: "paperclip.prp.terminal.v1",
+      turnTerminalState: "completed",
+      runTerminalState: "succeeded",
+      reportedWorkDisposition: "done",
+    };
+
+    const reviewAdjusted = applyDeferredFoundryMcpCompletion(
+      { foundryMcpRequestedStatus: "in_review", foundryMcpRequestedSummary: "Please review PR" },
+      { result: strippedFallbackDone, terminal: succeededTerminal },
+    );
+    expect(reviewAdjusted.changed).toBe(true);
+    expect(validatePrpStructuredRunResult(reviewAdjusted.result).ok).toBe(true);
+    expect(reviewAdjusted.terminal.reportedWorkDisposition).toBe("needs_review");
+    expect(reviewAdjusted.result).toMatchObject({
       reportedWorkDisposition: "needs_review",
       attentionRequests: [
         {
@@ -2327,21 +2362,109 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
         },
       ],
     });
-    expect(
-      applyFoundryMcpRequestedDisposition(
-        strippedFallbackDone,
-        storedRunResultJson,
-        "succeeded",
-      ),
-    ).toMatchObject({
+
+    const blockedAdjusted = applyDeferredFoundryMcpCompletion(
+      storedRunResultJson,
+      { result: strippedFallbackDone, terminal: succeededTerminal },
+    );
+    expect(blockedAdjusted.changed).toBe(true);
+    expect(validatePrpStructuredRunResult(blockedAdjusted.result).ok).toBe(true);
+    expect(blockedAdjusted.terminal.reportedWorkDisposition).toBe("blocked");
+    expect(blockedAdjusted.result).toMatchObject({
       reportedWorkDisposition: "blocked",
       blocker: {
+        reasonCode: "permission_denied",
+        owner: { kind: "user", name: "board" },
         unblockAction: "Waiting on upstream firewall rule",
         scope: "task_wide",
-        owner: { kind: "board", owner: "board" },
       },
       completionClaim: expect.objectContaining({ objectiveSatisfied: false }),
       attentionRequests: [],
     });
+
+    // 4. Calling paperclip_update_task_status({ status: "in_progress" }) on own task withdraws the earlier deferred blocker!
+    const withdrawn = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "in_progress" },
+      },
+    });
+    expect(
+      (withdrawn.body as { result: { structuredContent: Record<string, unknown> } }).result
+        .structuredContent,
+    ).toMatchObject({
+      id: ownIssueId,
+      identifier: "ISS-OWN",
+      status: "in_progress",
+    });
+    expect(storedRunResultJson).not.toHaveProperty("foundryMcpRequestedStatus");
+    expect(storedRunResultJson).not.toHaveProperty("foundryMcpRequestedSummary");
+    expect(
+      applyDeferredFoundryMcpCompletion(storedRunResultJson, {
+        result: strippedFallbackDone,
+        terminal: succeededTerminal,
+      }),
+    ).toEqual({
+      changed: false,
+      result: strippedFallbackDone,
+      terminal: succeededTerminal,
+    });
+  });
+
+  it("enforces centralized loopback test-gate policy and default local_trusted Foundry MCP secret resolution", () => {
+    expect(
+      isLoopbackFoundryEndpointAllowedForTest({
+        NODE_ENV: "production",
+        PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "1",
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackFoundryEndpointAllowedForTest({
+        NODE_ENV: "development",
+        PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "TRUE",
+      }),
+    ).toBe(true);
+    expect(
+      isLoopbackFoundryEndpointAllowedForTest({
+        NODE_ENV: "development",
+        PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "0",
+      }),
+    ).toBe(false);
+
+    const savedNodeEnv = process.env.NODE_ENV;
+    const savedVitest = process.env.VITEST;
+    const savedJwt = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    const savedAuth = process.env.BETTER_AUTH_SECRET;
+    const savedMode = process.env.PAPERCLIP_DEPLOYMENT_MODE;
+    try {
+      process.env.NODE_ENV = "development";
+      delete process.env.VITEST;
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      delete process.env.BETTER_AUTH_SECRET;
+      delete process.env.PAPERCLIP_DEPLOYMENT_MODE;
+      vi.spyOn(configFileModule, "resolveDeploymentMode").mockReturnValue("local_trusted");
+
+      const minted = mintFoundryRunMcpToken({
+        runId: randomUUID(),
+        companyId: randomUUID(),
+        agentId: randomUUID(),
+        issueId: randomUUID(),
+      });
+      expect(minted.token).toContain(".");
+    } finally {
+      if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = savedNodeEnv;
+      if (savedVitest === undefined) delete process.env.VITEST;
+      else process.env.VITEST = savedVitest;
+      if (savedJwt === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      else process.env.PAPERCLIP_AGENT_JWT_SECRET = savedJwt;
+      if (savedAuth === undefined) delete process.env.BETTER_AUTH_SECRET;
+      else process.env.BETTER_AUTH_SECRET = savedAuth;
+      if (savedMode === undefined) delete process.env.PAPERCLIP_DEPLOYMENT_MODE;
+      else process.env.PAPERCLIP_DEPLOYMENT_MODE = savedMode;
+    }
   });
 });

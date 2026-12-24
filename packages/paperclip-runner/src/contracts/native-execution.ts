@@ -349,7 +349,9 @@ export interface NativeModelEnvelopeV3 extends Omit<NativeModelEnvelopeV2, "sche
    */
   swarmRequest?: string;
   schema: typeof NATIVE_MODEL_ENVELOPE_SCHEMA;
-  task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode">;
+  task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode"> & {
+    description?: string | null;
+  };
   completionContract: Omit<StrictCompletionContractInput, "criteria"> & {
     criteria: Array<{ id: string; requirement: string } | { id: string; source: NativeCompletionSource & { location: "task.prompt" } }>;
   };
@@ -1129,6 +1131,9 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       task: {
         identifier: input.task.identifier,
         title: input.task.title,
+        ...(input.provider.kind === "azure_foundry"
+          ? { description: input.task.description }
+          : {}),
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
           ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
           : taskPrompt,

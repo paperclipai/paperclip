@@ -121,10 +121,6 @@ export const aiProviderRoutingSchema = z
         invalid("Boundless uses its official US or EU endpoint and an API key.");
     }
     if (route.kind === "microsoft-foundry") {
-      const allowLoopbackFoundry =
-        typeof process !== "undefined" &&
-        (process.env?.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-          process.env?.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true");
       if (
         !route.foundry ||
         route.baseUrl ||
@@ -133,11 +129,7 @@ export const aiProviderRoutingSchema = z
         route.protocol === "bedrock"
       ) {
         invalid("Microsoft Foundry requires a valid Foundry project configuration and bearer runtime auth.");
-      } else if (
-        !parseMicrosoftFoundryProjectEndpoint(route.foundry.projectEndpoint, {
-          allowLoopbackHttpForTest: allowLoopbackFoundry,
-        })
-      ) {
+      } else if (!parseMicrosoftFoundryProjectEndpoint(route.foundry.projectEndpoint)) {
         invalid(
           "Microsoft Foundry project endpoint must be https://<account>.services.ai.azure.com/api/projects/<project>.",
         );

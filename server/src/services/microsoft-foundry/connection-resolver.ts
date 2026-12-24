@@ -98,12 +98,17 @@ export interface ResolveMicrosoftFoundryConnectionInput
   };
 }
 
+export function isLoopbackFoundryEndpointAllowedForTest(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.NODE_ENV === "production") return false;
+  const raw = env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
 function shouldAllowLoopback(explicitFlag?: boolean): boolean {
   if (explicitFlag !== undefined) return explicitFlag;
-  return (
-    process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-    process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true"
-  );
+  return isLoopbackFoundryEndpointAllowedForTest();
 }
 
 function canActorUseGrant(

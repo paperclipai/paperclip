@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::task::Poll;
@@ -51,72 +52,7 @@ async fn await_with_cancel_and_timeout<F: Future>(
     }
 }
 
-fn strip_fresh_session_handoff_prefix(prompt: &str) -> &str {
-    if !prompt.starts_with("## Fresh session handoff\n") {
-        return prompt;
-    }
-    let Some(boundary) = prompt.find("\n\n") else {
-        return prompt;
-    };
-    let header_section = &prompt[..boundary];
-    let Some(last_nl) = header_section.rfind('\n') else {
-        return prompt;
-    };
-    if let Ok(packet) = serde_json::from_str::<Value>(&header_section[last_nl + 1..]) {
-        if packet.get("schema").and_then(Value::as_str)
-            == Some("paperclip.native-session-handoff.v1")
-            && packet.get("entries").and_then(Value::as_array).is_some()
-        {
-            return prompt[boundary + 2..].trim();
-        }
-    }
-    prompt
-}
-
-fn strip_native_runner_prompt_scaffolding(prompt: &str) -> &str {
-    const FAST_RESPONSE_PREFIX: &str =
-        "Paperclip may post a short platform-generated fast-response receipt in your voice before you reply.";
-    const FAST_RESPONSE_SUFFIXES: [&str; 2] = [
-        "instead of repeating a generic acknowledgement.",
-        "instead of repeating a receipt.",
-    ];
-    const REQUEST_HUMAN_INPUT_PREFIX: &str =
-        "Use Paperclip's request_human_input for durable task questions.";
-    const REQUEST_HUMAN_INPUT_SUFFIX: &str = "a blocker description alone does not ask the user.";
-    const GITHUB_RECOVERY_HEADER: &str = "## GitHub attachment recovery navigation\n";
-
-    let mut rest = prompt.trim();
-    loop {
-        let before = rest;
-        rest = strip_fresh_session_handoff_prefix(rest).trim();
-        if let Some(pos) = rest.find(FAST_RESPONSE_PREFIX) {
-            if rest[..pos].trim().is_empty() {
-                for suffix in FAST_RESPONSE_SUFFIXES {
-                    if let Some(rel_end) = rest[pos..].find(suffix) {
-                        rest = rest[pos + rel_end + suffix.len()..].trim();
-                        break;
-                    }
-                }
-            }
-        }
-        if rest.starts_with(REQUEST_HUMAN_INPUT_PREFIX) {
-            if let Some(end_idx) = rest.find(REQUEST_HUMAN_INPUT_SUFFIX) {
-                rest = rest[end_idx + REQUEST_HUMAN_INPUT_SUFFIX.len()..].trim();
-            }
-        }
-        if rest.starts_with(GITHUB_RECOVERY_HEADER) {
-            if let Some(split_idx) = rest.find("\n\n#") {
-                rest = rest[split_idx + 2..].trim();
-            }
-        }
-        if rest.len() == before.len() {
-            break;
-        }
-    }
-    rest
-}
-
-fn parse_dynamic_backtick_fenced_block(fenced: &str) -> Option<(&str, &str)> {
+fn parse_dynamic_backtick_fenced_block_untrimmed_rest(fenced: &str) -> Option<(&str, &str)> {
     let ticks = fenced.chars().take_while(|&c| c == '`').count();
     if ticks < 3 {
         return None;
@@ -130,34 +66,27 @@ fn parse_dynamic_backtick_fenced_block(fenced: &str) -> Option<(&str, &str)> {
         let close_idx = search_from + rel_idx;
         let after_fence = &rest[close_idx + closing_marker.len()..];
         if !after_fence.starts_with('`') {
-            return Some((rest[..close_idx].trim(), after_fence.trim()));
+            let next_slice = after_fence
+                .strip_prefix("\r\n")
+                .or_else(|| after_fence.strip_prefix('\n'))
+                .unwrap_or(after_fence);
+            return Some((rest[..close_idx].trim(), next_slice));
         }
         search_from = close_idx + closing_marker.len();
     }
     None
 }
 
-fn extract_structural_issue_description(prompt: &str) -> Option<String> {
-    let marker = "\nIssue description:\n`";
-    let fenced_start = if let Some(pos) = prompt.rfind(marker) {
-        pos + "\nIssue description:\n".len()
-    } else if prompt.starts_with("Issue description:\n`") {
-        "Issue description:\n".len()
-    } else {
-        return None;
-    };
-    let (clean_desc, _after) = parse_dynamic_backtick_fenced_block(&prompt[fenced_start..])?;
-    if clean_desc.is_empty() {
-        None
-    } else {
-        Some(clean_desc.to_owned())
-    }
+fn parse_dynamic_backtick_fenced_block(fenced: &str) -> Option<(&str, &str)> {
+    let (body, rest) = parse_dynamic_backtick_fenced_block_untrimmed_rest(fenced)?;
+    Some((body, rest.trim()))
 }
 
 fn extract_wake_payload_comment_messages(prompt: &str) -> Option<String> {
     if !prompt.contains("Latest wake comment: \"")
         && !prompt.contains("Pending wake comments")
         && !prompt.contains("\nLatest request from ")
+        && !prompt.contains("\nEarlier request from ")
     {
         return None;
     }
@@ -165,43 +94,75 @@ fn extract_wake_payload_comment_messages(prompt: &str) -> Option<String> {
     let start = prompt.find(ctx_marker)? + ctx_marker.len();
     let after_ctx = &prompt[start..];
 
-    let mut shown_above_body: Option<&str> = None;
-    let mut json_search_slice = after_ctx;
-    if let Some(req_pos) = after_ctx.find("Latest request from ") {
-        let after_req_header = &after_ctx[req_pos..];
-        if let Some(nl) = after_req_header.find('\n') {
-            let candidate = &after_req_header[nl + 1..];
-            if candidate.starts_with("```") {
-                if let Some((above_text, rest)) = parse_dynamic_backtick_fenced_block(candidate) {
-                    if !above_text.is_empty() {
-                        shown_above_body = Some(above_text);
-                    }
-                    json_search_slice = rest;
-                }
-            }
-        }
-    }
-
-    if let Some(fence_pos) = json_search_slice.find("```") {
-        if let Some((json_block, _)) =
-            parse_dynamic_backtick_fenced_block(&json_search_slice[fence_pos..])
+    let mut shown_above_by_id: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut ordered_shown_above: Vec<&str> = Vec::new();
+    let mut remaining = after_ctx;
+    while !remaining.is_empty() {
+        let (line, after_line) = match remaining.find('\n') {
+            Some(nl) => (&remaining[..nl], &remaining[nl + 1..]),
+            None => (remaining, ""),
+        };
+        let trimmed_line = line.trim_end_matches('\r');
+        if (trimmed_line.starts_with("Latest request from ")
+            || trimmed_line.starts_with("Earlier request from ")
+            || trimmed_line.starts_with("Latest comment from ")
+            || trimmed_line.starts_with("Earlier comment from "))
+            && trimmed_line.ends_with(':')
         {
-            if let Ok(parsed) = serde_json::from_str::<Value>(json_block) {
-                if let Some(extracted) =
-                    extract_messages_from_continuation_json(&parsed, shown_above_body)
-                {
-                    return Some(extracted);
+            if let Some(msg_idx) = trimmed_line.rfind(", message ") {
+                let id = &trimmed_line[msg_idx + ", message ".len()..trimmed_line.len() - 1];
+                if !id.is_empty() && after_line.starts_with("```") {
+                    if let Some((above_text, rest_after_fence)) =
+                        parse_dynamic_backtick_fenced_block_untrimmed_rest(after_line)
+                    {
+                        if !above_text.is_empty() {
+                            shown_above_by_id.insert(id, above_text);
+                            ordered_shown_above.push(above_text);
+                        }
+                        remaining = rest_after_fence;
+                        continue;
+                    }
                 }
             }
         }
+        if trimmed_line.starts_with("```") {
+            if let Some((block_text, rest_after_fence)) =
+                parse_dynamic_backtick_fenced_block_untrimmed_rest(remaining)
+            {
+                if block_text.starts_with('{') {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(block_text) {
+                        if let Some(extracted) = extract_messages_from_continuation_json(
+                            &parsed,
+                            &shown_above_by_id,
+                            ordered_shown_above.last().copied(),
+                        ) {
+                            return Some(extracted);
+                        }
+                    }
+                }
+                remaining = rest_after_fence;
+                continue;
+            }
+        }
+        if trimmed_line.starts_with("### Untrusted continuation evidence")
+            || trimmed_line.starts_with("Paperclip task context:")
+        {
+            break;
+        }
+        remaining = after_line;
     }
 
-    shown_above_body.map(str::to_owned)
+    if ordered_shown_above.is_empty() {
+        None
+    } else {
+        Some(ordered_shown_above.join("\n\n"))
+    }
 }
 
 fn extract_messages_from_continuation_json(
     parsed: &Value,
-    shown_above_body: Option<&str>,
+    shown_above_by_id: &BTreeMap<&str, &str>,
+    fallback_shown_above: Option<&str>,
 ) -> Option<String> {
     let origin_ids: Vec<&str> = parsed
         .get("originCommentIds")
@@ -219,7 +180,12 @@ fn extract_messages_from_continuation_json(
             return Some(body.to_owned());
         }
         if msg.get("bodyShownAbove").and_then(Value::as_bool) == Some(true) {
-            return shown_above_body.map(str::to_owned);
+            if let Some(id) = msg.get("id").and_then(Value::as_str) {
+                if let Some(mapped) = shown_above_by_id.get(id) {
+                    return Some((*mapped).to_owned());
+                }
+            }
+            return fallback_shown_above.map(str::to_owned);
         }
         None
     };
@@ -246,10 +212,12 @@ fn extract_messages_from_continuation_json(
     }
 }
 
-fn is_structural_paperclip_assignment_prompt(prompt: &str) -> bool {
-    prompt.contains("\nPaperclip task context:\n")
-        || prompt.contains("## Paperclip Wake Payload\n")
-        || prompt.ends_with("\nUse this task context as the current assignment.")
+fn format_foundry_task_title(identifier: &str, title: &str, is_chat_title: bool) -> String {
+    if !identifier.is_empty() && !is_chat_title && !title.contains(identifier) {
+        format!("# {identifier}: {title}")
+    } else {
+        title.to_owned()
+    }
 }
 
 fn extract_structural_wake_comment(prompt: &str) -> Option<String> {
@@ -283,6 +251,7 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
         if let Ok(envelope) = serde_json::from_str::<Value>(trimmed) {
             if let Some(schema) = envelope.get("schema").and_then(Value::as_str) {
                 if schema == "paperclip.native-continuation.v1" {
+                    let empty_map = BTreeMap::new();
                     let mut segments: Vec<String> = Vec::new();
                     if let Some(steered) = envelope.get("steeredMessages").and_then(Value::as_array)
                     {
@@ -304,9 +273,11 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
                             segments.push(wake);
                         } else if events.starts_with('{') {
                             if let Ok(parsed_events) = serde_json::from_str::<Value>(events) {
-                                if let Some(extracted) =
-                                    extract_messages_from_continuation_json(&parsed_events, None)
-                                {
+                                if let Some(extracted) = extract_messages_from_continuation_json(
+                                    &parsed_events,
+                                    &empty_map,
+                                    None,
+                                ) {
                                     segments.push(extracted);
                                 } else {
                                     segments.push(events.to_owned());
@@ -346,50 +317,53 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
                             .unwrap_or("")
                             .trim();
                         let is_chat_title = title.to_ascii_lowercase().starts_with("chat with ");
-                        let description = task
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if !description.is_empty() {
-                            if !title.is_empty()
-                                && !is_chat_title
-                                && !description.starts_with(title)
-                            {
-                                return format!("{title}\n\n{description}");
+                        match task.get("description") {
+                            Some(Value::String(raw_desc)) => {
+                                let description = raw_desc.trim();
+                                if !description.is_empty() {
+                                    if !title.is_empty()
+                                        && !is_chat_title
+                                        && !description.starts_with(title)
+                                    {
+                                        return format!("{title}\n\n{description}");
+                                    }
+                                    return description.to_owned();
+                                }
+                                if !title.is_empty() {
+                                    return format_foundry_task_title(
+                                        identifier,
+                                        title,
+                                        is_chat_title,
+                                    );
+                                }
                             }
-                            return description.to_owned();
-                        }
-                        if let Some(fenced_desc) = extract_structural_issue_description(raw_prompt)
-                        {
-                            if !title.is_empty()
-                                && !is_chat_title
-                                && !fenced_desc.starts_with(title)
-                            {
-                                return format!("{title}\n\n{fenced_desc}");
+                            Some(Value::Null) => {
+                                if !title.is_empty() {
+                                    return format_foundry_task_title(
+                                        identifier,
+                                        title,
+                                        is_chat_title,
+                                    );
+                                }
                             }
-                            return fenced_desc;
-                        }
-                        if is_structural_paperclip_assignment_prompt(raw_prompt)
-                            && !title.is_empty()
-                        {
-                            if !identifier.is_empty()
-                                && !is_chat_title
-                                && !title.contains(identifier)
-                            {
-                                return format!("# {identifier}: {title}");
+                            _ => {
+                                if !raw_prompt.is_empty() {
+                                    if !title.is_empty()
+                                        && !is_chat_title
+                                        && !raw_prompt.contains(title)
+                                    {
+                                        return format!("{title}\n\n{raw_prompt}");
+                                    }
+                                    return raw_prompt.to_owned();
+                                }
+                                if !title.is_empty() {
+                                    return format_foundry_task_title(
+                                        identifier,
+                                        title,
+                                        is_chat_title,
+                                    );
+                                }
                             }
-                            return title.to_owned();
-                        }
-                        let prompt = strip_native_runner_prompt_scaffolding(raw_prompt);
-                        if !prompt.is_empty() {
-                            if !title.is_empty() && !is_chat_title && !prompt.contains(title) {
-                                return format!("{title}\n\n{prompt}");
-                            }
-                            return prompt.to_owned();
-                        }
-                        if !title.is_empty() {
-                            return title.to_owned();
                         }
                     }
                 }

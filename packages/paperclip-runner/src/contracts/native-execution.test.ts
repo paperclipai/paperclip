@@ -855,6 +855,45 @@ describe("native task context ownership", () => {
     expect(envelope.completionContract).toEqual(execution.completionContract.contract);
   });
 
+  it("includes structured task.description on v3 model envelopes for azure_foundry including null for title-only tasks", () => {
+    const execution = currentInput();
+    const foundryProvider = {
+      kind: "azure_foundry" as const,
+      model: null,
+      maxEstimatedSessionCostUsd: 5,
+      azureFoundryProfile: {
+        profileId: "foundry-prof-1",
+        connectionId: "11111111-1111-4111-8111-111111111111",
+        projectEndpoint: "https://demo.services.ai.azure.com/api/projects/proj",
+        agentName: "analyst-agent",
+        protocol: "responses" as const,
+        enablePaperclipMcp: true,
+      },
+    };
+    const withDesc = parseNativeExecutionInput({
+      ...execution,
+      session: {
+        ...execution.session,
+        driverKind: "azure_foundry_agent_api",
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      },
+      provider: foundryProvider,
+    });
+    expect(buildNativeModelEnvelope(withDesc).task).toHaveProperty(
+      "description",
+      execution.task.description,
+    );
+
+    const titleOnly = parseNativeExecutionInput({
+      ...withDesc,
+      task: { ...withDesc.task, description: null },
+    });
+    expect(buildNativeModelEnvelope(titleOnly).task).toHaveProperty(
+      "description",
+      null,
+    );
+  });
+
   it("references only verified criterion sources and preserves independent requirements", () => {
     const execution = currentInput();
     const source = { kind: "description", id: execution.binding.issueId, revision: createHash("sha256").update(execution.task.description!).digest("hex") };

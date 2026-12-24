@@ -1,6 +1,10 @@
 import type { Request } from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
+import type {
+  PrpStructuredRunResult,
+  PrpTerminalState,
+} from "../../vendor/paperclip-runner/index.js";
 import { conflict, forbidden } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { authorizationService } from "../authorization.js";
@@ -47,6 +51,127 @@ export function revokeFoundryRunMcpTokensForRun(runId: string): number {
 export function clearAllFoundryRunMcpTokensForTest(): void {
   runsWithPostedTaskComment.clear();
   clearAuthTokensForTest();
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function isConversationBoundIssue(issue: {
+  conversationAgentId?: string | null;
+  conversationUserId?: string | null;
+}): boolean {
+  return Boolean(issue.conversationAgentId || issue.conversationUserId);
+}
+
+export function buildDeferredFoundryMcpStatusSql(
+  status: "done" | "in_review" | "blocked",
+  summary: string,
+): SQL {
+  const deferredPatch: Record<string, string> = {
+    foundryMcpRequestedStatus: status,
+    foundryMcpRequestedStatusAt: new Date().toISOString(),
+    ...(summary ? { foundryMcpRequestedSummary: summary } : {}),
+  };
+  return sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'foundryMcpRequestedSummary') || ${JSON.stringify(deferredPatch)}::jsonb`;
+}
+
+export function buildClearedFoundryMcpStatusSql(): SQL {
+  return sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'foundryMcpRequestedStatus' - 'foundryMcpRequestedStatusAt' - 'foundryMcpRequestedSummary'`;
+}
+
+export function applyDeferredFoundryMcpCompletion(
+  runResultJson: unknown,
+  input: {
+    result: PrpStructuredRunResult;
+    terminal: PrpTerminalState;
+  },
+): {
+  changed: boolean;
+  result: PrpStructuredRunResult;
+  terminal: PrpTerminalState;
+} {
+  if (
+    input.terminal.runTerminalState !== "succeeded" ||
+    input.result.reportedWorkDisposition !== "done"
+  ) {
+    return { changed: false, result: input.result, terminal: input.terminal };
+  }
+  const runMeta = asPlainObject(runResultJson);
+  const requestedStatus = runMeta.foundryMcpRequestedStatus;
+  const requestedSummary =
+    typeof runMeta.foundryMcpRequestedSummary === "string"
+      ? runMeta.foundryMcpRequestedSummary.trim()
+      : "";
+  const existingSummary =
+    typeof input.result.summary === "string" ? input.result.summary.trim() : "";
+
+  if (requestedStatus === "in_review") {
+    const reviewSummary =
+      requestedSummary ||
+      existingSummary ||
+      "Human review requested by Microsoft Foundry agent.";
+    return {
+      changed: true,
+      result: {
+        ...input.result,
+        reportedWorkDisposition: "needs_review",
+        attentionRequests: [
+          {
+            kind: "review",
+            summary: reviewSummary,
+            ownerClass: "human",
+          },
+        ],
+      },
+      terminal: {
+        ...input.terminal,
+        reportedWorkDisposition: "needs_review",
+      },
+    };
+  }
+
+  if (requestedStatus === "blocked") {
+    const blockerSummary =
+      requestedSummary ||
+      existingSummary ||
+      "Task blocked by Microsoft Foundry agent.";
+    return {
+      changed: true,
+      result: {
+        ...input.result,
+        reportedWorkDisposition: "blocked",
+        blocker: {
+          reasonCode: "permission_denied",
+          owner: {
+            kind: "user",
+            name: "board",
+          },
+          unblockAction: blockerSummary,
+          scope: "task_wide",
+        },
+        completionClaim: {
+          ...input.result.completionClaim,
+          objectiveSatisfied: false,
+          remainingWork: [
+            {
+              description: blockerSummary,
+              blocksCompletion: true,
+            },
+          ],
+        },
+        attentionRequests: [],
+      },
+      terminal: {
+        ...input.terminal,
+        reportedWorkDisposition: "blocked",
+      },
+    };
+  }
+
+  return { changed: false, result: input.result, terminal: input.terminal };
 }
 
 export {
@@ -590,18 +715,12 @@ export async function callFoundryMcpTool(
         const ownsExecutionLock =
           lockedIssue.executionRunId === grant.runId ||
           lockedIssue.checkoutRunId === grant.runId;
-        const isConversationIssue = Boolean(
-          (lockedIssue as { conversationAgentId?: string | null; conversationUserId?: string | null })
-            .conversationAgentId ||
-            (lockedIssue as { conversationUserId?: string | null }).conversationUserId,
-        );
-        if (status !== "in_progress" && ownsExecutionLock && !isConversationIssue) {
+        if (ownsExecutionLock && !isConversationBoundIssue(lockedIssue)) {
           const [ownRun] = await txDb
             .select({
               id: heartbeatRuns.id,
               status: heartbeatRuns.status,
               runtimeMode: heartbeatRuns.runtimeMode,
-              resultJson: heartbeatRuns.resultJson,
             })
             .from(heartbeatRuns)
             .where(
@@ -615,35 +734,50 @@ export async function callFoundryMcpTool(
             ownRun?.status === "running" &&
             (ownRun.runtimeMode === "native" || ownRun.runtimeMode == null);
           if (isActiveNativeRun) {
-            // Do NOT mutate issues.status mid-turn: doing so clears executionRunId/checkoutRunId
-            // while native.session.execute is still active, causing native_session_lease_lost
-            // and responsePublication publication_refused. Record the requested terminal status
-            // durably on the run so native finalization applies it atomically at turn completion.
-            deferredOwnNativeStatus = true;
-            if (typeof (txDb as { update?: unknown }).update === "function") {
-              const nextResultJson: Record<string, unknown> = {
-                ...asRecord(ownRun.resultJson),
-                foundryMcpRequestedStatus: status,
-                foundryMcpRequestedStatusAt: new Date().toISOString(),
-                ...(trimmedComment
-                  ? { foundryMcpRequestedSummary: trimmedComment }
-                  : {}),
-              };
+            if (status === "in_progress") {
               await txDb
                 .update(heartbeatRuns)
-                .set({ resultJson: nextResultJson })
+                .set({ resultJson: buildClearedFoundryMcpStatusSql() })
                 .where(
                   and(
                     eq(heartbeatRuns.id, grant.runId),
                     eq(heartbeatRuns.companyId, grant.companyId),
                   ),
                 );
+              if (lockedIssue.status === "in_progress") {
+                return {
+                  id: lockedIssue.id,
+                  identifier: lockedIssue.identifier,
+                  status: "in_progress" as const,
+                };
+              }
+            } else {
+              // Do NOT mutate issues.status mid-turn: doing so clears executionRunId/checkoutRunId
+              // while native.session.execute is still active, causing native_session_lease_lost
+              // and responsePublication publication_refused. Record the requested terminal status
+              // atomically on heartbeatRuns.resultJson so control-plane acceptance applies it at
+              // turn completion.
+              deferredOwnNativeStatus = true;
+              await txDb
+                .update(heartbeatRuns)
+                .set({
+                  resultJson: buildDeferredFoundryMcpStatusSql(
+                    status,
+                    trimmedComment,
+                  ),
+                })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, grant.runId),
+                    eq(heartbeatRuns.companyId, grant.companyId),
+                  ),
+                );
+              return {
+                id: lockedIssue.id,
+                identifier: lockedIssue.identifier,
+                status,
+              };
             }
-            return {
-              id: lockedIssue.id,
-              identifier: lockedIssue.identifier,
-              status,
-            };
           }
         }
         const patch = {

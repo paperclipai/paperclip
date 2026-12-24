@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
+import { isProviderApiPlacementAgent, type Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -101,12 +101,6 @@ export function useRosterOrDetailAgents(
   return { agentsById: resolvedById, isPending: anyPending };
 }
 
-function isProviderApiRunnerAgent(agent: { adapterType?: string; adapterConfig?: Record<string, unknown> | null } | undefined): boolean {
-  if (!agent || agent.adapterType !== "paperclip_runner") return false;
-  const provider = agent.adapterConfig?.provider;
-  return provider === "azure_foundry" || provider === "cursor_cloud";
-}
-
 /** Environment requirements affect navigation, including manual task panels. */
 export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: string | null | undefined, companyId: string | null | undefined) {
   const required = slots.some(slot => slot.agentEnvironmentDriver);
@@ -114,7 +108,7 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   const requestedIds = useMemo(() => (enabled && agentId ? [agentId] : EMPTY_AGENT_IDS), [enabled, agentId]);
   const { agentsById, isPending: agentPending } = useRosterOrDetailAgents(requestedIds, companyId, enabled);
   const config = agentId ? agentsById.get(agentId) : undefined;
-  const providerApiPlacement = isProviderApiRunnerAgent(config);
+  const providerApiPlacement = isProviderApiPlacementAgent(config);
   const inherits = !!config && !providerApiPlacement && config.defaultEnvironmentId == null;
   const instance = useQuery({
     queryKey: queryKeys.instance.settings,

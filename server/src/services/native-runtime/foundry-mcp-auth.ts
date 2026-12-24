@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AgentApiKeyScope } from "@paperclipai/shared";
+import { resolveDeploymentMode } from "../../config-file.js";
 import { forbidden } from "../../errors.js";
 import { resolvePaperclipInstanceId } from "../../home-paths.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -65,7 +66,7 @@ function resolveFoundryMcpMasterSecret(): string | null {
   if (
     process.env.NODE_ENV === "test" ||
     process.env.VITEST ||
-    process.env.PAPERCLIP_DEPLOYMENT_MODE === "local_trusted"
+    resolveDeploymentMode() === "local_trusted"
   ) {
     return EPHEMERAL_TEST_SECRET;
   }
