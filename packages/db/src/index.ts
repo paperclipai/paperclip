@@ -85,3 +85,4 @@ export {
   type ProcessDatabasePoolBudgetSource,
 } from "./pool-budget.js";
 export { databaseStatementCount, recordDatabaseStatement } from "./statement-count.js";
+export { drizzleOnPostgresClient } from "./drizzle-on-client.js";

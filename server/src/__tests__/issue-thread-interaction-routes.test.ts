@@ -186,6 +186,14 @@ vi.mock("../services/trust-preset-resolver.js", async (importOriginal) => {
   };
 });
 
+vi.mock("../services/low-trust-privacy.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/low-trust-privacy.js")>();
+  return {
+    ...actual,
+    assertLowTrustTaskWriteAllowed: vi.fn(async () => undefined),
+  };
+});
+
 function registerModuleMocks() {
   vi.doMock("../services/conversation-decision-receipts.js", () => ({
     conversationDecisionReceiptsService: () => mockDecisionReceipts,

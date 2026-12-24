@@ -13,12 +13,13 @@ import type { NativeExecutionContext } from "./native-execution-context.js";
 import {
   RemoteRunnerRecoveryError,
   attachRemoteRunnerRecoveryDiagnostic,
-  describeExitedRemoteRunner,
-  describeExitedRemoteRunnerReason,
   diagnosticMatchesSettledRunnerExit,
+  formatStoppedPluginTaskCompletionDiagnostic,
+  formatStoppedPluginTaskStatus,
   readRemoteRunnerRecoveryError,
+  readStoppedPluginTaskCompletionDiagnostic,
+  readStoppedPluginTaskDiagnostics,
   runnerStateMatchesSettledExitPolicy,
-  type RemoteRunnerRecoveryDiagnostic,
   type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 
@@ -29,21 +30,6 @@ import {
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
 
-type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
-
-function describeStoppedPluginRunnerTask(
-  status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
-  durableState: PluginRunnerExitedStateRead,
-): string {
-  return [
-    "== plugin task status",
-    `phase=${status.phase}`,
-    `exitCode=${status.exitCode ?? "unreported"}`,
-    `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
-    `durableState=${durableState}`,
-  ].join("\n");
-}
-
 async function createStoppedPluginRunnerTaskError(
   task: (operation: unknown) => Promise<unknown>,
   identity: unknown,
@@ -52,34 +38,21 @@ async function createStoppedPluginRunnerTaskError(
   settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<unknown> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
-  let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
-  let durableState: PluginRunnerExitedStateRead = "not_retained";
-  let readStateRecord: Record<string, unknown> | undefined;
-  if (status.sessionStateAvailable === true && operation.kind === "read_state") {
-    try {
-      const result = environmentTaskResultSchema.parse(await task(operation));
-      if (result.kind !== "state") {
-        durableState = "not_state";
-      } else if (!pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
-        durableState = "identity_mismatch";
-      } else {
-        durableState = "read";
-        readStateRecord = result.state;
-        exitedDiagnostics = {
-          ...describeExitedRemoteRunner(result.state),
-          ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
-        };
-      }
-    } catch {
-      // Best-effort diagnostics: keep process_not_running even if state read fails.
-      durableState = "read_failed";
-    }
-  }
+  const { durableState, readStateRecord, exitedDiagnostics } =
+    operation.kind === "read_state"
+      ? await readStoppedPluginTaskDiagnostics({
+          status,
+          readState: () => task(operation),
+          parseStateResult: (raw) => environmentTaskResultSchema.parse(raw),
+          matchesIdentity: (state) => pluginRunnerStateMatchesIdentity(state, operation.identity),
+          redact: redactSensitiveText,
+        })
+      : { durableState: "not_retained" as const, readStateRecord: undefined, exitedDiagnostics: {} };
   const error = new RemoteRunnerRecoveryError({
     stage: "process_verification",
     reason: "process_not_running",
     ...exitedDiagnostics,
-    runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
+    runnerExitEvidence: formatStoppedPluginTaskStatus(status, durableState),
   });
   if (
     settledExitPolicy &&
@@ -246,7 +219,7 @@ export function createPluginRunnerTaskOwner(input: {
   });
   void submitAccepted.catch(() => undefined);
   if (launched) markSubmitAccepted();
-  let confirmStopped: (code: number, error?: Error) => void = () => {};
+  let confirmStopped: (code: number, error?: Error, diagnostic?: string) => void = () => {};
   let stoppedState: Extract<PluginEnvironmentTaskResult, { kind: "status" }> | undefined;
   let completed = false;
   let retiredBeforeClaim = false;
@@ -374,7 +347,21 @@ export function createPluginRunnerTaskOwner(input: {
   const recordStatusState = (state: Extract<PluginEnvironmentTaskResult, { kind: "status" }>) => {
     if (state.executionStopped === true && !stoppedState) {
       stoppedState = state;
-      confirmStopped(state.exitCode ?? (state.phase === "completed" ? 0 : 1));
+      const code = state.exitCode ?? (state.phase === "completed" ? 0 : 1);
+      const identity = submitted ? preparedIdentity : input.priorIdentity ?? preparedIdentity;
+      if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && identity && (state.phase !== "completed" || code !== 0)) {
+        return readStoppedPluginTaskCompletionDiagnostic({
+          status: state,
+          readState: () => call({ kind: "read_state", identity, ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}) }),
+          parseStateResult: (raw: unknown) => environmentTaskResultSchema.safeParse(raw).data ?? null,
+          matchesIdentity: (durableState: Record<string, unknown>) => pluginRunnerStateMatchesIdentity(durableState, { ...identity }),
+          redact: redactSensitiveText,
+        }).then((diagnostic) => {
+          confirmStopped(code, undefined, diagnostic);
+          return state;
+        });
+      }
+      confirmStopped(code, undefined, formatStoppedPluginTaskCompletionDiagnostic({ status: state, exitedDiagnostics: {}, durableState: "not_retained", redact: redactSensitiveText }));
     }
     return state;
   };
@@ -444,11 +431,11 @@ export function createPluginRunnerTaskOwner(input: {
     const child: RunnerProcessHandle["child"] = { exitCode: null, signalCode: null,
       kill: () => { stopRequested = true; if (!stoppedState && !detached) void stopAndConfirm().catch(rejectFailure); return true; } };
     const completion = new Promise<Awaited<RunnerProcessHandle["completion"]>>(resolve => {
-      confirmStopped = (code, error) => {
+      confirmStopped = (code, error, diagnostic) => {
         if (child.exitCode !== null) return;
         child.exitCode = code;
         failReady(error ?? new Error("Plugin Runner stopped before connection"));
-        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? "" });
+        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? diagnostic ?? "" });
       };
     });
     const deadline = Date.now() + RELAUNCH_TICKET_TTL_MS;
@@ -520,11 +507,11 @@ export function createPluginRunnerTaskOwner(input: {
         return true;
       } };
     const completion = new Promise<Awaited<RunnerProcessHandle["completion"]>>(resolve => {
-      confirmStopped = (code, error) => {
+      confirmStopped = (code, error, diagnostic) => {
         if (child.exitCode !== null) return;
         child.exitCode = code;
         failReady(error ?? new Error("Plugin Runner stopped before connection"));
-        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? "" });
+        resolve({ code, signal: null, stdout: "", stderr: error?.message ?? diagnostic ?? "" });
       };
     });
     void (async () => {

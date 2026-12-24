@@ -1156,6 +1156,8 @@ export const updateIssueSchema = objectWithoutDefaults(
     interrupt: z.boolean().optional(),
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
+    /** Opt-in when transitioning visibility from private to open to also publish manageable private subtasks. */
+    cascadePrivateSubtasks: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
   });
 

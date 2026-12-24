@@ -233,6 +233,9 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 //    the run env like any non-prefixed binding.
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
   "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR",
+  "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT", "ENV", "CDPATH",
   CONFIGURED_ENVIRONMENT_KEYS,
   "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
   "PAPERCLIP_RUNNER_NETWORK_ACCESS",
@@ -257,7 +260,7 @@ export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
   "PAPERCLIP_GIT_TOKEN",
 ]);
 
-function stripForbiddenEnvBindings(
+export function stripForbiddenEnvBindings(
   envValue: unknown,
   managedGitHubCredentials = false,
 ): Record<string, unknown> | null {

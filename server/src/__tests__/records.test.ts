@@ -3386,7 +3386,8 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .expect(403);
 
     // Grant direct agent permissions on support/plain-requests (even with canManageSchema: true)
-    // and direct read-only on ops/readonly; also grant standard seoAgent read on support/plain-requests
+    // and direct read-only on ops/readonly. Do NOT grant standard seoAgent read on support/plain-requests
+    // yet, because standard-trust readers lock low-trust writes (tested in U2/S8/S9).
     await request(app)
       .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
       .set("x-test-user-id", ownerUserId)
@@ -3401,15 +3402,6 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
             canUpdate: true,
             canDelete: false,
             canManageSchema: true,
-          },
-          {
-            principalType: "agent",
-            principalId: seoAgentId,
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: true,
-            canManageSchema: false,
           },
         ],
       })
@@ -3582,7 +3574,9 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .expect(201);
     const quarantinedAssetId = uploadRes.body.attachment.assetId as string;
 
-    // Boundary-checked record_issue_links: out-of-boundary issue rejected, in-boundary allowed
+    // Boundary-checked record_issue_links: out-of-boundary issue rejected (404),
+    // open in-boundary issue rejected (403 low_trust_mixed_trust_write_blocked);
+    // human can still link the open issue with a note to verify quarantine redaction below.
     await request(app)
       .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues`)
       .set("authorization", `Bearer ${lowTrustToken}`)
@@ -3592,6 +3586,18 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues`)
       .set("authorization", `Bearer ${lowTrustToken}`)
       .send({ issueId: inBoundaryIssue!.id, relationship: "origin", note: "Untrusted link note" })
+      .expect(403);
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: inBoundaryIssue!.id, relationship: "origin", note: "Untrusted link note" })
+      .expect(200);
+
+    // Additional low-trust document update performed before granting standard-trust reader access
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${quarantinedRecordId}/document`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ body: "Second untrusted body" })
       .expect(200);
 
     // Boundary-checked record_relations: linking to ungranted DB or read-only DB is blocked
@@ -3612,6 +3618,36 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/relations`)
       .set("x-test-user-id", ownerUserId)
       .send({ column: "open_ref", targetRecords: [openRecRes.body.id] })
+      .expect(200);
+
+    // Now grant standard seoAgent read/write on support/plain-requests so we can verify
+    // cross-trust redaction and promotion behavior on already-written quarantined records.
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: seoAgentId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+        ],
+      })
       .expect(200);
 
     // 5. Higher-trust (standard) agent reads quarantined record -> untrusted fields/body/files/keys/externalRef/notes redacted, typed kept
@@ -3752,11 +3788,6 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
     expect(redactedActivity[0]?.details).toMatchObject({ redacted: true });
 
     // Document restore response redacts BOTH record.document.body AND sibling document.body
-    await request(app)
-      .put(`/api/companies/${companyId}/records/${quarantinedRecordId}/document`)
-      .set("authorization", `Bearer ${lowTrustToken}`)
-      .send({ body: "Second untrusted body" })
-      .expect(200);
     const revsBeforeRestore = await request(app)
       .get(`/api/companies/${companyId}/records/${quarantinedRecordId}/document/revisions`)
       .set("authorization", `Bearer ${seoAgentToken}`)
@@ -3908,6 +3939,25 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
     expect(bufferedReviewEvents).toHaveLength(0);
 
     // Null-objectType externalRef upsert by higher-trust agent rejects with 409 instead of creating duplicate rows
+    // Temporarily remove standard-trust reader so low-trust agent can create the quarantined record, then restore.
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
     const lowTrustNullObjExtRes = await request(app)
       .post(`/api/companies/${companyId}/record-databases/${supportDbId}/records`)
       .set("authorization", `Bearer ${lowTrustToken}`)
@@ -3916,6 +3966,33 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
         externalRef: { provider: "plain", externalId: "thread-null-obj-1" },
       })
       .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: seoAgentId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
     const dupUpsertRes = await request(app)
       .post(`/api/companies/${companyId}/record-databases/${supportDbId}/records/upsert`)
       .set("authorization", `Bearer ${seoAgentToken}`)
@@ -4249,9 +4326,48 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       disposition: "promoted",
     });
 
-    // Unlinking an issue by a low-trust agent re-quarantines a previously promoted record
+    // Unlinking a private low-trust issue by a low-trust agent (once standard-trust reader is removed)
+    // re-quarantines a previously promoted record
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("support/plain-requests")}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+    const privateUnlinkIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: privateUnlinkIssueId,
+      companyId,
+      projectId: boundaryProject!.id,
+      title: "Private unlinkable issue",
+      status: "todo",
+      priority: "medium",
+      visibility: "private",
+      privacyRootIssueId: privateUnlinkIssueId,
+      assigneeAgentId: lowTrustAgent!.id,
+      createdByUserId: ownerUserId,
+      responsibleUserId: ownerUserId,
+      identifier: `${issuePrefix}-LT3`,
+    });
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: privateUnlinkIssueId, relationship: "related" })
+      .expect(200);
     const unlinkedRes = await request(app)
-      .delete(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues/${inBoundaryIssue!.id}`)
+      .delete(`/api/companies/${companyId}/records/${quarantinedRecordId}/issues/${privateUnlinkIssueId}`)
       .set("authorization", `Bearer ${lowTrustToken}`)
       .expect(200);
     expect(unlinkedRes.body.sourceTrust).toMatchObject({
@@ -4527,5 +4643,397 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
     const csvContent = entries.get("Vendor Docs.csv") ?? "";
     expect(csvContent).toContain("public-brochure.txt");
     expect(csvContent).not.toContain("secret-pricing.txt");
+  });
+
+  it("enforces state-based low-trust DB write lock, write-lock warnings, role checks, and issue-link privacy (U2, S8, S9, S10)", async () => {
+    const app = createAttachmentTestApp();
+    const issuePrefix = `WL${randomUUID().slice(0, 4).toUpperCase()}`;
+
+    const standardToken = `pcp_std_wl_${randomUUID()}`;
+    const [standardAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Standard Reviewer",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
+      })
+      .returning();
+    await db.insert(agentApiKeys).values({
+      companyId,
+      agentId: standardAgent!.id,
+      name: "standard-wl-key",
+      keyHash: sha256(standardToken),
+      responsibleUserId: ownerUserId,
+    });
+
+    const [supportProject] = await db
+      .insert(projects)
+      .values({ companyId, name: "Support Intake Project" })
+      .returning();
+
+    const lowTrustToken = `pcp_lt_wl_${randomUUID()}`;
+    const [lowTrustAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Intake Bot",
+        role: "general",
+        status: "idle",
+        adapterType: "process",
+        permissions: {
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId,
+              projectIds: [supportProject!.id],
+            },
+          },
+        },
+      })
+      .returning();
+    await db.insert(agentApiKeys).values({
+      companyId,
+      agentId: lowTrustAgent!.id,
+      name: "low-trust-wl-key",
+      keyHash: sha256(lowTrustToken),
+      responsibleUserId: ownerUserId,
+    });
+
+    // U2: Open KB DB with explicit canRead (+ even canCreate) allows read, blocks low-trust writes;
+    // restricted support/intake DB with only low-trust agent allows writes.
+    const kbDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "kb/company-docs",
+        name: "Company KB",
+        accessMode: "company_open",
+      })
+      .expect(201);
+    const kbRecRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("kb/company-docs")}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Refund Policy" })
+      .expect(201);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${encodeURIComponent("kb/company-docs")}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "company_open",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
+    const kbGetByLowTrust = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${encodeURIComponent("kb/company-docs")}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .expect(200);
+    expect(kbGetByLowTrust.body.effectivePermissions).toEqual({
+      read: true,
+      create: false,
+      update: false,
+      delete: false,
+      manage_schema: false,
+    });
+
+    const kbReadRec = await request(app)
+      .get(`/api/companies/${companyId}/records/${kbRecRes.body.id}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .expect(200);
+    expect(kbReadRec.body.title).toBe("Refund Policy");
+
+    const kbBlockedCreate = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${encodeURIComponent("kb/company-docs")}/records`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Injected KB Entry" })
+      .expect(403);
+    expect(kbBlockedCreate.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    const kbBlockedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${kbRecRes.body.id}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Tampered KB Entry" })
+      .expect(403);
+    expect(kbBlockedPatch.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // Restricted support/intake DB
+    const intakeDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "support/intake",
+        name: "Support Intake",
+        accessMode: "restricted",
+      })
+      .expect(201);
+    const intakeDbId = intakeDbRes.body.id as string;
+
+    const initialIntakePerms = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${intakeDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    expect(initialIntakePerms.body.lowTrustWriteLockWarning).toEqual({
+      affectedLowTrustAgentIds: [lowTrustAgent!.id],
+      affectedLowTrustAgentNames: ["Intake Bot"],
+      blockedByStandardTrustReaders: false,
+    });
+
+    const intakeRec1 = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${intakeDbId}/records`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Customer Ticket #1" })
+      .expect(201);
+    const intakeRec1Id = intakeRec1.body.id as string;
+
+    // S8: Human-only role ("member") allows low-trust writes; non-human roles ("*", "agent", "engineer") block them.
+    const memberRolePerms = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${intakeDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+          {
+            principalType: "role",
+            principalId: "member",
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    expect(memberRolePerms.body.lowTrustWriteLockWarning).toEqual({
+      affectedLowTrustAgentIds: [lowTrustAgent!.id],
+      affectedLowTrustAgentNames: ["Intake Bot"],
+      blockedByStandardTrustReaders: false,
+    });
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${intakeDbId}/records`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Allowed with human-only member role" })
+      .expect(201);
+
+    for (const nonHumanRole of ["*", "agent", "engineer"]) {
+      const rolePermsRes = await request(app)
+        .put(`/api/companies/${companyId}/record-databases/${intakeDbId}/permissions`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          accessMode: "restricted",
+          permissions: [
+            {
+              principalType: "agent",
+              principalId: lowTrustAgent!.id,
+              canRead: true,
+              canCreate: true,
+              canUpdate: true,
+              canDelete: true,
+              canManageSchema: false,
+            },
+            {
+              principalType: "role",
+              principalId: nonHumanRole,
+              canRead: true,
+              canCreate: false,
+              canUpdate: false,
+              canDelete: false,
+              canManageSchema: false,
+            },
+          ],
+        })
+        .expect(200);
+      expect(rolePermsRes.body.lowTrustWriteLockWarning).toEqual({
+        affectedLowTrustAgentIds: [lowTrustAgent!.id],
+        affectedLowTrustAgentNames: ["Intake Bot"],
+        blockedByStandardTrustReaders: true,
+      });
+
+      const blockedByRole = await request(app)
+        .post(`/api/companies/${companyId}/record-databases/${intakeDbId}/records`)
+        .set("authorization", `Bearer ${lowTrustToken}`)
+        .send({ title: `Blocked by role ${nonHumanRole}` })
+        .expect(403);
+      expect(blockedByRole.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+    }
+
+    // S9: Restore restricted DB to low-trust only, verify GET /permissions warning before & after granting standard-trust agent canRead
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${intakeDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+
+    const getPermsBefore = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${intakeDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(getPermsBefore.body.lowTrustWriteLockWarning).toEqual({
+      affectedLowTrustAgentIds: [lowTrustAgent!.id],
+      affectedLowTrustAgentNames: ["Intake Bot"],
+      blockedByStandardTrustReaders: false,
+    });
+
+    // S10: Low-trust agent blocked from record_issue_links to open task, allowed on private low-trust-only task
+    const [openTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        projectId: supportProject!.id,
+        title: "Open Triage Issue",
+        status: "todo",
+        priority: "medium",
+        visibility: "open",
+        identifier: `${issuePrefix}-1`,
+      })
+      .returning();
+
+    const privateTaskId = randomUUID();
+    await db.insert(issues).values({
+      id: privateTaskId,
+      companyId,
+      projectId: supportProject!.id,
+      title: "Private Intake Issue",
+      status: "todo",
+      priority: "medium",
+      visibility: "private",
+      privacyRootIssueId: privateTaskId,
+      assigneeAgentId: lowTrustAgent!.id,
+      createdByUserId: ownerUserId,
+      responsibleUserId: ownerUserId,
+      identifier: `${issuePrefix}-2`,
+    });
+
+    const blockedOpenLink = await request(app)
+      .post(`/api/companies/${companyId}/records/${intakeRec1Id}/issues`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ issueId: openTask!.id, relationship: "related" })
+      .expect(403);
+    expect(blockedOpenLink.body.code).toBe("low_trust_mixed_trust_write_blocked");
+
+    const blockedOpenLinkOnCreate = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${intakeDbId}/records`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Record linking open task", issueIds: [openTask!.id] })
+      .expect(403);
+    expect(blockedOpenLinkOnCreate.body.code).toBe("low_trust_mixed_trust_write_blocked");
+
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${intakeRec1Id}/issues`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ issueId: privateTaskId, relationship: "origin" })
+      .expect(200);
+
+    // Now grant standard-trust agent canRead on support/intake -> immediately locks low-trust writes
+    const grantedStdPerms = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${intakeDbId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: false,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    expect(grantedStdPerms.body.lowTrustWriteLockWarning).toEqual({
+      affectedLowTrustAgentIds: [lowTrustAgent!.id],
+      affectedLowTrustAgentNames: ["Intake Bot"],
+      blockedByStandardTrustReaders: true,
+    });
+
+    const lockedCreate = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${intakeDbId}/records`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Blocked after standard reader added" })
+      .expect(403);
+    expect(lockedCreate.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    const lockedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${intakeRec1Id}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ title: "Blocked patch" })
+      .expect(403);
+    expect(lockedPatch.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
+
+    // Low-trust agent still retains read access, and hydrated effectivePermissions advertises writes as false
+    const lockedReadRec = await request(app)
+      .get(`/api/companies/${companyId}/records/${intakeRec1Id}`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .expect(200);
+    expect(lockedReadRec.body.effectivePermissions).toEqual({
+      read: true,
+      create: false,
+      update: false,
+      delete: false,
+      manage_schema: false,
+    });
   });
 });

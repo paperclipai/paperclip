@@ -203,7 +203,6 @@ export function Agents() {
     orgTreeQuery,
     builtInAgentsEnabled,
     builtInAgents,
-    environmentsEnabled,
     environments,
     environmentCapabilities,
     instanceDefaultEnvironmentId,
@@ -306,8 +305,8 @@ export function Agents() {
 
   const filtered = filterAgents(agents ?? [], tab, builtInAgentIds).filter(rosterFilters.matches);
   const filteredOrg = filterOrgTree(orgTree ?? [], tab, builtInAgentIds, rosterFilters.activeCount ? new Set(filtered.map(agent => agent.id)) : undefined);
-  const environmentDataLoading = environmentsEnabled && environments === undefined;
-  const showEnvironmentColumn = environmentsEnabled && (environments === undefined || environments.length > 1);
+  const environmentDataLoading = environments === undefined;
+  const showEnvironmentColumn = environments === undefined || environments.length > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor

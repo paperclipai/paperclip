@@ -27,7 +27,7 @@ import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
 import { WorkspaceBaseRefRecoveryProvider } from "../components/WorkspaceBaseRefRecovery";
 import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
 import { isLockedIssueStub, LockedIssueChip } from "@/components/LockedIssueChip";
-import { canManageIssuePrivacy } from "../lib/issuePrivacy";
+import { canManageIssuePrivacy, currentBoardAccessQueryOptions } from "../lib/issuePrivacy";
 import { TextAttachmentContext } from "../context/TextAttachmentContext";
 import { TaskRecordPanelContext } from "../context/TaskRecordPanelContext";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "../context/TaskPanelPeekContext";
@@ -67,7 +67,7 @@ const LazyEmailTaskActivity = lazy(() =>
   })),
 );
 import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task-chat/scroll-navigation";
-import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { TrialBlockedBannerSlot } from "@/components/TrialBlockedBannerSlot";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -4285,11 +4285,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     // Opening a task seeds it but never moves an existing row to the top.
     recordRecentTask(loadedIssue, currentUserId);
   }, [canTrackRecents, loadedIssue, currentUserId, postPaintReady]);
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-    enabled: !!session?.user?.id,
-  });
+  const { data: boardAccess } = useQuery(
+    currentBoardAccessQueryOptions({ enabled: !!session?.user?.id }),
+  );
   const canManageTreeControl = Boolean(
     selectedCompanyId && boardAccess?.companyIds?.includes(selectedCompanyId),
   );
@@ -9668,8 +9666,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           />
                         </Suspense>
                       ) : null}
-                      {cloudTrial.llmBlocked ? (
-                        <CloudTrialBlockedBanner
+                      {cloudTrial.llmBlocked && (issue?.companyId ?? selectedCompanyId) ? (
+                        <TrialBlockedBannerSlot
+                          companyId={issue?.companyId ?? selectedCompanyId ?? ""}
+                          companyPrefix={
+                            companies.find((c) => c.id === (issue?.companyId ?? selectedCompanyId))
+                              ?.issuePrefix ?? null
+                          }
                           gateReason={cloudTrial.gateReason}
                           heldIssues={cloudTrial.heldIssues}
                           canMigrate={cloudTrial.status?.canMigrate !== false}

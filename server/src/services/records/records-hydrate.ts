@@ -35,11 +35,13 @@ import {
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { authorizationService, issueReadSqlCondition } from "../authorization.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { prepareDocumentRevisionStorageInTx } from "../document-revision-delta.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
   evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   mapDocumentSummary,
@@ -52,6 +54,7 @@ import { loadBatchHydratedRelations } from "./records-batch-hydrate-loaders.js";
 import { appendRecordChangeInTx } from "./records-history.js";
 import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import {
+  isLowTrustRecordActor,
   redactQuarantinedCompanyRecord,
   redactQuarantinedCompanyRecordDetail,
   resolveRecordWriteSourceTrust,
@@ -445,9 +448,11 @@ export async function hydrateCompanyRecordDetailInTx(params: {
 
   const effectivePermissions =
     database.accessMode && permRows
-      ? evaluateEffectivePermissions(
+      ? await evaluateEffectivePermissionsForActor(
+          tx,
           actor,
           {
+            companyId,
             accessMode: database.accessMode,
             createdByUserId: database.createdByUserId ?? null,
           },
@@ -762,6 +767,15 @@ export async function linkIssuesToRecordInTx(params: {
 
   for (const item of items) {
     const issue = await resolveIssueInCompanyOrThrow(tx, companyId, item.issueRef, actor);
+    if (actor) {
+      await assertLowTrustTaskWriteAllowed(
+        tx,
+        companyId,
+        { id: issue.id, companyId: issue.companyId },
+        toAuthorizationActorForRecords(actor, companyId),
+        { forceLowTrustWriter: isLowTrustRecordActor(actor) },
+      );
+    }
     const relationship = item.relationship ?? "related";
     const note = item.note ?? null;
 
@@ -916,6 +930,15 @@ export async function unlinkIssueFromRecordInTx(params: {
   await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
+  if (actor) {
+    await assertLowTrustTaskWriteAllowed(
+      tx,
+      companyId,
+      { id: issue.id, companyId: issue.companyId },
+      toAuthorizationActorForRecords(actor, companyId),
+      { forceLowTrustWriter: isLowTrustRecordActor(actor) },
+    );
+  }
   const deleted = await tx
     .delete(recordIssueLinks)
     .where(

@@ -45,7 +45,7 @@ test.describe("Board send file consent and batch tracking", () => {
       );
       const storageKey = `paperclip:board-send:v2:${JSON.stringify([session.user.id, seed.companyId, issue.id, endpointId, conversationId])}`;
       await page.route("**/api/instance/settings/experimental", (route) =>
-        fulfill(route, { enableChatConnectors: true }),
+        fulfill(route, { enableChatConnectors: true, enableMicrosoftTeamsBot: true }),
       );
       await page.route(`**/api/issues/${issue.id}/chat-binding`, (route) =>
         fulfill(route, {
@@ -341,7 +341,7 @@ test.describe("Board send file consent and batch tracking", () => {
         releaseResend = resolve;
       });
       await page.route("**/api/instance/settings/experimental", (route) =>
-        fulfill(route, { enableChatConnectors: true }),
+        fulfill(route, { enableChatConnectors: true, enableMicrosoftTeamsBot: true }),
       );
       await page.route(`**/api/issues/${issue.id}/chat-binding`, (route) =>
         fulfill(route, {

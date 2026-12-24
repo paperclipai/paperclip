@@ -134,7 +134,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
               throw conflict("Verify the Speko connection before finishing setup");
             }
           } else {
-            if (!["slack", "github", "telegram"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
+            if (!["slack", "github", "telegram", "microsoft-teams"].includes(endpoint.provider) || !endpoint.setup.webhookVerifiedAt || !endpoint.providerAccountId) {
               throw conflict("Verify the connection before finishing setup");
             }
             const linked = await findAuthorizedIdentityLink(endpoint, finishOptions!.optionalSlackTestForUser);

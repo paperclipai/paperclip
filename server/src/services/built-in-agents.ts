@@ -2055,7 +2055,16 @@ async function retireRemovedBuiltInRoutines(db: Db) {
   return routineIds.length;
 }
 
-export async function reconcileBuiltInAgentsOnStartup(db: Db) {
+export async function reconcileBuiltInAgentsOnStartup(
+  db: Db,
+  options: {
+    /**
+     * Companies this pass leaves alone, such as a Cloud warm standby's own
+     * company, whose skills its standby seed refreshes without storage.
+     */
+    skipCompany?: (companyId: string) => boolean;
+  } = {},
+) {
   const svc = builtInAgentService(db);
   const skills = companySkillService(db);
   try {
@@ -2073,6 +2082,7 @@ export async function reconcileBuiltInAgentsOnStartup(db: Db) {
   // problem) can no longer abort reconciliation for every company after it.
   let companyFailures = 0;
   for (const company of companyRows) {
+    if (options.skipCompany?.(company.id)) continue;
     try {
       await skills.syncBundledSkills(company.id);
       const result = await svc.autoProvisionBundledAgents(company.id);

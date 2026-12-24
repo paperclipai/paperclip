@@ -194,12 +194,13 @@ export function findEnvironmentProviderUnavailableError(error: unknown): Environ
 }
 
 const UPSTREAM_TRANSIENT_HTTP_MESSAGE_RE = /^Request failed with status code (50[234])\b/i;
+const UPSTREAM_TRANSIENT_TIMEOUT_MESSAGE_RE = /^(?:timeout of \d+ms exceeded|request timed? ?out)\b|\b(?:ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)\b/i;
 
 /**
  * Find a plugin/sandbox JsonRpcCallError carrying a transient upstream HTTP
  * status (structured `data.httpStatus`/`statusCode`/`status`, validated acquire
- * envelope, or an upstream HTTP client 502/503/504 status message) outside of
- * `acquireLease`.
+ * envelope, or an upstream HTTP client 502/503/504 status message), retryable
+ * structured error code, or RPC/upstream timeout outside of `acquireLease`.
  */
 export function findTransientEnvironmentRpcUnavailableError(error: unknown): EnvironmentProviderUnavailableError | null {
   for (let cause = error, depth = 0; cause && depth < 4; cause = own(cause, "cause"), depth++) {
@@ -216,6 +217,24 @@ export function findTransientEnvironmentRpcUnavailableError(error: unknown): Env
         environmentName: "environment",
         driver: "environment",
         evidence: { httpStatus: structuredStatus },
+        cause,
+      });
+    }
+    const structuredErrorCode = envelope?.errorCode
+      ?? (typeof data?.errorCode === "string" ? data.errorCode : undefined);
+    if (structuredErrorCode !== undefined && isRetryableEnvironmentErrorCode(structuredErrorCode)) {
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { errorCode: structuredErrorCode },
+        cause,
+      });
+    }
+    if (cause.code === PLUGIN_RPC_ERROR_CODES.TIMEOUT || UPSTREAM_TRANSIENT_TIMEOUT_MESSAGE_RE.test(cause.message)) {
+      return new EnvironmentProviderUnavailableError({
+        environmentName: "environment",
+        driver: "environment",
+        evidence: { acquisitionTimedOut: true },
         cause,
       });
     }

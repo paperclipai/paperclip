@@ -345,6 +345,7 @@ export function createChatChannelHarness() {
         | "githubWebhookResponseBudgetMs"
         | "publicationTransportPreparationBarrier"
         | "renderSlackAvatar"
+        | "renderTeamsAvatar"
         | "slackManaged"
         | "publicBaseUrl"
         | "webhookPublicBaseUrl"
