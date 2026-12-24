@@ -1210,6 +1210,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
   let acceptedRunId: string | null = null;
   let waitResumeAttempts = 0;
   const MAX_WAIT_RESUME_ATTEMPTS = 8;
+  const MAX_WAIT_RESUME_BACKOFF_MS = 8_000;
 
   const reportDispatch = () => {
     if (dispatchReported) return;
@@ -1545,8 +1546,11 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
 
       if (canResumeWait && waitResumeAttempts < MAX_WAIT_RESUME_ATTEMPTS) {
         waitResumeAttempts++;
-        const exponentialMs = Math.min(1_000 * 2 ** (waitResumeAttempts - 1), 8_000);
-        const backoffMs = Math.max(exponentialMs, gatewayRetryAfterMs);
+        const exponentialMs = Math.min(1_000 * 2 ** (waitResumeAttempts - 1), MAX_WAIT_RESUME_BACKOFF_MS);
+        const backoffMs = Math.min(
+          Math.max(exponentialMs, gatewayRetryAfterMs),
+          MAX_WAIT_RESUME_BACKOFF_MS,
+        );
         await ctx.onLog(
           "stdout",
           `[openclaw-gateway] gateway restart interrupted agent.wait; re-attaching to run ${acceptedRunId} (attempt ${waitResumeAttempts}/${MAX_WAIT_RESUME_ATTEMPTS}) after ${backoffMs}ms: ${message}\n`,
