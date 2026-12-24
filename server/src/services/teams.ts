@@ -411,7 +411,12 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
     async listTeams(
       companyId: string,
       actor: AuthorizationActor,
-      opts?: { includeArchived?: boolean; breakGlass?: boolean },
+      opts?: {
+        includeArchived?: boolean;
+        breakGlass?: boolean;
+        subjectType?: TeamMemberSubjectType;
+        subjectId?: string;
+      },
     ): Promise<Team[]> {
       const includeArchived = opts?.includeArchived === true;
       const breakGlass = opts?.breakGlass === true;
@@ -462,7 +467,36 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         }
       }
 
-      return enrichTeams(companyId, visibleRows, actor, breakGlassIds);
+      let filteredRows = visibleRows;
+      let subjectRoleByTeam: Map<string, TeamMemberRole> | null = null;
+      if (opts?.subjectType && opts?.subjectId) {
+        if (filteredRows.length === 0) return [];
+        const visibleIds = filteredRows.map((row) => row.id);
+        const memberRows = await db
+          .select({
+            teamId: teamMembers.teamId,
+            role: teamMembers.role,
+          })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              inUuidArray(teamMembers.teamId, visibleIds),
+              eq(teamMembers.subjectType, opts.subjectType),
+              eq(teamMembers.subjectId, opts.subjectId),
+            ),
+          );
+        if (memberRows.length === 0) return [];
+        subjectRoleByTeam = new Map(memberRows.map((row) => [row.teamId, row.role]));
+        filteredRows = filteredRows.filter((row) => subjectRoleByTeam!.has(row.id));
+      }
+
+      const enriched = await enrichTeams(companyId, filteredRows, actor, breakGlassIds);
+      if (!subjectRoleByTeam) return enriched;
+      return enriched.map((team) => ({
+        ...team,
+        subjectRole: subjectRoleByTeam!.get(team.id) ?? null,
+      }));
     },
 
     async getTeam(
