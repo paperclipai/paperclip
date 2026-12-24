@@ -49,6 +49,11 @@ import type {
 } from "@paperclipai/shared";
 import { toolPolicyConditionsSchema } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
+import {
+  assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies,
+  assertAgentCannotMutateRestrictivePolicy,
+  assertAgentReorderDoesNotRelaxRestrictivePolicies,
+} from "./tool-access/agent-policy-relaxation-guard.js";
 import { isUniqueViolation } from "../db-errors.js";
 import {
   effectiveToolProfileBindings,
@@ -1670,6 +1675,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           receivedPolicyCount: uniquePolicyIds.length,
         });
       }
+      assertAgentReorderDoesNotRelaxRestrictivePolicies(
+        uniquePolicyIds.map((id) => byId.get(id)!),
+        managementContext,
+      );
 
       const now = new Date();
       await tx.execute(sql`UPDATE tool_policies
@@ -1737,6 +1746,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ) {
     assertSupportedGenericPolicyShape(body.policyType, body.conditions ?? null, body.config ?? null);
     await managementContext?.reauthorize();
+    await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(db, {
+      companyId,
+      policyType: body.policyType,
+      enabled: body.enabled ?? true,
+      priority: body.priority ?? 100,
+      selectors: body.selectors ?? {},
+      managementContext,
+      actor,
+    });
     const now = new Date();
     const [policy] = await db
       .insert(toolPolicies)
@@ -1766,11 +1784,21 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     managementContext?: ConnectionManagementContext;
   }) {
     const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
+    await input.managementContext?.reauthorize();
+    assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
     const nextPolicyType = input.body.policyType ?? existing.policyType;
     const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
     const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
     assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
-    await input.managementContext?.reauthorize();
+    await assertAgentAllowPolicyDoesNotPrecedeRestrictivePolicies(db, {
+      companyId: input.companyId,
+      policyType: nextPolicyType,
+      enabled: input.body.enabled ?? existing.enabled,
+      priority: input.body.priority ?? existing.priority,
+      selectors: input.body.selectors !== undefined ? (input.body.selectors ?? {}) : existing.selectors,
+      excludePolicyId: existing.id,
+      managementContext: input.managementContext,
+    });
     const now = new Date();
     const [policy] = await db
       .update(toolPolicies)
@@ -1793,6 +1821,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   async function deletePolicy(input: { companyId: string; policyId: string; managementContext?: ConnectionManagementContext }) {
     const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
     await input.managementContext?.reauthorize();
+    assertAgentCannotMutateRestrictivePolicy(existing.policyType, input.managementContext);
     const [deleted] = await db
       .delete(toolPolicies)
       .where(eq(toolPolicies.id, existing.id))
