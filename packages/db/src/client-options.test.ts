@@ -10,6 +10,7 @@ import {
   createDb,
   DEFAULT_DATABASE_APPLICATION_NAME,
   DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
+  DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
   DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
   DEFAULT_DATABASE_POOL_MAX,
   databaseClientOptionsFromEnv,
@@ -157,6 +158,33 @@ describe("databaseClientOptionsFromEnv", () => {
       connection: { application_name: "paperclip-controller-instance-lease", statement_timeout: "8000" },
     });
   });
+
+  it("parses statement and idle-in-transaction session timeout env vars including 0 to disable", () => {
+    expect(
+      databaseClientOptionsFromEnv({
+        DATABASE_STATEMENT_TIMEOUT_MS: "30000",
+        DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS: "45000",
+      }),
+    ).toEqual({
+      statementTimeoutMs: 30_000,
+      idleInTransactionSessionTimeoutMs: 45_000,
+    });
+    expect(
+      databaseClientOptionsFromEnv({
+        DATABASE_STATEMENT_TIMEOUT_MS: "0",
+        DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS: "0",
+      }),
+    ).toEqual({
+      statementTimeoutMs: 0,
+      idleInTransactionSessionTimeoutMs: 0,
+    });
+    expect(() =>
+      databaseClientOptionsFromEnv({ DATABASE_STATEMENT_TIMEOUT_MS: "-1" }),
+    ).toThrow(/DATABASE_STATEMENT_TIMEOUT_MS/);
+    expect(() =>
+      databaseClientOptionsFromEnv({ DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS: "abc" }),
+    ).toThrow(/DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS/);
+  });
 });
 
 describe("resolveDatabaseClientOptions", () => {
@@ -166,12 +194,16 @@ describe("resolveDatabaseClientOptions", () => {
       idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       connectAttemptTimeoutMs: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
+      idleInTransactionSessionTimeoutMs: DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
     });
     expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({}), {}))).toEqual({
       max: DEFAULT_DATABASE_POOL_MAX,
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       auto_select_family_attempt_timeout: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
-      connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
+      connection: {
+        application_name: DEFAULT_DATABASE_APPLICATION_NAME,
+        idle_in_transaction_session_timeout: String(DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS),
+      },
     });
   });
 
@@ -181,11 +213,15 @@ describe("resolveDatabaseClientOptions", () => {
       idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       connectAttemptTimeoutMs: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
       applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
+      idleInTransactionSessionTimeoutMs: DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
     });
     expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv(multiProcessEnv), multiProcessEnv))).toEqual({
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       auto_select_family_attempt_timeout: DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
-      connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
+      connection: {
+        application_name: DEFAULT_DATABASE_APPLICATION_NAME,
+        idle_in_transaction_session_timeout: String(DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS),
+      },
     });
   });
 
@@ -196,10 +232,20 @@ describe("resolveDatabaseClientOptions", () => {
         idleTimeoutSeconds: 0,
         connectAttemptTimeoutMs: 500,
         applicationName: "paperclip-cli",
+        idleInTransactionSessionTimeoutMs: 0,
       }),
-    ).toEqual({ maxConnections: 3, idleTimeoutSeconds: 0, connectAttemptTimeoutMs: 500, applicationName: "paperclip-cli" });
-    expect(postgresJsOptions(resolveDatabaseClientOptions({ idleTimeoutSeconds: 0 }))).toMatchObject({
+    ).toEqual({
+      maxConnections: 3,
+      idleTimeoutSeconds: 0,
+      connectAttemptTimeoutMs: 500,
+      applicationName: "paperclip-cli",
+      idleInTransactionSessionTimeoutMs: 0,
+    });
+    expect(postgresJsOptions(resolveDatabaseClientOptions({ idleTimeoutSeconds: 0, idleInTransactionSessionTimeoutMs: 0 }))).toMatchObject({
       idle_timeout: 0,
+      connection: {
+        idle_in_transaction_session_timeout: "0",
+      },
     });
   });
 });

@@ -67,10 +67,16 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
     return id;
   }
 
-  function app() {
+  function app(rateLimit?: { maxRequests?: number; windowMs?: number; maxTrackedKeys?: number }) {
     const a = express();
     a.use(express.json({ verify: (req, _res, buf) => { (req as unknown as { rawBody: Buffer }).rawBody = buf; } }));
-    a.use("/api", pluginRoutes(db, {} as never, undefined, { workerManager: { call: workerCall } } as never));
+    a.use(
+      "/api",
+      pluginRoutes(db, {} as never, undefined, {
+        workerManager: { call: workerCall },
+        ...(rateLimit ? { rateLimit } : {}),
+      } as never),
+    );
     return a;
   }
 
@@ -133,5 +139,40 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
       _truncated: true,
     });
     expect((rows[0]?.payload as { originalBytes: number }).originalBytes).toBeGreaterThan(64 * 1024);
+  });
+
+  it("does not persist delivery rows when handleWebhook rejects an unverified request", async () => {
+    const id = await seedPlugin();
+    workerCall.mockRejectedValueOnce(new Error("Invalid webhook signature"));
+    const res = await request(app())
+      .post(`/api/plugins/${id}/webhooks/hook`)
+      .set("Content-Type", "application/json")
+      .send({ event: "forged" });
+    expect(res.status).toBe(502);
+    expect(res.body).toMatchObject({ status: "failed", error: "Invalid webhook signature" });
+    expect(typeof res.body.deliveryId).toBe("string");
+    const rows = await db.select().from(pluginWebhookDeliveries);
+    expect(rows).toHaveLength(0);
+  });
+
+  it("rate limits excessive webhook traffic before invoking the worker or database", async () => {
+    const id = await seedPlugin();
+    const limitedApp = app({ maxRequests: 2, windowMs: 60_000 });
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await request(limitedApp)
+        .post(`/api/plugins/${id}/webhooks/hook`)
+        .set("Content-Type", "application/json")
+        .send({ seq: i });
+      expect(ok.status).toBe(200);
+    }
+    const limited = await request(limitedApp)
+      .post(`/api/plugins/${id}/webhooks/hook`)
+      .set("Content-Type", "application/json")
+      .send({ seq: 3 });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    expect(workerCall).toHaveBeenCalledTimes(2);
+    const rows = await db.select().from(pluginWebhookDeliveries);
+    expect(rows).toHaveLength(2);
   });
 });
