@@ -8810,15 +8810,17 @@ export function issueRoutes(
 
   function compactIssueProject(
     project: Awaited<ReturnType<typeof resolveIssueProjectAndGoal>>["project"],
+    options?: { redactGoals?: boolean },
   ) {
     if (!project) return null;
+    const redactGoals = options?.redactGoals === true;
     return {
       id: project.id,
       companyId: project.companyId,
       urlKey: project.urlKey,
-      goalId: project.goalId,
-      goalIds: project.goalIds,
-      goals: project.goals,
+      goalId: redactGoals ? null : project.goalId,
+      goalIds: redactGoals ? [] : project.goalIds,
+      goals: redactGoals ? [] : project.goals,
       name: project.name,
       description: project.description,
       visibility: project.visibility,
@@ -9270,8 +9272,10 @@ export function issueRoutes(
     const visibleWorkProducts = redactLowTrust
       ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
       : workProducts;
+    const standardTrust = await isStandardTrustRequest(db, req, issue.companyId);
     return {
       ...stripIssueClaimTokenHash(issue),
+      ...(standardTrust ? {} : { goalId: null }),
       ...visibleDocumentPayload,
       workProducts: visibleWorkProducts,
       channelPath,
@@ -9982,6 +9986,9 @@ export function issueRoutes(
     } catch (error) {
       overlappedDownstream.promise?.catch(() => {});
       throw error;
+    }
+    if (!(await isStandardTrustRequest(db, req, companyId))) {
+      result = result.map((row) => ({ ...row, goalId: null }));
     }
     if (view === "index") {
       const body = result.map((issue) =>
@@ -11669,9 +11676,16 @@ export function issueRoutes(
       relatedWork: visibleReferenceSummary,
       referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
       ...visibleDocumentPayload,
-      project: compactIssueProject(visibleProject),
+      project: compactIssueProject(visibleProject, { redactGoals: !standardTrust }),
       goal: visibleGoal ?? null,
-      mentionedProjects: visibleMentionedProjects,
+      mentionedProjects: standardTrust
+        ? visibleMentionedProjects
+        : visibleMentionedProjects.map((mentionedProject) => ({
+            ...mentionedProject,
+            goalId: null,
+            goalIds: [],
+            goals: [],
+          })),
       currentExecutionWorkspace: compactIssueExecutionWorkspace(currentExecutionWorkspace),
       workProducts: visibleWorkProducts,
       externalChannelBinding,

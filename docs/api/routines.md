@@ -51,7 +51,7 @@ POST /api/companies/{companyId}/routines
 }
 ```
 
-**Standard-trust agents can only create routines assigned to themselves.** Users can assign to any agent. Agents with `low_trust_review` or `denied` trust resolution cannot create, modify, trigger, or suggest routines (`403 Forbidden` on routine mutations, manual runs, and routine suggestion endpoints such as `POST /api/companies/{companyId}/routine-suggestions`). Similarly, non-standard trust agents receive `[]` from `GET /api/companies/{companyId}/folders` and `403 Forbidden` on routine/skill folder mutations.
+**Standard-trust agents can only create routines assigned to themselves.** Users can assign to any agent. Agents with `low_trust_review` or `denied` trust resolution cannot create, modify, trigger, or suggest routines (`403 Forbidden` on routine mutations, manual runs, `POST /api/issues/{issueId}/routine-suggestions`, and `POST /api/issues/{issueId}/automation-proposals`). Similarly, non-standard trust agents receive `[]` from `GET /api/companies/{companyId}/folders`, `404 Not Found` from `GET /api/companies/{companyId}/folders/{folderId}`, `403 Forbidden` on routine/skill folder mutations, and redacted `folderId`/`folderPath` fields on skill reads.
 
 Fields:
 

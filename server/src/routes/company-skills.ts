@@ -72,6 +72,7 @@ import {
 } from "../services/skills-catalog.js";
 import { badRequest, conflict, forbidden, unauthorized, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { getTelemetryClient } from "../telemetry.js";
 import {
   emitSkillCatalogInstalled,
@@ -659,9 +660,17 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         folderId: firstQueryString(req.query.folderId),
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
-      const result = view === "list"
+      const standardTrust = await isStandardTrustRequest(db, req, companyId);
+      if (!standardTrust && parsedQuery.folderId) {
+        sendList([]);
+        return;
+      }
+      const rawResult = view === "list"
         ? await svc.list(companyId, parsedQuery, { slim: true })
         : await svc.list(companyId, parsedQuery);
+      const result = standardTrust
+        ? rawResult
+        : rawResult.map((skill) => ({ ...skill, folderId: null, folderPath: null }));
       if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
         emitSkillSearched({
           companyId,
@@ -691,7 +700,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       res.status(404).json({ error: "Skill not found" });
       return;
     }
-    res.json(result);
+    const standardTrust = await isStandardTrustRequest(db, req, companyId);
+    res.json(standardTrust ? result : { ...result, folderId: null, folderPath: null });
   });
 
   router.get("/companies/:companyId/skills/:skillId/fork-precheck", async (req, res) => {

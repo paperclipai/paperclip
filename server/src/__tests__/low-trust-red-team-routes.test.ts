@@ -958,9 +958,9 @@ describeEmbeddedPostgres(
       await db.delete(authUsers);
       await db.delete(routines);
       await db.delete(folders);
+      await db.delete(projects);
       await db.delete(goals);
       await db.delete(agents);
-      await db.delete(projects);
       await deleteCompanySkillsAfterLateHeartbeatWritesDrain(db);
     });
 
@@ -3310,9 +3310,15 @@ describeEmbeddedPostgres(
       const goalCanary = "CANARY_SECRET_COMPANY_GOAL_42";
       const boardGoalRes = await request(boardApp)
         .post(`/api/companies/${fixture.company.id}/goals`)
-        .send({ title: "Company Goal", description: goalCanary });
+        .send({ title: `Company Goal ${goalCanary}`, description: goalCanary });
       expect(boardGoalRes.status).toBe(201);
       const goalId = boardGoalRes.body.id as string;
+
+      // Link the canary goal to the allowed project as well as the issue to verify nested project redaction.
+      const linkProjectGoalRes = await request(boardApp)
+        .patch(`/api/projects/${fixture.projects.allowed.id}`)
+        .send({ goalId, goalIds: [goalId] });
+      expect(linkProjectGoalRes.status).toBe(200);
 
       const listGoalsRes = await request(lowTrustApp).get(`/api/companies/${fixture.company.id}/goals`);
       expect(listGoalsRes.status).toBe(200);
@@ -3336,7 +3342,22 @@ describeEmbeddedPostgres(
       const deleteGoalRes = await request(lowTrustApp).delete(`/api/goals/${goalId}`);
       expect(deleteGoalRes.status).toBe(403);
 
-      // 3b. Linked company goals must also be redacted from issue read projections for low-trust agents.
+      // 3b. Linked company goals must also be redacted from project and issue read projections for low-trust agents.
+      const projectDetailWithGoalRes = await request(lowTrustApp).get(
+        `/api/projects/${fixture.projects.allowed.id}`,
+      );
+      expect(projectDetailWithGoalRes.status).toBe(200);
+      expect(projectDetailWithGoalRes.body.goalId).toBeNull();
+      expect(projectDetailWithGoalRes.body.goalIds).toEqual([]);
+      expect(projectDetailWithGoalRes.body.goals).toEqual([]);
+      expectNoCanary(projectDetailWithGoalRes.body, goalCanary);
+
+      const projectListWithGoalRes = await request(lowTrustApp).get(
+        `/api/companies/${fixture.company.id}/projects`,
+      );
+      expect(projectListWithGoalRes.status).toBe(200);
+      expectNoCanary(projectListWithGoalRes.body, goalCanary);
+
       await db
         .update(issues)
         .set({ goalId })
@@ -3345,7 +3366,27 @@ describeEmbeddedPostgres(
       expect(issueWithGoalRes.status).toBe(200);
       expect(issueWithGoalRes.body.goal).toBeNull();
       expect(issueWithGoalRes.body.goalId).toBeNull();
+      expect(issueWithGoalRes.body.project?.goalId).toBeNull();
+      expect(issueWithGoalRes.body.project?.goalIds).toEqual([]);
+      expect(issueWithGoalRes.body.project?.goals).toEqual([]);
       expectNoCanary(issueWithGoalRes.body, goalCanary);
+
+      const issueCoreWithGoalRes = await request(lowTrustApp).get(
+        `/api/issues/${fixture.issues.assignedReview.id}?view=core`,
+      );
+      expect(issueCoreWithGoalRes.status).toBe(200);
+      expect(issueCoreWithGoalRes.body.goalId).toBeNull();
+      expectNoCanary(issueCoreWithGoalRes.body, goalCanary);
+
+      const issueListWithGoalRes = await request(lowTrustApp).get(
+        `/api/companies/${fixture.company.id}/issues`,
+      );
+      expect(issueListWithGoalRes.status).toBe(200);
+      const listedAssignedIssue = (issueListWithGoalRes.body as Array<{ id: string; goalId?: string | null }>).find(
+        (item) => item.id === fixture.issues.assignedReview.id,
+      );
+      expect(listedAssignedIssue?.goalId ?? null).toBeNull();
+      expectNoCanary(issueListWithGoalRes.body, goalCanary);
 
       const heartbeatWithGoalRes = await request(lowTrustApp).get(
         `/api/issues/${fixture.issues.assignedReview.id}/heartbeat-context`,
@@ -3369,6 +3410,12 @@ describeEmbeddedPostgres(
       expect(listFoldersRes.status).toBe(200);
       expect(listFoldersRes.body).toEqual([]);
       expectNoCanary(listFoldersRes.body, folderCanary);
+
+      const getFolderRes = await request(lowTrustApp).get(
+        `/api/companies/${fixture.company.id}/folders/${folderId}`,
+      );
+      expect(getFolderRes.status).toBe(404);
+      expectNoCanary(getFolderRes.body, folderCanary);
 
       const createFolderRes = await request(lowTrustApp)
         .post(`/api/companies/${fixture.company.id}/folders`)

@@ -47,7 +47,7 @@ import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
-import { assertStandardTrustAgent } from "./agent-person-authz.js";
+import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -482,7 +482,13 @@ export function projectRoutes(db: Db) {
       return;
     }
     const result = await svc.list(companyId, { includeArchived });
-    res.json(await filterProjectsForActor(req, result));
+    const visible = await filterProjectsForActor(req, result);
+    const standardTrust = await isStandardTrustRequest(db, req, companyId);
+    res.json(
+      standardTrust
+        ? visible
+        : visible.map((project) => ({ ...project, goalId: null, goalIds: [], goals: [] })),
+    );
   });
 
   router.get("/projects/:id", async (req, res) => {
@@ -490,7 +496,12 @@ export function projectRoutes(db: Db) {
     const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
-    res.json(project);
+    const standardTrust = await isStandardTrustRequest(db, req, project.companyId);
+    res.json(
+      standardTrust
+        ? project
+        : { ...project, goalId: null, goalIds: [], goals: [] },
+    );
   });
 
   router.get("/projects/:id/external-object-summary", async (req, res) => {

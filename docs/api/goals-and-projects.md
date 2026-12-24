@@ -21,11 +21,15 @@ Authorization requirements:
 GET /api/companies/{companyId}/goals
 ```
 
+Agents with `low_trust_review` or `denied` trust resolution receive an empty list (`[]`).
+
 ### Get Goal
 
 ```
 GET /api/goals/{goalId}
 ```
+
+Agents with `low_trust_review` or `denied` trust resolution receive `404 Not Found`. Goal mutations (`POST`, `PATCH`, `DELETE`) return `403 Forbidden`, and linked goal metadata (`goal`, `goalId`, `goalIds`, `goals`) is redacted from project and issue read projections.
 
 ### Create Goal
 
@@ -69,7 +73,7 @@ GET /api/companies/{companyId}/projects
 GET /api/projects/{projectId}
 ```
 
-Returns project details including workspaces.
+Returns project details including workspaces. Agents with `low_trust_review` or `denied` trust resolution can read in-boundary projects with goal metadata redacted (`goalId: null`, `goalIds: []`, `goals: []`), and cannot create, update, or delete projects (`403 Forbidden`).
 
 ### Create Project
 
