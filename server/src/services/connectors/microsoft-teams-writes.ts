@@ -416,19 +416,19 @@ export async function executeMicrosoftTeamsWrite(
       { code: "teams_idempotency_conflict" },
     );
   }
+  if (name === "teams_upload_file" && action.status === "awaiting_consent") {
+    action = await reconcileMicrosoftTeamsToolUploadAction(
+      db,
+      authority,
+      client,
+      action,
+      { fetchImpl },
+    );
+  }
   if (
     action.status === "processed" ||
     action.status === "awaiting_consent"
   ) {
-    if (name === "teams_upload_file" && action.status === "awaiting_consent") {
-      action = await reconcileMicrosoftTeamsToolUploadAction(
-        db,
-        authority,
-        client,
-        action,
-        { fetchImpl },
-      );
-    }
     return {
       actionId: action.id,
       state: publicTeamsActionDeliveryState(action),

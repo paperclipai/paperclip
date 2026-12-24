@@ -75,7 +75,11 @@ import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "./cognee
 import { HttpError } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
 import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
-import { claimMicrosoftTeamsRateLimitRetry } from "./connectors/microsoft-teams-retry.js";
+import {
+  claimMicrosoftTeamsPendingUploadRetry,
+  claimMicrosoftTeamsRateLimitRetry,
+  hasPendingMicrosoftTeamsUploadStage,
+} from "./connectors/microsoft-teams-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { resolveMicrosoftTeamsTaskAuthority } from "./connectors/microsoft-teams-authority.js";
 import { MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS } from "@paperclipai/shared";
@@ -16187,7 +16191,27 @@ export function createToolGatewayService(
           argumentsHash: readHash ?? toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret),
           parameters: requestedParameters,
         });
-        if (replay?.matched) {
+        const pendingTeamsUploadStage =
+          replay?.matched &&
+          tool.providerType === "paperclip_microsoft_teams_chat" &&
+          tool.upstreamToolName === "teams_upload_file" &&
+          session.agentId &&
+          session.runId &&
+          session.issueId
+            ? await hasPendingMicrosoftTeamsUploadStage(
+                db,
+                {
+                  companyId: session.companyId,
+                  agentId: session.agentId,
+                  runId: session.runId,
+                  issueId: session.issueId,
+                  endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""),
+                  identityContextId: session.identityContextId,
+                },
+                replay.invocationId,
+              )
+            : false;
+        if (replay?.matched && !pendingTeamsUploadStage) {
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
           if (input.runTarget || publication) {
@@ -16655,10 +16679,26 @@ export function createToolGatewayService(
         const retryingSlackRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
           : false;
-        const retryingMicrosoftTeamsRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_microsoft_teams_chat" && session.agentId && session.runId && session.issueId
-          ? await claimMicrosoftTeamsRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
+        const teamsGatewayBinding = session.agentId && session.runId && session.issueId
+          ? { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }
+          : null;
+        const retryingMicrosoftTeamsRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_microsoft_teams_chat" && teamsGatewayBinding
+          ? await claimMicrosoftTeamsRateLimitRetry(db, teamsGatewayBinding, invocationId)
           : false;
-        const retryingChatRateLimit = retryingSlackRateLimit || retryingMicrosoftTeamsRateLimit;
+        const teamsPendingUploadReplay = retryCandidate && !retryingMicrosoftTeamsRateLimit && tool.providerType === "paperclip_microsoft_teams_chat" && tool.upstreamToolName === "teams_upload_file" && teamsGatewayBinding
+          ? await hasPendingMicrosoftTeamsUploadStage(db, teamsGatewayBinding, invocationId)
+          : false;
+        const teamsPendingUploadPolicyAllowed = accessDecision.allowed || (
+          accessDecision.decision === "require_approval" &&
+          recorded.invocation.approvalState === "approved" &&
+          recorded.invocation.runId === session.runId &&
+          recorded.invocation.agentId === session.agentId &&
+          recorded.invocation.issueId === session.issueId
+        );
+        const retryingMicrosoftTeamsPendingUpload = teamsPendingUploadReplay && teamsPendingUploadPolicyAllowed && teamsGatewayBinding
+          ? await claimMicrosoftTeamsPendingUploadRetry(db, teamsGatewayBinding, invocationId)
+          : false;
+        const retryingChatRateLimit = retryingSlackRateLimit || retryingMicrosoftTeamsRateLimit || retryingMicrosoftTeamsPendingUpload;
         const gitHubPublicationReplay = retryCandidate &&
           tool.providerType === "paperclip_github_chat" &&
           (tool.upstreamToolName === "begin_review" ||
@@ -16721,6 +16761,8 @@ export function createToolGatewayService(
         if (recorded.replayed && !retryingChatRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          if (teamsPendingUploadReplay && !teamsPendingUploadPolicyAllowed)
+            throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           if (recorded.invocation.status !== "succeeded") {
             const priorCode = recorded.invocation.errorCode ?? "idempotent_replay_not_completed";
             const priorMessage = recorded.invocation.errorMessage
@@ -16772,7 +16814,7 @@ export function createToolGatewayService(
             result: recorded.invocation.resultSummary ?? null,
           };
         }
-        if (accessDecision.decision === "require_approval") {
+        if (accessDecision.decision === "require_approval" && !retryingMicrosoftTeamsPendingUpload) {
           await requestApprovalForRecordedToolCall({
             invocation: recorded.invocation,
             actionRequest: recorded.actionRequest,
@@ -16783,7 +16825,7 @@ export function createToolGatewayService(
             policyDecision: accessDecision,
           });
         }
-        if (!accessDecision.allowed) {
+        if (!accessDecision.allowed && !retryingMicrosoftTeamsPendingUpload) {
           // recordInvocation inserted this row already terminal (denied or
           // rate_limited), so this is its only completion boundary.
           void emitConnectionInvoked(db, invocationId);
@@ -16824,7 +16866,7 @@ export function createToolGatewayService(
           .update(toolInvocations)
           .set({
             status: "executing",
-            ...(retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
+            ...(retryingChatRateLimit || retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
             executionRunId: session.runId ?? null,
             startedAt: new Date(),
             updatedAt: new Date(),

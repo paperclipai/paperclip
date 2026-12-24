@@ -460,17 +460,21 @@ export async function verifyCurrentToolUploadAuthorityInTx(
       and ${heartbeatRuns.responsibleUserId} <> ${snapshot.responsibleUserId}`;
     const newerRunCheck = await tx.execute<{ id: string }>(sql`
       select id from (
-        select ${heartbeatRuns.id} as id from ${heartbeatRuns}
-        where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is not null
-          and ${heartbeatRuns.nativeIssueId} = ${snapshot.issueId}::uuid and ${newerCommon}
+        (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
+         where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is not null
+           and ${heartbeatRuns.nativeIssueId} = ${snapshot.issueId}::uuid and ${newerCommon}
+         order by ${heartbeatRuns.createdAt} desc limit 1)
         union all
-        select ${heartbeatRuns.id} as id from ${heartbeatRuns}
-        where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is null
-          and ${heartbeatRuns.issueId} = ${snapshot.issueId}::uuid and ${newerCommon}
+        (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
+         where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is null
+           and ${heartbeatRuns.issueId} = ${snapshot.issueId}::uuid and ${newerCommon}
+         order by ${heartbeatRuns.createdAt} desc limit 1)
         union all
-        select ${heartbeatRuns.id} as id from ${heartbeatRuns}
-        where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null
-          and coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${snapshot.issueId} and ${newerCommon}
+        (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
+         where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid
+           and coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${snapshot.issueId}
+           and ${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null and ${newerCommon}
+         order by ${heartbeatRuns.createdAt} desc limit 1)
       ) as newer_other_user_runs limit 1
     `);
     const newerRows = Array.isArray(newerRunCheck)

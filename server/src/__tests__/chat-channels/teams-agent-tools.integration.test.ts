@@ -4774,20 +4774,56 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
     expect(teamsMock.sentActivities).toHaveLength(sentCountBeforeDeliveryPoll);
     expect(oneDriveUploads).toHaveLength(uploadsBeforeDeliveryPoll);
 
-    // Governed write replay resumes file_info_pending and delivers FileInfoCard with zero extra PUT!
+    // Governed gateway retry with the exact same idempotencyKey (WITHOUT mutating tool_invocations manually!)
+    // re-evaluates live policy checks and resumes file_info_pending to deliver FileInfoCard with zero extra PUT!
+    const [tempBlockPendingResume] = await db
+      .insert(toolPolicies)
+      .values({
+        companyId: fixture.companyId,
+        name: "Block Pending Upload Resume",
+        policyType: "block",
+        priority: 1,
+        enabled: true,
+        selectors: {
+          connectionId: endpoint.connectionId,
+          toolNames: ["teams_upload_file"],
+        },
+        conditions: {},
+        config: { action: "block" },
+      })
+      .returning();
+    await expect(
+      pendingReadOnlyGateway.executeTool({
+        sessionToken: pendingReadOnlySession.token,
+        timeoutMs: 120_000,
+        tool: `teams-bot.${endpoint.id}:teams_upload_file`,
+        parameters: pendingReadOnlyArgs,
+        idempotencyKey: pendingReadOnlyArgs.idempotencyKey,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(teamsMock.sentActivities).toHaveLength(sentCountBeforeDeliveryPoll);
     await db
-      .update(toolInvocations)
-      .set({ status: "executing" })
-      .where(eq(toolInvocations.id, pendingReadOnlyExec.invocationId));
-    const resumedByWrite = await executeMicrosoftTeamsTool(
-      db,
-      uploadBinding,
-      "teams_upload_file",
-      pendingReadOnlyArgs,
-      teamsMock as unknown as typeof fetch,
-      pendingReadOnlyExec.invocationId,
-    );
-    expect(resumedByWrite).toMatchObject({
+      .delete(toolPolicies)
+      .where(eq(toolPolicies.id, tempBlockPendingResume!.id));
+
+    const resumedThroughGateway = (await pendingReadOnlyGateway.executeTool({
+      sessionToken: pendingReadOnlySession.token,
+      timeoutMs: 120_000,
+      tool: `teams-bot.${endpoint.id}:teams_upload_file`,
+      parameters: pendingReadOnlyArgs,
+      idempotencyKey: pendingReadOnlyArgs.idempotencyKey,
+    })) as {
+      status: string;
+      result: {
+        data: {
+          state: string;
+          consentPhase: string;
+          fileInfoMessageId: string;
+        };
+      };
+    };
+    expect(resumedThroughGateway.status).toBe("completed");
+    expect(resumedThroughGateway.result.data).toMatchObject({
       state: "delivered",
       consentPhase: "delivered",
       fileInfoMessageId: expect.stringMatching(/^teams-act-/),

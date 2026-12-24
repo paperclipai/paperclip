@@ -5,6 +5,7 @@ import {
   resolveMicrosoftTeamsTaskAuthority,
   type MicrosoftTeamsTaskBinding,
 } from "./microsoft-teams-authority.js";
+import { teamsObject } from "./microsoft-teams-client.js";
 
 /**
  * Only a definite provider rate-limit rejection (`429`) can be retried
@@ -64,6 +65,100 @@ export async function claimMicrosoftTeamsRateLimitRetry(
       .update(chatActions)
       .set({ status: "received", updatedAt: new Date() })
       .where(eq(chatActions.id, action.id));
+    await tx
+      .update(toolInvocations)
+      .set({
+        status: "executing",
+        errorCode: null,
+        errorMessage: null,
+        completedAt: null,
+        startedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(toolInvocations.id, invocation.id));
+    return true;
+  });
+}
+
+export async function hasPendingMicrosoftTeamsUploadStage(
+  db: Db,
+  binding: MicrosoftTeamsTaskBinding,
+  invocationId: string,
+): Promise<boolean> {
+  const [action] = await db
+    .select({ result: chatActions.result })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, binding.companyId),
+        ...(binding.endpointId
+          ? [eq(chatActions.endpointId, binding.endpointId)]
+          : []),
+        eq(chatActions.kind, "teams_tool_write"),
+        eq(chatActions.status, "awaiting_consent"),
+        sql`${chatActions.payload}->>'name' = 'teams_upload_file'`,
+        sql`${chatActions.payload}->>'invocationId' = ${invocationId}`,
+      ),
+    )
+    .limit(1);
+  if (!action) return false;
+  const phase = teamsObject(action.result).consentPhase;
+  return phase === "upload_pending" || phase === "file_info_pending";
+}
+
+/**
+ * Allows a governed gateway retry of `teams_upload_file` with the same
+ * idempotency key to resume an `upload_pending` or `file_info_pending` stage
+ * after live gateway policy and task-authority verification.
+ */
+export async function claimMicrosoftTeamsPendingUploadRetry(
+  db: Db,
+  binding: MicrosoftTeamsTaskBinding,
+  invocationId: string,
+): Promise<boolean> {
+  const authority = await resolveMicrosoftTeamsTaskAuthority(db, binding);
+  if (authority.workMode !== "standard") return false;
+  return db.transaction(async (tx) => {
+    const [invocation] = await tx
+      .select()
+      .from(toolInvocations)
+      .where(
+        and(
+          eq(toolInvocations.id, invocationId),
+          eq(toolInvocations.companyId, binding.companyId),
+          eq(toolInvocations.runId, binding.runId),
+          eq(toolInvocations.agentId, binding.agentId),
+          eq(toolInvocations.issueId, binding.issueId),
+          eq(toolInvocations.status, "succeeded"),
+          inArray(toolInvocations.approvalState, ["not_required", "approved"]),
+        ),
+      )
+      .for("update");
+    if (!invocation) return false;
+
+    const [action] = await tx
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.companyId, binding.companyId),
+          eq(chatActions.endpointId, authority.endpoint.id),
+          eq(chatActions.kind, "teams_tool_write"),
+          eq(chatActions.status, "awaiting_consent"),
+          sql`${chatActions.payload}->>'name' = 'teams_upload_file'`,
+          sql`${chatActions.payload}->>'invocationId' = ${invocation.id}`,
+        ),
+      )
+      .for("update");
+    const phase = action ? teamsObject(action.result).consentPhase : null;
+    if (
+      !action ||
+      action.payload.revision !== authority.revision ||
+      (phase !== "upload_pending" && phase !== "file_info_pending")
+    ) {
+      return false;
+    }
+
     await tx
       .update(toolInvocations)
       .set({
