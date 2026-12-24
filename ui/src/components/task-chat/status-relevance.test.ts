@@ -77,6 +77,39 @@ describe("task chat status relevance", () => {
     }
   });
 
+  it("keeps an active board-escalated missing_disposition notice visible even when its repair run completed", () => {
+    const completedRepairRun = {
+      ...oldRun,
+      id: "repair-run",
+      status: "succeeded",
+      execution: { ...hold, phase: "completed" as const },
+    };
+    const legacyNotice: IssueChatComment = {
+      ...notice,
+      metadata: {
+        version: 1,
+        sourceRunId: "repair-run",
+        sections: [{ title: "Recovery", rows: [{ type: "key_value", label: "Action", value: "action-missing" }] }],
+      },
+    };
+    for (const status of ["active", "escalated", "resolved", "cancelled"] as const) {
+      const action = {
+        id: "action-missing",
+        status,
+        kind: "missing_disposition" as const,
+        ownerType: "board" as const,
+        returnOwnerAgentId: "agent",
+        wakePolicy: { type: "board_escalation" },
+        cause: "issue_review_path_lost",
+        attemptCount: 2,
+        maxAttempts: 2,
+        evidence: { correctiveRunId: "repair-run" },
+      };
+      const policy = taskChatStatusRelevance("blocked", [completedRepairRun, nextRun], action);
+      expect(policy.isHistoricalNotice(legacyNotice)).toBe(status === "resolved" || status === "cancelled");
+    }
+  });
+
   it("hides old system notices by provenance without hiding authored messages or session boundaries", () => {
     const policy = taskChatStatusRelevance("in_progress", [oldRun, nextRun]);
     expect(policy.isHistoricalNotice({ ...notice, metadata: { version: 1, sourceRunId: "old", sections: [] } })).toBe(true);
