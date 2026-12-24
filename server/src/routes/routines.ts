@@ -25,7 +25,7 @@ import { accessService, documentAnnotationService, instanceSettingsService, logA
 import { instanceSettingsService as experimentSettings } from "../services/instance-settings.js";
 import { dashboardOwner } from "./responsibility-owner.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
-import { agentPersonInCompany } from "./agent-person-authz.js";
+import { agentPersonInCompany, assertStandardTrustAgentForRoutineMutation } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
@@ -136,10 +136,11 @@ export function routineRoutes(
     return access.canUser(companyId, req.actor.userId, "tasks:assign");
   }
 
-  function assertCanManageCompanyRoutine(req: Request, companyId: string, assigneeAgentId?: string | null) {
+  async function assertCanManageCompanyRoutine(req: Request, companyId: string, assigneeAgentId?: string | null) {
     assertCompanyAccess(req, companyId);
     if (req.actor.type === "board") return;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertStandardTrustAgentForRoutineMutation(db, req, companyId);
     if (assigneeAgentId !== req.actor.agentId) {
       throw forbidden("Agents can only manage routines assigned to themselves");
     }
@@ -173,6 +174,7 @@ export function routineRoutes(
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertStandardTrustAgentForRoutineMutation(db, req, routine.companyId);
     // An agent manages its own routines, and those of the person its run works for.
     if (routine.assigneeAgentId !== req.actor.agentId && !(await agentActsForRoutinePerson(req, routine))) {
       throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
@@ -224,7 +226,7 @@ export function routineRoutes(
   router.post("/companies/:companyId/routines", validate(createRoutineSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertBoardCanAssignTasks(req, companyId);
-    assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
+    await assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,

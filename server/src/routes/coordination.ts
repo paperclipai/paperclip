@@ -47,7 +47,7 @@ import {
   upsertRoutineEventTrigger,
 } from "../services/coordination/index.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
-import { agentPersonInCompany } from "./agent-person-authz.js";
+import { agentPersonInCompany, assertStandardTrustAgentForRoutineMutation } from "./agent-person-authz.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 const listRequirementsQuerySchema = z.object({
@@ -98,6 +98,7 @@ export function coordinationRoutes(
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertStandardTrustAgentForRoutineMutation(db, req, routine.companyId);
     if (
       routine.assigneeAgentId !== req.actor.agentId &&
       !(await agentActsForRoutinePerson(req, routine))
