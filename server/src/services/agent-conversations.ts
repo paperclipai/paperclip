@@ -26,7 +26,6 @@ import {
 } from "@paperclipai/db";
 
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
@@ -568,7 +567,7 @@ export async function conversationReplay(
     .map((row) =>
       JSON.stringify({
         author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId ? "agent" : "user",
-        body: fastResponseHistoryBody(sanitizeQuarantinedCommentForHigherTrust(row)).slice(0, 8000),
+        body: fastResponseHistoryBody(row).slice(0, 8000),
       }),
     )
     .join("\n");

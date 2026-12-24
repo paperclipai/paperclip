@@ -1,7 +1,6 @@
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { randomUUID } from "node:crypto";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import {
   and,
   desc,
@@ -1339,14 +1338,14 @@ export function fastResponseService(
               )
               .limit(5)
           : [];
-        const message = (source ? sanitizeQuarantinedCommentForHigherTrust(source).body : undefined) ??
+        const message = source?.body ??
           selected.issue?.description ?? selected.issue?.title ?? "";
         context = {
           attachments: attachments.map((a) => `${a.name} (${a.type})`),
           agentName: agent?.name ?? "Conference Room assistant",
           message,
           title: selected.issue?.title,
-          recent: recent.reverse().map((c) => sanitizeQuarantinedCommentForHigherTrust(c).body),
+          recent: recent.reverse().map((c) => c.body),
           queued: await fastResponseTurnQueued(db, request),
         };
       } else {

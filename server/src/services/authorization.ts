@@ -59,7 +59,6 @@ import {
   type LowTrustBoundary,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
-import { isLowTrustQuarantined } from "./source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   isIssueWithinLowTrustBoundary,
@@ -194,7 +193,6 @@ export type AuthorizationDecision = {
     | "deny_policy_restricted"
     | "deny_agent_interaction"
     | "deny_low_trust_boundary"
-    | "deny_low_trust_quarantined"
     | "deny_issue_private"
     | "deny_dashboard_conversation_private"
     | "deny_project_private"
@@ -249,7 +247,6 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_missing_consent: (subject) => `${subject} can propose this change, but it needs approval before it is applied.`,
   deny_policy_restricted: (subject, action) => `This company's access policy does not let ${lowerFirst(subject)} ${action}.`,
   deny_low_trust_boundary: (subject, action) => `This company's limits for this agent do not let ${lowerFirst(subject)} ${action}.`,
-  deny_low_trust_quarantined: (subject) => `${subject} cannot see this quarantined low-trust task until a human promotes it.`,
   deny_agent_interaction: (_subject, action) => `Agents are not allowed to ${action} in this company; a person who manages permissions can change this.`,
   deny_issue_private: (subject) => `${subject} cannot see this private task.`,
   deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
@@ -3443,48 +3440,6 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         reason: "deny_company_boundary",
         explanation: "Actor agent was not found in the target company.",
       });
-    }
-
-    if (
-      input.resource.type === "issue" &&
-      (input.action === "issue:read" ||
-        input.action === "issue:comment" ||
-        input.action === "issue:mutate" ||
-        input.action === "tasks:assign")
-    ) {
-      const targetIssueId = input.resource.issueId ?? input.resource.parentIssueId ?? null;
-      const targetIssue = targetIssueId ? await loadIssue(targetIssueId) : null;
-      if (targetIssue && targetIssue.companyId === companyId && isLowTrustQuarantined(targetIssue.sourceTrust)) {
-        const actorRun = await loadRunPolicy(input.actor.runId, companyId, actorAgent.id, input.actor);
-        const actorOnlyTrust = resolveCoreTrustPreset({
-          companyId,
-          agent: actorAgent,
-          run: actorRun,
-        });
-        if (!isActorLowTrustFromCoreResolution(actorOnlyTrust)) {
-          const boundRunIssueId = input.actor.runId
-            ? await loadRunIssueId(input.actor.runId, companyId, actorAgent.id)
-            : null;
-          const isBoundActiveRun =
-            Boolean(input.actor.runId) &&
-            targetIssue.assigneeAgentId === actorAgent.id &&
-            (targetIssue.executionRunId === input.actor.runId ||
-              targetIssue.checkoutRunId === input.actor.runId ||
-              (boundRunIssueId === targetIssue.id &&
-                resolveCoreTrustPreset({
-                  companyId,
-                  issue: { companyId: targetIssue.companyId, executionPolicy: targetIssue.executionPolicy },
-                }).kind === "low_trust_review"));
-          if (!isBoundActiveRun) {
-            return deny({
-              action: input.action,
-              reason: "deny_low_trust_quarantined",
-              explanation:
-                "This task is quarantined low-trust output and is hidden from standard agents until a human promotes it.",
-            });
-          }
-        }
-      }
     }
 
     if (isConnectionManagementAction(input.action) &&

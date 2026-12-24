@@ -1,5 +1,4 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
-import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD,
@@ -1188,9 +1187,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             entityId: issueId,
             details: {
               commentId: comment.id,
-              bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-                ? LOW_TRUST_QUARANTINED_BODY
-                : comment.body.slice(0, 120),
+              bodySnippet: comment.body.slice(0, 120),
               identifier: issueRef?.identifier ?? null,
               issueTitle: issueRef?.title ?? null,
               authorizationReason: presentationAuthorizationReason,

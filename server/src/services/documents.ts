@@ -10,10 +10,6 @@ import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
-import {
-  resolveDocumentRestoreSourceTrust,
-  resolveDocumentWriteSourceTrust,
-} from "./document-source-trust.js";
 import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
@@ -421,13 +417,8 @@ export function documentService(db: Db) {
             ], lock: true,
           });
 
-          const { createdByRunId, sourceTrust: resolvedSourceTrust } = await resolveDocumentWriteSourceTrust({
-            db: tx as unknown as Db,
-            issue,
-            createdByAgentId: input.createdByAgentId,
-            createdByRunId: input.createdByRunId,
-            explicitSourceTrust: input.sourceTrust,
-          });
+          const createdByRunId = input.createdByRunId ?? null;
+          const resolvedSourceTrust = null;
 
           if (existing) {
             if (existing.lockedAt) {
@@ -853,16 +844,6 @@ export function documentService(db: Db) {
           });
         }
 
-        const restoreTrust = await resolveDocumentRestoreSourceTrust({
-          db: tx as unknown as Db,
-          issue,
-          restoringAgentId: input.createdByAgentId,
-          restoringUserId: input.createdByUserId,
-          restoringRunId: input.createdByRunId,
-          originalRevisionAgentId: revision.createdByAgentId,
-          originalRevisionRunId: revision.createdByRunId,
-        });
-
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         const nextRevisionNumber = existing.latestRevisionNumber + 1;
@@ -876,9 +857,9 @@ export function documentService(db: Db) {
             format: revision.format,
             body: revision.body,
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
-            createdByAgentId: restoreTrust.revisionCreatedByAgentId,
-            createdByUserId: restoreTrust.revisionCreatedByUserId,
-            createdByRunId: restoreTrust.revisionCreatedByRunId,
+            createdByAgentId: input.createdByAgentId ?? null,
+            createdByUserId: input.createdByUserId ?? null,
+            createdByRunId: input.createdByRunId ?? null,
             createdAt: now,
           })
           .returning();
@@ -893,7 +874,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
-            sourceTrust: restoreTrust.sourceTrust,
+            sourceTrust: null,
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
@@ -916,7 +897,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
-            sourceTrust: restoreTrust.sourceTrust,
+            sourceTrust: null,
             updatedAt: now,
           },
         };

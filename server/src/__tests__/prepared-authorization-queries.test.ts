@@ -27,7 +27,6 @@ import {
   authorizationService,
   readInstanceAdmin,
 } from "../services/authorization.js";
-import { resolveActorSourceTrustStateForIssue } from "../services/source-trust.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
@@ -528,13 +527,6 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
         issueId: otherIssue!.id,
       });
       expect(interaction).toBeNull();
-
-      const sourceTrust = await resolveActorSourceTrustStateForIssue({
-        db,
-        issue: { id: otherIssue!.id, companyId, projectId, executionPolicy: null },
-        actor: { actorType: "agent", actorId: agentId, agentId, runId },
-      });
-      expect(sourceTrust).toEqual({ kind: "standard", sourceTrust: null });
 
       expect(selectSpy).not.toHaveBeenCalled();
     } finally {

@@ -4,14 +4,9 @@ import {
   agents,
   channelAccessMembers,
   channels,
-  documentAnnotationComments,
-  documents,
   heartbeatRuns,
   issueAccessGrants,
-  issueComments,
-  issueDocuments,
   issues,
-  issueWorkProducts,
   projectAccessMembers,
   projects,
 } from "@paperclipai/db";
@@ -996,117 +991,6 @@ export async function autoUnassignLowTrustAssignees(
     issueId: row.id,
     previousAssigneeAgentId: row.assigneeAgentId,
   }));
-}
-
-/**
- * Promotes any `source_trust->>'disposition' = 'quarantined'` rows on the affected
- * issues and their comments, documents, document annotation comments, and work products
- * to `disposition: "promoted"` inside the current transaction.
- */
-export async function promoteQuarantinedSourceTrustForIssues(
-  tx: LowTrustPrivacyDb,
-  companyId: string,
-  issueIds: readonly string[],
-  actor: { actorType?: string; actorId?: string | null },
-): Promise<void> {
-  const uniqueIssueIds = [...new Set(issueIds.filter((id): id is string => Boolean(id)))];
-  if (uniqueIssueIds.length === 0) return;
-
-  const now = new Date();
-  const promotedAt = now.toISOString();
-  const promotedByActorType =
-    actor.actorType === "user" || actor.actorType === "agent" || actor.actorType === "system"
-      ? actor.actorType
-      : "user";
-  const promotedByActorId = actor.actorId ?? null;
-  const patchJson = JSON.stringify({
-    disposition: "promoted",
-    promotedByActorType,
-    promotedByActorId,
-    promotedAt,
-  });
-
-  await tx
-    .update(issues)
-    .set({
-      sourceTrust: sql`${issues.sourceTrust} || ${patchJson}::jsonb`,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(issues.companyId, companyId),
-        inUuidArray(issues.id, uniqueIssueIds),
-        sql`${issues.sourceTrust}->>'disposition' = 'quarantined'`,
-      ),
-    );
-
-  await tx
-    .update(issueComments)
-    .set({
-      sourceTrust: sql`${issueComments.sourceTrust} || ${patchJson}::jsonb`,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(issueComments.companyId, companyId),
-        inUuidArray(issueComments.issueId, uniqueIssueIds),
-        sql`${issueComments.sourceTrust}->>'disposition' = 'quarantined'`,
-      ),
-    );
-
-  const docRows = await tx
-    .select({ documentId: issueDocuments.documentId })
-    .from(issueDocuments)
-    .where(
-      and(
-        eq(issueDocuments.companyId, companyId),
-        inUuidArray(issueDocuments.issueId, uniqueIssueIds),
-      ),
-    );
-  const documentIds = [...new Set(docRows.map((row) => row.documentId))];
-  if (documentIds.length > 0) {
-    await tx
-      .update(documents)
-      .set({
-        sourceTrust: sql`${documents.sourceTrust} || ${patchJson}::jsonb`,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(documents.companyId, companyId),
-          inUuidArray(documents.id, documentIds),
-          sql`${documents.sourceTrust}->>'disposition' = 'quarantined'`,
-        ),
-      );
-  }
-
-  await tx
-    .update(documentAnnotationComments)
-    .set({
-      sourceTrust: sql`${documentAnnotationComments.sourceTrust} || ${patchJson}::jsonb`,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(documentAnnotationComments.companyId, companyId),
-        inUuidArray(documentAnnotationComments.issueId, uniqueIssueIds),
-        sql`${documentAnnotationComments.sourceTrust}->>'disposition' = 'quarantined'`,
-      ),
-    );
-
-  await tx
-    .update(issueWorkProducts)
-    .set({
-      sourceTrust: sql`${issueWorkProducts.sourceTrust} || ${patchJson}::jsonb`,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(issueWorkProducts.companyId, companyId),
-        inUuidArray(issueWorkProducts.issueId, uniqueIssueIds),
-        sql`${issueWorkProducts.sourceTrust}->>'disposition' = 'quarantined'`,
-      ),
-    );
 }
 
 /**

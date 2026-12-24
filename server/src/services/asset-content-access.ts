@@ -7,7 +7,6 @@ import {
   recordAttachments,
   recordDatabasePermissions,
   recordDatabases,
-  records,
   runnerApiResponseReservations,
   type Db,
   type RecordDatabasePermissionRow,
@@ -21,10 +20,7 @@ import {
   resolveRecordServiceActorFromAuthorizationActor,
   toAuthorizationActorForRecords,
 } from "./records/common.js";
-import {
-  isLowTrustRecordScopeAllowed,
-  shouldRedactQuarantinedRecordForActor,
-} from "./records/trust-policy.js";
+import { isLowTrustRecordScopeAllowed } from "./records/trust-policy.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -81,11 +77,9 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     db
       .select({
         database: recordDatabases,
-        recordSourceTrust: records.sourceTrust,
       })
       .from(recordAttachments)
       .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
-      .leftJoin(records, eq(records.id, recordAttachments.recordId))
       .where(
         and(
           eq(recordAttachments.assetId, asset.id),
@@ -207,16 +201,11 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
 
     const canReadAtLeastOne = recBindings.some((binding) => {
       if (!binding.database) return false;
-      const canReadDb = evaluateEffectivePermissions(
+      return evaluateEffectivePermissions(
         recordActor,
         binding.database,
         permsByDbId.get(binding.database.id) ?? [],
       ).read;
-      if (!canReadDb) return false;
-      if (shouldRedactQuarantinedRecordForActor(binding.recordSourceTrust, recordActor)) {
-        return false;
-      }
-      return true;
     });
     if (!canReadAtLeastOne) return false;
   }
@@ -337,11 +326,9 @@ export async function filterActorReadableAssetIds(
       .select({
         assetId: recordAttachments.assetId,
         database: recordDatabases,
-        recordSourceTrust: records.sourceTrust,
       })
       .from(recordAttachments)
       .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
-      .leftJoin(records, eq(records.id, recordAttachments.recordId))
       .where(
         and(
           eq(recordAttachments.companyId, companyId),
@@ -371,12 +358,11 @@ export async function filterActorReadableAssetIds(
     string,
     Array<{
       database: typeof recordDatabases.$inferSelect | null;
-      recordSourceTrust: typeof records.$inferSelect.sourceTrust | null;
     }>
   >();
   for (const row of recBindingRows) {
     const list = recBindingsByAssetId.get(row.assetId) ?? [];
-    list.push({ database: row.database, recordSourceTrust: row.recordSourceTrust });
+    list.push({ database: row.database });
     recBindingsByAssetId.set(row.assetId, list);
   }
 
@@ -386,7 +372,6 @@ export async function filterActorReadableAssetIds(
     issueIdsToCheck: string[];
     recBindings: Array<{
       database: typeof recordDatabases.$inferSelect | null;
-      recordSourceTrust: typeof records.$inferSelect.sourceTrust | null;
     }>;
     boundDatabases: Array<typeof recordDatabases.$inferSelect>;
     needsRecordCheck: boolean;
@@ -562,16 +547,11 @@ export async function filterActorReadableAssetIds(
       } else {
         const canReadAtLeastOne = item.recBindings.some((binding) => {
           if (!binding.database) return false;
-          const canReadDb = evaluateEffectivePermissions(
+          return evaluateEffectivePermissions(
             recordActor,
             binding.database,
             permsByDbId.get(binding.database.id) ?? [],
           ).read;
-          if (!canReadDb) return false;
-          if (shouldRedactQuarantinedRecordForActor(binding.recordSourceTrust, recordActor)) {
-            return false;
-          }
-          return true;
         });
         if (!canReadAtLeastOne) continue;
       }

@@ -1745,7 +1745,6 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/routines/{id}/description/annotations",
   "POST /api/routines/{id}/description/annotations/{threadId}/comments",
   "POST /api/issues/{id}/work-products",
-  "POST /api/issues/{id}/low-trust/promotions",
   "POST /api/issues/{id}/approvals",
   "POST /api/companies/{companyId}/issues",
   "POST /api/issues/{id}/children",
@@ -12120,32 +12119,6 @@ registerCurrentRoute({
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
-  },
-});
-
-registerCurrentRoute({
-  method: "post",
-  path: "/api/issues/{id}/low-trust/promotions",
-  tags: ["issues"],
-  summary: "Promote quarantined low-trust output",
-  body: z.object({
-    sourceArtifactKind: z.enum([
-      "comment",
-      "document",
-      "work_product",
-      "issue",
-    ]),
-    sourceArtifactId: z.string().guid(),
-    title: z.string().trim().min(1).max(200),
-    summary: z.string().trim().min(1).max(8_000),
-  }),
-  responses: {
-    201: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    422: r.unprocessable,
   },
 });
 

@@ -22,7 +22,6 @@ import {
 import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
-import { buildLowTrustSourceTrust, isLowTrustQuarantined } from "./source-trust.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
@@ -6274,7 +6273,7 @@ export function issueThreadInteractionService(
         ? sourceIssueRow
         : null;
       const proposerAgentId = interaction.createdByAgentId ?? null;
-      let shouldQuarantineSuggestedTasks = isLowTrustQuarantined(sourceIssueRow?.sourceTrust);
+      let shouldQuarantineSuggestedTasks = false;
       if (!shouldQuarantineSuggestedTasks && proposerAgentId) {
         const [proposerAgent, proposerRun] = await Promise.all([
           db
@@ -6437,18 +6436,7 @@ export function issueThreadInteractionService(
             );
           }
 
-          const suggestedIssueId = shouldQuarantineSuggestedTasks ? randomUUID() : null;
           const createInput = {
-            ...(suggestedIssueId
-              ? {
-                  id: suggestedIssueId,
-                  sourceTrust: buildLowTrustSourceTrust({
-                    issueId: suggestedIssueId,
-                    runId: interaction.sourceRunId ?? null,
-                    agentId: proposerAgentId ?? sourceIssueRow?.sourceTrust?.sourceAgentId ?? null,
-                  }),
-                }
-              : {}),
             title: task.title,
             description: task.description ?? null,
             initialPlan: task.initialPlan ?? null,
