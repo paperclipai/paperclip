@@ -3265,6 +3265,9 @@ export class PaperclipRunnerToolAuthority {
       },
     );
     if (publication) publishActivity(publication);
+    if (result && typeof result === "object" && "commentId" in result && typeof result.commentId === "string") {
+      await externalObjectService(this.db).syncCommentSafely(result.commentId);
+    }
     return result;
   }
 
