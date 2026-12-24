@@ -3,6 +3,7 @@ export { TeamBadge } from "./TeamBadge";
 export { TeamsSettingsPage, type TeamsSettingsPageProps } from "./TeamsSettingsPage";
 export { TeamDetailPanel, type TeamDetailPanelProps } from "./TeamDetailPanel";
 export { CreateEditTeamDialog, type CreateEditTeamDialogProps } from "./CreateEditTeamDialog";
+export { TeamPrivacyField, type TeamPrivacyFieldProps } from "./TeamPrivacyField";
 export { AddTeamMemberDialog, type AddTeamMemberDialogProps } from "./AddTeamMemberDialog";
 export {
   ResourceAccessAudiencePicker,
