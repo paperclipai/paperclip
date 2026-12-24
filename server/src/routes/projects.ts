@@ -47,6 +47,7 @@ import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { resolveAgentRequestTrust } from "./agent-person-authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -201,6 +202,14 @@ export function projectRoutes(db: Db) {
     }
     res.status(404).json({ error: "Project not found" });
     return false;
+  }
+
+  async function assertAgentCanMutateProjects(req: Request, companyId: string) {
+    if (req.actor.type !== "agent") return;
+    const trust = await resolveAgentRequestTrust(db, req, companyId);
+    if (trust.kind !== "standard") {
+      throw forbidden("Low-trust agents cannot create, modify, or delete projects");
+    }
   }
 
   async function assertProjectWorkspaceWriteAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {
@@ -504,6 +513,7 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    await assertAgentCanMutateProjects(req, companyId);
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
       workspace?: Parameters<typeof svc.createWorkspace>[1];
       repositoryIds?: string[];
@@ -654,6 +664,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
     const body = { ...req.body };
     if (
       body.visibility !== undefined ||
@@ -1299,6 +1310,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
     const project = await svc.remove(id);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
