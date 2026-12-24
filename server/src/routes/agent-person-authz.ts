@@ -1,6 +1,6 @@
 import type { Request } from "express";
-import { and, eq, inArray } from "drizzle-orm";
-import { agents, heartbeatRuns, issueComments, projects, type Db } from "@paperclipai/db";
+import { and, eq, inArray, or } from "drizzle-orm";
+import { agents, heartbeatRuns, issueComments, issues, projects, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { forbidden, unauthorized } from "../errors.js";
 import { loadRunBoundIssue, runBoundIssueReference } from "../services/issue-creation-source.js";
@@ -102,18 +102,40 @@ const LOW_TRUST_ROUTINE_MUTATION_ERROR =
 const UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR =
   "Routine mutations by agents require a verified heartbeat run";
 
-async function resolveRunTrustIsStandard(
-  db: Db,
+type RoutineTrustRunRow = {
+  companyId: string;
+  agentId: string;
+  issueId: string | null;
+  nativeIssueId: string | null;
+  contextSnapshot: Record<string, unknown> | null;
+};
+
+type RoutineTrustIssueRow = {
+  id: string;
+  identifier: string | null;
+  companyId: string;
+  projectId: string | null;
+  executionPolicy: unknown;
+};
+
+type RoutineTrustProjectRow = {
+  id: string;
+  companyId: string;
+  executionWorkspacePolicy: unknown;
+};
+
+function evaluateRunTrustIsStandard(
   companyId: string,
   agent: { companyId: string; permissions: unknown },
-  run: {
-    companyId: string;
-    agentId: string;
-    issueId: string | null;
-    nativeIssueId: string | null;
-    contextSnapshot: Record<string, unknown> | null;
-  },
-): Promise<{ ok: true } | { ok: false; message: string }> {
+  run: RoutineTrustRunRow,
+  boundIssueRef: string | null,
+  boundIssue: RoutineTrustIssueRow | null,
+  boundProject: RoutineTrustProjectRow | null,
+): { ok: true } | { ok: false; message: string } {
+  if (boundIssueRef && !boundIssue) {
+    return { ok: false, message: UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR };
+  }
+
   const runContext = asRecord(run.contextSnapshot);
   const runExecutionPolicy =
     runContext.executionPolicy &&
@@ -121,24 +143,6 @@ async function resolveRunTrustIsStandard(
     !Array.isArray(runContext.executionPolicy)
       ? runContext.executionPolicy
       : null;
-
-  const boundIssueRef = runBoundIssueReference(run, { includeTaskKey: false });
-  const boundIssue = boundIssueRef ? await loadRunBoundIssue(db, run) : null;
-  if (boundIssueRef && !boundIssue) {
-    return { ok: false, message: UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR };
-  }
-
-  const boundProject = boundIssue?.projectId
-    ? await db
-        .select({
-          companyId: projects.companyId,
-          executionWorkspacePolicy: projects.executionWorkspacePolicy,
-        })
-        .from(projects)
-        .where(and(eq(projects.id, boundIssue.projectId), eq(projects.companyId, companyId)))
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
-    : null;
 
   const resolution = resolveCoreTrustPreset({
     companyId,
@@ -159,6 +163,96 @@ async function resolveRunTrustIsStandard(
     return { ok: false, message: LOW_TRUST_ROUTINE_MUTATION_ERROR };
   }
   return { ok: true };
+}
+
+async function assertRunsHaveStandardTrust(
+  db: Db,
+  companyId: string,
+  agent: { companyId: string; permissions: unknown },
+  runs: RoutineTrustRunRow[],
+): Promise<void> {
+  if (runs.length === 0) return;
+
+  const refsByRun = runs.map((run) => runBoundIssueReference(run, { includeTaskKey: false }));
+  const issueIds = [...new Set(refsByRun.filter((ref): ref is string => Boolean(ref && isUuidLike(ref))))];
+  const issueIdentifiers = [
+    ...new Set(
+      refsByRun
+        .filter((ref): ref is string => Boolean(ref && !isUuidLike(ref)))
+        .map((ref) => ref.toUpperCase()),
+    ),
+  ];
+
+  const issuePredicates = [
+    ...(issueIds.length > 0 ? [inArray(issues.id, issueIds)] : []),
+    ...(issueIdentifiers.length > 0 ? [inArray(issues.identifier, issueIdentifiers)] : []),
+  ];
+
+  const loadedIssues: RoutineTrustIssueRow[] =
+    issuePredicates.length > 0
+      ? await db
+          .select({
+            id: issues.id,
+            identifier: issues.identifier,
+            companyId: issues.companyId,
+            projectId: issues.projectId,
+            executionPolicy: issues.executionPolicy,
+          })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              issuePredicates.length === 1 ? issuePredicates[0]! : or(...issuePredicates),
+            ),
+          )
+      : [];
+
+  const issueById = new Map<string, RoutineTrustIssueRow>();
+  const issueByIdentifier = new Map<string, RoutineTrustIssueRow>();
+  for (const issue of loadedIssues) {
+    issueById.set(issue.id, issue);
+    if (issue.identifier) issueByIdentifier.set(issue.identifier.toUpperCase(), issue);
+  }
+
+  const projectIds = [
+    ...new Set(
+      loadedIssues
+        .map((issue) => issue.projectId)
+        .filter((projectId): projectId is string => typeof projectId === "string" && isUuidLike(projectId)),
+    ),
+  ];
+
+  const loadedProjects: RoutineTrustProjectRow[] =
+    projectIds.length > 0
+      ? await db
+          .select({
+            id: projects.id,
+            companyId: projects.companyId,
+            executionWorkspacePolicy: projects.executionWorkspacePolicy,
+          })
+          .from(projects)
+          .where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds)))
+      : [];
+
+  const projectById = new Map<string, RoutineTrustProjectRow>();
+  for (const project of loadedProjects) {
+    projectById.set(project.id, project);
+  }
+
+  for (let i = 0; i < runs.length; i += 1) {
+    const run = runs[i]!;
+    const boundIssueRef = refsByRun[i] ?? null;
+    const boundIssue = boundIssueRef
+      ? isUuidLike(boundIssueRef)
+        ? (issueById.get(boundIssueRef) ?? null)
+        : (issueByIdentifier.get(boundIssueRef.toUpperCase()) ?? null)
+      : null;
+    const boundProject = boundIssue?.projectId ? (projectById.get(boundIssue.projectId) ?? null) : null;
+    const check = evaluateRunTrustIsStandard(companyId, agent, run, boundIssueRef, boundIssue, boundProject);
+    if (!check.ok) {
+      throw forbidden(check.message);
+    }
+  }
 }
 
 async function resolveStandardTrustAgentForRoutineMutation(
@@ -214,10 +308,7 @@ async function resolveStandardTrustAgentForRoutineMutation(
     if (!run) {
       throw forbidden(UNVERIFIED_RUN_ROUTINE_MUTATION_ERROR);
     }
-    const check = await resolveRunTrustIsStandard(db, companyId, agent, run);
-    if (!check.ok) {
-      throw forbidden(check.message);
-    }
+    await assertRunsHaveStandardTrust(db, companyId, agent, [run]);
     return;
   }
 
@@ -240,12 +331,7 @@ async function resolveStandardTrustAgentForRoutineMutation(
         eq(heartbeatRuns.status, "running"),
       ),
     );
-  for (const activeRun of activeRuns) {
-    const check = await resolveRunTrustIsStandard(db, companyId, agent, activeRun);
-    if (!check.ok) {
-      throw forbidden(check.message);
-    }
-  }
+  await assertRunsHaveStandardTrust(db, companyId, agent, activeRuns);
 }
 
 /**
