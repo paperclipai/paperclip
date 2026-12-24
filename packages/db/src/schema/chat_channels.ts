@@ -33,6 +33,7 @@ import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { issueComments } from "./issue_comments.js";
 import { issues } from "./issues.js";
+import { teams } from "./teams.js";
 import { toolConnections } from "./tool_access.js";
 
 export const chatEndpoints = pgTable(
@@ -51,6 +52,7 @@ export const chatEndpoints = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: "restrict" }),
     sponsorUserId: text("sponsor_user_id"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     status: text("status")
       .$type<ChatEndpointStatus>()
       .notNull()
@@ -135,6 +137,9 @@ export const chatEndpoints = pgTable(
       sql`${table.concurrencyPolicy} in ('burst', 'queue', 'debounce', 'drop', 'concurrent')`,
     ),
     index("chat_endpoints_company_idx").on(table.companyId),
+    index("chat_endpoints_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
     index("chat_endpoints_agent_idx").on(
       table.companyId,
       table.assignedAgentId,

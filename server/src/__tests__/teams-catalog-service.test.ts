@@ -30,8 +30,31 @@ vi.mock("../services/company-portability.js", () => ({
   companyPortabilityService: () => mockCompanyPortabilityService,
 }));
 
+const mockCompanySkillPolicyService = vi.hoisted(() => ({
+  resolveAgentPrincipal: vi.fn(async (_companyId: string, agentId: string) => ({
+    type: "agent" as const,
+    id: agentId,
+    role: "engineer",
+  })),
+  evaluate: vi.fn(async () => ({
+    allowed: true,
+    action: "skills.install" as const,
+    reason: "no_policy_default" as const,
+    policyRevision: 0,
+    matchedRuleId: null,
+    remediation: null,
+  })),
+}));
+
+vi.mock("../services/company-skill-policy.js", () => ({
+  companySkillPolicyService: () => mockCompanySkillPolicyService,
+  normalizeSkillPolicySourceType: (value: string | null | undefined) => value ?? "unknown",
+}));
+
 vi.mock("../services/company-skills.js", () => ({
   companySkillService: () => mockCompanySkillService,
+  isGitRepoSkillImportSource: (source: string) => source.includes("github.com") || source.endsWith(".git"),
+  parseSkillImportSourceInput: (source: string) => ({ resolvedSource: source }),
 }));
 
 vi.mock("../services/activity-log.js", () => ({

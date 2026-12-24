@@ -19,11 +19,11 @@ export const issueAccessGrants = pgTable(
   (table) => ({
     subjectTypeCheck: check(
       "issue_access_grants_subject_type_check",
-      sql`${table.subjectType} in ('user', 'agent')`,
+      sql`${table.subjectType} in ('user', 'agent', 'team')`,
     ),
     sourceCheck: check(
       "issue_access_grants_source_check",
-      sql`${table.source} in ('explicit', 'assignment', 'project')`,
+      sql`${table.source} in ('explicit', 'assignment', 'project', 'team')`,
     ),
     predicateIdx: index("issue_access_grants_subject_active_issue_idx").on(
       table.subjectType,

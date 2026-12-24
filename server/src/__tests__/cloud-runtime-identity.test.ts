@@ -20,7 +20,6 @@ import {
   runtimePublicOrigin,
 } from "../services/cloud-runtime-identity.js";
 import { routineWebhookUrl } from "../services/routines.js";
-import { paperclipCloudConnectorEnrollmentStatus } from "../services/paperclip-cloud-connector-enrollment.js";
 import { cloudRuntimeIdentityMiddleware } from "../middleware/cloud-runtime-identity.js";
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "../middleware/idle-admission.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
@@ -168,11 +167,6 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
     expect(routineWebhookUrl("hook-1")).toBe(
       "https://gonzo.staging.paperclip.app/api/routine-triggers/public/hook-1/fire",
     );
-    expect(paperclipCloudConnectorEnrollmentStatus()).toMatchObject({
-      configured: true,
-      status: "active",
-      origins: [CANONICAL_ORIGIN],
-    });
   });
 
   it("applies the assertion on the existing health request and acknowledges the exact origin", async () => {

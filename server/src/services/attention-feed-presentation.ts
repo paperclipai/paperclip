@@ -103,7 +103,7 @@ export async function loadIdleExternalChatIssueIds(db: Db, companyId: string): P
         eq(chatConversations.companyId, companyId),
         sql`${chatConversations.state} = 'waiting'`,
         isNotNull(chatConversations.issueId),
-        sql`${chatEndpoints.provider} in ('slack', 'speko')`,
+        sql`${chatEndpoints.provider} in ('slack', 'speko', 'microsoft-teams')`,
         sql`${chatEndpoints.status} in ('active', 'verifying')`,
       )),
   );

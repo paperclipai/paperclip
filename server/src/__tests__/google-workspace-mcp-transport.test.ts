@@ -21,7 +21,7 @@ import { assignedToolName, createAssignedMcpTools } from "../services/native-run
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
-import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../services/oauth-broker-types.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));

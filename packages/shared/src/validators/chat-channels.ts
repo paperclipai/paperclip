@@ -119,6 +119,7 @@ export const createChatEndpointSchema = z
   .object({
     provider: chatProviderSchema.exclude(["agentmail"]),
     assignedAgentId: z.string().uuid(),
+    ownerTeamId: z.string().uuid().optional().nullable(),
     applicationId: z.string().uuid().optional(),
     name: z.string().trim().min(1).max(160).optional(),
     slackApp: slackAppConfigurationSchema.optional(),
@@ -145,6 +146,7 @@ export const updateChatEndpointSchema = z
     requireAtMention: z.boolean().optional(),
     allowGroupChats: z.boolean().optional(),
     allowUnlinkedPeople: z.boolean().optional(),
+    ownerTeamId: z.string().uuid().optional().nullable(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {

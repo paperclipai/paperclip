@@ -590,6 +590,30 @@ export function adapterExecutionTargetUsesPaperclipBridge(
   return target?.kind === "remote";
 }
 
+export function isRemoteSandboxExecutionTarget(
+  target: { kind?: string; transport?: string } | null | undefined,
+): boolean {
+  return target?.kind === "remote" && target.transport === "sandbox";
+}
+
+export function filterRuntimeMcpServersForExecutionTarget<
+  T extends { token?: string | null; connectionId?: string | null },
+>(
+  servers: readonly T[],
+  executionTarget: { kind?: string; transport?: string } | null | undefined,
+  authToken: string | null | undefined,
+): T[] {
+  if (!isRemoteSandboxExecutionTarget(executionTarget)) {
+    return [...servers];
+  }
+  const normalizedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
+  return servers.filter((server) => {
+    if (server.connectionId === "paperclip-project-tools") return false;
+    if (normalizedAuthToken.length > 0 && server.token === normalizedAuthToken) return false;
+    return true;
+  });
+}
+
 export function describeAdapterExecutionTarget(
   target: AdapterExecutionTarget | null | undefined,
 ): string {
