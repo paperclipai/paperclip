@@ -394,9 +394,14 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       installedConnections,
     };
   }
-  async function getConnectionAssignmentsForAgent(companyId: string, agentId: string, connectionIds: string[]) {
+  async function getConnectionAssignmentsForAgent(
+    companyId: string,
+    agentId: string,
+    connectionIds: string[],
+    options?: { lowTrust?: boolean },
+  ) {
     const { activeProfiles, lowTrust, installedConnectionsPromise } =
-      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId, options);
     if (activeProfiles.length === 0 || connectionIds.length === 0) {
       return { allowedConnectionIds: [], installedConnections: await installedConnectionsPromise };
     }

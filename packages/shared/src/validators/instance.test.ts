@@ -259,4 +259,16 @@ describe("instance experimental settings validators", () => {
     });
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableCodeMode: "true" }).success).toBe(false);
   });
+
+  it("defaults Teams off and accepts explicit boolean patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableTeams).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableTeams");
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableTeams: true })).toEqual({
+      enableTeams: true,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableTeams: false })).toEqual({
+      enableTeams: false,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableTeams: "true" }).success).toBe(false);
+  });
 });

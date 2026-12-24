@@ -25,6 +25,8 @@ export interface Team {
   createdAt: Date;
   updatedAt: Date;
   memberCount?: number;
+  humanCount?: number;
+  agentCount?: number;
   currentActorRole?: TeamMemberRole | null;
   breakGlass?: boolean;
 }

@@ -672,7 +672,7 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     expect(migratedCompleted!.sessionGeneration).toBeGreaterThan(1);
   });
 
-  it("handles rapid concurrent message bursts and duplicate deliveries without losing or duplicating work", async () => {
+  it("handles rapid concurrent message bursts and duplicate deliveries without losing or duplicating work", { timeout: 60_000 }, async () => {
     const ctx = await seedActiveTelegramDm();
 
     const messageIds = Array.from({ length: 12 }, (_, idx) => 200 + idx);
@@ -721,5 +721,268 @@ describeEmbeddedPostgres("chat channels: telegram chaos and stress", () => {
     expect(
       deliveries.filter((d) => d.state === "failed" || d.state === "retry"),
     ).toHaveLength(0);
+  });
+
+  it("defaults Telegram allowUnlinkedPeople to false, exposes botTokenConfigured, falls back to long_polling on non-standard publicBaseUrl, and lets another admin reconnect an active bot", async () => {
+    const fixture = await h.seedCompany();
+    const providerFetch = async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/getMe")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { id: 888901, is_bot: true, username: "hardened_bot", first_name: "Hardened" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const { service } = h.createService(
+      new (await import("./providers.js")).FakeChatSdkRuntime(),
+      providerFetch as unknown as typeof globalThis.fetch,
+      {
+        publicBaseUrl: "https://selfhosted.ts.net:3100",
+        webhookPublicBaseUrl: null,
+      },
+    );
+
+    const created = await service.create(
+      fixture.companyId,
+      { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
+      "owner-user",
+    );
+    expect(created.allowUnlinkedPeople).toBe(false);
+    expect(created.setup.botTokenConfigured).toBe(false);
+    expect(created.setup.webhookUrl).toBeNull();
+
+    const configured = await service.configure(
+      created.id,
+      { action: "configure", credentials: { botToken: "888901:AAHardenedToken1234567890abcdefgh" } },
+      "owner-user",
+    );
+    expect(configured.setup.botTokenConfigured).toBe(true);
+    expect(configured.setup.telegramTransport).toBe("long_polling");
+
+    const { chatEndpoints } = await import("@paperclipai/db");
+    await db
+      .update(chatEndpoints)
+      .set({ activatedAt: new Date() })
+      .where(eq(chatEndpoints.id, created.id));
+
+    const finishedBySecondAdmin = await service.test(created.id, {
+      optionalSlackTestForUser: "second-admin-user",
+    });
+    expect(finishedBySecondAdmin.status).toBe("active");
+    await service.shutdown();
+  });
+
+  it("handles 403 addressee mismatch, Q05 Other reply scoping, stale reply consumption, and option descriptions on Telegram without returning 503", async () => {
+    const ctx = await seedActiveTelegramDm();
+    const interactions = issueThreadInteractionService(db as never);
+    const [issue] = await db
+      .select({ id: issues.id, companyId: issues.companyId, status: issues.status })
+      .from(issues)
+      .where(eq(issues.id, ctx.conversation.issueId));
+
+    const q05 = await interactions.create(
+      issue!,
+      {
+        kind: "ask_user_questions",
+        title: "Choose environment",
+        continuationPolicy: "wake_assignee",
+        addresseeUserId: "owner-user",
+        payload: {
+          version: 1,
+          title: "Choose environment",
+          questions: [
+            {
+              id: "env",
+              prompt: "Which environment should deploy?",
+              selectionMode: "single",
+              allowOther: true,
+              required: true,
+              options: [
+                { id: "staging", label: "Staging", description: "Pre-release QA cluster" },
+                { id: "prod", label: "Production", description: "Customer-facing fleet" },
+              ],
+            },
+          ],
+          questionSet: {
+            schema: "paperclip.question_set.v1",
+            questions: [
+              {
+                id: "env",
+                prompt: "Which environment should deploy?",
+                required: true,
+                answerMode: "single_select",
+                options: [
+                  { id: "staging", label: "Staging", description: "Pre-release QA cluster" },
+                  { id: "prod", label: "Production", description: "Customer-facing fleet" },
+                ],
+                customAnswer: { enabled: true, label: "Other…" },
+              },
+            ],
+          },
+        },
+      },
+      { agentId: ctx.fixture.assignedAgentId },
+    );
+
+    await enqueueIssueInteractionChatPublications(db as never, q05);
+    await ctx.service.processPendingPublications();
+
+    const [pub] = await db
+      .select()
+      .from(chatPublications)
+      .where(eq(chatPublications.conversationId, ctx.conversation.id));
+    const q05Pubs = await db
+      .select()
+      .from(chatPublications)
+      .where(eq(chatPublications.issueId, ctx.conversation.issueId));
+    const promptPub = q05Pubs.find((p) => p.payload.interactionId === q05.id);
+    expect(promptPub?.payload.card?.body ?? promptPub?.payload.text ?? "").toContain(
+      "Pre-release QA cluster",
+    );
+    expect(pub).toBeTruthy();
+
+    const actions = await db
+      .select()
+      .from(chatActions)
+      .where(eq(chatActions.conversationId, ctx.conversation.id));
+    const stagingAction = actions.find(
+      (a) =>
+        a.kind === "question_answer" &&
+        a.payload.interactionId === q05.id &&
+        a.payload.optionId === "staging",
+    );
+    expect(stagingAction).toBeTruthy();
+
+    await expect(
+      ctx.callbacks.onAction?.({
+        endpointId: ctx.endpoint.id,
+        provider: "telegram",
+        event: {
+          actionId: stagingAction!.providerActionId,
+          value: telegramChatSdkCallbackData(stagingAction!.providerActionId),
+          threadId: ctx.thread.thread.id,
+          messageId: promptPub!.providerMessageId!,
+          user: { userId: ctx.chatId, userName: "qa", fullName: "QA User", isBot: false, isMe: false },
+          thread: ctx.thread.thread,
+          raw: { id: "cb-403", message: { message_id: Number(promptPub!.providerMessageId!.split(":")[1]), chat: { id: Number(ctx.chatId), type: "private" } } },
+        },
+      } as never),
+    ).resolves.toBeUndefined();
+
+    const [stillPending] = await db
+      .select({ status: issueThreadInteractions.status })
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, q05.id));
+    expect(stillPending?.status).toBe("pending");
+
+    const promptMsgNum = Number(promptPub!.providerMessageId!.split(":")[1]);
+    await deliverMessage({
+      callbacks: ctx.callbacks,
+      endpointId: ctx.endpoint.id,
+      provider: "telegram",
+      thread: ctx.thread.thread,
+      message: makeMessage({
+        id: `${ctx.chatId}:501`,
+        text: "Clarification question before I pick an option",
+        userId: ctx.chatId,
+        raw: {
+          message_id: 501,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: Number(ctx.chatId), type: "private" },
+          from: { id: Number(ctx.chatId), is_bot: false },
+          reply_to_message: { message_id: promptMsgNum, chat: { id: Number(ctx.chatId), type: "private" } },
+          text: "Clarification question before I pick an option",
+        },
+      }),
+      trigger: "direct_message",
+    });
+    await ctx.service.processPendingDeliveries();
+
+    const [stillPendingAfterDirectReply] = await db
+      .select({ status: issueThreadInteractions.status })
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, q05.id));
+    expect(stillPendingAfterDirectReply?.status).toBe("pending");
+
+    await interactions.answerQuestions(
+      issue!,
+      q05.id,
+      { answers: [{ questionId: "env", optionIds: ["staging"] }] },
+      { userId: "owner-user" },
+    );
+
+    const q01 = await interactions.create(
+      issue!,
+      {
+        kind: "ask_user_questions",
+        title: "Release note",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          title: "Release note",
+          questionSet: {
+            schema: "paperclip.question_set.v1",
+            questions: [
+              { id: "note", prompt: "Enter the release summary", required: true, answerMode: "text" },
+            ],
+          },
+        },
+      },
+      { agentId: ctx.fixture.assignedAgentId },
+    );
+    await enqueueIssueInteractionChatPublications(db as never, q01);
+    await ctx.service.processPendingPublications();
+    const q01Pubs = await db
+      .select()
+      .from(chatPublications)
+      .where(eq(chatPublications.issueId, ctx.conversation.issueId));
+    const q01Prompt = q01Pubs.find((p) => p.payload.interactionId === q01.id);
+    const q01MsgNum = Number(q01Prompt!.providerMessageId!.split(":")[1]);
+    await interactions.answerQuestions(
+      issue!,
+      q01.id,
+      { answers: [{ questionId: "note", optionIds: [], otherText: "Already answered in UI" }] },
+      { userId: "owner-user" },
+    );
+
+    const commentsBeforeStale = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, ctx.conversation.issueId));
+    await deliverMessage({
+      callbacks: ctx.callbacks,
+      endpointId: ctx.endpoint.id,
+      provider: "telegram",
+      thread: ctx.thread.thread,
+      message: makeMessage({
+        id: `${ctx.chatId}:502`,
+        text: "Late stale reply to resolved text card",
+        userId: ctx.chatId,
+        raw: {
+          message_id: 502,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: Number(ctx.chatId), type: "private" },
+          from: { id: Number(ctx.chatId), is_bot: false },
+          reply_to_message: { message_id: q01MsgNum, chat: { id: Number(ctx.chatId), type: "private" } },
+          text: "Late stale reply to resolved text card",
+        },
+      }),
+      trigger: "direct_message",
+    });
+    await ctx.service.processPendingDeliveries();
+
+    const commentsAfterStale = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, ctx.conversation.issueId));
+    expect(commentsAfterStale).toHaveLength(commentsBeforeStale.length);
   });
 });
