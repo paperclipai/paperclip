@@ -20,7 +20,6 @@ import {
   autoUnassignLowTrustAssignees,
   findPrivateSubtreeIssueIdsForProjects,
   isAgentPositivelyLowTrust,
-  promoteQuarantinedSourceTrustForIssues,
 } from "../services/low-trust-privacy.js";
 import {
   addProjectAccessMemberSchema,
@@ -854,12 +853,6 @@ export function projectRoutes(db: Db) {
               agentApiKeyId: actor.agentApiKeyId,
               reason: "project_access_member_added",
             },
-          );
-          await promoteQuarantinedSourceTrustForIssues(
-            tx,
-            project.companyId,
-            affectedIssueIds,
-            { actorType: actor.actorType, actorId: actor.actorId },
           );
         }
       }

@@ -2307,6 +2307,7 @@ describe("iMessage Photon channel control plane", () => {
     let checkpointEntered!: () => void;
     let runtimeShutdownEntered!: () => void;
     let checkpointCalls = 0;
+    let gatedSequence: number | undefined;
     let restartedRuntime: ChatSdkRuntime | undefined;
     const checkpointReady = new Promise<void>((resolve) => {
       checkpointEntered = resolve;
@@ -2328,6 +2329,7 @@ describe("iMessage Photon channel control plane", () => {
           ...opts.callbacks,
           onPhotonCheckpoint: async (sequence) => {
             checkpointCalls += 1;
+            gatedSequence = sequence;
             checkpointEntered();
             await checkpointGate;
             try {
@@ -2345,6 +2347,16 @@ describe("iMessage Photon channel control plane", () => {
       if (this === restartedRuntime) runtimeShutdownEntered();
       return originalShutdown.call(this);
     });
+    const key = `photon:${createHash("sha256").update("checkpoint").digest("hex")}`;
+    const checkpointRows = () => db
+      .select({ value: chatSdkState.value })
+      .from(chatSdkState)
+      .where(and(eq(chatSdkState.endpointId, t.endpoint.id), eq(chatSdkState.stateKey, key)));
+    const firstCheckpoint = [{ value: { schema: 1, lineId: "line", sequence: 0 } }];
+    await vi.waitFor(async () => expect(await checkpointRows()).toEqual(firstCheckpoint), { timeout: 10_000, interval: 50 });
+    vi.mocked(PhotonChatAdapter.prototype.recoveryStream).mockImplementation(
+      () => stream([{ type: "photon.ignored", sequence: 1 }, { type: "catchup.complete", headSequence: 1 }]),
+    );
     try {
       const restarted = await t.restart();
       await checkpointReady;
@@ -2353,15 +2365,10 @@ describe("iMessage Photon channel control plane", () => {
       releaseCheckpoint();
       await expect(shutdownPromise).resolves.toBeUndefined();
       expect(checkpointCalls).toBe(1);
+      expect(gatedSequence).toBe(1);
       expect(checkpointRejected).toBe(true);
       expect((await t.service.get(t.endpoint.id)).status).not.toBe("attention");
-      const key = `photon:${createHash("sha256").update("checkpoint").digest("hex")}`;
-      expect(
-        await db
-          .select({ value: chatSdkState.value })
-          .from(chatSdkState)
-          .where(and(eq(chatSdkState.endpointId, t.endpoint.id), eq(chatSdkState.stateKey, key))),
-      ).toEqual([]);
+      expect(await checkpointRows()).toEqual(firstCheckpoint);
     } finally {
       releaseCheckpoint();
     }

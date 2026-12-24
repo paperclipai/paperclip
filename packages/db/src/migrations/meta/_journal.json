@@ -4065,8 +4065,15 @@
     {
       "idx": 582,
       "version": "7",
-      "when": 1798083889867,
-      "tag": "0582_amusing_gateway",
+      "when": 1798093903000,
+      "tag": "0582_quarantined_artifacts_issues_to_private",
+      "breakpoints": true
+    },
+    {
+      "idx": 583,
+      "version": "7",
+      "when": 1798093904000,
+      "tag": "0583_amusing_gateway",
       "breakpoints": true
     }
   ]

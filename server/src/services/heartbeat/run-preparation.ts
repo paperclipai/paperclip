@@ -112,11 +112,6 @@ import {
   DIRECT_NON_INVOKABLE_STATUSES,
   type AgentOrgRow,
 } from "../agent-invokability.js";
-import {
-  isLowTrustQuarantined,
-  redactQuarantinedBodyForHigherTrust,
-  sanitizeQuarantinedCommentForHigherTrust,
-} from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
@@ -2628,10 +2623,7 @@ export async function buildPaperclipWakePayload(input: {
   let truncated = false;
   let missingCommentCount = 0;
   const cutExistingIds: string[] = [];
-  const safeContinuationSummary =
-    continuationSummary && !input.exposeLowTrustRaw
-      ? redactQuarantinedBodyForHigherTrust(continuationSummary)
-      : continuationSummary;
+  const safeContinuationSummary = continuationSummary;
 
   for (let index = commentIds.length - 1; index >= 0; index -= 1) {
     const commentId = commentIds[index];
@@ -2656,10 +2648,7 @@ export async function buildPaperclipWakePayload(input: {
     }
 
     const deletedAt = row.deletedAt ?? null;
-    const safeRow =
-      deletedAt || input.exposeLowTrustRaw
-        ? row
-        : sanitizeQuarantinedCommentForHigherTrust(row);
+    const safeRow = row;
     const fullBody = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
     const body =
       fullBody.length > allowedBodyChars
@@ -2701,10 +2690,7 @@ export async function buildPaperclipWakePayload(input: {
     .slice(0, MAX_WAKE_CUT_COMMENT_IDS);
 
   const attachmentCommentIds = comments.flatMap((comment) =>
-    typeof comment.id === "string" &&
-    comment.deletedAt === null &&
-    (input.exposeLowTrustRaw ||
-      !isLowTrustQuarantined(comment.sourceTrust as SourceTrustMetadata | null))
+    typeof comment.id === "string" && comment.deletedAt === null
       ? [comment.id]
       : [],
   );

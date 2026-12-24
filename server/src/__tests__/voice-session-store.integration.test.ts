@@ -209,7 +209,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await vi.advanceTimersByTimeAsync(saved.nextCheckAt.getTime() - Date.now() + 1000); await settle();
       const projected = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
       expect(projected!.body).toContain("A test request");
-      expect(projected!.sourceTrust).toMatchObject({ preset: "low_trust_review", disposition: "quarantined" });
       expect(f.transport.callReport).toHaveBeenCalledTimes(2); expect(onError).not.toHaveBeenCalled();
     } finally {
       await coordinator.stop(); vi.useRealTimers();
@@ -1668,7 +1667,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const [task] = await db.select().from(issues).where(eq(issues.id, f.call.intakeIssueId!));
     expect(task.description).toContain("You are on a live phone call");
     expect(task.description).toContain("Immediately post a brief, caller-safe task comment");
-    expect(task).toMatchObject({status: "todo", assigneeAgentId: f.agentId, responsibleUserId: null, sourceTrust: {disposition: "quarantined", preset: "low_trust_review"}, executionPolicy: {authorizationPolicy: {trustBoundary: {issueIds: [task.id], allowedAgentIds: [f.agentId], allowedToolClasses: [], allowedSecretBindingIds: []}}}});
+    expect(task).toMatchObject({status: "todo", assigneeAgentId: f.agentId, responsibleUserId: null, executionPolicy: {authorizationPolicy: {trustBoundary: {issueIds: [task.id], allowedAgentIds: [f.agentId], allowedToolClasses: [], allowedSecretBindingIds: []}}}});
     const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.issueId, task.id));
     expect(conversation.communicationGuidance).toContain("Keep your existing identity, runtime, tools");
     expect(conversation.communicationGuidance).toContain("every 10 to 20 seconds");
@@ -1716,7 +1715,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(await db.transaction(tx => f.store.authorizePrincipal(tx, f.companyId, f.endpointId, `voice:${f.call.sessionId}`))).toMatchObject({allowed: true, userId: null});
       const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.call.intakeIssueId!));
       expect(comments.map(c => c.body)).toEqual(["Help draft a public inquiry", "Keep it short"]);
-      expect(comments.every(c => !c.authorUserId && c.sourceTrust?.preset === "low_trust_review")).toBe(true);
+      expect(comments.every(c => !c.authorUserId)).toBe(true);
       const [task] = await db.select().from(issues).where(eq(issues.id, f.call.intakeIssueId!));
       expect(task.title).toBe("Help draft a public inquiry");
       expect(task.executionWorkspaceSettings).toMatchObject({mode: "isolated_workspace", workspaceStrategy: {type: "cloud_sandbox"}});
@@ -1737,7 +1736,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await f.service.reconcile(1000);
     const docs = documentService(db), key = `voice-transcript-${f.call.sessionId}`;
     const first = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
-    expect(first).toMatchObject({sourceTrust: {preset: "low_trust_review", disposition: "quarantined"}});
     expect(first?.body).toContain("**Caller**"); expect(first?.body).toContain("**Agent**");
     expect(first?.body).toContain("Here is your draft"); expect(first?.body).toContain("interrupted");
     await db.update(chatVoiceReports).set({nextCheckAt: new Date(0)}).where(eq(chatVoiceReports.sessionId, f.call.sessionId!));
