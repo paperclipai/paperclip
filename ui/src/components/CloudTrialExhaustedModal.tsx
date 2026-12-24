@@ -183,20 +183,11 @@ export function CloudTrialExhaustedModal({
         {/* Header */}
         <div className="border-b border-border bg-card px-6 py-4">
           <div className="flex items-start gap-3">
-            <div
-              className={cn(
-                "mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border",
-                phase === "done"
-                  ? "border-(--status-task-icon-done)/30 bg-(--diff-add-bg) text-(--diff-add-fg)"
-                  : "border-border bg-muted/50 text-foreground",
-              )}
-            >
-              {phase === "done" ? (
+            {phase === "done" && (
+              <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-(--status-task-icon-done)/30 bg-(--diff-add-bg) text-(--diff-add-fg)">
                 <CheckCircle2 className="size-4" />
-              ) : (
-                <Sparkles className="size-4" />
-              )}
-            </div>
+              </div>
+            )}
             <div className="min-w-0 flex-1 space-y-1">
               <DialogHeader className="text-left">
                 <DialogTitle className="text-base font-semibold">

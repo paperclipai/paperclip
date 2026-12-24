@@ -44,6 +44,7 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
+import { loadCoordinatedTaskTrustContextInTx, resolveCoordinatedTaskCreateTrustFields } from "./task-trust.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
@@ -687,6 +688,7 @@ export async function createCoordinatedTasks(
 
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
+    const taskTrustContext = await loadCoordinatedTaskTrustContextInTx(tx, companyId, actor, input.tasks);
     const results: Array<{
       result: CreatedCoordinatedTaskResult;
       blockedByKeys: string[];
@@ -777,9 +779,11 @@ export async function createCoordinatedTasks(
         }
       }
 
+      const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
       const createdIssue = await issuesSvc.create(
         companyId,
         {
+          ...(trustCreateFields ?? {}),
           title: item.title,
           description: item.description ?? null,
           status: item.status ?? "todo",

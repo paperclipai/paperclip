@@ -12,6 +12,7 @@ import type {
 } from "./contracts/native-execution.js";
 import { readProviderFailure } from "./contracts/provider-failure.generated.js";
 import {
+  boundFoundryModelEnvelopeForPrpCommand,
   buildNativeModelEnvelope,
   parseNativeExecutionInput,
 } from "./contracts/native-execution.js";
@@ -3505,6 +3506,7 @@ export async function executeNativeSession(
             // Source references cannot resolve after replacing the task prompt.
             modelEnvelope.completionContract = structuredClone(input.completionContract.contract);
             if ("requestedSkills" in modelEnvelope) modelEnvelope.requestedSkills = [];
+            if ("foundryTurnInput" in modelEnvelope) delete modelEnvelope.foundryTurnInput;
             modelEnvelope.task.prompt = [
               "Paperclip semantic-result recovery for a prior completed provider turn.",
               "The prior turn already performed the work and its user-facing final answer is recorded.",
@@ -3524,9 +3526,21 @@ export async function executeNativeSession(
             const supplemental = [attachments, queuedInput].filter(Boolean).join("\n\n");
             if (supplemental && "task" in modelEnvelope) {
               modelEnvelope.task.prompt = `${modelEnvelope.task.prompt}\n\n${supplemental}`;
+              if ("foundryTurnInput" in modelEnvelope && modelEnvelope.foundryTurnInput) {
+                modelEnvelope.foundryTurnInput = {
+                  fresh: `${modelEnvelope.foundryTurnInput.fresh}\n\n${supplemental}`,
+                  resumed: `${modelEnvelope.foundryTurnInput.resumed}\n\n${supplemental}`,
+                };
+              }
             } else if (supplemental && "events" in modelEnvelope) {
               modelEnvelope.events = `${modelEnvelope.events}\n\n${supplemental}`;
             }
+          }
+          if (input.provider.kind === "azure_foundry") {
+            modelEnvelope = boundFoundryModelEnvelopeForPrpCommand(
+              modelEnvelope,
+              input.completionContract.contract.criteria,
+            );
           }
           // A recovered session is shared provider state: prove ownership with
           // the fenced checkpoint right before the submit. A new session's
