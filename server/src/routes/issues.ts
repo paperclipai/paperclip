@@ -5,6 +5,7 @@ import {
   savePluginAvailabilityNotification,
 } from "../services/plugin-availability-subscriptions.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { isStandardTrustRequest } from "./agent-person-authz.js";
 import {
   isCloudSupportSession,
   runsHiddenFromSupportSession,
@@ -8810,15 +8811,17 @@ export function issueRoutes(
 
   function compactIssueProject(
     project: Awaited<ReturnType<typeof resolveIssueProjectAndGoal>>["project"],
+    options?: { redactGoals?: boolean },
   ) {
     if (!project) return null;
+    const redactGoals = options?.redactGoals === true;
     return {
       id: project.id,
       companyId: project.companyId,
       urlKey: project.urlKey,
-      goalId: project.goalId,
-      goalIds: project.goalIds,
-      goals: project.goals,
+      goalId: redactGoals ? null : project.goalId,
+      goalIds: redactGoals ? [] : project.goalIds,
+      goals: redactGoals ? [] : project.goals,
       name: project.name,
       description: project.description,
       visibility: project.visibility,
@@ -9239,7 +9242,7 @@ export function issueRoutes(
       redactLowTrust?: boolean;
     },
   ) {
-    const [documentPayload, workProducts, channelPath] = await Promise.all([
+    const [documentPayload, workProducts, channelPath, standardTrust] = await Promise.all([
       preloaded?.documentPayload !== undefined
         ? Promise.resolve(preloaded.documentPayload)
         : time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
@@ -9249,6 +9252,7 @@ export function issueRoutes(
       preloaded && "channelPath" in preloaded
         ? Promise.resolve(preloaded.channelPath ?? null)
         : resolveVisibleChannelPathForIssue(req, issue),
+      isStandardTrustRequest(db, req, issue.companyId),
     ]);
     const hasQuarantinedArtifact =
       isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
@@ -9272,6 +9276,7 @@ export function issueRoutes(
       : workProducts;
     return {
       ...stripIssueClaimTokenHash(issue),
+      ...(standardTrust ? {} : { goalId: null }),
       ...visibleDocumentPayload,
       workProducts: visibleWorkProducts,
       channelPath,
@@ -9977,11 +9982,18 @@ export function issueRoutes(
       throw error;
     }
     let result: typeof visibleRows;
+    let standardTrust: boolean;
     try {
-      result = await time("redact_edges", () => redactIssueRelationEdgesOnRows(req, companyId, visibleRows));
+      [result, standardTrust] = await Promise.all([
+        time("redact_edges", () => redactIssueRelationEdgesOnRows(req, companyId, visibleRows)),
+        isStandardTrustRequest(db, req, companyId),
+      ]);
     } catch (error) {
       overlappedDownstream.promise?.catch(() => {});
       throw error;
+    }
+    if (!standardTrust) {
+      result = result.map((row) => ({ ...row, goalId: null }));
     }
     if (view === "index") {
       const body = result.map((issue) =>
@@ -11050,7 +11062,11 @@ export function issueRoutes(
       recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id),
       resolveVisibleChannelPathForIssue(req, issue),
     ]);
-    const visibleProject = await visibleIssueProject(req, project);
+    const [visibleProject, standardTrust] = await Promise.all([
+      visibleIssueProject(req, project),
+      isStandardTrustRequest(db, req, issue.companyId),
+    ]);
+    const visibleGoal = standardTrust ? goal : null;
     const recoveryActionsByRelationIssue = await relationRecoveryActionMap(
       req.actor,
       recoveryActionsSvc,
@@ -11116,7 +11132,7 @@ export function issueRoutes(
         kvLabels: issue.kvLabels ?? {},
         resultSchemaRef: issue.resultSchemaRef ?? null,
         schemaBlocks: issue.schemaBlocks ?? [],
-        goalId: goal?.id ?? issue.goalId,
+        goalId: standardTrust ? (visibleGoal?.id ?? issue.goalId) : null,
         parentId: issue.parentId,
         blockedBy: visibleRelations.blockedBy,
         blocks: visibleRelations.blocks,
@@ -11141,13 +11157,13 @@ export function issueRoutes(
             targetDate: visibleProject.targetDate,
           }
         : null,
-      goal: goal
+      goal: visibleGoal
         ? {
-            id: goal.id,
-            title: goal.title,
-            status: goal.status,
-            level: goal.level,
-            parentId: goal.parentId,
+            id: visibleGoal.id,
+            title: visibleGoal.title,
+            status: visibleGoal.status,
+            level: visibleGoal.level,
+            parentId: visibleGoal.parentId,
           }
         : null,
       commentCursor,
@@ -11626,10 +11642,12 @@ export function issueRoutes(
       isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
       (documentPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
       (workProducts ?? []).some((wp) => isLowTrustQuarantined(wp.sourceTrust));
-    const redactDocumentPayload =
+    const [redactDocumentPayload, standardTrust] = await Promise.all([
       hasQuarantinedArtifactInPayload && req.actor.type === "agent"
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
+        ? shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        : Promise.resolve(false),
+      isStandardTrustRequest(db, req, issue.companyId),
+    ]);
     const visibleDocumentPayload = redactDocumentPayload
       ? {
           ...documentPayload,
@@ -11642,11 +11660,20 @@ export function issueRoutes(
     const visibleWorkProducts = redactDocumentPayload
       ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
       : workProducts;
+    const visibleGoal = standardTrust ? goal : null;
+    const visibleAncestors = standardTrust
+      ? ancestors
+      : ancestors.map((ancestor) => ({
+          ...ancestor,
+          goalId: null,
+          goal: null,
+          project: ancestor.project ? { ...ancestor.project, goalId: null } : null,
+        }));
     res.json({
       ...stripIssueClaimTokenHash(issue),
       ...inboxArchiveFields,
-      goalId: goal?.id ?? issue.goalId,
-      ancestors,
+      goalId: standardTrust ? (visibleGoal?.id ?? issue.goalId) : null,
+      ancestors: visibleAncestors,
       ...(blockerAttention ? { blockerAttention } : {}),
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
@@ -11660,9 +11687,16 @@ export function issueRoutes(
       relatedWork: visibleReferenceSummary,
       referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
       ...visibleDocumentPayload,
-      project: compactIssueProject(visibleProject),
-      goal: goal ?? null,
-      mentionedProjects: visibleMentionedProjects,
+      project: compactIssueProject(visibleProject, { redactGoals: !standardTrust }),
+      goal: visibleGoal ?? null,
+      mentionedProjects: standardTrust
+        ? visibleMentionedProjects
+        : visibleMentionedProjects.map((mentionedProject) => ({
+            ...mentionedProject,
+            goalId: null,
+            goalIds: [],
+            goals: [],
+          })),
       currentExecutionWorkspace: compactIssueExecutionWorkspace(currentExecutionWorkspace),
       workProducts: visibleWorkProducts,
       externalChannelBinding,

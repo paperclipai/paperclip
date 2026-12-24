@@ -72,6 +72,7 @@ import {
 } from "../services/skills-catalog.js";
 import { badRequest, conflict, forbidden, unauthorized, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { getTelemetryClient } from "../telemetry.js";
 import {
   emitSkillCatalogInstalled,
@@ -659,9 +660,28 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         folderId: firstQueryString(req.query.folderId),
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
-      const result = view === "list"
-        ? await svc.list(companyId, parsedQuery, { slim: true })
-        : await svc.list(companyId, parsedQuery);
+      const [standardTrust, rawResult] = parsedQuery.folderId
+        ? await (async () => {
+            const isStandard = await isStandardTrustRequest(db, req, companyId);
+            if (!isStandard) return [false, null] as const;
+            const rows = view === "list"
+              ? await svc.list(companyId, parsedQuery, { slim: true })
+              : await svc.list(companyId, parsedQuery);
+            return [true, rows] as const;
+          })()
+        : await Promise.all([
+            isStandardTrustRequest(db, req, companyId),
+            view === "list"
+              ? svc.list(companyId, parsedQuery, { slim: true })
+              : svc.list(companyId, parsedQuery),
+          ]);
+      if (rawResult === null) {
+        sendList([]);
+        return;
+      }
+      const result = standardTrust
+        ? rawResult
+        : rawResult.map((skill) => ({ ...skill, folderId: null, folderPath: null }));
       if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
         emitSkillSearched({
           companyId,
@@ -686,12 +706,15 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     const skillId = req.params.skillId as string;
     assertCompanyAccess(req, companyId);
-    const result = await svc.detail(companyId, skillId, skillActor(req));
+    const [result, standardTrust] = await Promise.all([
+      svc.detail(companyId, skillId, skillActor(req)),
+      isStandardTrustRequest(db, req, companyId),
+    ]);
     if (!result) {
       res.status(404).json({ error: "Skill not found" });
       return;
     }
-    res.json(result);
+    res.json(standardTrust ? result : { ...result, folderId: null, folderPath: null });
   });
 
   router.get("/companies/:companyId/skills/:skillId/fork-precheck", async (req, res) => {

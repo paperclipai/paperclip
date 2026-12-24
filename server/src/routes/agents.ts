@@ -19,6 +19,7 @@ import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId, aiLoginUserAction } from "./connection-management-authz.js";
+import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
 import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, isProviderApiPlacementAgent, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
@@ -4759,9 +4760,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ? rows.filter((issue) => new Date(issue.createdAt) >= new Date(worktreeActivation.cutoff))
       : [];
     const issueIds = eligibleRows.map((issue) => issue.id);
-    const [dependencyReadiness, recoveryActionByIssue] = await Promise.all([
+    const [dependencyReadiness, recoveryActionByIssue, standardTrust] = await Promise.all([
       issuesSvc.listDependencyReadiness(req.actor.companyId, issueIds),
       recoveryActionsSvc.listActiveForIssues(req.actor.companyId, issueIds),
+      isStandardTrustRequest(db, req, req.actor.companyId),
     ]);
 
     res.json(
@@ -4772,7 +4774,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         status: issue.status,
         priority: issue.priority,
         projectId: issue.projectId,
-        goalId: issue.goalId,
+        goalId: standardTrust ? issue.goalId : null,
         parentId: issue.parentId,
         updatedAt: issue.updatedAt,
         activeRun: issue.activeRun,
@@ -4799,18 +4801,25 @@ function inlineAgentFileMimeType(filename: string): string | null {
       status: query.status,
       limit: ISSUE_LIST_DEFAULT_LIMIT,
     });
-    const decisions = await access.decideReads(req.actor, rows.map((issue) => ({
-      type: "issue" as const,
-      companyId: issue.companyId,
-      issueId: issue.id,
-      projectId: issue.projectId,
-      parentIssueId: issue.parentId,
-      assigneeAgentId: issue.assigneeAgentId,
-      assigneeUserId: issue.assigneeUserId,
-      status: issue.status,
-    })));
+    const [decisions, standardTrust] = await Promise.all([
+      access.decideReads(req.actor, rows.map((issue) => ({
+        type: "issue" as const,
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        status: issue.status,
+      }))),
+      isStandardTrustRequest(db, req, req.actor.companyId),
+    ]);
 
-    res.json(rows.filter((_, index) => decisions[index]?.allowed));
+    res.json(
+      rows
+        .filter((_, index) => decisions[index]?.allowed)
+        .map((issue) => (standardTrust ? issue : { ...issue, goalId: null })),
+    );
   });
 
   router.get("/agents/:id/identity", async (req, res) => {
