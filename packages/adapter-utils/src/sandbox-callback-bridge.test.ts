@@ -1718,7 +1718,6 @@ describe("sandbox callback bridge", () => {
       // grows new actions later.
       { method: "POST", path: "/api/execution-workspaces/ws-1/runtime-services/delete" },
       { method: "POST", path: "/api/companies/co-1/agents" },
-      // Workspace create is allowed; project edits and workspace sub-resources are not.
       { method: "PATCH", path: "/api/projects/proj-1" },
       { method: "PATCH", path: "/api/projects/proj-1/workspaces/ws-1" },
       { method: "DELETE", path: "/api/projects/proj-1/workspaces/ws-1" },
