@@ -407,4 +407,152 @@ describe("RunTranscriptView", () => {
     expect(niceHtml).not.toContain("hook.started");
     expect(niceHtml).not.toContain("hook.completed");
   });
+
+  it("filters and renders a large mixed transcript in nice mode for live and settled states within a linear read budget", () => {
+    const rawEntries: TranscriptEntry[] = [];
+    const baseMs = Date.parse("2026-03-12T00:00:00.000Z");
+    const tsAt = (offset: number) => new Date(baseMs + offset * 1000).toISOString();
+
+    for (let i = 0; i < 100; i += 1) {
+      const base = i * 10;
+      rawEntries.push(
+        {
+          kind: "assistant",
+          ts: tsAt(base),
+          text: `Step ${i}`,
+        },
+        {
+          kind: "tool_call",
+          ts: tsAt(base + 1),
+          name: "read",
+          toolUseId: `tool-${i}`,
+          input: { text: `read file-${i}.ts`, status: "pending" },
+        },
+        {
+          kind: "tool_result",
+          ts: tsAt(base + 2),
+          toolUseId: `tool-${i}`,
+          toolName: "read",
+          content: `content-${i}`,
+          isError: false,
+        },
+        {
+          kind: "provider_activity",
+          ts: tsAt(base + 3),
+          family: "hook",
+          eventType: "hook.started",
+          status: "running",
+          title: `Hook quiet-${i}`,
+          summary: "",
+          payload: { schema: "paperclip.hook.v1", hookId: `quiet-${i}`, event: "PreToolUse", status: "running", outcome: "running" },
+        },
+        {
+          kind: "provider_activity",
+          ts: tsAt(base + 4),
+          family: "hook",
+          eventType: "hook.completed",
+          status: "completed",
+          title: `Hook quiet-${i}`,
+          summary: "",
+          payload: { schema: "paperclip.hook.v1", hookId: `quiet-${i}`, event: "PreToolUse", status: "completed", outcome: "passed", message: null, summary: null },
+        },
+      );
+      if (i % 2 === 0) {
+        rawEntries.push(
+          {
+            kind: "provider_activity",
+            ts: tsAt(base + 5),
+            family: "hook",
+            eventType: "hook.started",
+            status: "running",
+            title: `Hook blocked-start-${i}`,
+            summary: "",
+            payload: { schema: "paperclip.hook.v1", hookId: `blocked-${i}`, event: "PreToolUse", status: "running", outcome: "running" },
+          },
+          {
+            kind: "provider_activity",
+            ts: tsAt(base + 6),
+            family: "hook",
+            eventType: "hook.completed",
+            status: "completed",
+            title: `Hook blocked-${i}`,
+            summary: `Blocked ${i}`,
+            payload: { schema: "paperclip.hook.v1", hookId: `blocked-${i}`, event: "PreToolUse", status: "blocked", outcome: "blocked", message: `Denied ${i}` },
+          },
+        );
+      } else {
+        rawEntries.push({
+          kind: "provider_activity",
+          ts: tsAt(base + 5),
+          family: "hook",
+          eventType: "hook.started",
+          status: "running",
+          title: `Hook orphan-${i}`,
+          summary: "",
+          payload: { schema: "paperclip.hook.v1", hookId: `orphan-${i}`, event: "PreToolUse", status: "running", outcome: "running" },
+        });
+      }
+    }
+
+    expect(rawEntries).toHaveLength(650);
+
+    const budget = rawEntries.length * 40;
+    const instrument = () => {
+      let reads = 0;
+      const countRead = () => {
+        reads += 1;
+        if (reads > budget) {
+          throw new Error(`Exceeded linear property read budget: ${reads} > ${budget}`);
+        }
+      };
+      const entries = rawEntries.map((entry) => {
+        const wrappedTarget =
+          entry.kind === "provider_activity" && entry.payload
+            ? {
+                ...entry,
+                payload: new Proxy(entry.payload, {
+                  get(target, prop, receiver) {
+                    if (typeof prop === "string") countRead();
+                    return Reflect.get(target, prop, receiver);
+                  },
+                }),
+              }
+            : entry;
+        return new Proxy(wrappedTarget, {
+          get(target, prop, receiver) {
+            if (typeof prop === "string") countRead();
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      });
+      return { entries, getReads: () => reads };
+    };
+
+    const live = instrument();
+    const liveHtml = renderToStaticMarkup(
+      <ThemeProvider>
+        <RunTranscriptView entries={live.entries} mode="nice" streaming={true} />
+      </ThemeProvider>,
+    );
+    expect(liveHtml).toContain("Step 0");
+    expect(liveHtml).toContain("Step 99");
+    expect(liveHtml).toContain("Hook blocked-0");
+    expect(liveHtml).toContain("Hook blocked-98");
+    expect(liveHtml).not.toContain("Hook quiet-");
+    expect(liveHtml).not.toContain("Hook blocked-start-");
+    expect(liveHtml).not.toContain("Hook orphan-");
+    expect(live.getReads()).toBeLessThanOrEqual(budget);
+
+    const settled = instrument();
+    const settledHtml = renderToStaticMarkup(
+      <ThemeProvider>
+        <RunTranscriptView entries={settled.entries} mode="nice" streaming={false} />
+      </ThemeProvider>,
+    );
+    expect(settledHtml).toContain("Hook orphan-1");
+    expect(settledHtml).toContain("Hook orphan-99");
+    expect(settledHtml).not.toContain("Hook quiet-");
+    expect(settledHtml).not.toContain("Hook blocked-start-");
+    expect(settled.getReads()).toBeLessThanOrEqual(budget);
+  });
 });

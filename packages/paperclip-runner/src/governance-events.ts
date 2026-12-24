@@ -270,26 +270,39 @@ function claudePassedEffectMessage(
     || text(specific.permissionDecisionReason).trim()
     || text(json?.reason).trim();
   if (explicit) return explicit;
-  if (specific.updatedInput != null || specificDecision.updatedInput != null) return "Updated tool input.";
+  if (
+    specific.updatedInput != null
+    || specific.hasUpdatedInput === true
+    || specificDecision.updatedInput != null
+    || specificDecision.hasUpdatedInput === true
+  ) return "Updated tool input.";
   if (specific.permissionDecision === "ask") return "Asked for permission.";
   if (specific.permissionDecision === "defer") return "Deferred permission decision.";
-  if (specific.updatedToolOutput !== undefined || specific.updatedMCPToolOutput !== undefined) {
+  if (
+    specific.updatedToolOutput !== undefined
+    || specific.updatedMCPToolOutput !== undefined
+    || specific.hasUpdatedToolOutput === true
+  ) {
     return "Updated tool output.";
   }
-  if (Array.isArray(specificDecision.updatedPermissions) && specificDecision.updatedPermissions.length > 0) {
+  if (
+    (Array.isArray(specificDecision.updatedPermissions) && specificDecision.updatedPermissions.length > 0)
+    || specificDecision.hasUpdatedPermissions === true
+  ) {
     return "Updated permissions.";
   }
   if (specificDecision.behavior === "allow") return "Allowed permission request.";
   if (specific.retry === true) return "Requested tool retry.";
   const elicitationAction = text(specific.action).trim();
   if (elicitationAction) return `Elicitation ${elicitationAction}.`;
-  if (text(specific.worktreePath).trim()) return "Created worktree.";
-  if (text(specific.classifierContext).trim()) return "Added classifier context.";
+  if (text(specific.worktreePath).trim() || specific.hasWorktreePath === true) return "Created worktree.";
+  if (text(specific.classifierContext).trim() || specific.hasClassifierContext === true) return "Added classifier context.";
   if (
     text(specific.initialUserMessage).trim()
     || text(specific.sessionTitle).trim()
     || specific.reloadSkills === true
     || (Array.isArray(specific.watchPaths) && specific.watchPaths.length > 0)
+    || specific.hasSessionSettingsUpdate === true
   ) {
     return "Updated session settings.";
   }
@@ -315,7 +328,9 @@ export function claudeHookPayload(hookValue: unknown): { started: boolean; paylo
   // display text; prefer that, since bounded JSON may no longer parse.
   const parsedJson = parsedHookJson(stdout);
   const parsedSpecific = record(parsedJson?.hookSpecificOutput);
+  const parsedSpecificDecision = record(parsedSpecific.decision);
   const forwarded = record(hook.decision);
+  const forwardedSpecificDecision = record(forwarded.specificDecision);
   const json = Object.keys(forwarded).length > 0
     ? {
         ...parsedJson,
@@ -330,6 +345,26 @@ export function claudeHookPayload(hookValue: unknown): { started: boolean; paylo
           permissionDecisionReason: forwarded.permissionDecisionReason ?? parsedSpecific.permissionDecisionReason,
           additionalContext: forwarded.additionalContext ?? parsedSpecific.additionalContext,
           updatedInput: forwarded.updatedInput ?? parsedSpecific.updatedInput,
+          hasUpdatedInput: forwarded.hasUpdatedInput ?? parsedSpecific.hasUpdatedInput,
+          hasUpdatedToolOutput: forwarded.hasUpdatedToolOutput ?? parsedSpecific.hasUpdatedToolOutput,
+          retry: forwarded.retry ?? parsedSpecific.retry,
+          action: forwarded.action ?? parsedSpecific.action,
+          hasWorktreePath: forwarded.hasWorktreePath ?? parsedSpecific.hasWorktreePath,
+          hasClassifierContext: forwarded.hasClassifierContext ?? parsedSpecific.hasClassifierContext,
+          hasSessionSettingsUpdate: forwarded.hasSessionSettingsUpdate ?? parsedSpecific.hasSessionSettingsUpdate,
+          ...(Object.keys(parsedSpecificDecision).length > 0 || Object.keys(forwardedSpecificDecision).length > 0
+            ? {
+                decision: {
+                  ...parsedSpecificDecision,
+                  behavior: forwardedSpecificDecision.behavior ?? parsedSpecificDecision.behavior,
+                  message: forwardedSpecificDecision.message ?? parsedSpecificDecision.message,
+                  updatedInput: forwardedSpecificDecision.updatedInput ?? parsedSpecificDecision.updatedInput,
+                  hasUpdatedInput: forwardedSpecificDecision.hasUpdatedInput ?? parsedSpecificDecision.hasUpdatedInput,
+                  updatedPermissions: forwardedSpecificDecision.updatedPermissions ?? parsedSpecificDecision.updatedPermissions,
+                  hasUpdatedPermissions: forwardedSpecificDecision.hasUpdatedPermissions ?? parsedSpecificDecision.hasUpdatedPermissions,
+                },
+              }
+            : {}),
         },
       }
     : parsedJson;
