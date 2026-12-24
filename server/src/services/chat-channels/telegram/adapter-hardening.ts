@@ -56,15 +56,37 @@ function sanitizeSurrogatesDeep(value: unknown, depth = 0): unknown {
   return changed ? next : value;
 }
 
+function sanitizeJsonStringSurrogates(entry: string): string {
+  try {
+    const parsed: unknown = JSON.parse(entry);
+    const sanitized = sanitizeSurrogatesDeep(parsed);
+    if (sanitized !== parsed) {
+      return JSON.stringify(sanitized);
+    }
+    return stripUnpairedSurrogates(entry);
+  } catch {
+    return stripUnpairedSurrogates(entry);
+  }
+}
+
 function normalizeTelegramFetchPayload(payload: unknown): unknown {
   if (payload instanceof FormData) {
     if (isGeneralForumTopicId(payload.get("message_thread_id"))) {
       payload.delete("message_thread_id");
     }
-    for (const field of ["text", "caption", "reply_markup", "media"] as const) {
+    for (const field of ["text", "caption"] as const) {
       const entry = payload.get(field);
       if (typeof entry === "string") {
         const cleaned = stripUnpairedSurrogates(entry);
+        if (cleaned !== entry) {
+          payload.set(field, cleaned);
+        }
+      }
+    }
+    for (const field of ["reply_markup", "media"] as const) {
+      const entry = payload.get(field);
+      if (typeof entry === "string") {
+        const cleaned = sanitizeJsonStringSurrogates(entry);
         if (cleaned !== entry) {
           payload.set(field, cleaned);
         }
@@ -189,18 +211,65 @@ type InternalTelegramAdapter = {
   rememberRichMessageFailure?: (error: unknown, method: string) => void;
 };
 
-export function hardenTelegramAdapter<T extends TelegramAdapter>(adapter: T): T {
+class InvalidTelegramWebhookPayloadError extends SyntaxError {
+  constructor() {
+    super("Invalid Telegram webhook payload");
+    this.name = "InvalidTelegramWebhookPayloadError";
+  }
+}
+
+const REQUIRED_TELEGRAM_ADAPTER_HOOKS = [
+  "handleWebhook",
+  "processUpdate",
+  "cacheMessage",
+  "processIncomingMediaGroup",
+  "telegramFetch",
+  "throwTelegramApiError",
+  "canFallbackFromRichMessage",
+  "rememberRichMessageFailure",
+] as const;
+
+export function hardenTelegramAdapter<T extends TelegramAdapter>(
+  adapter: T,
+  options?: { requireHooks?: boolean },
+): T {
   const internal = adapter as unknown as InternalTelegramAdapter;
+  const enforceHooks =
+    options?.requireHooks ??
+    (Boolean(adapter) &&
+      typeof adapter === "object" &&
+      adapter.constructor?.name === "TelegramAdapter");
+  if (enforceHooks) {
+    const missingHooks: string[] = REQUIRED_TELEGRAM_ADAPTER_HOOKS.filter(
+      (hook) => typeof internal[hook] !== "function",
+    );
+    if (!(internal.messageCache instanceof Map)) {
+      missingHooks.push("messageCache");
+    }
+    if (missingHooks.length > 0) {
+      throw new Error(
+        `Telegram adapter hardening contract is unavailable: missing ${missingHooks.join(", ")}`,
+      );
+    }
+  }
   if (typeof internal.handleWebhook === "function") {
     const origHandleWebhook = internal.handleWebhook.bind(adapter);
-    internal.handleWebhook = async (request, options) => {
+    internal.handleWebhook = async (request, webhookOptions) => {
+      const validatedRequest = request.clone();
+      Object.defineProperty(validatedRequest, "json", {
+        configurable: true,
+        value: async () => {
+          const parsed: unknown = await Request.prototype.json.call(validatedRequest);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new InvalidTelegramWebhookPayloadError();
+          }
+          return parsed;
+        },
+      });
       try {
-        return await origHandleWebhook(request, options);
+        return await origHandleWebhook(validatedRequest, webhookOptions);
       } catch (error) {
-        if (
-          error instanceof TypeError &&
-          /cannot read properties of (null|undefined)/i.test(error.message)
-        ) {
+        if (error instanceof InvalidTelegramWebhookPayloadError) {
           return new Response("Invalid Telegram webhook payload", {
             status: 400,
           });

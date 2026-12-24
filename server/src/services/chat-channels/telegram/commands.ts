@@ -405,7 +405,12 @@ export function isTelegramUnwrappedTaskMessage(input: {
     rawRecord.media_group_id.length > 0
   ) {
     const targeted = telegramCommandForThisBot(input.text, input.botUsername);
-    if (targeted !== null && /^\/task\s+\S/i.test(targeted)) {
+    if (
+      targeted !== null &&
+      (input.hasAttachments === true
+        ? /^\/task(?:\s|$)/i.test(targeted)
+        : /^\/task\s+\S/i.test(targeted))
+    ) {
       return true;
     }
   }

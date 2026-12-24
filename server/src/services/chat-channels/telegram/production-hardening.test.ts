@@ -1,12 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
+import { createTelegramAdapter } from "@chat-adapter/telegram";
 import type { SafeChatPublicationPayload } from "@paperclipai/shared";
 import { redactSensitiveText } from "../../../redaction.js";
-import { CHAT_HUMAN_CREDENTIAL_FIELDS } from "../credentials.js";
+import { createInboundEnvelope } from "../inbound/envelope.js";
 import { definiteAttachmentProviderRejection } from "../publications/policy.js";
 import { hardenTelegramAdapter } from "./adapter-hardening.js";
 import { isTelegramTransientMediaDownloadError } from "./attachment-failure.js";
-import { createTelegramCardState } from "./card-state.js";
-import { isTelegramUnwrappedTaskMessage, telegramGuidanceResponse } from "./commands.js";
+import {
+  cardRenderedStorageKey,
+  createTelegramCardState,
+} from "./card-state.js";
+import {
+  isTelegramUnwrappedTaskMessage,
+  telegramGuidanceResponse,
+  telegramInboundControls,
+} from "./commands.js";
 import { telegramPublicationCard } from "./interaction-cards.js";
 import {
   isTelegramServiceMessageRaw,
@@ -18,43 +26,46 @@ import {
   isSupportedTelegramWebhookBaseUrl,
   resolveTelegramTransportMode,
 } from "./setup.js";
-import type { ChatSdkStatePersistence } from "../../chat-sdk-state.js";
+import type {
+  ChatSdkStatePersistence,
+  ChatSdkStateRecord,
+} from "../../chat-sdk-state.js";
 
 function createMemoryPersistence(): ChatSdkStatePersistence {
-  const store = new Map<string, { value: unknown; version: number }>();
+  const store = new Map<string, ChatSdkStateRecord>();
   const keyOf = (companyId: string, endpointId: string, key: string) =>
     `${companyId}:${endpointId}:${key}`;
   return {
-    async read(companyId, endpointId, key) {
-      const entry = store.get(keyOf(companyId, endpointId, key));
-      return entry
-        ? { value: entry.value, version: entry.version }
-        : { value: null, version: 0 };
+    async read(scope, key) {
+      return store.get(keyOf(scope.companyId, scope.endpointId, key)) ?? null;
     },
-    async write(companyId, endpointId, key, value, options) {
-      const k = keyOf(companyId, endpointId, key);
-      const current = store.get(k);
-      const version = current?.version ?? 0;
-      if (
-        options?.expectedVersion !== undefined &&
-        options.expectedVersion !== version
-      ) {
-        return { ok: false, version };
+    async compareAndSet(input) {
+      const fullKey = keyOf(input.companyId, input.endpointId, input.key);
+      const current = store.get(fullKey) ?? null;
+      if (input.expectedVersion === null) {
+        if (current !== null) return false;
+      } else if (!current || current.version !== input.expectedVersion) {
+        return false;
       }
-      const next = version + 1;
-      store.set(k, { value, version: next });
-      return { ok: true, version: next };
-    },
-    async delete(companyId, endpointId, key) {
-      store.delete(keyOf(companyId, endpointId, key));
+      store.set(fullKey, {
+        value: input.value,
+        expiresAt: input.expiresAt,
+        version: (current?.version ?? 0) + 1,
+      });
       return true;
     },
-  } as unknown as ChatSdkStatePersistence;
+    async deleteIfVersion(input) {
+      const fullKey = keyOf(input.companyId, input.endpointId, input.key);
+      const current = store.get(fullKey) ?? null;
+      if (!current || current.version !== input.expectedVersion) return false;
+      store.delete(fullKey);
+      return true;
+    },
+  };
 }
 
 describe("Telegram production hardening regressions (unit)", () => {
-  it("redacts Telegram bot API URLs and standalone bot tokens globally and marks botToken as human credential", () => {
-    expect(CHAT_HUMAN_CREDENTIAL_FIELDS).toContain("botToken");
+  it("redacts Telegram bot API URLs and standalone bot tokens globally", () => {
     const token = "987654321:AAH_secretTokenValue1234567890abcd-";
     const apiUrl = `https://api.telegram.org/bot${token}/sendMessage`;
     const redactedUrl = redactSensitiveText(`failed calling ${apiUrl}`);
@@ -66,7 +77,7 @@ describe("Telegram production hardening regressions (unit)", () => {
     expect(redactedStandalone).not.toContain("AAH_secretTokenValue");
   });
 
-  it("deep-sanitizes lone UTF-16 surrogates in reply_markup, rich_message, and FormData media", async () => {
+  it("deep-sanitizes lone UTF-16 surrogates in reply_markup, rich_message, and FormData JSON fields", async () => {
     const sentPayloads: Array<{ method: string; body: unknown }> = [];
     const fakeAdapter: Record<string, unknown> = {
       name: "telegram",
@@ -101,14 +112,32 @@ describe("Telegram production hardening regressions (unit)", () => {
 
     const form = new FormData();
     form.set("caption", `cap \uD83D`);
-    form.set("media", JSON.stringify([{ type: "photo", caption: `med \uDC00` }]));
+    form.set(
+      "media",
+      JSON.stringify([{ type: "photo", caption: `med \uDC00 text` }]),
+    );
+    form.set(
+      "reply_markup",
+      JSON.stringify({
+        inline_keyboard: [[{ text: `btn \uD83D ok`, callback_data: "a" }]],
+      }),
+    );
     await (fakeAdapter.telegramFetch as (m: string, b?: unknown) => Promise<unknown>)(
       "sendMediaGroup",
       form,
     );
     const sentForm = sentPayloads[1]!.body as FormData;
     expect(String(sentForm.get("caption")).isWellFormed()).toBe(true);
-    expect(String(sentForm.get("media")).isWellFormed()).toBe(true);
+    const parsedMedia = JSON.parse(String(sentForm.get("media"))) as Array<{
+      caption: string;
+    }>;
+    expect(parsedMedia[0]!.caption).toBe("med  text");
+    expect(parsedMedia[0]!.caption.isWellFormed()).toBe(true);
+    const parsedMarkup = JSON.parse(String(sentForm.get("reply_markup"))) as {
+      inline_keyboard: Array<Array<{ text: string }>>;
+    };
+    expect(parsedMarkup.inline_keyboard[0]![0]!.text).toBe("btn  ok");
+    expect(parsedMarkup.inline_keyboard[0]![0]!.text.isWellFormed()).toBe(true);
   });
 
   it("preserves HTTP providerStatus on Telegram ValidationError so attachment failure fallback triggers", () => {
@@ -215,6 +244,65 @@ describe("Telegram production hardening regressions (unit)", () => {
     const nullRes = await (fakeAdapter.handleWebhook as (r: Request) => Promise<Response>)(nullReq);
     expect(nullRes.status).toBe(400);
     expect(receivedUpdates).toHaveLength(0);
+
+    const arrayReq = new Request("https://paperclip.test/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "[1,2]",
+    });
+    const arrayRes = await (fakeAdapter.handleWebhook as (r: Request) => Promise<Response>)(arrayReq);
+    expect(arrayRes.status).toBe(400);
+    expect(receivedUpdates).toHaveLength(0);
+
+    const buggyAdapter: Record<string, unknown> = {
+      name: "telegram",
+      async handleWebhook(req: Request) {
+        const parsed = (await req.json()) as { nested: { value: string } };
+        void parsed.nested.value;
+        return new Response("ok", { status: 200 });
+      },
+    };
+    hardenTelegramAdapter(buggyAdapter as never);
+    await expect(
+      (buggyAdapter.handleWebhook as (r: Request) => Promise<Response>)(
+        new Request("https://paperclip.test/webhook", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ update_id: 99 }),
+        }),
+      ),
+    ).rejects.toThrow(TypeError);
+
+    expect(() =>
+      hardenTelegramAdapter({ name: "telegram" } as never, { requireHooks: true }),
+    ).toThrow(/Telegram adapter hardening contract is unavailable/);
+
+    const realAdapter = hardenTelegramAdapter(
+      createTelegramAdapter({
+        botToken: "123456:AAH_testTokenValue1234567890abcdef",
+        secretToken: "expected-secret",
+        userName: "testbot",
+      }),
+    );
+    const unauthNull = await realAdapter.handleWebhook(
+      new Request("https://paperclip.test/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "null",
+      }),
+    );
+    expect(unauthNull.status).toBe(401);
+    const authNull = await realAdapter.handleWebhook(
+      new Request("https://paperclip.test/webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telegram-bot-api-secret-token": "expected-secret",
+        },
+        body: "null",
+      }),
+    );
+    expect(authNull.status).toBe(400);
 
     const generalReq = new Request("https://paperclip.test/webhook", {
       method: "POST",
@@ -331,14 +419,128 @@ describe("Telegram production hardening regressions (unit)", () => {
     ).toBe(true);
     expect(
       isTelegramUnwrappedTaskMessage({
+        text: "/task@mybot",
+        raw: { media_group_id: "alb-bare" },
+        hasAttachments: true,
+        botUsername: "@mybot",
+      }),
+    ).toBe(true);
+    expect(
+      isTelegramUnwrappedTaskMessage({
         text: "/task@otherbot check these photos",
         raw: { media_group_id: "alb-1" },
+        hasAttachments: true,
         botUsername: "@mybot",
       }),
     ).toBe(false);
 
     expect(telegramGuidanceResponse("start", "mybot", null)).not.toContain("null");
     expect(telegramGuidanceResponse("start", "mybot", null)).toContain("this agent");
+  });
+
+  it("persists telegramUnwrappedTaskCommand in inbound envelopes using endpoint.botUsername for /task@bot and albums", async () => {
+    const { prepareInboundEnvelope } = createInboundEnvelope({} as never, {
+      runtimeFor: async () =>
+        ({
+          provider: "telegram",
+          attachmentRecoveryDescriptor: () => null,
+        }) as never,
+      sanitizeFilename: (name) => name ?? null,
+      githubManualMessages: new WeakMap(),
+      githubAutomaticMessages: new WeakMap(),
+      githubIssueMessages: new WeakMap(),
+    });
+    const endpoint = {
+      id: "ep-1",
+      companyId: "co-1",
+      provider: "telegram",
+      botUsername: "mybot",
+      providerAccountId: "123456",
+    } as never;
+    const thread = {
+      id: "telegram:-100555",
+      channelId: "telegram:-100555",
+      isDM: false,
+      channel: { name: "Group" },
+    } as never;
+    const baseMessage = {
+      id: "-100555:10",
+      threadId: "telegram:-100555",
+      author: { userId: "42", userName: "alice", fullName: "Alice" },
+      metadata: { dateSent: new Date("2026-12-24T00:00:00Z") },
+      isMention: true,
+      attachments: [],
+    };
+
+    const unwrappedClose = await prepareInboundEnvelope({
+      endpoint,
+      thread,
+      message: {
+        ...baseMessage,
+        text: "/close",
+        raw: { message_id: 10, text: "/task@mybot /close" },
+      } as never,
+      trigger: "mention",
+      receiptReactionSupported: false,
+      recoveredProviderUrl: null,
+      admittedDeliveryId: null,
+      suppressSetupDestinationActivation: false,
+      slackSlashControl: false,
+    });
+    expect(
+      (unwrappedClose.normalized.message as { telegramUnwrappedTaskCommand?: boolean })
+        .telegramUnwrappedTaskCommand,
+    ).toBe(true);
+    expect(
+      telegramInboundControls("/close", "linear_group", {
+        botUsername: "mybot",
+        raw: { telegramUnwrappedTaskCommand: true },
+      }),
+    ).toMatchObject({ controlCommand: null, guidanceCommand: null });
+
+    const bareAlbum = await prepareInboundEnvelope({
+      endpoint,
+      thread,
+      message: {
+        ...baseMessage,
+        id: "-100555:11",
+        text: "/task@mybot",
+        raw: { message_id: 11, media_group_id: "mg-bare" },
+        attachments: [{ name: "a.jpg", mimeType: "image/jpeg", size: 12 }],
+      } as never,
+      trigger: "mention",
+      receiptReactionSupported: false,
+      recoveredProviderUrl: null,
+      admittedDeliveryId: null,
+      suppressSetupDestinationActivation: false,
+      slackSlashControl: false,
+    });
+    expect(
+      (bareAlbum.normalized.message as { telegramUnwrappedTaskCommand?: boolean })
+        .telegramUnwrappedTaskCommand,
+    ).toBe(true);
+
+    const otherBotAlbum = await prepareInboundEnvelope({
+      endpoint,
+      thread,
+      message: {
+        ...baseMessage,
+        id: "-100555:12",
+        text: "/task@otherbot check these",
+        raw: { message_id: 12, media_group_id: "mg-other" },
+        attachments: [{ name: "b.jpg", mimeType: "image/jpeg", size: 12 }],
+      } as never,
+      trigger: "mention",
+      receiptReactionSupported: false,
+      recoveredProviderUrl: null,
+      admittedDeliveryId: null,
+      suppressSetupDestinationActivation: false,
+      slackSlashControl: false,
+    });
+    expect(
+      (otherBotAlbum.normalized.message as { telegramUnwrappedTaskCommand?: boolean })
+        .telegramUnwrappedTaskCommand,
+    ).toBeUndefined();
   });
 
   it("classifies transient Telegram media download errors without retrying plain permanent errors", () => {
@@ -442,5 +644,23 @@ describe("Telegram production hardening regressions (unit)", () => {
       isInteractionStillPending: async () => false,
     });
     expect(editMessage).not.toHaveBeenCalled();
+
+    await cardState.syncCardMessage({
+      companyId: "c1",
+      endpointId: "e1",
+      publicationId: "pub-pending",
+      payload,
+      runtimeThread: { id: "telegram:1", adapter: { editMessage } } as never,
+      messageId: "1:6",
+      initialState: { page: 0, selectedActionIds: ["opt-1"] },
+      initialVersion: 1,
+      isInteractionStillPending: async () => true,
+    });
+    expect(editMessage).toHaveBeenCalledTimes(1);
+    const persistedRendered = await persistence.read(
+      { companyId: "c1", endpointId: "e1" },
+      cardRenderedStorageKey("pub-pending"),
+    );
+    expect(persistedRendered).not.toBeNull();
   });
 });

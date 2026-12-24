@@ -312,6 +312,7 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
           text: message.text,
           raw: message.raw,
           hasAttachments: message.attachments.length > 0,
+          botUsername: endpoint.botUsername,
         })
           ? { telegramUnwrappedTaskCommand: true }
           : {}),

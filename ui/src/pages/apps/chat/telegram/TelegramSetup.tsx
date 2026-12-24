@@ -274,7 +274,7 @@ export function TelegramSetup() {
     enabled: Boolean(
       endpoint?.id &&
         step === 4 &&
-        (identityReady || allowIdentitySkip) &&
+        identityReady &&
         !setupAlreadyComplete,
     ),
     refetchInterval: (query) =>
@@ -727,6 +727,15 @@ export function TelegramSetup() {
                   : "Message received from your Telegram account. Your connection is working."}
               </span>
             </div>
+          ) : !identityReady ? (
+            <p
+              role="status"
+              className="rounded-lg border border-border bg-muted/40 p-3 text-sm text-muted-foreground"
+            >
+              Live message detection is skipped because your personal Telegram
+              account is not linked. You can finish setup now, or go back to
+              link your Telegram account to test a message here.
+            </p>
           ) : (
             <p
               role="status"

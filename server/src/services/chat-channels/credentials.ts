@@ -64,7 +64,7 @@ import {
 import { secretService } from "../secrets.js";
 import { isSecretProviderClientError } from "../../secrets/types.js";
 
-export const CHAT_HUMAN_CREDENTIAL_FIELDS = ["botToken", "signingSecret", "webhookSecret", "privateKey", "clientSecret", "projectSecret"] as const;
+export const CHAT_HUMAN_CREDENTIAL_FIELDS = ["signingSecret", "webhookSecret", "privateKey", "clientSecret", "projectSecret"] as const;
 
 /** Opaque generations identify actual protected-value changes, never secret bytes. */
 export function chatCredentialEntryGenerations(setup: object): Record<string, string | null> {
