@@ -118,30 +118,39 @@ export async function spoolReadableToTempFile(
   const hash = createHash("sha256");
   let byteSize = 0;
   const out = createWriteStream(destPath, { flags: "wx", mode: 0o600 });
+  const swallowCloseError = () => undefined;
 
   const closeOut = async () => {
+    // Keep an error listener attached until the file descriptor closes so any
+    // late open/write error during teardown cannot become an uncaught exception.
+    out.off("error", swallowCloseError);
+    out.on("error", swallowCloseError);
     out.destroy();
     await new Promise<void>((resolve) => {
       if (out.closed) resolve();
       else out.once("close", resolve);
     });
+    out.off("error", swallowCloseError);
   };
 
   try {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const cleanup = () => {
+      const cleanup = (keepOutErrorGuard: boolean) => {
         stream.off("data", onData);
         stream.off("end", onEnd);
         stream.off("error", onStreamError);
         stream.off("aborted", onAborted);
+        if (keepOutErrorGuard) {
+          out.on("error", swallowCloseError);
+        }
         out.off("error", onOutError);
         out.off("finish", onFinish);
       };
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
-        cleanup();
+        cleanup(true);
         // Pause without destroying `stream` so HTTP callers can still flush
         // a clean 413/429 response instead of resetting the TCP socket.
         stream.pause();
@@ -153,7 +162,7 @@ export async function spoolReadableToTempFile(
       const onFinish = () => {
         if (settled) return;
         settled = true;
-        cleanup();
+        cleanup(false);
         resolve();
       };
       const onEnd = () => {
