@@ -400,4 +400,56 @@ describe("GitHub external object provider rate-limit and inaccessible-repo backo
       isTerminal: true,
     });
   });
+
+  it("omits ETag when GraphQL merge-queue lookup fails so a subsequent refresh recovers the queued badge", async () => {
+    let graphqlFailing = true;
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url.endsWith("/graphql")) {
+        if (graphqlFailing) {
+          return new Response(JSON.stringify({ message: "GraphQL unavailable" }), { status: 503 });
+        }
+        return Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: { state: "QUEUED" } } } } });
+      }
+      if (headers["if-none-match"]) {
+        return new Response(null, { status: 304, headers: { etag: 'W/"etag-queued"' } });
+      }
+      return new Response(JSON.stringify({
+        title: "Queued PR",
+        state: "open",
+        draft: false,
+        merged: false,
+        user: { login: "alice" },
+      }), { status: 200, headers: { "content-type": "application/json", etag: 'W/"etag-queued"' } });
+    });
+
+    const provider = createGitHubExternalObjectProvider(null as never, {
+      fetch,
+      credentialProvider: async () => ({ token: "gho_company", source: "company_secret", secretName: null }),
+      rateLimitBackoff: new Map(),
+      mergeQueueCache: new Map(),
+    });
+    const resolver = provider.resolvers.find((candidate) => candidate.objectType === "pull_request")!;
+
+    const first = await resolver.resolve({ companyId: "company-1", object: makePrObject("acme", "app", 304) });
+    expect(first.ok).toBe(true);
+    if (!first.ok || "notModified" in first) throw new Error("expected snapshot");
+    expect(first.snapshot.statusKey).toBe("open");
+    expect(first.snapshot.etag).toBeNull();
+
+    graphqlFailing = false;
+    const second = await resolver.resolve({
+      companyId: "company-1",
+      object: {
+        ...makePrObject("acme", "app", 304),
+        etag: first.snapshot.etag,
+        lastResolvedAt: new Date(),
+        statusKey: first.snapshot.statusKey,
+      },
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok || "notModified" in second) throw new Error("expected recovered snapshot");
+    expect(second.snapshot.statusKey).toBe("queued");
+    expect(second.snapshot.etag).toBe('W/"etag-queued"');
+  });
 });

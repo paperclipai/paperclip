@@ -1575,9 +1575,23 @@ describeEmbeddedPostgres("externalObjectService", () => {
       etag: 'W/"etag-open"',
       liveness: "fresh",
     });
-    expect((saved!.data as Record<string, unknown>).repoPrivate).toBe(false);
-    expect((saved!.data as Record<string, unknown>).credentialSource).toBe("company_secret");
-    expect((saved!.data as Record<string, unknown>).credentialFingerprint).toBe(gitHubCredentialFingerprint("ghp_merge_cache_v1"));
+    expect((saved!.data as Record<string, unknown>)._credentialSource).toBe("company_secret");
+    expect((saved!.data as Record<string, unknown>)._credentialFingerprint).toBe(gitHubCredentialFingerprint("ghp_merge_cache_v1"));
+
+    // Public/API payload serialization strips internal _-prefixed cache fields.
+    const [mentionIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Linked PR issue",
+      description: "https://github.com/acme/web/pull/42",
+      status: "in_progress",
+      priority: "medium",
+    }).returning();
+    const ghProvider = createGitHubExternalObjectProvider(db, { fetch: fetcher, rateLimitBackoff: new Map() });
+    const svc = externalObjectService(db, { detectors: [ghProvider.detector], resolvers: ghProvider.resolvers });
+    await svc.syncIssue(mentionIssue!.id);
+    const issuePayloads = await svc.listForIssue(mentionIssue!.id);
+    expect(issuePayloads).toHaveLength(1);
+    expect(Object.keys((issuePayloads[0]!.object.data ?? {}) as Record<string, unknown>).some((k) => k.startsWith("_"))).toBe(false);
 
     // 2. Warm read serves from external_objects with 0 GitHub fetches.
     const warm = await resolveDetails(companyId, ref);
@@ -1621,8 +1635,8 @@ describeEmbeddedPostgres("externalObjectService", () => {
           draft: false,
           headRef: "feat/cache",
           headSha: "sha-closed",
-          credentialSource: "company_secret",
-          credentialFingerprint: gitHubCredentialFingerprint("ghp_merge_cache_v1"),
+          _credentialSource: "company_secret",
+          _credentialFingerprint: gitHubCredentialFingerprint("ghp_merge_cache_v1"),
         },
       })
       .where(eq(externalObjects.id, saved!.id));
@@ -1632,6 +1646,19 @@ describeEmbeddedPostgres("externalObjectService", () => {
       rateLimitBackoff: new Map(),
     })(companyId, ref);
     expect(reopenedMerged).toMatchObject({ state: "merged", workProductState: "merged", headSha: "sha-merged" });
+
+    // 5a. Expired (>24h) merged PR revalidates against GitHub so lost token access fails closed.
+    await db.update(externalObjects)
+      .set({ lastResolvedAt: new Date(Date.now() - 25 * 60 * 60_000) })
+      .where(eq(externalObjects.id, saved!.id));
+    mode = "auth_required";
+    expect(await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(companyId, ref)).toEqual({ state: "unknown", headRef: null, headSha: null });
+    await db.update(externalObjects)
+      .set({ lastResolvedAt: new Date() })
+      .where(eq(externalObjects.id, saved!.id));
 
     // 5b. Rotating company secret invalidates cached merged PR reuse and forces live verification.
     await secretService(db).rotate(companySecret.id, { value: "ghp_merge_cache_v2" }, { userId: "test-user" });
@@ -1982,10 +2009,9 @@ describeEmbeddedPostgres("externalObjectService", () => {
             title: "Secret PR",
             state: "closed",
             merged: true,
-            repoPrivate: true,
             authorLogin: "sec",
-            credentialSource: "company_secret",
-            credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
+            _credentialSource: "company_secret",
+            _credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
           },
         },
         {
@@ -2005,10 +2031,9 @@ describeEmbeddedPostgres("externalObjectService", () => {
             title: "Stale Closed PR",
             state: "closed",
             merged: false,
-            repoPrivate: false,
             authorLogin: "pub",
-            credentialSource: "company_secret",
-            credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
+            _credentialSource: "company_secret",
+            _credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
           },
         },
       ]);

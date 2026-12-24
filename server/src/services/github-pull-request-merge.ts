@@ -13,6 +13,7 @@ import {
 import { computeResolvedTtlSeconds, type ExternalObjectResolverSnapshot } from "./external-objects.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 
+const MERGED_PR_CACHE_TTL_MS = 24 * 60 * 60_000;
 const CLOSED_PR_CACHE_TTL_MS = 2 * 60 * 60_000;
 
 export type PullRequestMergeCacheMode = "default" | "bypass";
@@ -386,14 +387,18 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
       }
       cacheMatchesCurrentCredential = matchesCompanySecretGitHubCache(cachedData, currentCredential);
       if (cacheMatchesCurrentCredential) {
-        const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
+        const isFreshMerged =
+          (cached.statusKey === "merged" || cachedData?.merged === true) &&
+          cached.liveness === "fresh" &&
+          cached.lastResolvedAt !== null &&
+          now.getTime() - cached.lastResolvedAt.getTime() < MERGED_PR_CACHE_TTL_MS;
         const isFreshClosed =
           cached.statusKey === "closed" &&
           cached.liveness === "fresh" &&
           cached.lastResolvedAt !== null &&
           now.getTime() - cached.lastResolvedAt.getTime() < CLOSED_PR_CACHE_TTL_MS;
         const isFresh = cached.liveness === "fresh" && cached.nextRefreshAt !== null && cached.nextRefreshAt > now;
-        if (isMerged || isFreshClosed || isFresh) {
+        if (isFreshMerged || isFreshClosed || isFresh) {
           return detailsFromStatusAndData(cached.statusKey, cachedData);
         }
       }

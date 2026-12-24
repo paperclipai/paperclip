@@ -238,7 +238,12 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
               ? cached.data as Record<string, unknown>
               : null;
             if (cached && matchesCompanySecretGitHubCache(cachedData, viewerCredential)) {
-              const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
+              const isFreshMerged = Boolean(
+                (cached.statusKey === "merged" || cachedData?.merged === true) &&
+                cached.liveness === "fresh" &&
+                cached.lastResolvedAt &&
+                now.getTime() - cached.lastResolvedAt.getTime() < MERGED_PULL_REQUEST_MAX_AGE_MS,
+              );
               const isFreshClosed = Boolean(
                 cached.statusKey === "closed" &&
                 cached.liveness === "fresh" &&
@@ -246,7 +251,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
                 now.getTime() - cached.lastResolvedAt.getTime() < CLOSED_PULL_REQUEST_MAX_AGE_MS,
               );
               const isFresh = Boolean(cached.liveness === "fresh" && cached.nextRefreshAt && cached.nextRefreshAt > now);
-              if ((isMerged || isFreshClosed || isFresh) && cachedData && typeof cachedData.title === "string" && cachedData.title.trim()) {
+              if ((isFreshMerged || isFreshClosed || isFresh) && cachedData && typeof cachedData.title === "string" && cachedData.title.trim()) {
                 const state = previewStateFromData(cachedData);
                 return {
                   preview: {

@@ -2,7 +2,18 @@ import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import type { ExternalObjectCanonicalUrl } from "@paperclipai/shared";
 import { DEFAULT_GITHUB_TOKEN_SECRET_NAMES, resolveGitHubApiCredential, type GitHubApiCredential } from "./git-credentials.js";
-import { ghFetch, gitHubApiBase, gitHubGraphqlUrl } from "./github-fetch.js";
+import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import {
+  DEFAULT_MERGE_QUEUE_TIMEOUT_MS,
+  MERGE_QUEUE_CACHE_MAX_ENTRIES,
+  fetchPullRequestMergeQueueStatus,
+  getSharedGitHubMergeQueueCache,
+  gitHubCredentialFingerprint,
+  isQueueablePullRequest,
+  matchesCompanySecretGitHubCache,
+  type PullRequestMergeQueueCacheEntry,
+  type PullRequestMergeQueueStatus,
+} from "./github-pull-request-cache.js";
 import type {
   ExternalObjectDetection,
   ExternalObjectDetector,
@@ -10,6 +21,14 @@ import type {
   ExternalObjectResolverSnapshot,
   ExternalObjectResolveResult,
 } from "./external-objects.js";
+
+export {
+  getSharedGitHubMergeQueueCache,
+  gitHubCredentialFingerprint,
+  matchesCompanySecretGitHubCache,
+  type PullRequestMergeQueueCacheEntry,
+  type PullRequestMergeQueueStatus,
+};
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -25,11 +44,6 @@ type GitHubObjectResolver = Omit<ExternalObjectResolver, "resolve"> & {
     };
     signal?: AbortSignal;
   }): Promise<ExternalObjectResolveResult>;
-};
-
-export type PullRequestMergeQueueCacheEntry = {
-  status: PullRequestMergeQueueStatus;
-  expiresAt: number;
 };
 
 export interface GitHubExternalObjectProviderOptions {
@@ -63,7 +77,6 @@ const PROBE_CACHE_MAX_ENTRIES = 500;
 const RATE_LIMIT_BACKOFF_MAX_ENTRIES = 500;
 
 const sharedRateLimitBackoffs = new WeakMap<object, Map<string, number>>();
-const sharedMergeQueueCaches = new WeakMap<object, Map<string, PullRequestMergeQueueCacheEntry>>();
 
 export function getSharedGitHubRateLimitBackoff(db: Db): Map<string, number> {
   if (db === null || typeof db !== "object") {
@@ -75,35 +88,6 @@ export function getSharedGitHubRateLimitBackoff(db: Db): Map<string, number> {
     sharedRateLimitBackoffs.set(db, map);
   }
   return map;
-}
-
-export function getSharedGitHubMergeQueueCache(db: Db): Map<string, PullRequestMergeQueueCacheEntry> {
-  if (db === null || typeof db !== "object") {
-    return new Map<string, PullRequestMergeQueueCacheEntry>();
-  }
-  let map = sharedMergeQueueCaches.get(db);
-  if (!map) {
-    map = new Map<string, PullRequestMergeQueueCacheEntry>();
-    sharedMergeQueueCaches.set(db, map);
-  }
-  return map;
-}
-
-export function gitHubCredentialFingerprint(token: string): string {
-  return createHash("sha256").update(token.trim()).digest("hex");
-}
-
-export function matchesCompanySecretGitHubCache(
-  cachedData: Record<string, unknown> | null,
-  credential: GitHubApiCredential | null,
-): boolean {
-  if (!credential || credential.source !== "company_secret") return false;
-  const token = credential.token.trim();
-  if (!token) return false;
-  return (
-    cachedData?.credentialSource === "company_secret" &&
-    cachedData?.credentialFingerprint === gitHubCredentialFingerprint(token)
-  );
 }
 
 function isTerminalGitHubStatusKey(
@@ -379,90 +363,13 @@ async function probeRepoVisibility(
   }
 }
 
-const PULL_REQUEST_MERGE_QUEUE_QUERY = `
-query ($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      mergeQueueEntry {
-        state
-      }
-    }
-  }
-}
-`.trim();
-
-export type PullRequestMergeQueueStatus = {
-  inMergeQueue: boolean;
-  state: string | null;
-};
-
-type PullRequestMergeQueueOutcome = {
-  ok: boolean;
-  status: PullRequestMergeQueueStatus;
-  rateLimitedRetryAfterSeconds?: number;
-};
-
-const DEFAULT_MERGE_QUEUE_TIMEOUT_MS = 1_500;
 const DEFAULT_MERGE_QUEUE_CACHE_TTL_MS = GITHUB_OBJECT_TTL_SECONDS * 1_000;
-const MERGE_QUEUE_CACHE_MAX_ENTRIES = 500;
-
-function isQueueablePullRequest(body: Record<string, unknown>): boolean {
-  const state = asString(body.state);
-  const draft = asBoolean(body.draft) ?? false;
-  const merged = (asBoolean(body.merged) ?? false) || Boolean(asString(body.merged_at));
-  return state === "open" && !draft && !merged;
-}
-
-async function fetchPullRequestMergeQueueStatus(
-  identity: GitHubObjectIdentity,
-  opts: { fetch: FetchLike; headers: Record<string, string>; signal?: AbortSignal; timeoutMs: number },
-): Promise<PullRequestMergeQueueOutcome> {
-  const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
-  const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
-  try {
-    const response = await opts.fetch(gitHubGraphqlUrl(identity.host), {
-      method: "POST",
-      headers: {
-        ...opts.headers,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        query: PULL_REQUEST_MERGE_QUEUE_QUERY,
-        variables: {
-          owner: identity.owner,
-          repo: identity.repo,
-          number: identity.number,
-        },
-      }),
-      signal,
-    });
-    if (response.status === 429 || (response.status === 403 && isRateLimitedForbiddenResponse(response))) {
-      return {
-        ok: false,
-        status: { inMergeQueue: false, state: null },
-        rateLimitedRetryAfterSeconds: retryAfterSeconds(response),
-      };
-    }
-    if (!response.ok) return { ok: false, status: { inMergeQueue: false, state: null } };
-    const payload = await safeJson(response);
-    const data = asRecord(payload?.data);
-    const repository = asRecord(data?.repository);
-    const pullRequest = asRecord(repository?.pullRequest);
-    if (!pullRequest) return { ok: false, status: { inMergeQueue: false, state: null } };
-    const entry = asRecord(pullRequest.mergeQueueEntry);
-    if (!entry) return { ok: true, status: { inMergeQueue: false, state: null } };
-    return { ok: true, status: { inMergeQueue: true, state: asString(entry.state) } };
-  } catch {
-    return { ok: false, status: { inMergeQueue: false, state: null } };
-  }
-}
 
 function pullRequestSnapshot(
   identity: GitHubObjectIdentity,
   body: Record<string, unknown>,
   etag: string | null,
   mergeQueue: PullRequestMergeQueueStatus = { inMergeQueue: false, state: null },
-  verifiedPublic = false,
   credential: GitHubApiCredential | null = null,
 ): ExternalObjectResolverSnapshot {
   const title = asString(body.title);
@@ -474,8 +381,6 @@ function pullRequestSnapshot(
   const headRef = asNestedString(body, "head", "ref");
   const headSha = asNestedString(body, "head", "sha");
   const baseRef = asNestedString(body, "base", "ref");
-  const baseRepo = asRecord(asRecord(body.base)?.repo);
-  const repoPrivate = asBoolean(baseRepo?.private) ?? (verifiedPublic ? false : null);
   const reviewDecision = asString(body.review_decision);
   const additions = asNonNegativeInteger(body.additions);
   const deletions = asNonNegativeInteger(body.deletions);
@@ -542,11 +447,10 @@ function pullRequestSnapshot(
       draft,
       title,
       mergeable: asBoolean(body.mergeable),
-      ...(repoPrivate !== null ? { repoPrivate } : {}),
       ...(credential?.source === "company_secret" && credential.token.trim()
         ? {
-            credentialSource: "company_secret",
-            credentialFingerprint: gitHubCredentialFingerprint(credential.token),
+            _credentialSource: "company_secret",
+            _credentialFingerprint: gitHubCredentialFingerprint(credential.token),
           }
         : {}),
       ...(inMergeQueue ? { inMergeQueue: true, ...(mergeQueue.state ? { mergeQueueState: mergeQueue.state } : {}) } : {}),
@@ -728,22 +632,24 @@ export function createGitHubExternalObjectProvider(
     headers: Record<string, string>,
     signal: AbortSignal,
     rateLimitKey: string,
-  ): Promise<PullRequestMergeQueueStatus> {
+  ): Promise<{ ok: boolean; status: PullRequestMergeQueueStatus }> {
     const credentialFingerprint = createHash("sha256").update(headers.authorization ?? "anonymous").digest("hex");
     const key = `${companyId}\u0000${credentialFingerprint}\u0000${identity.host.toLowerCase()}\u0000${identity.owner.toLowerCase()}\u0000${identity.repo.toLowerCase()}\u0000${identity.number}`;
     const now = Date.now();
     const cached = mergeQueueCache.get(key);
-    if (cached && cached.expiresAt > now) return cached.status;
+    if (cached && cached.expiresAt > now) return { ok: true, status: cached.status };
     if (cached) mergeQueueCache.delete(key);
     const graphqlRateLimitKey = `${rateLimitKey}\u0000graphql`;
     if (readRateLimitBackoffSeconds(graphqlRateLimitKey) !== null) {
-      return { inMergeQueue: false, state: null };
+      return { ok: false, status: { inMergeQueue: false, state: null } };
     }
     const outcome = await fetchPullRequestMergeQueueStatus(identity, {
       fetch: fetchImpl,
       headers,
       signal,
       timeoutMs: mergeQueueTimeoutMs,
+      isRateLimitedForbidden: isRateLimitedForbiddenResponse,
+      retryAfterSeconds,
     });
     if (outcome.rateLimitedRetryAfterSeconds !== undefined) {
       recordRateLimitBackoff(graphqlRateLimitKey, outcome.rateLimitedRetryAfterSeconds);
@@ -756,7 +662,7 @@ export function createGitHubExternalObjectProvider(
       }
       mergeQueueCache.set(key, { status: outcome.status, expiresAt: Date.now() + mergeQueueCacheTtlMs });
     }
-    return outcome.status;
+    return { ok: outcome.ok, status: outcome.status };
   }
 
   const detector: ExternalObjectDetector = {
@@ -978,12 +884,18 @@ export function createGitHubExternalObjectProvider(
         }
 
         if (objectType === "pull_request") {
-          const mergeQueue = authenticated && isQueueablePullRequest(body)
+          const mergeQueueResult = authenticated && isQueueablePullRequest(body)
             ? await cachedFetchPullRequestMergeQueueStatus(companyId, identity, headers, signal, rateLimitKey)
-            : { inMergeQueue: false, state: null };
+            : { ok: true, status: { inMergeQueue: false, state: null } };
           return {
             ok: true,
-            snapshot: pullRequestSnapshot(identity, body, etag, mergeQueue, !companyScoped, credential),
+            snapshot: pullRequestSnapshot(
+              identity,
+              body,
+              mergeQueueResult.ok ? etag : null,
+              mergeQueueResult.status,
+              credential,
+            ),
           };
         }
 

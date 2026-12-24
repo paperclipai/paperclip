@@ -882,11 +882,19 @@ export function externalObjectService(
     await safeSync("document", () => syncDocument(documentId));
   }
 
+  function stripInternalDataFields(data: unknown) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+    const entries = Object.entries(data as Record<string, unknown>);
+    if (!entries.some(([key]) => key.startsWith("_"))) return data;
+    return Object.fromEntries(entries.filter(([key]) => !key.startsWith("_")));
+  }
+
   function toObjectPayload(object: ExternalObjectRecord, now = new Date()) {
     const { refreshToken, ...payload } = object;
     void refreshToken;
     return {
       ...payload,
+      data: stripInternalDataFields(payload.data),
       liveness: visibleLiveness(object, now),
     };
   }
