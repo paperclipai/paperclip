@@ -1,6 +1,11 @@
 import { and, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { chatEndpointLeases } from "@paperclipai/db";
+import { chatEndpointLeases, chatEndpoints } from "@paperclipai/db";
+import { createChatReceiverOwnership } from "../../services/chat-channels/runtime/ownership.js";
+import type {
+  DiscordGatewayOwnership,
+  RuntimeContext,
+} from "../../services/chat-channels/runtime-types.js";
 import { createChatChannelHarness } from "./harness.js";
 import {
   type TestDb,
@@ -223,5 +228,84 @@ describeEmbeddedPostgres("chat channels: discord gateway shutdown lease", () => 
       await configuring;
       await shuttingDown?.catch(() => undefined);
     }
+  });
+
+  it("keeps stopped ownership entries in the map during shutdown until post-shutdown release", async () => {
+    const fixture = await seedCompany();
+    const applicationId = uniqueDiscordApplicationId();
+    const guildId = "1457808928258658549";
+    const ownerRuntime = new FakeChatSdkRuntime();
+    const owner = createService(
+      ownerRuntime,
+      fakeDiscordFetch(applicationId, guildId) as typeof globalThis.fetch,
+    );
+    const created = await owner.service.create(
+      fixture.companyId,
+      { provider: "discord", assignedAgentId: fixture.assignedAgentId },
+      "owner-user",
+    );
+    const [endpoint] = await db
+      .select()
+      .from(chatEndpoints)
+      .where(eq(chatEndpoints.id, created.id));
+    if (!endpoint) throw new Error("Expected created Discord endpoint");
+
+    const ownershipMap = new Map<string, DiscordGatewayOwnership>();
+    const stopTasks = new Set<Promise<void>>();
+    let shuttingDown = false;
+    const ownershipApi = createChatReceiverOwnership(db, {
+      runtime: {
+        get: () => null,
+        removeEndpoint: async () => false,
+      },
+      runtimeVersions: new Map(),
+      runtimeCallbackEndpoint: async () => null,
+      redactError: (error) => String(error),
+      leasedChatProvider: () => true,
+      discordGatewayOwnerships: ownershipMap,
+      discordGatewayStopTasks: stopTasks,
+      isShuttingDown: () => shuttingDown,
+      isRuntimeInitializing: () => false,
+    });
+
+    const context: RuntimeContext = {
+      credentialFingerprint: "fp-shutdown-map",
+      discordGatewayOwned: true,
+      generation: 1,
+      localEpoch: 1,
+      version: "fp-shutdown-map:1",
+    };
+    const acquired = await ownershipApi.acquireDiscordGatewayOwnership(
+      endpoint,
+      context,
+      false,
+    );
+    expect(acquired).not.toBeNull();
+    if (!acquired) return;
+    expect(ownershipMap.get(endpoint.id)).toBe(acquired);
+
+    shuttingDown = true;
+    await ownershipApi.stopDiscordGatewayOwnership(acquired, {
+      removeRuntime: false,
+    });
+
+    // Stopping during shutdown must neither delete the map entry nor remove
+    // the lease row early, so service shutdown's release pass still sees it.
+    expect(ownershipMap.get(endpoint.id)).toBe(acquired);
+    await expect(
+      db
+        .select({ token: chatEndpointLeases.token })
+        .from(chatEndpointLeases)
+        .where(eq(chatEndpointLeases.endpointId, endpoint.id)),
+    ).resolves.toEqual([{ token: acquired.token }]);
+
+    await ownershipApi.releaseDiscordGatewayLeaseRow(acquired);
+    ownershipMap.clear();
+    await expect(
+      db
+        .select({ token: chatEndpointLeases.token })
+        .from(chatEndpointLeases)
+        .where(eq(chatEndpointLeases.endpointId, endpoint.id)),
+    ).resolves.toEqual([]);
   });
 });
