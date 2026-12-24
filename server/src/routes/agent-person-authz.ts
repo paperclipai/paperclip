@@ -94,7 +94,7 @@ async function computeAgentRequestTrust(
         permissions: agents.permissions,
       })
       .from(agents)
-      .where(and(eq(agents.id, actor.agentId), eq(agents.companyId, companyId)))
+      .where(eq(agents.id, actor.agentId))
       .limit(1),
     hasValidRunId
       ? db
@@ -114,15 +114,6 @@ async function computeAgentRequestTrust(
           .limit(1)
       : Promise.resolve([]),
   ]);
-  if (!agent) {
-    return {
-      kind: "denied",
-      reason: "cross_company_boundary",
-      source: "agent",
-      detail: "Agent is not in this company.",
-      sourcePresets: {},
-    };
-  }
   const issue = run ? await loadRunBoundIssue(db, run) : null;
   const project = issue?.projectId
     ? (
@@ -139,7 +130,7 @@ async function computeAgentRequestTrust(
   const runPolicy = run ? asRecord(run.contextSnapshot).executionPolicy : undefined;
   return resolveCoreTrustPreset({
     companyId,
-    agent,
+    agent: agent ?? null,
     project,
     issue: issue ? { companyId: issue.companyId, executionPolicy: issue.executionPolicy } : null,
     run: run ? { companyId: run.companyId, executionPolicy: runPolicy } : null,

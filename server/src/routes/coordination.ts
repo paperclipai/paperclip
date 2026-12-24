@@ -577,6 +577,9 @@ export function coordinationRoutes(
     assertAuthenticated(req);
     const routineId = req.params.routineId as string;
     const routine = await resolveRoutineForEventTriggers(routineId);
+    if (!hasCompanyAccess(req, routine.companyId)) {
+      throw notFound("Routine not found");
+    }
     assertCompanyAccess(req, routine.companyId);
     if (!(await isRoutineReadableByRequest(db, req, routine))) {
       throw notFound("Routine not found");

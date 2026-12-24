@@ -54,6 +54,7 @@ import { parseWakePayloadFromMessage } from "./helpers/wake-message.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
+import { agentPersonInCompany } from "../routes/agent-person-authz.js";
 import { coordinationRoutes } from "../routes/coordination.js";
 import { issueRoutes } from "../routes/issues.js";
 import { routineRoutes } from "../routes/routines.js";
@@ -2948,6 +2949,13 @@ describeEmbeddedPostgres(
           },
         ],
       };
+      // 0. Directly verify agentPersonInCompany refuses human-authority borrowing for low-trust agents.
+      const lowTrustBorrowedPerson = await agentPersonInCompany(
+        db,
+        { actor: directedLowTrustActor } as express.Request,
+        fixture.company.id,
+      );
+      expect(lowTrustBorrowedPerson).toBeNull();
       const lowTrustApp = createApp(db, directedLowTrustActor);
 
       // 1. Listing routines (both list and autocomplete views) must NOT leak the standard-trust routine.
@@ -3057,7 +3065,7 @@ describeEmbeddedPostgres(
           contextSnapshot: { issueId: fixture.issues.reviewRoot.id },
         })
         .returning();
-      const directedStandardApp = createApp(db, {
+      const directedStandardActor: Express.Request["actor"] = {
         ...agentActor(fixture, fixture.agents.standard.id),
         runId: directedStandardRun!.id,
         onBehalfOfUserId: "board-user",
@@ -3068,7 +3076,14 @@ describeEmbeddedPostgres(
             status: "active",
           },
         ],
-      });
+      };
+      const standardBorrowedPerson = await agentPersonInCompany(
+        db,
+        { actor: directedStandardActor } as express.Request,
+        fixture.company.id,
+      );
+      expect(standardBorrowedPerson).toEqual({ userId: "board-user", role: "owner" });
+      const directedStandardApp = createApp(db, directedStandardActor);
       const standardPatchRes = await request(directedStandardApp)
         .patch(`/api/routines/${ownRoutine.id}`)
         .send({ title: "Updated by directed standard agent" });
