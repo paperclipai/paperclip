@@ -155,16 +155,68 @@ interface MarkdownBodyProps {
   replayContent?: "customer" | "work";
 }
 
+function isShortAtomicLabel(children: ReactNode): boolean {
+  return typeof children === "string" && children.length > 0 && children.length <= 24 && !/\s/.test(children);
+}
+
+function renderLeadingIconLabel(leadingIcon: ReactNode, children: ReactNode): ReactNode {
+  if (!leadingIcon) return children;
+  if (isShortAtomicLabel(children)) {
+    return <>{leadingIcon}{children}</>;
+  }
+  if (typeof children === "string" && children.length > 0) {
+    const firstWordMatch = /^(\S{1,24})([\s\S]+)$/.exec(children);
+    if (firstWordMatch) {
+      return (
+        <>
+          <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{firstWordMatch[1]}</span>
+          {firstWordMatch[2]}
+        </>
+      );
+    }
+    return (
+      <>
+        <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{children[0]}</span>
+        {children.slice(1)}
+      </>
+    );
+  }
+  if (Array.isArray(children) && children.length > 0 && typeof children[0] === "string" && children[0].length > 0) {
+    const first = children[0];
+    return (
+      <>
+        {isShortAtomicLabel(first)
+          ? <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{first}</span>
+          : renderLeadingIconLabel(leadingIcon, first)}
+        {children.slice(1)}
+      </>
+    );
+  }
+  return <>{leadingIcon}{children}</>;
+}
+
+function inlineRefWrapStyle(
+  style: React.CSSProperties | undefined,
+  hasLeadingIcon: boolean,
+  children: ReactNode,
+): React.CSSProperties {
+  return hasLeadingIcon && isShortAtomicLabel(children)
+    ? { ...mergeWrapStyle(style), whiteSpace: "nowrap" }
+    : mergeWrapStyle(style);
+}
+
 function MarkdownIssueLink({
   issuePathId,
   href,
   children,
   documentLink = false,
+  style,
 }: {
   issuePathId: string;
   href: string;
   children: ReactNode;
   documentLink?: boolean;
+  style?: React.CSSProperties;
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
@@ -186,8 +238,12 @@ function MarkdownIssueLink({
   if (chatReference && !documentLink) {
     const suffix = href.match(/[?#].*$/)?.[0] ?? "";
     return <Link to={`${chatReference.href}${suffix}`} disableIssueQuicklook
-      className="font-normal underline" data-mention-kind="chat" aria-label={chatReference.label}>
-      <MessageCircle aria-hidden className="relative -top-px mr-1 inline-block size-4 align-middle" />{chatReference.label}
+      className="font-normal underline" data-mention-kind="chat" aria-label={chatReference.label}
+      style={inlineRefWrapStyle(style, true, chatReference.label)}>
+      {renderLeadingIconLabel(
+        <MessageCircle aria-hidden className="relative -top-px mr-1 inline-block size-4 align-middle" />,
+        chatReference.label,
+      )}
     </Link>;
   }
   // Mention of an issue this viewer can't read → existence-only locked chip
@@ -234,13 +290,16 @@ function MarkdownIssueLink({
       // Boxless inline mention: the unified status glyph + a regular-weight
       // underlined link, optically centered with the body text.
       className={cn("paperclip-markdown-issue-ref", "font-normal underline")}
+      style={inlineRefWrapStyle(style, Boolean(statusIconProps), children)}
       title={title}
       aria-label={issueLabel}
     >
-      {statusIconProps ? (
-        <StatusIcon {...statusIconProps} size="md" className="relative -top-px mr-1 inline-block h-4 w-4 align-middle" />
-      ) : null}
-      {children}
+      {renderLeadingIconLabel(
+        statusIconProps ? (
+          <StatusIcon {...statusIconProps} size="md" className="relative -top-px mr-1 inline-block h-4 w-4 align-middle" />
+        ) : null,
+        children,
+      )}
     </Link>
   );
 }
@@ -249,10 +308,12 @@ function MarkdownExternalLink({
   href,
   reference,
   children,
+  style,
 }: {
   href: string;
   reference: MarkdownExternalReference;
   children: ReactNode;
+  style?: React.CSSProperties;
 }) {
   const provider = externalObjectProviderLabel(reference.providerKey);
   const displayKey = reference.displayKey?.trim() || provider;
@@ -274,7 +335,7 @@ function MarkdownExternalLink({
       : reference.statusLabel === "Draft" ? "draft"
       : reference.statusCategory === "open" ? "open"
       : reference.statusCategory === "closed" ? "closed" : "unknown";
-    return <MarkdownUrlLink href={href} title={title} knownState={knownState}
+    return <MarkdownUrlLink href={href} title={title} style={mergeWrapStyle(style)} knownState={knownState}
       externalStatus={{ category: reference.statusCategory, liveness: reference.liveness,
         ariaLabel: `${displayKey} ${statusLabel}${livenessSuffix}: ${reference.displayTitle ?? href}` }}>
       {children}
@@ -291,15 +352,18 @@ function MarkdownExternalLink({
       title={title}
       aria-label={`${displayKey} ${statusLabel}${livenessSuffix}: ${reference.displayTitle ?? href}`}
       className="paperclip-markdown-external-ref"
+      style={inlineRefWrapStyle(style, true, children)}
     >
-      <ExternalObjectStatusIcon
-        category={reference.statusCategory}
-        liveness={reference.liveness}
-        statusIconKey={reference.statusIconKey}
-        label={`${displayKey}: ${statusLabel}`}
-        inline
-      />
-      {children}
+      {renderLeadingIconLabel(
+        <ExternalObjectStatusIcon
+          category={reference.statusCategory}
+          liveness={reference.liveness}
+          statusIconKey={reference.statusIconKey}
+          label={`${displayKey}: ${statusLabel}`}
+          inline
+        />,
+        children,
+      )}
     </a>
   );
 }
@@ -918,7 +982,12 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
   }
   if (issueRef) {
     return (
-      <MarkdownIssueLink issuePathId={issueRef.issuePathId} href={issueRef.href} documentLink={documentLink}>
+      <MarkdownIssueLink
+        issuePathId={issueRef.issuePathId}
+        href={issueRef.href}
+        documentLink={documentLink}
+        style={linkStyle as React.CSSProperties | undefined}
+      >
         {linkChildren}
       </MarkdownIssueLink>
     );
@@ -975,7 +1044,11 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
     : null;
   if (externalReference && href) {
     return (
-      <MarkdownExternalLink href={href} reference={externalReference}>
+      <MarkdownExternalLink
+        href={href}
+        reference={externalReference}
+        style={linkStyle as React.CSSProperties | undefined}
+      >
         {linkChildren}
       </MarkdownExternalLink>
     );
