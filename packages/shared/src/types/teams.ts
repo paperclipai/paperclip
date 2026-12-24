@@ -28,6 +28,7 @@ export interface Team {
   humanCount?: number;
   agentCount?: number;
   currentActorRole?: TeamMemberRole | null;
+  subjectRole?: TeamMemberRole | null;
   breakGlass?: boolean;
 }
 

@@ -291,7 +291,6 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
-      enableSmokeLab: parsed.data.enableSmokeLab ?? false,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
       enableBetaSkills: parsed.data.enableBetaSkills ?? false,
       // Summaries and Status Cards have been removed; ignore historical on values.
@@ -367,7 +366,6 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
     enableExternalObjects: true,
-    enableSmokeLab: false,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
     enableSummaries: false,
