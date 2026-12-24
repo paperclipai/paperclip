@@ -46,6 +46,12 @@ export {
 } from "../database-retry.js";
 
 import { syncCloudTenantWrites } from "./cloud-tenant-sync.js";
+import {
+  adoptCloudStandbyCompany,
+  cloudStandbyCompanyMayBeUnclaimed,
+  LEGACY_PROVISIONED_DESCRIPTION_PREFIX,
+  legacyProvisionedIssuePrefix,
+} from "../services/cloud-standby-company.js";
 import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "../services/company-member-roles.js";
@@ -838,7 +844,7 @@ async function resolveCloudTenantActorOnce(
       }));
 
     await measureCloudBootstrapPhase("owner.company_setup", async () => {
-      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, now }));
+      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, stackId, now }));
       if (paperclipCompanyName) {
         await measureCloudBootstrapPhase("owner.company_name_repair", () => repairCloudTenantCompanyName(db, {
           companyId,
@@ -1127,27 +1133,38 @@ async function repairCloudTenantCompanyName(
  * The prefix derives from the company name, exactly as it does for a
  * self-hosted company. Each prefix attempt gets its own transaction so
  * concurrent requests cannot see a new company before its skills exist.
+ * A warm standby already created this company with its skills; the claim
+ * then only gives it the claim's name and prefix.
  */
 async function insertCloudTenantCompany(
   db: Db,
-  input: { companyId: string; companyName: string; now: Date },
+  input: { companyId: string; companyName: string; stackId: string; now: Date },
 ): Promise<void> {
   const base = deriveIssuePrefixBase(input.companyName);
   for (let attempt = 1; attempt <= MAX_ISSUE_PREFIX_ATTEMPTS; attempt += 1) {
     try {
+      const issuePrefix = `${base}${issuePrefixSuffixForAttempt(attempt)}`;
       await db.transaction(async tx => {
         const [created] = await tx.insert(companies).values({
           id: input.companyId,
           name: input.companyName,
           description: null,
           status: "active",
-          issuePrefix: `${base}${issuePrefixSuffixForAttempt(attempt)}`,
+          issuePrefix,
           updatedAt: input.now,
         }).onConflictDoNothing({ target: companies.id }).returning({ id: companies.id });
         if (created?.id) {
           const { initializeCompanySkills } = await import("../services/company-skills.js");
           await initializeCompanySkills(tx, created.id);
+          return;
         }
+        if (!cloudStandbyCompanyMayBeUnclaimed()) return;
+        await adoptCloudStandbyCompany(tx, {
+          stackId: input.stackId,
+          companyName: input.companyName,
+          issuePrefix,
+          now: input.now,
+        });
       });
       return;
     } catch (error) {
@@ -1156,20 +1173,6 @@ async function insertCloudTenantCompany(
   }
   throw new Error("Unable to allocate a unique issue prefix for the tenant company");
 }
-
-/**
- * The issue prefix that pre-name-derivation builds gave a tenant company.
- *
- * This derivation survives only as the detector for the one-time repair
- * below. Nothing mints a prefix this way any more.
- */
-function legacyProvisionedIssuePrefix(stackId: string): string {
-  const hash = createHash("sha256").update(stackId).digest("hex").slice(0, 4).toUpperCase();
-  return `PC${hash}`;
-}
-
-/** The placeholder description that pre-name-derivation builds wrote. */
-const LEGACY_PROVISIONED_DESCRIPTION_PREFIX = "Provisioned by Paperclip Cloud for stack ";
 
 /**
  * One-time repair for companies claimed by a pre-name-derivation build.

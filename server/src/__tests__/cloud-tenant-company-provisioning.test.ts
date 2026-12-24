@@ -19,6 +19,11 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "../middleware/auth.js";
+import {
+  cloudStandbyCompanySeed,
+  hasOnlyCloudStandbyCompany,
+  seedCloudStandbyCompany,
+} from "../services/cloud-standby-company.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_CLOUD_PROVISIONING_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -109,6 +114,65 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       issues: issueRows.map((row) => row.identifier).sort(),
     };
   }
+
+  describe("warm standby", () => {
+    async function readSkillIds(companyId: string) {
+      return db
+        .select({ id: companySkills.id })
+        .from(companySkills)
+        .where(eq(companySkills.companyId, companyId))
+        .then((rows) => rows.map((row) => row.id).sort());
+    }
+
+    it("creates its company with skills before the claim, and the claim only names it", async () => {
+      const stackId = "stack-standby-1";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await expect(seedCloudStandbyCompany(db, stackId)).resolves.toBe(true);
+      const seededSkills = await readSkillIds(seed.id);
+      expect(seededSkills.length).toBeGreaterThan(0);
+      await expect(hasOnlyCloudStandbyCompany(db, stackId)).resolves.toBe(true);
+
+      const claimedAt = Date.now();
+      const actor = await resolveCloudTenantActor(
+        db,
+        tenantHeaders({ stackId, userId: "user-standby-1", companyName: "Acme Robotics" }),
+      );
+
+      expect(actor!.companyIds).toEqual([seed.id]);
+      await expect(readCompany(seed.id)).resolves.toEqual({
+        name: "Acme Robotics",
+        issuePrefix: "ACM",
+        description: null,
+      });
+      const [company] = await db.select({ createdAt: companies.createdAt }).from(companies).where(eq(companies.id, seed.id));
+      expect(company!.createdAt.getTime()).toBeGreaterThanOrEqual(claimedAt - 1_000);
+      // The claim reuses the published skills rather than publishing again.
+      await expect(readSkillIds(seed.id)).resolves.toEqual(seededSkills);
+      // The claim writes no repair activity for a company the user never saw.
+      await expect(db.select().from(activityLog).where(eq(activityLog.companyId, seed.id))).resolves.toEqual([]);
+      await expect(hasOnlyCloudStandbyCompany(db, stackId)).resolves.toBe(false);
+    });
+
+    it("seeds once, and leaves a company the claim created first alone", async () => {
+      const stackId = "stack-standby-2";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-2", companyName: "Borealis Labs" }));
+
+      await expect(seedCloudStandbyCompany(db, stackId)).resolves.toBe(false);
+      await expect(readCompany(seed.id)).resolves.toEqual({ name: "Borealis Labs", issuePrefix: "BOR", description: null });
+    });
+
+    it("does not adopt a second time when the claim repeats", async () => {
+      const stackId = "stack-standby-3";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await seedCloudStandbyCompany(db, stackId);
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-3", companyName: "Cobalt Works" }));
+      await db.update(companies).set({ name: "Cobalt Renamed" }).where(eq(companies.id, seed.id));
+
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-3b", companyName: "Cobalt Works" }));
+      await expect(readCompany(seed.id)).resolves.toMatchObject({ name: "Cobalt Renamed", issuePrefix: "COB" });
+    });
+  });
 
   describe("claim time", () => {
     it("derives the issue prefix from the company name and writes no placeholder description", async () => {

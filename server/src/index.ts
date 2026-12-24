@@ -88,7 +88,7 @@ import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
-import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld } from "./services/cloud-warm-standby.js";
+import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld, seedCloudStandbyCompanyInBackground } from "./services/cloud-warm-standby.js";
 import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
@@ -842,6 +842,9 @@ async function startServerWithDatabaseTeardown(
   startupTimeline.mark("volume_free_data_gate");
 
   const isHttpWarmStandby = await createCloudWarmStandby(db as any);
+  // A claim must not wait for company skill publication; do it while idle.
+  void trackIdleWork(seedCloudStandbyCompanyInBackground(db as any, isHttpWarmStandby, (error) =>
+    logger.warn({ err: error }, "Could not create the warm-standby company before its claim; the claim will create it")));
   // HTTP/WebSocket admission opens as soon as identity commits, while
   // background pollers stay held until the signed bootstrap response finishes.
   const isWarmStandby = () => isHttpWarmStandby() || isCloudBootstrapBackgroundHeld();
