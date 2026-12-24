@@ -378,9 +378,105 @@ describeDatabase("goals and teams-catalog authorization", () => {
       source: "session",
       isInstanceAdmin: false,
     });
-    const ownerInstalled = await request(ownerApp)
+    const ownerBlockedByHireApproval = await request(ownerApp)
       .post(`/api/companies/${companyWithApproval.id}/teams/catalog/core-exec-team/install`)
       .send({});
+    expect(ownerBlockedByHireApproval.status, JSON.stringify(ownerBlockedByHireApproval.body)).toBe(403);
+    expect(ownerBlockedByHireApproval.body?.details?.code ?? ownerBlockedByHireApproval.body?.code).toBe(
+      "board_hire_approval_required",
+    );
+
+    const openOwnerId = await seedUser(companyOpenHire.id, "owner");
+    await db.insert(principalPermissionGrants).values({
+      companyId: companyOpenHire.id,
+      principalType: "user",
+      principalId: openOwnerId,
+      permissionKey: "agents:create",
+    });
+    await db
+      .update(companies)
+      .set({ defaultResponsibleUserId: openOwnerId })
+      .where(eq(companies.id, companyOpenHire.id));
+    await db.delete(companySkillPolicies).where(eq(companySkillPolicies.companyId, companyOpenHire.id));
+    const openOwnerApp = createApp({
+      type: "board",
+      userId: openOwnerId,
+      companyIds: [companyOpenHire.id],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+    const ownerInstalled = await request(openOwnerApp)
+      .post(`/api/companies/${companyOpenHire.id}/teams/catalog/core-exec-team/install`)
+      .send({});
     expect(ownerInstalled.status, JSON.stringify(ownerInstalled.body)).toBe(201);
+  });
+
+  it("enforces company skill policy for bundled team skills even when include.skills is false and uses persisted workspace shape", async () => {
+    const company = await seedCompany({ requireBoardApprovalForNewAgents: false });
+    const ownerId = await seedUser(company.id, "owner");
+    await db
+      .update(companies)
+      .set({ defaultResponsibleUserId: ownerId })
+      .where(eq(companies.id, company.id));
+    const creator = await seedAgent(company.id, { canCreateAgents: true });
+    const agentApp = createApp({
+      type: "agent",
+      agentId: creator.id,
+      companyId: company.id,
+      source: "agent_key",
+    });
+
+    // Default-deny policy with an allow rule only for "catalog" sourceType must still block
+    // content-machine's bundled local skill (content-calendar, persisted as workspace/managed),
+    // even when include.skills is false (because agent import still writes package skill files).
+    await db.insert(companySkillPolicies).values({
+      companyId: company.id,
+      schemaVersion: 1,
+      revision: 1,
+      defaultEffect: "deny",
+      rules: [
+        {
+          id: "allow-catalog-only",
+          effect: "allow",
+          priority: 10,
+          actions: ["skills.install"],
+          subject: { type: "all_agents" },
+          resources: { sourceTypes: ["catalog"] },
+        },
+      ],
+    });
+
+    const blockedWithSkillsFalse = await request(agentApp)
+      .post(`/api/companies/${company.id}/teams/catalog/content-machine/install`)
+      .send({ include: { skills: false } });
+    expect(blockedWithSkillsFalse.status, JSON.stringify(blockedWithSkillsFalse.body)).toBe(403);
+    expect(await db.select().from(companySkills).where(eq(companySkills.companyId, company.id))).toHaveLength(0);
+    expect(await db.select().from(agents).where(eq(agents.companyId, company.id))).toHaveLength(1);
+
+    // Explicitly allowing the persisted workspace skill key unblocks the install.
+    await db
+      .update(companySkillPolicies)
+      .set({
+        revision: 2,
+        rules: [
+          {
+            id: "allow-content-calendar-workspace",
+            effect: "allow",
+            priority: 10,
+            actions: ["skills.install"],
+            subject: { type: "all_agents" },
+            resources: {
+              sourceTypes: ["workspace"],
+              skillKeys: [`company/${company.id}/content-calendar`],
+            },
+          },
+        ],
+      })
+      .where(eq(companySkillPolicies.companyId, company.id));
+
+    const allowedInstall = await request(agentApp)
+      .post(`/api/companies/${company.id}/teams/catalog/content-machine/install`)
+      .send({ include: { skills: false } });
+    expect(allowedInstall.status, JSON.stringify(allowedInstall.body)).toBe(201);
   });
 });

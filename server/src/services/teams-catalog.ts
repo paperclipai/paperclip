@@ -27,8 +27,12 @@ import { parseFrontmatterMarkdown } from "@paperclipai/shared/frontmatter";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { agentService } from "./agents.js";
 import { companyPortabilityService } from "./company-portability.js";
-import { companySkillPolicyService, normalizeSkillPolicySourceType, type SkillPolicyPrincipal } from "./company-skill-policy.js";
-import { companySkillService, isGitRepoSkillImportSource, parseSkillImportSourceInput } from "./company-skills.js";
+import { companySkillPolicyService, type SkillPolicyPrincipal } from "./company-skill-policy.js";
+import {
+  companySkillService,
+  listPackageSkillPolicyResources,
+  resolveSkillImportPolicyResource,
+} from "./company-skills.js";
 import { logActivity } from "./activity-log.js";
 import { normalizePortablePath } from "./portable-path.js";
 
@@ -785,11 +789,15 @@ export function teamsCatalogService(db: Db) {
   async function assertSkillPolicyAllowsCatalogInstall(
     companyId: string,
     prepared: CatalogTeamPreparedSource,
-    importPreview: CompanyPortabilityPreviewResult,
     includeSkills: boolean,
+    includeAgents: boolean,
     actor: CatalogTeamActorContext | null | undefined,
   ) {
-    if (!includeSkills) return;
+    // company-portability.importBundle imports inline package skill files whenever
+    // include.skills OR include.agents is enabled, whereas prepareSkillInstalls
+    // runs external/catalog skill installs only when include.skills is enabled.
+    const importsPackageSkills = includeSkills || includeAgents;
+    if (!includeSkills && !importsPackageSkills) return;
     const principal = await resolveSkillPolicyPrincipal(companyId, actor);
     if (!principal) return;
 
@@ -802,66 +810,45 @@ export function teamsCatalogService(db: Db) {
       checks.push({ action, resource });
     };
 
-    for (const skill of prepared.skillPreparations) {
-      if (skill.action === "blocked") continue;
-      if (skill.action === "catalog_install_required" && skill.catalogSkillId) {
-        addCheck("skills.install", {
-          sourceType: "catalog",
-          sourceLocator: normalizeSkillPolicySourceLocator(skill.catalogSkillId),
-          ...(skill.catalogSkillKey ? { skillKey: skill.catalogSkillKey } : {}),
-        });
-      } else if (skill.action === "external_import_required") {
-        const rawSource = skill.sourceLocator ?? skill.ref;
-        let resolvedSource = rawSource;
-        try {
-          resolvedSource = parseSkillImportSourceInput(rawSource).resolvedSource;
-        } catch {
-          resolvedSource = rawSource;
+    if (includeSkills) {
+      for (const skill of prepared.skillPreparations) {
+        if (skill.action === "blocked") continue;
+        if (skill.action === "catalog_install_required" && skill.catalogSkillId) {
+          addCheck("skills.install", {
+            sourceType: "catalog",
+            sourceLocator: normalizeSkillPolicySourceLocator(skill.catalogSkillId),
+            ...(skill.catalogSkillKey ? { skillKey: skill.catalogSkillKey } : {}),
+          });
+        } else if (skill.action === "external_import_required") {
+          const rawSource = skill.sourceLocator ?? skill.ref;
+          addCheck("skills.import", resolveSkillImportPolicyResource(rawSource));
         }
-        addCheck("skills.import", {
-          sourceType: normalizeSkillPolicySourceType(
-            isGitRepoSkillImportSource(resolvedSource)
-              ? "git"
-              : /^https?:\/\//i.test(resolvedSource)
-                ? "external_package"
-                : "workspace",
-          ),
-          sourceLocator: normalizeSkillPolicySourceLocator(resolvedSource),
-        });
-      } else if (skill.action === "already_in_package") {
-        addCheck("skills.install", {
-          sourceType: "catalog",
-          sourceLocator: normalizeSkillPolicySourceLocator(prepared.team.id),
-          ...(skill.catalogSkillKey ? { skillKey: skill.catalogSkillKey } : { skillKey: skill.ref }),
-        });
       }
     }
 
-    for (const manifestSkill of importPreview.manifest.skills ?? []) {
-      addCheck("skills.install", {
-        sourceType: "catalog",
-        sourceLocator: normalizeSkillPolicySourceLocator(prepared.team.id),
-        ...(manifestSkill.key ? { skillKey: manifestSkill.key } : {}),
-      });
+    if (importsPackageSkills && prepared.source.type === "inline") {
+      for (const resource of listPackageSkillPolicyResources(companyId, prepared.source.files)) {
+        addCheck("skills.install", resource);
+      }
     }
 
-    for (const check of checks) {
-      const policyDecision = await skillPolicies.evaluate({
-        companyId,
-        principal,
-        action: check.action,
-        resource: check.resource,
+    if (checks.length === 0) return;
+
+    const decisions = await skillPolicies.evaluateMany({
+      companyId,
+      principal,
+      checks,
+    });
+    const denied = decisions.find((policyDecision) => !policyDecision.allowed);
+    if (denied) {
+      throw forbidden("Skill action denied by company policy", {
+        code: "skill_policy_denied",
+        action: denied.action,
+        reason: denied.reason,
+        policyRevision: denied.policyRevision,
+        matchedRuleId: denied.matchedRuleId,
+        remediation: denied.remediation,
       });
-      if (!policyDecision.allowed) {
-        throw forbidden("Skill action denied by company policy", {
-          code: "skill_policy_denied",
-          action: policyDecision.action,
-          reason: policyDecision.reason,
-          policyRevision: policyDecision.policyRevision,
-          matchedRuleId: policyDecision.matchedRuleId,
-          remediation: policyDecision.remediation,
-        });
-      }
     }
   }
 
@@ -1060,20 +1047,21 @@ export function teamsCatalogService(db: Db) {
     if (importPreview.errors.length > 0) {
       throw unprocessable(`Catalog team import preview has errors: ${importPreview.errors.join("; ")}`);
     }
+    const includeAgents = importInput.include?.agents !== false;
     const mutatesAgents =
-      importInput.include?.agents !== false
+      includeAgents
       && (
         importPreview.plan.agentPlans.some((plan) => plan.action !== "skip")
         || (importPreview.plan.agentPlans.length === 0 && prepared.team.agentSlugs.length > 0)
       );
-    if (options.actor?.actorType === "agent" && company.requireBoardApprovalForNewAgents && mutatesAgents) {
+    if (company.requireBoardApprovalForNewAgents && mutatesAgents) {
       throw forbidden(
-        "Company requires board approval for new agents; agents cannot directly install catalog teams that create or update agents.",
+        "Company requires board approval for new agents; catalog team installation cannot directly create or update agents.",
         { code: "board_hire_approval_required" },
       );
     }
     const includeSkills = importInput.include?.skills !== false;
-    await assertSkillPolicyAllowsCatalogInstall(companyId, prepared, importPreview, includeSkills, options.actor);
+    await assertSkillPolicyAllowsCatalogInstall(companyId, prepared, includeSkills, includeAgents, options.actor);
     const defaultedAdapterSlugs = prepared.team.agentSlugs.filter(
       (slug) => !options.adapterOverrides?.[slug],
     );
