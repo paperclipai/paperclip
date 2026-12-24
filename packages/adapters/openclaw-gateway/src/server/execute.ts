@@ -78,8 +78,6 @@ type PendingRequest = {
 type GatewayResponseError = Error & {
   gatewayCode?: string;
   gatewayDetails?: Record<string, unknown>;
-  // ATL-2949: the gateway marks a restart/suspend rejection retryable and tells
-  // the client how long to wait before retrying; keep both on the error.
   gatewayRetryable?: boolean;
   gatewayRetryAfterMs?: number;
 };
@@ -1209,10 +1207,6 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
   let retryCount = 0;
   let dispatchReported = false;
   const MAX_RETRIES = 2;
-  // ATL-2949: once the gateway accepts a run, `agent.wait` is a read on work it
-  // already owns. A gateway restart or suspend rejects the wait with a retryable
-  // UNAVAILABLE ("agent.wait unavailable during gateway restart"). Reconnect and
-  // re-wait on the same runId instead of failing the run; `agent` is never re-sent.
   let acceptedRunId: string | null = null;
   let waitResumeAttempts = 0;
   const MAX_WAIT_RESUME_ATTEMPTS = 8;
@@ -1223,9 +1217,10 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
     ctx.onDispatch?.();
   };
 
+  const assistantChunks: string[] = [];
+
   while (true) {
     const trackedRunIds = new Set<string>([ctx.runId]);
-    const assistantChunks: string[] = [];
     let lifecycleError: string | null = null;
     let deviceIdentity: GatewayDeviceIdentity | null = null;
 
@@ -1369,8 +1364,6 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
           `[openclaw-gateway] agent accepted runId=${acceptedRunId} status=${acceptedStatus || "unknown"}\n`,
         );
       } else {
-        // ATL-2949: re-attached after a gateway restart; the run already exists
-        // server-side, so resume waiting instead of dispatching again.
         trackedRunIds.add(acceptedRunId);
         await ctx.onLog(
           "stdout",
@@ -1391,8 +1384,6 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         };
       }
 
-      // ATL-2949: on a re-attach there is no fresh dispatch payload, so always
-      // wait on the accepted run even though its status is unknown here.
       if (acceptedStatus !== "ok" || acceptedPayload === null) {
         const waitRunId = acceptedRunId ?? ctx.runId;
         const waitPayload = await client.request<Record<string, unknown>>(
@@ -1545,10 +1536,11 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         lower.includes("socket hang up") ||
         lower.includes("gateway websocket open timeout") ||
         lower.includes("gateway connect challenge timeout");
+      const connectionSetupTimedOut = timedOut && !lower.includes("agent.wait");
       const canResumeWait =
         acceptedRunId !== null &&
         !pairingRequired &&
-        !timedOut &&
+        (!timedOut || connectionSetupTimedOut) &&
         (gatewayDraining || gatewayRetryable || connectionLost);
 
       if (canResumeWait && waitResumeAttempts < MAX_WAIT_RESUME_ATTEMPTS) {

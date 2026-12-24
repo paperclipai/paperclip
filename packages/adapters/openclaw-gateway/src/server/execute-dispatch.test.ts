@@ -6,10 +6,9 @@ const websocketState = vi.hoisted(() => ({
   connectionAttempts: 0,
   failConnectAttempts: 0,
   failAgentRequests: 0,
-  // ATL-2949: let a test make the gateway reject agent.wait once with the
-  // retryable restart error before it accepts the re-attach.
   agentStatus: "ok",
   failWaitRequests: 0,
+  waitRunIds: [] as Array<string | undefined>,
   events: [] as string[],
   messages: [] as string[],
   assistantChunks: [] as Array<{ delta: string; text?: string }>,
@@ -42,8 +41,9 @@ vi.mock("ws", async () => {
     }
 
     send(payload: string) {
-      const request = JSON.parse(payload) as { id: string; method: string; params?: { message?: string } };
+      const request = JSON.parse(payload) as { id: string; method: string; params?: { message?: string; runId?: string } };
       if (request.method === "agent") websocketState.messages.push(request.params?.message ?? "");
+      if (request.method === "agent.wait") websocketState.waitRunIds.push(request.params?.runId);
       websocketState.events.push(`send:${request.method}`);
       if (request.method === "agent" && websocketState.failAgentRequests > 0) {
         websocketState.failAgentRequests--;
@@ -284,9 +284,9 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     const result = await resultPromise;
 
     expect(result).toMatchObject({ exitCode: 0 });
-    // The agent request is the remote-work boundary: it must be sent exactly once.
     expect(websocketState.events.filter((event) => event === "send:agent")).toHaveLength(1);
     expect(websocketState.events.filter((event) => event === "send:agent.wait")).toHaveLength(2);
+    expect(websocketState.waitRunIds).toEqual(["remote-run-1", "remote-run-1"]);
     expect(websocketState.connectionAttempts).toBe(2);
     expect(onDispatch).toHaveBeenCalledTimes(1);
   });
