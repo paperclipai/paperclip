@@ -1,5 +1,5 @@
 import type { PaperclipPluginManifestV1, WebhookBrokerChannel } from "@paperclipai/shared";
-import { cloudStackAuthConfigFromEnv, type CloudStackEnvironment } from "./cloud-stack-jws.js";
+import type { CloudStackEnvironment } from "./cloud-stack-jws.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export type WebhookBrokerIdentity = Readonly<{
@@ -102,19 +102,6 @@ export function parseBrokerIdentity(value: unknown): WebhookBrokerIdentity | nul
   });
 }
 
-export function readFallbackIdentity(env: NodeJS.ProcessEnv): WebhookBrokerIdentity | null {
-  try {
-    const config = cloudStackAuthConfigFromEnv(env);
-    if (!config) return null;
-    return Object.freeze({
-      instanceId: config.instanceId,
-      environment: config.environment,
-    });
-  } catch {
-    return null;
-  }
-}
-
 function resolveProbeChannel(
   plugin: WebhookBrokerIdentityPluginRef,
   channel?: WebhookBrokerChannel,
@@ -160,20 +147,6 @@ export function getCachedPluginBrokerIdentity(
   return { hit: false, identity: null, transientFailure: false };
 }
 
-function finalizeIdentityResolution(
-  resolution: WebhookBrokerIdentityResolution,
-  env: NodeJS.ProcessEnv,
-): WebhookBrokerIdentityResolution {
-  if (resolution.identity) {
-    return { identity: resolution.identity, transientFailure: false };
-  }
-  const fallback = readFallbackIdentity(env);
-  if (fallback) {
-    return { identity: fallback, transientFailure: false };
-  }
-  return resolution;
-}
-
 /**
  * Resolve a broker plugin's instance identity with per-plugin TTL caching,
  * in-flight probe deduplication keyed by `(workerManager, pluginId, channel, processToken)`,
@@ -191,7 +164,7 @@ export async function resolvePluginBrokerIdentityDetailed(
   },
 ): Promise<WebhookBrokerIdentityResolution> {
   if (!options.supportsChannelBrokerOperation) {
-    return { identity: readFallbackIdentity(options.env), transientFailure: false };
+    return { identity: null, transientFailure: false };
   }
   const now = options.now ?? (() => new Date());
   const nowMs = now().getTime();
@@ -200,21 +173,17 @@ export async function resolvePluginBrokerIdentityDetailed(
 
   const cached = getCachedPluginBrokerIdentity(plugin, options.channel, nowMs);
   if (cached.hit) {
-    return finalizeIdentityResolution(
-      {
-        identity: cached.identity,
-        transientFailure: cached.transientFailure,
-        ...(cached.transientFailure ? { retryAtMs: cached.expiresAt, error: cached.error } : {}),
-      },
-      options.env,
-    );
+    return {
+      identity: cached.identity,
+      transientFailure: cached.transientFailure,
+      ...(cached.transientFailure ? { retryAtMs: cached.expiresAt, error: cached.error } : {}),
+    };
   }
 
   const inFlightMap = getCacheMap(inFlightIdentityProbes, plugin.workerManager);
   const existing = inFlightMap.get(cacheKey);
   if (existing && existing.processToken === plugin.processToken) {
-    const probed = await existing.promise;
-    return finalizeIdentityResolution(probed, options.env);
+    return await existing.promise;
   }
 
   const probeTimeoutMs = Math.min(options.timeoutMs, 5_000);
@@ -227,9 +196,8 @@ export async function resolvePluginBrokerIdentityDetailed(
       const raw = await options.callIdentityProbe(probeChannel, probeTimeoutMs);
       return { parsed: parseBrokerIdentity(raw), transientFailure: false };
     } catch (error) {
-      // Fall back to host environment identity when present; when absent, mark
-      // transient RPC/transport errors so callers retry after failure TTL instead
-      // of settling permanently at nextPollAt = Infinity.
+      // Mark transient RPC/transport errors so callers retry after failure TTL
+      // instead of settling permanently at nextPollAt = Infinity.
       const transientFailure = !isPermanentIdentityUnsupportedError(error);
       return {
         parsed: null,
@@ -264,8 +232,7 @@ export async function resolvePluginBrokerIdentityDetailed(
   });
 
   inFlightMap.set(cacheKey, { processToken: plugin.processToken, promise: probePromise });
-  const probed = await probePromise;
-  return finalizeIdentityResolution(probed, options.env);
+  return await probePromise;
 }
 
 /**

@@ -13,6 +13,11 @@ import type { IdleDeadlineOwners, DomainScheduledWake, IdleDeadlineReceipt } fro
 import type { IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import type { ApiWakeAdmission } from "./idle-api-wake-admission.js";
 import { readIdleIncomingWakeProof, incomingWakeWorkQuery, type IdleIncomingWakeProof } from "./idle-incoming-wake.js";
+import {
+  hasRegisteredWebhookBrokerManager,
+  resolveInstanceWebhookBrokerConnector,
+  type WebhookBrokerIdentity,
+} from "./webhook-broker-plugin.js";
 import type { VerifiedIdleCapabilities, IdleIncomingWakeCapability } from "./idle-incoming-wake-capability.js";
 import { beginIdleTrackedWork, idleWorkSnapshot } from "./task-admission.js";
 import { readIdleLocalWork, type IdleLocalWork } from "./idle-local-work.js";
@@ -402,6 +407,7 @@ export async function readIdleSleepSafety(
       localBefore = idleWorkSnapshot();
     }
     let mcpBrokerIdentitySnapshot: IdleMcpBrokerIdentitySnapshot | undefined;
+    let webhookBrokerIdentity: WebhookBrokerIdentity | undefined;
     if (options.incomingWake?.incomingWake?.routes.includes("mcp-oauth-http-v1") && owned() && localBefore.active === 0) {
       failureReason = "durable.snapshot";
       mcpBrokerIdentitySnapshot = await prepareIdleMcpBrokerIdentitySnapshot(db, {
@@ -409,6 +415,30 @@ export async function readIdleSleepSafety(
         timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
       });
       if (mcpBrokerIdentitySnapshot) {
+        if (!sameQuietHold(before, getDrainStatus(), now())) {
+          diagnostic?.record("inspection.hold", "unknown");
+          diagnostic?.record("durable.snapshot", "not_checked");
+          return report("unknown");
+        }
+        localBefore = idleWorkSnapshot();
+      }
+      failureReason = "local.inspection";
+    }
+    const needsWebhookBrokerIdentity = Boolean(
+      options.incomingWake?.incomingWake?.routes.some((route) =>
+        route === "slack-broker-events-v1"
+        || route === "photon-broker-events-v1"
+        || route === "github-broker-events-v1",
+      ),
+    );
+    if (needsWebhookBrokerIdentity && owned() && localBefore.active === 0 && hasRegisteredWebhookBrokerManager(db)) {
+      failureReason = "durable.snapshot";
+      const webhookBroker = await resolveInstanceWebhookBrokerConnector(db, {
+        now: () => new Date(now()),
+        timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
+      });
+      if (webhookBroker) {
+        webhookBrokerIdentity = (await webhookBroker.ensureIdentity()) ?? undefined;
         if (!sameQuietHold(before, getDrainStatus(), now())) {
           diagnostic?.record("inspection.hold", "unknown");
           diagnostic?.record("durable.snapshot", "not_checked");
@@ -463,6 +493,7 @@ export async function readIdleSleepSafety(
           receiverOwner: db,
           inspectionNow: now(),
           mcpBrokerIdentitySnapshot,
+          webhookBrokerIdentity,
         });
       }
       if (deadlines) {
