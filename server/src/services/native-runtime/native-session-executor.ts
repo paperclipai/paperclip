@@ -12251,7 +12251,7 @@ function classifyNativeSessionFailure(
     // runner transport names that cause first in the closed-stream message; it
     // is runner loss, not a provider verdict on its session.
     if (error.providerCode === "notification_transport_failed"
-      && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message))
+      && /^Notification transport failed closed: (?:native_runner_process_exited|native_adopted_runner_exited): /.test(error.message))
       return "native_runner_process_exited";
     if (isNativeRunPayloadTooLarge(error)) return NATIVE_RUN_PAYLOAD_TOO_LARGE;
     return "native_provider_terminal_failed";
@@ -12367,7 +12367,7 @@ function classifyNativeSessionFailure(
   }
   if (
     !/\brunner_process_termination_unconfirmed\b/i.test(message) &&
-    /native_runner_process_exited|runnerd exited|runnerd? process failed/i.test(
+    /native_runner_process_exited|native_adopted_runner_exited|runnerd exited|runnerd? process failed/i.test(
       message,
     )
   ) {

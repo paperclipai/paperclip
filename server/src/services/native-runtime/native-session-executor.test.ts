@@ -19247,6 +19247,22 @@ describe("native session bounded recovery", () => {
       failure: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
       expectExactResumeAllowed: true,
     },
+    {
+      label: "non-recoverable adopted runner exit notification_transport_failed on remote plugin sandbox target",
+      pluginSandbox: true,
+      failure: new NativeProviderTerminalFailure(
+        "notification_transport_failed",
+        false,
+        "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+      ),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "pre-auth adopted runner exit on remote plugin sandbox target",
+      pluginSandbox: true,
+      failure: new Error("native_adopted_runner_exited: runner exited before PRP authentication"),
+      expectExactResumeAllowed: false,
+    },
   ])("handles mid-turn runner exits cleanly (%s)", async ({ pluginSandbox, failure, expectExactResumeAllowed }) => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     state.execute.mockReset().mockRejectedValueOnce(failure);
@@ -19327,6 +19343,13 @@ describe("native session bounded recovery", () => {
           },
         });
         expect(updates.some((entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure")).toBe(false);
+        const runFailureUpdate = updates.find(
+          (entry) => entry.table === heartbeatRuns && entry.values.status === "failed",
+        )?.values;
+        expect(runFailureUpdate).toMatchObject({
+          status: "failed",
+          errorCode: "native_runner_process_exited",
+        });
       }
     } finally {
       service.mockRestore();
@@ -34383,6 +34406,71 @@ it("records a runner process exit that closed the provider event stream as runne
     "Notification transport failed closed: native_runner_process_exited: runnerd exited unexpectedly"))).toBe("native_provider_terminal_failed");
   expect(nativeSessionFailureSourceCode(new NativeProviderTerminalFailure("notification_transport_failed", false,
     "Notification transport failed closed: tool said native_runner_process_exited: oops"))).toBe("native_provider_terminal_failed");
+});
+it("classifies adopted runner exits as runner loss rather than provider terminal failures while preserving guards", () => {
+  const midTurn = new NativeProviderTerminalFailure(
+    "notification_transport_failed",
+    false,
+    "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+  );
+  expect(nativeSessionFailureSourceCode(midTurn)).toBe("native_runner_process_exited");
+  const midTurnWithDiagnostics = new NativeProviderTerminalFailure(
+    "notification_transport_failed",
+    false,
+    "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active: recoverableFailure=transport_reconnect_grace_exceeded",
+  );
+  expect(nativeSessionFailureSourceCode(midTurnWithDiagnostics)).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(new Error("native_adopted_runner_exited: runner exited before PRP authentication")),
+  ).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active"),
+    ),
+  ).toBe("native_runner_process_exited");
+  // Guards: non-transport failures, tool prose, unconfirmed exits, predecessor retirement, warm unproven, and auth timeouts stay distinct.
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeProviderTerminalFailure(
+        "provider_turn_failed",
+        false,
+        "Notification transport failed closed: native_adopted_runner_exited: oops",
+      ),
+    ),
+  ).toBe("native_provider_terminal_failed");
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeProviderTerminalFailure(
+        "notification_transport_failed",
+        false,
+        "Notification transport failed closed: tool said native_adopted_runner_exited: oops",
+      ),
+    ),
+  ).toBe("native_provider_terminal_failed");
+  expect(nativeSessionFailureSourceCode(new Error("runner_process_termination_unconfirmed: native_adopted_runner_exited"))).toBe(
+    "native_session_interrupted",
+  );
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativePredecessorRetirementUnprovenError(
+        null,
+        "lease-1",
+        new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active"),
+      ),
+    ),
+  ).toBe("native_predecessor_retirement_unproven");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(
+        "runner_state_identity_mismatch: remote_warm_session_unproven: native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+      ),
+    ),
+  ).toBe("runner_harness_state_mismatch");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error("native_adopted_runner_authentication_timeout: the existing runner did not authenticate within 5000ms"),
+    ),
+  ).toBe("native_adopted_runner_authentication_timeout");
 });
 it("keeps an ACPX missing runtime package failure actionable and stops automatic retries", () => {
   const failure = new Error('PRP command session.open failed: {"result":{"code":"command_execution_failed","message":"failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=runtime_package_missing)"},"status":"failed"}');
