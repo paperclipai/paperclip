@@ -6244,7 +6244,7 @@ it("recovers diagnostics from runnerd.stderr.log and runner-state.json when runn
   }
 });
 
-it("recovers diagnostics from runner-state.json alone and skips oversized state files safely", async () => {
+it("recovers diagnostics from runner-state.json alone, handles signal exits via readRunnerState, and skips oversized state files safely", async () => {
   const root = await mkdtemp(join(tmpdir(), "runnerd-state-fallback-"));
   await mkdir(join(root, "diagnostics"), { recursive: true });
   await mkdir(join(root, "runner"), { recursive: true });
@@ -6290,7 +6290,52 @@ it("recovers diagnostics from runner-state.json alone and skips oversized state 
     expect(message).not.toContain("another-secret-token");
   } finally {
     await bundle.transport.close();
+  }
+
+  // Oversized local runner-state.json (> 1 MiB) is skipped without blocking; signal kills still call readRunnerState().
+  const signalRoot = await mkdtemp(join(tmpdir(), "runnerd-signal-fallback-"));
+  await mkdir(join(signalRoot, "runner"), { recursive: true });
+  await writeFile(join(signalRoot, "runner", "runner-state.json"), "x".repeat(1_100_000));
+  const signalBundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    stateDirectory: signalRoot,
+    readRunnerState: async () => ({
+      lifecycle: "provider_exited",
+      recoverableFailure: "killed_by_oom",
+      diagnostics: ["signal exit diagnostic"],
+    }),
+    runnerProcessLauncher: () => ({
+      child: { pid: undefined, exitCode: null, signalCode: "SIGKILL", kill: () => true },
+      completion: Promise.resolve({ code: null, signal: "SIGKILL", stdout: "", stderr: "" }),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_131,
+        listenPath: "/api/runner/v1/connect/run-signal-fallback",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  signalBundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  try {
+    const caught = await signalBundle.transport
+      .request("thread/start", { cwd: tmpdir(), dynamicTools: [] })
+      .catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toContain("runnerd exited unexpectedly");
+    expect(message).toContain("recoverableFailure=killed_by_oom");
+    expect(message).toContain("lifecycle=provider_exited");
+    expect(message).toContain("signal exit diagnostic");
+  } finally {
+    await signalBundle.transport.close();
     await rm(root, { recursive: true, force: true });
+    await rm(signalRoot, { recursive: true, force: true });
   }
 });
 

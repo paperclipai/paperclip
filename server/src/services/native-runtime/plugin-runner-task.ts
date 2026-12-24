@@ -352,7 +352,6 @@ export function createPluginRunnerTaskOwner(input: {
       if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && identity && (state.phase !== "completed" || code !== 0)) {
         return readStoppedPluginTaskCompletionDiagnostic({
           status: state,
-          readStateEnabled: true,
           readState: () => call({ kind: "read_state", identity, ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}) }),
           parseStateResult: (raw: unknown) => environmentTaskResultSchema.safeParse(raw).data ?? null,
           matchesIdentity: (durableState: Record<string, unknown>) => pluginRunnerStateMatchesIdentity(durableState, { ...identity }),

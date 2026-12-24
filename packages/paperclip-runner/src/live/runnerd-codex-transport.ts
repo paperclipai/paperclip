@@ -10404,7 +10404,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  async #readExitedRunnerDiagnosticFallback(exitCode: number | null): Promise<string> {
+  async #readExitedRunnerDiagnosticFallback(
+    exitCode: number | null,
+    signal: NodeJS.Signals | null,
+  ): Promise<string> {
+    const unexpectedExit = signal !== null || (exitCode !== null && exitCode !== 0);
     const redact = (text: string): string =>
       redactProviderDiagnostic(
         redactObservabilityDiagnostic(
@@ -10431,7 +10435,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       "runner-state.json",
     );
     let runnerState = await this.#readBoundedPrivateRunnerState(localStatePath, 1_048_576);
-    if (!runnerState && this.options.readRunnerState && exitCode !== null && exitCode !== 0) {
+    if (!runnerState && this.options.readRunnerState && unexpectedExit) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const candidate = await Promise.race([
@@ -10465,7 +10469,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const lifecycle = typeof runnerState.lifecycle === "string" ? runnerState.lifecycle : null;
       const stateParts: string[] = [];
       if (failure) stateParts.push(`recoverableFailure=${failure}`);
-      if (exitCode !== null && exitCode !== 0 && lifecycle) stateParts.push(`lifecycle=${lifecycle}`);
+      if (unexpectedExit && lifecycle) stateParts.push(`lifecycle=${lifecycle}`);
       if (diagnostics.length > 0) stateParts.push(`diagnostics=${diagnostics.join(" | ")}`);
       if (stateParts.length > 0) {
         parts.push(redact(stateParts.join(" ")).slice(-300));
@@ -10492,7 +10496,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           result.stderr.trim() ||
           result.stdout.trim() ||
           (result.code !== 0 || result.signal !== null
-            ? await this.#readExitedRunnerDiagnosticFallback(result.code)
+            ? await this.#readExitedRunnerDiagnosticFallback(result.code, result.signal as NodeJS.Signals | null)
             : "");
         if (detail) this.#diagnostic(detail.slice(-4_096));
         this.#publish();

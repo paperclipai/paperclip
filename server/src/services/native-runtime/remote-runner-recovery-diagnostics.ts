@@ -521,18 +521,9 @@ export function formatStoppedPluginTaskCompletionDiagnostic(input: {
 
 export async function readStoppedPluginTaskCompletionDiagnostic(
   input: Omit<Parameters<typeof readStoppedPluginTaskDiagnostics>[0], "timeoutMs"> & {
-    readStateEnabled: boolean;
     timeoutMs?: number;
   },
 ): Promise<string> {
-  if (!input.readStateEnabled) {
-    return formatStoppedPluginTaskCompletionDiagnostic({
-      status: input.status,
-      exitedDiagnostics: {},
-      durableState: "not_retained",
-      redact: input.redact,
-    });
-  }
   const { durableState, exitedDiagnostics } = await readStoppedPluginTaskDiagnostics({
     ...input,
     timeoutMs: input.timeoutMs ?? 1_500,
