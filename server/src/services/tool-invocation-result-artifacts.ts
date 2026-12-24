@@ -25,9 +25,11 @@ function redactKeys(value: unknown): unknown {
     }
     // The summary path redacts `"key": "value"` pairs in serialized text, which
     // catches keys such as "service.apiKey" that the anchored key matcher misses.
-    const pairText = JSON.stringify({ [key]: child });
+    // Probe the key with a neutral value so text already redacted in the real
+    // value (e.g. "Bearer ***REDACTED***") is not scanned again and erased.
+    const probe = JSON.stringify({ [key]: "probe-value-0123456789" });
     out[safeKey] =
-      child !== null && typeof child !== "object" && redactSensitiveText(pairText) !== pairText
+      child !== null && typeof child !== "object" && redactSensitiveText(probe) !== probe
         ? REDACTED_EVENT_VALUE
         : redactKeys(child);
   }
