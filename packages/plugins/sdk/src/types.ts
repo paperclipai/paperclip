@@ -1793,8 +1793,10 @@ export interface PluginIssuesClient {
    *
    * Company-scoped and audit-logged host-side; there is no URL surface. Returns
    * `null` for an unknown or cross-company attachment id (indistinguishable by
-   * design). Pass `maxBytes` to refuse over-cap assets — the host throws rather
-   * than partially reading when the stored size exceeds the cap.
+   * design). Buffered base64 reads are capped by the host at 10 MB; pass a
+   * smaller `maxBytes` to tighten the cap further (larger values are clamped to
+   * the 10 MB host ceiling). The host throws rather than partially reading when
+   * the stored size exceeds the effective cap.
    */
   getAttachmentContent(
     attachmentId: string,

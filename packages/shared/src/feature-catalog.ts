@@ -311,6 +311,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableInstallableRoutines: {
+    title: "Installable routines",
+    description:
+      "Browse and install ready-made routine templates in the Routines Directory, and let agents search and recommend routine templates as inline cards in tasks and chats.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableExternalObjects: {
     title: "External Objects (compatibility)",
     description:

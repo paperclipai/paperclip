@@ -1376,6 +1376,7 @@ export type {
   RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
+  RecommendRoutineTemplateInteraction,
   ProposeResponsibilityBarInteraction,
   ProposeAutomationInteraction,
   ProposeDashboardChangesInteraction,
@@ -3273,6 +3274,8 @@ export * from "./unified-labels.js";
 export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
+export * from "./types/routine-templates.js";
+export * from "./validators/routine-templates.js";
 export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";

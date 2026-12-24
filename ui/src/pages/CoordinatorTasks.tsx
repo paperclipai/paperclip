@@ -90,8 +90,8 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const urlUpdated = JSON.stringify(urlUpdatedFilter);
   const updatedBefore = issueUpdatedServerBefore(urlUpdatedFilter);
   const viewStorageKey = taskListViewStorageKey("coordinator", userId ?? "local-board");
-  const [preference, setPreference] = useState(() => ({ key: viewStorageKey, view: loadTaskListView(viewStorageKey) }));
-  const savedView = preference.key === viewStorageKey ? preference.view : loadTaskListView(viewStorageKey);
+  const [preference, setPreference] = useState(() => ({ key: viewStorageKey, view: loadTaskListView(viewStorageKey, undefined, "inbox") }));
+  const savedView = preference.key === viewStorageKey ? preference.view : loadTaskListView(viewStorageKey, undefined, "inbox");
   const explicitView = urlView === "needs_attention" ? "blocked" : taskListViews.find(option => option.value === urlView)?.value;
   const organizationScoped = [...ORGANIZATION_SCOPED_PARAMS, "workspaceId", "status", "label", "sortField", "sortDir"].some(param => params.getAll(param).some(Boolean));
   const view: TaskListView = explicitView ?? (organizationScoped || normalizeTaskViewKey(urlView) ? "all" : savedView);
