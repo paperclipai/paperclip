@@ -3352,6 +3352,7 @@ impl AcpxCommandExecutor {
                 // A failed provider cannot answer session controls. Its
                 // terminal receipt must remain publishable without another
                 // protocol request, and must revoke future warm admission.
+                let mut sidecar_lost = false;
                 if terminal.is_some() && !provider_process_lost {
                     let goal_result = match terminal_goal.take() {
                         Some(goal) => {
@@ -3373,6 +3374,10 @@ impl AcpxCommandExecutor {
                         }
                         Err(error) => {
                             self.ensure_persistence_healthy()?;
+                            sidecar_lost = self
+                                .session
+                                .as_mut()
+                                .is_none_or(|session| !session.can_continue());
                             let state =
                                 self.state.as_mut().expect("ACPX session has durable state");
                             state.push(NormalizedProviderEvent {
@@ -3384,9 +3389,13 @@ impl AcpxCommandExecutor {
                                     "severity": "warning",
                                     "category": "goal_reconciliation",
                                     "scope": "session",
-                                    "recoverable": true,
+                                    "recoverable": !sidecar_lost,
                                     "userActionable": false,
-                                    "summary": "ACPX goal state could not be reconciled after the turn; Paperclip retained the last durable snapshot.",
+                                    "summary": if sidecar_lost {
+                                        "ACPX goal state could not be reconciled because the sidecar stopped after the turn; Paperclip settled the turn."
+                                    } else {
+                                        "ACPX goal state could not be reconciled after the turn; Paperclip retained the last durable snapshot."
+                                    },
                                     "detail": crate::durable::redact_text(&error.to_string()),
                                 }),
                             })?;
@@ -3432,8 +3441,9 @@ impl AcpxCommandExecutor {
                 let mut run_terminal = None;
                 if let Some(event_type) = terminal {
                     state.active_turn_id = None;
-                    state.provider_exit_unconfirmed |= provider_process_lost;
+                    state.provider_exit_unconfirmed |= provider_process_lost || sidecar_lost;
                     state.lifecycle = if provider_process_lost
+                        || sidecar_lost
                         || self
                             .session
                             .as_ref()
@@ -3448,6 +3458,7 @@ impl AcpxCommandExecutor {
                     // An ACP goal has session lifetime, not prompt lifetime.
                     // Out-of-prompt goal updates remain observable after quiescence.
                     let goal_continues = !provider_process_lost
+                        && !sidecar_lost
                         && state
                             .goal_projection
                             .pointer("/goal/status")
@@ -3485,6 +3496,12 @@ impl AcpxCommandExecutor {
                 self.settle_turn_events(accepted, turn_ended, run_terminal)?;
                 if provider_lost {
                     self.end_provider_turn_wait(true)?;
+                }
+                if sidecar_lost {
+                    self.context.provider_turn_id = None;
+                    self.session = None;
+                    self.save_state()?;
+                    return Ok(());
                 }
             }
             if provider_turn_settled {
