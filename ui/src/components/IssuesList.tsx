@@ -84,8 +84,6 @@ import { IssueGroupHeader } from "./IssueGroupHeader";
 import { IssueFiltersPopover } from "./IssueFiltersPopover";
 import { IssueRow, type IssueRowPresentation, type IssueRowArchiveAction } from "./IssueRow";
 import { CollectionToolbar, type CollectionToolbarProps } from "./CollectionToolbar";
-import { IssuesList as LegacyIssuesList } from "./LegacyIssuesList";
-import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { PageSkeleton } from "./PageSkeleton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -721,8 +719,7 @@ function SubIssueProgressSummaryStrip({
 const MOBILE_TREE_INDENT = ["", "pl-4 sm:pl-0", "pl-8 sm:pl-0", "pl-12 sm:pl-0", "pl-16 sm:pl-0"];
 
 export function IssuesList(props: IssuesListProps) {
-  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  return streamlinedUiEnabled ? <StreamlinedIssuesList {...props} /> : <LegacyIssuesList {...props} />;
+  return <StreamlinedIssuesList {...props} />;
 }
 
 function StreamlinedIssuesList({
@@ -816,9 +813,7 @@ function StreamlinedIssuesList({
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
-  const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
 
   // Scope the storage key per company so folding/view state is independent across companies.
   const scopedKey = selectedCompanyId ? `${viewStateKey}:${selectedCompanyId}` : viewStateKey;
@@ -956,11 +951,6 @@ function StreamlinedIssuesList({
     viewState.updatedFrom,
     viewState.updatedTo,
   ]);
-
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || viewState.externalObjectStatuses.length === 0) return;
-    updateView({ externalObjectStatuses: [] });
-  }, [experimentalSettingsLoaded, externalObjectsEnabled, updateView, viewState.externalObjectStatuses.length]);
 
   // Prune stale IDs from collapsedParents whenever the issue list changes.
   // Deleted or reassigned issues leave orphan IDs in localStorage; this keeps
@@ -2087,7 +2077,7 @@ function StreamlinedIssuesList({
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
             labels={labels}
             currentUserId={currentUserId}
-            enableExternalObjectFilters={externalObjectsEnabled}
+            enableExternalObjectFilters={true}
             enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}
             iconOnly
             presentation={rowPresentation === "task" ? "streamlined" : "legacy"}

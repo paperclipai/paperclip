@@ -255,35 +255,24 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data,
     getWorktreeInstanceId(),
   );
-  const enableEnvironments = experimentalQuery.data?.enableEnvironments === true;
-  const enableNativeRunner = experimentalQuery.data?.enableNativeRunner === true;
   const enableChatConnectors = experimentalQuery.data?.enableChatConnectors === true;
+  const enableMicrosoftTeamsBot = experimentalQuery.data?.enableMicrosoftTeamsBot === true;
   const enableManagedSandboxOnly = experimentalQuery.data?.enableManagedSandboxOnly === true;
   const enableIsolatedWorkspaces = experimentalQuery.data?.enableIsolatedWorkspaces === true;
   const enableIsolatedWorkspacesByDefault =
     experimentalQuery.data?.enableIsolatedWorkspacesByDefault === true;
-  // Streamlined left navigation is now the standard sidebar (PAP-12472); the
-  // experimental opt-out was retired, so it no longer surfaces a toggle here.
-  const enableStreamlinedUi = experimentalQuery.data?.enableStreamlinedUi !== false;
+  // Streamlined left navigation and Streamlined UI are now standard;
+  // their experimental opt-outs were retired, so neither surfaces a toggle here.
   const enableConferenceRoomChat = experimentalQuery.data?.enableConferenceRoomChat === true;
   const enableClassicTaskInterface = experimentalQuery.data?.enableClassicTaskInterface === true;
   const enableIssuePlanDecompositions =
     experimentalQuery.data?.enableIssuePlanDecompositions === true;
   const enableExperimentalFileViewer =
     experimentalQuery.data?.enableExperimentalFileViewer === true;
-  const enableExternalObjects = experimentalQuery.data?.enableExternalObjects === true;
   const enableBuiltInAgents = experimentalQuery.data?.enableBuiltInAgents === true;
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
-  const enableSummaries = experimentalQuery.data?.enableSummaries === true;
-  const enableStatusCards = experimentalQuery.data?.enableStatusCards === true;
   const enableRecords = experimentalQuery.data?.enableRecords === true;
-  const summariesManaged = managedKeys.enableSummaries?.managed === true;
-  const statusCardsManaged = managedKeys.enableStatusCards?.managed === true;
-  const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
-  const summariesRequiredByManagedStatusCards = statusCardsManaged && enableStatusCards;
-  const enableDecisions = experimentalQuery.data?.enableDecisions === true;
-  const enableInteractiveDecisionViews =
-    experimentalQuery.data?.enableInteractiveDecisionViews === true;
+  const enableTeams = experimentalQuery.data?.enableTeams === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -291,8 +280,6 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
   const enableSimplifiedEnglishInteractions =
     experimentalQuery.data?.enableSimplifiedEnglishInteractions === true;
-  const enableCloudTrialInference =
-    experimentalQuery.data?.enableCloudTrialInference === true;
   const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));
@@ -352,8 +339,8 @@ export function InstanceExperimentalSettings() {
 
         <ExperimentalToggleCard
           title="Chat connectors"
-          description="Connect agents to Slack, Discord, Microsoft Teams, and Telegram conversations."
-          footnote="Turning this off hides experimental chat setup and connected-task controls. Existing chat connections keep running. AgentMail, GitHub review bots, and tool connectors are unaffected."
+          description="Connect agents to Slack, Discord, and Telegram conversations."
+          footnote="Turning this off hides experimental chat setup and connected-task controls. Existing chat connections keep running. AgentMail, GitHub review bots, Microsoft Teams Bot, and tool connectors are unaffected."
           checked={enableChatConnectors}
           onCheckedChange={(checked) => toggleMutation.mutate({ enableChatConnectors: checked })}
           disabled={toggleMutation.isPending}
@@ -363,16 +350,15 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Cloud starter inference"
-          description="Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider."
-          checked={enableCloudTrialInference}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableCloudTrialInference: checked })
-          }
+          title="Microsoft Teams Bot"
+          description="Let people start and continue Paperclip work with an agent from Microsoft Teams."
+          footnote="Turning this off hides Microsoft Teams Bot setup and connected-task controls. Existing connections keep running. Aggregator Microsoft Teams tool connections are unaffected."
+          checked={enableMicrosoftTeamsBot}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableMicrosoftTeamsBot: checked })}
           disabled={toggleMutation.isPending}
-          settingKey="enableCloudTrialInference"
-          managed={managedKeys.enableCloudTrialInference}
-          ariaLabel="Toggle Cloud starter inference experimental setting"
+          settingKey="enableMicrosoftTeamsBot"
+          managed={managedKeys.enableMicrosoftTeamsBot}
+          ariaLabel="Toggle Microsoft Teams Bot experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -425,17 +411,6 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Decisions"
-          description="Show the Decisions item in the main sidebar — the attention home that surfaces the tasks awaiting your input — while the surface is still being evaluated."
-          checked={enableDecisions}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableDecisions: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableDecisions"
-          managed={managedKeys.enableDecisions}
-          ariaLabel="Toggle decisions experimental setting"
-        />
-
-        <ExperimentalToggleCard
           title="Durable app actions (MCP Tasks)"
           description="Let connected apps run long actions, such as CI runs or deploys, as tasks Paperclip keeps track of. If an action outlasts a call, a restart, or a deploy, the agent collects the result later and the work is never started twice."
           footnote="Applies to apps that support MCP Tasks. Turning this off stops new tasks; apps then answer as before."
@@ -460,28 +435,6 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Enable Environments"
-          description="Show environment management in company settings and allow project and agent environment assignment controls."
-          checked={enableEnvironments}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableEnvironments: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableEnvironments"
-          managed={managedKeys.enableEnvironments}
-          ariaLabel="Toggle environments experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Enable External Objects"
-          description="Detect external URLs in issues and show resolved status for pull requests, tickets, and other referenced work objects."
-          checked={enableExternalObjects}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableExternalObjects: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableExternalObjects"
-          managed={managedKeys.enableExternalObjects}
-          ariaLabel="Toggle external objects experimental setting"
-        />
-
-        <ExperimentalToggleCard
           title="Enable Isolated Workspaces"
           description="Show execution workspace controls in project configuration and allow isolated workspace behavior for new and existing task runs."
           checked={enableIsolatedWorkspaces}
@@ -490,17 +443,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableIsolatedWorkspaces"
           managed={managedKeys.enableIsolatedWorkspaces}
           ariaLabel="Toggle isolated workspaces experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Experimental fast responses"
-          description="Allow short acknowledgements while agents begin work. Configure them in Settings → Connections."
-          checked={experimentalQuery.data?.enableFastResponses ?? false}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableFastResponses: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableFastResponses"
-          managed={managedKeys.enableFastResponses}
-          ariaLabel="Toggle fast responses experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -585,20 +527,6 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle OpenAI Dot experimental setting"
         />
 
-
-        <ExperimentalToggleCard
-          title="Paperclip Runner"
-          description="Allow agents to select Paperclip Runner, including authenticated runner ingress when a sandbox requires it. First-run setup offers qualified GitHub Copilot. Turning this off hides the choice without affecting existing native runs."
-          checked={enableNativeRunner}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableNativeRunner: checked })
-          }
-          disabled={toggleMutation.isPending}
-          settingKey="enableNativeRunner"
-          managed={managedKeys.enableNativeRunner}
-          ariaLabel="Toggle Paperclip Runner experimental setting"
-        />
-
         <ExperimentalToggleCard
           title="Record Databases"
           description="Browse and edit structured company records in typed databases with lazy slash-path folders, Table and Board views, two-way relations, files & media, linked tasks, and Markdown document bodies."
@@ -622,6 +550,28 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Teams"
+          description="Create teams of people and agents, manage team membership and privacy, and share private record databases, projects, and tasks with whole teams."
+          footnote="Turning this off hides the Teams UI; existing team memberships and security boundaries stay enforced."
+          action={
+            enableTeams ? (
+              <Button asChild variant="outline" size="sm">
+                <Link to="/company/settings/teams">
+                  Open Teams
+                  <ArrowUpRight className="size-3.5" />
+                </Link>
+              </Button>
+            ) : null
+          }
+          checked={enableTeams}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableTeams: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableTeams"
+          managed={managedKeys.enableTeams}
+          ariaLabel="Toggle Teams experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Simplified English Interactions"
           description="Instruct agents to write user interactions (plan confirmations, questions, suggested tasks, checkbox prompts) in ASD-STE100 Simplified Technical English, with brief context on what information the decision needs and what happens for each choice."
           checked={enableSimplifiedEnglishInteractions}
@@ -632,68 +582,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableSimplifiedEnglishInteractions"
           managed={managedKeys.enableSimplifiedEnglishInteractions}
           ariaLabel="Toggle simplified english interactions experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Interactive Decision Views"
-          description="Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled."
-          footnote="Turning this off hides the tool and blocks new decision views while keeping existing cards readable and resolvable."
-          checked={enableInteractiveDecisionViews}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableInteractiveDecisionViews: checked })
-          }
-          disabled={toggleMutation.isPending}
-          settingKey="enableInteractiveDecisionViews"
-          managed={managedKeys.enableInteractiveDecisionViews}
-          ariaLabel="Toggle interactive decision views experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Status Cards"
-          description="Enable the experimental shared status-card board and its gated API. Existing card data is kept when this is disabled."
-          footnote="Enabling Status Cards also enables Summaries."
-          checked={enableStatusCards}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate(
-              checked
-                ? { enableSummaries: true, enableStatusCards: true }
-                : { enableStatusCards: false },
-            )
-          }
-          disabled={toggleMutation.isPending || statusCardsBlockedByManagedSummaries}
-          settingKey="enableStatusCards"
-          managed={managedKeys.enableStatusCards}
-          ariaLabel="Toggle status cards experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Streamlined UI"
-          description="Use the simplified main sidebar, shared Tasks and Inbox presentation, focused task detail layout, and contextual navigation across Agents, Routines, Skills, and Settings."
-          footnote="Turning this off restores the legacy shell and navigation. Task and page data are unchanged."
-          checked={enableStreamlinedUi}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableStreamlinedUi: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableStreamlinedUi"
-          managed={managedKeys.enableStreamlinedUi}
-          ariaLabel="Toggle Streamlined UI experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Summaries"
-          description="Show Summarizer-generated status slots on project and workspace pages, with on-demand refresh and revision history. Existing summary data is kept when this is disabled."
-          footnote="Status Cards requires Summaries. Disabling Summaries also disables Status Cards."
-          checked={enableSummaries}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate(
-              checked || !enableStatusCards
-                ? { enableSummaries: checked }
-                : { enableSummaries: false, enableStatusCards: false },
-            )
-          }
-          disabled={toggleMutation.isPending || summariesRequiredByManagedStatusCards}
-          settingKey="enableSummaries"
-          managed={managedKeys.enableSummaries}
-          ariaLabel="Toggle summaries experimental setting"
         />
 
         {enableIsolatedWorkspaces && (

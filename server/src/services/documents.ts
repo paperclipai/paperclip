@@ -1,24 +1,36 @@
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
-import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues, teams } from "@paperclipai/db";
+import type { AuthorizationActor } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
+import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
+import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
-import {
-  resolveDocumentRestoreSourceTrust,
-  resolveDocumentWriteSourceTrust,
-} from "./document-source-trust.js";
 import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
+
+async function resolveVerifiedRunId(
+  tx: Pick<Db, "select">,
+  companyId: string,
+  runId: string | null | undefined,
+): Promise<string | null> {
+  if (!runId || !isUuidLike(runId)) return null;
+  const [row] = await tx
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
+    .limit(1);
+  return row ? row.id : null;
+}
 
 function normalizeDocumentKey(key: string) {
   const normalized = key.trim().toLowerCase();
@@ -360,6 +372,7 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
+      beforeLockedWrite?: (tx: Db) => Promise<void>;
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
@@ -380,7 +393,9 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
-          await notifyStatusCardIssueChange(tx, issue.companyId);
+          if (input.beforeLockedWrite) {
+            await input.beforeLockedWrite(tx as unknown as Db);
+          }
           const now = new Date();
           const existing = await tx
             .select({
@@ -423,13 +438,8 @@ export function documentService(db: Db) {
             ], lock: true,
           });
 
-          const { createdByRunId, sourceTrust: resolvedSourceTrust } = await resolveDocumentWriteSourceTrust({
-            db: tx as unknown as Db,
-            issue,
-            createdByAgentId: input.createdByAgentId,
-            createdByRunId: input.createdByRunId,
-            explicitSourceTrust: input.sourceTrust,
-          });
+          const createdByRunId = await resolveVerifiedRunId(tx, issue.companyId, input.createdByRunId);
+          const resolvedSourceTrust = null;
 
           if (existing) {
             if (existing.lockedAt) {
@@ -771,7 +781,6 @@ export function documentService(db: Db) {
       }
       await db.transaction(async (tx) => {
         for (const companyId of new Set(rows.map(row => row.companyId))) {
-          await notifyStatusCardIssueChange(tx, companyId);
           await notifyIssueRecovery(tx, { companyId });
         }
         await insertRowsInChunks(tx, documents, documentRows);
@@ -856,19 +865,10 @@ export function documentService(db: Db) {
           });
         }
 
-        const restoreTrust = await resolveDocumentRestoreSourceTrust({
-          db: tx as unknown as Db,
-          issue,
-          restoringAgentId: input.createdByAgentId,
-          restoringUserId: input.createdByUserId,
-          restoringRunId: input.createdByRunId,
-          originalRevisionAgentId: revision.createdByAgentId,
-          originalRevisionRunId: revision.createdByRunId,
-        });
-
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         const nextRevisionNumber = existing.latestRevisionNumber + 1;
+        const verifiedRunId = await resolveVerifiedRunId(tx, existing.companyId, input.createdByRunId);
         const [restoredRevision] = await tx
           .insert(documentRevisions)
           .values({
@@ -879,14 +879,13 @@ export function documentService(db: Db) {
             format: revision.format,
             body: revision.body,
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
-            createdByAgentId: restoreTrust.revisionCreatedByAgentId,
-            createdByUserId: restoreTrust.revisionCreatedByUserId,
-            createdByRunId: restoreTrust.revisionCreatedByRunId,
+            createdByAgentId: input.createdByAgentId ?? null,
+            createdByUserId: input.createdByUserId ?? null,
+            createdByRunId: verifiedRunId,
             createdAt: now,
           })
           .returning();
 
-        await notifyStatusCardIssueChange(tx, existing.companyId);
         await tx
           .update(documents)
           .set({
@@ -897,7 +896,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
-            sourceTrust: restoreTrust.sourceTrust,
+            sourceTrust: null,
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
@@ -920,7 +919,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
-            sourceTrust: restoreTrust.sourceTrust,
+            sourceTrust: null,
             updatedAt: now,
           },
         };
@@ -1059,7 +1058,6 @@ export function documentService(db: Db) {
 
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         await tx.delete(issueDocuments).where(eq(issueDocuments.documentId, existing.id));
-        await notifyStatusCardIssueChange(tx, existing.companyId);
         await tx.delete(documents).where(eq(documents.id, existing.id));
 
         return {
@@ -1068,6 +1066,153 @@ export function documentService(db: Db) {
           latestRevisionId: existing.latestRevisionId ?? null,
         };
       });
+    },
+
+    canActorReadStandaloneDocument: async (
+      companyId: string,
+      doc: Pick<typeof documents.$inferSelect, "id" | "visibility" | "ownerTeamId">,
+      actor?: AuthorizationActor,
+      opts?: { breakGlass?: boolean },
+    ): Promise<boolean> => {
+      if (!actor || doc.visibility !== "private") return true;
+      if (
+        actor.type === "board" &&
+        (actor.source === "local_implicit" ||
+          (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
+      ) {
+        return true;
+      }
+      if (doc.ownerTeamId) {
+        if (actor.type === "agent" && actor.agentId) {
+          const agentTeams = await getActorTeamIds(db, companyId, "agent", actor.agentId);
+          if (agentTeams.includes(doc.ownerTeamId)) {
+            const responsibleUserIds = [
+              ...new Set(
+                [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+                  (id): id is string => Boolean(id),
+                ),
+              ),
+            ];
+            if (responsibleUserIds.length === 0) return true;
+            const respTeamLists = await Promise.all(
+              responsibleUserIds.map((uid) => getActorTeamIds(db, companyId, "user", uid)),
+            );
+            if (respTeamLists.every((list) => list.includes(doc.ownerTeamId!))) {
+              return true;
+            }
+          }
+        } else if (actor.type === "board" && actor.userId) {
+          const userTeams = await getActorTeamIds(db, companyId, "user", actor.userId);
+          if (userTeams.includes(doc.ownerTeamId)) return true;
+        }
+      }
+      if (opts?.breakGlass === true) {
+        await authorizeAndAuditTeamBreakGlass(db, {
+          companyId,
+          teamId: doc.ownerTeamId ?? null,
+          actor,
+          resourceType: "document",
+          resourceId: doc.id,
+        });
+        return true;
+      }
+      return false;
+    },
+
+    createStandaloneDocument: async (input: {
+      companyId: string;
+      title?: string | null;
+      format?: string;
+      body: string;
+      visibility?: "open" | "private";
+      ownerTeamId?: string | null;
+      createdByAgentId?: string | null;
+      createdByUserId?: string | null;
+    }) => {
+      const ownerTeamId = input.ownerTeamId ?? null;
+      let visibility = input.visibility;
+      if (ownerTeamId) {
+        const [ownerTeam] = await db
+          .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, input.companyId),
+              eq(teams.id, ownerTeamId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!ownerTeam) {
+          throw unprocessable("Owner team must be an active team in this company");
+        }
+        if (visibility === undefined) {
+          visibility =
+            ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
+        }
+      }
+      const [created] = await db
+        .insert(documents)
+        .values({
+          companyId: input.companyId,
+          title: input.title ?? null,
+          format: input.format ?? "markdown",
+          latestBody: input.body,
+          latestRevisionNumber: 1,
+          visibility: visibility ?? "open",
+          ownerTeamId,
+          createdByAgentId: input.createdByAgentId ?? null,
+          createdByUserId: input.createdByUserId ?? null,
+          updatedByAgentId: input.createdByAgentId ?? null,
+          updatedByUserId: input.createdByUserId ?? null,
+        })
+        .returning();
+      return created!;
+    },
+
+    getStandaloneDocumentById: async (
+      companyId: string,
+      documentId: string,
+      actor?: AuthorizationActor,
+      opts?: { breakGlass?: boolean },
+    ) => {
+      const [doc] = await db
+        .select()
+        .from(documents)
+        .where(and(eq(documents.companyId, companyId), eq(documents.id, documentId)))
+        .limit(1);
+      if (!doc) return null;
+      const svc = documentService(db);
+      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor, opts))) {
+        return null;
+      }
+      return doc;
+    },
+
+    listStandaloneDocuments: async (
+      companyId: string,
+      actor?: AuthorizationActor,
+      opts?: { breakGlass?: boolean },
+    ) => {
+      const rows = await db
+        .select()
+        .from(documents)
+        .where(
+          and(
+            eq(documents.companyId, companyId),
+            sql`not exists (select 1 from ${issueDocuments} idoc where idoc.document_id = ${documents.id})`,
+          ),
+        )
+        .orderBy(desc(documents.updatedAt), desc(documents.id));
+      if (!actor) return rows;
+      const svc = documentService(db);
+      const visible: Array<typeof documents.$inferSelect> = [];
+      for (const row of rows) {
+        if (await svc.canActorReadStandaloneDocument(companyId, row, actor, opts)) {
+          visible.push(row);
+        }
+      }
+      return visible;
     },
   };
 }

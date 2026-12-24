@@ -2,7 +2,18 @@ import { eq } from "drizzle-orm";
 import { toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { isIP } from "node:net";
 import { parse as parseHostname } from "tldts";
-import { getConnectableAppDefinition, isPluginAppSlug } from "@paperclipai/shared";
+import {
+  CONNECTION_ERROR_EVENT,
+  connectionErrorTelemetryToPostHogProperties,
+  getConnectableAppDefinition,
+  isPluginAppSlug,
+  normalizeConnectionErrorSlug,
+  sanitizeTelemetryConnectorKey,
+  type ConnectionErrorAuthMethod,
+  type ConnectionErrorFlow,
+  type ConnectionErrorKind,
+  type ConnectionErrorStage,
+} from "@paperclipai/shared";
 import { resolveAggregatorApp, type AppCatalogAggregator } from "@paperclipai/shared/aggregator-app-catalog";
 import {
   trackConnectionCreated,
@@ -11,10 +22,12 @@ import {
   trackConnectionAppLinked,
   trackConnectionAppRequested,
 } from "@paperclipai/shared/telemetry";
+import { HttpError } from "../errors.js";
 import { remoteEndpointValue } from "./tool-access/connection-methods.js";
+import { normalizeOAuthProviderError } from "./tool-access/oauth/provider-errors.js";
 import { composioAddOutcomes } from "./composio-app-setup.js";
 import { logger } from "../middleware/logger.js";
-import { getTelemetryClient } from "../telemetry.js";
+import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 
 type ToolConnectionRow = typeof toolConnections.$inferSelect;
@@ -54,7 +67,7 @@ const TERMINAL_INVOCATION_STATUSES: ReadonlySet<string> = new Set([
  * no user- or provider-controlled string leaves the process.
  */
 export function connectorKeyForConnection(
-  connection: Pick<ToolConnectionRow, "config">,
+  connection: { config?: Record<string, unknown> | null },
 ): string {
   const raw = connection.config?.sourceTemplateKey;
   const key = typeof raw === "string" ? raw : null;
@@ -120,7 +133,7 @@ export function serverDomainForUrl(value: unknown): string {
  * (e.g. a draft) omits it.
  */
 export function serverDomainForConnection(
-  connection: Pick<ToolConnectionRow, "config" | "transport">,
+  connection: { config?: Record<string, unknown> | null; transport: string },
   connectorKey: string = connectorKeyForConnection(connection),
 ): string | undefined {
   if (connectorKey !== "custom") return undefined;
@@ -458,5 +471,105 @@ export function emitAggregatorAppRequestsFromToolCall(input: {
     }
   } catch (err) {
     logger.warn({ err, companyId: input.companyId }, "failed to emit connection.app_requested telemetry");
+  }
+}
+
+export interface ServerConnectionErrorDetails {
+  errorCode: string;
+  providerError?: string;
+  httpStatus?: number;
+}
+
+/**
+ * Extracts bounded, non-secret error metadata from a thrown server error.
+ * Never reads raw provider prose or arbitrary error messages.
+ */
+export function classifyServerConnectionError(
+  error: unknown,
+  fallbackCode = "connection_failed",
+): ServerConnectionErrorDetails {
+  const httpStatus =
+    error instanceof HttpError && error.status >= 100 && error.status <= 599
+      ? error.status
+      : typeof (error as { status?: unknown } | null)?.status === "number" &&
+          (error as { status: number }).status >= 100 &&
+          (error as { status: number }).status <= 599
+        ? (error as { status: number }).status
+        : undefined;
+
+  const details =
+    error instanceof HttpError && error.details && typeof error.details === "object" && !Array.isArray(error.details)
+      ? (error.details as Record<string, unknown>)
+      : null;
+
+  const rawCode =
+    typeof details?.code === "string"
+      ? details.code
+      : typeof (error as { code?: unknown } | null)?.code === "string"
+        ? (error as { code: string }).code
+        : null;
+
+  const providerError = normalizeOAuthProviderError(details?.providerError) ?? undefined;
+  const errorCode = rawCode
+    ? normalizeConnectionErrorSlug(rawCode, fallbackCode)
+    : providerError
+      ? providerError
+      : httpStatus !== undefined
+        ? `http_${httpStatus}`
+        : normalizeConnectionErrorSlug(fallbackCode, "connection_failed");
+
+  return {
+    errorCode,
+    ...(providerError ? { providerError } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+  };
+}
+
+export function emitConnectionError(input: {
+  companyId?: string | null;
+  userId?: string | null;
+  connectorKind: ConnectionErrorKind;
+  connectorKey: string;
+  adapterType?: string | null;
+  authMethod: ConnectionErrorAuthMethod;
+  stage: ConnectionErrorStage;
+  flow: ConnectionErrorFlow;
+  errorCode: string;
+  providerError?: string | null;
+  httpStatus?: number;
+  serverDomain?: string;
+}): void {
+  try {
+    const connectorKey = sanitizeTelemetryConnectorKey(input.connectorKind, input.connectorKey);
+    const adapterType = input.adapterType ? normalizeConnectionErrorSlug(input.adapterType, "") || undefined : undefined;
+    const errorCode = normalizeConnectionErrorSlug(input.errorCode, "unknown");
+    const providerError = input.providerError
+      ? normalizeConnectionErrorSlug(input.providerError, "unrecognized")
+      : undefined;
+    const httpStatus =
+      typeof input.httpStatus === "number" && Number.isInteger(input.httpStatus) && input.httpStatus >= 100 && input.httpStatus <= 599
+        ? input.httpStatus
+        : undefined;
+
+    const properties = connectionErrorTelemetryToPostHogProperties({
+      connectorKind: input.connectorKind,
+      connectorKey,
+      ...(adapterType ? { adapterType } : {}),
+      authMethod: input.authMethod,
+      stage: input.stage,
+      flow: input.flow,
+      errorCode,
+      ...(providerError ? { providerError } : {}),
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      source: "server",
+      ...(input.serverDomain ? { serverDomain: input.serverDomain } : {}),
+    });
+
+    trackCloudPostHogEvent(CONNECTION_ERROR_EVENT, properties, {
+      ...(input.userId ? { userId: input.userId } : {}),
+      ...(input.companyId ? { companyId: input.companyId } : {}),
+    });
+  } catch (err) {
+    logger.warn({ err, companyId: input.companyId }, "failed to emit connection.error telemetry");
   }
 }

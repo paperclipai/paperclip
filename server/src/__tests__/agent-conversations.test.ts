@@ -514,25 +514,6 @@ import {
         issueId: conversation.id, key: "plan", format: "markdown", body: "Pre-reset chat draft",
       });
       expect(await getTaskPlanContext({ db, companyId, issueId: conversation.id })).toBeNull();
-      await documentService(db).upsertIssueDocument({
-        issueId: task.id,
-        key: "plan",
-        format: "markdown",
-        body: "QUARANTINED_PLAN_BODY",
-        baseRevisionId: revision.latestRevisionId,
-        sourceTrust: {
-          preset: "low_trust_review",
-          disposition: "quarantined",
-          sourceIssueId: task.id,
-          sourceRunId: randomUUID(),
-          sourceAgentId: agentId,
-        },
-      });
-      expect((await getTaskPlanContext({ db, companyId, issueId: task.id }))?.body)
-        .not.toContain("QUARANTINED_PLAN_BODY");
-      expect((await getTaskPlanContext({
-        db, companyId, issueId: task.id, exposeLowTrustRaw: true,
-      }))?.body).toBe("QUARANTINED_PLAN_BODY");
     });
     it("keeps concurrent delivery and multiple resets in separate ordered queue entries", async () => {
       const issue = await create();

@@ -1,6 +1,6 @@
 import { addCents, normalizeCents, usdToUnits, unitsToCents, type BudgetAttemptBreakdown } from "@paperclipai/shared";
 import { and, eq, gte, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
-import { budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, projects, teamMembers, type Db } from "@paperclipai/db";
 import { withBudgetSpan } from "./budget-tracing.js";
 import {
   isCacheableCostSpendDbHandle,
@@ -197,6 +197,41 @@ function aliasSqlColumns(values: Record<string, SQL>) {
   return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
 }
 
+function teamScopeMatchSql(
+  companyId: string,
+  teamId: string,
+  agentIdExpr: SQL,
+  projectIdExpr: SQL,
+  projectIdIsText = false,
+): SQL {
+  const projectIdMatchSql = projectIdIsText
+    ? sql`p.id = (case when (${projectIdExpr}) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${projectIdExpr})::uuid else null end)`
+    : sql`p.id = ${projectIdExpr}`;
+  return sql`(
+    (${agentIdExpr} is not null and (
+      exists (
+        select 1 from ${teamMembers} tm
+        where tm.company_id = ${companyId}
+          and tm.team_id = ${teamId}
+          and tm.subject_type = 'agent'
+          and tm.subject_id = ${agentIdExpr}::text
+      )
+      or exists (
+        select 1 from ${agents} a
+        where a.company_id = ${companyId}
+          and a.id = ${agentIdExpr}
+          and a.owner_team_id = ${teamId}
+      )
+    ))
+    or (${projectIdExpr} is not null and exists (
+      select 1 from ${projects} p
+      where p.company_id = ${companyId}
+        and ${projectIdMatchSql}
+        and p.owner_team_id = ${teamId}
+    ))
+  )`;
+}
+
 function buildLedgerSubquery(
   db: Db,
   items: ReadonlyArray<BudgetLedgerSpendRequest & { index: number }>,
@@ -212,6 +247,9 @@ function buildLedgerSubquery(
       eq(costEvents.companyId, policy.companyId),
       policy.scopeType === "agent" ? eq(costEvents.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(costEvents.projectId, policy.scopeId) : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${costEvents.agentId}`, sql`${costEvents.projectId}`, false)
+        : undefined,
       hasTimeBounds ? and(gte(costEvents.occurredAt, start), lt(costEvents.occurredAt, end)) : undefined,
     )!;
     if (!ledgerMask || ledgerMask[pos]) {
@@ -253,7 +291,10 @@ function buildNonLedgerSubqueries(
     const includeInWhere = !scopeMask || scopeMask[pos];
     const held = and(eq(budgetReservations.companyId, policy.companyId), sql`${budgetReservations.state} = 'held'`,
       policy.scopeType === "agent" ? eq(budgetReservations.agentId, policy.scopeId) : undefined,
-      policy.scopeType === "project" ? eq(budgetReservations.projectId, policy.scopeId) : undefined)!;
+      policy.scopeType === "project" ? eq(budgetReservations.projectId, policy.scopeId) : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${budgetReservations.agentId}`, sql`${budgetReservations.projectId}`, false)
+        : undefined)!;
     // Hosted browser work is a separate paid operation from its parent run.
     // Its durable hold survives unknown POST outcomes and monthly rollover.
     const browserHold = sql`${browserUseRuns.result}->'paperclipBudgetHold'`;
@@ -264,12 +305,15 @@ function buildNonLedgerSubqueries(
     const legacyBrowserPending = sql`not ${hasBrowserHold} and ${browserUseRuns.eventsDrained} = 0
       and (${browserUseRuns.providerRunId} is not null or ${browserUseRuns.status} in ('creating', 'unknown', 'queued', 'dispatching', 'running'))`;
     const browserIndexPredicate = sql`((coalesce(jsonb_typeof(${browserUseRuns.result}->'paperclipBudgetHold') = 'object', false) AND (${browserUseRuns.result}->'paperclipBudgetHold'->>'state') = 'held') OR (${browserUseRuns.eventsDrained} = 0 AND (${browserUseRuns.providerRunId} IS NOT NULL OR ${browserUseRuns.status} IN ('creating', 'unknown', 'queued', 'dispatching', 'running'))))`;
+    const browserProjectIdExpr = sql`case when ${hasBrowserHold} then ${browserHold}->>'projectId' else ${issues.projectId}::text end`;
     const browser = and(eq(browserUseRuns.companyId, policy.companyId), eq(browserUseSessions.companyId, policy.companyId),
       browserIndexPredicate,
       sql`((${hasBrowserHold} and ${browserHold}->>'state' = 'held') or (${legacyBrowserPending}))`,
       policy.scopeType === "agent" ? eq(browserUseSessions.agentId, policy.scopeId) : undefined,
-      policy.scopeType === "project" ? sql`case when ${hasBrowserHold} then ${browserHold}->>'projectId'
-        else ${issues.projectId}::text end = ${policy.scopeId}` : undefined)!;
+      policy.scopeType === "project" ? sql`${browserProjectIdExpr} = ${policy.scopeId}` : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${browserUseSessions.agentId}`, browserProjectIdExpr, true)
+        : undefined)!;
     if (includeInWhere) {
       browserPredicates.push(browser);
     }
@@ -290,7 +334,10 @@ function buildNonLedgerSubqueries(
     const lateReceiptDebt = sql`(${usage}->>'accountingLateReceiptPending') = 'true'`;
     const run = and(eq(heartbeatRuns.companyId, policy.companyId), or(sql`${heartbeatRuns.costAccountingPending} = true`, lateReceiptDebt),
       policy.scopeType === "agent" ? eq(heartbeatRuns.agentId, policy.scopeId) : undefined,
-      policy.scopeType === "project" ? sql`${usage}->'ledgerScope'->>'projectId' = ${policy.scopeId}` : undefined)!;
+      policy.scopeType === "project" ? sql`${usage}->'ledgerScope'->>'projectId' = ${policy.scopeId}` : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${heartbeatRuns.agentId}`, sql`${usage}->'ledgerScope'->>'projectId'`, true)
+        : undefined)!;
     const terminal = and(run, inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "cancelled", "interrupted"]), or(inWindow, lateReceiptDebt))!;
     // Keep correlated subqueries in nested SQL chunks. Drizzle strips column
     // qualifiers from a single-table selection's direct column chunks.
@@ -363,6 +410,7 @@ function getCompiledBillableTemplate(
   scopeMask: readonly boolean[],
 ): CompiledSqlTemplate<BillableBindCtx> | null {
   if (billable.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
+  if (billable.some(({ policy }) => policy.scopeType === "team")) return null;
   const shapeKey = billable
     .map(
       ({ policy, index }, pos) =>
@@ -513,6 +561,9 @@ function buildRunCapDrizzleSql(
         : undefined,
       policy.scopeType === "agent" ? eq(budgetRunAttempts.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(budgetRunAttempts.projectId, policy.scopeId) : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${budgetRunAttempts.agentId}`, sql`${budgetRunAttempts.projectId}`)
+        : undefined,
       hasTimeBounds
         ? and(gte(budgetRunAttempts.attemptedAt, start), sql`${budgetRunAttempts.attemptedAt} <= ${end.toISOString()}::timestamptz`)
         : undefined,
@@ -538,6 +589,7 @@ function getCompiledRunCapTemplate(
   hasExcludeRunId: boolean,
 ): CompiledSqlTemplate<RunCapBindCtx> | null {
   if (runCapPolicies.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
+  if (runCapPolicies.some(({ policy }) => policy.scopeType === "team")) return null;
   const shapeKey = `${hasExcludeRunId ? "ex" : "all"}|` + runCapPolicies
     .map(({ policy, index }) => `${index}:${policy.scopeType}:${policy.windowKind === "lifetime" ? "L" : "B"}`)
     .join("|");

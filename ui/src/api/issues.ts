@@ -856,12 +856,25 @@ export const issuesApi = {
       : api.get<IssueAccessGrant[]>(`/issues/${id}/access-grants`),
   createAccessGrant: (
     id: string,
-    data: { subjectType: IssueAccessGrantSubjectType; subjectId: string },
+    data: {
+      subjectType: IssueAccessGrantSubjectType;
+      subjectId: string;
+      includeReferencedIssueIds?: string[];
+    },
   ) => api.post<IssueAccessGrant>(`/issues/${id}/access-grants`, data),
   revokeAccessGrant: (id: string, grantId: string) =>
     api.post<IssueAccessGrant>(`/issues/${id}/access-grants/${grantId}/revoke`, {}),
-  setVisibility: (id: string, visibility: IssueVisibility) =>
-    api.patch<IssueUpdateResponse>(`/issues/${id}`, { visibility }),
+  setVisibility: (
+    id: string,
+    visibility: IssueVisibility,
+    options?: { cascadePrivateSubtasks?: boolean },
+  ) =>
+    api.patch<IssueUpdateResponse>(`/issues/${id}`, {
+      visibility,
+      ...(options?.cascadePrivateSubtasks !== undefined
+        ? { cascadePrivateSubtasks: options.cascadePrivateSubtasks }
+        : {}),
+    }),
   updateKvLabels: (
     id: string,
     payload: {

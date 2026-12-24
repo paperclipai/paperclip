@@ -22,6 +22,8 @@ import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, RepositoryCatalogUnavailableError 
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE, ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE, PluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, EnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE, RemoteWorkspaceOperationError, RemoteWorkspaceRestoreError } from "../remote-workspace-transport.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementUnprovenError } from "../native-runtime/predecessor-retirement.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 
@@ -501,6 +503,117 @@ describeEmbeddedPostgres("reportRunFailure setup retry decisions", () => {
     const run = predecessorRetirementRun(overrides);
     await reportRunFailure(db, run, { phase: "execute", error: predecessorRetirementUnproven(),
       ...(predecessorRetirementRetry ? { predecessorRetirementRetry } : {}) });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+  });
+
+  const environmentProviderOutage = () => new EnvironmentProviderUnavailableError({
+    environmentName: "Sandbox",
+    driver: "environment",
+    evidence: { httpStatus: 502 },
+    cause: new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Request failed with status code 502" }),
+  });
+
+  function environmentProviderRun(
+    overrides: Partial<typeof heartbeatRuns.$inferSelect> = {},
+  ): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: environmentProviderOutage().message,
+      errorCode: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      nativeIssueId: null,
+      contextSnapshot: null,
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        providerFailure: environmentProviderOutage().providerFailure,
+      },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  it("keeps an environment provider outage local until its retry decision, and after a scheduled retry", async () => {
+    const run = environmentProviderRun();
+    const error = environmentProviderOutage();
+    await reportRunFailure(db, run, { phase: "setup", error, environmentProviderRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, environmentProviderRetry: "scheduled" });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, run, { phase: "setup", error, environmentProviderRetry: "pending" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the setup decision is unknown", {}, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports an environment provider outage when %s", async (_label, overrides, environmentProviderRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = environmentProviderRun(overrides);
+    await reportRunFailure(db, run, {
+      phase: "setup",
+      error: environmentProviderOutage(),
+      ...(environmentProviderRetry ? { environmentProviderRetry } : {}),
+    });
+    expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
+    expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
+  });
+
+  const retryableRestoreFailure = () => new RemoteWorkspaceRestoreError(
+    "sandbox_restore",
+    true,
+    new RemoteWorkspaceOperationError("remote_workspace_operation_failed: operation=restore exit=1; remote_workspace_restore_failed: stage=extract code=EIO exit=1"),
+  );
+
+  function retryableRestoreRun(
+    overrides: Partial<typeof heartbeatRuns.$inferSelect> = {},
+  ): typeof heartbeatRuns.$inferSelect {
+    return {
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "failed",
+      error: retryableRestoreFailure().message,
+      errorCode: REMOTE_WORKSPACE_RESTORE_FAILED_CODE,
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      nativeIssueId: null,
+      contextSnapshot: null,
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        remoteWorkspaceRestore: { step: "sandbox_restore", retryable: true },
+      },
+      ...overrides,
+    } as unknown as typeof heartbeatRuns.$inferSelect;
+  }
+
+  it("keeps a retryable remote workspace restore failure local until its retry decision, and after a scheduled retry", async () => {
+    const run = retryableRestoreRun();
+    const error = retryableRestoreFailure();
+    await reportRunFailure(db, run, { phase: "setup", error, remoteWorkspaceRestoreRetry: "pending" });
+    await reportRunFailure(db, run, { phase: "setup", error, remoteWorkspaceRestoreRetry: "scheduled" });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "all");
+    await reportRunFailure(db, run, { phase: "setup", error, remoteWorkspaceRestoreRetry: "pending" });
+    expect(mockCaptureRunFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no retry was scheduled", {}, "not_scheduled", "unexpected"],
+    ["the setup decision is unknown", {}, undefined, "unexpected"],
+    ["every run failure is reported", {}, "scheduled", "all"],
+    ["the run failed for another reason", { errorCode: "setup_failed" }, "scheduled", "unexpected"],
+  ] as const)("reports a retryable remote workspace restore failure when %s", async (_label, overrides, remoteWorkspaceRestoreRetry, mode) => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+    const run = retryableRestoreRun(overrides);
+    await reportRunFailure(db, run, {
+      phase: "setup",
+      error: retryableRestoreFailure(),
+      ...(remoteWorkspaceRestoreRetry ? { remoteWorkspaceRestoreRetry } : {}),
+    });
     expect(mockCaptureRunFailure).toHaveBeenCalledOnce();
     expect(mockCaptureRunFailure.mock.calls[0]![0]).toMatchObject({ errorCode: run.errorCode, runStatus: "failed" });
   });

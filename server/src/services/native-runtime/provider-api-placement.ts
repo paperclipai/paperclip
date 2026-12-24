@@ -1,3 +1,8 @@
+import {
+  isProviderApiPlacementAgent,
+  isProviderApiRunnerProvider,
+  type ProviderApiRunnerProvider,
+} from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { unprocessable } from "../../errors.js";
 import { isExecutionForcedToKubernetes, type ExecutionPolicy } from "../execution-allowlist.js";
@@ -7,7 +12,7 @@ import {
   resolvePaperclipRunnerProviderProfile,
 } from "./provider-profile.js";
 
-export type ProviderApiProvider = "cursor_cloud" | "azure_foundry";
+export type ProviderApiProvider = ProviderApiRunnerProvider;
 
 export interface ProviderApiPlacement {
   kind: "provider_api";
@@ -20,14 +25,12 @@ const PROVIDER_API_BACKENDS: Record<ProviderApiProvider, string> = {
   azure_foundry: "azure_foundry_agent_api",
 };
 
-function isProviderApiProvider(value: unknown): value is ProviderApiProvider {
-  return value === "cursor_cloud" || value === "azure_foundry";
-}
+const isProviderApiProvider = isProviderApiRunnerProvider;
 
 export function managedCursorApiDefaultEnabled(experimental: {
   enableManagedSandboxOnly?: boolean; enableNativeRunner?: boolean;
 } | null | undefined): boolean {
-  return experimental?.enableManagedSandboxOnly === true && experimental.enableNativeRunner === true;
+  return experimental?.enableManagedSandboxOnly === true;
 }
 
 export function assertProviderApiPlacementPolicy(
@@ -45,7 +48,7 @@ export function assertProviderApiPlacementPolicy(
 /** Held setup may be incomplete. This only skips unused Computer preparation;
  * active hire and verification must still derive a fully validated placement. */
 export function isProviderApiSetupDraft(agent: { adapterType?: string; adapterConfig?: unknown }): boolean {
-  return agent.adapterType === "paperclip_runner" && isProviderApiProvider(parseObject(agent.adapterConfig).provider);
+  return isProviderApiPlacementAgent(agent);
 }
 
 /** Placement is server-owned. A provider's API client is not an agent Computer. */

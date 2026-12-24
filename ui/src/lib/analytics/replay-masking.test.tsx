@@ -76,7 +76,6 @@ const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
   { file: "components/FileViewerSheet.tsx", content: "{lines.map(" },
   { file: "components/CommandPalette.tsx", content: "{issue.title}</span>" },
-  { file: "components/CloudTrialExhaustedModal.tsx", content: "{issue.title}</span>" },
   { file: "components/ExecutionWorkspaceCloseDialog.tsx", content: "{issue.title}</span>" },
   { file: "components/coordinator/CoordinatorAttentionTasks.tsx", content: "{task.title}</span>" },
   { file: "components/coordination/ResponsibilityCoordinationView.tsx", content: "{task.title}</span>" },

@@ -579,7 +579,7 @@ export async function reconcileSafeNativeReplacements(
       const unprovenAction = unconfirmedActions[0];
       const isContextWindowExhausted =
         coordinator.failureDetail?.originalFailureCode === "context_window_exhausted";
-      const contextWindowExhaustedToolEvent = isContextWindowExhausted && Boolean(run.sessionIdBefore) && invocations.length === 0 && uncertainProviderActions.length === 0
+      const contextWindowExhaustedToolEvent = isContextWindowExhausted && invocations.length === 0 && uncertainProviderActions.length === 0
         ? await db
             .select({ id: heartbeatRunEvents.id })
             .from(heartbeatRunEvents)

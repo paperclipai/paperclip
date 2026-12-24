@@ -123,6 +123,7 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
 }));
 
 vi.mock("@/components/CompanyHomeRedirect", () => ({
@@ -1731,6 +1732,169 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     expect(makePrivateBtn).toBeDefined();
     expect(makePrivateBtn.disabled).toBe(true);
     expect(mockRecordsApi.putPermissions).not.toHaveBeenCalled();
+  });
+
+  it("shows low-trust write-lock warning before opening database to company or adding a standard-trust agent", async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = () => {};
+    try {
+    const privateDb: RecordDatabase = {
+      id: "db-candidates",
+      companyId: "company-1",
+      path: "hiring/candidates",
+      name: "Candidates",
+      singularName: "candidate",
+      description: null,
+      icon: null,
+      instructions: null,
+      useTitleInNaturalKey: false,
+      naturalKeyColumnIds: [],
+      accessMode: "restricted",
+      schemaVersion: 1,
+      createdByUserId: "user-owner",
+      createdByAgentId: null,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: true,
+      },
+    };
+    const permissionsPayload: RecordDatabasePermissionsResponse = {
+      databaseId: "db-candidates",
+      accessMode: "restricted",
+      permissions: [],
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: true,
+      },
+      lowTrustWriteLockWarning: {
+        affectedLowTrustAgentIds: ["agent-triage"],
+        affectedLowTrustAgentNames: ["TriageBot"],
+        blockedByStandardTrustReaders: false,
+      },
+    };
+    mockRecordsApi.getPermissions.mockResolvedValue(permissionsPayload);
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockAgentsApi.list.mockResolvedValue([
+      {
+        id: "agent-codex",
+        companyId: "company-1",
+        name: "CodexCoder",
+        permissions: {},
+      },
+      {
+        id: "agent-low",
+        companyId: "company-1",
+        name: "ReviewBot",
+        permissions: { trustPreset: "low_trust_review" },
+      },
+    ]);
+
+    const flushAsync = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/records/hiring/candidates"]}>
+            <DatabaseShareDialog
+              companyId="company-1"
+              database={privateDb}
+              open
+              onOpenChange={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Not shown before selecting a standard-trust agent or opening to company
+    expect(
+      document.body.querySelector('[data-testid="db-low-trust-write-lock-warning"]'),
+    ).toBeNull();
+
+    // Open the picker and select a standard-trust agent
+    const pickerTrigger = document.body.querySelector(
+      'button[aria-label="Add a person or agent"]',
+    ) as HTMLButtonElement;
+    expect(pickerTrigger).not.toBeNull();
+    await act(async () => {
+      pickerTrigger.focus();
+    });
+    await flushAsync();
+
+    const codexOption = Array.from(
+      document.body.querySelectorAll('[role="option"], [cmdk-item], button'),
+    ).find((el) => el.textContent?.includes("CodexCoder")) as HTMLElement;
+    expect(codexOption).toBeDefined();
+    await act(async () => {
+      codexOption.click();
+    });
+    await flushAsync();
+
+    const addWarning = document.body.querySelector(
+      '[data-testid="db-low-trust-write-lock-warning"]',
+    );
+    expect(addWarning).not.toBeNull();
+    expect(addWarning?.textContent).toContain(
+      "Granting a standard-trust agent read access will block TriageBot from writing to this database.",
+    );
+
+    // Selecting a low-trust agent clears the standard-trust warning
+    await act(async () => {
+      pickerTrigger.blur();
+      pickerTrigger.focus();
+    });
+    await flushAsync();
+    const lowTrustOption = Array.from(
+      document.body.querySelectorAll('[role="option"], [cmdk-item], button'),
+    ).find((el) => el.textContent?.includes("ReviewBot")) as HTMLElement;
+    expect(lowTrustOption).toBeDefined();
+    await act(async () => {
+      lowTrustOption.click();
+    });
+    await flushAsync();
+    expect(
+      document.body.querySelector('[data-testid="db-low-trust-write-lock-warning"]'),
+    ).toBeNull();
+
+    // Clicking "Open to company…" shows the warning in the confirmation dialog before save
+    const openCompanyBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Open to company"),
+    ) as HTMLButtonElement;
+    expect(openCompanyBtn).toBeDefined();
+    await act(async () => {
+      openCompanyBtn.click();
+    });
+    await flushAsync();
+
+    const dialogWarning = document.body.querySelector(
+      '[role="alertdialog"] [data-testid="db-low-trust-write-lock-warning"]',
+    );
+    expect(dialogWarning).not.toBeNull();
+    expect(dialogWarning?.textContent).toContain(
+      "Granting a standard-trust agent read access will block TriageBot from writing to this database.",
+    );
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
   });
 
   it("keeps RecordDocumentSection draft open on save failure and preserves active draft across savedBody refreshes", async () => {

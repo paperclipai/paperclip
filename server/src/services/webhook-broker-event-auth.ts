@@ -6,7 +6,7 @@ import {
   type JsonWebKey,
   type KeyObject,
 } from "node:crypto";
-import type { SealedConnectorEvents } from "./paperclip-cloud-connector.js";
+import type { SealedConnectorEvents } from "./oauth-broker-types.js";
 import {
   CLOUD_RUNTIME_IDENTITY_ISSUER,
   cloudRuntimePublicKeyForKid,

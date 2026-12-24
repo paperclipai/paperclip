@@ -19,6 +19,7 @@ export function createProviderFailure(input: {
   phase: ProviderFailure["phase"];
   message: string;
   category?: ProviderFailure["category"];
+  retryability?: ProviderFailure["retryability"];
   providerCode?: unknown;
   httpStatus?: unknown;
   requestId?: unknown;
@@ -40,9 +41,9 @@ export function createProviderFailure(input: {
     ...(token(input.providerCode) ? { providerCode: token(input.providerCode) } : {}),
     ...(token(input.requestId) ? { requestId: token(input.requestId) } : {}),
     ...(httpStatus ? { httpStatus } : {}), ...(retryAt ? { retryAt } : {}),
-    retryability: ["authentication", "permission", "quota_exhausted", "model_unavailable", "invalid_request"].includes(category)
+    retryability: input.retryability ?? (["authentication", "permission", "quota_exhausted", "model_unavailable", "invalid_request"].includes(category)
       ? "requires_action" : ["overloaded", "timeout"].includes(category) || (category === "rate_limit" && retryAt)
-        ? "transient" : "unknown",
+        ? "transient" : "unknown"),
   });
 }
 
