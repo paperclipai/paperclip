@@ -154,17 +154,86 @@ describe("historical task questions", () => {
     expect(feedback).not.toContain("Tell the user");
   });
 
-  it.each(["current", "newer-message", "dismissed-question", "dismissed-review"])("commits the correct native task status (%s)", async mode => {
+  it.each([
+    "current",
+    "newer-message",
+    "dismissed-question",
+    "dismissed-review",
+    "newer-message-review",
+    "newer-message-addressed-review",
+    "newer-message-wrong-addressee-review",
+    "newer-message-not-creator-policy-review",
+    "newer-message-governed-review",
+  ])("commits the correct native task status (%s)", async mode => {
     const f = await fixture();
-    const historical = mode !== "current";
-    if (mode === "newer-message") await message(f);
-    if (mode === "dismissed-review") {
+    const historical = ![
+      "current",
+      "newer-message-governed-review",
+      "newer-message-wrong-addressee-review",
+      "newer-message-not-creator-policy-review",
+    ].includes(mode);
+    if (
+      mode === "dismissed-review" ||
+      mode === "newer-message-review" ||
+      mode === "newer-message-addressed-review" ||
+      mode === "newer-message-wrong-addressee-review" ||
+      mode === "newer-message-not-creator-policy-review"
+    ) {
+      await db.update(issueThreadInteractions).set({
+        kind: "request_confirmation",
+        addresseeUserId:
+          mode === "newer-message-addressed-review"
+            ? "board-user"
+            : mode === "newer-message-wrong-addressee-review"
+              ? "other-reviewer"
+              : null,
+        payload: {
+          version: 1,
+          prompt: "Provide app configuration",
+          target: { type: "custom", key: "native_completion_review" },
+        },
+      }).where(eq(issueThreadInteractions.id, f.question.id));
+    }
+    if (mode === "newer-message-not-creator-policy-review") {
+      await db.update(issues).set({ reviewPolicy: "not_creator" }).where(eq(issues.id, f.issueId));
+    }
+    if (mode === "newer-message-governed-review") {
       await db.update(issueThreadInteractions).set({ kind: "request_confirmation", payload: { version: 1,
-        prompt: "Provide app configuration", target: { type: "custom", key: "native_completion_review" } } })
+        prompt: "Approve external write",
+        toolAction: {
+          version: 1,
+          actionRequestId: randomUUID(),
+          invocationId: randomUUID(),
+          toolName: "send_email",
+          toolDisplayName: "Send email",
+          connectionId: null,
+          applicationId: null,
+          appDisplayName: "Gmail",
+          risk: "write",
+          previewMarkdown: "Send email",
+          argumentsSummaryJson: "{}",
+          argumentsHash: "hash",
+          expiresAt: null,
+        },
+        target: { type: "custom", key: "native_completion_review" } } })
         .where(eq(issueThreadInteractions.id, f.question.id));
     }
+    if (mode.startsWith("newer-message")) await message(f);
     if (mode.startsWith("dismissed-")) {
       await issueThreadInteractionService(db).dismissInteraction({ id: f.issueId, companyId: f.companyId }, f.question.id, { userId: "board-user" });
+    }
+    if (mode === "newer-message-review" || mode === "newer-message-addressed-review") {
+      expect(await gate(f)).toBeNull();
+      const feedback = await nativeCompletionFeedback(db, f.runId, done);
+      expect(feedback).not.toContain("still waiting for a response");
+      expect(feedback).not.toContain(f.question.id);
+    }
+    if (
+      mode === "newer-message-governed-review" ||
+      mode === "newer-message-wrong-addressee-review" ||
+      mode === "newer-message-not-creator-policy-review"
+    ) {
+      expect(await gate(f)).toEqual({ kind: "interaction", id: f.question.id });
     }
     const contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     const contractSha256 = "historical-question-contract";
@@ -195,6 +264,8 @@ describe("historical task questions", () => {
       .toEqual([expect.objectContaining({ reasonCode: historical ? "completion_contract_satisfied" : "governed_gate_pending" })]);
     if (mode === "dismissed-review") {
       expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))[0]).toMatchObject({ status: "expired", dismissedByUserId: "board-user" });
+    } else if (mode === "newer-message-review" || mode === "newer-message-addressed-review") {
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))[0]).toMatchObject({ status: "expired", dismissedByUserId: null });
     } else if (historical) {
       expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))
         .toEqual([expect.objectContaining({ status: "pending", result: null, resolvedAt: null })]);
