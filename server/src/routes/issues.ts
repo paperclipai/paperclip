@@ -419,6 +419,10 @@ import {
   collectIssueWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
 import { shouldWakeAssigneeOnCheckout } from "./issues-checkout-wakeup.js";
+import { createReadStream } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   formatAttachmentSize,
   GENERIC_ATTACHMENT_CONTENT_TYPES,
@@ -426,6 +430,7 @@ import {
   isInlineAttachmentContentType,
   isVideoAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_SVG_SANITIZATION_BYTES,
   MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
@@ -23571,7 +23576,10 @@ export function issueRoutes(
 
       let spoolLease: RecordUploadSpoolLease;
       try {
-        spoolLease = recordUploadSpoolLimiter.acquire(companyId);
+        spoolLease = recordUploadSpoolLimiter.acquire(
+          companyId,
+          req.header("x-paperclip-spool-lease"),
+        );
       } catch (err) {
         if (err instanceof HttpError && err.status === 429) {
           res.setHeader("Retry-After", "5");
@@ -23660,9 +23668,9 @@ export function issueRoutes(
         }
         let sanitizedSvgBody: Buffer | null = null;
         if (contentType === SVG_CONTENT_TYPE) {
-          if (file.size > MAX_ATTACHMENT_BYTES) {
+          if (file.size > MAX_SVG_SANITIZATION_BYTES) {
             res.status(422).json({
-              error: `Attachment is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
+              error: `SVG file is larger than the ${formatAttachmentSize(MAX_SVG_SANITIZATION_BYTES)} sanitization limit`,
             });
             return;
           }
@@ -23674,7 +23682,6 @@ export function issueRoutes(
           }
           sanitizedSvgBody = sanitized;
         }
-
         const parsedMeta = createIssueAttachmentMetadataSchema.safeParse(
           req.body ?? {},
         );

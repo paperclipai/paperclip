@@ -268,11 +268,11 @@ describe("isInlineAttachmentContentType", () => {
 });
 
 describe("formatAttachmentSize", () => {
-  it("renders the default deployment cap as a round megabyte figure", () => {
-    expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
-    expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("10 MB");
-    expect(MAX_VIDEO_ATTACHMENT_BYTES).toBe(100 * 1024 * 1024);
-    expect(formatAttachmentSize(MAX_VIDEO_ATTACHMENT_BYTES)).toBe("100 MB");
+  it("renders the default deployment cap as a round gigabyte figure", () => {
+    expect(MAX_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("1 GB");
+    expect(MAX_VIDEO_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(formatAttachmentSize(MAX_VIDEO_ATTACHMENT_BYTES)).toBe("1 GB");
     expect(MAX_RECORD_ATTACHMENT_BYTES).toBe(1024 * 1024 * 1024);
     expect(formatAttachmentSize(MAX_RECORD_ATTACHMENT_BYTES)).toBe("1 GB");
   });

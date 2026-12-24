@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { resolveAssetThumbnailSize, type AssetThumbnailSize } from "@paperclipai/shared";
-import { isInlineAttachmentContentType, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { isInlineAttachmentContentType, MAX_THUMBNAIL_SOURCE_BYTES } from "../attachment-types.js";
 import type { StorageService } from "../storage/types.js";
 import {
   AssetCacheBypassError,
@@ -72,7 +72,7 @@ export function createAttachmentThumbnailCache(options?: {
       options?.maxInFlightComputes ?? ATTACHMENT_THUMBNAIL_MAX_CONCURRENT_COMPUTES,
     maxQueuedComputes: options?.maxQueuedComputes ?? ATTACHMENT_THUMBNAIL_MAX_QUEUED_COMPUTES,
     maxComputeSourceBytes:
-      options?.maxComputeSourceBytes ?? Math.max(MAX_ATTACHMENT_BYTES, 16 * 1024 * 1024),
+      options?.maxComputeSourceBytes ?? Math.max(MAX_THUMBNAIL_SOURCE_BYTES, 16 * 1024 * 1024),
   });
 }
 
@@ -109,13 +109,13 @@ async function computeAttachmentThumbnail(options: {
 }): Promise<{ body: Buffer; contentType: string; cacheable: boolean }> {
   const { storage, attachment, effectiveThumbnailSize, format, resolveResponseContentType, signal } = options;
   const object = await storage.getObject(attachment.companyId, attachment.objectKey, { signal });
-  if (object.contentLength !== undefined && object.contentLength > MAX_ATTACHMENT_BYTES) {
+  if (object.contentLength !== undefined && object.contentLength > MAX_THUMBNAIL_SOURCE_BYTES) {
     if (!object.stream.destroyed) object.stream.destroy();
     throw new AssetCacheBypassError();
   }
   const sourceBuffer = await readBoundedStreamBuffer(
     object.stream,
-    MAX_ATTACHMENT_BYTES,
+    MAX_THUMBNAIL_SOURCE_BYTES,
     signal,
   );
   const sourceContentType = resolveResponseContentType(object.contentType);
@@ -169,7 +169,7 @@ export async function tryServeAttachmentThumbnail(options: {
     && requestedSize !== null
     && isResizableRasterContentType(storedResponseContentType)
     && attachment.byteSize > 0
-    && attachment.byteSize <= MAX_ATTACHMENT_BYTES
+    && attachment.byteSize <= MAX_THUMBNAIL_SOURCE_BYTES
       ? requestedSize
       : null;
 

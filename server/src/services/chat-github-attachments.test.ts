@@ -991,8 +991,22 @@ describe("public GitHub attachment download", () => {
     ).rejects.toMatchObject({ code: "github_attachment_too_large" });
   });
   it("caps streamed bytes even without Content-Length", async () => {
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent > MAX_ATTACHMENT_BYTES) {
+          controller.close();
+          return;
+        }
+        const remaining = MAX_ATTACHMENT_BYTES + 1 - sent;
+        const slice = remaining >= chunk.byteLength ? chunk : chunk.subarray(0, remaining);
+        sent += slice.byteLength;
+        controller.enqueue(slice);
+      },
+    });
     request.mockResolvedValue(
-      new Response(Buffer.alloc(MAX_ATTACHMENT_BYTES + 1), {
+      new Response(oversizedStream, {
         headers: { "content-type": "text/plain" },
       }),
     );

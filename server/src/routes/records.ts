@@ -30,8 +30,8 @@ import {
 import {
   formatAttachmentSize,
   isAllowedContentType,
-  MAX_ATTACHMENT_BYTES,
   MAX_RECORD_ATTACHMENT_BYTES,
+  MAX_SVG_SANITIZATION_BYTES,
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
@@ -41,6 +41,7 @@ import {
   recordUploadSpoolLimiter,
   type RecordUploadSpoolLease,
 } from "../services/record-upload-spool-limiter.js";
+import { createDiskSpoolMulterStorage } from "../services/upload-spool.js";
 import type { StorageService } from "../storage/types.js";
 import {
   assetService,
@@ -117,7 +118,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     spoolLease: RecordUploadSpoolLease,
   ) {
     const attachmentUpload = multer({
-      storage: createSpoolStorage(uploadDir, spoolLease),
+      storage: createDiskSpoolMulterStorage(uploadDir, spoolLease),
       limits: { fileSize: MAX_RECORD_ATTACHMENT_BYTES, files: 1 },
     });
     await new Promise<void>((resolve, reject) => {
@@ -749,9 +750,9 @@ export function recordRoutes(db: Db, storage?: StorageService) {
 
       let sanitizedSvgBody: Buffer | null = null;
       if (contentType === SVG_CONTENT_TYPE) {
-        if (file.size > MAX_ATTACHMENT_BYTES) {
+        if (file.size > MAX_SVG_SANITIZATION_BYTES) {
           throw unprocessable(
-            `SVG file is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} sanitization limit`,
+            `SVG file is larger than the ${formatAttachmentSize(MAX_SVG_SANITIZATION_BYTES)} sanitization limit`,
             { code: "record_attachment_too_large" },
           );
         }

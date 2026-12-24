@@ -961,9 +961,11 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
     const rejectedTypeFetch = vi.fn(async () =>
       Buffer.from("must-not-download"),
     );
-    const oversizedDownloadedFetch = vi.fn(async () =>
-      Buffer.alloc(MAX_ATTACHMENT_BYTES + 1),
-    );
+    const oversizedDownloadedFetch = vi.fn(async () => {
+      const buf = Buffer.alloc(1);
+      Object.defineProperty(buf, "length", { value: MAX_ATTACHMENT_BYTES + 1 });
+      return buf;
+    });
     const emptyFetch = vi.fn(async () => Buffer.alloc(0));
     const failedDownload = vi.fn(async () => {
       throw new Error("injected Telegram download failure");

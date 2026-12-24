@@ -625,29 +625,67 @@ describe("issue attachment routes", () => {
     expect(mockIssueService.createAttachment).not.toHaveBeenCalled();
   });
 
-  it("bounds an issue attachment by the deployment-level limit", async () => {
+  it("allows issue attachments larger than 10 MB under the default 1 GB limit and streams them from disk", async () => {
     const storage = createStorageService();
     mockIssueService.getById.mockResolvedValue({
       id: "11111111-1111-4111-8111-111111111111",
       companyId: "company-1",
       identifier: "PAP-1",
     });
-    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("application/octet-stream", "large.bin"));
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("application/zip", "large.zip"));
 
     const app = await createApp(storage);
+    const over10Mb = Buffer.alloc(10 * 1024 * 1024 + 1);
     const res = await request(app)
       .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
-      .attach("file", Buffer.alloc(10 * 1024 * 1024 + 1), {
-        filename: "large.bin",
-        contentType: "application/octet-stream",
+      .attach("file", over10Mb, {
+        filename: "large.zip",
+        contentType: "application/zip",
       });
 
-    expect(res.status).toBe(422);
-    expect(res.body.error).toBe("Attachment is larger than the 10 MB limit");
-    expect(storage.__calls.putFile).toBeUndefined();
-    // The deployment cap is the only limit left. The route no longer reads a
-    // per-company override, so it never loads the company to size an upload.
+    expect(res.status).toBe(201);
+    expect(storage.__calls.putFile).toBeDefined();
+    expect("byteSize" in storage.__calls.putFile! ? storage.__calls.putFile!.byteSize : 0).toBe(over10Mb.length);
+    expect("sourceFile" in storage.__calls.putFile! && typeof storage.__calls.putFile!.sourceFile).toBe("string");
     expect(mockCompanyService.getById).not.toHaveBeenCalled();
+  });
+
+  it("bounds an issue attachment by the deployment-level limit", async () => {
+    const previous = process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
+    process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = String(1024);
+    try {
+      vi.resetModules();
+      registerRouteMocks();
+      const storage = createStorageService();
+      mockIssueService.getById.mockResolvedValue({
+        id: "11111111-1111-4111-8111-111111111111",
+        companyId: "company-1",
+        identifier: "PAP-1",
+      });
+      mockIssueService.createAttachment.mockResolvedValue(makeAttachment("application/octet-stream", "large.bin"));
+
+      const app = await createApp(storage);
+      const res = await request(app)
+        .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+        .attach("file", Buffer.alloc(1025), {
+          filename: "large.bin",
+          contentType: "application/octet-stream",
+        });
+
+      expect(res.status).toBe(422);
+      expect(res.body.error).toBe("Attachment is larger than the 1 KB limit");
+      expect(storage.__calls.putFile).toBeUndefined();
+      // The deployment cap is the only limit left. The route no longer reads a
+      // per-company override, so it never loads the company to size an upload.
+      expect(mockCompanyService.getById).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) {
+        delete process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
+      } else {
+        process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = previous;
+      }
+      vi.resetModules();
+    }
   });
 
   it("serves html and svg attachments as downloads with nosniff and sandbox CSP", async () => {

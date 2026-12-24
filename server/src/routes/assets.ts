@@ -13,6 +13,10 @@ import {
   tryResizeRasterAssetImage,
 } from "../services/asset-content-cache.js";
 import { resolveThumbnailNegotiation } from "../services/asset-thumbnail-negotiation.js";
+import { createReadStream } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import createDOMPurify from "dompurify";
@@ -31,7 +35,18 @@ import {
   isAllowedContentType,
   isInlineAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_SVG_SANITIZATION_BYTES,
+  MAX_THUMBNAIL_SOURCE_BYTES,
 } from "../attachment-types.js";
+import { HttpError } from "../errors.js";
+import {
+  recordUploadSpoolLimiter,
+  type RecordUploadSpoolLease,
+} from "../services/record-upload-spool-limiter.js";
+import {
+  createDiskSpoolMulterStorage,
+  type SpooledUploadedFile,
+} from "../services/upload-spool.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 const SVG_CONTENT_TYPE = "image/svg+xml";
 const ALLOWED_COMPANY_LOGO_CONTENT_TYPES = new Set([
@@ -111,20 +126,16 @@ export function assetRoutes(db: Db, storage: StorageService) {
   const router = Router();
   const svc = assetService(db);
   const contentCache = getAssetContentCache(storage);
-  const assetUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
-  });
-  const companyLogoUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
-  });
-
   async function runSingleFileUpload(
-    upload: ReturnType<typeof multer>,
     req: Request,
     res: Response,
+    uploadDir: string,
+    spoolLease: RecordUploadSpoolLease,
   ) {
+    const upload = multer({
+      storage: createDiskSpoolMulterStorage(uploadDir, spoolLease),
+      limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
+    });
     await new Promise<void>((resolve, reject) => {
       upload.single("file")(req, res, (err: unknown) => {
         if (err) reject(err);
@@ -137,225 +148,319 @@ export function assetRoutes(db: Db, storage: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
 
+    let spoolLease: RecordUploadSpoolLease;
     try {
-      await runSingleFileUpload(assetUpload, req, res);
+      spoolLease = recordUploadSpoolLimiter.acquire(
+        companyId,
+        req.header("x-paperclip-spool-lease"),
+      );
     } catch (err) {
-      if (err instanceof multer.MulterError) {
-        if (err.code === "LIMIT_FILE_SIZE") {
-          res.status(422).json({
-            error: `File is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
-          });
-          return;
-        }
-        res.status(400).json({ error: err.message });
+      if (err instanceof HttpError && err.status === 429) {
+        res.setHeader("Retry-After", "5");
+        res.status(429).json({ error: err.message, code: "upload_spool_busy" });
         return;
       }
       throw err;
     }
 
-    const file = (req as Request & { file?: { mimetype: string; buffer: Buffer; originalname: string } }).file;
-    if (!file) {
-      res.status(400).json({ error: "Missing file field 'file'" });
-      return;
-    }
+    let tempDir: string | null = null;
+    try {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-asset-upload-"));
+      try {
+        await runSingleFileUpload(req, res, tempDir, spoolLease);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({ error: err.message, code: "upload_spool_busy" });
+          return;
+        }
+        if (err instanceof multer.MulterError) {
+          if (err.code === "LIMIT_FILE_SIZE") {
+            res.status(422).json({
+              error: `File is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
+            });
+            return;
+          }
+          res.status(400).json({ error: err.message });
+          return;
+        }
+        throw err;
+      }
 
-    const parsedMeta = createAssetImageMetadataSchema.safeParse(req.body ?? {});
-    if (!parsedMeta.success) {
-      res.status(400).json({
-        error: `Invalid image metadata: ${ASSET_NAMESPACE_RULE}`,
-        details: parsedMeta.error.issues,
-      });
-      return;
-    }
-
-    const namespaceSuffix = parsedMeta.data.namespace ?? "general";
-    if (namespaceSuffix === "companies" || namespaceSuffix.startsWith("companies/")) {
-      res.status(400).json({ error: "Company logos must be uploaded via POST /api/companies/:companyId/logo" });
-      return;
-    }
-    const isProfileAvatarNamespace =
-      namespaceSuffix === "profiles" || namespaceSuffix.startsWith("profiles/");
-    if (isProfileAvatarNamespace && !/^profiles\/[^/]+$/.test(namespaceSuffix)) {
-      res.status(400).json({ error: "Invalid profile image namespace; expected 'profiles/<userId>'" });
-      return;
-    }
-    const contentType = (file.mimetype || "").toLowerCase();
-    if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
-      res.status(422).json({ error: `Unsupported file type: ${contentType || "unknown"}` });
-      return;
-    }
-    if (isProfileAvatarNamespace && !contentType.startsWith("image/")) {
-      res.status(422).json({ error: `Unsupported image type: ${contentType || "unknown"}` });
-      return;
-    }
-    let fileBody = file.buffer;
-    if (contentType === SVG_CONTENT_TYPE) {
-      const sanitized = sanitizeSvgBuffer(file.buffer);
-      if (!sanitized || sanitized.length <= 0) {
-        res.status(422).json({ error: "SVG could not be sanitized" });
+      const file = (req as Request & { file?: SpooledUploadedFile }).file;
+      if (!file) {
+        res.status(400).json({ error: "Missing file field 'file'" });
         return;
       }
-      fileBody = sanitized;
-    }
-    if (fileBody.length <= 0) {
-      res.status(422).json({ error: "Image is empty" });
-      return;
-    }
 
-    const actor = getActorInfo(req);
-    const stored = await storage.putFile({
-      companyId,
-      namespace: `assets/${namespaceSuffix}`,
-      originalFilename: file.originalname || null,
-      contentType,
-      body: fileBody,
-    });
+      const parsedMeta = createAssetImageMetadataSchema.safeParse(req.body ?? {});
+      if (!parsedMeta.success) {
+        res.status(400).json({
+          error: `Invalid image metadata: ${ASSET_NAMESPACE_RULE}`,
+          details: parsedMeta.error.issues,
+        });
+        return;
+      }
 
-    const asset = await svc.create(companyId, {
-      provider: stored.provider,
-      objectKey: stored.objectKey,
-      contentType: stored.contentType,
-      byteSize: stored.byteSize,
-      sha256: stored.sha256,
-      originalFilename: stored.originalFilename,
-      createdByAgentId: actor.agentId,
-      createdByUserId: actor.actorType === "user" ? actor.actorId : req.actor.onBehalfOfUserId ?? null,
-    });
+      const namespaceSuffix = parsedMeta.data.namespace ?? "general";
+      if (namespaceSuffix === "companies" || namespaceSuffix.startsWith("companies/")) {
+        res.status(400).json({ error: "Company logos must be uploaded via POST /api/companies/:companyId/logo" });
+        return;
+      }
+      const isProfileAvatarNamespace =
+        namespaceSuffix === "profiles" || namespaceSuffix.startsWith("profiles/");
+      if (isProfileAvatarNamespace && !/^profiles\/[^/]+$/.test(namespaceSuffix)) {
+        res.status(400).json({ error: "Invalid profile image namespace; expected 'profiles/<userId>'" });
+        return;
+      }
+      const contentType = (file.mimetype || "").toLowerCase();
+      if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
+        res.status(422).json({ error: `Unsupported file type: ${contentType || "unknown"}` });
+        return;
+      }
+      if (isProfileAvatarNamespace && !contentType.startsWith("image/")) {
+        res.status(422).json({ error: `Unsupported image type: ${contentType || "unknown"}` });
+        return;
+      }
+      if (file.size <= 0) {
+        res.status(422).json({ error: "Image is empty" });
+        return;
+      }
+      let sanitizedSvgBody: Buffer | null = null;
+      if (contentType === SVG_CONTENT_TYPE) {
+        if (file.size > MAX_SVG_SANITIZATION_BYTES) {
+          res.status(422).json({
+            error: `SVG file is larger than the ${formatAttachmentSize(MAX_SVG_SANITIZATION_BYTES)} sanitization limit`,
+          });
+          return;
+        }
+        const rawSvg = await readFile(file.path);
+        const sanitized = sanitizeSvgBuffer(rawSvg);
+        if (!sanitized || sanitized.length <= 0) {
+          res.status(422).json({ error: "SVG could not be sanitized" });
+          return;
+        }
+        sanitizedSvgBody = sanitized;
+      }
 
-    await logActivity(db, {
-      companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "asset.created",
-      entityType: "asset",
-      entityId: asset.id,
-      details: {
-        ...(namespaceSuffix.startsWith("issues/") ? {} : { originalFilename: asset.originalFilename }),
+      const actor = getActorInfo(req);
+      const stored = sanitizedSvgBody
+        ? await storage.putFile({
+            companyId,
+            namespace: `assets/${namespaceSuffix}`,
+            originalFilename: file.originalname || null,
+            contentType,
+            body: sanitizedSvgBody,
+          })
+        : await storage.putFile({
+            companyId,
+            namespace: `assets/${namespaceSuffix}`,
+            originalFilename: file.originalname || null,
+            contentType,
+            body: createReadStream(file.path),
+            byteSize: file.size,
+            sha256: file.sha256!,
+            sourceFile: file.path,
+          });
+
+      const asset = await svc.create(companyId, {
+        provider: stored.provider,
+        objectKey: stored.objectKey,
+        contentType: stored.contentType,
+        byteSize: stored.byteSize,
+        sha256: stored.sha256,
+        originalFilename: stored.originalFilename,
+        createdByAgentId: actor.agentId,
+        createdByUserId: actor.actorType === "user" ? actor.actorId : req.actor.onBehalfOfUserId ?? null,
+      });
+
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "asset.created",
+        entityType: "asset",
+        entityId: asset.id,
+        details: {
+          ...(namespaceSuffix.startsWith("issues/") ? {} : { originalFilename: asset.originalFilename }),
+          contentType: asset.contentType,
+          byteSize: asset.byteSize,
+        },
+      });
+
+      res.status(201).json({
+        assetId: asset.id,
+        companyId: asset.companyId,
+        provider: asset.provider,
+        objectKey: asset.objectKey,
         contentType: asset.contentType,
         byteSize: asset.byteSize,
-      },
-    });
-
-    res.status(201).json({
-      assetId: asset.id,
-      companyId: asset.companyId,
-      provider: asset.provider,
-      objectKey: asset.objectKey,
-      contentType: asset.contentType,
-      byteSize: asset.byteSize,
-      sha256: asset.sha256,
-      originalFilename: asset.originalFilename,
-      createdByAgentId: asset.createdByAgentId,
-      createdByUserId: asset.createdByUserId,
-      createdAt: asset.createdAt,
-      updatedAt: asset.updatedAt,
-      contentPath: `/api/assets/${asset.id}/content`,
-    });
+        sha256: asset.sha256,
+        originalFilename: asset.originalFilename,
+        createdByAgentId: asset.createdByAgentId,
+        createdByUserId: asset.createdByUserId,
+        createdAt: asset.createdAt,
+        updatedAt: asset.updatedAt,
+        contentPath: `/api/assets/${asset.id}/content`,
+      });
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      spoolLease.release();
+    }
   });
 
   router.post("/companies/:companyId/logo", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
 
+    let spoolLease: RecordUploadSpoolLease;
     try {
-      await runSingleFileUpload(companyLogoUpload, req, res);
+      spoolLease = recordUploadSpoolLimiter.acquire(
+        companyId,
+        req.header("x-paperclip-spool-lease"),
+      );
     } catch (err) {
-      if (err instanceof multer.MulterError) {
-        if (err.code === "LIMIT_FILE_SIZE") {
-          res.status(422).json({
-            error: `Image is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
-          });
-          return;
-        }
-        res.status(400).json({ error: err.message });
+      if (err instanceof HttpError && err.status === 429) {
+        res.setHeader("Retry-After", "5");
+        res.status(429).json({ error: err.message, code: "upload_spool_busy" });
         return;
       }
       throw err;
     }
 
-    const file = (req as Request & { file?: { mimetype: string; buffer: Buffer; originalname: string } }).file;
-    if (!file) {
-      res.status(400).json({ error: "Missing file field 'file'" });
-      return;
-    }
+    let tempDir: string | null = null;
+    try {
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-logo-upload-"));
+      try {
+        await runSingleFileUpload(req, res, tempDir, spoolLease);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({ error: err.message, code: "upload_spool_busy" });
+          return;
+        }
+        if (err instanceof multer.MulterError) {
+          if (err.code === "LIMIT_FILE_SIZE") {
+            res.status(422).json({
+              error: `Image is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
+            });
+            return;
+          }
+          res.status(400).json({ error: err.message });
+          return;
+        }
+        throw err;
+      }
 
-    const contentType = (file.mimetype || "").toLowerCase();
-    if (!ALLOWED_COMPANY_LOGO_CONTENT_TYPES.has(contentType)) {
-      res.status(422).json({ error: `Unsupported image type: ${contentType || "unknown"}` });
-      return;
-    }
-
-    let fileBody = file.buffer;
-    if (contentType === SVG_CONTENT_TYPE) {
-      const sanitized = sanitizeSvgBuffer(file.buffer);
-      if (!sanitized || sanitized.length <= 0) {
-        res.status(422).json({ error: "SVG could not be sanitized" });
+      const file = (req as Request & { file?: SpooledUploadedFile }).file;
+      if (!file) {
+        res.status(400).json({ error: "Missing file field 'file'" });
         return;
       }
-      fileBody = sanitized;
-    }
 
-    if (fileBody.length <= 0) {
-      res.status(422).json({ error: "Image is empty" });
-      return;
-    }
+      const contentType = (file.mimetype || "").toLowerCase();
+      if (!ALLOWED_COMPANY_LOGO_CONTENT_TYPES.has(contentType)) {
+        res.status(422).json({ error: `Unsupported image type: ${contentType || "unknown"}` });
+        return;
+      }
 
-    const actor = getActorInfo(req);
-    const stored = await storage.putFile({
-      companyId,
-      namespace: "assets/companies",
-      originalFilename: file.originalname || null,
-      contentType,
-      body: fileBody,
-    });
+      if (file.size <= 0) {
+        res.status(422).json({ error: "Image is empty" });
+        return;
+      }
 
-    const asset = await svc.create(companyId, {
-      provider: stored.provider,
-      objectKey: stored.objectKey,
-      contentType: stored.contentType,
-      byteSize: stored.byteSize,
-      sha256: stored.sha256,
-      originalFilename: stored.originalFilename,
-      createdByAgentId: actor.agentId,
-      createdByUserId: actor.actorType === "user" ? actor.actorId : null,
-    });
+      let sanitizedSvgBody: Buffer | null = null;
+      if (contentType === SVG_CONTENT_TYPE) {
+        if (file.size > MAX_SVG_SANITIZATION_BYTES) {
+          res.status(422).json({
+            error: `SVG file is larger than the ${formatAttachmentSize(MAX_SVG_SANITIZATION_BYTES)} sanitization limit`,
+          });
+          return;
+        }
+        const rawSvg = await readFile(file.path);
+        const sanitized = sanitizeSvgBuffer(rawSvg);
+        if (!sanitized || sanitized.length <= 0) {
+          res.status(422).json({ error: "SVG could not be sanitized" });
+          return;
+        }
+        sanitizedSvgBody = sanitized;
+      }
 
-    await logActivity(db, {
-      companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "asset.created",
-      entityType: "asset",
-      entityId: asset.id,
-      details: {
-        originalFilename: asset.originalFilename,
+      const actor = getActorInfo(req);
+      const stored = sanitizedSvgBody
+        ? await storage.putFile({
+            companyId,
+            namespace: "assets/companies",
+            originalFilename: file.originalname || null,
+            contentType,
+            body: sanitizedSvgBody,
+          })
+        : await storage.putFile({
+            companyId,
+            namespace: "assets/companies",
+            originalFilename: file.originalname || null,
+            contentType,
+            body: createReadStream(file.path),
+            byteSize: file.size,
+            sha256: file.sha256!,
+            sourceFile: file.path,
+          });
+
+      const asset = await svc.create(companyId, {
+        provider: stored.provider,
+        objectKey: stored.objectKey,
+        contentType: stored.contentType,
+        byteSize: stored.byteSize,
+        sha256: stored.sha256,
+        originalFilename: stored.originalFilename,
+        createdByAgentId: actor.agentId,
+        createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+      });
+
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "asset.created",
+        entityType: "asset",
+        entityId: asset.id,
+        details: {
+          originalFilename: asset.originalFilename,
+          contentType: asset.contentType,
+          byteSize: asset.byteSize,
+          namespace: "assets/companies",
+        },
+      });
+
+      res.status(201).json({
+        assetId: asset.id,
+        companyId: asset.companyId,
+        provider: asset.provider,
+        objectKey: asset.objectKey,
         contentType: asset.contentType,
         byteSize: asset.byteSize,
-        namespace: "assets/companies",
-      },
-    });
-
-    res.status(201).json({
-      assetId: asset.id,
-      companyId: asset.companyId,
-      provider: asset.provider,
-      objectKey: asset.objectKey,
-      contentType: asset.contentType,
-      byteSize: asset.byteSize,
-      sha256: asset.sha256,
-      originalFilename: asset.originalFilename,
-      createdByAgentId: asset.createdByAgentId,
-      createdByUserId: asset.createdByUserId,
-      createdAt: asset.createdAt,
-      updatedAt: asset.updatedAt,
-      contentPath: `/api/assets/${asset.id}/content`,
-    });
+        sha256: asset.sha256,
+        originalFilename: asset.originalFilename,
+        createdByAgentId: asset.createdByAgentId,
+        createdByUserId: asset.createdByUserId,
+        createdAt: asset.createdAt,
+        updatedAt: asset.updatedAt,
+        contentPath: `/api/assets/${asset.id}/content`,
+      });
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      spoolLease.release();
+    }
   });
 
   function isInlineSafeContentType(responseContentType: string): boolean {
@@ -444,7 +549,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
       && parsedSize.size !== null
       && isResizableRasterContentType(asset.contentType)
       && asset.byteSize > 0
-      && asset.byteSize <= MAX_ATTACHMENT_BYTES
+      && asset.byteSize <= MAX_THUMBNAIL_SOURCE_BYTES
         ? parsedSize.size
         : null;
     const rawRange = effectiveThumbnailSize !== null ? undefined : req.headers.range;
@@ -503,13 +608,13 @@ export function assetRoutes(db: Db, storage: StorageService) {
           asset.byteSize,
           async (signal) => {
             const object = await storage.getObject(asset.companyId, asset.objectKey, { signal });
-            if (object.contentLength !== undefined && object.contentLength > MAX_ATTACHMENT_BYTES) {
+            if (object.contentLength !== undefined && object.contentLength > MAX_THUMBNAIL_SOURCE_BYTES) {
               if (!object.stream.destroyed) object.stream.destroy();
               throw new AssetCacheBypassError();
             }
             const sourceBuffer = await readBoundedStreamBuffer(
               object.stream,
-              MAX_ATTACHMENT_BYTES,
+              MAX_THUMBNAIL_SOURCE_BYTES,
               signal,
             );
             const sourceContentType = asset.contentType || object.contentType || "application/octet-stream";

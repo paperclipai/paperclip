@@ -5,7 +5,7 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import multer from "multer";
-import { MAX_RECORD_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { HttpError } from "../errors.js";
 
 export type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
@@ -103,7 +103,7 @@ export function getRecordUploadSpoolLimits(): RecordUploadSpoolLimits {
     maxPerCompany: positiveIntEnv("PAPERCLIP_RECORD_UPLOAD_COMPANY_MAX_CONCURRENT", 4),
     maxTotalBytes: positiveIntEnv(
       "PAPERCLIP_RECORD_UPLOAD_SPOOL_MAX_BYTES",
-      Math.max(2 * 1024 * 1024 * 1024, MAX_RECORD_ATTACHMENT_BYTES * 2),
+      Math.max(2 * 1024 * 1024 * 1024, MAX_RECORD_ATTACHMENT_BYTES * 2, MAX_ATTACHMENT_BYTES * 2),
     ),
   };
 }
