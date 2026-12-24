@@ -1,4 +1,4 @@
-import { measureRunPhase } from "../execution-preparation-timing.js";
+import { measureRunPhase, recordRunWorktree } from "../execution-preparation-timing.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isNonRetryablePluginTaskError, readPluginTaskError } from "../plugin-task-error.js";
@@ -550,6 +550,12 @@ export function createPluginRunnerTaskOwner(input: {
         rejectFailure(error);
         confirmStopped(1, error);
         return;
+      }
+      // A provider can accept before entry into the workspace. Wait for
+      // running status or authenticated ingress, even on the overlap path.
+      const stateAtSubmit = result?.kind === "accepted" && result.worktreeState;
+      if (stateAtSubmit) {
+        void running.then(() => recordRunWorktree(native.identity.runId, stateAtSubmit), () => {});
       }
       markSubmitAccepted();
       let pollAttempt = 0;

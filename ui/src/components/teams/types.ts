@@ -35,12 +35,14 @@ export interface TeamSummary {
   companyId: string;
   name: string;
   slug: string;
+  description?: string | null;
   defaultVisibility: TeamDefaultVisibility;
   isLowTrustPod: boolean;
   humanCount: number;
   agentCount: number;
   lowTrustAgentCount: number;
   currentActorRole?: TeamMemberRole | null;
+  subjectRole?: TeamMemberRole | null;
   archivedAt: string | null;
   createdAt: string;
   updatedAt: string;

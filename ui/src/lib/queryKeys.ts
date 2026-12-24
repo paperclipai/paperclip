@@ -869,6 +869,8 @@ export const queryKeys = {
       ] as const,
     detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
       ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
+    forPrincipal: (companyId: string, subjectType: "user" | "agent", subjectId: string) =>
+      ["teams", companyId, "principal", subjectType, subjectId] as const,
   },
 };
 

@@ -247,13 +247,14 @@ describe("parseManagedConfigEnv", () => {
     );
   });
 
-  it.each([true, false])("ignores retired Pipelines and Cases flags (%s) from older Cloud catalogs", (enabled) => {
+  it.each([true, false])("ignores retired Pipelines, Cases, and Smoke Lab flags (%s) from older Cloud catalogs", (enabled) => {
     const config = parseManagedConfigEnv(envWith(validDoc({
-      features: { enablePipelines: enabled, enableCases: enabled, enableStatusCards: true },
+      features: { enablePipelines: enabled, enableCases: enabled, enableSmokeLab: enabled, enableStatusCards: true },
     })));
     expect(config?.features).toEqual({ enableStatusCards: true });
     expect(managedFeatureKeySet().has("enablePipelines")).toBe(false);
     expect(managedFeatureKeySet().has("enableCases")).toBe(false);
+    expect(managedFeatureKeySet().has("enableSmokeLab")).toBe(false);
   });
 
   it("throws on an unknown feature key", () => {
