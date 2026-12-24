@@ -109,6 +109,12 @@ still apply. A hire request must be rejected through approvals instead.
 The card's `closeModes` lists its supported actions. A successful close records
 `attention.closed` activity and returns the source, mode, dismissal key, and time.
 
+A `mention` card is created when an issue comment mentions the viewer. Its
+`sourceId` uses the `<commentId>:<recipientUserId>` form instead of a single
+UUID, and each mentioned recipient has its own card. Mentions support only
+`archive` and `snooze`, which hide the card for that recipient. A mention
+card leaves the feed after 30 days or when dismissed.
+
 ## Decision history
 
 ```text
@@ -145,7 +151,7 @@ requests per minute. HTTP 429 includes a `Retry-After` header in seconds.
 
 | Status | Meaning |
 | --- | --- |
-| `400` | Invalid source kind, UUID, filters, cursor, or request body; a snooze needs a future time. |
+| `400` | Invalid source kind, source ID (UUID, or `<commentId>:<recipientUserId>` for `mention`), filters, cursor, or request body; a snooze needs a future time. |
 | `403` | No company access, no board user context, read-only membership, or a denied review policy. |
 | `404` | Missing source or a source the caller cannot read. |
 | `409` | Another person claimed, routed, or answered first; the request is already closed; or execution prevents withdrawal. |
