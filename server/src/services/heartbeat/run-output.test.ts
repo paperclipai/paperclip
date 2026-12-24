@@ -570,3 +570,82 @@ describe("secret-bound environment values in local run output", () => {
     expect(appendRunEvent).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("run output chunk compaction boundaries", () => {
+  it("keeps a full 64 KiB JSONL stream intact across PEM prefix carry and redaction growth", async () => {
+    const privateKeyPem = generateKeyPairSync("ed25519")
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const row = { ...newRunRow };
+    const chunks: string[] = [];
+    const output = createHeartbeatRunOutput(createRunRowDb(row), {
+      run: row as Run,
+      runId: row.id!,
+      issueId: null,
+      runLogStore: {
+        begin: async () => ({ store: "local_file", logRef: "company/agent/run.ndjson" }),
+        append: async (_handle, event) => {
+          chunks.push(event.chunk);
+          return Buffer.byteLength(event.chunk);
+        },
+        enqueue: undefined,
+        flush: async () => undefined,
+      },
+      identityRedactor: createAgentIdentityRedactor(privateKeyPem),
+      secretKeys: new Set(),
+      appendRunEvent: vi.fn(),
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    });
+    const handlers = await output.begin(row as Run);
+    const prefix = '{"type":"item.completed","item":{"aggregated_output":"';
+    const suffix = '","token":"a","exit_code":0,"status":"completed"}}\n';
+    const firstBody = `${"a".repeat(64 * 1024 - prefix.length - 1)}-`;
+    const read1 = `${prefix}${firstBody}`;
+    const secondBody = "b".repeat(64 * 1024 - suffix.length);
+    const read2 = `${secondBody}${suffix}`;
+    expect(read1).toHaveLength(64 * 1024);
+    expect(read2).toHaveLength(64 * 1024);
+
+    await handlers.onLog("stdout", read1);
+    await handlers.onLog("stdout", read2);
+
+    const stored = chunks.join("");
+    expect(stored).not.toContain("[paperclip truncated");
+    const lines = stored.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as {
+      item: { aggregated_output: string; token: string };
+    };
+    expect(parsed.item.aggregated_output).toBe(firstBody + secondBody);
+    expect(parsed.item.token).toBe("***REDACTED***");
+  });
+
+  it("still compacts a single chunk that exceeds 64 KiB before redaction", async () => {
+    const row = { ...newRunRow };
+    const chunks: string[] = [];
+    const output = createHeartbeatRunOutput(createRunRowDb(row), {
+      run: row as Run,
+      runId: row.id!,
+      issueId: null,
+      runLogStore: {
+        begin: async () => ({ store: "local_file", logRef: "company/agent/run.ndjson" }),
+        append: async (_handle, event) => {
+          chunks.push(event.chunk);
+          return Buffer.byteLength(event.chunk);
+        },
+        enqueue: undefined,
+        flush: async () => undefined,
+      },
+      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: (value) => value },
+      secretKeys: new Set(),
+      appendRunEvent: vi.fn(),
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    });
+    const handlers = await output.begin(row as Run);
+    await handlers.onLog("stdout", "x".repeat(64 * 1024 + 1024));
+
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]).toContain("[paperclip truncated run log chunk: omitted ");
+    expect(chunks[0]!.length).toBeLessThan(64 * 1024);
+  });
+});
