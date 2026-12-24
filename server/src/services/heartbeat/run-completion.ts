@@ -1155,46 +1155,72 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               issueId,
               runId: livenessRun.id,
             }));
-          const comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
-            issueId!,
-            resolved.text!,
-            { agentId: agent.id, runId: livenessRun.id },
-            { authorizationReason: presentationAuthorizationReason, completionReply: true },
-          ));
-          await persistValidFencedSchemaBlocksOnComment(
-            db,
-            livenessRun.companyId,
-            comment.id,
-            resolved.text!,
-          );
-          presentationDecision = {
-            ...presentationDecision,
-            commentId: comment.id,
-            reasonCodes: [
-              ...presentationDecision.reasonCodes,
-              "resolved_response_materialized",
-            ],
-          };
-          await measureRunPhase("response.activity", () => logActivity(db, {
-            companyId: livenessRun.companyId,
-            actorType: "agent",
-            actorId: agent.id,
-            agentId: agent.id,
-            runId: livenessRun.id,
-            issueId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: issueId,
-            details: {
+          let comment: Awaited<ReturnType<typeof issuesSvc.addComment>> | null = null;
+          try {
+            comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
+              issueId!,
+              resolved.text!,
+              { agentId: agent.id, runId: livenessRun.id },
+              { authorizationReason: presentationAuthorizationReason, completionReply: true },
+            ));
+          } catch (err) {
+            if (
+              err instanceof HttpError &&
+              err.status === 403 &&
+              (err.details as { code?: string } | undefined)?.code === "low_trust_mixed_trust_write_blocked"
+            ) {
+              logger.warn(
+                { issueId, runId: livenessRun.id, agentId: agent.id },
+                "suppressed low-trust completion reply on shared or open task",
+              );
+              presentationDecision = {
+                ...presentationDecision,
+                commentAction: "none",
+                reasonCodes: [
+                  ...presentationDecision.reasonCodes,
+                  "issue_comment_suppressed",
+                ],
+              };
+            } else {
+              throw err;
+            }
+          }
+          if (comment) {
+            await persistValidFencedSchemaBlocksOnComment(
+              db,
+              livenessRun.companyId,
+              comment.id,
+              resolved.text!,
+            );
+            presentationDecision = {
+              ...presentationDecision,
               commentId: comment.id,
-              bodySnippet: comment.body.slice(0, 120),
-              identifier: issueRef?.identifier ?? null,
-              issueTitle: issueRef?.title ?? null,
-              authorizationReason: presentationAuthorizationReason,
-              source: "run_presentation_resolver",
-              presentationSource: presentationDecision.chosenSource,
-            },
-          }));
+              reasonCodes: [
+                ...presentationDecision.reasonCodes,
+                "resolved_response_materialized",
+              ],
+            };
+            await measureRunPhase("response.activity", () => logActivity(db, {
+              companyId: livenessRun.companyId,
+              actorType: "agent",
+              actorId: agent.id,
+              agentId: agent.id,
+              runId: livenessRun.id,
+              issueId,
+              action: "issue.comment_added",
+              entityType: "issue",
+              entityId: issueId,
+              details: {
+                commentId: comment.id,
+                bodySnippet: comment.body.slice(0, 120),
+                identifier: issueRef?.identifier ?? null,
+                issueTitle: issueRef?.title ?? null,
+                authorizationReason: presentationAuthorizationReason,
+                source: "run_presentation_resolver",
+                presentationSource: presentationDecision.chosenSource,
+              },
+            }));
+          }
         } else if (presentationDecision.commentAction === "create") {
           presentationDecision = {
             ...presentationDecision,

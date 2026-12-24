@@ -1,5 +1,6 @@
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { assertLowTrustTaskWriteAllowed } from "./low-trust-privacy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -16026,6 +16027,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
           conversationAgentId: issues.conversationAgentId,
+          visibility: issues.visibility,
+          privacyRootIssueId: issues.privacyRootIssueId,
+          privacyParentIssueId: issues.privacyParentIssueId,
+          assigneeAgentId: issues.assigneeAgentId,
         })
         .from(issues)
         .where(eq(issues.id, issueId));
@@ -16041,11 +16046,27 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           projectId: string | null;
           executionPolicy: unknown;
           conversationAgentId: string | null;
+          visibility: string;
+          privacyRootIssueId: string | null;
+          privacyParentIssueId: string | null;
+          assigneeAgentId: string | null;
         }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
       if (options?.beforeLockedWrite) {
         await options.beforeLockedWrite(dbOrTx as unknown as Db);
+      } else if (actor.agentId && !actor.userId) {
+        await assertLowTrustTaskWriteAllowed(
+          dbOrTx as unknown as Db,
+          issue.companyId,
+          { id: issueId, ...issue },
+          {
+            type: "agent",
+            agentId: actor.agentId,
+            companyId: issue.companyId,
+            runId: actor.runId ?? undefined,
+          },
+        );
       }
 
       await assertAgentInteraction(dbOrTx, {

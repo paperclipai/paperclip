@@ -3,11 +3,11 @@ import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documentRevisions, documents, issueDocuments, issues, teams } from "@paperclipai/db";
+import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues, teams } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
-import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
@@ -17,6 +17,20 @@ import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
+
+async function resolveVerifiedRunId(
+  tx: Pick<Db, "select">,
+  companyId: string,
+  runId: string | null | undefined,
+): Promise<string | null> {
+  if (!runId || !isUuidLike(runId)) return null;
+  const [row] = await tx
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
+    .limit(1);
+  return row ? row.id : null;
+}
 
 function normalizeDocumentKey(key: string) {
   const normalized = key.trim().toLowerCase();
@@ -358,6 +372,7 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
+      beforeLockedWrite?: (tx: Db) => Promise<void>;
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
@@ -378,6 +393,9 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
+          if (input.beforeLockedWrite) {
+            await input.beforeLockedWrite(tx as unknown as Db);
+          }
           const now = new Date();
           const existing = await tx
             .select({
@@ -420,7 +438,7 @@ export function documentService(db: Db) {
             ], lock: true,
           });
 
-          const createdByRunId = input.createdByRunId ?? null;
+          const createdByRunId = await resolveVerifiedRunId(tx, issue.companyId, input.createdByRunId);
           const resolvedSourceTrust = null;
 
           if (existing) {
@@ -850,6 +868,7 @@ export function documentService(db: Db) {
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         const nextRevisionNumber = existing.latestRevisionNumber + 1;
+        const verifiedRunId = await resolveVerifiedRunId(tx, existing.companyId, input.createdByRunId);
         const [restoredRevision] = await tx
           .insert(documentRevisions)
           .values({
@@ -862,7 +881,7 @@ export function documentService(db: Db) {
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
             createdByAgentId: input.createdByAgentId ?? null,
             createdByUserId: input.createdByUserId ?? null,
-            createdByRunId: input.createdByRunId ?? null,
+            createdByRunId: verifiedRunId,
             createdAt: now,
           })
           .returning();
