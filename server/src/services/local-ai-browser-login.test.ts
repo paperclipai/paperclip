@@ -89,27 +89,33 @@ describe("Windows browser subscription login", () => {
     return child;
   }
 
-  async function installedCodex(arch: string, target: string, layout: string, bin = "bin/codex.js") {
+  async function installedCodex(arch: string, target: string, layout: string, source: string, bin = "bin/codex.js") {
     root = await mkdtemp(path.join(os.tmpdir(), "paperclip codex "));
     const scope = path.join(root, "node_modules", "@openai");
     const cli = path.join(scope, "codex");
-    const native = path.join(scope, `codex-win32-${arch}`);
-    const command = path.join(cli, "bin", "codex.js");
+    const bundled = source === "bundled";
+    const nativeScope = bundled ? scope : path.join(cli, "node_modules", "@openai");
+    const native = path.join(nativeScope, `codex-win32-${arch}`);
+    const entry = path.join(cli, "bin", "codex.js");
+    const command = bundled ? entry : path.join(root, source);
     const executable = path.join(native, "vendor", `${target}-pc-windows-msvc`, layout, "codex.exe");
-    await mkdir(path.dirname(command), { recursive: true });
+    await mkdir(path.dirname(entry), { recursive: true });
     await mkdir(path.dirname(executable), { recursive: true });
     await writeFile(path.join(cli, "package.json"), JSON.stringify({ name: "@openai/codex", bin: { codex: bin } }));
     await writeFile(path.join(native, "package.json"), JSON.stringify({ name: "@openai/codex" }));
-    await writeFile(command, "");
+    await writeFile(entry, "");
+    if (!bundled) await writeFile(command, "", { mode: 0o700 });
     await writeFile(executable, "", { mode: 0o700 });
     return { command, executable: await realpath(executable), home: root };
   }
 
   it.each([
-    ["x64", "x86_64", "bin"],
-    ["arm64", "aarch64", "codex"],
-  ])("starts the %s npm binary in vendor/%s-pc-windows-msvc/%s", async (arch, target, layout) => {
-    const { command, executable, home } = await installedCodex(arch, target, layout);
+    ["x64", "x86_64", "bin", "bundled"],
+    ["arm64", "aarch64", "codex", "bundled"],
+    ["x64", "x86_64", "codex", "codex"],
+    ["x64", "x86_64", "bin", "codex.cmd"],
+  ])("starts the %s binary in vendor/%s-pc-windows-msvc/%s via %s", async (arch, target, layout, source) => {
+    const { command, executable, home } = await installedCodex(arch, target, layout, source);
     targetPlatform("win32", arch);
     const child = mockCodex(command);
     const login = startLocalBrowserLogin("openai", home);
@@ -119,8 +125,8 @@ describe("Windows browser subscription login", () => {
     await vi.waitFor(() => expect(login.outcome).toBe("success"));
   });
 
-  it("does not launch a shim when the package does not declare the selected Codex entry", async () => {
-    const { command, home } = await installedCodex("x64", "x86_64", "bin", "other.js");
+  it.each(["bundled", "codex.cmd"])("rejects a mismatched Codex package entry via %s", async (source) => {
+    const { command, home } = await installedCodex("x64", "x86_64", "bin", source, "other.js");
     targetPlatform("win32", "x64");
     vi.mocked(resolveCodexCommand).mockReturnValue(command);
     const login = startLocalBrowserLogin("openai", home);

@@ -1,13 +1,20 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
 // Start the native process so cancellation also stops the device login. The
 // npm launcher would otherwise leave its child running when Windows kills it.
 export function resolveWindowsDeviceLoginExecutable(command: string): string {
-  if (path.basename(command).toLowerCase() === "codex.exe") return command;
+  const name = path.basename(command).toLowerCase();
+  if (name === "codex.exe") return command;
 
-  // resolveCodexCommand returns the package's real bin entry, not a shell shim.
+  // Windows npm puts its global PATH shims beside node_modules. Resolve from
+  // the CLI entry so we also find platform packages nested under @openai/codex.
+  if (name === "codex" || name === "codex.cmd") {
+    command = path.join(path.dirname(command), "node_modules", "@openai", "codex", "bin", "codex.js");
+    if (!lstatSync(command).isFile()) throw new Error("Expected the global Codex CLI entry point");
+  }
+
   const root = path.resolve(path.dirname(command), "..");
   const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
   const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.codex;

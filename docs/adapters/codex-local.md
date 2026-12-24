@@ -17,8 +17,9 @@ The `codex_local` adapter runs OpenAI's Codex CLI locally. It supports session p
 ## OpenAI subscription sign-in on Windows
 
 On native Windows, Paperclip starts `codex.exe login --device-auth` directly.
-Use the Codex package installed with Paperclip or put the native `codex.exe`
-on the server's PATH. This login flow does not require Python or WSL.
+Paperclip first looks for its bundled Codex package. If that package is
+missing, it checks the server's PATH for a native `codex.exe` or a global
+npm installation of `@openai/codex`. This login flow does not require Python or WSL.
 Select **OpenAI Subscription**, open the OpenAI sign-in page, and enter
 the one-time code shown in Paperclip.
 
