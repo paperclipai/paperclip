@@ -3039,9 +3039,32 @@ registry.registerPath({
 
 registry.registerPath({
   "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:read",
+  method: "get",
+  path: "/api/chat-endpoints/{endpointId}/microsoft-teams/app-package",
+  tags: ["chat-channels"],
+  summary: "Download the complete Microsoft Teams app package (.zip) for a saved bot",
+  description:
+    "Requires connection-management access for the endpoint's company. Generates a flat Microsoft Teams app package (.zip) containing manifest.json, color.png (192x192 RGBA), and outline.png (32x32 monochrome white silhouette) derived from the saved Entra Application ID and assigned agent avatar.",
+  request: { params: z.object({ endpointId: z.string().uuid() }) },
+  responses: {
+    200: {
+      description: "Downloadable Microsoft Teams app package (.zip)",
+      content: { "application/zip": { schema: z.string() } },
+    },
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  "x-paperclip-transport": "rest",
   "x-paperclip-connection-management": "connections:configure",
   method: "post", path: "/api/chat-endpoints/{endpointId}/finish", tags: ["chat-channels"],
-  summary: "Finish Slack or GitHub onboarding with an optional conversation test",
+  summary: "Finish Slack, GitHub, Telegram, or Microsoft Teams onboarding with an optional conversation test",
   description: "Requires verified provider delivery and an authorized identity linked to the current user. GitHub also checks the assigned agent’s current bot capabilities. Records that a full conversation test was not required.",
   request: { params: z.object({ endpointId: z.string().uuid() }) },
   responses: { 200: r.ok(chatEndpointResponseSchema), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
