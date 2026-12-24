@@ -689,7 +689,8 @@ class OpenCodeHarnessSession implements HarnessSession {
   #acceptedReceipt: { turnId: string; feedback: string } | null = null;
   #resultCallId: string | null;
   #resultTurnId: string | null;
-  #discardedToolDebateId: string | null = null;
+  #discardedToolDebate: { partId: string; sourceSeq: number } | null = null;
+  #terminalBoundaryAligned = false;
   #semanticResultTextBoundary: number | null = null;
   #semanticResultProviderMessageId: string | null = null;
   #lastNonTerminalToolSourceSeq = 0;
@@ -896,7 +897,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#acceptedReceipt = null;
     this.#resultCallId = null;
     this.#resultTurnId = null;
-    this.#discardedToolDebateId = null;
+    this.#discardedToolDebate = null;
+    this.#terminalBoundaryAligned = false;
     this.#semanticResultTextBoundary = null;
     this.#semanticResultProviderMessageId = null;
     this.#lastNonTerminalToolSourceSeq = 0;
@@ -1165,6 +1167,14 @@ class OpenCodeHarnessSession implements HarnessSession {
     return names !== null && names.length > 0 && names.every(terminal) ? answer : "";
   }
 
+  #responseBoundary(): number {
+    return Math.max(
+      this.#lastNonTerminalToolSourceSeq,
+      this.#lastToolCallMarkupSourceSeq,
+      this.#discardedToolDebate?.sourceSeq ?? 0,
+    );
+  }
+
   #recoverEmptyResponse(turnId: string): boolean {
     if (this.#result !== null || this.#pendingRuntimeRequests.size > 0) return false;
     if (this.#pendingToolCalls > 0 || this.#runningNativeToolParts.size > 0) return true;
@@ -1172,7 +1182,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     // request. Keep in-flight tool work gated by the checks above.
     if (this.#interruptedTurnId === turnId) return false;
     const recovery = this.#emptyResponseRecovery;
-    const boundary = Math.max(this.#turnStartSourceSeq, this.#lastNonTerminalToolSourceSeq, this.#lastToolCallMarkupSourceSeq);
+    const boundary = Math.max(this.#turnStartSourceSeq, this.#responseBoundary());
     if (this.#completedTextParts.some(part => part.observedSourceSeq > boundary && !this.#isOutputLimited(part) && !this.#isReasoningEcho(part))) return false;
     // Both idle event forms can remain queued from the empty response. Wait
     // for correction evidence. A completed answer part is sufficient even
@@ -1214,7 +1224,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       ? { code: "opencode_empty_response_correction", message: "Requesting one final response after an empty OpenCode completion." }
       : { code: "opencode_empty_response_text_correction", message: "Requesting a plain-text final answer after the correction also came back empty." }, { turnId });
     this.#armEmptyResponseAckTimer(turnId, "OpenCode did not start its requested final response.");
-    const opening = this.#discardedToolDebateId
+    const opening = this.#discardedToolDebate
       ? "Keep tool-call deliberation private. State the confirmed result or explain the blocker in plain language."
       : this.#turnHitOutputLimit(turnId)
       ? "Your previous response reached the output limit and was discarded as incomplete."
@@ -2836,11 +2846,13 @@ class OpenCodeHarnessSession implements HarnessSession {
       // The MCP receipt can outrun earlier SSE frames. Use the first
       // completed terminal part in stream order to include that earlier
       // prose in the pre-call range. Duplicate calls must not move it.
-      if (this.#resultTurnId === turnId && this.#semanticResultProviderMessageId === null
-          && record(part.state).status === "completed") {
-        this.#semanticResultTextBoundary = this.#completedTextParts.length;
+      if (!this.#terminalBoundaryAligned) {
+        this.#semanticResultProviderMessageId = messageId;
+        if (this.#resultTurnId === turnId && record(part.state).status === "completed") {
+          this.#semanticResultTextBoundary = this.#completedTextParts.length;
+          this.#terminalBoundaryAligned = true;
+        }
       }
-      this.#semanticResultProviderMessageId = messageId;
     }
     const receipt = record(record(part.state).metadata)[OPEN_CODE_STOP_RECEIPT];
     for (const canonical of canonicalProviderEventsFromOpenCodePart(part)) {
@@ -3052,7 +3064,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       }
       const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart, controlStart) : "";
       if ((markupStart < 0 || textFirstAnswer) && isToolCallDeliberation(visible)) {
-        this.#discardedToolDebateId = partId;
+        // Earlier planning cannot substitute for this failed response. Only
+        // a subsequent answer or an accepted summary can settle the turn.
+        this.#discardedToolDebate = { partId, sourceSeq: this.#sourceSequence };
         this.#emit("harness.diagnostic", {
           code: "opencode_tool_deliberation_discarded",
           message: "OpenCode returned tool instructions to itself instead of a final answer.",
@@ -3128,7 +3142,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     // be a final response. When no such text exists, emit no final agentMessage
     // and let the accepted semantic summary resolve the durable reply.
     const afterLastWorkTool = (part: { observedSourceSeq: number }) =>
-      part.observedSourceSeq > Math.max(this.#lastNonTerminalToolSourceSeq, this.#lastToolCallMarkupSourceSeq);
+      part.observedSourceSeq > this.#responseBoundary();
     const eligibleText = this.#completedTextParts.filter(part => afterLastWorkTool(part) && !this.#isOutputLimited(part) && !this.#isReasoningEcho(part));
     // OpenCode exposes no prose channel, so final selection must use provider
     // structure rather than text length or content. When OpenCode reports the
@@ -3175,14 +3189,14 @@ class OpenCodeHarnessSession implements HarnessSession {
       // Never infer success from prose or a rejected call. Only the accepted
       // report for this turn can supply a replacement for discarded text.
       const summary = this.#resultTurnId === turnId ? this.#result?.summary : null;
-      if (this.#discardedToolDebateId && summary && !isToolCallDeliberation(summary)) {
+      if (this.#discardedToolDebate && summary && !isToolCallDeliberation(summary)) {
         this.#emit("item.completed", {
           kind: "agentMessage",
           channel: "final",
           providerPhase: "final_answer",
           text: summary,
           item: { type: "agentMessage", phase: "final_answer", text: summary },
-        }, { turnId, itemId: this.#discardedToolDebateId });
+        }, { turnId, itemId: this.#discardedToolDebate.partId });
       }
       return;
     }

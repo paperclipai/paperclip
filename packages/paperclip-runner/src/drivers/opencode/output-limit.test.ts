@@ -35,6 +35,10 @@ it.each(["debate-then-answer", "limit-then-answer", "limit-twice", "normal"] as 
         const limited = mode === "limit-twice" || mode === "limit-then-answer" && number === 1;
         queueMicrotask(() => {
           emit({ type: "message.updated", properties: { info: { id: messageID, sessionID, role: "assistant" } } });
+          if (mode === "debate-then-answer" && number === 1) {
+            emit({ type: "message.part.updated", properties: { sessionID, part: { id: "planning", messageID,
+              type: "text", text: "I will write the result now.", time: { start: 0, end: 1 } } } });
+          }
           emit({ type: "message.part.updated", properties: { sessionID, part: { id: `part-${number}`, messageID,
             type: "text", text: limited ? RUNAWAY : mode === "debate-then-answer" && number === 1 ? "I keep narrating tool calls. Emit the tool call now." : ANSWER, time: { start: 1, end: 2 } } } });
           emit({ type: "message.updated", properties: { info: { id: messageID, sessionID, role: "assistant",

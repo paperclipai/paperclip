@@ -3940,6 +3940,7 @@ describe("OpenCodeServerDriver", () => {
   });
 
   it.each([
+    ["final-after-tool-commentary I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
     ["I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
     ["That call didn't return a visible result. Let me call again?", "Fake provider completed the task."],
     ["Wait I placed it after `</parameter>`? The assistant message includes only tool call?", "Fake provider completed the task."],
