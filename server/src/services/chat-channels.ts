@@ -1725,6 +1725,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (admission?.kind === "lease_lost") {
       const lostOwnership = admission.ownership;
       if (
+        !shuttingDown &&
         lostOwnership &&
         discordGatewayOwnerships.get(endpoint.id) === lostOwnership
       ) {
@@ -4138,6 +4139,28 @@ return {
         liveInboundMessages.clear();
         const ownedDiscordGateways = [...discordGatewayOwnerships.values()];
         for (const ownership of ownedDiscordGateways) {
+          if (ownership.renewTimer) {
+            clearInterval(ownership.renewTimer);
+            ownership.renewTimer = null;
+          }
+        }
+        await Promise.allSettled(
+          ownedDiscordGateways
+            .map((ownership) => ownership.renewal)
+            .filter((renewal): renewal is Promise<void> => renewal !== null),
+        );
+        // Stop every provider runtime before retiring local ownership state or
+        // releasing leader rows so in-flight checkpoints/admissions finish cleanly
+        // and no standby overlaps Gateway sockets.
+        await runtime.shutdown();
+        await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
+        const allOwnedGateways = [
+          ...new Set([
+            ...ownedDiscordGateways,
+            ...discordGatewayOwnerships.values(),
+          ]),
+        ];
+        for (const ownership of allOwnedGateways) {
           ownership.stopping = true;
           if (ownership.renewTimer) {
             clearInterval(ownership.renewTimer);
@@ -4145,19 +4168,10 @@ return {
           }
         }
         discordGatewayOwnerships.clear();
-        await Promise.allSettled(
-          ownedDiscordGateways
-            .map((ownership) => ownership.renewal)
-            .filter((renewal): renewal is Promise<void> => renewal !== null),
-        );
         await Promise.allSettled([...discordGatewayStopTasks]);
-        // Stop every provider runtime before releasing leader rows. This gives a
-        // standby an immediate takeover path without overlapping Gateway sockets.
-        await runtime.shutdown();
-        await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
         await slackRegistration.close();
         await Promise.all(
-          ownedDiscordGateways.map((ownership) =>
+          allOwnedGateways.map((ownership) =>
             releaseDiscordGatewayLeaseRow(ownership),
           ),
         );
