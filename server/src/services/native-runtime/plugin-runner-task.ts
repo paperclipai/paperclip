@@ -137,6 +137,7 @@ export function pluginRunnerHarnessSupportsReleaseResume(
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
 const MAX_STOP_ATTEMPTS = 5, STOP_RETRY_WINDOW_MS = 2_000;
+const SAME_TASK_RETIREMENT_OPERATIONS = new Set<PluginEnvironmentTaskOperation["kind"]>(["stop", "status", "complete"]);
 
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
@@ -236,11 +237,15 @@ export function createPluginRunnerTaskOwner(input: {
   const configuredEnvironmentFields = (launchesRunner: boolean) =>
     input.configuredEnvironmentVersion === 1 && launchesRunner ? { configuredEnvironment: { ...input.configuredEnvironment } } : {};
   let configuredEnvironmentDelivered: boolean | undefined = launched ? undefined : false;
+  let sameTaskRetirementTask: ((operation: unknown, options?: { expectedTaskId?: string }) => Promise<unknown>) | null = null;
   const call = async (operation: PluginEnvironmentTaskOperation) => {
     const phase = ({ prepare: "execution.plugin_prepare", check_project_auth: "execution.plugin_project_auth",
       submit: "execution.plugin_submit", connection: "execution.plugin_connection" } as const)[operation.kind as "prepare" | "check_project_auth" | "submit" | "connection"];
+    const taskFn = sameTaskRetirementTask !== null && SAME_TASK_RETIREMENT_OPERATIONS.has(operation.kind)
+      ? sameTaskRetirementTask
+      : input.task;
     return parseEnvironmentTaskResult(operation, taskId, await (phase
-      ? measureRunPhase(phase, () => input.task(operation, { expectedTaskId: taskId })) : input.task(operation, { expectedTaskId: taskId })));
+      ? measureRunPhase(phase, () => taskFn(operation, { expectedTaskId: taskId })) : taskFn(operation, { expectedTaskId: taskId })));
   };
   const sendStopOnce = (): Promise<void> => {
     if (stopSent) return Promise.resolve();
@@ -959,6 +964,24 @@ export function createPluginRunnerTaskOwner(input: {
     return stoppedState?.executionStopped === true && completed && !detached;
   };
   return { launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, retireSupersededTask,
+    async withSameTaskRetirementTransport<T>(
+      retirementTask: {
+        taskId: string;
+        task: (operation: unknown, options?: { expectedTaskId?: string }) => Promise<unknown>;
+      },
+      work: () => Promise<T>,
+    ): Promise<T> {
+      if (retirementTask.taskId !== taskId) {
+        throw new Error("Plugin Runner physical task mismatch for retirement transport");
+      }
+      const previous = sameTaskRetirementTask;
+      sameTaskRetirementTask = retirementTask.task;
+      try {
+        return await work();
+      } finally {
+        sameTaskRetirementTask = previous;
+      }
+    },
     // A warm transport outlives its first lease and invocation's private home.
     credentialsUpdated: async (event: PrpEvent) => { await input.onCredentialsUpdated?.(event); },
     // This is a lease-bound Launcher receipt, not a terminal phase or a sent
