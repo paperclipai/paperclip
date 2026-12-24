@@ -230,7 +230,7 @@ export function createRemoteAttachmentStager(
           phase,
           identity,
           ...(chunk ? {
-            offset: extra.offset,
+            offset: extra?.offset,
             chunkSize: chunk.length,
             chunkSha256: createHash("sha256").update(chunk).digest("hex"),
           } : {}),
