@@ -19,7 +19,13 @@ import {
   lockConnectionIntentPolicies,
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
-import { assertAgentProfileMutationDoesNotRelaxRestrictions } from "../agent-policy-relaxation-guard.js";
+import {
+  assertAgentCanBindProfile,
+  assertAgentCanCreateProfile,
+  assertAgentCanMutateProfileEntries,
+  assertAgentCanUpdateProfile,
+  assertAgentProfileMutationDoesNotRelaxRestrictions,
+} from "../agent-policy-relaxation-guard.js";
 import { normalizeKey } from "../identifiers.js";
 import { isCompanyManagedProfile } from "./native-assignment.js";
 import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
@@ -200,34 +206,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
     const nowAt = now();
     let createdEntries: ToolProfileEntry[] = [];
     if (allowTools.length > 0) {
-      const existingEntries = await db
-        .select()
-        .from(toolProfileEntries)
-        .where(
-          and(
-            eq(toolProfileEntries.companyId, profile.companyId),
-            eq(toolProfileEntries.profileId, profile.id),
-          ),
-        );
-      await assertAgentProfileMutationDoesNotRelaxRestrictions(db, {
-        companyId: profile.companyId,
-        operation: "entries_change",
-        existingProfile: profile,
-        candidateProfile: {
-          status: profile.status,
-          defaultAction: profile.defaultAction,
-        },
-        candidateEntries: [
-          ...existingEntries,
-          ...allowTools.map((tool) => ({
-            selectorType: "catalog_entry" as const,
-            effect: "include" as const,
-            applicationId: tool.applicationId,
-            connectionId: tool.connectionId,
-            catalogEntryId: tool.catalogEntryId,
-          })),
-        ],
-        actor,
+      await assertAgentCanMutateProfileEntries(db, {
+        profile, companyId: profile.companyId, profileId: profile.id, actor,
+        addEntries: allowTools.map((tool) => ({ selectorType: "catalog_entry" as const, effect: "include" as const, applicationId: tool.applicationId, connectionId: tool.connectionId, catalogEntryId: tool.catalogEntryId })),
       });
       const rows = await db
         .insert(toolProfileEntries)
@@ -300,27 +281,11 @@ export function createToolProfileService(db: Db, now: () => Date) {
     );
   }
 
-  async function createProfileRow(
-    companyId: string,
-    input: CreateToolProfileWithEntries,
-    managementContext?: ConnectionManagementContext,
-  ) {
+  async function createProfileRow(companyId: string, input: CreateToolProfileWithEntries, managementContext?: ConnectionManagementContext) {
     const entries = input.entries ?? [];
     return db.transaction(async (tx) => {
       await assertProfileEntryInputs(tx, companyId, entries);
-      await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
-        companyId,
-        operation: "create",
-        candidateProfile: {
-          status: input.status ?? "active",
-          defaultAction: input.defaultAction ?? "deny",
-        },
-        candidateEntries: entries.map((entry) => ({
-          ...entry,
-          effect: entry.effect ?? "include",
-        })),
-        managementContext,
-      });
+      await assertAgentCanCreateProfile(tx, companyId, input, managementContext);
       const [row] = await tx
         .insert(toolProfiles)
         .values({
@@ -594,47 +559,15 @@ export function createToolProfileService(db: Db, now: () => Date) {
             const [current] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, profileId)).for("no key update");
             if (!current) throw notFound("Tool profile not found");
             if (input.entries && JSON.stringify(await readReferences()) !== JSON.stringify(oldReferences)) throw referencesChanged;
-            const nextStatus = input.status ?? current.status;
-            const nextDefaultAction = input.defaultAction ?? current.defaultAction;
-            const mutatesAccess =
-              Boolean(input.entries) ||
-              nextDefaultAction !== current.defaultAction ||
-              (nextStatus === "active" && current.status !== "active");
-            if (mutatesAccess) {
-              const candidateEntries = input.entries
-                ? input.entries.map((entry) => ({
-                    ...entry,
-                    effect: entry.effect ?? "include",
-                  }))
-                : await tx
-                    .select()
-                    .from(toolProfileEntries)
-                    .where(
-                      and(
-                        eq(toolProfileEntries.companyId, existing.companyId),
-                        eq(toolProfileEntries.profileId, profileId),
-                      ),
-                    );
-              await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
-                companyId: existing.companyId,
-                operation: "update",
-                existingProfile: current,
-                candidateProfile: {
-                  status: nextStatus,
-                  defaultAction: nextDefaultAction,
-                },
-                candidateEntries,
-                managementContext,
-              });
-            }
+            await assertAgentCanUpdateProfile(tx, current, input, managementContext);
             await db
               .update(toolProfiles)
               .set({
                 profileKey: input.profileKey ?? current.profileKey,
                 name: input.name ?? current.name,
                 description: input.description ?? current.description,
-                status: nextStatus,
-                defaultAction: nextDefaultAction,
+                status: input.status ?? current.status,
+                defaultAction: input.defaultAction ?? current.defaultAction,
                 metadata: input.metadata ?? current.metadata,
                 updatedAt: new Date(),
               })
@@ -692,15 +625,8 @@ export function createToolProfileService(db: Db, now: () => Date) {
           ),
       ]);
       await assertAgentProfileMutationDoesNotRelaxRestrictions(db, {
-        companyId: existing.companyId,
-        operation: "duplicate",
-        existingProfile: existing,
-        candidateProfile: {
-          status: "active",
-          defaultAction: existing.defaultAction,
-        },
-        candidateEntries: entries,
-        managementContext,
+        companyId: existing.companyId, operation: "duplicate", existingProfile: existing,
+        candidateProfile: { status: "active", defaultAction: existing.defaultAction }, candidateEntries: entries, managementContext,
       });
       const [created] = await db
         .insert(toolProfiles)
@@ -768,10 +694,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         await lockConnectionIntentPolicies(tx, existing.companyId, intentScope.connectionId, intentScope.agentId);
       }
       await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
-        companyId: existing.companyId,
-        operation: "delete",
-        existingProfile: existing,
-        managementContext,
+        companyId: existing.companyId, operation: "delete", existingProfile: existing, managementContext,
       });
       await lockToolAssignmentAgents(tx, existing.companyId, [{ targetType: "company", targetId: existing.companyId }]);
       if (input.force && input.reassignToProfileId) {
@@ -877,32 +800,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       await assertProfileEntryInputs(tx, profile.companyId, [input]);
       await lockProfileEntryReferences(tx, profile.companyId, [input]);
       await tx.select({ id: toolProfiles.id }).from(toolProfiles).where(eq(toolProfiles.id, profile.id)).for("no key update");
-      const existingEntries = await tx
-        .select()
-        .from(toolProfileEntries)
-        .where(
-          and(
-            eq(toolProfileEntries.companyId, profile.companyId),
-            eq(toolProfileEntries.profileId, profile.id),
-          ),
-        );
-      await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
-        companyId: profile.companyId,
-        operation: "entries_change",
-        existingProfile: profile,
-        candidateProfile: {
-          status: profile.status,
-          defaultAction: profile.defaultAction,
-        },
-        candidateEntries: [
-          ...existingEntries,
-          {
-            ...input,
-            effect: input.effect ?? "include",
-          },
-        ],
-        managementContext,
-      });
+      await assertAgentCanMutateProfileEntries(tx, { profile, companyId: profile.companyId, profileId: profile.id, addEntries: [input], managementContext });
       const [row] = await db
         .insert(toolProfileEntries)
         .values({
@@ -957,36 +855,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
       };
       await assertProfileEntryInputs(tx, existing.companyId, [next]);
       await lockProfileEntryReferences(tx, existing.companyId, [next]);
-      const [profile] = await tx
-        .select()
-        .from(toolProfiles)
-        .where(eq(toolProfiles.id, existing.profileId))
-        .for("no key update");
+      const [profile] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
       if (!profile) throw notFound("Tool profile not found");
-      const existingEntries = await tx
-        .select()
-        .from(toolProfileEntries)
-        .where(
-          and(
-            eq(toolProfileEntries.companyId, existing.companyId),
-            eq(toolProfileEntries.profileId, existing.profileId),
-          ),
-        );
-      await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
-        companyId: existing.companyId,
-        operation: "entries_change",
-        existingProfile: profile,
-        candidateProfile: {
-          status: profile.status,
-          defaultAction: profile.defaultAction,
-        },
-        candidateEntries: existingEntries.map((entry) =>
-          entry.id === entryId
-            ? { ...next, effect: next.effect ?? "include" }
-            : entry,
-        ),
-        managementContext,
-      });
+      await assertAgentCanMutateProfileEntries(tx, { profile, companyId: existing.companyId, profileId: existing.profileId, replaceEntry: { entryId, next }, managementContext });
       const [row] = await db
         .update(toolProfileEntries)
         .set({
@@ -1016,30 +887,13 @@ export function createToolProfileService(db: Db, now: () => Date) {
       if (!existing) throw notFound("Tool profile entry not found");
       const [profile] = await tx.select({
         id: toolProfiles.id,
+        companyId: toolProfiles.companyId,
         profileKey: toolProfiles.profileKey,
         status: toolProfiles.status,
         defaultAction: toolProfiles.defaultAction,
         metadata: toolProfiles.metadata,
       }).from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update");
-      const remainingEntries = await tx
-        .select()
-        .from(toolProfileEntries)
-        .where(
-          and(
-            eq(toolProfileEntries.companyId, existing.companyId),
-            eq(toolProfileEntries.profileId, existing.profileId),
-          ),
-        );
-      await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
-        companyId: existing.companyId,
-        operation: "entries_change",
-        existingProfile: profile ?? null,
-        candidateProfile: profile
-          ? { status: profile.status, defaultAction: profile.defaultAction }
-          : null,
-        candidateEntries: remainingEntries.filter((entry) => entry.id !== entryId),
-        managementContext,
-      });
+      await assertAgentCanMutateProfileEntries(tx, { profile: profile ?? null, companyId: existing.companyId, profileId: existing.profileId, deleteEntryId: entryId, managementContext });
       const [row] = await db
         .delete(toolProfileEntries)
         .where(eq(toolProfileEntries.id, entryId))
@@ -1073,26 +927,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         : actor?.actorType === "agent" ? actor.actorId : null;
       await lockToolAssignmentAgents(tx, profile.companyId, [{ targetType: input.targetType, targetId: input.targetId }], sourceAgentId);
       if (input.targetType === "agent") await assertAgentToolAssignmentInteractions(db, sourceAgentId, profile.companyId, [input.targetId]);
-      const profileEntries = await tx
-        .select()
-        .from(toolProfileEntries)
-        .where(
-          and(
-            eq(toolProfileEntries.companyId, profile.companyId),
-            eq(toolProfileEntries.profileId, profile.id),
-          ),
-        );
-      await assertAgentProfileMutationDoesNotRelaxRestrictions(tx, {
-        companyId: profile.companyId,
-        operation: "bind",
-        existingProfile: profile,
-        candidateProfile: {
-          status: profile.status,
-          defaultAction: profile.defaultAction,
-        },
-        candidateEntries: profileEntries,
-        actor,
-      });
+      await assertAgentCanBindProfile(tx, profile, actor);
 
       const [row] = await db
         .insert(toolProfileBindings)

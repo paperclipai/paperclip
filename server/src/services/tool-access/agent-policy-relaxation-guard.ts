@@ -84,11 +84,9 @@ function profileEntryMatchesCatalogEntry(
     return entry.catalogEntryId !== null && entry.catalogEntryId === catalogEntry.id;
   }
   if (entry.selectorType === "tool_name") {
-    if (!entry.toolName) return false;
-    return (
-      entry.toolName === catalogEntry.toolName ||
-      (typeof catalogEntry.name === "string" && entry.toolName === catalogEntry.name)
-    );
+    // Must match runtime `profileEntryMatches` in tool-access-policy.ts, which
+    // compares only `entry.toolName === ctx.toolName` (not catalog `name`).
+    return Boolean(entry.toolName) && entry.toolName === catalogEntry.toolName;
   }
   if (entry.selectorType === "risk_level") {
     return entry.riskLevel !== null && entry.riskLevel === catalogEntry.riskLevel;
@@ -520,6 +518,8 @@ export async function assertAgentProfileMutationDoesNotRelaxRestrictions(
       defaultAction: string;
       metadata?: unknown;
     } | null;
+    nextProfileKey?: string | null;
+    nextMetadata?: unknown;
     candidateProfile?: {
       status?: string | null;
       defaultAction: string;
@@ -533,15 +533,32 @@ export async function assertAgentProfileMutationDoesNotRelaxRestrictions(
 
   if (input.existingProfile) {
     const isManagedAppProfile = input.existingProfile.profileKey.startsWith("app:");
-    const intentScope = connectionIntentProfileScope(input.existingProfile);
+    const intentScope = connectionIntentProfileScope({
+      profileKey: input.existingProfile.profileKey,
+      metadata: input.existingProfile.metadata ?? null,
+    });
     if (input.operation === "delete" && (isManagedAppProfile || intentScope)) {
       throw forbidden(
         "Agents cannot delete managed app or connection-intent tool profiles; a board user must make this change.",
       );
     }
     if (
+      input.operation === "update" &&
+      (isManagedAppProfile || intentScope) &&
+      ((input.nextProfileKey !== undefined &&
+        input.nextProfileKey !== input.existingProfile.profileKey) ||
+        (input.nextMetadata !== undefined &&
+          JSON.stringify(input.nextMetadata ?? {}) !==
+            JSON.stringify(input.existingProfile.metadata ?? {})))
+    ) {
+      throw forbidden(
+        "Agents cannot change the key or metadata of managed app or connection-intent tool profiles; a board user must make this change.",
+      );
+    }
+    if (
       intentScope &&
-      (input.operation === "update" || input.operation === "entries_change")
+      (input.operation === "update" || input.operation === "entries_change") &&
+      (input.candidateProfile !== null || input.operation === "entries_change")
     ) {
       const [activeIntentPolicy] = await db
         .select({ id: toolPolicies.id })
@@ -579,4 +596,152 @@ export async function assertAgentProfileMutationDoesNotRelaxRestrictions(
       );
     }
   }
+}
+
+async function loadProfileEntriesForGuard(
+  db: GuardDb,
+  companyId: string,
+  profileId: string,
+) {
+  return db
+    .select()
+    .from(toolProfileEntries)
+    .where(
+      and(
+        eq(toolProfileEntries.companyId, companyId),
+        eq(toolProfileEntries.profileId, profileId),
+      ),
+    );
+}
+
+type GuardProfileRow = {
+  id: string;
+  companyId: string;
+  profileKey: string;
+  status: string;
+  defaultAction: string;
+  metadata: unknown;
+};
+
+export async function assertAgentCanCreateProfile(
+  db: GuardDb,
+  companyId: string,
+  input: {
+    status?: string | null;
+    defaultAction?: string | null;
+    entries?: ReadonlyArray<Omit<ProfileEntryLike, "effect"> & { effect?: string | null }>;
+  },
+  managementContext?: ConnectionManagementContext,
+): Promise<void> {
+  if (!isAgentToolPolicyCaller(managementContext)) return;
+  await assertAgentProfileMutationDoesNotRelaxRestrictions(db, {
+    companyId,
+    operation: "create",
+    candidateProfile: {
+      status: input.status ?? "active",
+      defaultAction: input.defaultAction ?? "deny",
+    },
+    candidateEntries: (input.entries ?? []).map((entry) => ({
+      ...entry,
+      effect: entry.effect ?? "include",
+    })),
+    managementContext,
+  });
+}
+
+export async function assertAgentCanUpdateProfile(
+  db: GuardDb,
+  current: GuardProfileRow,
+  input: {
+    profileKey?: string;
+    status?: string;
+    defaultAction?: string;
+    metadata?: unknown;
+    entries?: ReadonlyArray<Omit<ProfileEntryLike, "effect"> & { effect?: string | null }>;
+  },
+  managementContext?: ConnectionManagementContext,
+): Promise<void> {
+  if (!isAgentToolPolicyCaller(managementContext)) return;
+  const nextStatus = input.status ?? current.status;
+  const nextDefaultAction = input.defaultAction ?? current.defaultAction;
+  const mutatesAccess =
+    Boolean(input.entries) ||
+    nextDefaultAction !== current.defaultAction ||
+    (nextStatus === "active" && current.status !== "active");
+  const candidateEntries = mutatesAccess
+    ? input.entries
+      ? input.entries.map((entry) => ({ ...entry, effect: entry.effect ?? "include" }))
+      : await loadProfileEntriesForGuard(db, current.companyId, current.id)
+    : undefined;
+  await assertAgentProfileMutationDoesNotRelaxRestrictions(db, {
+    companyId: current.companyId,
+    operation: "update",
+    existingProfile: current,
+    nextProfileKey: input.profileKey,
+    nextMetadata: input.metadata,
+    candidateProfile: mutatesAccess
+      ? { status: nextStatus, defaultAction: nextDefaultAction }
+      : null,
+    candidateEntries,
+    managementContext,
+  });
+}
+
+export async function assertAgentCanMutateProfileEntries(
+  db: GuardDb,
+  input: {
+    profile: GuardProfileRow | null;
+    companyId: string;
+    profileId: string;
+    addEntries?: ReadonlyArray<Omit<ProfileEntryLike, "effect"> & { effect?: string | null }>;
+    replaceEntry?: { entryId: string; next: Omit<ProfileEntryLike, "effect"> & { effect?: string | null } };
+    deleteEntryId?: string;
+    managementContext?: ConnectionManagementContext;
+    actor?: GuardActor;
+  },
+): Promise<void> {
+  if (!isAgentToolPolicyCaller(input.managementContext, input.actor)) return;
+  const existingEntries = await loadProfileEntriesForGuard(db, input.companyId, input.profileId);
+  let candidateEntries: ProfileEntryLike[] = existingEntries;
+  if (input.addEntries) {
+    candidateEntries = [
+      ...existingEntries,
+      ...input.addEntries.map((entry) => ({ ...entry, effect: entry.effect ?? "include" })),
+    ];
+  } else if (input.replaceEntry) {
+    const { entryId, next } = input.replaceEntry;
+    candidateEntries = existingEntries.map((entry) =>
+      entry.id === entryId ? { ...next, effect: next.effect ?? "include" } : entry,
+    );
+  } else if (input.deleteEntryId) {
+    candidateEntries = existingEntries.filter((entry) => entry.id !== input.deleteEntryId);
+  }
+  await assertAgentProfileMutationDoesNotRelaxRestrictions(db, {
+    companyId: input.companyId,
+    operation: "entries_change",
+    existingProfile: input.profile,
+    candidateProfile: input.profile
+      ? { status: input.profile.status, defaultAction: input.profile.defaultAction }
+      : null,
+    candidateEntries,
+    managementContext: input.managementContext,
+    actor: input.actor,
+  });
+}
+
+export async function assertAgentCanBindProfile(
+  db: GuardDb,
+  profile: GuardProfileRow,
+  actor?: GuardActor,
+): Promise<void> {
+  if (!isAgentToolPolicyCaller(undefined, actor)) return;
+  const entries = await loadProfileEntriesForGuard(db, profile.companyId, profile.id);
+  await assertAgentProfileMutationDoesNotRelaxRestrictions(db, {
+    companyId: profile.companyId,
+    operation: "bind",
+    existingProfile: profile,
+    candidateProfile: { status: profile.status, defaultAction: profile.defaultAction },
+    candidateEntries: entries,
+    actor,
+  });
 }

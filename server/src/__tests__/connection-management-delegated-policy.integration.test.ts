@@ -634,6 +634,10 @@ describe("connection management delegated policy and profile access", () => {
       ],
     });
     expect(patchManagedProfile, JSON.stringify(patchManagedProfile)).toMatchObject({ status: 403 });
+    const renameManagedProfileKey = await f.request("PATCH", `/tool-profiles/${managedProfileId}`, {
+      profileKey: "renamed-away-from-app-prefix",
+    });
+    expect(renameManagedProfileKey, JSON.stringify(renameManagedProfileKey)).toMatchObject({ status: 403 });
     const deleteManagedProfile = await f.request("DELETE", `/tool-profiles/${managedProfileId}`, {
       force: true,
     });

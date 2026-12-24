@@ -101,5 +101,18 @@ describe("agent-policy-relaxation-guard", () => {
         entry,
       ),
     ).toBe(false);
+
+    // Exclude by catalog `name` (when distinct from `toolName`) does NOT match at runtime,
+    // so an agent cannot fool the guard by pairing an include with a mismatched tool_name exclude.
+    expect(
+      profileMayPermitCatalogEntry(
+        { defaultAction: "deny" },
+        [
+          { selectorType: "catalog_entry", effect: "include", catalogEntryId: "cat-1" },
+          { selectorType: "tool_name", effect: "exclude", toolName: "workspace.delete" },
+        ],
+        entry,
+      ),
+    ).toBe(true);
   });
 });
