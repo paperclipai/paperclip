@@ -86,6 +86,7 @@ const ProjectWorkspaceDetail = lazy(() => import("./pages/ProjectWorkspaceDetail
 const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ default: module.Workspaces })));
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
+const RoutinesDirectory = lazy(() => import("./pages/RoutinesDirectory").then((module) => ({ default: module.RoutinesDirectory })));
 import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
@@ -359,6 +360,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
       ) : null}
       <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
+      <Route path="routines/directory" element={<RoutinesDirectory />} />
       <Route
         path="records"
         element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
@@ -881,6 +883,7 @@ export function App() {
           <Route path="issues/:issueId" element={<UnprefixedBoardRedirect />} />
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
+          <Route path="routines/directory" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
           <Route path="records" element={<UnprefixedBoardRedirect />} />
           <Route path="records/*" element={<UnprefixedBoardRedirect />} />

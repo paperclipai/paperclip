@@ -29,12 +29,12 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { RadioCardGroup } from "@/components/ui/radio-card";
 import { NativeSelect } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { TeamBadge } from "./TeamBadge";
 import { TeamBreakGlassBanner } from "./TeamBreakGlassDialog";
+import { TeamPrivacyField } from "./TeamPrivacyField";
 import type {
   AddablePrincipal,
   AddTeamMemberInput,
@@ -623,30 +623,11 @@ export function TeamDetailPanel({
               />
             </div>
 
-            <div className="space-y-1.5">
-              <Label>Privacy</Label>
-              <RadioCardGroup
-                ariaLabel="Privacy"
-                value={defaultVisibility}
-                onValueChange={(v) => setDefaultVisibility(v as TeamDefaultVisibility)}
-                disabled={settingsReadOnly}
-                className="grid gap-2"
-                options={[
-                  {
-                    value: "team_private",
-                    title: "Private",
-                    description: "Only team members",
-                    icon: <Lock className="size-4" />,
-                  },
-                  {
-                    value: "company_open",
-                    title: "Open to company",
-                    description: "Everyone in the company",
-                    icon: <Globe className="size-4" />,
-                  },
-                ]}
-              />
-            </div>
+            <TeamPrivacyField
+              value={defaultVisibility}
+              onValueChange={setDefaultVisibility}
+              disabled={settingsReadOnly}
+            />
 
             {settingsError && (
               <div role="alert" className="text-xs text-destructive">

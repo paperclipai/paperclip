@@ -3081,7 +3081,7 @@ export function routineService(
       companyId: string,
       input: CreateRoutine,
       actor: Actor,
-      options: { origin?: { kind: string; id: string } } = {},
+      options: { origin?: { kind: string; id: string; unique?: boolean } } = {},
     ): Promise<Routine> => {
       await assertProject(companyId, input.projectId ?? null);
       await assertOwnerTeam(companyId, input.ownerTeamId ?? null);
@@ -3116,7 +3116,7 @@ export function routineService(
           targetAgentId: input.assigneeAgentId, parentIssueId: input.parentIssueId,
           texts: [input.title, input.description ?? ""], lock: true });
         const origin = options.origin;
-        if (origin) {
+        if (origin && origin.unique !== false) {
           // Serialize creates for one origin, then refuse a second live routine for it.
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`routine-origin:${companyId}:${origin.kind}:${origin.id}`}, 0))`);
           const [existing] = await txDb
