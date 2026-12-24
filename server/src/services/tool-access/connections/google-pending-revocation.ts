@@ -1,4 +1,5 @@
 import { and, asc, eq, inArray, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import {
   companies,
   companySecrets,
@@ -301,6 +302,15 @@ export interface RemovedInstanceRevocationScope {
   brokerIds?: readonly string[];
 }
 
+/**
+ * Queue pending Google token revocations for a company inside an open transaction.
+ *
+ * Callers MUST acquire `withAccountHomeSecretMutationLock(undefined, companyId)`
+ * before opening `tx` so this helper's `FOR SHARE` locks on `connection_grants`
+ * and `company_secrets` plus its `google_pending_revocations` upsert serialize
+ * cleanly with `deleteCompany`, OAuth reconnects, and token refreshes instead of
+ * deadlocking on `company_secrets` vs `google_pending_revocations`.
+ */
 export async function queueCompanyGoogleRevocations(
   tx: Db,
   companyId: string,
@@ -641,91 +651,101 @@ export async function revokeGoogleAccessForRemovedInstanceDetailed(
   removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>,
   scope: RemovedInstanceRevocationScope = {},
 ): Promise<RemovedInstanceRevocationResult> {
-  const queued = await db.transaction(async (tx) => {
-    const connectionWhere = scope.companyId
-      ? and(eq(toolConnections.authKind, "oauth"), eq(toolConnections.companyId, scope.companyId))
-      : eq(toolConnections.authKind, "oauth");
-    const owners = await tx.selectDistinct({ companyId: toolConnections.companyId }).from(toolConnections)
-      .where(connectionWhere)
-      .orderBy(asc(toolConnections.companyId));
-    const all: Array<{ companyId: string; secretId: string; version: number }> = [];
-    for (const { companyId } of owners) {
-      for (const entry of await queueCompanyGoogleRevocations(
-        tx as unknown as Db,
-        companyId,
-        "instance_removed",
-        new Date(),
-        { brokerIds: scope.brokerIds },
-      )) {
-        all.push({ companyId, ...entry });
-      }
-    }
-    const connections = await tx.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
-      .from(toolConnections)
-      .where(connectionWhere)
-      .orderBy(asc(toolConnections.companyId), asc(toolConnections.id));
-    const managedConnections = connections.filter((connection) =>
-      isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy),
-    );
-    const grantsByConnection = new Map<
-      string,
-      Array<{
-        status: string;
-        providerTenant: (typeof connectionGrants.$inferSelect)["providerTenant"];
-      }>
-    >();
-    if (scope.brokerIds && managedConnections.length > 0) {
-      const connectionIds = managedConnections.map((connection) => connection.id);
-      const grantRows = await tx
-        .select({
-          companyId: connectionGrants.companyId,
-          connectionId: connectionGrants.connectionId,
-          status: connectionGrants.status,
-          providerTenant: connectionGrants.providerTenant,
-        })
-        .from(connectionGrants)
-        .where(
-          scope.companyId
-            ? and(
-                eq(connectionGrants.companyId, scope.companyId),
+  const companyIds = scope.companyId
+    ? [scope.companyId]
+    : (
+        await db
+          .selectDistinct({ companyId: toolConnections.companyId })
+          .from(toolConnections)
+          .where(eq(toolConnections.authKind, "oauth"))
+          .orderBy(asc(toolConnections.companyId))
+      ).map((row) => row.companyId);
+
+  const queued: Array<{ companyId: string; secretId: string; version: number }> = [];
+  for (const companyId of companyIds) {
+    // Acquire the per-company secret-mutation lock before opening the
+    // transaction so broker cleanup serializes with `deleteCompany` (and OAuth
+    // reconnect/refresh), preventing a `company_secrets` FOR SHARE vs
+    // `google_pending_revocations` insert deadlock (40P01).
+    const companyQueued = await withAccountHomeSecretMutationLock(undefined, companyId, () =>
+      db.transaction(async (tx) => {
+        const connections = await tx
+          .select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
+          .from(toolConnections)
+          .where(and(eq(toolConnections.authKind, "oauth"), eq(toolConnections.companyId, companyId)))
+          .orderBy(asc(toolConnections.id));
+        if (connections.length === 0) return [];
+
+        const entries = await queueCompanyGoogleRevocations(
+          tx as unknown as Db,
+          companyId,
+          "instance_removed",
+          new Date(),
+          { brokerIds: scope.brokerIds },
+        );
+        const managedConnections = connections.filter((connection) =>
+          isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy),
+        );
+        const grantsByConnection = new Map<
+          string,
+          Array<{
+            status: string;
+            providerTenant: (typeof connectionGrants.$inferSelect)["providerTenant"];
+          }>
+        >();
+        if (scope.brokerIds && managedConnections.length > 0) {
+          const connectionIds = managedConnections.map((connection) => connection.id);
+          const grantRows = await tx
+            .select({
+              companyId: connectionGrants.companyId,
+              connectionId: connectionGrants.connectionId,
+              status: connectionGrants.status,
+              providerTenant: connectionGrants.providerTenant,
+            })
+            .from(connectionGrants)
+            .where(
+              and(
+                eq(connectionGrants.companyId, companyId),
                 inUuidArray(connectionGrants.connectionId, connectionIds),
-              )
-            : inUuidArray(connectionGrants.connectionId, connectionIds),
-        )
-        .orderBy(asc(connectionGrants.id))
-        .for("share");
-      for (const row of grantRows) {
-        const key = `${row.companyId}:${row.connectionId}`;
-        let list = grantsByConnection.get(key);
-        if (!list) {
-          list = [];
-          grantsByConnection.set(key, list);
+              ),
+            )
+            .orderBy(asc(connectionGrants.id))
+            .for("share");
+          for (const row of grantRows) {
+            const key = `${row.companyId}:${row.connectionId}`;
+            let list = grantsByConnection.get(key);
+            if (!list) {
+              list = [];
+              grantsByConnection.set(key, list);
+            }
+            list.push({ status: row.status, providerTenant: row.providerTenant });
+          }
         }
-        list.push({ status: row.status, providerTenant: row.providerTenant });
-      }
-    }
-    for (const connection of managedConnections) {
-      if (scope.brokerIds) {
-        const grants = grantsByConnection.get(`${connection.companyId}:${connection.id}`) ?? [];
-        const grantBrokerId = (grant: { providerTenant?: { oauth?: { brokerId?: unknown } | null } | null }) => {
-          const raw = grant.providerTenant?.oauth?.brokerId;
-          return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
-        };
-        const hasActiveOtherBrokerGrant = grants.some(
-          (grant) => grant.status === "active" && !scope.brokerIds!.includes(grantBrokerId(grant)),
-        );
-        const hasMatchingBrokerGrant = grants.some(
-          (grant) => scope.brokerIds!.includes(grantBrokerId(grant)),
-        );
-        const allowGrantlessManagedCleanup = grants.length === 0 && scope.brokerIds.includes(LEGACY_OAUTH_BROKER_ID);
-        if (hasActiveOtherBrokerGrant || (!hasMatchingBrokerGrant && !allowGrantlessManagedCleanup)) {
-          continue;
+        for (const connection of managedConnections) {
+          if (scope.brokerIds) {
+            const grants = grantsByConnection.get(`${connection.companyId}:${connection.id}`) ?? [];
+            const grantBrokerId = (grant: { providerTenant?: { oauth?: { brokerId?: unknown } | null } | null }) => {
+              const raw = grant.providerTenant?.oauth?.brokerId;
+              return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
+            };
+            const hasActiveOtherBrokerGrant = grants.some(
+              (grant) => grant.status === "active" && !scope.brokerIds!.includes(grantBrokerId(grant)),
+            );
+            const hasMatchingBrokerGrant = grants.some(
+              (grant) => scope.brokerIds!.includes(grantBrokerId(grant)),
+            );
+            const allowGrantlessManagedCleanup = grants.length === 0 && scope.brokerIds.includes(LEGACY_OAUTH_BROKER_ID);
+            if (hasActiveOtherBrokerGrant || (!hasMatchingBrokerGrant && !allowGrantlessManagedCleanup)) {
+              continue;
+            }
+          }
+          await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "instance_removed");
         }
-      }
-      await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "instance_removed");
-    }
-    return all;
-  });
+        return entries.map((entry) => ({ companyId, ...entry }));
+      }),
+    );
+    queued.push(...companyQueued);
+  }
   let failedSecretDeletions = 0;
   for (const { companyId, secretId, version } of queued) {
     try {

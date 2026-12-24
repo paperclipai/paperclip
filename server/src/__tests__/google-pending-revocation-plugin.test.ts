@@ -17,6 +17,7 @@ import {
   userSecretDefinitions,
 } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   connectManagedGmail as connectManagedGmailFixture,
@@ -517,20 +518,22 @@ describeEmbeddedPostgres("OAuth broker plugin confirmed-removal Google cleanup",
       releaseReconnect = resolve;
     });
 
-    const reconnectTx = db.transaction(async (tx) => {
-      await tx.select({ id: connectionGrants.id }).from(connectionGrants)
-        .where(eq(connectionGrants.id, fixture.grant.id))
-        .for("update");
-      signalReconnectLocked();
-      await allowReconnectFinish;
-      await secretService(tx).rotate(refreshSecretId, { value: brokerBToken });
-      await tx.update(connectionGrants).set({
-        providerTenant: {
-          externalId: fixture.userId,
-          oauth: { strategy: "paperclip_cloud_connector", brokerId: brokerB },
-        },
-      }).where(eq(connectionGrants.id, fixture.grant.id));
-    });
+    const reconnectTx = withAccountHomeSecretMutationLock(undefined, fixture.company.id, () =>
+      db.transaction(async (tx) => {
+        await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+          .where(eq(connectionGrants.id, fixture.grant.id))
+          .for("update");
+        signalReconnectLocked();
+        await allowReconnectFinish;
+        await secretService(tx).rotate(refreshSecretId, { value: brokerBToken });
+        await tx.update(connectionGrants).set({
+          providerTenant: {
+            externalId: fixture.userId,
+            oauth: { strategy: "paperclip_cloud_connector", brokerId: brokerB },
+          },
+        }).where(eq(connectionGrants.id, fixture.grant.id));
+      }),
+    );
 
     await reconnectLocked;
 
