@@ -2537,7 +2537,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             },
             taskTx,
           );
-          if (taskEndpoint.ownerTeamId) {
+          if (taskEndpoint.ownerTeamId && !createRequiresReviewContainment) {
             const existingTeamGrant = await taskTx
               .select({ id: issueAccessGrants.id })
               .from(issueAccessGrants)

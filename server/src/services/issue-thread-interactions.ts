@@ -24,9 +24,8 @@ import { bindQualityReview, requiredQualityReview } from "./required-quality-rev
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import {
-  assertLowTrustTaskCreationAllowed,
+  findStandardTrustAgentMembersForPrivateProject,
   findStandardTrustAgentReadersForIssue,
-  isAgentPositivelyLowTrust,
 } from "./low-trust-privacy.js";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
@@ -66,8 +65,6 @@ import {
   issueThreadInteractions,
   issueThreadInteractionIdempotencyKeys,
   issues,
-  projectAccessMembers,
-  projects,
   toolActionRequests,
   toolOauthStates,
   workspaceOperations,
@@ -6401,28 +6398,111 @@ export function issueThreadInteractionService(
                 .filter((id): id is string => Boolean(id)),
             ),
           ];
-          if (distinctAssigneeIds.length > 0) {
-            const assigneeRows = await tx
-              .select({
-                id: agents.id,
-                companyId: agents.companyId,
-                permissions: agents.permissions,
-              })
-              .from(agents)
-              .where(
-                and(
-                  eq(agents.companyId, issue.companyId),
-                  inArray(agents.id, distinctAssigneeIds),
-                ),
+          const uniqueParentIds = [
+            ...new Set(
+              orderedTasks
+                .filter((task) => !task.parentClientKey)
+                .map((task) => {
+                  const proposed =
+                    task.parentId ??
+                    interaction.payload.defaultParentId ??
+                    (sourceConversation ? null : issue.id);
+                  return proposed === sourceConversation?.id ? null : proposed;
+                })
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const uniqueProjectIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => task.projectId ?? issue.projectId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const [assigneeRows, parentRows, projectReaderLists] = await Promise.all([
+            distinctAssigneeIds.length > 0
+              ? tx
+                  .select({
+                    id: agents.id,
+                    companyId: agents.companyId,
+                    permissions: agents.permissions,
+                  })
+                  .from(agents)
+                  .where(
+                    and(
+                      eq(agents.companyId, issue.companyId),
+                      inArray(agents.id, distinctAssigneeIds),
+                    ),
+                  )
+              : Promise.resolve([]),
+            uniqueParentIds.length > 0
+              ? tx
+                  .select({
+                    id: issues.id,
+                    companyId: issues.companyId,
+                    visibility: issues.visibility,
+                    privacyRootIssueId: issues.privacyRootIssueId,
+                    privacyParentIssueId: issues.privacyParentIssueId,
+                    assigneeAgentId: issues.assigneeAgentId,
+                    projectId: issues.projectId,
+                    channelId: issues.channelId,
+                  })
+                  .from(issues)
+                  .where(and(eq(issues.companyId, issue.companyId), inArray(issues.id, uniqueParentIds)))
+              : Promise.resolve([]),
+            Promise.all(
+              uniqueProjectIds.map((projectId) =>
+                findStandardTrustAgentMembersForPrivateProject(tx, issue.companyId, projectId),
+              ),
+            ),
+          ]);
+          for (const assigneeAgent of assigneeRows) {
+            const assigneeTrust = resolveCoreTrustPreset({
+              companyId: issue.companyId,
+              agent: assigneeAgent,
+            });
+            if (assigneeTrust.kind === "low_trust_review") {
+              lowTrustAssigneeIds.add(assigneeAgent.id);
+            }
+          }
+          const proposerExcludeAgentId =
+            proposerAgentId && !lowTrustAssigneeIds.has(proposerAgentId)
+              ? await (async () => {
+                  const [row] = await tx
+                    .select({ companyId: agents.companyId, permissions: agents.permissions })
+                    .from(agents)
+                    .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+                    .limit(1);
+                  const trust = row ? resolveCoreTrustPreset({ companyId: issue.companyId, agent: row }) : null;
+                  return trust?.kind === "low_trust_review" ? null : proposerAgentId;
+                })()
+              : null;
+          if (
+            projectReaderLists.some((readers) =>
+              readers.some((agentId) => agentId !== proposerExcludeAgentId),
+            )
+          ) {
+            throw forbidden(
+              "Low-trust suggested tasks cannot be created in a private project readable by standard-trust agents",
+              { code: "low_trust_mixed_trust_write_blocked" },
+            );
+          }
+          const privateParents = parentRows.filter(
+            (parentRow) => parentRow.visibility === "private" || parentRow.privacyRootIssueId !== null,
+          );
+          if (privateParents.length > 0) {
+            const parentReaderLists = await Promise.all(
+              privateParents.map((parentRow) =>
+                findStandardTrustAgentReadersForIssue(tx, issue.companyId, parentRow, {
+                  excludeAgentId: proposerExcludeAgentId,
+                }),
+              ),
+            );
+            if (parentReaderLists.some((readers) => readers.length > 0)) {
+              throw forbidden(
+                "Low-trust suggested tasks cannot be created under a private parent readable by standard-trust agents",
+                { code: "low_trust_mixed_trust_write_blocked" },
               );
-            for (const assigneeAgent of assigneeRows) {
-              const assigneeTrust = resolveCoreTrustPreset({
-                companyId: issue.companyId,
-                agent: assigneeAgent,
-              });
-              if (assigneeTrust.kind === "low_trust_review") {
-                lowTrustAssigneeIds.add(assigneeAgent.id);
-              }
             }
           }
         }
@@ -6451,74 +6531,6 @@ export function issueThreadInteractionService(
               }
             : rawAssignment;
           const effectiveProjectId = task.projectId ?? issue.projectId;
-          if (shouldQuarantineSuggestedTasks) {
-            if (proposerAgentId) {
-              await assertLowTrustTaskCreationAllowed(
-                tx as unknown as Db,
-                issue.companyId,
-                {
-                  assigneeAgentId: effectiveAssignment.assigneeAgentId ?? null,
-                  parentId: parentIssueId,
-                  projectId: effectiveProjectId ?? null,
-                },
-                {
-                  type: "agent",
-                  agentId: proposerAgentId,
-                  runId: interaction.sourceRunId ?? undefined,
-                },
-              );
-            } else {
-              if (parentIssueId) {
-                const [parentRow] = await tx
-                  .select({
-                    id: issues.id,
-                    companyId: issues.companyId,
-                    visibility: issues.visibility,
-                    privacyRootIssueId: issues.privacyRootIssueId,
-                    privacyParentIssueId: issues.privacyParentIssueId,
-                    assigneeAgentId: issues.assigneeAgentId,
-                    projectId: issues.projectId,
-                  })
-                  .from(issues)
-                  .where(and(eq(issues.id, parentIssueId), eq(issues.companyId, issue.companyId)))
-                  .limit(1);
-                if (parentRow && (parentRow.visibility === "private" || parentRow.privacyRootIssueId !== null)) {
-                  const readers = await findStandardTrustAgentReadersForIssue(tx, issue.companyId, parentRow);
-                  if (readers.length > 0) {
-                    throw forbidden("Low-trust suggested tasks cannot be created under a private parent readable by standard-trust agents", {
-                      code: "low_trust_mixed_trust_write_blocked",
-                    });
-                  }
-                }
-              }
-              if (effectiveProjectId) {
-                const [projectRow] = await tx
-                  .select({ id: projects.id, visibility: projects.visibility })
-                  .from(projects)
-                  .where(and(eq(projects.id, effectiveProjectId), eq(projects.companyId, issue.companyId)))
-                  .limit(1);
-                if (projectRow?.visibility === "private") {
-                  const memberRows = await tx
-                    .select({ subjectId: projectAccessMembers.subjectId })
-                    .from(projectAccessMembers)
-                    .where(
-                      and(
-                        eq(projectAccessMembers.companyId, issue.companyId),
-                        eq(projectAccessMembers.projectId, projectRow.id),
-                        eq(projectAccessMembers.subjectType, "agent"),
-                      ),
-                    );
-                  for (const member of memberRows) {
-                    if (!(await isAgentPositivelyLowTrust(tx, issue.companyId, member.subjectId))) {
-                      throw forbidden("Low-trust suggested tasks cannot be created in a private project readable by standard-trust agents", {
-                        code: "low_trust_mixed_trust_write_blocked",
-                      });
-                    }
-                  }
-                }
-              }
-            }
-          }
 
           const createInput = {
             title: task.title,
