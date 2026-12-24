@@ -56,6 +56,7 @@ import { BLOCKER_ATTENTION_MAX_NODES, issueService, preloadBlockerAttentionGraph
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
+  "recommend_routine_template",
   "propose_responsibility_bar",
   "propose_automation",
   "propose_dashboard_changes",

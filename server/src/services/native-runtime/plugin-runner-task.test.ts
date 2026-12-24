@@ -613,12 +613,14 @@ describe("plugin native Runner ownership", () => {
   });
 
   it.each([
-    { sessionStateAvailable: false, expectReadState: false, identityMismatch: false },
-    { sessionStateAvailable: true, expectReadState: true, identityMismatch: false },
-    { sessionStateAvailable: true, expectReadState: false, identityMismatch: true },
+    { sessionStateAvailable: false, readStateAvailable: true, identityMismatch: false },
+    { sessionStateAvailable: false, readStateAvailable: false, identityMismatch: false },
+    { sessionStateAvailable: false, readStateAvailable: true, identityMismatch: true },
+    { sessionStateAvailable: true, readStateAvailable: true, identityMismatch: false },
+    { sessionStateAvailable: true, readStateAvailable: true, identityMismatch: true },
   ] as const)(
-    "captures bounded status and redacted durable state diagnostics in completion stderr on unexpected post-auth stop (sessionStateAvailable=$sessionStateAvailable, identityMismatch=$identityMismatch)",
-    async ({ sessionStateAvailable, expectReadState, identityMismatch }) => {
+    "captures bounded status and redacted durable state diagnostics in completion stderr on unexpected post-auth stop (sessionStateAvailable=$sessionStateAvailable, readStateAvailable=$readStateAvailable, identityMismatch=$identityMismatch)",
+    async ({ sessionStateAvailable, readStateAvailable, identityMismatch }) => {
       const actualOutbound = await vi.importActual<typeof import("../../realtime/runner-prp-outbound.js")>("../../realtime/runner-prp-outbound.js");
       const { task } = provider();
       const perform = task.getMockImplementation()!;
@@ -628,6 +630,9 @@ describe("plugin native Runner ownership", () => {
           return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable };
         }
         if (operation.kind === "read_state" && crashed) {
+          if (!readStateAvailable) {
+            throw new Error("session state unavailable");
+          }
           return {
             kind: "state",
             taskId: "task",
@@ -635,9 +640,9 @@ describe("plugin native Runner ownership", () => {
               schema: "paperclip.runner.durable.state.v1",
               ...launchSpec().nativeRunner!.identity,
               ...(identityMismatch ? { runId: "foreign-run-id" } : {}),
-              lifecycle: "failed",
+              lifecycle: sessionStateAvailable ? "failed" : "ready",
               recoverableFailure: identityMismatch ? "foreign_failure" : "transport_reconnect_grace_exceeded",
-              diagnostics: [identityMismatch ? "foreign-diagnostic" : "runnerd panicked: Authorization: Bearer secret-token-value"],
+              diagnostics: [identityMismatch ? "foreign-diagnostic" : "runner stopped after an error: Authorization: Bearer secret-token-value"],
               outbox: [],
             },
           };
@@ -684,11 +689,14 @@ describe("plugin native Runner ownership", () => {
           expect(result.stderr).toContain("durableState=identity_mismatch");
           expect(result.stderr).not.toContain("foreign_failure");
           expect(result.stderr).not.toContain("foreign-diagnostic");
-        } else if (expectReadState) {
-          expect(result.stderr).toContain("lifecycle=failed");
+        } else if (readStateAvailable) {
+          expect(result.stderr).toContain(`lifecycle=${sessionStateAvailable ? "failed" : "ready"}`);
           expect(result.stderr).toContain("transport_reconnect_grace_exceeded");
-          expect(result.stderr).toContain("runnerd panicked:");
+          expect(result.stderr).toContain("runner stopped after an error:");
           expect(result.stderr).not.toContain("secret-token-value");
+        } else {
+          expect(result.stderr).not.toContain("durableState=read_failed");
+          expect(result.stderr).not.toContain("runner stopped after an error:");
         }
       } finally {
         sockets.create = null;
@@ -1796,10 +1804,47 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
 
-  it("throws structured process_not_running without reading state when sessionStateAvailable is false", async () => {
+  it("captures redacted runner-state.json diagnostics on reattachment when sessionStateAvailable is false after a mid-turn exit", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+      }
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "task",
+          state: {
+            schema: "paperclip.runner.durable.state.v1",
+            ...requirements.identity,
+            lifecycle: "ready",
+            diagnostics: ["runner stopped after an error: Codex provider failed: Authorization: Bearer top-secret"],
+            outbox: [],
+          },
+        };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerLifecycle: "ready",
+      runnerSettled: true,
+      runnerDiagnostics: ["runner stopped after an error: Codex provider failed: Authorization: ***REDACTED***"],
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=false\ndurableState=read",
+    });
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+  });
+
+  it("throws structured process_not_running with durableState=not_retained when sessionStateAvailable is false and read_state is unavailable", async () => {
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
         return { kind: "status", taskId: "task", phase: "failed", executionStopped: true, sessionStateAvailable: false };
+      }
+      if (operation.kind === "read_state") {
+        throw new Error("session state unavailable");
       }
       throw new Error(`unexpected operation: ${operation.kind}`);
     });
@@ -1811,13 +1856,44 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       reason: "process_not_running",
       runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=unreported\nsessionStateAvailable=false\ndurableState=not_retained",
     });
-    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+  });
+
+  it("bounds stalled read_state diagnostics on reattachment with the short 1500ms timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+        }
+        if (operation.kind === "read_state") {
+          return new Promise(() => {});
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+      await vi.advanceTimersByTimeAsync(1_500);
+      const caught = await pending;
+      expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+      expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=false\ndurableState=not_retained",
+      });
+      expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("records the provider's exit code when a Runner killed mid-turn left no saved state", async () => {
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
         return { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true };
+      }
+      if (operation.kind === "read_state") {
+        throw new Error("session state unavailable");
       }
       throw new Error(`unexpected operation: ${operation.kind}`);
     });
@@ -1828,7 +1904,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       reason: "process_not_running",
       runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=137\nsessionStateAvailable=unreported\ndurableState=not_retained",
     });
-    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
 
   it("still throws process_not_running when best-effort read_state fails or mismatches identity", async () => {

@@ -320,23 +320,23 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
     <div className="border-b border-border px-4 pb-3">
-      <Suspense fallback={null}>
+      <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-9" />}>
         <CompanySettingsNav />
       </Suspense>
     </div>
   ) : isAgentChatRoute ? (
     <AgentConversationsSidebar mobileSwitcher />
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AgentContextualMobileNav agentRef={agentId} />
     </Suspense>
   ) : appDetailApplicationId ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
     </Suspense>
   ) : appsRouteHasRail(companyPathSegments, showAppsDeveloperTabs)
     && appsRouteHasMobileNav(location.pathname, showAppsDeveloperTabs) ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AppsMobileNav />
     </Suspense>
   ) : null;
