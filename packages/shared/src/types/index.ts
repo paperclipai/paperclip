@@ -37,19 +37,6 @@ export type {
   InteractionResolverKindGovernance,
 } from "./company.js";
 export type {
-  GenerateSummarySlotRequest,
-  GenerateSummarySlotResponse,
-  GetSummarySlotResponse,
-  ListSummarySlotRevisionsResponse,
-  SummarySlot,
-  SummarySlotDocument,
-  SummarySlotIssueRef,
-  SummarySlotRevision,
-  SummarySlotScopeSelector,
-  WriteSummarySlotRequest,
-  WriteSummarySlotResponse,
-} from "./summary-slot.js";
-export type {
   AttentionAudience,
   AttentionAudienceKind,
   AttentionAudienceReason,
@@ -135,6 +122,8 @@ export type {
 export { DECISION_TRAINING_RETENTION_POLICY } from "./decision-training.js";
 export type {
   Environment,
+  EnvironmentAccessMember,
+  EnvironmentAccessSubjectType,
   EnvironmentDeleteBlastRadius,
   EnvironmentDeleteReusableLeaseHolder,
   EnvironmentDeleteBlockedReason,
@@ -148,6 +137,7 @@ export type {
   SandboxEnvironmentProvider,
   SshEnvironmentConfig,
 } from "./environment.js";
+export { ENVIRONMENT_ACCESS_SUBJECT_TYPES } from "./environment.js";
 export type {
   FeedbackVote,
   FeedbackDataSharingPreference,
@@ -170,12 +160,6 @@ export type {
   ManagedSettingMetadata,
   BackupRetentionPolicy,
 } from "./instance.js";
-export type {
-  SmokeRunStatus,
-  SmokeRunStepPath,
-  SmokeRunStepStatus,
-  SmokeRunTrigger,
-} from "./smoke-lab.js";
 export {
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,
@@ -776,6 +760,10 @@ export type {
   IssueSubtreeDiagnosticEdge,
   IssueSubtreeDiagnosticsResponse,
   IssueVisibility,
+  IssuePrivacyLowTrustAssignee,
+  IssuePrivacyDescendantLowTrustAssignee,
+  IssuePrivacyReferencedPrivateIssue,
+  IssuePrivacyLinkedRestrictedDatabase,
   IssuePrivacyConstraints,
   IssueAccessGrant,
   IssueAccessGrantAgentVisibility,
@@ -1258,4 +1246,11 @@ export * from "./agent-lifecycle.js";
 
 export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES } from "./project.js";
+export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./issue.js";
+export {
+  TOOL_CONNECTION_INSTALL_TARGET_TYPES,
+  CONNECTION_GRANT_KINDS,
+  CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
+} from "./tool-access.js";
 export * from "./records.js";

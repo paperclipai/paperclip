@@ -109,7 +109,7 @@ export function cloudInferenceRoutes(
         | { event: "onboarding_exposure"; surface: "onboarding_wizard" | "onboarding_seed" }
         | { event: "modal_shown"; trialAgentCount: number; gateReason?: "exhausted" | "work_requires_model" };
       if (body.event === "onboarding_exposure") {
-        const effective = await controller.resolveOnboardingConfig(db);
+        const effective = await controller.resolveOnboardingConfig(db, { companyId });
         trackCloudTrialExposure({
           surface: body.surface,
           userId: actor.actorId,

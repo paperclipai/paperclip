@@ -7,14 +7,19 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, companies, createDb } from "@paperclipai/db";
 import { createApp } from "../app.js";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
+import {
+  registerDbPluginWorkerManager,
+  unregisterDbPluginWorkerManager,
+} from "../services/plugin-worker-registry.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { seedTrialInferencePluginFixture } from "./helpers/trial-inference-plugin-fixture.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -29,6 +34,7 @@ describePostgres("cloud inference internal proxy middleware order", () => {
   let upstream: Server;
   let upstreamUrl: string;
   let seenUpstreamAuth: string | undefined;
+  let cleanupPlugin: (() => Promise<void>) | undefined;
   const savedEnv: Record<string, string | undefined> = {};
 
   beforeAll(async () => {
@@ -37,11 +43,6 @@ describePostgres("cloud inference internal proxy middleware order", () => {
     directory = await mkdtemp(join(tmpdir(), "cloud-trial-proxy-order-storage-"));
 
     upstream = createServer((req, res) => {
-      if (req.url === "/v1/key") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: { usage: 0.01, limit: 1.0 } }));
-        return;
-      }
       if (req.url === "/v1/chat/completions") {
         seenUpstreamAuth = req.headers.authorization;
         res.writeHead(200, { "content-type": "application/json" });
@@ -59,15 +60,6 @@ describePostgres("cloud inference internal proxy middleware order", () => {
     const addr = upstream.address();
     if (!addr || typeof addr === "string") throw new Error("No upstream address");
     upstreamUrl = `http://127.0.0.1:${addr.port}/v1`;
-
-    for (const [key, value] of Object.entries({
-      PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-      PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-middleware-order-secret",
-      PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: upstreamUrl,
-    })) {
-      savedEnv[key] = process.env[key];
-      process.env[key] = value;
-    }
   }, 120_000);
 
   afterAll(async () => {
@@ -75,6 +67,8 @@ describePostgres("cloud inference internal proxy middleware order", () => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    unregisterDbPluginWorkerManager(db);
+    await cleanupPlugin?.();
     await new Promise<void>((resolve) => upstream?.close(() => resolve()));
     await db?.$client.end();
     await database?.cleanup();
@@ -82,7 +76,6 @@ describePostgres("cloud inference internal proxy middleware order", () => {
   });
 
   it("mounts /api/internal/cloud-inference before actorMiddleware so pctrial_ Bearer tokens are not rejected as agent tokens", async () => {
-    await instanceSettingsService(db).updateExperimental({ enableCloudTrialInference: true });
     const companyId = randomUUID();
     const agentId = randomUUID();
     await db.insert(companies).values({
@@ -112,6 +105,18 @@ describePostgres("cloud inference internal proxy middleware order", () => {
       decisionServiceOptions: { wakeOriginAgent: async () => null },
     });
     await app.locals.bundledPluginsStartup;
+    // Seed the fixture plugin and bind its worker manager after createApp's plugin-loader finishes.
+    const pluginFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: "sk-or-v1-middleware-order-secret",
+      baseUrl: upstreamUrl,
+    });
+    cleanupPlugin = pluginFixture.cleanup;
+    savedEnv.PAPERCLIP_MANAGED_CONFIG = process.env.PAPERCLIP_MANAGED_CONFIG;
+    savedEnv[BUNDLED_CATALOG_ROOT_ENV_VAR] = process.env[BUNDLED_CATALOG_ROOT_ENV_VAR];
+    process.env.PAPERCLIP_MANAGED_CONFIG = pluginFixture.managedConfig;
+    process.env[BUNDLED_CATALOG_ROOT_ENV_VAR] = pluginFixture.catalogRoot;
+    registerDbPluginWorkerManager(db, pluginFixture.workerManager);
+
     const server = app.listen(0, "127.0.0.1");
     try {
       await new Promise<void>((resolve) => server.once("listening", resolve));
@@ -133,7 +138,7 @@ describePostgres("cloud inference internal proxy middleware order", () => {
       expect(unknownBody.error?.code).toBe("proxy_token_not_found_on_instance");
       expect(unknownBody.error?.message).not.toContain("Agent token did not verify");
 
-      // 2. Valid active pctrial_ token proxies cleanly to upstream OpenRouter with server-held key
+      // 2. Valid active pctrial_ token proxies cleanly to upstream OpenRouter with plugin-resolved key
       const runtime = await getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
         companyId,
         agentId,

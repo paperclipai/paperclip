@@ -147,6 +147,9 @@ function registerModuleMocks() {
       const membership = req.actor.onBehalfOfMemberships?.find((item) => item.companyId === companyId && item.status === "active");
       return membership ? { userId: req.actor.onBehalfOfUserId, role: membership.membershipRole ?? null } : null;
     },
+    resolveAgentRequestTrust: async () => ({ kind: "standard" as const }),
+    isRoutineReadableByRequest: async () => true,
+    assertAgentCanMutateRoutines: async () => undefined,
   }));
 
   vi.doMock("@paperclipai/shared/telemetry", () => ({

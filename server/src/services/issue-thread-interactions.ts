@@ -3,7 +3,6 @@ import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { resolveNewTaskParent } from "./issue-hierarchy.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merged-pr-confirmation-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
@@ -225,6 +224,7 @@ type InteractionActor = {
   runId?: string | null;
   userId?: string | null;
   systemId?: string | null;
+  source?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy
     | IssueThreadInteractionResolverRestriction
@@ -240,11 +240,19 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
     operation: "edit", issueId: issue.id, lock: true });
   await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
     operation: "comment", issueId: issue.id, texts, lock: true });
-  if (!actor.agentId || !actor.runId) return;
+  const runId = actor.runId ?? (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.runId : null);
+  if (!actor.agentId || !runId) return;
   // Keep the same issue -> run lock order as task mutation and checkout.
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
-  await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
+  const source =
+    actor.source ??
+    (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.source : null);
+  await assertAgentRunWriteAllowed(tx, issue.companyId, {
+    agentId: actor.agentId,
+    runId,
+    source,
+  });
 }
 
 type CreateInteractionOptions = {
@@ -1003,7 +1011,6 @@ function interactionForCommentSupersession(row: IssueThreadInteractionRow) {
 
 async function touchIssue(db: IssueTouchDb, issueId: string, companyId: string) {
   await db.transaction(async tx => {
-    await notifyStatusCardIssueChange(tx, companyId);
     await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issueId));
   });
 }

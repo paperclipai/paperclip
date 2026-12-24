@@ -43,9 +43,6 @@ vi.mock("@/hooks/useChatConnectorsEnabled", () => ({
   useChatConnectorsEnabled: () => ({ enabled: false }),
   chatProviderVisible: () => true,
 }));
-vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({
-  useMemoryConnectorsEnabled: () => ({ loaded: true, enabled: false }),
-}));
 vi.mock("@/hooks/useConnectorAvailability", () => ({
   useConnectorAvailability: () => ({ loaded: true, failed: false, enabled: () => true }),
 }));
@@ -64,8 +61,6 @@ vi.mock("@/api/tools", () => ({
     startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
     putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
     getConnection: (...args: unknown[]) => fixture.getConnection(...args),
-    getCloudConnectorEnrollment: vi.fn(),
-    startCloudConnectorEnrollment: vi.fn(),
   },
 }));
 vi.mock("@/api/agents", () => ({

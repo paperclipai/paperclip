@@ -52,6 +52,18 @@ describe("instance experimental settings validators", () => {
     expect(patchInstanceExperimentalSettingsSchema.parse({ enableGitHubReviewBots: false })).toEqual({ enableGitHubReviewBots: false });
     expect(patchInstanceExperimentalSettingsSchema.parse({ enableGitHubReviewBots: true })).toEqual({ enableGitHubReviewBots: true });
   });
+  it("defaults the retired Dreamdata and memory connector compatibility keys on and accepts explicit patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableDreamdataConnector).toBe(true);
+    expect(instanceExperimentalSettingsSchema.parse({}).enableMemoryConnectors).toBe(true);
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDreamdataConnector: false, enableMemoryConnectors: false })).toEqual({
+      enableDreamdataConnector: false,
+      enableMemoryConnectors: false,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDreamdataConnector: true, enableMemoryConnectors: true })).toEqual({
+      enableDreamdataConnector: true,
+      enableMemoryConnectors: true,
+    });
+  });
   it("defaults chat connectors off independently of Apps and accepts only explicit boolean patches", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableChatConnectors).toBe(false);
     expect(instanceExperimentalSettingsSchema.parse({ enableApps: true }).enableChatConnectors).toBe(false);
@@ -61,11 +73,24 @@ describe("instance experimental settings validators", () => {
       .toEqual({ enableChatConnectors: false });
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableChatConnectors: "true" }).success).toBe(false);
   });
-  it("defaults the streamlined UI on and accepts an explicit patch", () => {
+  it("defaults Microsoft Teams Bot off independently of Chat connectors and accepts only explicit boolean patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableMicrosoftTeamsBot).toBe(false);
+    expect(instanceExperimentalSettingsSchema.parse({ enableChatConnectors: true }).enableMicrosoftTeamsBot).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableMicrosoftTeamsBot");
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMicrosoftTeamsBot: true }))
+      .toEqual({ enableMicrosoftTeamsBot: true });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableMicrosoftTeamsBot: false }))
+      .toEqual({ enableMicrosoftTeamsBot: false });
+    expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableMicrosoftTeamsBot: "true" }).success).toBe(false);
+  });
+  it("defaults the retired streamlined UI compatibility key on and accepts explicit patches", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableStreamlinedUi).toBe(true);
     expect(
       patchInstanceExperimentalSettingsSchema.parse({ enableStreamlinedUi: false }),
     ).toEqual({ enableStreamlinedUi: false });
+    expect(
+      patchInstanceExperimentalSettingsSchema.parse({ enableStreamlinedUi: true }),
+    ).toEqual({ enableStreamlinedUi: true });
   });
 
   it("defaults the server info debug view off", () => {
@@ -87,6 +112,7 @@ describe("instance experimental settings validators", () => {
         enableTaskWatchdogs: false,
         enableIssueGraphLivenessAutoRecovery: true,
         issueGraphLivenessAutoRecoveryLookbackHours: 24,
+        enableFirstTaskPlanProposal: true,
       }),
     ).toEqual({});
   });

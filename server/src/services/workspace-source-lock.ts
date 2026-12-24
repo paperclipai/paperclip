@@ -8,7 +8,7 @@ import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import {
   createSessionAdvisoryLockTracker,
-  isTransactionPooledDb,
+  isDedicatedLockConnectionPooled,
   registerSessionAdvisoryLockTracker,
   unregisterSessionAdvisoryLockTracker,
   withReservedSessionConnection,
@@ -214,7 +214,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     await acquire(held, !onlyProjectKeys || alreadyHasProject);
     return action(held.transaction);
   }
-  if (isTransactionPooledDb(db)) {
+  if (isDedicatedLockConnectionPooled(db)) {
     return withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
       const scope: SourceLockScope = { db, companyId: input.companyId, transaction, keys: new Set<string>(), active: true };
       try {

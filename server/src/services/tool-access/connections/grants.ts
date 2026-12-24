@@ -9,11 +9,12 @@ import { toConnectionGrant } from "./projection.js";
 import { actorBinding } from "../actor.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
-import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, authUsers, companyMemberships, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
+import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, authUsers, companyMemberships, teams, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
+import { getActorTeamIds } from "../../authorization-read-scope.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { createManagedGoogleAccessRemoval } from "./google-access-removal.js";
 import { createAntigravitySignInRemoval } from "../../antigravity-access-removal.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
@@ -31,6 +32,32 @@ type GrantDependencies = {
   currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   secrets: Pick<ReturnType<typeof secretService>, "remove">;
 };
+
+export async function canActorAccessTeamGrant(
+  db: Pick<Db, "select">,
+  companyId: string,
+  teamId: string,
+  actor?: ActorInfo,
+): Promise<boolean> {
+  if (!actor || actor.actorType === "system") return true;
+  if (actor.actorType === "user") {
+    if (!actor.actorId) return false;
+    const userTeamIds = await getActorTeamIds(db, companyId, "user", actor.actorId);
+    return userTeamIds.includes(teamId);
+  }
+  if (actor.actorType === "agent") {
+    if (!actor.actorId) return false;
+    const agentTeamIds = await getActorTeamIds(db, companyId, "agent", actor.actorId);
+    if (!agentTeamIds.includes(teamId)) return false;
+    const responsibleUserId = connectionActorUserId(actor);
+    if (responsibleUserId) {
+      const userTeamIds = await getActorTeamIds(db, companyId, "user", responsibleUserId);
+      if (!userTeamIds.includes(teamId)) return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 export async function readConnectionGrantRows(
   db: Db,
@@ -100,6 +127,7 @@ export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretR
       idOrUid: string,
       companyId?: string,
       existingConnection?: typeof toolConnections.$inferSelect,
+      actor?: ActorInfo,
     ) => {
       const connection =
         existingConnection
@@ -107,7 +135,22 @@ export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretR
         && (companyId === undefined || existingConnection.companyId === companyId)
           ? existingConnection
           : await getConnectionRow(idOrUid, companyId);
-      const grants = await readConnectionGrantRows(db, connection.companyId, connection.id);
+      const allGrants = await readConnectionGrantRows(db, connection.companyId, connection.id);
+      if (!actor || actor.actorType === "system") {
+        return {
+          connection: { id: connection.id, uid: connection.uid },
+          grants: allGrants,
+        };
+      }
+      const grants: typeof allGrants = [];
+      for (const grant of allGrants) {
+        if (grant.kind === "team" && grant.subjectTeamId) {
+          if (!(await canActorAccessTeamGrant(db, connection.companyId, grant.subjectTeamId, actor))) {
+            continue;
+          }
+        }
+        grants.push(grant);
+      }
       return {
         connection: { id: connection.id, uid: connection.uid },
         grants,
@@ -165,6 +208,9 @@ replaceConnectionGrantMembers: async (
       grantId: string,
       memberUserIds: string[],
       actor?: ActorInfo,
+      options?: {
+        members?: Array<{ subjectType: "user" | "agent" | "team"; subjectId: string }>;
+      },
     ) => {
       await actor?.managementContext?.reauthorize();
       const connection = await getConnectionRow(idOrUid);
@@ -180,14 +226,36 @@ replaceConnectionGrantMembers: async (
         )
         .limit(1);
       if (!grant) throw notFound("Connection grant not found");
+      if (grant.kind === "team" && grant.subjectTeamId) {
+        if (!(await canActorAccessTeamGrant(db, connection.companyId, grant.subjectTeamId, actor))) {
+          throw notFound("Connection grant not found");
+        }
+      }
       if (grant.kind !== "organization") {
         throw badRequest(
-          "Only an organization identity has an audience; a personal identity belongs to its owner",
+          "Only an organization identity has an audience; a personal or team identity belongs to its owner",
         );
       }
-      const requested = [
-        ...new Set(memberUserIds.map((id) => id.trim()).filter(Boolean)),
-      ];
+      const requestedMembers = options?.members
+        ? [...new Map(
+            options.members
+              .map((m) => ({ subjectType: m.subjectType, subjectId: m.subjectId.trim() }))
+              .filter((m) => m.subjectId.length > 0)
+              .map((m) => [`${m.subjectType}:${m.subjectId}`, m]),
+          ).values()]
+        : [...new Set(memberUserIds.map((id) => id.trim()).filter(Boolean))].map((subjectId) => ({
+            subjectType: "user" as const,
+            subjectId,
+          }));
+      const requestedUserIds = requestedMembers
+        .filter((m) => m.subjectType === "user")
+        .map((m) => m.subjectId);
+      const requestedAgentIds = requestedMembers
+        .filter((m) => m.subjectType === "agent")
+        .map((m) => m.subjectId);
+      const requestedTeamIds = requestedMembers
+        .filter((m) => m.subjectType === "team")
+        .map((m) => m.subjectId);
       const binding = actorBinding(actor);
       const members = await db.transaction(async (tx) => {
         if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
@@ -202,14 +270,13 @@ replaceConnectionGrantMembers: async (
             and(
               eq(connectionGrantMembers.companyId, connection.companyId),
               eq(connectionGrantMembers.grantId, grant.id),
-              eq(connectionGrantMembers.subjectType, "user"),
             ),
           );
         const existingUserIds = [
-          ...new Set(existingAudience.map((row) => row.subjectId)),
+          ...new Set(existingAudience.filter((row) => row.subjectType === "user").map((row) => row.subjectId)),
         ];
         const membershipUserIds = [
-          ...new Set([...existingUserIds, ...requested]),
+          ...new Set([...existingUserIds, ...requestedUserIds]),
         ];
         if (membershipUserIds.length > 0) {
           // Membership suspension/archive/removal takes the same row lock before
@@ -236,7 +303,7 @@ replaceConnectionGrantMembers: async (
               .filter((row) => row.status === "active")
               .map((row) => row.principalId),
           );
-          const unknown = requested.filter((id) => !active.has(id));
+          const unknown = requestedUserIds.filter((id) => !active.has(id));
           if (unknown.length > 0) {
             throw unprocessable(
               "Every audience member must be an active member of this company",
@@ -249,7 +316,7 @@ replaceConnectionGrantMembers: async (
           const inactiveExisting = existingUserIds.filter(
             (id) => !active.has(id),
           );
-          if (requested.length === 0 && inactiveExisting.length > 0) {
+          if (requestedMembers.length === 0 && inactiveExisting.length > 0) {
             throw conflict(
               "Replace inactive audience members before widening access to the whole company",
               {
@@ -257,6 +324,34 @@ replaceConnectionGrantMembers: async (
                 inactiveUserIds: inactiveExisting,
               },
             );
+          }
+        }
+        if (requestedAgentIds.length > 0) {
+          const validAgents = await tx
+            .select({ id: agents.id })
+            .from(agents)
+            .where(and(eq(agents.companyId, connection.companyId), inArray(agents.id, requestedAgentIds)));
+          const validAgentSet = new Set(validAgents.map((row) => row.id));
+          const unknownAgents = requestedAgentIds.filter((id) => !validAgentSet.has(id));
+          if (unknownAgents.length > 0) {
+            throw unprocessable("Every audience agent must belong to this company", {
+              code: "audience_agent_not_in_company",
+              unknownAgentIds: unknownAgents,
+            });
+          }
+        }
+        if (requestedTeamIds.length > 0) {
+          const validTeams = await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(and(eq(teams.companyId, connection.companyId), inArray(teams.id, requestedTeamIds), isNull(teams.archivedAt)));
+          const validTeamSet = new Set(validTeams.map((row) => row.id));
+          const unknownTeams = requestedTeamIds.filter((id) => !validTeamSet.has(id));
+          if (unknownTeams.length > 0) {
+            throw unprocessable("Every audience team must be an active team of this company", {
+              code: "audience_team_not_in_company",
+              unknownTeamIds: unknownTeams,
+            });
           }
         }
         await tx
@@ -270,8 +365,11 @@ replaceConnectionGrantMembers: async (
             ),
           )
           .for("update");
-        const existingUserSet = new Set(existingUserIds);
-        if (requested.length === existingUserSet.size && requested.every(id => existingUserSet.has(id))) return existingAudience;
+        const existingKeySet = new Set(existingAudience.map((row) => `${row.subjectType}:${row.subjectId}`));
+        if (
+          requestedMembers.length === existingKeySet.size
+          && requestedMembers.every((m) => existingKeySet.has(`${m.subjectType}:${m.subjectId}`))
+        ) return existingAudience;
         await tx
           .delete(connectionGrantMembers)
           .where(
@@ -281,16 +379,16 @@ replaceConnectionGrantMembers: async (
             ),
           );
         const inserted =
-          requested.length === 0
+          requestedMembers.length === 0
             ? []
             : await tx
                 .insert(connectionGrantMembers)
                 .values(
-                  requested.map((subjectId) => ({
+                  requestedMembers.map((member) => ({
                     companyId: connection.companyId,
                     grantId: grant.id,
-                    subjectType: "user" as const,
-                    subjectId,
+                    subjectType: member.subjectType,
+                    subjectId: member.subjectId,
                   })),
                 )
                 .returning();
@@ -311,7 +409,9 @@ replaceConnectionGrantMembers: async (
         details: {
           grantId: grant.id,
           memberCount: members.length,
-          memberUserIds: requested,
+          memberUserIds: requestedUserIds,
+          ...(requestedAgentIds.length > 0 ? { memberAgentIds: requestedAgentIds } : {}),
+          ...(requestedTeamIds.length > 0 ? { memberTeamIds: requestedTeamIds } : {}),
         },
       });
       return { ...toConnectionGrant(grant), members };
@@ -352,7 +452,7 @@ replaceConnectionGrantMembers: async (
           );
         }
 
-        const [grant] = await tx
+        const [rawGrant] = await tx
           .select()
           .from(connectionGrants)
           .where(
@@ -360,13 +460,26 @@ replaceConnectionGrantMembers: async (
               eq(connectionGrants.id, grantId),
               eq(connectionGrants.companyId, connection.companyId),
               eq(connectionGrants.connectionId, connection.id),
-              eq(connectionGrants.kind, "user"),
-              eq(connectionGrants.subjectUserId, ownerUserId),
-              eq(connectionGrants.status, "active"),
             ),
           )
           .for("update")
           .limit(1);
+        if (!rawGrant) {
+          throw notFound("Connection grant not found");
+        }
+        if (rawGrant.kind === "team" && rawGrant.subjectTeamId) {
+          const teamActor: ActorInfo = managementContext?.actor.type === "agent"
+            ? { actorType: "agent", actorId: managementContext.actor.agentId ?? null, managementContext }
+            : { actorType: "user", actorId: ownerUserId };
+          if (!(await canActorAccessTeamGrant(tx as unknown as Db, connection.companyId, rawGrant.subjectTeamId, teamActor))) {
+            throw notFound("Connection grant not found");
+          }
+          throw badRequest("Team grants cannot be delegated to individual agents; add the agent to the team instead");
+        }
+        const grant =
+          rawGrant.kind === "user" && rawGrant.subjectUserId === ownerUserId && rawGrant.status === "active"
+            ? rawGrant
+            : null;
         if (!grant)
           throw forbidden(
             "Only the active personal grant owner can create a delegation",
@@ -466,6 +579,8 @@ replaceConnectionGrantMembers: async (
     addConnectionInstallation: async (
       idOrUid: string,
       input: {
+        kind?: "organization" | "team";
+        subjectTeamId?: string | null;
         providerTenant?: { name?: string; externalId?: string };
         credentialSecretRefs?: typeof connectionGrants.$inferInsert.credentialSecretRefs;
         isDefault?: boolean;
@@ -474,16 +589,46 @@ replaceConnectionGrantMembers: async (
     ) => {
       await actor?.managementContext?.reauthorize();
       const connection = await getConnectionRow(idOrUid);
+      const grantKind = input.kind ?? "organization";
+      const subjectTeamId = grantKind === "team" ? (input.subjectTeamId ?? null) : null;
+      if (grantKind === "team") {
+        if (!subjectTeamId) {
+          throw badRequest("Team connection grants require subjectTeamId");
+        }
+        const [team] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.id, subjectTeamId),
+              eq(teams.companyId, connection.companyId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!team) {
+          throw notFound("Team not found");
+        }
+        if (!(await canActorAccessTeamGrant(db, connection.companyId, subjectTeamId, actor))) {
+          throw notFound("Team not found");
+        }
+      }
       await assertSecretRefs(
         connection.companyId,
         input.credentialSecretRefs ?? [],
+        { actor, stage: "company_only" },
       );
       const binding = actorBinding(actor);
       const grant = await db.transaction(async (tx) => {
-        const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
+        const { connection: locked } = await lockGrantsThenConnection(tx, connection, grantKind === "team" ? "organization" : "organization");
         if (!locked) throw notFound("Tool connection not found");
         await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
-        if (input.isDefault) {
+        await assertSecretRefs(
+          locked.companyId,
+          input.credentialSecretRefs ?? [],
+          { actor, stage: "caller_only", allowExistingToolConnectionReuse: true, db: tx },
+        );
+        if (input.isDefault && grantKind === "organization") {
           await tx
             .update(connectionGrants)
             .set({ isDefault: false, updatedAt: new Date() })
@@ -499,11 +644,12 @@ replaceConnectionGrantMembers: async (
           .values({
             companyId: connection.companyId,
             connectionId: connection.id,
-            kind: "organization",
+            kind: grantKind,
+            subjectTeamId,
             providerTenant: input.providerTenant,
             credentialSecretRefs: input.credentialSecretRefs ?? [],
             status: "active",
-            isDefault: input.isDefault ?? false,
+            isDefault: grantKind === "organization" ? (input.isDefault ?? false) : false,
             createdByAgentId:
               binding.actorType === "agent" ? binding.actorId : null,
             createdByUserId: connectionActorUserId(actor),
@@ -523,6 +669,7 @@ replaceConnectionGrantMembers: async (
         details: {
           grantId: grant.id,
           kind: grant.kind,
+          ...(subjectTeamId ? { subjectTeamId } : {}),
           isDefault: grant.isDefault,
         },
       });
@@ -548,6 +695,11 @@ replaceConnectionGrantMembers: async (
         )
         .limit(1);
       if (!currentGrant) throw notFound("Connection grant not found");
+      if (currentGrant.kind === "team" && currentGrant.subjectTeamId) {
+        if (!(await canActorAccessTeamGrant(db, connection.companyId, currentGrant.subjectTeamId, actor))) {
+          throw notFound("Connection grant not found");
+        }
+      }
       let providerRevocation = "not_applicable";
       const providerAccessRemoval = await managedGoogleAccess.prepare(connection, [currentGrant], actor, {
         grantId: currentGrant.id,

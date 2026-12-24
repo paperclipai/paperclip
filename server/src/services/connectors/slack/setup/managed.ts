@@ -52,7 +52,7 @@ export function createManagedSlackSetup(store: SlackRegistrationStore, grants: R
         return;
       }
       // Keep reinstall intent durable even if this dispatch fails or the process exits.
-      if (needsReinstall && (!reconnectKey || previous)) await store.setFailure(row, "install", row.errorCode ?? "slack_install_failed", lease);
+      if (needsReinstall && (!reconnectKey || previous)) await store.setFailure(row, "install", row.errorCode ?? "slack_install_failed", lease, { recordTelemetry: false });
       const { grant } = await grants.token(input.grantId, row.companyId, actor);
       try {
         await lease.assertOwned();

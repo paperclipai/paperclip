@@ -1368,15 +1368,21 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
   });
 
   it("bounds authorization starts across replicas and reclaims expired requests without another registration", async () => {
-    const client = await oauth.register({ client_name: "Request quota", redirect_uris: [redirectUri] }, randomUUID());
+    const source = randomUUID();
+    const client = await oauth.register({ client_name: "Request quota", redirect_uris: [redirectUri] }, source);
     const input = { client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", resource: config.resource, code_challenge: challenge, code_challenge_method: "S256" };
     const replica = createPublicMcpOAuth(db, config);
-    const starts = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => (i % 2 ? oauth : replica).authorize(input)));
-    expect(starts.filter(r => r.status === "fulfilled")).toHaveLength(10);
-    expect(starts.filter(r => r.status === "rejected").map(r => r.reason.status)).toEqual([429, 429]);
-    await db.update(mcpOauthRequests).set({ expiresAt: new Date(0) }).where(eq(mcpOauthRequests.clientId, client.client_id));
-    await expect(replica.authorize(input)).resolves.toContain("/mcp-connect/");
-    expect(await db.select().from(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id))).toHaveLength(1);
+    try {
+      const starts = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => (i % 2 ? oauth : replica).authorize(input, source)));
+      expect(starts.filter(r => r.status === "fulfilled")).toHaveLength(10);
+      expect(starts.filter(r => r.status === "rejected").map(r => r.reason.status)).toEqual([429, 429]);
+      await db.update(mcpOauthRequests).set({ expiresAt: new Date(0) }).where(eq(mcpOauthRequests.clientId, client.client_id));
+      await expect(replica.authorize(input, source)).resolves.toContain("/mcp-connect/");
+      expect(await db.select().from(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id))).toHaveLength(1);
+    } finally {
+      await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id));
+      await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, client.client_id));
+    }
   });
 
   it("does not charge completed connections against a shared client's pending consent quota", async () => {
@@ -1389,6 +1395,119 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       await expect(oauth.token({ grant_type: "authorization_code", client_id: f.client.client_id, redirect_uri: redirectUri, resource: config.resource, code, code_verifier: verifier })).resolves.toHaveProperty("access_token");
     }
     await expect(oauth.authorize(input)).resolves.toContain("/mcp-connect/");
+  });
+
+  it("bounds pending authorization rows per registration source across throwaway DCR clients", async () => {
+    const attackerSource = "attacker-" + randomUUID();
+    const legitSource = "legit-" + randomUUID();
+    const c1 = await oauth.register({ client_name: "Throwaway 1", redirect_uris: [redirectUri] }, attackerSource);
+    const c2 = await oauth.register({ client_name: "Throwaway 2", redirect_uris: [redirectUri] }, attackerSource);
+    const legitClient = await oauth.register({ client_name: "Legit client", redirect_uris: [redirectUri] }, legitSource);
+    const makeInput = (clientId: string) => ({
+      client_id: clientId, redirect_uri: redirectUri, response_type: "code",
+      resource: config.resource, code_challenge: challenge, code_challenge_method: "S256",
+    });
+    try {
+      for (let i = 0; i < 6; i++) {
+        await expect(oauth.authorize(makeInput(c1.client_id), attackerSource)).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 4; i++) {
+        await expect(oauth.authorize(makeInput(c2.client_id), attackerSource)).resolves.toContain("/mcp-connect/");
+      }
+      // 11th pending request from the same source across a second throwaway client must fail with 429.
+      await expect(oauth.authorize(makeInput(c2.client_id), attackerSource)).rejects.toMatchObject({ status: 429 });
+      // Even calling authorize from a different IP with the attacker's throwaway client must stay bounded.
+      await expect(oauth.authorize(makeInput(c2.client_id), "proxy-" + randomUUID())).rejects.toMatchObject({ status: 429 });
+      // A legitimate source remains unaffected.
+      await expect(oauth.authorize(makeInput(legitClient.client_id), legitSource)).resolves.toContain("/mcp-connect/");
+    } finally {
+      for (const id of [c1.client_id, c2.client_id, legitClient.client_id]) {
+        await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, id));
+        await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, id));
+      }
+    }
+  });
+
+  it("bounds pending authorization rows per caller IP across unrelated clients and for HTTPS metadata clients", async () => {
+    const regA = await oauth.register({ client_name: "Unrelated A", redirect_uris: [redirectUri] }, "reg-a-" + randomUUID());
+    const regB = await oauth.register({ client_name: "Unrelated B", redirect_uris: [redirectUri] }, "reg-b-" + randomUUID());
+    const callerIp = "caller-" + randomUUID();
+    const otherCallerIp = "other-caller-" + randomUUID();
+    const metaClient1 = "https://meta-a.example.test/client-" + randomUUID() + ".json";
+    const metaClient2 = "https://meta-b.example.test/client-" + randomUUID() + ".json";
+    const metaOAuth = createPublicMcpOAuth(db, config, {
+      metadataFetch: async (url) => new Response(JSON.stringify({
+        client_id: url.toString(),
+        client_name: "Metadata Client",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }), { headers: { "content-type": "application/json", "cache-control": "max-age=60" } }),
+    });
+    const makeInput = (clientId: string) => ({
+      client_id: clientId, redirect_uri: redirectUri, response_type: "code",
+      resource: config.resource, code_challenge: challenge, code_challenge_method: "S256",
+    });
+    try {
+      // One caller IP authorizing clients registered by two different IPs is still capped at 10 total.
+      for (let i = 0; i < 6; i++) {
+        await expect(oauth.authorize(makeInput(regA.client_id), callerIp)).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 4; i++) {
+        await expect(oauth.authorize(makeInput(regB.client_id), callerIp)).resolves.toContain("/mcp-connect/");
+      }
+      await expect(oauth.authorize(makeInput(regB.client_id), callerIp)).rejects.toMatchObject({ status: 429 });
+      await expect(oauth.authorize(makeInput(regB.client_id), otherCallerIp)).resolves.toContain("/mcp-connect/");
+
+      // HTTPS metadata clients retained by source A enforce source A's registration-group cap even for other callers.
+      const metaOwner = "meta-owner-" + randomUUID();
+      await expect(metaOAuth.authorize(makeInput(metaClient1), metaOwner)).resolves.toContain("/mcp-connect/");
+      await expect(metaOAuth.authorize(makeInput(metaClient2), metaOwner)).resolves.toContain("/mcp-connect/");
+      for (let i = 0; i < 5; i++) {
+        await expect(metaOAuth.authorize(makeInput(metaClient1), "meta-caller-1-" + randomUUID())).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 3; i++) {
+        await expect(metaOAuth.authorize(makeInput(metaClient2), "meta-caller-2-" + randomUUID())).resolves.toContain("/mcp-connect/");
+      }
+      // Registration group for metaOwner now has 10 pending rows across metaClient1 and metaClient2.
+      await expect(metaOAuth.authorize(makeInput(metaClient2), "meta-caller-3-" + randomUUID())).rejects.toMatchObject({ status: 429 });
+      // Even an unseen third metadata URL authorized directly by metaOwner cannot bypass metaOwner's registration-group cap.
+      const metaClient3 = "https://meta-c.example.test/client-" + randomUUID() + ".json";
+      await expect(metaOAuth.authorize(makeInput(metaClient3), metaOwner)).rejects.toMatchObject({ status: 429 });
+    } finally {
+      for (const id of [regA.client_id, regB.client_id, metaClient1, metaClient2]) {
+        await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, id));
+        await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, id));
+      }
+    }
+  });
+
+  it("throttles /mcp/oauth/register and /mcp/oauth/authorize bursts per IP without blocking other IPs", async () => {
+    const app = express();
+    app.set("trust proxy", true);
+    app.use(express.json());
+    app.use(publicMcpIngressRoutes(oauth, createPublicMcpExecutor(db, oauth, async () => { throw new Error("unused"); })));
+
+    // 10 invalid register requests return 400; 11th from same IP returns 429.
+    for (let i = 0; i < 10; i++) {
+      const res = await request(app).post("/mcp/oauth/register").set("X-Forwarded-For", "198.51.100.10").send({});
+      expect(res.status).toBe(400);
+    }
+    const blockedRegister = await request(app).post("/mcp/oauth/register").set("X-Forwarded-For", "198.51.100.10").send({});
+    expect(blockedRegister.status).toBe(429);
+
+    // 20 invalid authorize requests return 400; 21st from same IP returns 429.
+    for (let i = 0; i < 20; i++) {
+      const res = await request(app).get("/mcp/oauth/authorize").set("X-Forwarded-For", "198.51.100.11");
+      expect(res.status).toBe(400);
+    }
+    const blockedAuth = await request(app).get("/mcp/oauth/authorize").set("X-Forwarded-For", "198.51.100.11");
+    expect(blockedAuth.status).toBe(429);
+
+    // Another IP is unaffected.
+    const otherRes = await request(app).get("/mcp/oauth/authorize").set("X-Forwarded-For", "198.51.100.12");
+    expect(otherRes.status).toBe(400);
   });
   async function eventFixture(cloudOrigin?: string, write = false) {
     const f = await fixture("member", write);
@@ -1755,5 +1874,31 @@ describe("MCP event outbound boundaries", () => {
   it("rejects malformed, short and long signing material", () => {
     for (const secret of ["bad", "whsec_%%%", "whsec_" + Buffer.alloc(23).toString("base64"), "whsec_" + Buffer.alloc(65).toString("base64")]) expect(() => signingKey(secret)).toThrow();
     expect(signingKey("whsec_" + Buffer.alloc(32).toString("base64"))).toHaveLength(32);
+  });
+});
+
+describe("MCP OAuth ingress rate limiting", () => {
+  it("evicts oldest rate-limit entries instead of globally failing closed at map capacity", async () => {
+    let now = Date.UTC(2104, 0, 1);
+    const { authRateLimit } = await import("../routes/public-mcp.js");
+    const middleware = authRateLimit({ maxRequests: 2, maxEntries: 3, now: () => now });
+    const app = express();
+    app.set("trust proxy", true);
+    app.use(middleware);
+    app.get("/probe", (_req, res) => res.status(200).json({ ok: true }));
+
+    // Fill map with 3 distinct IPs, keeping ip-1 hot (2 requests -> next would be 429).
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(200);
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.2")).status).toBe(200);
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.3")).status).toBe(200);
+    // Refresh ip-1 so ip-2 is the LRU entry.
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(200);
+    // 4th distinct IP must succeed (evicting LRU ip-2) instead of globally failing closed with 429.
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.4")).status).toBe(200);
+    // Active rate-limited ip-1 is still enforced (not evicted).
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(429);
+    // Advancing past window resets cleanly.
+    now += 60_001;
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(200);
   });
 });

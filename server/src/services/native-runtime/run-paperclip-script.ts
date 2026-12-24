@@ -19,6 +19,7 @@ import {
   getPaperclipScriptWorkerPoolStats,
   isScriptChildAlive,
   killScriptWorkerChild,
+  recordScriptWorkerPoolMiss,
   recordScriptWorkerSpawn,
   releasePaperclipScriptWorker,
   returnIdleScriptWorker,
@@ -94,6 +95,9 @@ export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
     + "If unsure, first run `return paperclip.tools()` to check current names and read-only flags. Use `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
     + "Approval-gated (`ask_first`) inner tools post a human approval card and reject with `approval_required`; use `Promise.allSettled(...)` when queuing multiple independent approval-gated calls in one script so every card is posted. "
+    + "Inner calls return tool values directly. Use search.tools from paperclip_search_assigned_tools. App results can have structured data or string content. Check tool errors first. "
+    + "For read_tool_result join all data chunks in order through responseText.nextOffsetBytes === null before decoding. "
+    + 'For expected JSON only, use `function decodeJson(value, field) { if (value == null || (typeof value === "string" && !value.trim())) throw Error("Missing " + field); if (typeof value !== "string") return value; try { return JSON.parse(value); } catch { throw Error("Invalid JSON in " + field); } }` as in `decodeJson(files?.content, "files.content")`. '
     + "Return a compact JSON-serializable summary.",
   inputSchema: {
     type: "object",
@@ -538,6 +542,7 @@ export async function executePaperclipScript(
     spawned.stdout.on("error", () => {});
     spawned.stderr.on("error", () => {});
     recordScriptWorkerSpawn();
+    recordScriptWorkerPoolMiss();
     worker = {
       child: spawned,
       executions: 0,
